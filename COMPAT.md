@@ -13,6 +13,9 @@ sqllogictest test.
 | `ORDER BY`, `LIMIT`/`OFFSET` | done | tests/sql_differential.rs |
 | `DISTINCT` | done | tests/sql_differential.rs |
 | Scalar functions | done | tests/sql_differential.rs |
+| `CASE` expressions | done | tests/sql_differential.rs |
+| Type affinity, `CAST` | done | tests/sql_differential.rs |
+| `NOT NULL`, `CHECK`, `DEFAULT` | done | tests/write_path.rs |
 | `CREATE TABLE` | done | tests/write_path.rs |
 | `INSERT` | done | tests/write_path.rs |
 | `UPDATE`, `DELETE` | done | tests/write_path.rs |
@@ -58,6 +61,11 @@ sqllogictest test.
 - Collations apply to comparisons and ORDER BY, not yet to GROUP BY,
   DISTINCT, compound set operations or index ordering. Indexes on
   non-BINARY collations are refused for writes and ignored for reads.
+- WAL-mode databases are rejected until the write-ahead log is implemented.
+- `UNIQUE` / non-integer `PRIMARY KEY` constraints are not enforced, and
+  `AUTOINCREMENT` is not maintained; `WITHOUT ROWID` tables are rejected.
+- Correlated subqueries are not supported; they fail (or, when names
+  shadow, can resolve differently).
 - The freelist is not reused; pages freed by future DELETE/DROP will need it.
 
 ## CLI

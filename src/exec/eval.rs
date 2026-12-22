@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use crate::{
     error::{Error, Result},
     sql::ast::{BinaryOp, Expr, Literal, UnaryOp},
-    storage::record::{Collation, Value},
+    storage::record::{Affinity, Collation, Value},
 };
 
 /// One table's slice of the current row.
@@ -21,6 +21,8 @@ pub struct TableRow<'a> {
     pub values: &'a [Value],
     /// Column collations, parallel to `columns`.
     pub collations: &'a [Collation],
+    /// Column affinities, parallel to `columns`.
+    pub affinities: &'a [Affinity],
     /// Rowid of the row in this table.
     pub rowid: i64,
 }
@@ -64,8 +66,9 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
                 or3(&left, &right)
             }
             BinaryOp::Is | BinaryOp::IsNot => {
-                let left_value = eval(left, context)?;
-                let right_value = eval(right, context)?;
+                let (left_affinity, right_affinity) = comparison_affinities(left, right, context);
+                let left_value = apply_optional_affinity(eval(left, context)?, left_affinity);
+                let right_value = apply_optional_affinity(eval(right, context)?, right_affinity);
                 let collation = comparison_collation(left, right, context);
                 let equal = match (&left_value, &right_value) {
                     (Value::Null, Value::Null) => true,
@@ -84,8 +87,13 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
                 like(&left, &right)
             }
             _ => {
-                let left_value = eval(left, context)?;
-                let right_value = eval(right, context)?;
+                let (left_affinity, right_affinity) = if is_comparison(*op) {
+                    comparison_affinities(left, right, context)
+                } else {
+                    (None, None)
+                };
+                let left_value = apply_optional_affinity(eval(left, context)?, left_affinity);
+                let right_value = apply_optional_affinity(eval(right, context)?, right_affinity);
                 let collation = comparison_collation(left, right, context);
                 apply_binary(*op, &left_value, &right_value, collation)
             }
@@ -99,30 +107,33 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
             let value = eval(expr, context)?;
             let low_value = eval(low, context)?;
             let high_value = eval(high, context)?;
-            let result = and3(
-                &apply_binary(
-                    BinaryOp::GtEq,
-                    &value,
-                    &low_value,
-                    comparison_collation(expr, low, context),
-                ),
-                &apply_binary(
-                    BinaryOp::LtEq,
-                    &value,
-                    &high_value,
-                    comparison_collation(expr, high, context),
-                ),
+
+            let (value_affinity, low_affinity) = comparison_affinities(expr, low, context);
+            let at_least_low = apply_binary(
+                BinaryOp::GtEq,
+                &apply_optional_affinity(value.clone(), value_affinity),
+                &apply_optional_affinity(low_value, low_affinity),
+                comparison_collation(expr, low, context),
             );
+            let (value_affinity, high_affinity) = comparison_affinities(expr, high, context);
+            let at_most_high = apply_binary(
+                BinaryOp::LtEq,
+                &apply_optional_affinity(value, value_affinity),
+                &apply_optional_affinity(high_value, high_affinity),
+                comparison_collation(expr, high, context),
+            );
+            let result = and3(&at_least_low, &at_most_high);
             if *not { logical_not(&result) } else { result }
         }
         Expr::InList { expr, list, not } => {
             let value = eval(expr, context)?;
             let collation = lhs_collation(expr, context);
+            let lhs_affinity = expression_affinity(expr, context);
             let mut saw_null = value.is_null();
             let mut found = false;
             if !value.is_null() {
                 for item in list {
-                    let item = eval(item, context)?;
+                    let item = apply_optional_affinity(eval(item, context)?, lhs_affinity);
                     if item.is_null() {
                         saw_null = true;
                         continue;
@@ -157,6 +168,35 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
                 return Err(Error::Collation(collation.clone()));
             }
             eval(expr, context)?
+        }
+        Expr::Cast { expr, type_name } => cast_value(&eval(expr, context)?, type_name),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                let base_value = eval(base, context)?;
+                for (when, then) in whens {
+                    let when_value = eval(when, context)?;
+                    if !base_value.is_null()
+                        && !when_value.is_null()
+                        && base_value.compare(&when_value) == Some(Ordering::Equal)
+                    {
+                        return eval(then, context);
+                    }
+                }
+            } else {
+                for (when, then) in whens {
+                    if truthy(&eval(when, context)?) {
+                        return eval(then, context);
+                    }
+                }
+            }
+            match else_expr {
+                Some(else_expr) => eval(else_expr, context)?,
+                None => Value::Null,
+            }
         }
     })
 }
@@ -236,6 +276,11 @@ fn column_collation_of(source: &TableRow<'_>, name: &str) -> Option<Collation> {
     source.collations.get(index).copied()
 }
 
+fn column_affinity_of(source: &TableRow<'_>, name: &str) -> Option<Affinity> {
+    let index = column_index(source, name)?;
+    source.affinities.get(index).copied()
+}
+
 fn rowid_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
     is_rowid_name(name).then_some(Value::Integer(source.rowid))
 }
@@ -302,7 +347,8 @@ fn explicit_collation(expr: &Expr) -> Option<Collation> {
         Expr::Unary {
             op: UnaryOp::Plus,
             expr,
-        } => explicit_collation(expr),
+        }
+        | Expr::Cast { expr, .. } => explicit_collation(expr),
         _ => None,
     }
 }
@@ -348,6 +394,75 @@ fn lhs_collation(expr: &Expr, context: &RowContext<'_>) -> Collation {
     explicit_collation(expr)
         .or_else(|| declared_collation(expr, context))
         .unwrap_or_default()
+}
+
+/// Column affinity of an expression, if it has one.
+fn expression_affinity(expr: &Expr, context: &RowContext<'_>) -> Option<Affinity> {
+    match expr {
+        Expr::Column { table, name } => {
+            if let Some(qualifier) = table {
+                context
+                    .tables
+                    .iter()
+                    .find(|source| source.name.eq_ignore_ascii_case(qualifier))
+                    .and_then(|source| column_affinity_of(source, name))
+            } else {
+                context
+                    .tables
+                    .iter()
+                    .find_map(|source| column_affinity_of(source, name))
+            }
+        }
+        Expr::Parenthesized(inner) => expression_affinity(inner, context),
+        Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+        }
+        | Expr::Collate { expr, .. } => expression_affinity(expr, context),
+        _ => None,
+    }
+}
+
+/// Affinity conversions SQLite applies to each side of a comparison.
+fn comparison_affinities(
+    left: &Expr,
+    right: &Expr,
+    context: &RowContext<'_>,
+) -> (Option<Affinity>, Option<Affinity>) {
+    let left_affinity = expression_affinity(left, context);
+    let right_affinity = expression_affinity(right, context);
+    let numeric = |affinity: Option<Affinity>| affinity.is_some_and(Affinity::is_numeric);
+
+    if numeric(left_affinity) && !numeric(right_affinity) {
+        (None, Some(Affinity::Numeric))
+    } else if numeric(right_affinity) && !numeric(left_affinity) {
+        (Some(Affinity::Numeric), None)
+    } else {
+        match (left_affinity, right_affinity) {
+            (Some(Affinity::Text), None) => (None, Some(Affinity::Text)),
+            (None, Some(Affinity::Text)) => (Some(Affinity::Text), None),
+            _ => (None, None),
+        }
+    }
+}
+
+fn apply_optional_affinity(value: Value, affinity: Option<Affinity>) -> Value {
+    match affinity {
+        Some(affinity) => value.apply_affinity(affinity),
+        None => value,
+    }
+}
+
+fn is_comparison(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+    )
 }
 
 fn truthy(value: &Value) -> bool {
@@ -732,6 +847,36 @@ fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
         }
         _ => return Err(Error::Function(name.to_owned())),
     })
+}
+
+/// SQLite's CAST expression semantics.
+fn cast_value(value: &Value, type_name: &str) -> Value {
+    match Affinity::of_type(Some(type_name)) {
+        Affinity::Blob => match value {
+            Value::Null => Value::Null,
+            Value::Blob(bytes) => Value::Blob(bytes.clone()),
+            other => Value::Blob(other.to_cli_string().into_bytes()),
+        },
+        Affinity::Text => match value {
+            Value::Null => Value::Null,
+            Value::Blob(bytes) => Value::Text(String::from_utf8_lossy(bytes).into_owned()),
+            other => Value::Text(other.to_cli_string()),
+        },
+        Affinity::Integer => match value {
+            Value::Null => Value::Null,
+            other => Value::Integer(numeric(other).map_or(0, |number| number.to_i64())),
+        },
+        Affinity::Real => match value {
+            Value::Null => Value::Null,
+            other => Value::Real(numeric(other).map_or(0.0, |number| number.to_f64())),
+        },
+        Affinity::Numeric => match value {
+            Value::Null => Value::Null,
+            Value::Text(text) => crate::storage::record::parse_full_number(text)
+                .map_or(Value::Integer(0), crate::storage::record::normalize_number),
+            other => other.clone(),
+        },
+    }
 }
 
 /// SQLite's `substr`: 1-based, negative starts count from the end.

@@ -220,6 +220,7 @@ impl Pager {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path)?;
         let header = read_header(&mut file)?;
+        reject_wal(&header)?;
         let db_size_pages = header.database_size_pages;
         Ok(Self {
             file,
@@ -247,6 +248,7 @@ impl Pager {
         file.lock()?;
         recover_hot_journal(&mut file, &path)?;
         let header = read_header(&mut file)?;
+        reject_wal(&header)?;
         let db_size_pages = header.database_size_pages;
         Ok(Self {
             file,
@@ -679,6 +681,15 @@ fn read_header(file: &mut File) -> Result<Header> {
     file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut header_bytes)?;
     Header::parse(&header_bytes)
+}
+
+/// Rejects databases in write-ahead-log mode, which this pager does not
+/// implement: reading them could silently miss committed data.
+fn reject_wal(header: &Header) -> Result<()> {
+    if header.write_version == 2 || header.read_version == 2 {
+        return Err(Error::Unsupported("WAL databases"));
+    }
+    Ok(())
 }
 
 /// Rolls back a journal left behind by a crashed writer, on open.

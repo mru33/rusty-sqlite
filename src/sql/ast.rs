@@ -151,6 +151,22 @@ pub enum Expr {
         /// Collation name.
         collation: String,
     },
+    /// `CAST(expr AS type)`.
+    Cast {
+        /// The expression.
+        expr: Box<Expr>,
+        /// Target type name.
+        type_name: String,
+    },
+    /// `CASE [base] WHEN .. THEN .. [ELSE ..] END`.
+    Case {
+        /// Optional base expression compared with each `WHEN`.
+        base: Option<Box<Expr>>,
+        /// `WHEN`/`THEN` pairs.
+        whens: Vec<(Expr, Expr)>,
+        /// Optional `ELSE` result.
+        else_expr: Option<Box<Expr>>,
+    },
 }
 
 impl fmt::Display for Expr {
@@ -209,6 +225,24 @@ impl fmt::Display for Expr {
             }
             Self::Parenthesized(expr) => write!(f, "({expr})"),
             Self::Collate { expr, collation } => write!(f, "{expr} COLLATE {collation}"),
+            Self::Cast { expr, type_name } => write!(f, "CAST({expr} AS {type_name})"),
+            Self::Case {
+                base,
+                whens,
+                else_expr,
+            } => {
+                write!(f, "CASE")?;
+                if let Some(base) = base {
+                    write!(f, " {base}")?;
+                }
+                for (when, then) in whens {
+                    write!(f, " WHEN {when} THEN {then}")?;
+                }
+                if let Some(else_expr) = else_expr {
+                    write!(f, " ELSE {else_expr}")?;
+                }
+                write!(f, " END")
+            }
         }
     }
 }
@@ -349,6 +383,8 @@ pub struct CreateTable {
     pub def: TableDef,
     /// The original statement text, stored in `sqlite_schema`.
     pub sql: String,
+    /// Whether `IF NOT EXISTS` was given.
+    pub if_not_exists: bool,
 }
 
 /// A DROP TABLE statement.
@@ -393,6 +429,8 @@ pub struct CreateIndex {
     pub unique: bool,
     /// The original statement text, stored in `sqlite_schema`.
     pub sql: String,
+    /// Whether `IF NOT EXISTS` was given.
+    pub if_not_exists: bool,
 }
 
 /// How two SELECT results are combined.
@@ -477,13 +515,21 @@ pub struct ColumnDef {
     pub rowid_alias: bool,
     /// Declared collation name, if any.
     pub collation: Option<String>,
+    /// Declared type name, exactly as written, if any.
+    pub type_name: Option<String>,
 }
 
 /// The parts of a `CREATE TABLE` we need to interpret rows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableDef {
     /// Declared columns, in order.
     pub columns: Vec<ColumnDef>,
     /// Whether the table is `WITHOUT ROWID` (stored as an index b-tree).
     pub without_rowid: bool,
+    /// Indexes of columns declared `NOT NULL`.
+    pub not_null: Vec<usize>,
+    /// Column defaults, as (column index, expression).
+    pub defaults: Vec<(usize, Expr)>,
+    /// `CHECK` constraints (column-level and table-level).
+    pub checks: Vec<Expr>,
 }

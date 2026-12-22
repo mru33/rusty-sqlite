@@ -452,6 +452,38 @@ fn storage_is_not_larger_than_reference_sqlite() {
 }
 
 #[test]
+fn constraints_and_defaults_are_enforced() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("constraints");
+    let _ = fs::remove_file(&db);
+    sqlite3(&db, "PRAGMA user_version = 1;");
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score INTEGER DEFAULT 7, CHECK (score >= 0))",
+        )
+        .unwrap();
+        executor::execute(&mut pager, "INSERT INTO t(name) VALUES ('a')").unwrap();
+        assert!(executor::execute(&mut pager, "INSERT INTO t(name) VALUES (NULL)").is_err());
+        assert!(
+            executor::execute(&mut pager, "INSERT INTO t(name, score) VALUES ('b', -1)").is_err()
+        );
+        assert!(executor::execute(&mut pager, "UPDATE t SET score = -5").is_err());
+        executor::execute(&mut pager, "CREATE TABLE IF NOT EXISTS t(x)").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "SELECT * FROM t;").trim(), "1|a|7");
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
 fn drop_index_is_visible_to_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

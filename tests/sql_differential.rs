@@ -71,7 +71,14 @@ fn setup_select() -> PathBuf {
          CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT);\
          INSERT INTO u(v) VALUES ('a'), ('b'), ('c');\
          CREATE TABLE words(x TEXT COLLATE NOCASE);\
-         INSERT INTO words VALUES ('a'), ('A'), ('b'), ('B'), ('ä'), ('Ä'), ('a '), ('ab');",
+         INSERT INTO words VALUES ('a'), ('A'), ('b'), ('B'), ('ä'), ('Ä'), ('a '), ('ab');\
+         CREATE TABLE aff(i INTEGER, r REAL, n NUMERIC, tx TEXT, b BLOB);\
+         INSERT INTO aff VALUES ('2.0', '2.0', '2.0', '2.0', '2.0'),\
+                               (2.0, 2.0, 2.0, 2.0, 2.0),\
+                               ('abc', 'abc', 'abc', 'abc', 'abc'),\
+                               (1, 1, 1, 1, 1);\
+         CREATE TABLE cmp(x INTEGER, y TEXT);\
+         INSERT INTO cmp VALUES ('1', 1);",
     );
     db
 }
@@ -192,6 +199,22 @@ const QUERIES: &[&str] = &[
     "SELECT count(*) FROM words WHERE x = 'A'",
     "SELECT count(*) FROM words WHERE x = 'A' COLLATE BINARY",
     "SELECT count(*) FROM words WHERE x = 'a ' COLLATE RTRIM",
+    "SELECT * FROM aff ORDER BY rowid",
+    "SELECT typeof(i), i, typeof(r), r, typeof(n), n, typeof(tx), tx, typeof(b), b FROM aff ORDER BY rowid",
+    "SELECT count(*) FROM cmp WHERE x = '1'",
+    "SELECT count(*) FROM cmp WHERE x = 1",
+    "SELECT count(*) FROM cmp WHERE y = 1",
+    "SELECT count(*) FROM cmp WHERE y = '1'",
+    "SELECT CAST('12abc' AS INTEGER), CAST(12.9 AS INTEGER), CAST('12.5' AS REAL), CAST(12 AS TEXT), CAST('abc' AS NUMERIC), CAST(x'6162' AS TEXT), typeof(CAST(1 AS BLOB))",
+    "SELECT typeof(CAST(2.0 AS NUMERIC)), CAST(2.0 AS NUMERIC), typeof(CAST(2 AS REAL)), CAST(2 AS REAL)",
+    "SELECT CASE WHEN 1 THEN 'a' ELSE 'b' END",
+    "SELECT CASE WHEN 0 THEN 'a' END",
+    "SELECT CASE 2 WHEN 1 THEN 'one' WHEN 2 THEN 'two' ELSE 'many' END",
+    "SELECT CASE NULL WHEN NULL THEN 'null' ELSE 'other' END",
+    "SELECT a, CASE WHEN a % 2 = 0 THEN 'even' ELSE 'odd' END FROM t ORDER BY a",
+    "SELECT CASE WHEN a > 2 THEN b ELSE d END FROM t ORDER BY a",
+    "SELECT sum(CASE WHEN a > 2 THEN a ELSE 0 END) FROM t",
+    "SELECT CASE WHEN b IS NULL THEN 'none' ELSE b END FROM t ORDER BY a",
 ];
 
 #[test]

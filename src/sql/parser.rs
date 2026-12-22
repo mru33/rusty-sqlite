@@ -21,7 +21,7 @@ pub fn parse_statement(sql: &str) -> Result<Statement> {
 pub fn parse_table_def(sql: &str) -> Result<TableDef> {
     Parser::new(lexer::tokenize(sql)?, sql)
         .parse_create_table()
-        .map(|(_, def)| def)
+        .map(|(_, def, _)| def)
 }
 
 /// Parses a `CREATE INDEX` statement from stored schema SQL.
@@ -41,6 +41,7 @@ struct PendingColumn {
     integer_type: bool,
     column_pk: bool,
     collation: Option<String>,
+    type_name: Option<String>,
 }
 
 /// What follows `IN`: a value list or a subquery.
@@ -148,9 +149,14 @@ impl<'a> Parser<'a> {
             if index {
                 Statement::CreateIndex(self.parse_create_index()?)
             } else {
-                let (name, def) = self.parse_create_table()?;
+                let (name, def, if_not_exists) = self.parse_create_table()?;
                 let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
-                Statement::CreateTable(CreateTable { name, def, sql })
+                Statement::CreateTable(CreateTable {
+                    name,
+                    def,
+                    sql,
+                    if_not_exists,
+                })
             }
         } else if self.eat_keyword(Keyword::Drop) {
             if self.eat_keyword(Keyword::Index) {
@@ -443,10 +449,13 @@ impl<'a> Parser<'a> {
         self.expect_keyword(Keyword::Create)?;
         let unique = self.eat_keyword(Keyword::Unique);
         self.expect_keyword(Keyword::Index)?;
-        if self.eat_keyword(Keyword::If) {
+        let if_not_exists = if self.eat_keyword(Keyword::If) {
             self.expect_keyword(Keyword::Not)?;
             self.expect_keyword(Keyword::Exists)?;
-        }
+            true
+        } else {
+            false
+        };
         let mut name = self.ident()?;
         while self.eat_punct(Punct::Dot) {
             name = self.ident()?;
@@ -472,6 +481,7 @@ impl<'a> Parser<'a> {
             columns,
             unique,
             sql,
+            if_not_exists,
         })
     }
 
@@ -725,6 +735,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_primary(&mut self) -> Result<Expr> {
         match self.advance() {
             TokenKind::Integer(value) => Ok(Expr::Literal(Literal::Integer(value))),
@@ -734,6 +745,65 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Null) => Ok(Expr::Literal(Literal::Null)),
             TokenKind::Keyword(Keyword::True) => Ok(Expr::Literal(Literal::Integer(1))),
             TokenKind::Keyword(Keyword::False) => Ok(Expr::Literal(Literal::Integer(0))),
+            TokenKind::Keyword(Keyword::Cast) => {
+                self.expect_punct(Punct::LParen)?;
+                let expr = self.parse_expr()?;
+                self.expect_keyword(Keyword::As)?;
+                let mut type_name = String::new();
+                let mut depth = 0usize;
+                loop {
+                    match self.advance() {
+                        TokenKind::Punct(Punct::RParen) if depth == 0 => break,
+                        TokenKind::Punct(Punct::LParen) => {
+                            depth += 1;
+                            type_name.push('(');
+                        }
+                        TokenKind::Punct(Punct::RParen) => {
+                            depth -= 1;
+                            type_name.push(')');
+                        }
+                        TokenKind::Punct(Punct::Comma) => type_name.push(','),
+                        TokenKind::Ident(name) => type_name.push_str(&name),
+                        TokenKind::Keyword(keyword) => {
+                            type_name.push_str(keyword.identifier_text().unwrap_or(""));
+                        }
+                        TokenKind::Integer(value) => type_name.push_str(&value.to_string()),
+                        TokenKind::Eof => return self.syntax("unterminated CAST"),
+                        other => {
+                            return self.syntax(format!("unexpected token in CAST: {other:?}"));
+                        }
+                    }
+                }
+                Ok(Expr::Cast {
+                    expr: Box::new(expr),
+                    type_name,
+                })
+            }
+            TokenKind::Keyword(Keyword::Case) => {
+                let base = if self.peek_is_keyword(Keyword::When) {
+                    None
+                } else {
+                    Some(Box::new(self.parse_expr()?))
+                };
+                let mut whens = Vec::new();
+                while self.eat_keyword(Keyword::When) {
+                    let condition = self.parse_expr()?;
+                    self.expect_keyword(Keyword::Then)?;
+                    let result = self.parse_expr()?;
+                    whens.push((condition, result));
+                }
+                let else_expr = if self.eat_keyword(Keyword::Else) {
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    None
+                };
+                self.expect_keyword(Keyword::End)?;
+                Ok(Expr::Case {
+                    base,
+                    whens,
+                    else_expr,
+                })
+            }
             TokenKind::Keyword(Keyword::Exists) => {
                 self.expect_punct(Punct::LParen)?;
                 self.expect_keyword(Keyword::Select)?;
@@ -837,13 +907,16 @@ impl<'a> Parser<'a> {
     }
 
     #[allow(clippy::too_many_lines, clippy::match_same_arms)]
-    fn parse_create_table(&mut self) -> Result<(String, TableDef)> {
+    fn parse_create_table(&mut self) -> Result<(String, TableDef, bool)> {
         self.expect_keyword(Keyword::Create)?;
         self.expect_keyword(Keyword::Table)?;
-        if self.eat_keyword(Keyword::If) {
+        let if_not_exists = if self.eat_keyword(Keyword::If) {
             self.expect_keyword(Keyword::Not)?;
             self.expect_keyword(Keyword::Exists)?;
-        }
+            true
+        } else {
+            false
+        };
         let mut name = self.ident()?;
         while self.eat_punct(Punct::Dot) {
             name = self.ident()?;
@@ -883,6 +956,9 @@ impl<'a> Parser<'a> {
 
         let mut pending: Vec<PendingColumn> = Vec::new();
         let mut table_pk: Vec<String> = Vec::new();
+        let mut not_null: Vec<usize> = Vec::new();
+        let mut defaults: Vec<(usize, Expr)> = Vec::new();
+        let mut checks: Vec<Expr> = Vec::new();
 
         for segment in segments {
             let Some(first) = segment.first() else {
@@ -905,7 +981,12 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
-                TokenKind::Keyword(Keyword::Unique | Keyword::Check | Keyword::Foreign) => {}
+                TokenKind::Keyword(Keyword::Unique | Keyword::Foreign) => {}
+                TokenKind::Keyword(Keyword::Check) => {
+                    if let Some(check) = parse_check(&segment) {
+                        checks.push(check);
+                    }
+                }
                 other => {
                     let Some(name) = token_identifier(other) else {
                         continue;
@@ -948,11 +1029,29 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
+                    let column_index = pending.len();
+                    if segment[index..].windows(2).any(|window| {
+                        matches!(window[0], TokenKind::Keyword(Keyword::Not))
+                            && matches!(window[1], TokenKind::Keyword(Keyword::Null))
+                    }) {
+                        not_null.push(column_index);
+                    }
+                    if let Some(default) = parse_default(&segment) {
+                        defaults.push((column_index, default));
+                    }
+                    if let Some(check) = parse_check(&segment) {
+                        checks.push(check);
+                    }
                     pending.push(PendingColumn {
                         name,
                         integer_type,
                         column_pk,
                         collation,
+                        type_name: if type_tokens.is_empty() {
+                            None
+                        } else {
+                            Some(type_tokens.iter().map(token_text).collect())
+                        },
                     });
                 }
             }
@@ -974,6 +1073,7 @@ impl<'a> Parser<'a> {
                     name: column.name,
                     rowid_alias,
                     collation: column.collation,
+                    type_name: column.type_name,
                 }
             })
             .collect();
@@ -1000,7 +1100,11 @@ impl<'a> Parser<'a> {
             TableDef {
                 columns,
                 without_rowid,
+                not_null,
+                defaults,
+                checks,
             },
+            if_not_exists,
         ))
     }
 }
@@ -1019,6 +1123,101 @@ fn token_identifier(kind: &TokenKind) -> Option<String> {
         TokenKind::Ident(name) => Some(name.clone()),
         TokenKind::Keyword(keyword) => keyword.identifier_text().map(str::to_owned),
         _ => None,
+    }
+}
+
+/// Parses an expression from a standalone token list.
+fn expression_from_tokens(tokens: Vec<TokenKind>) -> Option<Expr> {
+    let mut tokens: Vec<Token> = tokens
+        .into_iter()
+        .map(|kind| Token { kind, start: 0 })
+        .collect();
+    tokens.push(Token {
+        kind: TokenKind::Eof,
+        start: 0,
+    });
+    Parser::new(tokens, "").parse_expr().ok()
+}
+
+/// Extracts the expression after `DEFAULT` in a column definition.
+fn parse_default(tokens: &[TokenKind]) -> Option<Expr> {
+    let start = tokens
+        .iter()
+        .position(|token| matches!(token, TokenKind::Keyword(Keyword::Default)))?
+        + 1;
+    let mut depth = 0i32;
+    let mut end = start;
+    while end < tokens.len() {
+        match &tokens[end] {
+            TokenKind::Punct(Punct::LParen) => depth += 1,
+            TokenKind::Punct(Punct::RParen) => depth -= 1,
+            TokenKind::Keyword(keyword)
+                if depth == 0
+                    && matches!(
+                        keyword,
+                        Keyword::Not
+                            | Keyword::Primary
+                            | Keyword::Unique
+                            | Keyword::Check
+                            | Keyword::Collate
+                            | Keyword::References
+                            | Keyword::Generated
+                    ) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    expression_from_tokens(tokens[start..end].to_vec())
+}
+
+/// Extracts the parenthesized expression of a `CHECK (...)` clause.
+fn parse_check(tokens: &[TokenKind]) -> Option<Expr> {
+    let start = tokens
+        .iter()
+        .position(|token| matches!(token, TokenKind::Keyword(Keyword::Check)))?
+        + 1;
+    let mut depth = 0i32;
+    let mut collected = Vec::new();
+    for token in &tokens[start..] {
+        match token {
+            TokenKind::Punct(Punct::LParen) => {
+                depth += 1;
+                if depth > 1 {
+                    collected.push(token.clone());
+                }
+            }
+            TokenKind::Punct(Punct::RParen) => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                collected.push(token.clone());
+            }
+            _ => collected.push(token.clone()),
+        }
+    }
+    if collected.is_empty() {
+        return None;
+    }
+    expression_from_tokens(collected)
+}
+
+/// SQL text of a token, used to rebuild declared type names.
+fn token_text(kind: &TokenKind) -> String {
+    match kind {
+        TokenKind::Ident(name) => name.clone(),
+        TokenKind::Keyword(keyword) => keyword.identifier_text().unwrap_or("").to_ascii_uppercase(),
+        TokenKind::Integer(value) => value.to_string(),
+        TokenKind::Punct(Punct::LParen) => "(".to_owned(),
+        TokenKind::Punct(Punct::RParen) => ")".to_owned(),
+        TokenKind::Punct(Punct::Comma) => ",".to_owned(),
+        _ => String::new(),
     }
 }
 
@@ -1142,16 +1341,19 @@ mod tests {
                     name: "id".into(),
                     rowid_alias: true,
                     collation: None,
+                    type_name: Some("INTEGER".into()),
                 },
                 ColumnDef {
                     name: "name".into(),
                     rowid_alias: false,
                     collation: None,
+                    type_name: Some("TEXT".into()),
                 },
                 ColumnDef {
                     name: "x".into(),
                     rowid_alias: false,
                     collation: None,
+                    type_name: Some("REAL".into()),
                 },
             ]
         );

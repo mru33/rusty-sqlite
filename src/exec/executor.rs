@@ -20,8 +20,7 @@ use crate::{
         btree_write::BtreeWriter,
         free,
         pager::Pager,
-        record,
-        record::{Collation, Value},
+        record::{self, Affinity, Collation, Value},
         schema, table,
     },
 };
@@ -150,6 +149,7 @@ struct SourceTable {
     name: String,
     columns: Vec<String>,
     collations: Vec<Collation>,
+    affinities: Vec<Affinity>,
 }
 
 struct SourceRow {
@@ -173,6 +173,7 @@ fn row_scope<'a>(tables: &'a [SourceTable], row: &'a SourceRow) -> Vec<TableRow<
             columns: &table.columns,
             values: row.values.get(offset..offset + width).unwrap_or(&[]),
             collations: &table.collations,
+            affinities: &table.affinities,
             rowid: row.rowids.get(index).copied().unwrap_or(0),
         });
         offset += width;
@@ -334,6 +335,7 @@ fn resolve_select_subqueries(select: &mut Select, pager: &mut Pager) -> Result<(
 /// Rewrites an expression, running any subquery it contains. Correlated
 /// subqueries are not supported: they fail when their outer columns are
 /// resolved against the subquery alone.
+#[allow(clippy::too_many_lines)]
 fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
     Ok(match expr {
         Expr::Subquery(select) => {
@@ -422,6 +424,33 @@ fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
         Expr::Collate { expr, collation } => Expr::Collate {
             expr: Box::new(resolve_subqueries(expr, pager)?),
             collation: collation.clone(),
+        },
+        Expr::Cast { expr, type_name } => Expr::Cast {
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+            type_name: type_name.clone(),
+        },
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => Expr::Case {
+            base: base
+                .as_ref()
+                .map(|base| resolve_subqueries(base, pager).map(Box::new))
+                .transpose()?,
+            whens: whens
+                .iter()
+                .map(|(when, then)| {
+                    Ok((
+                        resolve_subqueries(when, pager)?,
+                        resolve_subqueries(then, pager)?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+            else_expr: else_expr
+                .as_ref()
+                .map(|expr| resolve_subqueries(expr, pager).map(Box::new))
+                .transpose()?,
         },
     })
 }
@@ -580,6 +609,7 @@ struct TableInfo {
     root: u32,
     columns: Vec<String>,
     collations: Vec<Collation>,
+    affinities: Vec<Affinity>,
     alias_indices: Vec<usize>,
     indexes: Vec<IndexInfo>,
 }
@@ -606,6 +636,7 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
         .map(|column| column.name.clone())
         .collect();
     let collations = column_collations(&def)?;
+    let affinities = column_affinities(&def);
     let alias_indices: Vec<usize> = def
         .columns
         .iter()
@@ -623,6 +654,7 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
         root: entry.root_page,
         columns,
         collations,
+        affinities,
         alias_indices,
         indexes,
     })
@@ -641,13 +673,85 @@ fn column_collations(def: &TableDef) -> Result<Vec<Collation>> {
         .collect()
 }
 
+/// Resolves each column's affinity from its declared type.
+fn column_affinities(def: &TableDef) -> Vec<Affinity> {
+    def.columns
+        .iter()
+        .map(|column| Affinity::of_type(column.type_name.as_deref()))
+        .collect()
+}
+
+/// Column values before an INSERT fills them: declared defaults or NULL.
+fn default_values(def: &TableDef) -> Result<Vec<Value>> {
+    let mut values = vec![Value::Null; def.columns.len()];
+    for (index, expr) in &def.defaults {
+        if let Some(slot) = values.get_mut(*index) {
+            *slot = eval_constant(expr)?;
+        }
+    }
+    Ok(values)
+}
+
+/// Enforces NOT NULL and CHECK constraints for one row.
+#[allow(clippy::float_cmp)]
+fn check_constraints(table: &str, def: &TableDef, values: &[Value], rowid: i64) -> Result<()> {
+    for &index in &def.not_null {
+        let column = &def.columns[index];
+        if !column.rowid_alias && values.get(index).is_none_or(Value::is_null) {
+            return Err(Error::Constraint(format!(
+                "NOT NULL constraint failed: {table}.{}",
+                column.name
+            )));
+        }
+    }
+    if def.checks.is_empty() {
+        return Ok(());
+    }
+
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let affinities = column_affinities(def);
+    let collations = column_collations(def)?;
+    let scope = [TableRow {
+        name: table,
+        columns: &columns,
+        values,
+        collations: &collations,
+        affinities: &affinities,
+        rowid,
+    }];
+    let context = RowContext { tables: &scope };
+    for check in &def.checks {
+        let failed = match eval::eval(check, &context)? {
+            Value::Integer(value) => value == 0,
+            Value::Real(value) => value == 0.0,
+            _ => false,
+        };
+        if failed {
+            return Err(Error::Constraint("CHECK constraint failed".to_owned()));
+        }
+    }
+    Ok(())
+}
+
 fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Result<Source> {
     let scanned = if let Some((start, end)) = filter.and_then(|filter| rowid_bounds(filter, info)) {
         table::scan_range(pager, info.root, start, end)?
     } else if let Some((index, probe)) =
         filter.and_then(|filter| equality_probe(filter, &info.columns, &info.indexes))
     {
-        index_lookup(pager, index, &probe, info.root)?
+        // The index stores values after column affinity, so the probe needs
+        // the same conversion.
+        let affinity = index
+            .column_indices
+            .first()
+            .and_then(|&index| info.affinities.get(index))
+            .copied()
+            .unwrap_or_default();
+        index_lookup(pager, index, &probe.apply_affinity(affinity), info.root)?
     } else {
         table::scan(pager, info.root)?
     };
@@ -657,6 +761,15 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
         values.resize(info.columns.len(), Value::Null);
         for &index in &info.alias_indices {
             values[index] = Value::Integer(rowid);
+        }
+        // SQLite stores integral reals as integers and restores them for
+        // REAL-affinity columns on read.
+        for (index, affinity) in info.affinities.iter().enumerate() {
+            if *affinity == Affinity::Real
+                && let Some(Value::Integer(integer)) = values.get(index)
+            {
+                values[index] = Value::Real(*integer as f64);
+            }
         }
         rows.push(SourceRow {
             values,
@@ -669,6 +782,7 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
             name: info.name.clone(),
             columns: info.columns.clone(),
             collations: info.collations.clone(),
+            affinities: info.affinities.clone(),
         }],
         rows,
     })
@@ -787,6 +901,7 @@ fn join_with_lookup(
         name: info.name.clone(),
         columns: info.columns.clone(),
         collations: info.collations.clone(),
+        affinities: info.affinities.clone(),
     });
     left.rows = rows;
     Ok(left)
@@ -816,8 +931,23 @@ fn only_references(expr: &Expr, table: &str) -> bool {
             ..
         } => qualifier.eq_ignore_ascii_case(table),
         Expr::Literal(_) => true,
-        Expr::Unary { expr, .. } | Expr::Parenthesized(expr) | Expr::Collate { expr, .. } => {
-            only_references(expr, table)
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => only_references(expr, table),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref()
+                .is_none_or(|base| only_references(base, table))
+                && whens.iter().all(|(when, then)| {
+                    only_references(when, table) && only_references(then, table)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|expr| only_references(expr, table))
         }
         Expr::Binary { left, right, .. } => {
             only_references(left, table) && only_references(right, table)
@@ -1197,6 +1327,7 @@ fn scope_collation(expr: &Expr, tables: &[SourceTable]) -> Collation {
             columns: &table.columns,
             values: &empty,
             collations: &table.collations,
+            affinities: &table.affinities,
             rowid: 0,
         })
         .collect();
@@ -1247,7 +1378,19 @@ fn contains_aggregate(expr: &Expr) -> bool {
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::InSubquery { expr, .. }
-        | Expr::Collate { expr, .. } => contains_aggregate(expr),
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => contains_aggregate(expr),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref().is_some_and(contains_aggregate)
+                || whens
+                    .iter()
+                    .any(|(when, then)| contains_aggregate(when) || contains_aggregate(then))
+                || else_expr.as_deref().is_some_and(contains_aggregate)
+        }
         Expr::Binary { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
         Expr::Between {
             expr, low, high, ..
@@ -1347,6 +1490,7 @@ fn eval_group(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Value
             columns: &table.columns,
             values: &empty_values,
             collations: &table.collations,
+            affinities: &table.affinities,
             rowid: 0,
         })
         .collect();
@@ -1410,6 +1554,33 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
         Expr::Collate { expr, collation } => Expr::Collate {
             expr: Box::new(substitute_aggregates(expr, rows, source)?),
             collation: collation.clone(),
+        },
+        Expr::Cast { expr, type_name } => Expr::Cast {
+            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+            type_name: type_name.clone(),
+        },
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => Expr::Case {
+            base: base
+                .as_ref()
+                .map(|base| substitute_aggregates(base, rows, source).map(Box::new))
+                .transpose()?,
+            whens: whens
+                .iter()
+                .map(|(when, then)| {
+                    Ok((
+                        substitute_aggregates(when, rows, source)?,
+                        substitute_aggregates(then, rows, source)?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+            else_expr: else_expr
+                .as_ref()
+                .map(|expr| substitute_aggregates(expr, rows, source).map(Box::new))
+                .transpose()?,
         },
         Expr::Subquery(select) => Expr::Subquery(select.clone()),
         Expr::Exists { subquery, not } => Expr::Exists {
@@ -1728,6 +1899,9 @@ fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
         .iter()
         .any(|entry| entry.name.eq_ignore_ascii_case(&create.name))
     {
+        if create.if_not_exists {
+            return Ok(());
+        }
         return Err(Error::Constraint(format!(
             "index {} already exists",
             create.name
@@ -1779,6 +1953,7 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
 
     let mut doomed = Vec::new();
     let collations = column_collations(&def)?;
+    let affinities = column_affinities(&def);
     for (rowid, values) in rows {
         let matches = match &filter {
             Some(filter) => {
@@ -1787,6 +1962,7 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
                     columns: &columns,
                     values: &values,
                     collations: &collations,
+                    affinities: &affinities,
                     rowid,
                 }];
                 let context = RowContext { tables: &scope };
@@ -1818,12 +1994,14 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
 
     let mut changes = Vec::new();
     let collations = column_collations(&def)?;
+    let affinities = column_affinities(&def);
     for (rowid, values) in rows {
         let scope = [TableRow {
             name: &update.table,
             columns: &columns,
             values: &values,
             collations: &collations,
+            affinities: &affinities,
             rowid,
         }];
         let context = RowContext { tables: &scope };
@@ -1855,9 +2033,14 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
                     }
                 }
             } else {
-                new_values[index] = value;
+                new_values[index] = value.apply_affinity(affinities[index]);
             }
         }
+        let mut check_values = new_values.clone();
+        if let Some(index) = alias_index {
+            check_values[index] = Value::Integer(new_rowid);
+        }
+        check_constraints(&update.table, &def, &check_values, new_rowid)?;
         if let Some(index) = alias_index {
             // The alias column is stored as NULL; its value is the rowid.
             new_values[index] = Value::Null;
@@ -1903,6 +2086,9 @@ fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
         .iter()
         .any(|entry| entry.name.eq_ignore_ascii_case(&create.name))
     {
+        if create.if_not_exists {
+            return Ok(());
+        }
         return Err(Error::Constraint(format!(
             "table {} already exists",
             create.name
@@ -2047,6 +2233,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
             .collect::<Result<_>>()?
     };
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
+    let affinities = column_affinities(&def);
 
     let mut next_rowid = max_rowid(pager, root)?
         .checked_add(1)
@@ -2062,7 +2249,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
             )));
         }
 
-        let mut values = vec![Value::Null; def.columns.len()];
+        let mut values = default_values(&def)?;
         let mut explicit_rowid = None;
         for (expr, &index) in row.iter().zip(&target_indices) {
             let value = eval_constant(expr)?;
@@ -2092,6 +2279,13 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
                 .ok_or_else(|| Error::Constraint("rowid overflow".to_owned()))?;
             rowid
         };
+
+        for (index, value) in values.iter_mut().enumerate() {
+            if Some(index) != alias_index {
+                *value = value.apply_affinity(affinities[index]);
+            }
+        }
+        check_constraints(&insert.table, &def, &values, rowid)?;
 
         BtreeWriter::table(pager, root).insert_row(rowid, &record::encode(&values))?;
 

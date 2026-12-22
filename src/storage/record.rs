@@ -89,6 +89,112 @@ fn nocase_compare(left: &[u8], right: &[u8]) -> Ordering {
     left.len().cmp(&right.len())
 }
 
+/// Column affinity, per SQLite's type-name rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Affinity {
+    /// No conversion (`BLOB` or no type).
+    #[default]
+    Blob,
+    /// Convert numbers to text.
+    Text,
+    /// Convert text that looks numeric; keep integers and reals.
+    Numeric,
+    /// Like NUMERIC.
+    Integer,
+    /// Like NUMERIC, but force integers to reals.
+    Real,
+}
+
+impl Affinity {
+    /// Determines affinity from a declared type name.
+    #[must_use]
+    pub fn of_type(type_name: Option<&str>) -> Self {
+        let Some(name) = type_name else {
+            return Self::Blob;
+        };
+        let name = name.to_ascii_uppercase();
+        if name.contains("INT") {
+            Self::Integer
+        } else if name.contains("CHAR") || name.contains("CLOB") || name.contains("TEXT") {
+            Self::Text
+        } else if name.contains("BLOB") || name.trim().is_empty() {
+            Self::Blob
+        } else if name.contains("REAL") || name.contains("FLOA") || name.contains("DOUB") {
+            Self::Real
+        } else {
+            Self::Numeric
+        }
+    }
+
+    /// Whether this affinity is one of the numeric kinds.
+    #[must_use]
+    pub fn is_numeric(self) -> bool {
+        matches!(self, Self::Numeric | Self::Integer | Self::Real)
+    }
+}
+
+/// Parses text that is entirely a number (surrounding whitespace allowed).
+pub(crate) fn parse_full_number(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if !trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    if let Ok(value) = trimmed.parse::<i64>() {
+        return Some(Value::Integer(value));
+    }
+    trimmed.parse::<f64>().ok().map(Value::Real)
+}
+
+/// Integral reals become integers, as SQLite does with NUMERIC affinity.
+pub(crate) fn normalize_number(value: Value) -> Value {
+    match value {
+        Value::Real(real)
+            if real.fract() == 0.0
+                && real.is_finite()
+                && real >= i64::MIN as f64
+                && real <= i64::MAX as f64 =>
+        {
+            Value::Integer(real as i64)
+        }
+        other => other,
+    }
+}
+
+impl Value {
+    /// Applies a column affinity, as SQLite does when storing a value.
+    #[must_use]
+    pub fn apply_affinity(&self, affinity: Affinity) -> Value {
+        match affinity {
+            Affinity::Blob => self.clone(),
+            Affinity::Text => match self {
+                Value::Integer(integer) => Value::Text(integer.to_string()),
+                Value::Real(real) => Value::Text(format_real(*real)),
+                other => other.clone(),
+            },
+            Affinity::Numeric | Affinity::Integer => match self {
+                Value::Text(text) => {
+                    parse_full_number(text).map_or_else(|| self.clone(), normalize_number)
+                }
+                Value::Real(_) => normalize_number(self.clone()),
+                other => other.clone(),
+            },
+            Affinity::Real => match self {
+                Value::Text(text) => match parse_full_number(text) {
+                    Some(Value::Integer(integer)) => Value::Real(integer as f64),
+                    Some(value) => value,
+                    None => self.clone(),
+                },
+                Value::Integer(integer) => Value::Real(*integer as f64),
+                other => other.clone(),
+            },
+        }
+    }
+}
+
 impl Value {
     /// Compares two values using `collation` for text.
     ///
