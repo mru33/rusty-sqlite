@@ -408,44 +408,80 @@ fn index_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
         .map(parser::parse_table_def)
         .transpose()?;
 
-    let mut rows = Vec::new();
+    let mut explicit: Vec<Vec<Value>> = Vec::new();
+    let mut automatic: Vec<(usize, Vec<Value>)> = Vec::new();
     // Newest index first, like SQLite.
     for entry in entries
         .iter()
         .rev()
         .filter(|entry| entry.kind == "index" && entry.table_name.eq_ignore_ascii_case(&table_name))
     {
-        let unique = match entry.sql.as_deref() {
-            Some(sql) => parser::parse_index_def(sql).is_ok_and(|index| index.unique),
-            None => true,
-        };
-        let origin = if entry.sql.is_some() {
-            "c"
+        if let Some(sql) = entry.sql.as_deref() {
+            let unique = parser::parse_index_def(sql).is_ok_and(|index| index.unique);
+            explicit.push(index_row(entry.name.clone(), unique, "c"));
         } else {
-            let suffix: usize = entry
+            let number: usize = entry
                 .name
                 .rsplit('_')
                 .next()
                 .and_then(|number| number.parse().ok())
                 .unwrap_or(0);
-            match def
+            let origin = match def
                 .as_ref()
-                .and_then(|def| def.auto_indexes.get(suffix.wrapping_sub(1)))
+                .and_then(|def| def.auto_indexes.get(number.wrapping_sub(1)))
             {
                 Some(auto) if auto.origin == IndexOrigin::PrimaryKey => "pk",
                 _ => "u",
-            }
-        };
-        let seq = rows.len() as i64;
-        rows.push(vec![
-            Value::Integer(seq),
-            Value::Text(entry.name.clone()),
-            Value::Integer(i64::from(unique)),
-            Value::Text(origin.to_owned()),
-            Value::Integer(0),
-        ]);
+            };
+            automatic.push((number, index_row(entry.name.clone(), true, origin)));
+        }
+    }
+
+    // A WITHOUT ROWID primary key is a real index with no schema row.
+    if let Some(def) = &def
+        && def.without_rowid
+        && let Some(position) = def
+            .auto_indexes
+            .iter()
+            .position(|auto| auto.origin == IndexOrigin::PrimaryKey)
+        && let Some(table) = entries
+            .iter()
+            .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&table_name))
+    {
+        let number = position + 1;
+        if !automatic.iter().any(|(existing, _)| *existing == number) {
+            automatic.push((
+                number,
+                index_row(
+                    format!("sqlite_autoindex_{}_{}", table.name, number),
+                    true,
+                    "pk",
+                ),
+            ));
+        }
+    }
+    automatic.sort_by(|left, right| right.0.cmp(&left.0));
+
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    for mut row in explicit
+        .into_iter()
+        .chain(automatic.into_iter().map(|(_, row)| row))
+    {
+        row[0] = Value::Integer(rows.len() as i64);
+        rows.push(row);
     }
     Ok(result(&columns, rows))
+}
+
+/// One `index_list` row before sequencing.
+fn index_row(name: String, unique: bool, origin: &str) -> Vec<Value> {
+    vec![
+        Value::Integer(0),
+        Value::Text(name),
+        Value::Integer(i64::from(unique)),
+        Value::Text(origin.to_owned()),
+        Value::Integer(0),
+    ]
 }
 
 struct IndexKey {

@@ -85,6 +85,8 @@ fn setup_select() -> PathBuf {
          INSERT INTO d VALUES (1), (1.0), ('1'), (NULL), (2), (2.0), (2), (NULL), ('a'), ('A'), (0), (0.0);\
          CREATE VIEW v_t AS SELECT a, b FROM t;\
          CREATE VIEW v_u AS SELECT id, v FROM u WHERE id > 1;\
+         CREATE TABLE wr(a TEXT PRIMARY KEY, b TEXT UNIQUE) WITHOUT ROWID;\
+         INSERT INTO wr VALUES ('k', 'u');\
          CREATE TABLE nums(n INTEGER);\
          INSERT INTO nums VALUES (-3), (-2), (-1), (0), (1), (2), (3);\
          CREATE TABLE coll(s TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM, b TEXT COLLATE BINARY);\
@@ -314,6 +316,8 @@ const QUERIES: &[&str] = &[
     "PRAGMA table_info(u)",
     "PRAGMA table_info(words)",
     "PRAGMA table_info(nope)",
+    "PRAGMA index_list(wr)",
+    "PRAGMA table_info(wr)",
     "PRAGMA index_list(t)",
     "PRAGMA integrity_check",
     "PRAGMA quick_check",
