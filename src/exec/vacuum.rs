@@ -1,36 +1,33 @@
 //! `VACUUM` and `VACUUM INTO`: rebuild the database as a fresh file.
 //!
-//! Every b-tree is copied physically into a new pager, the schema is rebuilt
-//! with the new root pages, and (for a plain VACUUM) the new file atomically
-//! replaces the old one. This reclaims free pages, compacts rowids and can
-//! change the page size, while preserving indexes, WITHOUT ROWID tables,
-//! views, triggers and `sqlite_sequence`.
+//! Every b-tree is copied physically into a new pager and the schema is
+//! rebuilt with the new root pages. A plain `VACUUM` then copies that image
+//! back over the original file in place, which keeps the file's identity
+//! (permissions, ownership, symlinks) and, for a WAL database, its journal
+//! mode. This reclaims free pages and compacts rowids, while preserving
+//! indexes, WITHOUT ROWID tables, views, triggers and `sqlite_sequence`.
+//!
+//! Known deviation: `sqlite_schema` rows keep their rowids but are
+//! re-inserted in rowid order instead of SQLite's exact ordering.
 
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
     error::{Error, Result},
-    sql::{
-        ast::{Pragma, Vacuum},
-        parser,
-    },
+    sql::{ast::Vacuum, parser},
     storage::{
-        btree::IndexCursor,
+        btree::{IndexCursor, TableCursor},
         btree_write::{self, BtreeWriter, TreeKind},
         pager::Pager,
         record::{self, Value},
-        schema, table,
+        schema,
     },
 };
 
-use super::{
-    eval::{self, RowContext},
-    pragma,
-};
+use super::eval::{self, RowContext};
 
 /// Runs a VACUUM statement.
 pub fn execute(pager: &mut Pager, vacuum: &Vacuum) -> Result<()> {
@@ -44,15 +41,9 @@ pub fn execute(pager: &mut Pager, vacuum: &Vacuum) -> Result<()> {
             "cannot VACUUM from within a transaction".to_owned(),
         ));
     }
-    if !pager.is_writable() {
-        return Err(Error::Message(
-            "attempt to write a readonly database".to_owned(),
-        ));
-    }
-    if pager.is_auto_vacuum() {
-        return Err(Error::Unsupported("auto_vacuum"));
-    }
 
+    // Evaluate the INTO expression first: `VACUUM INTO 123` reports a
+    // non-text filename even when the source uses auto-vacuum.
     let into = match &vacuum.into {
         Some(expr) => match eval::eval(expr, &RowContext::new(&[]))? {
             Value::Text(path) => Some(PathBuf::from(path)),
@@ -61,10 +52,41 @@ pub fn execute(pager: &mut Pager, vacuum: &Vacuum) -> Result<()> {
         None => None,
     };
 
-    let page_size = pager
-        .pending_page_size()
-        .unwrap_or(pager.header().page_size);
+    if into.is_none() {
+        if !pager.is_writable() {
+            return Err(Error::Message(
+                "attempt to write a readonly database".to_owned(),
+            ));
+        }
+        // Pointer-map pages are not maintained here, so rebuilding such a
+        // database in place is refused. VACUUM INTO only reads the source
+        // and writes a fresh target, so it works (the target is created with
+        // auto-vacuum off).
+        if pager.is_auto_vacuum() {
+            return Err(Error::Unsupported("auto_vacuum"));
+        }
+    }
+
+    // SQLite ignores a pending PRAGMA page_size for a plain VACUUM of a WAL
+    // database; VACUUM INTO still honours it.
+    let mut page_size = if into.is_none() && pager.has_wal() {
+        pager.header().page_size
+    } else {
+        pager
+            .pending_page_size()
+            .unwrap_or(pager.header().page_size)
+    };
     let reserved_space = pager.header().reserved_space;
+    if page_size.saturating_sub(u32::from(reserved_space)) < 480 {
+        if page_size == 512 {
+            // SQLite coerces 512 with more than 32 reserved bytes to 1024.
+            page_size = 1024;
+        } else {
+            return Err(Error::Message(format!(
+                "page size {page_size} leaves too little usable space with {reserved_space} reserved bytes"
+            )));
+        }
+    }
 
     if let Some(target) = into {
         // SQLite only refuses a target that already holds data; an
@@ -74,35 +96,57 @@ pub fn execute(pager: &mut Pager, vacuum: &Vacuum) -> Result<()> {
         {
             return Err(Error::Message("output file already exists".to_owned()));
         }
-        return build(pager, &target, page_size, reserved_space, true);
+        build(pager, &target, page_size, reserved_space, true)?;
+        sync_parent_directory(&target);
+        return Ok(());
     }
 
     let original = pager
         .path()
         .ok_or(Error::Unsupported("VACUUM of an unnamed database"))?
         .to_path_buf();
-    let temp = unique_temp_path(&original);
+    let temp = vacuum_temp_path(&original);
     let _ = std::fs::remove_file(&temp);
-    let result = build(pager, &temp, page_size, reserved_space, false).and_then(|()| {
-        pager.leave_wal_mode()?;
-        pager.install_vacuum(&temp)
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
+    let result = build(pager, &temp, page_size, reserved_space, false)
+        .and_then(|()| pager.install_vacuum(&temp));
+    // The scratch file is removed on success and on every error path.
+    let _ = std::fs::remove_file(&temp);
     result
 }
 
-/// A collision-resistant path next to `original` for the rebuilt file.
-fn unique_temp_path(original: &Path) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let name = original.file_name().map_or_else(
-        || "database".into(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    original.with_file_name(format!("{name}.vacuum-{}-{nanos}", std::process::id()))
+/// A short, fixed scratch name next to the database. A stale file from a
+/// crashed run is removed before use.
+fn vacuum_temp_path(original: &Path) -> PathBuf {
+    original.with_file_name(format!(".rusty-vacuum-{}", std::process::id()))
+}
+
+/// Makes a new directory entry durable.
+fn sync_parent_directory(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent()
+            && let Ok(directory) = std::fs::File::open(parent)
+        {
+            let _ = directory.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Scans a table b-tree returning each row's raw record payload.
+///
+/// Records are copied byte for byte: decoding through [`Value`] would reject
+/// non-UTF-8 text and normalize encodings.
+fn scan_raw(pager: &mut Pager, root_page: u32) -> Result<Vec<(i64, Vec<u8>)>> {
+    let mut rows = Vec::new();
+    let mut cursor = TableCursor::new(pager, root_page)?;
+    while let Some(row) = cursor.next_row() {
+        rows.push(row?);
+    }
+    Ok(rows)
 }
 
 /// Builds a fresh database at `target` from the logical contents of
@@ -126,10 +170,7 @@ fn build(
 
     // Old root page -> new root page, for rebuilding sqlite_schema.
     let mut new_roots: HashMap<u32, u32> = HashMap::new();
-    // Old rowid -> new rowid, only for tables whose rowids were compacted.
-    let mut rowid_maps: HashMap<String, HashMap<i64, i64>> = HashMap::new();
 
-    // Tables first, so an index copied later can rewrite its trailing rowid.
     for entry in entries.iter().filter(|entry| entry.kind == "table") {
         if entry.root_page == 0 {
             continue;
@@ -158,51 +199,43 @@ fn build(
                 other.kind == "index" && other.table_name.eq_ignore_ascii_case(&entry.name)
             });
             let renumber = !preserve_rowids && !has_ipk && !has_index;
-            let rows = table::scan(source, entry.root_page)?;
-            let mut map = HashMap::new();
+            let rows = scan_raw(source, entry.root_page)?;
             let mut writer = BtreeWriter::table(&mut target, root);
             let mut next_rowid = 1i64;
-            for (old_rowid, values) in rows {
+            for (old_rowid, payload) in rows {
                 let rowid = if renumber {
                     let rowid = next_rowid;
                     next_rowid += 1;
-                    map.insert(old_rowid, rowid);
                     rowid
                 } else {
                     old_rowid
                 };
-                writer.insert_row(rowid, &record::encode(&values))?;
-            }
-            if renumber {
-                rowid_maps.insert(entry.name.to_ascii_lowercase(), map);
+                writer.insert_row(rowid, &payload)?;
             }
         }
     }
 
+    // Index entries are copied verbatim. A table with an index keeps its
+    // rowids, so no entry needs rewriting.
     for entry in entries.iter().filter(|entry| entry.kind == "index") {
         if entry.root_page == 0 {
             continue;
         }
         let root = btree_write::create_empty_tree(&mut target, TreeKind::Index)?;
         new_roots.insert(entry.root_page, root);
-        let map = rowid_maps.get(&entry.table_name.to_ascii_lowercase());
         let mut writer = BtreeWriter::index(&mut target, root);
         let mut cursor = IndexCursor::seek(source, entry.root_page, &[])?;
         while let Some(payload) = cursor.next_row() {
-            let payload = payload?;
-            let payload = match map {
-                Some(map) => rewrite_rowid(&payload, map)?,
-                None => payload,
-            };
-            writer.append_entry(&payload)?;
+            writer.append_entry(&payload?)?;
         }
     }
 
-    // Rebuild sqlite_schema itself, keeping each row's rowid and position.
+    // Rebuild sqlite_schema itself, keeping each row's rowid.
     {
-        let rows = table::scan(source, 1)?;
+        let rows = scan_raw(source, 1)?;
         let mut writer = BtreeWriter::table(&mut target, 1);
-        for (rowid, mut values) in rows {
+        for (rowid, payload) in rows {
+            let mut values = record::parse(&payload)?;
             if let Some(Value::Integer(root)) = values.get(3).cloned() {
                 let root = u32::try_from(root).unwrap_or(0);
                 let new_root = if root == 0 {
@@ -224,45 +257,48 @@ fn build(
     target.set_user_version(source_header.user_version)?;
     target.set_application_id(source_header.application_id)?;
     target.set_schema_version(source_header.schema_cookie.wrapping_add(1))?;
+    // The rebuilt file continues the source's change counter: committing
+    // stores source + 1, so an older snapshot never looks current.
+    target.seed_change_counter(source_header.change_counter);
     target.commit()?;
 
     // Refuse to install a database that does not read back cleanly.
-    let check = pragma::integrity_check(
-        &mut target,
-        &Pragma {
-            name: "integrity_check".to_owned(),
-            value: None,
-        },
-        "integrity_check",
-    )?;
-    let clean = matches!(check.rows.as_slice(), [row] if matches!(row.as_slice(), [Value::Text(text)] if text == "ok"));
-    if !clean {
-        let details = check
-            .rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(Value::to_cli_string)
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(Error::Message(format!(
-            "integrity check failed after VACUUM: {details}"
-        )));
-    }
-    Ok(())
+    verify_rebuilt(&mut target)
 }
 
-/// Replaces the trailing rowid of an index record with its new value.
-fn rewrite_rowid(payload: &[u8], map: &HashMap<i64, i64>) -> Result<Vec<u8>> {
-    let mut values = record::parse(payload)?;
-    if let Some(Value::Integer(old)) = values.last()
-        && let Some(new) = map.get(old)
-    {
-        let last = values.len() - 1;
-        values[last] = Value::Integer(*new);
+/// Walks every b-tree of the rebuilt database.
+///
+/// Table records are only checked structurally (their header is parsed but
+/// values are not decoded), so non-UTF-8 text copied verbatim is accepted.
+fn verify_rebuilt(pager: &mut Pager) -> Result<()> {
+    let entries = schema::load(pager)?;
+    for entry in entries.iter() {
+        if entry.root_page == 0 {
+            continue;
+        }
+        let without_rowid = entry.kind == "table"
+            && entry
+                .sql
+                .as_deref()
+                .and_then(|sql| parser::parse_table_def(sql).ok())
+                .is_some_and(|def| def.without_rowid);
+        if entry.kind == "index" || without_rowid {
+            let mut cursor = IndexCursor::seek(pager, entry.root_page, &[])?;
+            while let Some(payload) = cursor.next_row() {
+                payload?;
+            }
+        } else {
+            let mut cursor = TableCursor::new(pager, entry.root_page)?;
+            while let Some(row) = cursor.next_row() {
+                let (_rowid, payload) = row?;
+                record::field_count(&payload)?;
+            }
+        }
     }
-    Ok(record::encode(&values))
+    if pager.header().freelist_pages != 0 {
+        return Err(Error::Message(
+            "integrity check failed after VACUUM: free pages remain".to_owned(),
+        ));
+    }
+    Ok(())
 }

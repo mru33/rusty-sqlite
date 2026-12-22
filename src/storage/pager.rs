@@ -927,6 +927,15 @@ impl Pager {
         self.write_header_u32(48, value)
     }
 
+    /// Seeds the change counter so the next commit stores `value + 1`.
+    ///
+    /// `VACUUM` uses this so the rebuilt database's header continues the
+    /// original's counter instead of restarting at 2, which would look like
+    /// a stale snapshot to a connection holding an older one.
+    pub fn seed_change_counter(&mut self, value: u32) {
+        self.header.change_counter = value;
+    }
+
     /// The page size requested by `PRAGMA page_size`, waiting for a VACUUM.
     #[must_use]
     pub fn pending_page_size(&self) -> Option<u32> {
@@ -957,29 +966,15 @@ impl Pager {
         self.header.largest_root_btree != 0 || self.header.incremental_vacuum != 0
     }
 
-    /// Leaves WAL mode for a full file replacement: checkpoints committed
-    /// frames and removes the log.
-    pub fn leave_wal_mode(&mut self) -> Result<()> {
-        if self.wal.is_some() {
-            self.checkpoint()?;
-        }
-        if let Some(path) = &self.path {
-            for file in [wal::wal_path(path), wal::shm_path(path)] {
-                match std::fs::remove_file(&file) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
-                }
-            }
-        }
-        self.wal = None;
-        Ok(())
-    }
-
-    /// Replaces the database file with a rebuilt one and reopens it.
+    /// Copies a rebuilt database over the open file in place.
     ///
-    /// The rebuilt file must already be closed (its pager dropped). On Unix
-    /// the rename is atomic: either the old or the new file is in place.
+    /// The rebuilt file must already be closed (its pager dropped). Writing
+    /// through the existing file handle keeps the file's identity: its
+    /// permissions, ownership and any symlink pointing at it survive, and a
+    /// WAL database stays in WAL mode (the log is checkpointed first and the
+    /// header's read/write versions are restored afterwards). A failure in
+    /// the middle of the copy poisons the pager, because the file is then
+    /// neither the old nor the new database.
     pub fn install_vacuum(&mut self, rebuilt: &Path) -> Result<()> {
         if !self.writable {
             return Err(Error::Message(
@@ -991,40 +986,51 @@ impl Pager {
                 "cannot VACUUM from within a transaction".to_owned(),
             ));
         }
-        let path = self
-            .path
-            .clone()
-            .ok_or(Error::Unsupported("VACUUM of an unnamed database"))?;
-        std::fs::rename(rebuilt, &path)?;
-        self.reopen_after_vacuum()
-    }
+        if self.poisoned {
+            return Err(Error::Unsupported(
+                "pager needs crash recovery; reopen the database",
+            ));
+        }
+        if !self.dirty.is_empty() {
+            return Err(Error::Unsupported("VACUUM with uncommitted changes"));
+        }
 
-    /// Reopens the database file after its contents were replaced.
-    fn reopen_after_vacuum(&mut self) -> Result<()> {
-        let path = self
-            .path
-            .clone()
-            .ok_or(Error::Unsupported("VACUUM of an unnamed database"))?;
-        let new_file = OpenOptions::new().read(true).write(true).open(&path)?;
-        new_file.lock()?;
-        // Dropping the old handle after the lock is taken releases the old
-        // file's lock without leaving a window on the new one.
-        self.file = new_file;
-        // The schema cache must never outlive the file it was read from.
+        let wal_mode = self.wal.is_some();
+        if wal_mode {
+            // Move the log's committed frames into the main file before it
+            // is overwritten, and keep the log (and thus WAL mode) in place.
+            self.checkpoint()?;
+        }
+        if self.journal.is_some() {
+            // A leftover journal would roll back the new content on reopen.
+            self.delete_journal()?;
+        }
+
+        if let Err(err) = overwrite_from(&mut self.file, rebuilt, wal_mode) {
+            self.poisoned = true;
+            return Err(err.into());
+        }
+
+        // The file now holds a different database: every cache built from
+        // the old one must go.
         self.invalidate_schema_cache();
-        self.journal = None;
         self.cache.clear();
         self.reset_cache_ring();
         self.dirty.clear();
         self.savepoints.clear();
-        self.wal = None;
-        self.header = read_header(&mut self.file)?;
-        clamp_database_size(&mut self.header, &self.file)?;
-        self.cache_stamp = Some((self.header.change_counter, self.header.schema_cookie));
-        self.db_size_pages = self.header.database_size_pages;
+        self.journal = None;
+        let mut header = read_header(&mut self.file)?;
+        clamp_database_size(&mut header, &self.file)?;
+        self.db_size_pages = header.database_size_pages;
         self.original_pages = self.db_size_pages;
+        if wal_mode {
+            // The checkpoint emptied the log; restart it with the (possibly
+            // changed) page size so the next commit writes a matching header.
+            self.wal = Some(Wal::empty(header.page_size));
+        }
+        self.header = header;
+        self.cache_stamp = Some((self.header.change_counter, self.header.schema_cookie));
         self.started_writing = false;
-        self.poisoned = false;
         self.pending_page_size = None;
         Ok(())
     }
@@ -1707,6 +1713,23 @@ fn read_header(file: &mut File) -> Result<Header> {
     file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut header_bytes)?;
     Header::parse(&header_bytes)
+}
+
+/// Overwrites `target` with the contents of `source`, keeping the file's
+/// identity. In `wal_mode` the header's read/write versions are restored to
+/// 2, because the rebuilt file was written with a rollback journal.
+fn overwrite_from(target: &mut File, source: &Path, wal_mode: bool) -> std::io::Result<()> {
+    let mut source = File::open(source)?;
+    let length = source.metadata()?.len();
+    target.seek(SeekFrom::Start(0))?;
+    std::io::copy(&mut source, target)?;
+    target.set_len(length)?;
+    if wal_mode {
+        // Offsets 18 and 19: file format write and read version.
+        target.seek(SeekFrom::Start(18))?;
+        target.write_all(&[2, 2])?;
+    }
+    target.sync_all()
 }
 
 /// Rolls back a journal left behind by a crashed writer, on open.

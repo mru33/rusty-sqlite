@@ -397,7 +397,7 @@ fn vacuum_rewrites_an_oracle_database() {
 }
 
 #[test]
-fn vacuum_in_wal_mode() {
+fn vacuum_keeps_wal_mode() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
@@ -409,6 +409,7 @@ fn vacuum_in_wal_mode() {
         copy.clone(),
         sidecar(&copy, "-wal"),
         sidecar(&copy, "-shm"),
+        sidecar(&database, "-shm"),
     ] {
         let _ = fs::remove_file(path);
     }
@@ -429,11 +430,31 @@ fn vacuum_in_wal_mode() {
 
     {
         let mut pager = Pager::open_rw(&copy).unwrap();
+        assert_eq!(
+            executor::execute(&mut pager, "PRAGMA journal_mode")
+                .unwrap()
+                .rows,
+            vec![vec![Value::Text("wal".to_owned())]]
+        );
         executor::execute(&mut pager, "VACUUM").unwrap();
+        // The log survives (checkpointed, not deleted) and the mode is
+        // still WAL.
+        assert_eq!(
+            executor::execute(&mut pager, "PRAGMA journal_mode")
+                .unwrap()
+                .rows,
+            vec![vec![Value::Text("wal".to_owned())]]
+        );
     }
 
-    // The rebuilt file is complete on its own; the WAL is gone.
-    assert!(!sidecar(&copy, "-wal").exists());
+    assert!(sidecar(&copy, "-wal").exists());
+    // Compare with the oracle's own view of the same file and of the
+    // untouched original.
+    assert_eq!(
+        sqlite3(&copy, "PRAGMA journal_mode;").trim(),
+        sqlite3(&database, "PRAGMA journal_mode;").trim()
+    );
+    assert_eq!(sqlite3(&copy, "PRAGMA journal_mode;").trim(), "wal");
     assert_eq!(
         sqlite3(
             &copy,
@@ -531,6 +552,173 @@ fn vacuum_rejects_an_unknown_database() {
     // `main` is accepted.
     executor::execute(&mut pager, "VACUUM main").unwrap();
     drop(pager);
+    cleanup(&db);
+}
+
+#[cfg(unix)]
+#[test]
+fn vacuum_preserves_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("permissions");
+    let _ = fs::remove_file(&db);
+    {
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute(&mut pager, "CREATE TABLE t(a)").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (1)").unwrap();
+    }
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    executor::execute(&mut pager, "VACUUM").unwrap();
+    // The in-place rewrite never replaces the directory entry, so the mode
+    // set on the original file survives.
+    assert_eq!(
+        fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    drop(pager);
+
+    assert_eq!(sqlite3(&db, "SELECT a FROM t;").trim(), "1");
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    cleanup(&db);
+}
+
+#[cfg(unix)]
+#[test]
+fn vacuum_writes_through_a_symlink() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("symlink");
+    let link = db.with_file_name("link.db");
+    for path in [&db, &link] {
+        let _ = fs::remove_file(path);
+    }
+    {
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute(&mut pager, "CREATE TABLE t(a)").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (7)").unwrap();
+    }
+    std::os::unix::fs::symlink(&db, &link).unwrap();
+
+    let mut pager = Pager::open_rw(&link).unwrap();
+    executor::execute(&mut pager, "VACUUM").unwrap();
+    drop(pager);
+
+    // The symlink is still a symlink; the target holds the rebuilt data.
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(sqlite3(&db, "SELECT a FROM t;").trim(), "7");
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    cleanup(&db);
+}
+
+#[test]
+fn vacuum_into_works_on_a_read_only_source() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("into-readonly");
+    let copy = db.with_file_name("readonly-copy.db");
+    let _ = fs::remove_file(&db);
+    let _ = fs::remove_file(&copy);
+    {
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute(&mut pager, "CREATE TABLE t(a)").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES ('x'), ('y')").unwrap();
+    }
+
+    // Only the target needs write access.
+    let mut pager = Pager::open(&db).unwrap();
+    executor::execute(&mut pager, &format!("VACUUM INTO '{}'", copy.display())).unwrap();
+    drop(pager);
+
+    assert_eq!(sqlite3(&copy, "SELECT a FROM t ORDER BY a;").trim(), "x\ny");
+    assert_eq!(sqlite3(&copy, "PRAGMA integrity_check;").trim(), "ok");
+    cleanup(&db);
+}
+
+#[test]
+fn vacuum_round_trips_non_utf8_text() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("non-utf8");
+    let _ = fs::remove_file(&db);
+    // SQLite stores text as arbitrary bytes; 0x80 0xff is not valid UTF-8.
+    sqlite3(
+        &db,
+        "CREATE TABLE t(a); INSERT INTO t VALUES (CAST(x'80ff41' AS TEXT));",
+    );
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "VACUUM").unwrap();
+    }
+    // The bytes are preserved exactly, not rejected or re-encoded.
+    assert_eq!(sqlite3(&db, "SELECT hex(a) FROM t;").trim(), "80FF41");
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    cleanup(&db);
+}
+
+#[test]
+fn vacuum_advances_the_change_counter() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("change-counter");
+    let _ = fs::remove_file(&db);
+    let mut pager = Pager::open_or_create(&db).unwrap();
+    executor::execute(&mut pager, "CREATE TABLE t(a)").unwrap();
+    executor::execute(&mut pager, "INSERT INTO t VALUES (1), (2)").unwrap();
+    let before = pager.header().change_counter;
+    executor::execute(&mut pager, "VACUUM").unwrap();
+    let after = pager.header().change_counter;
+    assert!(after > before, "change counter went {before} -> {after}");
+    drop(pager);
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    cleanup(&db);
+}
+
+#[test]
+fn vacuum_into_works_on_an_auto_vacuum_database() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("auto-vacuum-into");
+    let copy = db.with_file_name("auto-vacuum-copy.db");
+    let _ = fs::remove_file(&db);
+    let _ = fs::remove_file(&copy);
+    sqlite3(
+        &db,
+        "PRAGMA auto_vacuum = 1; CREATE TABLE t(a); INSERT INTO t VALUES (1), (2);",
+    );
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    // The filename is checked before the auto-vacuum restriction.
+    let err = executor::execute(&mut pager, "VACUUM INTO 123").unwrap_err();
+    assert!(
+        err.to_string().contains("non-text filename"),
+        "unexpected error: {err}"
+    );
+    executor::execute(&mut pager, &format!("VACUUM INTO '{}'", copy.display())).unwrap();
+    drop(pager);
+
+    assert_eq!(sqlite3(&copy, "SELECT a FROM t ORDER BY a;").trim(), "1\n2");
+    assert_eq!(sqlite3(&copy, "PRAGMA integrity_check;").trim(), "ok");
     cleanup(&db);
 }
 
