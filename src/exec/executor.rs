@@ -484,6 +484,28 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
     {
         return Ok(result);
     }
+    Ok(execute_select_scalar(pager, select)?.result)
+}
+
+/// One output column's metadata, used when a subquery result is compared.
+#[derive(Debug, Clone, Copy, Default)]
+struct ColumnMeta {
+    affinity: Option<Affinity>,
+    collation: Option<Collation>,
+}
+
+/// A select's rows plus the metadata of each output column.
+struct SelectOutput {
+    result: QueryResult,
+    columns: Vec<ColumnMeta>,
+}
+
+/// Runs a select and keeps its output column metadata.
+///
+/// Subqueries are resolved through this path so a substituted value can carry
+/// the result column's affinity and collation. It always uses the scalar
+/// pipeline, which computes that metadata.
+fn execute_select_with_meta(pager: &mut Pager, select: &Select) -> Result<SelectOutput> {
     execute_select_scalar(pager, select)
 }
 
@@ -498,7 +520,7 @@ fn vector_switch(value: Option<&str>) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-fn execute_select_scalar(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
+fn execute_select_scalar(pager: &mut Pager, select: &Select) -> Result<SelectOutput> {
     let mut select = select.clone();
     normalize_select(pager, &mut select)?;
     resolve_select_subqueries(&mut select, pager)?;
@@ -544,6 +566,7 @@ fn execute_select_scalar(pager: &mut Pager, select: &Select) -> Result<QueryResu
         .map(|having| resolve_aliases(having, select))
         .transpose()?;
     let columns = output_columns(&source, select)?;
+    let column_metas = output_column_metas(&source, select);
     let order_collations: Vec<Collation> = order_terms
         .iter()
         .map(|(expr, _)| scope_collation(expr, &source.tables))
@@ -658,7 +681,10 @@ fn execute_select_scalar(pager: &mut Pager, select: &Select) -> Result<QueryResu
         .take(limit.unwrap_or(usize::MAX))
         .map(|(_, row)| row)
         .collect();
-    Ok(QueryResult { columns, rows })
+    Ok(SelectOutput {
+        result: QueryResult { columns, rows },
+        columns: column_metas,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2674,24 +2700,53 @@ fn substitute_window_values(
     }
 }
 
-/// Executes uncorrelated subqueries and substitutes their results.
-fn resolve_select_subqueries(select: &mut Select, pager: &mut Pager) -> Result<()> {
-    for item in &mut select.items {
+/// Executes uncorrelated subqueries in a select-item list.
+fn resolve_select_items(items: &mut [SelectItem], pager: &mut Pager) -> Result<()> {
+    for item in items {
         if let SelectItem::Expr { expr, .. } = item {
             *expr = resolve_subqueries(expr, pager)?;
         }
     }
+    Ok(())
+}
+
+/// Executes uncorrelated subqueries in `SET` assignments.
+fn resolve_assignments(assignments: &mut [(String, Expr)], pager: &mut Pager) -> Result<()> {
+    for (_, expr) in assignments {
+        *expr = resolve_subqueries(expr, pager)?;
+    }
+    Ok(())
+}
+
+/// Executes uncorrelated subqueries and substitutes their results.
+fn resolve_select_subqueries(select: &mut Select, pager: &mut Pager) -> Result<()> {
+    // Aliases are visible in WHERE, GROUP BY, HAVING and ORDER BY, including
+    // from inside a subquery, so resolve them before running the subqueries.
+    let alias_scope = select.clone();
+    resolve_select_items(&mut select.items, pager)?;
     if let Some(filter) = &mut select.filter {
+        *filter = resolve_aliases(filter, &alias_scope)?;
         *filter = resolve_subqueries(filter, pager)?;
     }
     for group in &mut select.group_by {
+        *group = resolve_aliases(group, &alias_scope)?;
         *group = resolve_subqueries(group, pager)?;
     }
     if let Some(having) = &mut select.having {
+        *having = resolve_aliases(having, &alias_scope)?;
         *having = resolve_subqueries(having, pager)?;
     }
     for term in &mut select.order_by {
+        term.expr = resolve_aliases(&term.expr, &alias_scope)?;
         term.expr = resolve_subqueries(&term.expr, pager)?;
+    }
+    for table in &mut select.from {
+        if let Some(on) = &mut table.on {
+            *on = resolve_subqueries(on, pager)?;
+        }
+    }
+    for window in &mut select.window_defs {
+        window.spec = resolve_window_subqueries(&window.spec, pager)?;
     }
     if let Some(limit) = &mut select.limit {
         *limit = resolve_subqueries(limit, pager)?;
@@ -2709,7 +2764,8 @@ fn resolve_select_subqueries(select: &mut Select, pager: &mut Pager) -> Result<(
 pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
     Ok(match expr {
         Expr::Subquery(select) => {
-            let result = execute_select(pager, select)?;
+            let output = execute_select_with_meta(pager, select)?;
+            let result = output.result;
             if result.columns.len() > 1 {
                 return Err(Error::Unsupported("multi-column scalar subqueries"));
             }
@@ -2719,7 +2775,8 @@ pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr>
                 .next()
                 .and_then(|row| row.into_iter().next())
                 .unwrap_or(Value::Null);
-            Expr::Literal(value_to_literal(value))
+            let meta = output.columns.first().copied().unwrap_or_default();
+            Expr::Literal(subquery_literal(value, meta))
         }
         Expr::Exists { subquery, not } => {
             let exists = !execute_select(pager, subquery)?.rows.is_empty();
@@ -2732,14 +2789,16 @@ pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr>
             not,
         } => {
             let expr = resolve_subqueries(expr, pager)?;
-            let result = execute_select(pager, subquery)?;
+            let output = execute_select_with_meta(pager, subquery)?;
+            let result = output.result;
+            if result.columns.len() != 1 {
+                return Err(Error::Unsupported("multi-column IN subqueries"));
+            }
+            let meta = output.columns.first().copied().unwrap_or_default();
             let mut list = Vec::with_capacity(result.rows.len());
             for row in result.rows {
-                if row.len() != 1 {
-                    return Err(Error::Unsupported("multi-column IN subqueries"));
-                }
                 if let Some(value) = row.into_iter().next() {
-                    list.push(Expr::Literal(value_to_literal(value)));
+                    list.push(Expr::Literal(subquery_literal(value, meta)));
                 }
             }
             Expr::InList {
@@ -2863,6 +2922,41 @@ pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr>
             window: resolve_window_subqueries(window, pager)?,
         },
     })
+}
+
+/// Wraps a subquery result so it keeps the result column's affinity and
+/// collation. It is always annotated, even without metadata, so an integer
+/// result is never mistaken for an ORDER BY / GROUP BY ordinal.
+fn subquery_literal(value: Value, meta: ColumnMeta) -> Literal {
+    Literal::SubqueryValue {
+        value: Box::new(value_to_literal(value)),
+        affinity: meta
+            .affinity
+            .filter(|affinity| *affinity != Affinity::Blob)
+            .map(|affinity| affinity_name(affinity).to_owned()),
+        collation: meta
+            .collation
+            .filter(|collation| *collation != Collation::Binary)
+            .map(|collation| collation_name(collation).to_owned()),
+    }
+}
+
+fn affinity_name(affinity: Affinity) -> &'static str {
+    match affinity {
+        Affinity::Blob => "BLOB",
+        Affinity::Text => "TEXT",
+        Affinity::Numeric => "NUMERIC",
+        Affinity::Integer => "INTEGER",
+        Affinity::Real => "REAL",
+    }
+}
+
+fn collation_name(collation: Collation) -> &'static str {
+    match collation {
+        Collation::Binary => "BINARY",
+        Collation::NoCase => "NOCASE",
+        Collation::RTrim => "RTRIM",
+    }
 }
 
 /// Runs uncorrelated subqueries inside a window specification.
@@ -3008,8 +3102,14 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
                 .map(|message| resolve_aliases(message, select).map(Box::new))
                 .transpose()?,
         },
+        Expr::Subquery(subquery) => match trivial_scalar_select(subquery) {
+            // `(SELECT x)` with no FROM is just `x`, so it can be inlined and
+            // its column references resolved against the outer select. Keep
+            // the parentheses so an integer result is not read as an ordinal.
+            Some(inner) => Expr::Parenthesized(Box::new(resolve_aliases(inner, select)?)),
+            None => Expr::Subquery(subquery.clone()),
+        },
         Expr::Column { table: Some(_), .. }
-        | Expr::Subquery(_)
         | Expr::Exists { .. }
         | Expr::Window { .. }
         | Expr::TriggerValue { .. }
@@ -3017,9 +3117,42 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
     })
 }
 
+/// The expression of a `(SELECT expr)` subquery that has no FROM and nothing
+/// that would make inlining it change its meaning.
+fn trivial_scalar_select(select: &Select) -> Option<&Expr> {
+    if select.with.is_some()
+        || !select.from.is_empty()
+        || select.filter.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.window_defs.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+    {
+        return None;
+    }
+    let [SelectItem::Expr { expr, .. }] = select.items.as_slice() else {
+        return None;
+    };
+    if contains_aggregate(expr) || contains_window(expr) {
+        return None;
+    }
+    Some(expr)
+}
+
 fn execute_compound(pager: &mut Pager, compound: &Compound) -> Result<QueryResult> {
     let mut compound = compound.clone();
     normalize_compound(pager, &mut compound)?;
+    for term in &mut compound.order_by {
+        term.expr = resolve_subqueries(&term.expr, pager)?;
+    }
+    if let Some(limit) = &mut compound.limit {
+        *limit = resolve_subqueries(limit, pager)?;
+    }
+    if let Some(offset) = &mut compound.offset {
+        *offset = resolve_subqueries(offset, pager)?;
+    }
     let compound = &compound;
 
     let mut result = execute_select(pager, &compound.parts[0])?;
@@ -3175,6 +3308,34 @@ fn output_columns(source: &Source, select: &Select) -> Result<Vec<String>> {
         }
     }
     Ok(columns)
+}
+
+/// Metadata for each output column, parallel to [`output_columns`].
+fn output_column_metas(source: &Source, select: &Select) -> Vec<ColumnMeta> {
+    let scope = metadata_scope(&source.tables);
+    let context = RowContext { tables: &scope };
+    let mut metas = Vec::new();
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard => {
+                for table in &source.tables {
+                    for index in 0..table.columns.len() {
+                        if table.is_visible(index) {
+                            metas.push(ColumnMeta {
+                                affinity: table.affinities.get(index).copied(),
+                                collation: table.collations.get(index).copied(),
+                            });
+                        }
+                    }
+                }
+            }
+            SelectItem::Expr { expr, .. } => metas.push(ColumnMeta {
+                affinity: eval::expression_affinity(expr, &context),
+                collation: Some(eval::sort_collation(expr, &context)),
+            }),
+        }
+    }
+    metas
 }
 
 struct TableInfo {
@@ -4865,22 +5026,26 @@ fn sort_rows_by_keys(rows: &mut [KeyedRow], terms: &[(Expr, bool)]) {
     rows.sort_by(|(left, _), (right, _)| compare_order_keys(left, right, terms));
 }
 
-/// Collation of an expression given only table metadata.
-fn scope_collation(expr: &Expr, tables: &[SourceTable]) -> Collation {
-    let empty: Vec<Value> = Vec::new();
-    let scope: Vec<TableRow<'_>> = tables
+/// A row scope holding table metadata but no values.
+fn metadata_scope(tables: &[SourceTable]) -> Vec<TableRow<'_>> {
+    tables
         .iter()
         .map(|table| TableRow {
             name: &table.name,
             columns: &table.columns,
-            values: &empty,
+            values: &[],
             collations: &table.collations,
             affinities: &table.affinities,
             rowid: None,
             hidden: &table.hidden,
             merged: Vec::new(),
         })
-        .collect();
+        .collect()
+}
+
+/// Collation of an expression given only table metadata.
+fn scope_collation(expr: &Expr, tables: &[SourceTable]) -> Collation {
+    let scope = metadata_scope(tables);
     eval::sort_collation(expr, &RowContext { tables: &scope })
 }
 
@@ -4998,6 +5163,47 @@ fn is_aggregate_query(select: &Select, order_terms: &[(Expr, bool)]) -> bool {
             matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate_through_windows(expr))
         })
         || order_terms.iter().any(|(expr, _)| contains_aggregate(expr))
+}
+
+/// Whether an expression contains a window function.
+fn contains_window(expr: &Expr) -> bool {
+    let recurse = contains_window;
+    match expr {
+        Expr::Window { .. } => true,
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::InSubquery { expr, .. } => recurse(expr),
+        Expr::Binary { left, right, .. } => recurse(left) || recurse(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => recurse(expr) || recurse(low) || recurse(high),
+        Expr::InList { expr, list, .. } => recurse(expr) || list.iter().any(recurse),
+        Expr::Function { args, .. } => args.iter().any(recurse),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => recurse(expr) || recurse(pattern) || escape.as_deref().is_some_and(recurse),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref().is_some_and(recurse)
+                || whens
+                    .iter()
+                    .any(|(when, then)| recurse(when) || recurse(then))
+                || else_expr.as_deref().is_some_and(recurse)
+        }
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(recurse),
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => false,
+    }
 }
 
 /// Whether an expression contains an aggregate outside any window.
@@ -5964,6 +6170,9 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
         execute_delete_view(pager, delete)?;
         return Ok(empty_result());
     }
+    let mut delete = delete.clone();
+    resolve_select_items(&mut delete.returning, pager)?;
+    let delete = &delete;
     let (root, def, _) = load_table_for_write(pager, &delete.table)?;
     if def.without_rowid {
         execute_delete_without_rowid(pager, delete, root, &def)?;
@@ -6160,6 +6369,10 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
         execute_update_view(pager, update)?;
         return Ok(empty_result());
     }
+    let mut update = update.clone();
+    resolve_assignments(&mut update.assignments, pager)?;
+    resolve_select_items(&mut update.returning, pager)?;
+    let update = &update;
     let (root, def, _) = load_table_for_write(pager, &update.table)?;
     if def.without_rowid {
         execute_update_without_rowid(pager, update, root, &def)?;
@@ -7468,6 +7681,28 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
         execute_insert_view(pager, insert)?;
         return Ok(empty_result());
     }
+    let mut insert = insert.clone();
+    resolve_select_items(&mut insert.returning, pager)?;
+    for upsert in &mut insert.upserts {
+        if let UpsertAction::DoUpdate {
+            assignments,
+            filter,
+        } = &mut upsert.action
+        {
+            resolve_assignments(assignments, pager)?;
+            if let Some(filter) = filter {
+                *filter = resolve_subqueries(filter, pager)?;
+            }
+        }
+    }
+    if let InsertSource::Values(rows) = &mut insert.source {
+        for row in rows {
+            for expr in row {
+                *expr = resolve_subqueries(expr, pager)?;
+            }
+        }
+    }
+    let insert = &insert;
     let (root, def, table_name) = load_table_for_write(pager, &insert.table)?;
     if def.without_rowid {
         execute_insert_without_rowid(pager, insert, root, &def, &table_name)?;
@@ -8147,7 +8382,7 @@ mod tests {
             let Some(fast) = fast else {
                 panic!("{sql} did not take the vector path");
             };
-            let slow = execute_select_scalar(&mut pager, &select).unwrap();
+            let slow = execute_select_scalar(&mut pager, &select).unwrap().result;
             assert_eq!(fast.columns, slow.columns, "columns for {sql}");
             let mut fast_rows = fast.rows;
             let mut slow_rows = slow.rows;

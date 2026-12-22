@@ -127,21 +127,32 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
         }
         Expr::InList { expr, list, not } => {
             let value = eval(expr, context)?;
-            let collation = lhs_collation(expr, context);
-            let lhs_affinity = expression_affinity(expr, context);
+            // An empty set (from an empty subquery) is always false, even for
+            // a NULL left operand: `x IN ()` is 0 and `x NOT IN ()` is 1.
+            if list.is_empty() {
+                return Ok(Value::Integer(i64::from(*not)));
+            }
             let mut saw_null = value.is_null();
             let mut found = false;
-            if !value.is_null() {
-                for item in list {
-                    let item = apply_optional_affinity(eval(item, context)?, lhs_affinity);
-                    if item.is_null() {
-                        saw_null = true;
-                        continue;
-                    }
-                    if value.compare_with(&item, collation) == Some(Ordering::Equal) {
-                        found = true;
-                        break;
-                    }
+            for item in list {
+                let item_value = eval(item, context)?;
+                let (lhs_affinity, item_affinity) = comparison_affinities(expr, item, context);
+                // A plain list item's COLLATE is ignored by SQLite, but the
+                // collation of a subquery result column does participate.
+                let collation = explicit_collation(expr)
+                    .or_else(|| declared_collation(expr, context))
+                    .or_else(|| subquery_collation(expr))
+                    .or_else(|| subquery_collation(item))
+                    .unwrap_or_default();
+                let lhs = apply_optional_affinity(value.clone(), lhs_affinity);
+                let item_value = apply_optional_affinity(item_value, item_affinity);
+                if item_value.is_null() {
+                    saw_null = true;
+                    continue;
+                }
+                if lhs.compare_with(&item_value, collation) == Some(Ordering::Equal) {
+                    found = true;
+                    break;
                 }
             }
             let result = if found {
@@ -255,6 +266,7 @@ fn literal_value(literal: &Literal) -> Value {
         Literal::Real(value) => Value::Real(*value),
         Literal::Text(value) => Value::Text(value.clone()),
         Literal::Blob(value) => Value::Blob(value.clone()),
+        Literal::SubqueryValue { value, .. } => literal_value(value),
     }
 }
 
@@ -416,6 +428,19 @@ fn explicit_collation(expr: &Expr) -> Option<Collation> {
     }
 }
 
+/// The collation of a value produced by a subquery.
+///
+/// SQLite only lets this participate in `IN`; a plain `=` ignores it.
+fn subquery_collation(expr: &Expr) -> Option<Collation> {
+    match expr {
+        Expr::Literal(Literal::SubqueryValue { collation, .. }) => {
+            collation.as_deref().and_then(Collation::from_name)
+        }
+        Expr::Parenthesized(inner) => subquery_collation(inner),
+        _ => None,
+    }
+}
+
 /// A column's declared collation.
 fn declared_collation(expr: &Expr, context: &RowContext<'_>) -> Option<Collation> {
     if let Expr::TriggerValue { collation, .. } = expr {
@@ -488,6 +513,9 @@ pub(crate) fn expression_affinity(expr: &Expr, context: &RowContext<'_>) -> Opti
                 })
             }
         }
+        Expr::Literal(Literal::SubqueryValue { affinity, .. }) => affinity
+            .as_deref()
+            .map(|name| Affinity::of_type(Some(name))),
         Expr::Parenthesized(inner) => expression_affinity(inner, context),
         Expr::Unary {
             op: UnaryOp::Plus,

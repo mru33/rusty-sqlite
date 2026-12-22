@@ -189,6 +189,24 @@ const QUERIES: &[&str] = &[
     "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u) ORDER BY a",
     "SELECT a FROM t WHERE (SELECT count(*) FROM u) > 2 ORDER BY a",
     "SELECT (SELECT v FROM u WHERE id = 1) AS x",
+    "SELECT 1 IN (SELECT y FROM cmp), 1 IN (SELECT x FROM cmp)",
+    "SELECT '1' IN (SELECT x FROM cmp), '1' IN (SELECT y FROM cmp)",
+    "SELECT '1' = (SELECT x FROM cmp), 1 = (SELECT y FROM cmp)",
+    "SELECT 1 IN (SELECT '1'), '1' IN (SELECT 1)",
+    "SELECT NULL IN (SELECT x FROM cmp WHERE 0), NULL NOT IN (SELECT x FROM cmp WHERE 0)",
+    "SELECT 'A' IN (SELECT x FROM words), 'A' = (SELECT x FROM words LIMIT 1)",
+    "SELECT 'A' IN (SELECT x FROM words LIMIT 1), 'A' IN (SELECT x FROM words WHERE 0)",
+    "SELECT s IN (SELECT x FROM words) FROM coll ORDER BY rowid",
+    "SELECT b IN (SELECT x FROM words) FROM coll ORDER BY rowid",
+    "SELECT a FROM t ORDER BY (SELECT 2)",
+    "SELECT a FROM t GROUP BY (SELECT 1) ORDER BY a",
+    "SELECT a AS x FROM t WHERE (SELECT x) = 1",
+    "SELECT a AS x FROM t GROUP BY (SELECT x) ORDER BY a",
+    "SELECT a AS x FROM t ORDER BY (SELECT x) DESC",
+    "SELECT 5 AS x FROM t WHERE (SELECT x) = 5",
+    "SELECT t.a FROM t JOIN u ON t.a = (SELECT id FROM u WHERE id = 1) ORDER BY t.a",
+    "SELECT a, row_number() OVER w FROM t WINDOW w AS (ORDER BY (SELECT 1)) ORDER BY a",
+    "SELECT a FROM t UNION ALL SELECT id FROM u ORDER BY 1 LIMIT (SELECT 2) OFFSET (SELECT 1)",
     "SELECT 'abc' = 'ABC'",
     "SELECT 'abc' = 'ABC' COLLATE NOCASE",
     "SELECT 'abc' = 'ABC ' COLLATE NOCASE",
@@ -590,6 +608,92 @@ fn queries_match_reference_sqlite() {
         "differential mismatches:\n{}",
         failures.join("\n\n")
     );
+}
+
+/// Runs one statement read-write and renders its rows like the CLI.
+fn ours_rw(db: &Path, sql: &str) -> String {
+    let mut pager = Pager::open_rw(db).expect("failed to open the database for writing");
+    let results = executor::execute_all(&mut pager, sql).expect("statement failed");
+    results
+        .iter()
+        .flat_map(|result| &result.rows)
+        .map(|row| {
+            row.iter()
+                .map(Value::to_cli_string)
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn subquery_mutations_match_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let reference = setup("subquery_mutations_ref");
+    let ours_db = setup("subquery_mutations_ours");
+    let seed = "CREATE TABLE t(a INTEGER, b TEXT);\
+         INSERT INTO t VALUES (1,'x'),(2,'y'),(3,'z');\
+         CREATE TABLE u(n INTEGER);\
+         INSERT INTO u VALUES (2);\
+         CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT);\
+         INSERT INTO p VALUES (1,'a');";
+    for db in [&reference, &ours_db] {
+        sqlite3(db, seed);
+    }
+
+    let script = [
+        "UPDATE t SET b = (SELECT 'q') WHERE a = (SELECT n FROM u)",
+        "SELECT * FROM t ORDER BY a",
+        "UPDATE t SET b = (SELECT b FROM t WHERE a = 1) WHERE a = 2",
+        "SELECT * FROM t ORDER BY a",
+        "UPDATE t SET b = 'r' WHERE a = 3 RETURNING a, (SELECT 'k')",
+        "INSERT INTO p VALUES (1,'b') ON CONFLICT(id) DO UPDATE SET v = (SELECT 'up') WHERE (SELECT 1) = 1",
+        "SELECT * FROM p ORDER BY id",
+        "INSERT INTO p VALUES (2, (SELECT 'v')) RETURNING id, v",
+        "SELECT * FROM p ORDER BY id",
+    ];
+
+    let mut failures = Vec::new();
+    for statement in script {
+        let expected = sqlite3(&reference, statement);
+        let actual = ours_rw(&ours_db, statement);
+        if actual.trim_end() != expected.trim_end() {
+            failures.push(format!(
+                "statement: {statement}\n  ours:     {actual:?}\n  sqlite:   {expected:?}"
+            ));
+        }
+    }
+
+    let _ = fs::remove_dir_all(reference.parent().unwrap());
+    let _ = fs::remove_dir_all(ours_db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "subquery mutation mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn multi_column_in_subquery_is_rejected_without_rows() {
+    let db = setup("multi_column_in");
+    {
+        let mut pager =
+            Pager::open_or_create(&db).expect("failed to open the database for writing");
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 2)",
+        )
+        .expect("setup failed");
+        assert!(
+            executor::execute(&mut pager, "SELECT 1 IN (SELECT a, b FROM t WHERE 0)").is_err(),
+            "a multi-column IN subquery must be rejected even when it returns no rows"
+        );
+    }
+    let _ = fs::remove_dir_all(db.parent().unwrap());
 }
 
 #[test]

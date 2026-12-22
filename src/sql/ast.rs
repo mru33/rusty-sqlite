@@ -15,6 +15,20 @@ pub enum Literal {
     Text(String),
     /// Blob literal.
     Blob(Vec<u8>),
+    /// A value computed by an uncorrelated subquery.
+    ///
+    /// It evaluates exactly like the wrapped literal, but remembers the
+    /// subquery result column's affinity and collation so comparisons against
+    /// it follow SQLite's rules. The affinity is stored as a declared type
+    /// name (for example `"INTEGER"`) to keep the AST independent of storage.
+    SubqueryValue {
+        /// The computed value.
+        value: Box<Self>,
+        /// Affinity of the subquery's result column, as a type name.
+        affinity: Option<String>,
+        /// Collation of the subquery's result column.
+        collation: Option<String>,
+    },
 }
 
 /// Prefix operators.
@@ -536,6 +550,7 @@ impl fmt::Display for Literal {
                 }
                 write!(f, "'")
             }
+            Self::SubqueryValue { value, .. } => write!(f, "{value}"),
         }
     }
 }
