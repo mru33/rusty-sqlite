@@ -111,6 +111,9 @@ impl KeyInfo {
 
     /// Whether `cell` starts with the values of `prefix`, ignoring any
     /// suffix (rowid or primary key columns).
+    ///
+    /// This is SQL equality, not grouping equality: a NULL in either side
+    /// never matches (which is what UNIQUE checks want).
     #[must_use]
     pub fn matches_prefix(&self, prefix: &[Value], cell: &[Value]) -> bool {
         prefix.iter().enumerate().all(|(index, value)| {
@@ -222,6 +225,31 @@ mod tests {
         assert_eq!(
             key.compare_prefix(&[text("ab")], &[text("AB"), Value::Integer(7)]),
             Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn null_and_nan_never_match_a_prefix() {
+        let key = KeyInfo::empty();
+        assert!(!key.matches_prefix(&[Value::Null], &[Value::Null]));
+        assert!(!key.matches_prefix(&[Value::Real(f64::NAN)], &[Value::Real(f64::NAN)]));
+        // Grouping/sorting still treats NULL and NaN as equal to each other.
+        assert_eq!(
+            Value::Null.sort_cmp_with(&Value::Real(f64::NAN), Collation::Binary),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn a_shorter_probe_sorts_first_even_with_descending_fields() {
+        let key = KeyInfo::new(vec![KeyField::new(Collation::Binary, true)]);
+        // The length tie-break is not reversed.
+        assert_eq!(
+            key.compare_values(
+                &[Value::Integer(1)],
+                &[Value::Integer(1), Value::Integer(2)]
+            ),
+            Ordering::Less
         );
     }
 
