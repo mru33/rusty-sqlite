@@ -6,8 +6,8 @@ use crate::{
         ast::{
             AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable, Delete,
             DropIndex, DropTable, Expr, IndexOrigin, IndexedColumn, Insert, InsertSource, JoinKind,
-            Literal, OrderTerm, Select, SelectItem, Statement, TableDef, TableRef, TableSource,
-            UnaryOp, Update,
+            Literal, OrderTerm, Pragma, PragmaValue, Select, SelectItem, Statement, TableDef,
+            TableRef, TableSource, UnaryOp, Update,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -205,6 +205,8 @@ impl<'a> Parser<'a> {
         } else if self.eat_keyword(Keyword::Release) {
             self.eat_keyword(Keyword::Savepoint);
             Statement::Release(self.ident()?)
+        } else if self.eat_keyword(Keyword::Pragma) {
+            Statement::Pragma(self.parse_pragma()?)
         } else {
             return self.syntax(format!("expected a statement, found {:?}", self.peek()));
         };
@@ -534,6 +536,51 @@ impl<'a> Parser<'a> {
             name = self.ident()?;
         }
         Ok(DropIndex { name, if_exists })
+    }
+
+    fn parse_pragma(&mut self) -> Result<Pragma> {
+        let mut name = self.pragma_name()?;
+        if self.eat_punct(Punct::Dot) {
+            name = self.pragma_name()?;
+        }
+        let value = if self.eat_punct(Punct::Eq) {
+            Some(self.parse_pragma_value()?)
+        } else if self.eat_punct(Punct::LParen) {
+            let value = self.parse_pragma_value()?;
+            self.expect_punct(Punct::RParen)?;
+            Some(value)
+        } else {
+            None
+        };
+        Ok(Pragma { name, value })
+    }
+
+    fn pragma_name(&mut self) -> Result<String> {
+        match self.advance() {
+            TokenKind::Ident(name) => Ok(name),
+            TokenKind::Keyword(keyword) => Ok(format!("{keyword:?}").to_ascii_lowercase()),
+            other => self.syntax(format!("expected a pragma name, found {other:?}")),
+        }
+    }
+
+    fn parse_pragma_value(&mut self) -> Result<PragmaValue> {
+        let negative = self.eat_punct(Punct::Minus);
+        if !negative {
+            self.eat_punct(Punct::Plus);
+        }
+        match self.advance() {
+            TokenKind::Integer(value) => Ok(PragmaValue::Integer(if negative {
+                value.wrapping_neg()
+            } else {
+                value
+            })),
+            TokenKind::Real(value) => Ok(PragmaValue::Real(if negative { -value } else { value })),
+            TokenKind::String(text) => Ok(PragmaValue::Text(text)),
+            TokenKind::Blob(bytes) => Ok(PragmaValue::Blob(bytes)),
+            TokenKind::Ident(name) => Ok(PragmaValue::Name(name)),
+            TokenKind::Keyword(keyword) => Ok(PragmaValue::Name(pragma_keyword(keyword)?)),
+            other => self.syntax(format!("unexpected pragma value: {other:?}")),
+        }
     }
 
     fn parse_drop_table(&mut self) -> Result<DropTable> {
@@ -1449,6 +1496,23 @@ fn parse_check(tokens: &[TokenKind]) -> Option<Expr> {
         return None;
     }
     expression_from_tokens(collected)
+}
+
+/// SQL text of a keyword used as a pragma value.
+fn pragma_keyword(keyword: Keyword) -> Result<String> {
+    Ok(match keyword {
+        Keyword::On => "on",
+        Keyword::True => "true",
+        Keyword::False => "false",
+        Keyword::Delete => "delete",
+        other => {
+            return Err(Error::Syntax {
+                message: format!("unexpected pragma value: {other:?}"),
+                offset: 0,
+            });
+        }
+    }
+    .to_owned())
 }
 
 /// SQL text of a token, used to rebuild declared type names.

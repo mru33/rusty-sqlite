@@ -1,0 +1,554 @@
+//! Implementation of `PRAGMA` statements.
+
+use crate::{
+    error::{Error, Result},
+    sql::{
+        ast::{Expr, IndexOrigin, Pragma},
+        parser,
+    },
+    storage::{
+        btree::IndexCursor,
+        pager::{Pager, TextEncoding},
+        record::{Collation, Value},
+        schema, table,
+    },
+};
+
+use super::executor::QueryResult;
+
+fn result(columns: &[&str], rows: Vec<Vec<Value>>) -> QueryResult {
+    QueryResult {
+        columns: columns.iter().map(|column| (*column).to_owned()).collect(),
+        rows,
+    }
+}
+
+fn empty() -> QueryResult {
+    QueryResult {
+        columns: Vec::new(),
+        rows: Vec::new(),
+    }
+}
+
+fn collation_name(collation: Collation) -> &'static str {
+    match collation {
+        Collation::Binary => "BINARY",
+        Collation::NoCase => "NOCASE",
+        Collation::RTrim => "RTRIM",
+    }
+}
+
+/// Runs a `PRAGMA` statement. Unknown pragmas return no rows, like SQLite.
+pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    match pragma.name.to_ascii_lowercase().as_str() {
+        "table_info" => table_info(pager, pragma, false),
+        "table_xinfo" => table_info(pager, pragma, true),
+        "index_list" => index_list(pager, pragma),
+        "index_info" => index_info(pager, pragma, false),
+        "index_xinfo" => index_info(pager, pragma, true),
+        "user_version" => integer_pragma(
+            pager,
+            pragma,
+            "user_version",
+            |pager| pager.header().user_version,
+            Some(Pager::set_user_version),
+        ),
+        "application_id" => integer_pragma(
+            pager,
+            pragma,
+            "application_id",
+            |pager| pager.header().application_id,
+            Some(Pager::set_application_id),
+        ),
+        "schema_version" => integer_pragma(
+            pager,
+            pragma,
+            "schema_version",
+            |pager| pager.header().schema_cookie,
+            None,
+        ),
+        "page_size" => integer_pragma(
+            pager,
+            pragma,
+            "page_size",
+            |pager| pager.header().page_size,
+            None,
+        ),
+        "page_count" => integer_pragma(pager, pragma, "page_count", Pager::db_size_pages, None),
+        "freelist_count" => integer_pragma(
+            pager,
+            pragma,
+            "freelist_count",
+            |pager| pager.header().freelist_pages,
+            None,
+        ),
+        "encoding" => Ok(encoding(pager, pragma)),
+        "journal_mode" => journal_mode(pragma),
+        "synchronous" => Ok(match &pragma.value {
+            None => result(&["synchronous"], vec![vec![Value::Integer(2)]]),
+            Some(_) => empty(),
+        }),
+        "foreign_keys" => foreign_keys(pragma),
+        "cache_size" => Ok(match &pragma.value {
+            None => {
+                let size = pager.header().default_cache_size;
+                let size = if size == 0 {
+                    -2000
+                } else {
+                    i64::from(size as i32)
+                };
+                result(&["cache_size"], vec![vec![Value::Integer(size)]])
+            }
+            Some(_) => empty(),
+        }),
+        "database_list" => Ok(database_list(pager)),
+        "compile_options" => Ok(compile_options()),
+        "integrity_check" => integrity_check(pager, pragma, "integrity_check"),
+        "quick_check" => integrity_check(pager, pragma, "quick_check"),
+        _ => Ok(empty()),
+    }
+}
+
+fn integer_pragma(
+    pager: &mut Pager,
+    pragma: &Pragma,
+    column: &str,
+    read: impl Fn(&Pager) -> u32,
+    write: Option<fn(&mut Pager, u32) -> Result<()>>,
+) -> Result<QueryResult> {
+    match (&pragma.value, write) {
+        (None, _) => Ok(result(
+            &[column],
+            vec![vec![Value::Integer(i64::from(read(pager) as i32))]],
+        )),
+        (Some(value), Some(write)) => {
+            write(pager, u32::try_from(value.integer()?).unwrap_or(0))?;
+            Ok(empty())
+        }
+        (Some(_), None) => Ok(empty()),
+    }
+}
+
+fn encoding(pager: &Pager, pragma: &Pragma) -> QueryResult {
+    if pragma.value.is_some() {
+        // The encoding can only change on an empty database.
+        return empty();
+    }
+    let name = match pager.header().text_encoding {
+        TextEncoding::Utf8 => "UTF-8",
+        TextEncoding::Utf16Le => "UTF-16le",
+        TextEncoding::Utf16Be => "UTF-16be",
+    };
+    result(&["encoding"], vec![vec![Value::Text(name.to_owned())]])
+}
+
+fn journal_mode(pragma: &Pragma) -> Result<QueryResult> {
+    let mode = match &pragma.value {
+        None => "delete".to_owned(),
+        Some(value) => {
+            let mode = value.text().to_ascii_lowercase();
+            match mode.as_str() {
+                "wal" => return Err(Error::Unsupported("WAL journal mode")),
+                "delete" | "truncate" | "persist" | "memory" | "off" => mode,
+                other => return Err(Error::Message(format!("unknown journal mode: {other}"))),
+            }
+        }
+    };
+    Ok(result(&["journal_mode"], vec![vec![Value::Text(mode)]]))
+}
+
+fn foreign_keys(pragma: &Pragma) -> Result<QueryResult> {
+    if let Some(value) = &pragma.value {
+        let enabled = matches!(
+            value.text().to_ascii_lowercase().as_str(),
+            "on" | "1" | "true"
+        );
+        if enabled {
+            return Err(Error::Unsupported("foreign key enforcement"));
+        }
+    }
+    if pragma.value.is_some() {
+        Ok(empty())
+    } else {
+        Ok(result(&["foreign_keys"], vec![vec![Value::Integer(0)]]))
+    }
+}
+
+fn database_list(pager: &Pager) -> QueryResult {
+    let path = pager.path().map_or_else(String::new, |path| {
+        std::fs::canonicalize(path).map_or_else(
+            |_| path.display().to_string(),
+            |path| path.display().to_string(),
+        )
+    });
+    result(
+        &["seq", "name", "file"],
+        vec![vec![
+            Value::Integer(0),
+            Value::Text("main".to_owned()),
+            Value::Text(path),
+        ]],
+    )
+}
+
+fn compile_options() -> QueryResult {
+    let options = [
+        "DEFAULT_CACHE_SIZE=-2000",
+        "DEFAULT_PAGE_SIZE=4096",
+        "DEFAULT_SYNCHRONOUS=2",
+        "RUSTY_SQLITE",
+    ];
+    result(
+        &["compile_options"],
+        options
+            .iter()
+            .map(|option| vec![Value::Text((*option).to_owned())])
+            .collect(),
+    )
+}
+
+/// Renders a default expression the way `table_info` shows it.
+fn default_text(expr: &Expr) -> String {
+    match expr {
+        Expr::Parenthesized(inner) => inner.to_string(),
+        other => other.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<QueryResult> {
+    let mut columns = vec!["cid", "name", "type", "notnull", "dflt_value", "pk"];
+    if extended {
+        columns.push("hidden");
+    }
+    let Some(argument) = &pragma.value else {
+        return Ok(result(&columns, Vec::new()));
+    };
+    let name = argument.text();
+
+    if name.eq_ignore_ascii_case("sqlite_schema") || name.eq_ignore_ascii_case("sqlite_master") {
+        let rows = ["type", "name", "tbl_name", "rootpage", "sql"]
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let mut row = vec![
+                    Value::Integer(index as i64),
+                    Value::Text((*column).to_owned()),
+                    Value::Text("TEXT".to_owned()),
+                    Value::Integer(0),
+                    Value::Null,
+                    Value::Integer(0),
+                ];
+                if extended {
+                    row.push(Value::Integer(0));
+                }
+                row
+            })
+            .collect();
+        return Ok(result(&columns, rows));
+    }
+
+    let entries = schema::load(pager)?;
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&name))
+    else {
+        return Ok(result(&columns, Vec::new()));
+    };
+    let Some(sql) = entry.sql.as_deref() else {
+        return Ok(result(&columns, Vec::new()));
+    };
+    let def = parser::parse_table_def(sql)?;
+
+    // 1-based primary key positions, like SQLite.
+    let mut pk = vec![0i64; def.columns.len()];
+    if let Some(index) = def.columns.iter().position(|column| column.rowid_alias) {
+        pk[index] = 1;
+    } else if let Some(auto) = def
+        .auto_indexes
+        .iter()
+        .find(|auto| auto.origin == IndexOrigin::PrimaryKey)
+    {
+        for (position, indexed) in auto.columns.iter().enumerate() {
+            if let Some(slot) = pk.get_mut(indexed.column) {
+                *slot = (position + 1) as i64;
+            }
+        }
+    }
+
+    let mut rows = Vec::with_capacity(def.columns.len());
+    for (index, column) in def.columns.iter().enumerate() {
+        let mut row = vec![
+            Value::Integer(index as i64),
+            Value::Text(column.name.clone()),
+            Value::Text(column.type_name.clone().unwrap_or_default()),
+            Value::Integer(i64::from(def.not_null.contains(&index))),
+            def.defaults
+                .iter()
+                .find(|(column, _)| *column == index)
+                .map_or(Value::Null, |(_, expr)| Value::Text(default_text(expr))),
+            Value::Integer(pk[index]),
+        ];
+        if extended {
+            row.push(Value::Integer(0));
+        }
+        rows.push(row);
+    }
+    Ok(result(&columns, rows))
+}
+
+fn index_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    let columns = ["seq", "name", "unique", "origin", "partial"];
+    let Some(argument) = &pragma.value else {
+        return Ok(result(&columns, Vec::new()));
+    };
+    let table_name = argument.text();
+    let entries = schema::load(pager)?;
+    let def = entries
+        .iter()
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&table_name))
+        .and_then(|entry| entry.sql.as_deref())
+        .map(parser::parse_table_def)
+        .transpose()?;
+
+    let mut rows = Vec::new();
+    // Newest index first, like SQLite.
+    for entry in entries
+        .iter()
+        .rev()
+        .filter(|entry| entry.kind == "index" && entry.table_name.eq_ignore_ascii_case(&table_name))
+    {
+        let unique = match entry.sql.as_deref() {
+            Some(sql) => parser::parse_index_def(sql).is_ok_and(|index| index.unique),
+            None => true,
+        };
+        let origin = if entry.sql.is_some() {
+            "c"
+        } else {
+            let suffix: usize = entry
+                .name
+                .rsplit('_')
+                .next()
+                .and_then(|number| number.parse().ok())
+                .unwrap_or(0);
+            match def
+                .as_ref()
+                .and_then(|def| def.auto_indexes.get(suffix.wrapping_sub(1)))
+            {
+                Some(auto) if auto.origin == IndexOrigin::PrimaryKey => "pk",
+                _ => "u",
+            }
+        };
+        let seq = rows.len() as i64;
+        rows.push(vec![
+            Value::Integer(seq),
+            Value::Text(entry.name.clone()),
+            Value::Integer(i64::from(unique)),
+            Value::Text(origin.to_owned()),
+            Value::Integer(0),
+        ]);
+    }
+    Ok(result(&columns, rows))
+}
+
+struct IndexKey {
+    column: Option<usize>,
+    collation: Collation,
+    descending: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<QueryResult> {
+    let columns: &[&str] = if extended {
+        &["seqno", "cid", "name", "desc", "coll", "key"]
+    } else {
+        &["seqno", "cid", "name"]
+    };
+    let Some(argument) = &pragma.value else {
+        return Ok(result(columns, Vec::new()));
+    };
+    let index_name = argument.text();
+
+    let entries = schema::load(pager)?;
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.kind == "index" && entry.name.eq_ignore_ascii_case(&index_name))
+    else {
+        return Ok(result(columns, Vec::new()));
+    };
+    let def = entries
+        .iter()
+        .find(|table| table.kind == "table" && table.name.eq_ignore_ascii_case(&entry.table_name))
+        .and_then(|table| table.sql.as_deref())
+        .map(parser::parse_table_def)
+        .transpose()?;
+
+    let keys: Vec<IndexKey> = if let Some(sql) = entry.sql.as_deref() {
+        parser::parse_index_def(sql)?
+            .columns
+            .iter()
+            .map(|name| {
+                let column = def.as_ref().and_then(|def| {
+                    def.columns
+                        .iter()
+                        .position(|candidate| candidate.name.eq_ignore_ascii_case(name))
+                });
+                let collation = def
+                    .as_ref()
+                    .zip(column)
+                    .and_then(|(def, index)| {
+                        def.columns
+                            .get(index)?
+                            .collation
+                            .as_deref()
+                            .and_then(Collation::from_name)
+                    })
+                    .unwrap_or_default();
+                IndexKey {
+                    column,
+                    collation,
+                    descending: false,
+                }
+            })
+            .collect()
+    } else if let Some(def) = &def {
+        let suffix: usize = entry
+            .name
+            .rsplit('_')
+            .next()
+            .and_then(|number| number.parse().ok())
+            .unwrap_or(0);
+        def.auto_indexes
+            .get(suffix.wrapping_sub(1))
+            .map(|auto| {
+                auto.columns
+                    .iter()
+                    .map(|indexed| IndexKey {
+                        column: Some(indexed.column),
+                        collation: indexed
+                            .collation
+                            .as_deref()
+                            .and_then(Collation::from_name)
+                            .unwrap_or_default(),
+                        descending: indexed.descending,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut rows = Vec::with_capacity(keys.len() + usize::from(extended));
+    for (seqno, key) in keys.iter().enumerate() {
+        let name = key
+            .column
+            .and_then(|index| def.as_ref()?.columns.get(index))
+            .map_or(Value::Null, |column| Value::Text(column.name.clone()));
+        let mut row = vec![
+            Value::Integer(seqno as i64),
+            Value::Integer(key.column.map_or(-1, |index| index as i64)),
+            name,
+        ];
+        if extended {
+            row.push(Value::Integer(i64::from(key.descending)));
+            row.push(Value::Text(collation_name(key.collation).to_owned()));
+            row.push(Value::Integer(1));
+        }
+        rows.push(row);
+    }
+    if extended {
+        // The rowid column SQLite appends to index keys.
+        rows.push(vec![
+            Value::Integer(keys.len() as i64),
+            Value::Integer(-1),
+            Value::Null,
+            Value::Integer(0),
+            Value::Text("BINARY".to_owned()),
+            Value::Integer(0),
+        ]);
+    }
+    Ok(result(columns, rows))
+}
+
+fn integrity_check(pager: &mut Pager, _pragma: &Pragma, column: &str) -> Result<QueryResult> {
+    let mut problems = Vec::new();
+
+    if let Some(path) = pager.path()
+        && let Ok(metadata) = std::fs::metadata(path)
+    {
+        let page_size = u64::from(pager.header().page_size);
+        let file_pages = metadata.len() / page_size;
+        if file_pages < u64::from(pager.db_size_pages()) {
+            problems.push("database file is shorter than the header says".to_owned());
+        }
+    }
+
+    let entries = schema::load(pager)?;
+    for entry in &entries {
+        if entry.root_page == 0 {
+            continue;
+        }
+        let check = if entry.kind == "index" {
+            check_index(pager, entry.root_page)
+        } else {
+            table::scan(pager, entry.root_page).map(|_| ())
+        };
+        if let Err(err) = check {
+            problems.push(format!("{} {}: {err}", entry.kind, entry.name));
+        }
+    }
+
+    if let Err(err) = check_freelist(pager) {
+        problems.push(err.to_string());
+    }
+
+    if problems.is_empty() {
+        Ok(result(&[column], vec![vec![Value::Text("ok".to_owned())]]))
+    } else {
+        Ok(result(
+            &[column],
+            problems
+                .into_iter()
+                .map(|problem| vec![Value::Text(problem)])
+                .collect(),
+        ))
+    }
+}
+
+fn check_index(pager: &mut Pager, root: u32) -> Result<()> {
+    let mut cursor = IndexCursor::seek(pager, root, &[])?;
+    while let Some(entry) = cursor.next_row() {
+        let payload = entry?;
+        crate::storage::record::parse(&payload)?;
+    }
+    Ok(())
+}
+
+fn check_freelist(pager: &mut Pager) -> Result<()> {
+    let mut trunk = pager.header().freelist_trunk;
+    let mut seen = 0u32;
+    let mut visited = std::collections::HashSet::new();
+    while trunk != 0 {
+        if !visited.insert(trunk) {
+            return Err(Error::Message("cycle in the freelist".to_owned()));
+        }
+        if trunk > pager.db_size_pages() {
+            return Err(Error::Message("freelist page out of range".to_owned()));
+        }
+        seen += 1;
+        let page = pager.read_page(trunk)?;
+        let next = u32::from_be_bytes([page[0], page[1], page[2], page[3]]);
+        let count = u32::from_be_bytes([page[4], page[5], page[6], page[7]]);
+        seen = seen.saturating_add(count);
+        trunk = next;
+    }
+    if seen != pager.header().freelist_pages {
+        return Err(Error::Message(format!(
+            "freelist count mismatch: {} != {}",
+            seen,
+            pager.header().freelist_pages
+        )));
+    }
+    Ok(())
+}

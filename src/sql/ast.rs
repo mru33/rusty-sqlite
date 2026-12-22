@@ -535,6 +535,58 @@ pub struct DropIndex {
     pub if_exists: bool,
 }
 
+/// A value in a PRAGMA statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PragmaValue {
+    /// A bare name, like `WAL` or `ON`.
+    Name(String),
+    /// A string literal.
+    Text(String),
+    /// An integer.
+    Integer(i64),
+    /// A real number.
+    Real(f64),
+    /// A blob literal.
+    Blob(Vec<u8>),
+}
+
+impl PragmaValue {
+    /// The value as text, as SQLite renders pragma arguments.
+    #[must_use]
+    pub fn text(&self) -> String {
+        match self {
+            Self::Name(name) => name.clone(),
+            Self::Text(text) => text.clone(),
+            Self::Integer(value) => value.to_string(),
+            Self::Real(value) => value.to_string(),
+            Self::Blob(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        }
+    }
+
+    /// The value as an integer.
+    pub fn integer(&self) -> crate::error::Result<i64> {
+        match self {
+            Self::Integer(value) => Ok(*value),
+            Self::Real(value) => Ok(*value as i64),
+            Self::Name(name) | Self::Text(name) => name
+                .parse()
+                .map_err(|_| crate::error::Error::Message(format!("invalid pragma value: {name}"))),
+            Self::Blob(_) => Err(crate::error::Error::Message(
+                "invalid pragma value: blob".to_owned(),
+            )),
+        }
+    }
+}
+
+/// A `PRAGMA name[(value)]` or `PRAGMA name = value` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pragma {
+    /// Pragma name, as written.
+    pub name: String,
+    /// Optional argument or new value.
+    pub value: Option<PragmaValue>,
+}
+
 /// A parsed statement.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
@@ -569,6 +621,8 @@ pub enum Statement {
     Release(String),
     /// `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`
     RollbackTo(String),
+    /// A `PRAGMA` statement.
+    Pragma(Pragma),
 }
 
 /// A column declaration from `CREATE TABLE`.

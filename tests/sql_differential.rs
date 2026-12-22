@@ -283,6 +283,24 @@ const QUERIES: &[&str] = &[
     "SELECT substr('abcdef', 3, -1), substr('abcdef', 2, -10)",
     "SELECT max(NULL, 1), min(1, NULL)",
     "SELECT 1 LIMIT 5.0",
+    "PRAGMA user_version",
+    "PRAGMA application_id",
+    "PRAGMA page_size",
+    "PRAGMA page_count",
+    "PRAGMA freelist_count",
+    "PRAGMA encoding",
+    "PRAGMA journal_mode",
+    "PRAGMA synchronous",
+    "PRAGMA foreign_keys",
+    "PRAGMA cache_size",
+    "PRAGMA table_info(t)",
+    "PRAGMA table_xinfo(t)",
+    "PRAGMA table_info(u)",
+    "PRAGMA table_info(words)",
+    "PRAGMA table_info(nope)",
+    "PRAGMA index_list(t)",
+    "PRAGMA integrity_check",
+    "PRAGMA quick_check",
 ];
 
 #[test]
@@ -361,6 +379,9 @@ fn indexed_queries_match_reference_sqlite() {
         "SELECT * FROM t WHERE b = 'name 10' ORDER BY a",
         "SELECT * FROM t WHERE a IN (1, 2) ORDER BY a",
         "SELECT * FROM t WHERE a > 295 ORDER BY a",
+        "PRAGMA index_list(t)",
+        "PRAGMA index_info(i_a)",
+        "PRAGMA index_xinfo(i_b)",
     ];
 
     let mut failures = Vec::new();

@@ -38,5 +38,7 @@ Run the self-contained subset with:
 
 The corpus is 1+ GB and many scripts need a database built by the mirror's
 own tooling, so the corpus run is a lenient report by default.  Set
-SLT_CORPUS_STRICT=1 if you want failures to fail the test.
+SLT_CORPUS_STRICT=1 if you want failures to fail the test, and
+SLT_CORPUS_FILTER=<substring> to run only matching files.  Some scripts can
+be very slow on unsupported queries, so consider wrapping the run in timeout.
 EOF

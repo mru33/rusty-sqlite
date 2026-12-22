@@ -26,6 +26,7 @@ use crate::{
 };
 
 use super::eval::{self, RowContext, TableRow};
+use super::pragma;
 
 /// The result of a query.
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +174,7 @@ fn execute_statement(pager: &mut Pager, statement: &Statement) -> Result<QueryRe
                 rows: Vec::new(),
             })
         }
+        Statement::Pragma(pragma) => pragma::execute(pager, pragma),
     }
 }
 

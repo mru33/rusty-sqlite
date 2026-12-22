@@ -8,10 +8,18 @@
 //!
 //! The official corpus (see `scripts/fetch-slt.sh`) lives under
 //! `tests/slt/corpus/` and is *not* discovered by the default glob.  Set
-//! `SLT_CORPUS=1` to run it as a lenient report, and `SLT_CORPUS_STRICT=1` to
-//! make failures fatal.  Most corpus scripts are not self-contained: they
-//! assume a database created by the mirror's own tooling, so honest failures
-//! there are expected.
+//! `SLT_CORPUS=1` to run it as a lenient report, `SLT_CORPUS_STRICT=1` to make
+//! failures fatal, and `SLT_CORPUS_FILTER=<substring>` to run a subset.  Most
+//! corpus scripts are not self-contained: they assume a database created by
+//! the mirror's own tooling, so honest failures there are expected.  A few
+//! scripts also drive queries the engine handles poorly and can run for a very
+//! long time; wrap the run in `timeout` when trying the whole corpus.
+//!
+//! Expected results are accepted in either common shape: one space-joined line
+//! per row (used by the hand-written scripts here) or one value per line (used
+//! by the official corpus).  Values render as `NULL`, decimal integers,
+//! `%.3f` reals and text as-is; unlike the original sqllogictest, empty and
+//! unprintable text are not rewritten to `(empty)`/`@`.
 //!
 //! [SQLLogicTest]: https://www.sqlite.org/sqllogictest/
 
