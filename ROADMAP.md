@@ -34,22 +34,24 @@ Nothing queued here: see the sections below.
 - **Foreign keys.** Parse and store REFERENCES clauses; enforce when
   `PRAGMA foreign_keys=ON`; end-of-statement checks, deferred checks at
   COMMIT, ON DELETE/UPDATE actions; never create the implicit child index.
-- **Date/time functions.** `date/time/datetime/julianday/unixepoch/strftime`
-  with modifiers, Julian-day milliseconds, Hinnant's civil-date
-  algorithms (no chrono).
 - **WAL follow-ups.** `-shm` coordination is refused; WAL writing is
-  single-process; `PRAGMA wal_checkpoint` is not wired up.
+  single-process.
 
 ## Known correctness gaps (see COMPAT.md for the full list)
 
 - Triggers that delete or move the row being processed by an outer
   UPDATE/DELETE can leave the loop working from a stale snapshot.
-- OLD/NEW substitution loses the column collation.
-- Index keys that overflow compare by their local prefix in the b-tree
-  writer, and deleting an entry that lives in an index interior cell is
-  not supported.
-- Collations are not applied to GROUP BY, DISTINCT, compound operators
-  or index ordering.
+- OLD/NEW substitution loses the column collation, and FROM aliases named
+  new/old do not shadow the pseudo-tables.
+- WITHOUT ROWID: DML on tables whose primary key is DESC or uses a
+  non-BINARY collation is refused; UPDATE rebuilds from the final state, so
+  it can accept updates SQLite rejects; repeated PK columns are numbered
+  wrongly in `table_info`.
+- UNIQUE/PK: a deferred integer PK autoindex is not deduped with a matching
+  UNIQUE constraint; `OR REPLACE`/`OR IGNORE`/UPSERT are not implemented.
+- Collations are not applied to GROUP BY, DISTINCT, compound operators or
+  executor-level index ordering (KeyInfo is threaded through the b-tree;
+  the executor does not build it yet).
 - Real output can differ from SQLite in the last digit for values that
   need all 17 significant digits.
 
