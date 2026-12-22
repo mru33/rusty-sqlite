@@ -460,7 +460,7 @@ fn index_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             ));
         }
     }
-    automatic.sort_by(|left, right| right.0.cmp(&left.0));
+    automatic.sort_by_key(|entry| std::cmp::Reverse(entry.0));
 
     let mut rows: Vec<Vec<Value>> = Vec::new();
     for mut row in explicit

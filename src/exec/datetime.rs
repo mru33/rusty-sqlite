@@ -547,7 +547,8 @@ fn value_as_text(v: &Value) -> Option<String> {
             None => s.clone(),
         }),
         Value::Integer(i) => Some(i.to_string()),
-        Value::Real(r) => Some(format!("{r}")),
+        // SQLite renders reals with the shell's %!.17g conversion.
+        Value::Real(_) => Some(v.to_cli_string()),
         Value::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
     }
 }
@@ -1714,6 +1715,16 @@ mod tests {
             "strftime",
             &[s("%f"), s("2000-01-01 00:00:12.0625")],
             Some("12.063"),
+        );
+    }
+
+    #[test]
+    fn real_arguments_render_like_sqlite() {
+        // sqlite3_value_text on a REAL uses the shell's float formatting.
+        assert_text(
+            "strftime",
+            &[Value::Real(24.0), s("2024-01-01")],
+            Some("24.0"),
         );
     }
 
