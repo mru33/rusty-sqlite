@@ -110,9 +110,7 @@ impl Filter {
     #[must_use]
     pub fn compile(expr: &Expr, layout: &ColumnLayout) -> Self {
         let table = layout.table_row(&[]);
-        let context = RowContext {
-            tables: std::slice::from_ref(&table),
-        };
+        let context = RowContext::new(std::slice::from_ref(&table));
         Self {
             predicate: compile(expr, &context),
         }
@@ -328,9 +326,7 @@ impl Predicate {
                 for &row in rows {
                     let values = batch_row_values(batch, row);
                     let table = layout.table_row(&values);
-                    let context = RowContext {
-                        tables: std::slice::from_ref(&table),
-                    };
+                    let context = RowContext::new(std::slice::from_ref(&table));
                     let value = eval::eval(expr, &context)?;
                     out[row] = Truth::from_value(&value);
                 }
@@ -571,6 +567,7 @@ fn is_constant(expr: &Expr) -> bool {
                 && else_expr.as_deref().is_none_or(is_constant)
         }
         Expr::Column { .. }
+        | Expr::Row(_)
         | Expr::Subquery(_)
         | Expr::Exists { .. }
         | Expr::InSubquery { .. }
@@ -687,9 +684,7 @@ mod tests {
     fn eval_truth(expr: &Expr, batch: &Batch, layout: &ColumnLayout, row: usize) -> Truth {
         let values = batch_row_values(batch, row);
         let table = layout.table_row(&values);
-        let context = RowContext {
-            tables: std::slice::from_ref(&table),
-        };
+        let context = RowContext::new(std::slice::from_ref(&table));
         Truth::from_value(&eval::eval(expr, &context).unwrap())
     }
 

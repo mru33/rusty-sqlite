@@ -54,7 +54,7 @@ pub fn execute(pager: &mut Pager, vacuum: &Vacuum) -> Result<()> {
     }
 
     let into = match &vacuum.into {
-        Some(expr) => match eval::eval(expr, &RowContext { tables: &[] })? {
+        Some(expr) => match eval::eval(expr, &RowContext::new(&[]))? {
             Value::Text(path) => Some(PathBuf::from(path)),
             _ => return Err(Error::Message("non-text filename".to_owned())),
         },

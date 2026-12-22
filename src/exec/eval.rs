@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use crate::{
     error::{Error, Result},
     exec::datetime::{UNIX_EPOCH_JD_MS, date_function},
-    sql::ast::{BinaryOp, Expr, Literal, UnaryOp},
+    sql::ast::{BinaryOp, Expr, Literal, Query, UnaryOp},
     storage::record::{Affinity, Collation, Value},
 };
 
@@ -36,17 +36,86 @@ pub struct TableRow<'a> {
 pub struct RowContext<'a> {
     /// One entry per table in the FROM clause.
     pub tables: &'a [TableRow<'a>],
+    /// The enclosing query's scope, for correlated subqueries.
+    pub outer: Option<&'a RowContext<'a>>,
 }
 
-/// Evaluates an expression against a row.
-#[allow(clippy::too_many_lines)]
+impl<'a> RowContext<'a> {
+    /// A scope with no enclosing query.
+    #[must_use]
+    pub fn new(tables: &'a [TableRow<'a>]) -> Self {
+        Self {
+            tables,
+            outer: None,
+        }
+    }
+
+    /// A scope inside `outer`: a subquery sees its own tables first.
+    #[must_use]
+    pub fn nested(tables: &'a [TableRow<'a>], outer: Option<&'a RowContext<'a>>) -> Self {
+        Self { tables, outer }
+    }
+}
+
+/// One result column of a subquery: its affinity and collation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubqueryColumn {
+    /// Declared affinity of the result column.
+    pub affinity: Option<Affinity>,
+    /// Declared collation of the result column.
+    pub collation: Option<Collation>,
+}
+
+/// What evaluates subqueries in an expression.
+///
+/// The executor implements this by running a query against the pager; plain
+/// expression evaluation has no way to run SQL and rejects subqueries.
+pub trait SubqueryHooks {
+    /// Runs `query` in the scope `context`.
+    ///
+    /// Returns one metadata entry per result column and the rows. With
+    /// `first_row_only` the implementation may stop after the first row (and
+    /// should inject `LIMIT 1` when the query has neither LIMIT nor OFFSET).
+    fn run(
+        &mut self,
+        query: &Query,
+        context: &RowContext<'_>,
+        first_row_only: bool,
+    ) -> Result<(Vec<SubqueryColumn>, Vec<Vec<Value>>)>;
+}
+
+/// Hooks that cannot run subqueries.
+struct NoSubqueryHooks;
+
+impl SubqueryHooks for NoSubqueryHooks {
+    fn run(
+        &mut self,
+        _query: &Query,
+        _context: &RowContext<'_>,
+        _first_row_only: bool,
+    ) -> Result<(Vec<SubqueryColumn>, Vec<Vec<Value>>)> {
+        Err(Error::Unsupported("subqueries here"))
+    }
+}
+
+/// Evaluates an expression against a row, without subquery support.
 pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
+    eval_with(expr, context, &mut NoSubqueryHooks)
+}
+
+/// Evaluates an expression against a row, running subqueries through `hooks`.
+#[allow(clippy::too_many_lines)]
+pub fn eval_with(
+    expr: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Value> {
     Ok(match expr {
         Expr::Literal(literal) | Expr::TriggerValue { literal, .. } => literal_value(literal),
-        Expr::Parenthesized(inner) => eval(inner, context)?,
+        Expr::Parenthesized(inner) => eval_with(inner, context, hooks)?,
         Expr::Column { table, name } => resolve_column(table.as_deref(), name, context)?,
         Expr::Unary { op, expr } => {
-            let value = eval(expr, context)?;
+            let value = eval_with(expr, context, hooks)?;
             match op {
                 // SQLite's unary `+` is a no-op: it keeps the value's type.
                 UnaryOp::Plus => value,
@@ -56,25 +125,30 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
         }
         Expr::Binary { left, op, right } => match op {
             BinaryOp::And => {
-                let left = eval(left, context)?;
+                let left = eval_with(left, context, hooks)?;
                 if is_false(&left) {
                     return Ok(Value::Integer(0));
                 }
-                let right = eval(right, context)?;
+                let right = eval_with(right, context, hooks)?;
                 and3(&left, &right)
             }
             BinaryOp::Or => {
-                let left = eval(left, context)?;
+                let left = eval_with(left, context, hooks)?;
                 if truthy(&left) {
                     return Ok(Value::Integer(1));
                 }
-                let right = eval(right, context)?;
+                let right = eval_with(right, context, hooks)?;
                 or3(&left, &right)
             }
             BinaryOp::Is | BinaryOp::IsNot => {
-                let (left_affinity, right_affinity) = comparison_affinities(left, right, context);
-                let left_value = apply_optional_affinity(eval(left, context)?, left_affinity);
-                let right_value = apply_optional_affinity(eval(right, context)?, right_affinity);
+                let left_operand = eval_operand(left, context, hooks)?;
+                let right_operand = eval_operand(right, context, hooks)?;
+                let (left_affinity, right_affinity) =
+                    affinity_pair(left_operand.affinity, right_operand.affinity);
+                let left_value = apply_optional_affinity(left_operand.value, left_affinity);
+                let right_value = apply_optional_affinity(right_operand.value, right_affinity);
+                // A subquery result column's collation only participates in
+                // IN, never in a plain comparison.
                 let collation = comparison_collation(left, right, context);
                 let equal = match (&left_value, &right_value) {
                     (Value::Null, Value::Null) => true,
@@ -88,14 +162,20 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
                 return Err(Error::Unsupported("GLOB"));
             }
             _ => {
+                let left_operand = eval_operand(left, context, hooks)?;
+                let right_operand = eval_operand(right, context, hooks)?;
                 let (left_affinity, right_affinity) = if is_comparison(*op) {
-                    comparison_affinities(left, right, context)
+                    affinity_pair(left_operand.affinity, right_operand.affinity)
                 } else {
                     (None, None)
                 };
-                let left_value = apply_optional_affinity(eval(left, context)?, left_affinity);
-                let right_value = apply_optional_affinity(eval(right, context)?, right_affinity);
-                let collation = comparison_collation(left, right, context);
+                let left_value = apply_optional_affinity(left_operand.value, left_affinity);
+                let right_value = apply_optional_affinity(right_operand.value, right_affinity);
+                let collation = if is_comparison(*op) {
+                    comparison_collation(left, right, context)
+                } else {
+                    Collation::default()
+                };
                 apply_binary(*op, &left_value, &right_value, collation)
             }
         },
@@ -105,48 +185,51 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
             high,
             not,
         } => {
-            let value = eval(expr, context)?;
-            let low_value = eval(low, context)?;
-            let high_value = eval(high, context)?;
+            let value = eval_operand(expr, context, hooks)?;
+            let low_operand = eval_operand(low, context, hooks)?;
+            let high_operand = eval_operand(high, context, hooks)?;
 
-            let (value_affinity, low_affinity) = comparison_affinities(expr, low, context);
+            let (value_affinity, low_affinity) =
+                affinity_pair(value.affinity, low_operand.affinity);
             let at_least_low = apply_binary(
                 BinaryOp::GtEq,
-                &apply_optional_affinity(value.clone(), value_affinity),
-                &apply_optional_affinity(low_value, low_affinity),
+                &apply_optional_affinity(value.value.clone(), value_affinity),
+                &apply_optional_affinity(low_operand.value, low_affinity),
                 comparison_collation(expr, low, context),
             );
-            let (value_affinity, high_affinity) = comparison_affinities(expr, high, context);
+            let (value_affinity, high_affinity) =
+                affinity_pair(value.affinity, high_operand.affinity);
             let at_most_high = apply_binary(
                 BinaryOp::LtEq,
-                &apply_optional_affinity(value, value_affinity),
-                &apply_optional_affinity(high_value, high_affinity),
+                &apply_optional_affinity(value.value, value_affinity),
+                &apply_optional_affinity(high_operand.value, high_affinity),
                 comparison_collation(expr, high, context),
             );
             let result = and3(&at_least_low, &at_most_high);
             if *not { logical_not(&result) } else { result }
         }
         Expr::InList { expr, list, not } => {
-            let value = eval(expr, context)?;
+            let lhs_operand = eval_operand(expr, context, hooks)?;
             // An empty set (from an empty subquery) is always false, even for
             // a NULL left operand: `x IN ()` is 0 and `x NOT IN ()` is 1.
             if list.is_empty() {
                 return Ok(Value::Integer(i64::from(*not)));
             }
-            let mut saw_null = value.is_null();
+            let mut saw_null = lhs_operand.value.is_null();
             let mut found = false;
             for item in list {
-                let item_value = eval(item, context)?;
-                let (lhs_affinity, item_affinity) = comparison_affinities(expr, item, context);
+                let item_operand = eval_operand(item, context, hooks)?;
+                let (lhs_affinity, item_affinity) =
+                    affinity_pair(lhs_operand.affinity, item_operand.affinity);
                 // A plain list item's COLLATE is ignored by SQLite, but the
                 // collation of a subquery result column does participate.
                 let collation = explicit_collation(expr)
-                    .or_else(|| declared_collation(expr, context))
+                    .or(lhs_operand.collation)
                     .or_else(|| subquery_collation(expr))
-                    .or_else(|| subquery_collation(item))
+                    .or_else(|| subquery_expr_collation(item, item_operand.collation))
                     .unwrap_or_default();
-                let lhs = apply_optional_affinity(value.clone(), lhs_affinity);
-                let item_value = apply_optional_affinity(item_value, item_affinity);
+                let lhs = apply_optional_affinity(lhs_operand.value.clone(), lhs_affinity);
+                let item_value = apply_optional_affinity(item_operand.value, item_affinity);
                 if item_value.is_null() {
                     saw_null = true;
                     continue;
@@ -168,7 +251,7 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
         Expr::Function { name, args, .. } => {
             let values = args
                 .iter()
-                .map(|arg| eval(arg, context))
+                .map(|arg| eval_with(arg, context, hooks))
                 .collect::<Result<Vec<_>>>()?;
             scalar_function(name, &values)?
         }
@@ -177,27 +260,67 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
             pattern,
             escape,
         } => {
-            let value = eval(expr, context)?;
-            let pattern = eval(pattern, context)?;
+            let value = eval_with(expr, context, hooks)?;
+            let pattern = eval_with(pattern, context, hooks)?;
             let escape = match escape {
-                Some(escape) => Some(eval(escape, context)?),
+                Some(escape) => Some(eval_with(escape, context, hooks)?),
                 None => None,
             };
             like(&value, &pattern, escape.as_ref())?
         }
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
-            return Err(Error::Unsupported("correlated subqueries"));
+        Expr::Subquery(query) => {
+            let (columns, rows) = hooks.run(query, context, true)?;
+            if columns.len() != 1 {
+                return Err(Error::Message(format!(
+                    "sub-select returns {} columns - expected 1",
+                    columns.len()
+                )));
+            }
+            rows.into_iter()
+                .next()
+                .and_then(|row| row.into_iter().next())
+                .unwrap_or(Value::Null)
         }
+        Expr::Exists { subquery, not } => {
+            let (_, rows) = hooks.run(subquery, context, true)?;
+            let exists = !rows.is_empty();
+            Value::Integer(i64::from(if *not { !exists } else { exists }))
+        }
+        Expr::InSubquery {
+            expr,
+            subquery,
+            not,
+        } => {
+            let lhs_exprs: Vec<&Expr> = match expr.as_ref() {
+                Expr::Row(items) => items.iter().collect(),
+                other => vec![other],
+            };
+            let lhs_operands = lhs_exprs
+                .iter()
+                .map(|expr| eval_operand(expr, context, hooks))
+                .collect::<Result<Vec<_>>>()?;
+            let (columns, rows) = hooks.run(subquery, context, false)?;
+            if columns.len() != lhs_exprs.len() {
+                return Err(Error::Message(format!(
+                    "sub-select returns {} columns - expected {}",
+                    columns.len(),
+                    lhs_exprs.len()
+                )));
+            }
+            let result = in_subquery_result(&lhs_operands, &columns, rows);
+            if *not { logical_not(&result) } else { result }
+        }
+        Expr::Row(_) => return Err(Error::Message("row value misused".to_owned())),
         Expr::Collate { expr, collation } => {
             if Collation::from_name(collation).is_none() {
                 return Err(Error::Collation(collation.clone()));
             }
-            eval(expr, context)?
+            eval_with(expr, context, hooks)?
         }
-        Expr::Cast { expr, type_name } => cast_value(&eval(expr, context)?, type_name),
+        Expr::Cast { expr, type_name } => cast_value(&eval_with(expr, context, hooks)?, type_name),
         Expr::Raise { action, message } => {
             let message = match message {
-                Some(message) => eval(message, context)?.to_cli_string(),
+                Some(message) => eval_with(message, context, hooks)?.to_cli_string(),
                 None => String::new(),
             };
             return Err(Error::Raise {
@@ -211,25 +334,25 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
             else_expr,
         } => {
             if let Some(base) = base {
-                let base_value = eval(base, context)?;
+                let base_value = eval_with(base, context, hooks)?;
                 for (when, then) in whens {
-                    let when_value = eval(when, context)?;
+                    let when_value = eval_with(when, context, hooks)?;
                     if !base_value.is_null()
                         && !when_value.is_null()
                         && base_value.compare(&when_value) == Some(Ordering::Equal)
                     {
-                        return eval(then, context);
+                        return eval_with(then, context, hooks);
                     }
                 }
             } else {
                 for (when, then) in whens {
-                    if truthy(&eval(when, context)?) {
-                        return eval(then, context);
+                    if truthy(&eval_with(when, context, hooks)?) {
+                        return eval_with(then, context, hooks);
                     }
                 }
             }
             match else_expr {
-                Some(else_expr) => eval(else_expr, context)?,
+                Some(else_expr) => eval_with(else_expr, context, hooks)?,
                 None => Value::Null,
             }
         }
@@ -243,6 +366,49 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
             )));
         }
     })
+}
+
+/// SQLite's three-valued `row IN (subquery)` result.
+///
+/// Each row is compared component by component (`AND`), then the rows are
+/// combined with `OR`; a `TRUE` anywhere wins over an unknown.
+fn in_subquery_result(
+    lhs_operands: &[Operand],
+    rhs_columns: &[SubqueryColumn],
+    rows: Vec<Vec<Value>>,
+) -> Value {
+    let mut saw_null = false;
+    for row in rows {
+        let mut row_true = true;
+        let mut row_null = false;
+        for (index, lhs) in lhs_operands.iter().enumerate() {
+            let rhs_meta = rhs_columns.get(index).copied().unwrap_or_default();
+            let rhs = row.get(index).cloned().unwrap_or(Value::Null);
+            let (lhs_affinity, rhs_affinity) = affinity_pair(lhs.affinity, rhs_meta.affinity);
+            let lhs_value = apply_optional_affinity(lhs.value.clone(), lhs_affinity);
+            let rhs = apply_optional_affinity(rhs, rhs_affinity);
+            let collation = lhs.collation.or(rhs_meta.collation).unwrap_or_default();
+            match lhs_value.compare_with(&rhs, collation) {
+                Some(Ordering::Equal) => {}
+                Some(_) => {
+                    row_true = false;
+                    break;
+                }
+                None => row_null = true,
+            }
+        }
+        if row_true {
+            if !row_null {
+                return Value::Integer(1);
+            }
+            saw_null = true;
+        }
+    }
+    if saw_null {
+        Value::Null
+    } else {
+        Value::Integer(0)
+    }
 }
 
 /// Whether a function call is an aggregate.
@@ -272,15 +438,38 @@ fn literal_value(literal: &Literal) -> Value {
 }
 
 fn resolve_column(table: Option<&str>, name: &str, context: &RowContext<'_>) -> Result<Value> {
+    let mut scope = Some(context);
+    while let Some(current) = scope {
+        match resolve_column_in_scope(table, name, current)? {
+            Some(value) => return Ok(value),
+            None => scope = current.outer,
+        }
+    }
+    Err(Error::NoSuchColumn(match table {
+        Some(qualifier) => format!("{qualifier}.{name}"),
+        None => name.to_owned(),
+    }))
+}
+
+/// Resolves a column against one scope only.
+///
+/// `Ok(None)` means nothing in this scope matched, so the caller may look in
+/// the enclosing scope. An ambiguous unqualified match is an error here and
+/// never falls back.
+fn resolve_column_in_scope(
+    table: Option<&str>,
+    name: &str,
+    context: &RowContext<'_>,
+) -> Result<Option<Value>> {
     if let Some(qualifier) = table {
-        let source = context
+        let Some(source) = context
             .tables
             .iter()
             .find(|source| source.name.eq_ignore_ascii_case(qualifier))
-            .ok_or_else(|| Error::NoSuchColumn(format!("{qualifier}.{name}")))?;
-        return raw_column_from(source, name)
-            .or_else(|| rowid_from(source, name))
-            .ok_or_else(|| Error::NoSuchColumn(format!("{qualifier}.{name}")));
+        else {
+            return Ok(None);
+        };
+        return Ok(raw_column_from(source, name).or_else(|| rowid_from(source, name)));
     }
 
     let mut found = None;
@@ -292,20 +481,17 @@ fn resolve_column(table: Option<&str>, name: &str, context: &RowContext<'_>) -> 
             found = Some(value);
         }
     }
-    if let Some(value) = found {
-        return Ok(value);
+    if found.is_some() {
+        return Ok(found);
     }
     if is_rowid_name(name) {
         return match context.tables {
-            [] => Err(Error::NoSuchColumn(name.to_owned())),
-            [single] => single
-                .rowid
-                .map(Value::Integer)
-                .ok_or_else(|| Error::NoSuchColumn(name.to_owned())),
+            [] => Ok(None),
+            [single] => Ok(single.rowid.map(Value::Integer)),
             _ => Err(Error::AmbiguousColumn(name.to_owned())),
         };
     }
-    Err(Error::NoSuchColumn(name.to_owned()))
+    Ok(None)
 }
 
 /// A column looked up by its qualified name: hidden columns still resolve.
@@ -358,7 +544,7 @@ fn rowid_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
         .map(Value::Integer)
 }
 
-fn is_rowid_name(name: &str) -> bool {
+pub(crate) fn is_rowid_name(name: &str) -> bool {
     ["rowid", "_rowid_", "oid"]
         .iter()
         .any(|alias| name.eq_ignore_ascii_case(alias))
@@ -442,6 +628,15 @@ fn subquery_collation(expr: &Expr) -> Option<Collation> {
     }
 }
 
+/// The collation of a subquery result column, if `expr` is a subquery.
+fn subquery_expr_collation(expr: &Expr, collation: Option<Collation>) -> Option<Collation> {
+    match expr {
+        Expr::Subquery(_) => collation,
+        Expr::Parenthesized(inner) => subquery_expr_collation(inner, collation),
+        _ => None,
+    }
+}
+
 /// A column's declared collation, looking through parentheses, unary `+` and
 /// `CAST` the way [`explicit_collation`] does.
 fn declared_collation(expr: &Expr, context: &RowContext<'_>) -> Option<Collation> {
@@ -453,21 +648,36 @@ fn declared_collation(expr: &Expr, context: &RowContext<'_>) -> Option<Collation
             expr,
         }
         | Expr::Cast { expr, .. } => declared_collation(expr, context),
-        Expr::Column { table, name } => {
-            if let Some(qualifier) = table {
-                return context
-                    .tables
-                    .iter()
-                    .find(|source| source.name.eq_ignore_ascii_case(qualifier))
-                    .and_then(|source| column_collation_of(source, name));
-            }
-            context
-                .tables
-                .iter()
-                .find_map(|source| visible_column_collation_of(source, name))
-        }
+        Expr::Column { table, name } => lookup_collation(table.as_deref(), name, context),
         _ => None,
     }
+}
+
+/// Declared collation of a column, searching enclosing scopes.
+fn lookup_collation(
+    table: Option<&str>,
+    name: &str,
+    context: &RowContext<'_>,
+) -> Option<Collation> {
+    let mut scope = Some(context);
+    while let Some(current) = scope {
+        let found = match table {
+            Some(qualifier) => current
+                .tables
+                .iter()
+                .find(|source| source.name.eq_ignore_ascii_case(qualifier))
+                .and_then(|source| column_collation_of(source, name)),
+            None => current
+                .tables
+                .iter()
+                .find_map(|source| visible_column_collation_of(source, name)),
+        };
+        if found.is_some() {
+            return found;
+        }
+        scope = current.outer;
+    }
+    None
 }
 
 fn visible_column_collation_of(source: &TableRow<'_>, name: &str) -> Option<Collation> {
@@ -507,20 +717,7 @@ pub(crate) fn lhs_collation(expr: &Expr, context: &RowContext<'_>) -> Collation 
 /// Column affinity of an expression, if it has one.
 pub(crate) fn expression_affinity(expr: &Expr, context: &RowContext<'_>) -> Option<Affinity> {
     match expr {
-        Expr::Column { table, name } => {
-            if let Some(qualifier) = table {
-                context
-                    .tables
-                    .iter()
-                    .find(|source| source.name.eq_ignore_ascii_case(qualifier))
-                    .and_then(|source| column_affinity_of(source, name))
-            } else {
-                context.tables.iter().find_map(|source| {
-                    let index = visible_column_index(source, name)?;
-                    source.affinities.get(index).copied()
-                })
-            }
-        }
+        Expr::Column { table, name } => lookup_affinity(table.as_deref(), name, context),
         Expr::Literal(Literal::SubqueryValue { affinity, .. })
         | Expr::TriggerValue { affinity, .. } => affinity
             .as_deref()
@@ -535,14 +732,89 @@ pub(crate) fn expression_affinity(expr: &Expr, context: &RowContext<'_>) -> Opti
     }
 }
 
-/// Affinity conversions SQLite applies to each side of a comparison.
-pub(crate) fn comparison_affinities(
-    left: &Expr,
-    right: &Expr,
+/// Column affinity, searching enclosing scopes.
+fn lookup_affinity(table: Option<&str>, name: &str, context: &RowContext<'_>) -> Option<Affinity> {
+    let mut scope = Some(context);
+    while let Some(current) = scope {
+        let found = match table {
+            Some(qualifier) => current
+                .tables
+                .iter()
+                .find(|source| source.name.eq_ignore_ascii_case(qualifier))
+                .and_then(|source| column_affinity_of(source, name)),
+            None => current.tables.iter().find_map(|source| {
+                let index = visible_column_index(source, name)?;
+                source.affinities.get(index).copied()
+            }),
+        };
+        if found.is_some() {
+            return found;
+        }
+        scope = current.outer;
+    }
+    None
+}
+
+/// One evaluated operand with the metadata a comparison needs.
+struct Operand {
+    value: Value,
+    affinity: Option<Affinity>,
+    collation: Option<Collation>,
+}
+
+/// Evaluates an operand, running a top-level subquery and keeping its result
+/// column's affinity and collation (which eager substitution used to carry).
+fn eval_operand(
+    expr: &Expr,
     context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Operand> {
+    match expr {
+        Expr::Subquery(query) => {
+            let (columns, rows) = hooks.run(query, context, true)?;
+            if columns.len() != 1 {
+                return Err(Error::Message(format!(
+                    "sub-select returns {} columns - expected 1",
+                    columns.len()
+                )));
+            }
+            let meta = columns.first().copied().unwrap_or_default();
+            Ok(Operand {
+                value: rows
+                    .into_iter()
+                    .next()
+                    .and_then(|row| row.into_iter().next())
+                    .unwrap_or(Value::Null),
+                affinity: meta.affinity,
+                collation: meta.collation,
+            })
+        }
+        Expr::Parenthesized(inner) => eval_operand(inner, context, hooks),
+        Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+        } => eval_operand(expr, context, hooks),
+        Expr::Collate { expr, collation } => {
+            if Collation::from_name(collation).is_none() {
+                return Err(Error::Collation(collation.clone()));
+            }
+            let mut operand = eval_operand(expr, context, hooks)?;
+            operand.collation = Collation::from_name(collation);
+            Ok(operand)
+        }
+        _ => Ok(Operand {
+            value: eval_with(expr, context, hooks)?,
+            affinity: expression_affinity(expr, context),
+            collation: declared_collation(expr, context),
+        }),
+    }
+}
+
+/// Affinity conversions SQLite applies to each side of a comparison.
+pub(crate) fn affinity_pair(
+    left_affinity: Option<Affinity>,
+    right_affinity: Option<Affinity>,
 ) -> (Option<Affinity>, Option<Affinity>) {
-    let left_affinity = expression_affinity(left, context);
-    let right_affinity = expression_affinity(right, context);
     let numeric = |affinity: Option<Affinity>| affinity.is_some_and(Affinity::is_numeric);
 
     if numeric(left_affinity) && !numeric(right_affinity) {
@@ -556,6 +828,18 @@ pub(crate) fn comparison_affinities(
             _ => (None, None),
         }
     }
+}
+
+/// Affinity conversions for two AST expressions.
+pub(crate) fn comparison_affinities(
+    left: &Expr,
+    right: &Expr,
+    context: &RowContext<'_>,
+) -> (Option<Affinity>, Option<Affinity>) {
+    affinity_pair(
+        expression_affinity(left, context),
+        expression_affinity(right, context),
+    )
 }
 
 pub(crate) fn apply_optional_affinity(value: Value, affinity: Option<Affinity>) -> Value {
@@ -1241,7 +1525,7 @@ mod tests {
         let SelectItem::Expr { expr, .. } = &select.items[0] else {
             panic!("expected an expression");
         };
-        let context = RowContext { tables: &[] };
+        let context = RowContext::new(&[]);
         eval(expr, &context).unwrap()
     }
 

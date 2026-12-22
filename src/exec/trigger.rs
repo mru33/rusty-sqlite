@@ -4,8 +4,8 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            Compound, CreateTrigger, Expr, Literal, RaiseAction, Select, SelectItem, Statement,
-            TableSource, TriggerEvent, TriggerTiming,
+            Compound, CreateTrigger, Expr, Literal, Query, RaiseAction, Select, SelectItem,
+            Statement, TableSource, TriggerEvent, TriggerTiming,
         },
         parser,
     },
@@ -151,7 +151,7 @@ pub(super) fn fire(
 
         if let Some(when) = &trigger.when {
             let when = substitute_expr(when, old, new, &[])?;
-            let context = RowContext { tables: &[] };
+            let context = RowContext::new(&[]);
             // Resolving a subquery can itself raise, so both steps share
             // the IGNORE handling.
             let evaluated = executor::resolve_subqueries(&when, pager)
@@ -369,11 +369,11 @@ fn substitute_expr(
                 .map(|escape| substitute_expr(escape, old, new, scope).map(Box::new))
                 .transpose()?,
         },
-        Expr::Subquery(select) => {
-            Expr::Subquery(Box::new(substitute_select(select, old, new, scope)?))
+        Expr::Subquery(query) => {
+            Expr::Subquery(Box::new(substitute_query(query, old, new, scope)?))
         }
         Expr::Exists { subquery, not } => Expr::Exists {
-            subquery: Box::new(substitute_select(subquery, old, new, scope)?),
+            subquery: Box::new(substitute_query(subquery, old, new, scope)?),
             not: *not,
         },
         Expr::InSubquery {
@@ -382,9 +382,15 @@ fn substitute_expr(
             not,
         } => Expr::InSubquery {
             expr: Box::new(substitute_expr(expr, old, new, scope)?),
-            subquery: Box::new(substitute_select(subquery, old, new, scope)?),
+            subquery: Box::new(substitute_query(subquery, old, new, scope)?),
             not: *not,
         },
+        Expr::Row(items) => Expr::Row(
+            items
+                .iter()
+                .map(|item| substitute_expr(item, old, new, scope))
+                .collect::<Result<_>>()?,
+        ),
         Expr::Parenthesized(expr) => {
             Expr::Parenthesized(Box::new(substitute_expr(expr, old, new, scope)?))
         }
@@ -476,7 +482,7 @@ fn substitute_select(
         if let TableSource::Subquery(subquery) = &mut table.source {
             // A FROM subquery cannot see its siblings (no LATERAL), only the
             // enclosing scopes.
-            **subquery = substitute_select(subquery, old, new, scope)?;
+            **subquery = substitute_query(subquery, old, new, scope)?;
         }
     }
     if let Some(filter) = &mut select.filter {
@@ -498,6 +504,20 @@ fn substitute_select(
         *offset = substitute_expr(offset, old, new, &local)?;
     }
     Ok(select)
+}
+
+fn substitute_query(
+    query: &Query,
+    old: Option<&RowImage>,
+    new: Option<&RowImage>,
+    scope: &[String],
+) -> Result<Query> {
+    Ok(match query {
+        Query::Select(select) => Query::Select(substitute_select(select, old, new, scope)?),
+        Query::Compound(compound) => {
+            Query::Compound(substitute_compound(compound, old, new, scope)?)
+        }
+    })
 }
 
 fn substitute_compound(
@@ -551,8 +571,8 @@ fn substitute_statement(
                         }
                     }
                 }
-                crate::sql::ast::InsertSource::Select(select) => {
-                    **select = substitute_select(select, old, new, scope)?;
+                crate::sql::ast::InsertSource::Select(query) => {
+                    **query = substitute_query(query, old, new, scope)?;
                 }
                 crate::sql::ast::InsertSource::DefaultValues => {}
             }

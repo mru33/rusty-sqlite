@@ -161,11 +161,11 @@ pub enum Expr {
         escape: Option<Box<Expr>>,
     },
     /// A scalar subquery: `(SELECT ...)`.
-    Subquery(Box<Select>),
+    Subquery(Box<Query>),
     /// `[NOT] EXISTS (SELECT ...)`.
     Exists {
         /// The subquery.
-        subquery: Box<Select>,
+        subquery: Box<Query>,
         /// Whether this is `NOT EXISTS`.
         not: bool,
     },
@@ -174,10 +174,12 @@ pub enum Expr {
         /// Tested expression.
         expr: Box<Expr>,
         /// The subquery.
-        subquery: Box<Select>,
+        subquery: Box<Query>,
         /// Whether this is `NOT IN`.
         not: bool,
     },
+    /// A row value: `(a, b, ...)`, used by multi-column `IN`.
+    Row(Vec<Expr>),
     /// A parenthesized expression.
     Parenthesized(Box<Expr>),
     /// `expr COLLATE name`.
@@ -410,6 +412,14 @@ impl fmt::Display for Expr {
                     if *not { "NOT " } else { "" }
                 )
             }
+            Self::Row(items) => {
+                let items = items
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "({items})")
+            }
             Self::Parenthesized(expr) => write!(f, "({expr})"),
             Self::Collate { expr, collation } => write!(f, "{expr} COLLATE {collation}"),
             Self::Cast { expr, type_name } => write!(f, "CAST({expr} AS {type_name})"),
@@ -631,7 +641,7 @@ pub enum TableSource {
     /// A named table (or view).
     Table(String),
     /// A parenthesized subquery: `(SELECT ...)`.
-    Subquery(Box<Select>),
+    Subquery(Box<Query>),
 }
 
 /// A table in the FROM clause.
@@ -745,7 +755,7 @@ pub enum InsertSource {
     /// `VALUES (...), (...)`
     Values(Vec<Vec<Expr>>),
     /// `INSERT ... SELECT ...`
-    Select(Box<Select>),
+    Select(Box<Query>),
     /// `INSERT ... DEFAULT VALUES`
     DefaultValues,
 }
@@ -947,6 +957,16 @@ pub struct Compound {
     pub limit: Option<Expr>,
     /// OFFSET applied to the combined result.
     pub offset: Option<Expr>,
+}
+
+/// A query body: a single SELECT or a compound SELECT.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum Query {
+    /// A plain SELECT.
+    Select(Select),
+    /// A compound SELECT combined with `UNION`, `INTERSECT` or `EXCEPT`.
+    Compound(Compound),
 }
 
 /// A DROP INDEX statement.

@@ -92,9 +92,7 @@ impl HashAggregate {
         for logical in 0..batch.len() {
             let values = batch_row_values(batch, logical);
             let table = self.layout.table_row(&values);
-            let context = RowContext {
-                tables: std::slice::from_ref(&table),
-            };
+            let context = RowContext::new(std::slice::from_ref(&table));
             let key = self
                 .group_by
                 .iter()

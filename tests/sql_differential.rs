@@ -28,7 +28,7 @@ fn sqlite3(db: &Path, sql: &str) -> String {
         .expect("failed to run the reference sqlite3");
     assert!(
         output.status.success(),
-        "sqlite3 failed: {}",
+        "sqlite3 failed for {sql:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("sqlite3 output is not UTF-8")
@@ -36,7 +36,8 @@ fn sqlite3(db: &Path, sql: &str) -> String {
 
 fn ours(db: &Path, sql: &str) -> String {
     let mut pager = Pager::open(db).expect("failed to open the database");
-    let result = executor::execute(&mut pager, sql).expect("query failed");
+    let result = executor::execute(&mut pager, sql)
+        .unwrap_or_else(|error| panic!("query failed: {error}\nSQL: {sql}"));
     result
         .rows
         .iter()
@@ -809,4 +810,175 @@ fn indexed_queries_match_reference_sqlite() {
         "indexed differential mismatches:\n{}",
         failures.join("\n\n")
     );
+}
+
+const CORRELATED_QUERIES: &[&str] = &[
+    // Scope chain: inner wins, then falls through to enclosing scopes.
+    "SELECT id, (SELECT id FROM inner_t WHERE inner_t.k = outer_t.g) FROM outer_t ORDER BY id",
+    "SELECT id, (SELECT v FROM inner_t WHERE inner_t.id = outer_t.id) FROM outer_t ORDER BY id",
+    "SELECT id, (SELECT outer_t.v FROM inner_t LIMIT 1) FROM outer_t ORDER BY id",
+    "SELECT id, (SELECT v FROM inner_t LIMIT 1) FROM outer_t ORDER BY id",
+    "SELECT id, (SELECT g FROM inner_t LIMIT 1) FROM outer_t ORDER BY id",
+    // Scalar, EXISTS and IN results.
+    "SELECT id, (SELECT count(*) FROM inner_t WHERE k = outer_t.g) FROM outer_t ORDER BY id",
+    "SELECT id, EXISTS (SELECT 1 FROM inner_t WHERE k = outer_t.g) FROM outer_t ORDER BY id",
+    "SELECT id, id IN (SELECT k FROM inner_t), id NOT IN (SELECT k FROM inner_t) FROM outer_t ORDER BY id",
+    "SELECT (SELECT w FROM inner_t WHERE id = 99)",
+    "SELECT (SELECT w FROM inner_t WHERE id = 1)",
+    "SELECT (SELECT id FROM inner_t ORDER BY id DESC)",
+    // Correlation in WHERE, SELECT, HAVING and ORDER BY.
+    "SELECT id FROM outer_t WHERE EXISTS (SELECT 1 FROM inner_t WHERE k = outer_t.g) ORDER BY id",
+    "SELECT id FROM outer_t WHERE id IN (SELECT k FROM inner_t WHERE w > outer_t.v) ORDER BY id",
+    "SELECT g, count(*) FROM outer_t GROUP BY g HAVING count(*) > (SELECT count(*) FROM inner_t WHERE k = outer_t.g) ORDER BY g",
+    "SELECT id FROM outer_t ORDER BY (SELECT count(*) FROM inner_t WHERE k = outer_t.g), id",
+    // IN and NULL semantics.
+    "SELECT 1 IN (SELECT NULL), 1 NOT IN (SELECT NULL)",
+    "SELECT NULL IN (SELECT x FROM empty_t), NULL NOT IN (SELECT x FROM empty_t)",
+    "SELECT 1 IN (SELECT k FROM inner_t), 2 IN (SELECT k FROM inner_t), 5 IN (SELECT k FROM inner_t)",
+    "SELECT 5 NOT IN (SELECT k FROM inner_t)",
+    "SELECT 10 IN (SELECT k FROM inner_t), NULL IN (SELECT k FROM inner_t)",
+    // Multi-column IN.
+    "SELECT (id, g) IN (SELECT id, k FROM inner_t) FROM outer_t ORDER BY id",
+    "SELECT (id, g) NOT IN (SELECT id, k FROM inner_t) FROM outer_t ORDER BY id",
+    "SELECT (1, 2) IN (SELECT id, k FROM inner_t WHERE 0)",
+    "SELECT (1, NULL) IN (SELECT 1, 2)",
+    "SELECT (1, 2) IN (SELECT 1, 2 UNION ALL SELECT 1, NULL)",
+    "SELECT (1, 2) IN (SELECT 1, 2 UNION ALL SELECT 2, 3)",
+    // Compound subqueries.
+    "SELECT id FROM outer_t WHERE id IN (SELECT k FROM inner_t UNION SELECT id FROM inner_t) ORDER BY id",
+    "SELECT (SELECT id FROM inner_t UNION SELECT id FROM outer_t ORDER BY 1 LIMIT 1)",
+    "SELECT id, (SELECT max(x) FROM (SELECT id AS x FROM inner_t UNION ALL SELECT k FROM inner_t)) FROM outer_t ORDER BY id",
+    // EXISTS honours its own LIMIT and OFFSET.
+    "SELECT id, EXISTS (SELECT 1 FROM inner_t LIMIT 0) FROM outer_t ORDER BY id",
+    "SELECT id, EXISTS (SELECT 1 FROM inner_t LIMIT 1 OFFSET 100) FROM outer_t ORDER BY id",
+    "SELECT id, EXISTS (SELECT 1 FROM inner_t LIMIT -1 OFFSET 2) FROM outer_t ORDER BY id",
+    // Laziness: short-circuiting never runs the subquery.
+    "SELECT 1 OR (SELECT 1, 2)",
+    "SELECT id FROM outer_t WHERE 0 AND (SELECT 1, 2) IS NULL ORDER BY id",
+    "SELECT EXISTS (SELECT 1, 2 FROM inner_t)",
+    "SELECT id FROM outer_t WHERE EXISTS (SELECT 1 FROM inner_t WHERE k = outer_t.g) OR 1 ORDER BY id",
+    // Derived tables see the enclosing scope but not their siblings.
+    "SELECT id, (SELECT d.n FROM (SELECT count(*) AS n FROM inner_t WHERE k = outer_t.g) d) FROM outer_t ORDER BY id",
+];
+
+#[test]
+fn correlated_subqueries_match_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("correlated");
+    sqlite3(
+        &db,
+        "CREATE TABLE outer_t(id INTEGER, v TEXT, g INTEGER);\
+         INSERT INTO outer_t VALUES (1,'a',10),(2,'b',10),(3,'c',20),(4,NULL,20);\
+         CREATE TABLE inner_t(id INTEGER, k INTEGER, w TEXT);\
+         INSERT INTO inner_t VALUES (1,10,'x'),(2,10,'y'),(3,20,'z'),(4,NULL,'n');\
+         CREATE TABLE empty_t(x);",
+    );
+
+    let mut failures = Vec::new();
+    for query in CORRELATED_QUERIES {
+        let expected = sqlite3(&db, query);
+        let actual = ours(&db, query);
+        if actual.trim_end() != expected.trim_end() {
+            failures.push(format!(
+                "query: {query}\n  ours:     {actual:?}\n  sqlite:   {expected:?}"
+            ));
+        }
+    }
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "correlated differential mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn subqueries_are_lazy() {
+    let db = setup("lazy");
+    {
+        let mut pager =
+            Pager::open_or_create(&db).expect("failed to open the database for writing");
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2);",
+        )
+        .expect("setup failed");
+        let one = |pager: &mut Pager, sql: &str| {
+            let result = executor::execute(pager, sql).expect("query failed");
+            result.rows[0][0].clone()
+        };
+        // A multi-column subquery in a branch that is never taken must not
+        // be executed.
+        assert_eq!(
+            one(&mut pager, "SELECT 1 OR (SELECT 1, 2)"),
+            Value::Integer(1)
+        );
+        assert_eq!(
+            one(
+                &mut pager,
+                "SELECT CASE WHEN 1 THEN 1 ELSE (SELECT 1, 2) END"
+            ),
+            Value::Integer(1)
+        );
+        // EXISTS ignores the subquery's columns.
+        assert_eq!(
+            one(&mut pager, "SELECT EXISTS (SELECT 1, 2 FROM t)"),
+            Value::Integer(1)
+        );
+        // A WHERE clause that filters everything out never evaluates it.
+        let rows = executor::execute(&mut pager, "SELECT a FROM t WHERE 0 AND (SELECT 1, 2)")
+            .expect("query failed")
+            .rows;
+        assert_eq!(rows.len(), 0);
+    }
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn correlated_subquery_errors() {
+    let db = setup("correlated_errors");
+    {
+        let mut pager =
+            Pager::open_or_create(&db).expect("failed to open the database for writing");
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER, k INTEGER); INSERT INTO t VALUES (1, 2);\
+             CREATE TABLE u(id INTEGER); INSERT INTO u VALUES (1);",
+        )
+        .expect("setup failed");
+        let cases = [
+            (
+                "SELECT (SELECT id, k FROM t)",
+                "sub-select returns 2 columns - expected 1",
+            ),
+            (
+                "SELECT (SELECT id, k FROM t WHERE 0)",
+                "sub-select returns 2 columns - expected 1",
+            ),
+            (
+                "SELECT (id, k) IN (SELECT id FROM t) FROM t",
+                "sub-select returns 1 columns - expected 2",
+            ),
+            ("SELECT (SELECT id FROM t, u)", "ambiguous column name"),
+            ("SELECT (SELECT u.nope FROM u)", "no such column"),
+            ("SELECT id FROM t LIMIT (SELECT id)", "no such column"),
+        ];
+        for (sql, expected) in cases {
+            match executor::execute(&mut pager, sql) {
+                Ok(result) => panic!("{sql} should fail, got {result:?}"),
+                Err(error) => {
+                    let message = error.to_string();
+                    assert!(
+                        message.contains(expected),
+                        "{sql}: expected {expected:?}, got {message:?}"
+                    );
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(db.parent().unwrap());
 }

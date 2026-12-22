@@ -1,6 +1,7 @@
 //! Query execution: scans, filtering, sorting, projection and limits for
 //! single-table SELECTs, plus INSERT and CREATE TABLE.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -13,9 +14,9 @@ use crate::{
             ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Delete, DropIndex,
             DropTable, DropTrigger, DropView, Expr, FrameBound, FrameExclude, FrameSpec,
             FrameUnits, IndexOrigin, IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind,
-            Literal, OrderTerm, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
-            TableSource, TriggerTiming, Update, Upsert, UpsertAction, UpsertTarget, WindowDef,
-            WindowSpec, With,
+            Literal, OrderTerm, Query, RaiseAction, Select, SelectItem, Statement, TableDef,
+            TableRef, TableSource, TriggerTiming, Update, Upsert, UpsertAction, UpsertTarget,
+            WindowDef, WindowSpec, With,
         },
         parser,
     },
@@ -33,7 +34,7 @@ use crate::{
 
 use super::accumulator::Accumulator;
 use super::alter;
-use super::eval::{self, RowContext, TableRow};
+use super::eval::{self, RowContext, SubqueryHooks, TableRow};
 use super::pragma;
 use super::sequence;
 use super::trigger::{self, Event as TriggerEvent, Outcome as TriggerOutcome, RowImage};
@@ -54,6 +55,17 @@ pub struct QueryResult {
     pub columns: Vec<String>,
     /// Output rows.
     pub rows: Vec<Vec<Value>>,
+}
+
+/// A subquery's cached result: column metadata and rows.
+type CachedSubquery = (Vec<eval::SubqueryColumn>, Vec<Vec<Value>>);
+
+thread_local! {
+    /// Results of uncorrelated subqueries, alive only while a top-level
+    /// SELECT runs. Keyed by the query's address and whether only the first
+    /// row was requested.
+    static SUBQUERY_CACHE: RefCell<Option<HashMap<(String, bool), CachedSubquery>>> =
+        const { RefCell::new(None) };
 }
 
 /// Executes a single SQL statement.
@@ -477,24 +489,358 @@ impl EvalRow {
 }
 
 /// Evaluates an expression for one post-grouping row.
-fn eval_eval_row(expr: &Expr, eval_row: &EvalRow, source: &Source) -> Result<Value> {
+fn eval_eval_row(
+    expr: &Expr,
+    eval_row: &EvalRow,
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Value> {
     let rows = eval_row.source_rows(source);
     if eval_row.group.is_some() {
-        return eval_group(expr, &rows, source);
+        return eval_group(expr, &rows, source, outer, pager);
     }
     let scope = rows
         .first()
         .map_or_else(Vec::new, |row| row_scope(&source.tables, row));
-    eval::eval(expr, &RowContext { tables: &scope })
+    let context = RowContext::nested(&scope, outer);
+    let mut hooks = ExecutorHooks { pager };
+    eval::eval_with(expr, &context, &mut hooks)
 }
 
 fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
-    if vector_enabled()
+    execute_select_with_outer(pager, select, None)
+}
+
+fn execute_select_with_outer(
+    pager: &mut Pager,
+    select: &Select,
+    outer: Option<&RowContext<'_>>,
+) -> Result<QueryResult> {
+    if outer.is_some() {
+        return execute_select_inner(pager, select, outer);
+    }
+    // A top-level SELECT owns the subquery cache; nested scopes share it.
+    SUBQUERY_CACHE.with(|cache| *cache.borrow_mut() = Some(HashMap::new()));
+    let result = execute_select_inner(pager, select, outer);
+    SUBQUERY_CACHE.with(|cache| *cache.borrow_mut() = None);
+    result
+}
+
+fn execute_select_inner(
+    pager: &mut Pager,
+    select: &Select,
+    outer: Option<&RowContext<'_>>,
+) -> Result<QueryResult> {
+    if outer.is_none()
+        && vector_enabled()
         && let Some(result) = try_vector_select(pager, select)?
     {
         return Ok(result);
     }
-    Ok(execute_select_scalar(pager, select)?.result)
+    Ok(execute_select_scalar(pager, select, outer)?.result)
+}
+
+/// Runs a query body, returning its result.
+fn execute_query(pager: &mut Pager, query: &Query) -> Result<QueryResult> {
+    match query {
+        Query::Select(select) => execute_select(pager, select),
+        Query::Compound(compound) => execute_compound(pager, compound),
+    }
+}
+
+/// The executor's subquery hook: run the query against the pager in the
+/// enclosing scope.
+struct ExecutorHooks<'a> {
+    pager: &'a mut Pager,
+}
+
+impl SubqueryHooks for ExecutorHooks<'_> {
+    fn run(
+        &mut self,
+        query: &Query,
+        context: &RowContext<'_>,
+        first_row_only: bool,
+    ) -> Result<(Vec<eval::SubqueryColumn>, Vec<Vec<Value>>)> {
+        // Only memoize when no column could possibly resolve in the enclosing
+        // scope: then the result cannot depend on the current row.
+        let cacheable = !query_references_scope(query, context);
+        // The query is an AST node, but callers may evaluate a temporary copy
+        // of it, so identify it by its structure rather than its address.
+        let key = cacheable.then(|| (format!("{query:?}"), first_row_only));
+        if let Some(key) = &key
+            && let Some(cached) = SUBQUERY_CACHE.with(|cache| {
+                cache
+                    .borrow()
+                    .as_ref()
+                    .and_then(|map| map.get(key))
+                    .cloned()
+            })
+        {
+            return Ok(cached);
+        }
+
+        let mut query = query.clone();
+        if first_row_only {
+            inject_first_row_limit(&mut query);
+        }
+        let result = match &query {
+            Query::Select(select) => {
+                let output = execute_select_scalar(self.pager, select, Some(context))?;
+                let columns = output
+                    .columns
+                    .iter()
+                    .map(|meta| eval::SubqueryColumn {
+                        affinity: meta.affinity,
+                        collation: meta.collation,
+                    })
+                    .collect();
+                (columns, output.result.rows)
+            }
+            Query::Compound(compound) => {
+                let result = execute_compound_with_outer(self.pager, compound, Some(context))?;
+                let columns = vec![eval::SubqueryColumn::default(); result.columns.len()];
+                (columns, result.rows)
+            }
+        };
+        if let Some(key) = key {
+            SUBQUERY_CACHE.with(|cache| {
+                if let Some(map) = cache.borrow_mut().as_mut() {
+                    map.insert(key, result.clone());
+                }
+            });
+        }
+        Ok(result)
+    }
+}
+
+/// Whether a column reference in `query` could resolve against `context`,
+/// which would make the subquery depend on the current row.
+fn query_references_scope(query: &Query, context: &RowContext<'_>) -> bool {
+    let mut found = false;
+    visit_query(query, &mut |table, name| {
+        found = found || column_may_resolve_outer(table, name, context);
+    });
+    found
+}
+
+fn column_may_resolve_outer(table: Option<&str>, name: &str, context: &RowContext<'_>) -> bool {
+    let mut scope = Some(context);
+    while let Some(current) = scope {
+        let matches = match table {
+            Some(qualifier) => current
+                .tables
+                .iter()
+                .any(|source| source.name.eq_ignore_ascii_case(qualifier)),
+            None => {
+                current.tables.iter().any(|source| {
+                    source
+                        .columns
+                        .iter()
+                        .any(|column| column.eq_ignore_ascii_case(name))
+                }) || (eval::is_rowid_name(name) && !current.tables.is_empty())
+            }
+        };
+        if matches {
+            return true;
+        }
+        scope = current.outer;
+    }
+    false
+}
+
+fn visit_query(query: &Query, visit: &mut impl FnMut(Option<&str>, &str)) {
+    match query {
+        Query::Select(select) => visit_select(select, visit),
+        Query::Compound(compound) => {
+            if let Some(with) = &compound.with {
+                for cte in &with.ctes {
+                    visit_select(&cte.body, visit);
+                }
+            }
+            for part in &compound.parts {
+                visit_select(part, visit);
+            }
+            for term in &compound.order_by {
+                visit_expr(&term.expr, visit);
+            }
+            if let Some(expr) = &compound.limit {
+                visit_expr(expr, visit);
+            }
+            if let Some(expr) = &compound.offset {
+                visit_expr(expr, visit);
+            }
+        }
+    }
+}
+
+fn visit_select(select: &Select, visit: &mut impl FnMut(Option<&str>, &str)) {
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            visit_select(&cte.body, visit);
+        }
+    }
+    for table in &select.from {
+        if let Some(on) = &table.on {
+            visit_expr(on, visit);
+        }
+        if let TableSource::Subquery(query) = &table.source {
+            visit_query(query, visit);
+        }
+    }
+    for item in &select.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            visit_expr(expr, visit);
+        }
+    }
+    if let Some(filter) = &select.filter {
+        visit_expr(filter, visit);
+    }
+    for group in &select.group_by {
+        visit_expr(group, visit);
+    }
+    if let Some(having) = &select.having {
+        visit_expr(having, visit);
+    }
+    for def in &select.window_defs {
+        visit_window(&def.spec, visit);
+    }
+    for term in &select.order_by {
+        visit_expr(&term.expr, visit);
+    }
+    if let Some(expr) = &select.limit {
+        visit_expr(expr, visit);
+    }
+    if let Some(expr) = &select.offset {
+        visit_expr(expr, visit);
+    }
+}
+
+fn visit_window(window: &WindowSpec, visit: &mut impl FnMut(Option<&str>, &str)) {
+    for expr in &window.partition_by {
+        visit_expr(expr, visit);
+    }
+    for term in &window.order_by {
+        visit_expr(&term.expr, visit);
+    }
+    if let Some(frame) = &window.frame {
+        for bound in [&frame.start, &frame.end] {
+            match bound {
+                FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                    visit_expr(expr, visit);
+                }
+                FrameBound::UnboundedPreceding
+                | FrameBound::CurrentRow
+                | FrameBound::UnboundedFollowing => {}
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::match_same_arms)]
+fn visit_expr(expr: &Expr, visit: &mut impl FnMut(Option<&str>, &str)) {
+    match expr {
+        Expr::Column { table, name } => visit(table.as_deref(), name),
+        Expr::Literal(_) | Expr::TriggerValue { .. } => {}
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => visit_expr(expr, visit),
+        Expr::Binary { left, right, .. } => {
+            visit_expr(left, visit);
+            visit_expr(right, visit);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            visit_expr(expr, visit);
+            visit_expr(low, visit);
+            visit_expr(high, visit);
+        }
+        Expr::InList { expr, list, .. } => {
+            visit_expr(expr, visit);
+            for item in list {
+                visit_expr(item, visit);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                visit_expr(arg, visit);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            visit_expr(expr, visit);
+            visit_expr(pattern, visit);
+            if let Some(escape) = escape {
+                visit_expr(escape, visit);
+            }
+        }
+        Expr::Subquery(query) => visit_query(query, visit),
+        Expr::Exists { subquery, .. } => visit_query(subquery, visit),
+        Expr::InSubquery { expr, subquery, .. } => {
+            visit_expr(expr, visit);
+            visit_query(subquery, visit);
+        }
+        Expr::Row(items) => {
+            for item in items {
+                visit_expr(item, visit);
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                visit_expr(base, visit);
+            }
+            for (when, then) in whens {
+                visit_expr(when, visit);
+                visit_expr(then, visit);
+            }
+            if let Some(else_expr) = else_expr {
+                visit_expr(else_expr, visit);
+            }
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                visit_expr(message, visit);
+            }
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            visit_expr(function, visit);
+            if let Some(filter) = filter {
+                visit_expr(filter, visit);
+            }
+            visit_window(window, visit);
+        }
+    }
+}
+
+/// `EXISTS` and scalar subqueries only need the first row: add `LIMIT 1`
+/// unless the query already has a LIMIT or OFFSET of its own.
+fn inject_first_row_limit(query: &mut Query) {
+    let limit = Some(Expr::Literal(Literal::Integer(1)));
+    match query {
+        Query::Select(select) => {
+            if select.limit.is_none() && select.offset.is_none() {
+                select.limit = limit;
+            }
+        }
+        Query::Compound(compound) => {
+            if compound.limit.is_none() && compound.offset.is_none() {
+                compound.limit = limit;
+            }
+        }
+    }
 }
 
 /// One output column's metadata, used when a subquery result is compared.
@@ -510,15 +856,6 @@ struct SelectOutput {
     columns: Vec<ColumnMeta>,
 }
 
-/// Runs a select and keeps its output column metadata.
-///
-/// Subqueries are resolved through this path so a substituted value can carry
-/// the result column's affinity and collation. It always uses the scalar
-/// pipeline, which computes that metadata.
-fn execute_select_with_meta(pager: &mut Pager, select: &Select) -> Result<SelectOutput> {
-    execute_select_scalar(pager, select)
-}
-
 /// Whether the vectorized path is allowed (the `RUSTY_VECTOR` environment
 /// variable can turn it off with `RUSTY_VECTOR=off`).
 fn vector_enabled() -> bool {
@@ -530,23 +867,42 @@ fn vector_switch(value: Option<&str>) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-fn execute_select_scalar(pager: &mut Pager, select: &Select) -> Result<SelectOutput> {
+fn execute_select_scalar(
+    pager: &mut Pager,
+    select: &Select,
+    outer: Option<&RowContext<'_>>,
+) -> Result<SelectOutput> {
     let mut select = select.clone();
     normalize_select(pager, &mut select)?;
-    resolve_select_subqueries(&mut select, pager)?;
+    // Select-list aliases are visible in WHERE, GROUP BY, HAVING and ORDER BY
+    // (a SQLite extension), including from inside a subquery.
+    let alias_scope = select.clone();
+    if let Some(filter) = &mut select.filter {
+        *filter = resolve_aliases(filter, &alias_scope)?;
+    }
+    for group in &mut select.group_by {
+        *group = resolve_aliases(group, &alias_scope)?;
+    }
+    if let Some(having) = &mut select.having {
+        *having = resolve_aliases(having, &alias_scope)?;
+    }
+    for term in &mut select.order_by {
+        term.expr = resolve_aliases(&term.expr, &alias_scope)?;
+    }
     let select = &select;
 
     validate_select_windows(select)?;
 
-    let mut source = load_from(pager, &select.from, select.filter.as_ref())?;
+    let mut source = load_from(pager, &select.from, select.filter.as_ref(), outer)?;
 
     if let Some(filter) = &select.filter {
         let mut kept = Vec::with_capacity(source.rows.len());
         for row in source.rows.drain(..) {
             let keep = {
                 let scope = row_scope(&source.tables, &row);
-                let context = RowContext { tables: &scope };
-                eval::is_truthy(&eval::eval(filter, &context)?)
+                let context = RowContext::nested(&scope, outer);
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
             };
             if keep {
                 kept.push(row);
@@ -576,10 +932,10 @@ fn execute_select_scalar(pager: &mut Pager, select: &Select) -> Result<SelectOut
         .map(|having| resolve_aliases(having, select))
         .transpose()?;
     let columns = output_columns(&source, select)?;
-    let column_metas = output_column_metas(&source, select);
+    let column_metas = output_column_metas(&source, select, outer);
     let order_collations: Vec<Collation> = order_terms
         .iter()
-        .map(|(expr, _)| scope_collation(expr, &source.tables))
+        .map(|(expr, _)| scope_collation(expr, &source.tables, outer))
         .collect();
 
     // The rows windows run over: one per group for an aggregate query, one
@@ -587,11 +943,11 @@ fn execute_select_scalar(pager: &mut Pager, select: &Select) -> Result<SelectOut
     let aggregate_query = is_aggregate_query(select, &order_terms);
     let mut eval_rows: Vec<EvalRow> = Vec::new();
     if aggregate_query {
-        for group in group_indices(&source, &group_by)? {
+        for group in group_indices(&source, &group_by, outer, pager)? {
             if let Some(having) = &having {
                 let group_rows: Vec<&SourceRow> =
                     group.iter().map(|&index| &source.rows[index]).collect();
-                if !eval::is_truthy(&eval_group(having, &group_rows, &source)?) {
+                if !eval::is_truthy(&eval_group(having, &group_rows, &source, outer, pager)?) {
                     continue;
                 }
             }
@@ -616,14 +972,16 @@ fn execute_select_scalar(pager: &mut Pager, select: &Select) -> Result<SelectOut
         .iter()
         .map(|item| match item {
             SelectItem::Expr { expr, .. } => {
-                compute_expr_windows(expr, select, &eval_rows, &source)
+                compute_expr_windows(expr, select, &eval_rows, &source, outer, &mut *pager)
             }
             SelectItem::Wildcard => Ok(Vec::new()),
         })
         .collect::<Result<Vec<_>>>()?;
     let order_windows = order_terms
         .iter()
-        .map(|(expr, _)| compute_expr_windows(expr, select, &eval_rows, &source))
+        .map(|(expr, _)| {
+            compute_expr_windows(expr, select, &eval_rows, &source, outer, &mut *pager)
+        })
         .collect::<Result<Vec<_>>>()?;
 
     let mut rows: Vec<KeyedRow> = Vec::new();
@@ -635,7 +993,10 @@ fn execute_select_scalar(pager: &mut Pager, select: &Select) -> Result<SelectOut
             .map(|(((expr, _), collation), windows)| {
                 let mut counter = 0;
                 let expr = substitute_window_values(expr, windows, &mut counter, row_index);
-                Ok((eval_eval_row(&expr, eval_row, &source)?, *collation))
+                Ok((
+                    eval_eval_row(&expr, eval_row, &source, outer, pager)?,
+                    *collation,
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut projected = Vec::new();
@@ -659,25 +1020,31 @@ fn execute_select_scalar(pager: &mut Pager, select: &Select) -> Result<SelectOut
                 SelectItem::Expr { expr, .. } => {
                     let mut counter = 0;
                     let expr = substitute_window_values(expr, windows, &mut counter, row_index);
-                    projected.push(eval_eval_row(&expr, eval_row, &source)?);
+                    projected.push(eval_eval_row(&expr, eval_row, &source, outer, pager)?);
                 }
             }
         }
         rows.push((order_keys, projected));
     }
 
-    let (limit, offset) = row_limits(select)?;
+    let (limit, offset) = row_limits(pager, select)?;
     if !select.distinct
         && let Some(limit) = limit
     {
         let boundary = limit.saturating_add(offset);
         if rows.len() > boundary {
-            // Only the first `boundary` rows can survive, so partition in
-            // linear time and sort just those.
-            rows.select_nth_unstable_by(boundary, |(left, _), (right, _)| {
-                compare_order_keys(left, right, &order_terms)
-            });
-            rows.truncate(boundary);
+            if order_terms.is_empty() {
+                // No ORDER BY: keep the natural scan order, which is what
+                // SQLite returns for a scalar subquery's first row.
+                rows.truncate(boundary);
+            } else {
+                // Only the first `boundary` rows can survive, so partition in
+                // linear time and sort just those.
+                rows.select_nth_unstable_by(boundary, |(left, _), (right, _)| {
+                    compare_order_keys(left, right, &order_terms)
+                });
+                rows.truncate(boundary);
+            }
         }
     }
     sort_rows_by_keys(&mut rows, &order_terms);
@@ -882,9 +1249,7 @@ fn vector_aggregate(
     }
 
     let table = layout.table_row(&[]);
-    let context = RowContext {
-        tables: std::slice::from_ref(&table),
-    };
+    let context = RowContext::new(std::slice::from_ref(&table));
     let mut synthetic = ColumnLayout {
         table: info.name.clone(),
         columns: Vec::new(),
@@ -1051,13 +1416,16 @@ fn vector_expr_supported(expr: &Expr, info: &TableInfo) -> bool {
         Expr::Raise { message, .. } => message
             .as_deref()
             .is_none_or(|message| vector_expr_supported(message, info)),
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::Window { .. } => {
-            false
-        }
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Row(_)
+        | Expr::Window { .. } => false,
     }
 }
 
 /// Collects the aggregate calls of an expression into `specs`.
+#[allow(clippy::too_many_lines)]
 fn collect_aggregates(expr: &Expr, specs: &mut Vec<AggregateSpec>) -> Result<()> {
     match expr {
         Expr::Function {
@@ -1149,6 +1517,12 @@ fn collect_aggregates(expr: &Expr, specs: &mut Vec<AggregateSpec>) -> Result<()>
             Some(message) => collect_aggregates(message, specs),
             None => Ok(()),
         },
+        Expr::Row(items) => {
+            for item in items {
+                collect_aggregates(item, specs)?;
+            }
+            Ok(())
+        }
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Column { .. }
@@ -1206,6 +1580,12 @@ fn substitute_vector_expr(
     }
     Ok(match expr {
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::Row(items) => Expr::Row(
+            items
+                .iter()
+                .map(|item| substitute_vector_expr(item, group_by, aggregates))
+                .collect::<Result<_>>()?,
+        ),
         Expr::TriggerValue {
             literal,
             collation,
@@ -1659,10 +2039,12 @@ struct WindowRun<'a> {
     order_collations: &'a [Collation],
     eval_rows: &'a [EvalRow],
     source: &'a Source,
+    outer: Option<&'a RowContext<'a>>,
+    pager: &'a mut Pager,
 }
 
 impl WindowRun<'_> {
-    fn compute_partition(&self, partition: &[usize], values: &mut [Value]) -> Result<()> {
+    fn compute_partition(&mut self, partition: &[usize], values: &mut [Value]) -> Result<()> {
         let mut sorted: Vec<usize> = partition.to_vec();
         if !self.spec.order_by.is_empty() {
             sorted.sort_by(|&left, &right| {
@@ -1711,9 +2093,15 @@ impl WindowRun<'_> {
         Ok(())
     }
 
-    fn ntile(&self, position: usize, n: usize, sorted: &[usize]) -> Result<Value> {
+    fn ntile(&mut self, position: usize, n: usize, sorted: &[usize]) -> Result<Value> {
         // SQLite reads N once, from the first row of the partition.
-        let value = eval_eval_row(&self.args[0], &self.eval_rows[sorted[0]], self.source)?;
+        let value = eval_eval_row(
+            &self.args[0],
+            &self.eval_rows[sorted[0]],
+            self.source,
+            self.outer,
+            &mut *self.pager,
+        )?;
         let buckets = eval::numeric(&value).map_or(0, |number| number.to_i64());
         if buckets <= 0 {
             return Err(Error::Message(
@@ -1734,10 +2122,16 @@ impl WindowRun<'_> {
         Ok(Value::Integer(bucket + 1))
     }
 
-    fn lag_lead(&self, position: usize, sorted: &[usize]) -> Result<Value> {
+    fn lag_lead(&mut self, position: usize, sorted: &[usize]) -> Result<Value> {
         let current = &self.eval_rows[sorted[position]];
         let offset = if self.args.len() >= 2 {
-            let value = eval_eval_row(&self.args[1], current, self.source)?;
+            let value = eval_eval_row(
+                &self.args[1],
+                current,
+                self.source,
+                self.outer,
+                &mut *self.pager,
+            )?;
             match eval::numeric(&value) {
                 Some(number) => {
                     let truncated = number.to_i64();
@@ -1760,30 +2154,46 @@ impl WindowRun<'_> {
         if let Ok(target) = usize::try_from(target)
             && target < sorted.len()
         {
-            return eval_eval_row(&self.args[0], &self.eval_rows[sorted[target]], self.source);
+            return eval_eval_row(
+                &self.args[0],
+                &self.eval_rows[sorted[target]],
+                self.source,
+                self.outer,
+                &mut *self.pager,
+            );
         }
         self.default_value(current)
     }
 
-    fn default_value(&self, current: &EvalRow) -> Result<Value> {
+    fn default_value(&mut self, current: &EvalRow) -> Result<Value> {
         match self.args.get(2) {
-            Some(default) => eval_eval_row(default, current, self.source),
+            Some(default) => {
+                eval_eval_row(default, current, self.source, self.outer, &mut *self.pager)
+            }
             None => Ok(Value::Null),
         }
     }
 
-    fn frame_value(&self, frame: &[usize], sorted: &[usize], position: usize) -> Result<Value> {
+    fn frame_value(&mut self, frame: &[usize], sorted: &[usize], position: usize) -> Result<Value> {
         match self.kind {
             WindowKind::FirstValue => match frame.first() {
-                Some(&first) => {
-                    eval_eval_row(&self.args[0], &self.eval_rows[sorted[first]], self.source)
-                }
+                Some(&first) => eval_eval_row(
+                    &self.args[0],
+                    &self.eval_rows[sorted[first]],
+                    self.source,
+                    self.outer,
+                    &mut *self.pager,
+                ),
                 None => Ok(Value::Null),
             },
             WindowKind::LastValue => match frame.last() {
-                Some(&last) => {
-                    eval_eval_row(&self.args[0], &self.eval_rows[sorted[last]], self.source)
-                }
+                Some(&last) => eval_eval_row(
+                    &self.args[0],
+                    &self.eval_rows[sorted[last]],
+                    self.source,
+                    self.outer,
+                    &mut *self.pager,
+                ),
                 None => Ok(Value::Null),
             },
             WindowKind::NthValue => {
@@ -1791,6 +2201,8 @@ impl WindowRun<'_> {
                     &self.args[1],
                     &self.eval_rows[sorted[position]],
                     self.source,
+                    self.outer,
+                    &mut *self.pager,
                 )?;
                 let nth = match eval::numeric(&value) {
                     Some(number) => {
@@ -1812,9 +2224,13 @@ impl WindowRun<'_> {
                     }
                 };
                 match frame.get(nth - 1) {
-                    Some(&row) => {
-                        eval_eval_row(&self.args[0], &self.eval_rows[sorted[row]], self.source)
-                    }
+                    Some(&row) => eval_eval_row(
+                        &self.args[0],
+                        &self.eval_rows[sorted[row]],
+                        self.source,
+                        self.outer,
+                        &mut *self.pager,
+                    ),
                     None => Ok(Value::Null),
                 }
             }
@@ -1825,7 +2241,7 @@ impl WindowRun<'_> {
         }
     }
 
-    fn aggregate_window(&self, frame: &[usize], sorted: &[usize]) -> Result<Value> {
+    fn aggregate_window(&mut self, frame: &[usize], sorted: &[usize]) -> Result<Value> {
         let lower = self.name.to_ascii_lowercase();
         let count_star = lower == "count"
             && (self.args.is_empty()
@@ -1834,14 +2250,26 @@ impl WindowRun<'_> {
         for &position in frame {
             let eval_row = &self.eval_rows[sorted[position]];
             if let Some(filter) = self.filter
-                && !eval::is_truthy(&eval_eval_row(filter, eval_row, self.source)?)
+                && !eval::is_truthy(&eval_eval_row(
+                    filter,
+                    eval_row,
+                    self.source,
+                    self.outer,
+                    &mut *self.pager,
+                )?)
             {
                 continue;
             }
             if count_star {
                 values.push(Value::Integer(1));
             } else {
-                values.push(eval_eval_row(&self.args[0], eval_row, self.source)?);
+                values.push(eval_eval_row(
+                    &self.args[0],
+                    eval_row,
+                    self.source,
+                    self.outer,
+                    &mut *self.pager,
+                )?);
             }
         }
         let separator = if self.args.len() == 2 {
@@ -1851,6 +2279,8 @@ impl WindowRun<'_> {
                         &self.args[1],
                         &self.eval_rows[sorted[position]],
                         self.source,
+                        self.outer,
+                        &mut *self.pager,
                     )?
                     .to_cli_string(),
                 ),
@@ -2173,12 +2603,14 @@ fn compute_expr_windows(
     select: &Select,
     eval_rows: &[EvalRow],
     source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
 ) -> Result<Vec<Vec<Value>>> {
     let mut windows = Vec::new();
     collect_windows(expr, &mut windows);
     windows
         .into_iter()
-        .map(|window| compute_window(window, select, eval_rows, source))
+        .map(|window| compute_window(window, select, eval_rows, source, outer, pager))
         .collect()
 }
 
@@ -2187,6 +2619,8 @@ fn compute_window(
     select: &Select,
     eval_rows: &[EvalRow],
     source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
 ) -> Result<Vec<Value>> {
     let Expr::Window {
         function,
@@ -2223,12 +2657,12 @@ fn compute_window(
     let partition_collations: Vec<Collation> = spec
         .partition_by
         .iter()
-        .map(|expr| scope_collation(expr, &source.tables))
+        .map(|expr| scope_collation(expr, &source.tables, outer))
         .collect();
     let order_collations: Vec<Collation> = spec
         .order_by
         .iter()
-        .map(|term| scope_collation(&term.expr, &source.tables))
+        .map(|term| scope_collation(&term.expr, &source.tables, outer))
         .collect();
 
     let mut partition_keys: Vec<Vec<Value>> = Vec::with_capacity(eval_rows.len());
@@ -2237,13 +2671,13 @@ fn compute_window(
         partition_keys.push(
             spec.partition_by
                 .iter()
-                .map(|expr| eval_eval_row(expr, eval_row, source))
+                .map(|expr| eval_eval_row(expr, eval_row, source, outer, &mut *pager))
                 .collect::<Result<_>>()?,
         );
         order_keys.push(
             spec.order_by
                 .iter()
-                .map(|term| eval_eval_row(&term.expr, eval_row, source))
+                .map(|term| eval_eval_row(&term.expr, eval_row, source, outer, &mut *pager))
                 .collect::<Result<_>>()?,
         );
     }
@@ -2262,7 +2696,7 @@ fn compute_window(
         }
     }
 
-    let run = WindowRun {
+    let mut run = WindowRun {
         kind,
         name,
         args,
@@ -2273,6 +2707,8 @@ fn compute_window(
         order_collations: &order_collations,
         eval_rows,
         source,
+        outer,
+        pager,
     };
     for partition in &partitions {
         run.compute_partition(partition, &mut values)?;
@@ -2338,6 +2774,7 @@ fn find_window(expr: &Expr) -> Option<&Expr> {
         Expr::InList { expr, list, .. } => {
             find_window(expr).or_else(|| list.iter().find_map(find_window))
         }
+        Expr::Row(items) => items.iter().find_map(find_window),
         Expr::Function { args, .. } => args.iter().find_map(find_window),
         Expr::Like {
             expr,
@@ -2530,6 +2967,12 @@ fn check_window_placement(expr: &Expr, inside_aggregate: bool) -> Result<()> {
             Some(message) => check_window_placement(message, inside_aggregate),
             None => Ok(()),
         },
+        Expr::Row(items) => {
+            for item in items {
+                check_window_placement(item, inside_aggregate)?;
+            }
+            Ok(())
+        }
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Column { .. }
@@ -2561,6 +3004,11 @@ fn collect_windows<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         Expr::InList { expr, list, .. } => {
             collect_windows(expr, out);
             for item in list {
+                collect_windows(item, out);
+            }
+        }
+        Expr::Row(items) => {
+            for item in items {
                 collect_windows(item, out);
             }
         }
@@ -2714,6 +3162,7 @@ fn substitute_window_values(
                 .as_ref()
                 .map(|message| Box::new(substitute(message, counter))),
         },
+        Expr::Row(items) => Expr::Row(items.iter().map(|item| substitute(item, counter)).collect()),
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Column { .. }
@@ -2740,54 +3189,14 @@ fn resolve_assignments(assignments: &mut [(String, Expr)], pager: &mut Pager) ->
     Ok(())
 }
 
-/// Executes uncorrelated subqueries and substitutes their results.
-fn resolve_select_subqueries(select: &mut Select, pager: &mut Pager) -> Result<()> {
-    // Aliases are visible in WHERE, GROUP BY, HAVING and ORDER BY, including
-    // from inside a subquery, so resolve them before running the subqueries.
-    let alias_scope = select.clone();
-    resolve_select_items(&mut select.items, pager)?;
-    if let Some(filter) = &mut select.filter {
-        *filter = resolve_aliases(filter, &alias_scope)?;
-        *filter = resolve_subqueries(filter, pager)?;
-    }
-    for group in &mut select.group_by {
-        *group = resolve_aliases(group, &alias_scope)?;
-        *group = resolve_subqueries(group, pager)?;
-    }
-    if let Some(having) = &mut select.having {
-        *having = resolve_aliases(having, &alias_scope)?;
-        *having = resolve_subqueries(having, pager)?;
-    }
-    for term in &mut select.order_by {
-        term.expr = resolve_aliases(&term.expr, &alias_scope)?;
-        term.expr = resolve_subqueries(&term.expr, pager)?;
-    }
-    for table in &mut select.from {
-        if let Some(on) = &mut table.on {
-            *on = resolve_subqueries(on, pager)?;
-        }
-    }
-    for window in &mut select.window_defs {
-        window.spec = resolve_window_subqueries(&window.spec, pager)?;
-    }
-    if let Some(limit) = &mut select.limit {
-        *limit = resolve_subqueries(limit, pager)?;
-    }
-    if let Some(offset) = &mut select.offset {
-        *offset = resolve_subqueries(offset, pager)?;
-    }
-    Ok(())
-}
-
 /// Rewrites an expression, running any subquery it contains. Correlated
 /// subqueries are not supported: they fail when their outer columns are
 /// resolved against the subquery alone.
 #[allow(clippy::too_many_lines)]
 pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
     Ok(match expr {
-        Expr::Subquery(select) => {
-            let output = execute_select_with_meta(pager, select)?;
-            let result = output.result;
+        Expr::Subquery(query) => {
+            let result = execute_query(pager, query)?;
             if result.columns.len() > 1 {
                 return Err(Error::Unsupported("multi-column scalar subqueries"));
             }
@@ -2797,11 +3206,10 @@ pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr>
                 .next()
                 .and_then(|row| row.into_iter().next())
                 .unwrap_or(Value::Null);
-            let meta = output.columns.first().copied().unwrap_or_default();
-            Expr::Literal(subquery_literal(value, meta))
+            Expr::Literal(subquery_literal(value, ColumnMeta::default()))
         }
         Expr::Exists { subquery, not } => {
-            let exists = !execute_select(pager, subquery)?.rows.is_empty();
+            let exists = !execute_query(pager, subquery)?.rows.is_empty();
             let value = i64::from(if *not { !exists } else { exists });
             Expr::Literal(Literal::Integer(value))
         }
@@ -2811,16 +3219,17 @@ pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr>
             not,
         } => {
             let expr = resolve_subqueries(expr, pager)?;
-            let output = execute_select_with_meta(pager, subquery)?;
-            let result = output.result;
+            let result = execute_query(pager, subquery)?;
             if result.columns.len() != 1 {
                 return Err(Error::Unsupported("multi-column IN subqueries"));
             }
-            let meta = output.columns.first().copied().unwrap_or_default();
             let mut list = Vec::with_capacity(result.rows.len());
             for row in result.rows {
                 if let Some(value) = row.into_iter().next() {
-                    list.push(Expr::Literal(subquery_literal(value, meta)));
+                    list.push(Expr::Literal(subquery_literal(
+                        value,
+                        ColumnMeta::default(),
+                    )));
                 }
             }
             Expr::InList {
@@ -2948,6 +3357,12 @@ pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr>
                 .transpose()?,
             window: resolve_window_subqueries(window, pager)?,
         },
+        Expr::Row(items) => Expr::Row(
+            items
+                .iter()
+                .map(|item| resolve_subqueries(item, pager))
+                .collect::<Result<_>>()?,
+        ),
     })
 }
 
@@ -3129,15 +3544,16 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
                 .map(|message| resolve_aliases(message, select).map(Box::new))
                 .transpose()?,
         },
-        Expr::Subquery(subquery) => match trivial_scalar_select(subquery) {
+        Expr::Subquery(query) => match trivial_scalar_query(query) {
             // `(SELECT x)` with no FROM is just `x`, so it can be inlined and
             // its column references resolved against the outer select. Keep
             // the parentheses so an integer result is not read as an ordinal.
             Some(inner) => Expr::Parenthesized(Box::new(resolve_aliases(inner, select)?)),
-            None => Expr::Subquery(subquery.clone()),
+            None => Expr::Subquery(query.clone()),
         },
         Expr::Column { table: Some(_), .. }
         | Expr::Exists { .. }
+        | Expr::Row(_)
         | Expr::Window { .. }
         | Expr::TriggerValue { .. }
         | Expr::Literal(_) => expr.clone(),
@@ -3146,6 +3562,13 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
 
 /// The expression of a `(SELECT expr)` subquery that has no FROM and nothing
 /// that would make inlining it change its meaning.
+fn trivial_scalar_query(query: &Query) -> Option<&Expr> {
+    let Query::Select(select) = query else {
+        return None;
+    };
+    trivial_scalar_select(select)
+}
+
 fn trivial_scalar_select(select: &Select) -> Option<&Expr> {
     if select.with.is_some()
         || !select.from.is_empty()
@@ -3169,22 +3592,21 @@ fn trivial_scalar_select(select: &Select) -> Option<&Expr> {
 }
 
 fn execute_compound(pager: &mut Pager, compound: &Compound) -> Result<QueryResult> {
+    execute_compound_with_outer(pager, compound, None)
+}
+
+fn execute_compound_with_outer(
+    pager: &mut Pager,
+    compound: &Compound,
+    outer: Option<&RowContext<'_>>,
+) -> Result<QueryResult> {
     let mut compound = compound.clone();
     normalize_compound(pager, &mut compound)?;
-    for term in &mut compound.order_by {
-        term.expr = resolve_subqueries(&term.expr, pager)?;
-    }
-    if let Some(limit) = &mut compound.limit {
-        *limit = resolve_subqueries(limit, pager)?;
-    }
-    if let Some(offset) = &mut compound.offset {
-        *offset = resolve_subqueries(offset, pager)?;
-    }
     let compound = &compound;
 
-    let mut result = execute_select(pager, &compound.parts[0])?;
+    let mut result = execute_select_with_outer(pager, &compound.parts[0], outer)?;
     for (op, part) in compound.ops.iter().zip(&compound.parts[1..]) {
-        let next = execute_select(pager, part)?;
+        let next = execute_select_with_outer(pager, part, outer)?;
         if next.columns.len() != result.columns.len() {
             return Err(Error::Constraint(format!(
                 "SELECTs to the left and right of {} do not have the same number of result columns",
@@ -3235,7 +3657,7 @@ fn execute_compound(pager: &mut Pager, compound: &Compound) -> Result<QueryResul
         });
     }
 
-    let (limit, offset) = compound_limits(compound)?;
+    let (limit, offset) = compound_limits(pager, compound)?;
     result.rows = result
         .rows
         .into_iter()
@@ -3273,13 +3695,13 @@ fn order_column_index(expr: &Expr, columns: &[String]) -> Result<usize> {
     ))
 }
 
-fn compound_limits(compound: &Compound) -> Result<(Option<usize>, usize)> {
+fn compound_limits(pager: &mut Pager, compound: &Compound) -> Result<(Option<usize>, usize)> {
     let limit = match &compound.limit {
-        Some(expr) => limit_value(&eval_constant(expr)?)?,
+        Some(expr) => limit_value(&eval_constant_query(pager, expr)?)?,
         None => None,
     };
     let offset = match &compound.offset {
-        Some(expr) => offset_value(&eval_constant(expr)?)?,
+        Some(expr) => offset_value(&eval_constant_query(pager, expr)?)?,
         None => 0,
     };
     Ok((limit, offset))
@@ -3338,9 +3760,13 @@ fn output_columns(source: &Source, select: &Select) -> Result<Vec<String>> {
 }
 
 /// Metadata for each output column, parallel to [`output_columns`].
-fn output_column_metas(source: &Source, select: &Select) -> Vec<ColumnMeta> {
+fn output_column_metas(
+    source: &Source,
+    select: &Select,
+    outer: Option<&RowContext<'_>>,
+) -> Vec<ColumnMeta> {
     let scope = metadata_scope(&source.tables);
-    let context = RowContext { tables: &scope };
+    let context = RowContext::nested(&scope, outer);
     let mut metas = Vec::new();
     for item in &select.items {
         match item {
@@ -3598,7 +4024,7 @@ fn check_constraints(
         hidden: &[],
         merged: Vec::new(),
     }];
-    let context = RowContext { tables: &scope };
+    let context = RowContext::new(&scope);
     for check in &def.checks {
         let failed = match eval::eval(check, &context)? {
             Value::Integer(value) => value == 0,
@@ -3774,14 +4200,16 @@ fn join_with_lookup(
     lookup: &Lookup,
     left_expr: &Expr,
     is_left_join: bool,
+    outer: Option<&RowContext<'_>>,
 ) -> Result<Source> {
     let right_width = info.columns.len();
     let mut rows = Vec::new();
 
     for left_row in &left.rows {
         let scope = row_scope(&left.tables, left_row);
-        let context = RowContext { tables: &scope };
-        let key = eval::eval(left_expr, &context)?;
+        let context = RowContext::nested(&scope, outer);
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        let key = eval::eval_with(left_expr, &context, &mut hooks)?;
 
         let matches = match lookup {
             Lookup::Rowid => match key {
@@ -3899,6 +4327,7 @@ fn only_references(expr: &Expr, table: &str) -> bool {
             .as_deref()
             .is_none_or(|message| only_references(message, table)),
         Expr::Column { table: None, .. }
+        | Expr::Row(_)
         | Expr::Subquery(_)
         | Expr::Exists { .. }
         | Expr::Window { .. }
@@ -4060,13 +4489,44 @@ impl CteResolver {
                         if table_ref.alias.is_none() {
                             table_ref.alias = Some(def.name.clone());
                         }
-                        table_ref.source = TableSource::Subquery(Box::new(expanded));
+                        table_ref.source = TableSource::Subquery(Box::new(Query::Select(expanded)));
                     }
                 }
-                TableSource::Subquery(select) => self.resolve_select(select)?,
+                TableSource::Subquery(query) => self.resolve_query(query)?,
             }
         }
         Ok(())
+    }
+
+    fn resolve_query(&mut self, query: &mut Query) -> Result<()> {
+        match query {
+            Query::Select(select) => self.resolve_select(select),
+            Query::Compound(compound) => {
+                let pushed = match compound.with.take() {
+                    Some(with) => {
+                        self.push(&with)?;
+                        true
+                    }
+                    None => false,
+                };
+                for part in &mut compound.parts {
+                    self.resolve_select(part)?;
+                }
+                for term in &mut compound.order_by {
+                    self.resolve_expr(&mut term.expr)?;
+                }
+                if let Some(limit) = &mut compound.limit {
+                    self.resolve_expr(limit)?;
+                }
+                if let Some(offset) = &mut compound.offset {
+                    self.resolve_expr(offset)?;
+                }
+                if pushed {
+                    self.pop();
+                }
+                Ok(())
+            }
+        }
     }
 
     fn lookup(&self, name: &str) -> Option<(usize, usize)> {
@@ -4124,11 +4584,16 @@ impl CteResolver {
 
     fn resolve_expr(&mut self, expr: &mut Expr) -> Result<()> {
         match expr {
-            Expr::Subquery(select) => self.resolve_select(select)?,
-            Expr::Exists { subquery, .. } => self.resolve_select(subquery)?,
+            Expr::Subquery(query) => self.resolve_query(query)?,
+            Expr::Exists { subquery, .. } => self.resolve_query(subquery)?,
             Expr::InSubquery { expr, subquery, .. } => {
                 self.resolve_expr(expr)?;
-                self.resolve_select(subquery)?;
+                self.resolve_query(subquery)?;
+            }
+            Expr::Row(items) => {
+                for item in items {
+                    self.resolve_expr(item)?;
+                }
             }
             Expr::Unary { expr, .. }
             | Expr::Parenthesized(expr)
@@ -4236,7 +4701,14 @@ fn resolve_views(pager: &mut Pager, select: &mut Select) -> Result<()> {
             // Resolve views inside a derived table while the enclosing
             // view is still on the stack, so cycles through subqueries are
             // caught instead of recursing forever at execution time.
-            resolve_views(pager, inner)?;
+            match inner.as_mut() {
+                Query::Select(inner) => resolve_views(pager, inner)?,
+                Query::Compound(compound) => {
+                    for part in &mut compound.parts {
+                        resolve_views(pager, part)?;
+                    }
+                }
+            }
             continue;
         }
         let TableSource::Table(name) = &table_ref.source else {
@@ -4270,22 +4742,28 @@ fn resolve_views(pager: &mut Pager, select: &mut Select) -> Result<()> {
             table_ref.alias = Some(view.name.clone());
         }
         table_ref.column_aliases = view.columns;
-        table_ref.source = TableSource::Subquery(Box::new(body));
+        table_ref.source = TableSource::Subquery(Box::new(Query::Select(body)));
     }
     Ok(())
 }
 
 /// Loads one FROM item, named table or derived subquery.
-fn load_source(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) -> Result<Source> {
+fn load_source(
+    pager: &mut Pager,
+    table_ref: &TableRef,
+    filter: Option<&Expr>,
+    outer: Option<&RowContext<'_>>,
+) -> Result<Source> {
     match &table_ref.source {
         TableSource::Table(_) => load_table(pager, table_ref, filter),
         // The outer query applies WHERE after the FROM clause; pushing it
         // into the subquery could change LIMIT semantics.
-        TableSource::Subquery(select) => load_derived(
+        TableSource::Subquery(query) => load_derived(
             pager,
-            select,
+            query,
             table_ref.alias.as_deref(),
             &table_ref.column_aliases,
+            outer,
         ),
     }
 }
@@ -4294,11 +4772,15 @@ fn load_source(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) -
 /// without rowids.
 fn load_derived(
     pager: &mut Pager,
-    select: &Select,
+    query: &Query,
     alias: Option<&str>,
     column_aliases: &[String],
+    outer: Option<&RowContext<'_>>,
 ) -> Result<Source> {
-    let result = execute_select(pager, select)?;
+    let result = match query {
+        Query::Select(select) => execute_select_with_outer(pager, select, outer)?,
+        Query::Compound(compound) => execute_compound_with_outer(pager, compound, outer)?,
+    };
     let mut columns = result.columns;
     if !column_aliases.is_empty() {
         if column_aliases.len() != columns.len() {
@@ -4333,7 +4815,12 @@ fn load_derived(
 }
 
 /// Loads the FROM clause, joining tables left to right.
-fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Result<Source> {
+fn load_from(
+    pager: &mut Pager,
+    from: &[TableRef],
+    filter: Option<&Expr>,
+    outer: Option<&RowContext<'_>>,
+) -> Result<Source> {
     if from.is_empty() {
         return Ok(Source {
             tables: Vec::new(),
@@ -4344,7 +4831,7 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
         });
     }
     if from.len() == 1 {
-        return load_source(pager, &from[0], filter);
+        return load_source(pager, &from[0], filter, outer);
     }
 
     // Push WHERE conjuncts that only touch the first table into its scan.
@@ -4376,7 +4863,7 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
     };
     for table_ref in from {
         if source.tables.is_empty() {
-            source = load_source(pager, table_ref, first_filter.as_ref())?;
+            source = load_source(pager, table_ref, first_filter.as_ref(), outer)?;
             continue;
         }
         if table_ref.table_name().is_some() {
@@ -4415,15 +4902,16 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
                     &lookup,
                     &left_expr,
                     table_ref.join == JoinKind::Left,
+                    outer,
                 )?;
                 apply_merges(&mut source.tables, &pairs, table_ref.join);
                 continue;
             }
             let right = scan_table(pager, &info, None)?;
-            source = join(source, right, table_ref)?;
+            source = join(source, right, table_ref, outer, pager)?;
         } else {
-            let right = load_source(pager, table_ref, None)?;
-            source = join(source, right, table_ref)?;
+            let right = load_source(pager, table_ref, None, outer)?;
+            source = join(source, right, table_ref, outer, pager)?;
         }
     }
     Ok(source)
@@ -4661,7 +5149,13 @@ fn join_probe_collation(
 }
 
 /// Nested-loop join of `right` into `left`.
-fn join(mut left: Source, right: Source, table_ref: &TableRef) -> Result<Source> {
+fn join(
+    mut left: Source,
+    right: Source,
+    table_ref: &TableRef,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Source> {
     let right_table = right
         .tables
         .into_iter()
@@ -4689,8 +5183,9 @@ fn join(mut left: Source, right: Source, table_ref: &TableRef) -> Result<Source>
 
             let keep = if let Some(on) = &on {
                 let scope = row_scope(&tables, &candidate);
-                let context = RowContext { tables: &scope };
-                eval::is_truthy(&eval::eval(on, &context)?)
+                let context = RowContext::nested(&scope, outer);
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                eval::is_truthy(&eval::eval_with(on, &context, &mut hooks)?)
             } else {
                 pairs_match(&pairs, &tables, &candidate.values)
             };
@@ -5104,9 +5599,13 @@ fn metadata_scope(tables: &[SourceTable]) -> Vec<TableRow<'_>> {
 }
 
 /// Collation of an expression given only table metadata.
-fn scope_collation(expr: &Expr, tables: &[SourceTable]) -> Collation {
+fn scope_collation(
+    expr: &Expr,
+    tables: &[SourceTable],
+    outer: Option<&RowContext<'_>>,
+) -> Collation {
     let scope = metadata_scope(tables);
-    eval::sort_collation(expr, &RowContext { tables: &scope })
+    eval::sort_collation(expr, &RowContext::nested(&scope, outer))
 }
 
 /// Resolves an ORDER BY term, expanding ordinals that point into a
@@ -5240,6 +5739,7 @@ fn contains_window(expr: &Expr) -> bool {
             expr, low, high, ..
         } => recurse(expr) || recurse(low) || recurse(high),
         Expr::InList { expr, list, .. } => recurse(expr) || list.iter().any(recurse),
+        Expr::Row(items) => items.iter().any(recurse),
         Expr::Function { args, .. } => args.iter().any(recurse),
         Expr::Like {
             expr,
@@ -5335,6 +5835,7 @@ fn contains_aggregate_inner(expr: &Expr, through_windows: bool) -> bool {
             expr, low, high, ..
         } => recurse(expr) || recurse(low) || recurse(high),
         Expr::InList { expr, list, .. } => recurse(expr) || list.iter().any(recurse),
+        Expr::Row(items) => items.iter().any(recurse),
         Expr::Raise { message, .. } => message.as_deref().is_some_and(recurse),
         Expr::Subquery(_)
         | Expr::Exists { .. }
@@ -5359,7 +5860,12 @@ fn frame_contains_aggregate(frame: &FrameSpec) -> bool {
 
 /// Row indexes grouped by the GROUP BY keys, in first-seen order.
 /// Without GROUP BY there is a single group, even when it is empty.
-fn group_indices(source: &Source, group_by: &[Expr]) -> Result<Vec<Vec<usize>>> {
+fn group_indices(
+    source: &Source,
+    group_by: &[Expr],
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Vec<Vec<usize>>> {
     if group_by.is_empty() {
         return Ok(vec![(0..source.rows.len()).collect()]);
     }
@@ -5367,10 +5873,11 @@ fn group_indices(source: &Source, group_by: &[Expr]) -> Result<Vec<Vec<usize>>> 
     let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
     for (index, row) in source.rows.iter().enumerate() {
         let scope = row_scope(&source.tables, row);
-        let context = RowContext { tables: &scope };
+        let context = RowContext::nested(&scope, outer);
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
         let key = group_by
             .iter()
-            .map(|expr| eval::eval(expr, &context))
+            .map(|expr| eval::eval_with(expr, &context, &mut hooks))
             .collect::<Result<Vec<_>>>()?;
 
         let hash = hash_values(&key);
@@ -5391,8 +5898,14 @@ fn group_indices(source: &Source, group_by: &[Expr]) -> Result<Vec<Vec<usize>>> 
 
 /// Evaluates an expression that may contain aggregate functions over a
 /// group of rows. Bare columns come from the group's first row.
-fn eval_group(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Value> {
-    let substituted = substitute_aggregates(expr, rows, source)?;
+fn eval_group(
+    expr: &Expr,
+    rows: &[&SourceRow],
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Value> {
+    let substituted = substitute_aggregates(expr, rows, source, outer, pager)?;
     let empty_values: Vec<Value> = Vec::new();
     let empty_scope: Vec<TableRow<'_>> = source
         .tables
@@ -5412,13 +5925,20 @@ fn eval_group(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Value
         Some(row) => row_scope(&source.tables, row),
         None => empty_scope,
     };
-    let context = RowContext { tables: &scope };
-    eval::eval(&substituted, &context)
+    let context = RowContext::nested(&scope, outer);
+    let mut hooks = ExecutorHooks { pager };
+    eval::eval_with(&substituted, &context, &mut hooks)
 }
 
 /// Replaces aggregate calls with their computed values.
 #[allow(clippy::too_many_lines)]
-fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Expr> {
+fn substitute_aggregates(
+    expr: &Expr,
+    rows: &[&SourceRow],
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Expr> {
     Ok(match expr {
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
         Expr::TriggerValue {
@@ -5439,7 +5959,7 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
             args,
             distinct,
         } if eval::is_aggregate(name, args.len()) => Expr::Literal(value_to_literal(aggregate(
-            name, args, *distinct, rows, source,
+            name, args, *distinct, rows, source, outer, pager,
         )?)),
         Expr::Function {
             name,
@@ -5449,7 +5969,7 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
             name: name.clone(),
             args: args
                 .iter()
-                .map(|arg| substitute_aggregates(arg, rows, source))
+                .map(|arg| substitute_aggregates(arg, rows, source, outer, pager))
                 .collect::<Result<_>>()?,
             distinct: *distinct,
         },
@@ -5458,21 +5978,23 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
             pattern,
             escape,
         } => Expr::Like {
-            expr: Box::new(substitute_aggregates(expr, rows, source)?),
-            pattern: Box::new(substitute_aggregates(pattern, rows, source)?),
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
+            pattern: Box::new(substitute_aggregates(pattern, rows, source, outer, pager)?),
             escape: escape
                 .as_ref()
-                .map(|escape| substitute_aggregates(escape, rows, source).map(Box::new))
+                .map(|escape| {
+                    substitute_aggregates(escape, rows, source, outer, pager).map(Box::new)
+                })
                 .transpose()?,
         },
         Expr::Unary { op, expr } => Expr::Unary {
             op: *op,
-            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
         },
         Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(substitute_aggregates(left, rows, source)?),
+            left: Box::new(substitute_aggregates(left, rows, source, outer, pager)?),
             op: *op,
-            right: Box::new(substitute_aggregates(right, rows, source)?),
+            right: Box::new(substitute_aggregates(right, rows, source, outer, pager)?),
         },
         Expr::Between {
             expr,
@@ -5480,28 +6002,34 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
             high,
             not,
         } => Expr::Between {
-            expr: Box::new(substitute_aggregates(expr, rows, source)?),
-            low: Box::new(substitute_aggregates(low, rows, source)?),
-            high: Box::new(substitute_aggregates(high, rows, source)?),
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
+            low: Box::new(substitute_aggregates(low, rows, source, outer, pager)?),
+            high: Box::new(substitute_aggregates(high, rows, source, outer, pager)?),
             not: *not,
         },
+        Expr::Row(items) => Expr::Row(
+            items
+                .iter()
+                .map(|item| substitute_aggregates(item, rows, source, outer, pager))
+                .collect::<Result<_>>()?,
+        ),
         Expr::InList { expr, list, not } => Expr::InList {
-            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
             list: list
                 .iter()
-                .map(|item| substitute_aggregates(item, rows, source))
+                .map(|item| substitute_aggregates(item, rows, source, outer, pager))
                 .collect::<Result<_>>()?,
             not: *not,
         },
-        Expr::Parenthesized(expr) => {
-            Expr::Parenthesized(Box::new(substitute_aggregates(expr, rows, source)?))
-        }
+        Expr::Parenthesized(expr) => Expr::Parenthesized(Box::new(substitute_aggregates(
+            expr, rows, source, outer, pager,
+        )?)),
         Expr::Collate { expr, collation } => Expr::Collate {
-            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
             collation: collation.clone(),
         },
         Expr::Cast { expr, type_name } => Expr::Cast {
-            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
             type_name: type_name.clone(),
         },
         Expr::Case {
@@ -5511,20 +6039,20 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
         } => Expr::Case {
             base: base
                 .as_ref()
-                .map(|base| substitute_aggregates(base, rows, source).map(Box::new))
+                .map(|base| substitute_aggregates(base, rows, source, outer, pager).map(Box::new))
                 .transpose()?,
             whens: whens
                 .iter()
                 .map(|(when, then)| {
                     Ok((
-                        substitute_aggregates(when, rows, source)?,
-                        substitute_aggregates(then, rows, source)?,
+                        substitute_aggregates(when, rows, source, outer, pager)?,
+                        substitute_aggregates(then, rows, source, outer, pager)?,
                     ))
                 })
                 .collect::<Result<_>>()?,
             else_expr: else_expr
                 .as_ref()
-                .map(|expr| substitute_aggregates(expr, rows, source).map(Box::new))
+                .map(|expr| substitute_aggregates(expr, rows, source, outer, pager).map(Box::new))
                 .transpose()?,
         },
         Expr::Subquery(select) => Expr::Subquery(select.clone()),
@@ -5537,7 +6065,7 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
             subquery,
             not,
         } => Expr::InSubquery {
-            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
             subquery: subquery.clone(),
             not: *not,
         },
@@ -5545,7 +6073,9 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
             action: *action,
             message: message
                 .as_ref()
-                .map(|message| substitute_aggregates(message, rows, source).map(Box::new))
+                .map(|message| {
+                    substitute_aggregates(message, rows, source, outer, pager).map(Box::new)
+                })
                 .transpose()?,
         },
         Expr::Window {
@@ -5555,16 +6085,16 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
         } => {
             let mut window = window.clone();
             for expr in &mut window.partition_by {
-                *expr = substitute_aggregates(expr, rows, source)?;
+                *expr = substitute_aggregates(expr, rows, source, outer, pager)?;
             }
             for term in &mut window.order_by {
-                term.expr = substitute_aggregates(&term.expr, rows, source)?;
+                term.expr = substitute_aggregates(&term.expr, rows, source, outer, pager)?;
             }
             if let Some(frame) = &mut window.frame {
                 for bound in [&mut frame.start, &mut frame.end] {
                     match bound {
                         FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
-                            **expr = substitute_aggregates(expr, rows, source)?;
+                            **expr = substitute_aggregates(expr, rows, source, outer, pager)?;
                         }
                         FrameBound::UnboundedPreceding
                         | FrameBound::CurrentRow
@@ -5573,10 +6103,12 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
                 }
             }
             Expr::Window {
-                function: Box::new(substitute_aggregates(function, rows, source)?),
+                function: Box::new(substitute_aggregates(function, rows, source, outer, pager)?),
                 filter: filter
                     .as_ref()
-                    .map(|filter| substitute_aggregates(filter, rows, source).map(Box::new))
+                    .map(|filter| {
+                        substitute_aggregates(filter, rows, source, outer, pager).map(Box::new)
+                    })
                     .transpose()?,
                 window,
             }
@@ -5601,6 +6133,8 @@ fn aggregate(
     distinct: bool,
     rows: &[&SourceRow],
     source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
 ) -> Result<Value> {
     let lower = name.to_ascii_lowercase();
 
@@ -5622,8 +6156,9 @@ fn aggregate(
     let mut values = Vec::with_capacity(rows.len());
     for row in rows {
         let scope = row_scope(&source.tables, row);
-        let context = RowContext { tables: &scope };
-        values.push(eval::eval(&args[0], &context)?);
+        let context = RowContext::nested(&scope, outer);
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        values.push(eval::eval_with(&args[0], &context, &mut hooks)?);
     }
 
     if distinct {
@@ -5643,8 +6178,9 @@ fn aggregate(
         match rows.first() {
             Some(row) => {
                 let scope = row_scope(&source.tables, row);
-                let context = RowContext { tables: &scope };
-                Some(eval::eval(&args[1], &context)?.to_cli_string())
+                let context = RowContext::nested(&scope, outer);
+                let mut hooks = ExecutorHooks { pager };
+                Some(eval::eval_with(&args[1], &context, &mut hooks)?.to_cli_string())
             }
             None => Some(",".to_owned()),
         }
@@ -5682,21 +6218,29 @@ fn dedupe(rows: Vec<KeyedRow>) -> Vec<KeyedRow> {
     out
 }
 
-fn row_limits(select: &Select) -> Result<(Option<usize>, usize)> {
+fn row_limits(pager: &mut Pager, select: &Select) -> Result<(Option<usize>, usize)> {
     let limit = match &select.limit {
-        Some(expr) => limit_value(&eval_constant(expr)?)?,
+        Some(expr) => limit_value(&eval_constant_query(pager, expr)?)?,
         None => None,
     };
     let offset = match &select.offset {
-        Some(expr) => offset_value(&eval_constant(expr)?)?,
+        Some(expr) => offset_value(&eval_constant_query(pager, expr)?)?,
         None => 0,
     };
     Ok((limit, offset))
 }
 
 fn eval_constant(expr: &Expr) -> Result<Value> {
-    let context = RowContext { tables: &[] };
+    let context = RowContext::new(&[]);
     eval::eval(expr, &context)
+}
+
+/// Evaluates a constant expression that may contain an uncorrelated
+/// subquery (LIMIT and OFFSET have no enclosing scope).
+fn eval_constant_query(pager: &mut Pager, expr: &Expr) -> Result<Value> {
+    let context = RowContext::new(&[]);
+    let mut hooks = ExecutorHooks { pager };
+    eval::eval_with(expr, &context, &mut hooks)
 }
 
 fn limit_value(value: &Value) -> Result<Option<usize>> {
@@ -6310,7 +6854,7 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
                     hidden: &[],
                     merged: Vec::new(),
                 }];
-                let context = RowContext { tables: &scope };
+                let context = RowContext::new(&scope);
                 eval::is_truthy(&eval::eval(filter, &context)?)
             }
             None => true,
@@ -6415,7 +6959,7 @@ fn execute_delete_without_rowid(
                     hidden: &[],
                     merged: Vec::new(),
                 }];
-                let context = RowContext { tables: &scope };
+                let context = RowContext::new(&scope);
                 eval::is_truthy(&eval::eval(filter, &context)?)
             }
             None => true,
@@ -6524,7 +7068,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
                     hidden: &[],
                     merged: Vec::new(),
                 }];
-                let context = RowContext { tables: &scope };
+                let context = RowContext::new(&scope);
                 eval::is_truthy(&eval::eval(filter, &context)?)
             }
             None => true,
@@ -6549,7 +7093,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
             hidden: &[],
             merged: Vec::new(),
         }];
-        let context = RowContext { tables: &scope };
+        let context = RowContext::new(&scope);
 
         let mut new_values = values.clone();
         let mut new_rowid = rowid;
@@ -6833,7 +7377,7 @@ fn execute_update_without_rowid(
                     hidden: &[],
                     merged: Vec::new(),
                 }];
-                let context = RowContext { tables: &scope };
+                let context = RowContext::new(&scope);
                 eval::is_truthy(&eval::eval(filter, &context)?)
             }
             None => true,
@@ -6862,7 +7406,7 @@ fn execute_update_without_rowid(
                 hidden: &[],
                 merged: Vec::new(),
             }];
-            let context = RowContext { tables: &scope };
+            let context = RowContext::new(&scope);
             for (column, expr) in &update.assignments {
                 let index = def
                     .columns
@@ -7026,7 +7570,7 @@ fn execute_update_view(pager: &mut Pager, update: &Update) -> Result<()> {
                 hidden: &[],
                 merged: Vec::new(),
             }];
-            let context = RowContext { tables: &scope };
+            let context = RowContext::new(&scope);
             for (column, expr) in &update.assignments {
                 let index = columns
                     .iter()
@@ -8365,7 +8909,7 @@ fn upsert_update(
             merged: Vec::new(),
         },
     ];
-    let context = RowContext { tables: &scope };
+    let context = RowContext::new(&scope);
     if let Some(filter) = filter
         && !eval::is_truthy(&eval::eval(filter, &context)?)
     {
@@ -8558,7 +9102,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
             }
             out
         }
-        InsertSource::Select(select) => execute_select(pager, select)?.rows,
+        InsertSource::Select(query) => execute_query(pager, query)?.rows,
         InsertSource::DefaultValues => vec![Vec::new()],
     };
 
@@ -8820,7 +9364,7 @@ fn eval_returning(
         hidden: &[],
         merged: Vec::new(),
     }];
-    let context = RowContext { tables: &scope };
+    let context = RowContext::new(&scope);
     let mut out = Vec::new();
     for item in items {
         match item {
@@ -8880,7 +9424,7 @@ fn execute_insert_without_rowid(
             }
             out
         }
-        InsertSource::Select(select) => execute_select(pager, select)?.rows,
+        InsertSource::Select(query) => execute_query(pager, query)?.rows,
         InsertSource::DefaultValues => vec![Vec::new()],
     };
 
@@ -8981,7 +9525,7 @@ fn execute_insert_view(pager: &mut Pager, insert: &Insert) -> Result<()> {
             }
             out
         }
-        InsertSource::Select(select) => execute_select(pager, select)?.rows,
+        InsertSource::Select(query) => execute_query(pager, query)?.rows,
         InsertSource::DefaultValues => vec![Vec::new()],
     };
 
@@ -9184,7 +9728,9 @@ mod tests {
             let Some(fast) = fast else {
                 panic!("{sql} did not take the vector path");
             };
-            let slow = execute_select_scalar(&mut pager, &select).unwrap().result;
+            let slow = execute_select_scalar(&mut pager, &select, None)
+                .unwrap()
+                .result;
             assert_eq!(fast.columns, slow.columns, "columns for {sql}");
             let mut fast_rows = fast.rows;
             let mut slow_rows = slow.rows;

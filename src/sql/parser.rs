@@ -8,10 +8,10 @@ use crate::{
             ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Cte, Delete,
             DropIndex, DropTable, DropTrigger, DropView, Expr, FrameBound, FrameExclude, FrameSpec,
             FrameUnits, IndexOrigin, IndexTerm, IndexedColumn, Insert, InsertSource,
-            JoinConstraint, JoinKind, Literal, OrderTerm, Pragma, PragmaValue, RaiseAction, Select,
-            SelectItem, Statement, TableDef, TableRef, TableSource, TriggerEvent, TriggerTiming,
-            UnaryOp, Update, Upsert, UpsertAction, UpsertTarget, Vacuum, WindowDef, WindowSpec,
-            With,
+            JoinConstraint, JoinKind, Literal, OrderTerm, Pragma, PragmaValue, Query, RaiseAction,
+            Select, SelectItem, Statement, TableDef, TableRef, TableSource, TriggerEvent,
+            TriggerTiming, UnaryOp, Update, Upsert, UpsertAction, UpsertTarget, Vacuum, WindowDef,
+            WindowSpec, With,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -139,7 +139,7 @@ struct PendingConstraint {
 #[allow(clippy::large_enum_variant)]
 enum InTarget {
     List(Vec<Expr>),
-    Subquery(Select),
+    Subquery(Query),
 }
 
 impl<'a> Parser<'a> {
@@ -414,7 +414,10 @@ impl<'a> Parser<'a> {
             }
             self.expect_keyword(Keyword::As)?;
             self.expect_punct(Punct::LParen)?;
-            let body = Box::new(self.parse_subquery_body()?);
+            let body = Box::new(match self.parse_subquery_body()? {
+                Query::Select(select) => select,
+                Query::Compound(_) => return self.syntax("compound subqueries are not supported"),
+            });
             self.expect_punct(Punct::RParen)?;
             ctes.push(Cte {
                 name,
@@ -1499,10 +1502,10 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword(Keyword::Exists) => {
                 self.expect_punct(Punct::LParen)?;
-                let select = self.parse_subquery_body()?;
+                let query = self.parse_subquery_body()?;
                 self.expect_punct(Punct::RParen)?;
                 Ok(Expr::Exists {
-                    subquery: Box::new(select),
+                    subquery: Box::new(query),
                     not: false,
                 })
             }
@@ -1607,23 +1610,36 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Punct(Punct::LParen) => {
                 if self.peek_is_keyword(Keyword::Select) || self.peek_is_keyword(Keyword::With) {
-                    let select = self.parse_subquery_body()?;
+                    let query = self.parse_subquery_body()?;
                     self.expect_punct(Punct::RParen)?;
-                    Ok(Expr::Subquery(Box::new(select)))
+                    Ok(Expr::Subquery(Box::new(query)))
                 } else {
                     let expr = self.parse_expr()?;
-                    self.expect_punct(Punct::RParen)?;
-                    Ok(Expr::Parenthesized(Box::new(expr)))
+                    if self.eat_punct(Punct::Comma) {
+                        let mut items = vec![expr];
+                        loop {
+                            items.push(self.parse_expr()?);
+                            if !self.eat_punct(Punct::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect_punct(Punct::RParen)?;
+                        Ok(Expr::Row(items))
+                    } else {
+                        self.expect_punct(Punct::RParen)?;
+                        Ok(Expr::Parenthesized(Box::new(expr)))
+                    }
                 }
             }
             other => self.syntax(format!("unexpected token in expression: {other:?}")),
         }
     }
 
-    fn parse_subquery_body(&mut self) -> Result<Select> {
+    fn parse_subquery_body(&mut self) -> Result<Query> {
         match self.parse_select_statement()? {
-            Statement::Select(select) => Ok(select),
-            _ => self.syntax("compound subqueries are not supported"),
+            Statement::Select(select) => Ok(Query::Select(select)),
+            Statement::Compound(compound) => Ok(Query::Compound(compound)),
+            _ => self.syntax("expected a SELECT"),
         }
     }
 
