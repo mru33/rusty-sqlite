@@ -844,6 +844,17 @@ pub struct Delete {
     pub returning: Vec<SelectItem>,
 }
 
+/// One term of a `CREATE INDEX` column list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexTerm {
+    /// Column name.
+    pub name: String,
+    /// Explicit `COLLATE` name, if written.
+    pub collation: Option<String>,
+    /// Whether the term was written `DESC`.
+    pub descending: bool,
+}
+
 /// A CREATE INDEX statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateIndex {
@@ -852,7 +863,7 @@ pub struct CreateIndex {
     /// Indexed table.
     pub table: String,
     /// Indexed columns, in index order.
-    pub columns: Vec<String>,
+    pub columns: Vec<IndexTerm>,
     /// Whether the index is UNIQUE.
     pub unique: bool,
     /// The original statement text, stored in `sqlite_schema`.

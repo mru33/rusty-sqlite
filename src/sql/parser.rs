@@ -7,10 +7,10 @@ use crate::{
             AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, ConflictAction, CreateIndex,
             CreateTable, CreateTrigger, CreateView, Cte, Delete, DropIndex, DropTable, DropTrigger,
             DropView, Expr, FrameBound, FrameExclude, FrameSpec, FrameUnits, IndexOrigin,
-            IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind, Literal, OrderTerm,
-            Pragma, PragmaValue, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
-            TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert, UpsertAction,
-            UpsertTarget, WindowDef, WindowSpec, With,
+            IndexTerm, IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind, Literal,
+            OrderTerm, Pragma, PragmaValue, RaiseAction, Select, SelectItem, Statement, TableDef,
+            TableRef, TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert,
+            UpsertAction, UpsertTarget, WindowDef, WindowSpec, With,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -841,10 +841,25 @@ impl<'a> Parser<'a> {
         self.expect_punct(Punct::LParen)?;
         let mut columns = Vec::new();
         loop {
-            columns.push(self.ident()?);
-            if !self.eat_keyword(Keyword::Asc) {
-                self.eat_keyword(Keyword::Desc);
+            let name = self.ident()?;
+            let mut collation = None;
+            let mut descending = false;
+            loop {
+                if self.eat_keyword(Keyword::Collate) {
+                    collation = Some(self.ident()?);
+                } else if self.eat_keyword(Keyword::Asc) {
+                    descending = false;
+                } else if self.eat_keyword(Keyword::Desc) {
+                    descending = true;
+                } else {
+                    break;
+                }
             }
+            columns.push(IndexTerm {
+                name,
+                collation,
+                descending,
+            });
             if !self.eat_punct(Punct::Comma) {
                 break;
             }

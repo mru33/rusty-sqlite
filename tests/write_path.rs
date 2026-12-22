@@ -875,7 +875,7 @@ fn update_applies_rows_in_rowid_order_for_unique_keys() {
 }
 
 #[test]
-fn descending_and_nocase_autoindexes_are_created_but_refuse_writes() {
+fn descending_and_nocase_autoindexes_accept_writes() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
@@ -892,28 +892,14 @@ fn descending_and_nocase_autoindexes_are_created_but_refuse_writes() {
         )
         .unwrap();
         executor::execute(&mut pager, "CREATE TABLE n(a TEXT COLLATE NOCASE UNIQUE)").unwrap();
-        assert!(matches!(
-            executor::execute(&mut pager, "INSERT INTO d VALUES (1, 'x')"),
-            Err(Error::Unsupported(_))
-        ));
-        assert!(matches!(
-            executor::execute(&mut pager, "INSERT INTO n VALUES ('x')"),
-            Err(Error::Unsupported(_))
-        ));
+        executor::execute(&mut pager, "INSERT INTO d VALUES (1, 'x')").unwrap();
+        executor::execute(&mut pager, "INSERT INTO n VALUES ('x')").unwrap();
+        // Uniqueness is enforced through the DESC and NOCASE autoindexes.
+        assert!(executor::execute(&mut pager, "INSERT INTO d VALUES (1, 'y')").is_err());
+        assert!(executor::execute(&mut pager, "INSERT INTO n VALUES ('X')").is_err());
     }
 
-    // The schema rows are faithful: the reference engine can use the tables.
     assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
-    sqlite3(
-        &db,
-        "INSERT INTO d VALUES (1, 'x'); INSERT INTO n VALUES ('x');",
-    );
-    let duplicate = Command::new(SQLITE3)
-        .arg(&db)
-        .arg("INSERT INTO d VALUES (1, 'y');")
-        .output()
-        .unwrap();
-    assert!(!duplicate.status.success());
     assert_eq!(
         sqlite3(
             &db,

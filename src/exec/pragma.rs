@@ -618,27 +618,26 @@ fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
             Ok(create) => create
                 .columns
                 .iter()
-                .map(|name| {
+                .map(|term| {
                     let column = def.as_ref().and_then(|def| {
                         def.columns
                             .iter()
-                            .position(|candidate| candidate.name.eq_ignore_ascii_case(name))
+                            .position(|candidate| candidate.name.eq_ignore_ascii_case(&term.name))
                     });
-                    let collation = def
-                        .as_ref()
-                        .zip(column)
-                        .and_then(|(def, index)| {
-                            def.columns
-                                .get(index)?
-                                .collation
-                                .as_deref()
-                                .and_then(Collation::from_name)
+                    let collation = term
+                        .collation
+                        .as_deref()
+                        .or_else(|| {
+                            def.as_ref().zip(column).and_then(|(def, index)| {
+                                def.columns.get(index)?.collation.as_deref()
+                            })
                         })
+                        .and_then(Collation::from_name)
                         .unwrap_or_default();
                     IndexKey {
                         column,
                         collation,
-                        descending: false,
+                        descending: term.descending,
                     }
                 })
                 .collect(),
@@ -700,22 +699,24 @@ fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
                     continue;
                 }
                 let seqno = rows.len() as i64;
+                let collation = pk
+                    .collation
+                    .as_deref()
+                    .or_else(|| {
+                        def.columns
+                            .get(pk.column)
+                            .and_then(|column| column.collation.as_deref())
+                    })
+                    .and_then(Collation::from_name)
+                    .unwrap_or_default();
                 rows.push(vec![
                     Value::Integer(seqno),
                     Value::Integer(pk.column as i64),
                     def.columns
                         .get(pk.column)
                         .map_or(Value::Null, |column| Value::Text(column.name.clone())),
-                    Value::Integer(0),
-                    Value::Text(
-                        collation_name(
-                            pk.collation
-                                .as_deref()
-                                .and_then(Collation::from_name)
-                                .unwrap_or_default(),
-                        )
-                        .to_owned(),
-                    ),
+                    Value::Integer(i64::from(pk.descending)),
+                    Value::Text(collation_name(collation).to_owned()),
                     Value::Integer(0),
                 ]);
             }

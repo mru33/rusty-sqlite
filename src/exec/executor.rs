@@ -22,6 +22,7 @@ use crate::{
         btree_write,
         btree_write::BtreeWriter,
         free,
+        keyinfo::{KeyField, KeyInfo},
         pager::Pager,
         record::{self, Affinity, Collation, Value},
         schema, table,
@@ -2781,8 +2782,8 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
 
     let scanned = if let Some((start, end)) = filter.and_then(|filter| rowid_bounds(filter, info)) {
         table::scan_range(pager, info.root, start, end)?
-    } else if let Some((index, probe)) =
-        filter.and_then(|filter| equality_probe(filter, &info.columns, &info.indexes))
+    } else if let Some((index, probe)) = filter
+        .and_then(|filter| equality_probe(filter, &info.columns, &info.collations, &info.indexes))
     {
         // The index stores values after column affinity, so the probe needs
         // the same conversion.
@@ -3522,6 +3523,13 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
             };
             if let Some((left_expr, column_index)) = probe
                 && let Some(lookup) = lookup_kind(&info, column_index)
+                && match &lookup {
+                    Lookup::Rowid => true,
+                    Lookup::Index(index) => {
+                        index.key_info.field(0).collation
+                            == join_probe_collation(&left_expr, column_index, &info, &source.tables)
+                    }
+                }
             {
                 source = join_with_lookup(
                     pager,
@@ -3736,6 +3744,45 @@ fn probe_for_join(
     })
 }
 
+/// Declared collation of a column expression over source tables.
+fn table_column_collation(expr: &Expr, tables: &[SourceTable]) -> Option<Collation> {
+    let Expr::Column { table, name } = expr else {
+        return None;
+    };
+    let find = |source: &SourceTable| {
+        source
+            .columns
+            .iter()
+            .position(|column| column.eq_ignore_ascii_case(name))
+            .and_then(|index| source.collations.get(index).copied())
+    };
+    if let Some(qualifier) = table {
+        return tables
+            .iter()
+            .find(|source| source.name.eq_ignore_ascii_case(qualifier))
+            .and_then(find);
+    }
+    tables.iter().find_map(find)
+}
+
+/// Collation of the equality used to probe a join index.
+fn join_probe_collation(
+    left_expr: &Expr,
+    column_index: usize,
+    info: &TableInfo,
+    tables: &[SourceTable],
+) -> Collation {
+    let right = Expr::Column {
+        table: Some(info.name.clone()),
+        name: info.columns.get(column_index).cloned().unwrap_or_default(),
+    };
+    explicit_collation(left_expr)
+        .or_else(|| explicit_collation(&right))
+        .or_else(|| table_column_collation(left_expr, tables))
+        .or_else(|| info.collations.get(column_index).copied())
+        .unwrap_or_default()
+}
+
 /// Nested-loop join of `right` into `left`.
 fn join(mut left: Source, right: Source, table_ref: &TableRef) -> Result<Source> {
     let right_table = right
@@ -3804,19 +3851,89 @@ fn join(mut left: Source, right: Source, table_ref: &TableRef) -> Result<Source>
     Ok(left)
 }
 
-/// Whether every indexed column compares with BINARY collation, so our
-/// byte-ordered index agrees with SQLite's.
-fn index_is_binary(def: &TableDef, column_indices: &[usize]) -> bool {
-    column_indices.iter().all(|&index| {
-        def.columns.get(index).is_none_or(|column| {
-            column
-                .collation
-                .as_deref()
-                .and_then(Collation::from_name)
-                .unwrap_or_default()
-                == Collation::Binary
+/// Resolves a collation name, defaulting to BINARY.
+fn resolve_collation(name: Option<&str>) -> Result<Collation> {
+    match name {
+        Some(name) => Collation::from_name(name).ok_or_else(|| Error::Collation(name.to_owned())),
+        None => Ok(Collation::default()),
+    }
+}
+
+/// Key rules of one index term, using its `COLLATE` or the column's.
+fn term_key_field(
+    def: &TableDef,
+    column: usize,
+    collation: Option<&str>,
+    descending: bool,
+) -> Result<KeyField> {
+    let name = collation.or_else(|| {
+        def.columns
+            .get(column)
+            .and_then(|column| column.collation.as_deref())
+    });
+    Ok(KeyField::new(resolve_collation(name)?, descending))
+}
+
+/// Primary key fields appended to a WITHOUT ROWID index, inheriting the
+/// primary key's collation and sort order.
+fn pk_suffix_fields(
+    def: &TableDef,
+    key: &[(usize, Option<String>)],
+) -> Result<Vec<(usize, KeyField)>> {
+    if !def.without_rowid {
+        return Ok(Vec::new());
+    }
+    let mut suffix = Vec::new();
+    for pk in &def.primary_key {
+        let collation = column_collation(def, pk);
+        if key.iter().any(|(column, existing)| {
+            *column == pk.column && same_collation(existing.as_deref(), collation.as_deref())
+        }) {
+            continue;
+        }
+        let field = KeyField::new(resolve_collation(collation.as_deref())?, pk.descending);
+        suffix.push((pk.column, field));
+    }
+    Ok(suffix)
+}
+
+/// Key rules for an index record: its terms, then the rowid or the primary
+/// key suffix. Also returns the suffix columns, in record order.
+fn index_key_info(
+    def: &TableDef,
+    terms: &[(usize, Option<String>, bool)],
+) -> Result<(KeyInfo, Vec<usize>)> {
+    let key: Vec<(usize, Option<String>)> = terms
+        .iter()
+        .map(|(column, collation, _)| {
+            let effective = collation.clone().or_else(|| {
+                def.columns
+                    .get(*column)
+                    .and_then(|column| column.collation.clone())
+            });
+            (*column, effective)
         })
-    })
+        .collect();
+    let mut fields = Vec::with_capacity(terms.len() + def.primary_key.len() + 1);
+    for (column, collation, descending) in terms {
+        fields.push(term_key_field(
+            def,
+            *column,
+            collation.as_deref(),
+            *descending,
+        )?);
+    }
+    let suffix = pk_suffix_fields(def, &key)?;
+    for (_, field) in &suffix {
+        fields.push(*field);
+    }
+    if !def.without_rowid {
+        fields.push(KeyField::ASC_BINARY);
+    }
+    Ok((
+        KeyInfo::new(fields),
+        suffix.iter().map(|(column, _)| *column).collect(),
+    ))
 }
 
 /// Builds index metadata for indexes we can parse and safely use.
@@ -3840,46 +3957,78 @@ fn readable_indexes(
             continue;
         }
         let mut column_indices = Vec::with_capacity(create.columns.len());
+        let mut terms = Vec::with_capacity(create.columns.len());
         let mut resolved = true;
-        for name in &create.columns {
+        for term in &create.columns {
             if let Some(index) = def
                 .columns
                 .iter()
-                .position(|column| column.name.eq_ignore_ascii_case(name))
+                .position(|column| column.name.eq_ignore_ascii_case(&term.name))
             {
                 column_indices.push(index);
+                terms.push((index, term.collation.clone(), term.descending));
             } else {
                 resolved = false;
                 break;
             }
         }
-        if resolved && index_is_binary(def, &column_indices) {
-            let collations = column_indices
-                .iter()
-                .map(|&index| {
-                    def.columns[index]
-                        .collation
-                        .as_deref()
-                        .and_then(Collation::from_name)
-                        .unwrap_or_default()
-                })
-                .collect();
+        if resolved && let Ok((key_info, pk_suffix)) = index_key_info(def, &terms) {
             indexes.push(IndexInfo {
                 root: entry.root_page,
                 column_indices,
-                collations,
+                key_info,
                 unique: false,
-                pk_suffix: Vec::new(),
+                pk_suffix,
             });
         }
     }
     indexes
 }
 
-/// Matches `column = constant` against the first column of an index.
+/// Explicit `COLLATE` on an expression, looking through parentheses.
+fn explicit_collation(expr: &Expr) -> Option<Collation> {
+    match expr {
+        Expr::Collate { collation, .. } => Collation::from_name(collation),
+        Expr::Parenthesized(inner) => explicit_collation(inner),
+        _ => None,
+    }
+}
+
+/// Declared collation of a column expression.
+fn column_declared_collation(
+    expr: &Expr,
+    columns: &[String],
+    collations: &[Collation],
+) -> Option<Collation> {
+    let Expr::Column { name, .. } = expr else {
+        return None;
+    };
+    columns
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(name))
+        .and_then(|index| collations.get(index).copied())
+}
+
+/// Collation of a binary comparison, matching the evaluator's precedence.
+fn comparison_collation(
+    left: &Expr,
+    right: &Expr,
+    columns: &[String],
+    collations: &[Collation],
+) -> Collation {
+    explicit_collation(left)
+        .or_else(|| explicit_collation(right))
+        .or_else(|| column_declared_collation(left, columns, collations))
+        .or_else(|| column_declared_collation(right, columns, collations))
+        .unwrap_or_default()
+}
+
+/// Matches `column = constant` against the first column of an index whose
+/// first field uses the predicate's collation.
 fn equality_probe<'a>(
     filter: &Expr,
     columns: &[String],
+    collations: &[Collation],
     indexes: &'a [IndexInfo],
 ) -> Option<(&'a IndexInfo, Value)> {
     let Expr::Binary {
@@ -3901,9 +4050,11 @@ fn equality_probe<'a>(
     let column_index = columns
         .iter()
         .position(|candidate| candidate.eq_ignore_ascii_case(column))?;
-    let index = indexes
-        .iter()
-        .find(|index| index.column_indices.first() == Some(&column_index))?;
+    let predicate_collation = comparison_collation(left, right, columns, collations);
+    let index = indexes.iter().find(|index| {
+        index.column_indices.first() == Some(&column_index)
+            && index.key_info.field(0).collation == predicate_collation
+    })?;
     Some((index, value))
 }
 
@@ -4014,13 +4165,12 @@ fn index_lookup(
 ) -> Result<Vec<(i64, Vec<Value>)>> {
     let mut rowids = Vec::new();
     {
-        let mut cursor = IndexCursor::seek(pager, index.root, std::slice::from_ref(probe))?;
+        let prefix = std::slice::from_ref(probe);
+        let mut cursor =
+            IndexCursor::seek_with_key_info(pager, index.root, prefix, &index.key_info)?;
         while let Some(entry) = cursor.next_row() {
             let values = record::parse(&entry?)?;
-            let matches = values
-                .first()
-                .is_some_and(|value| value.compare(probe) == Some(Ordering::Equal));
-            if !matches {
+            if index.key_info.compare_prefix(prefix, &values) != Ordering::Equal {
                 break;
             }
             match values.last() {
@@ -4889,17 +5039,32 @@ fn load_without_rowid_rows(
     Ok((columns, rows))
 }
 
-/// Collations of the primary key columns, in PK order.
-fn without_rowid_key_collations(def: &TableDef) -> Vec<Collation> {
-    def.primary_key
-        .iter()
-        .map(|pk| {
-            pk.collation
-                .as_deref()
-                .and_then(Collation::from_name)
-                .unwrap_or_default()
-        })
-        .collect()
+/// Key rules of a WITHOUT ROWID table b-tree: primary key fields (deduped by
+/// column and collation, inheriting the PK's collation and sort order) then
+/// the remaining payload columns ascending BINARY.
+fn without_rowid_key_info(def: &TableDef) -> Result<KeyInfo> {
+    let mut fields = Vec::new();
+    let mut seen: Vec<(usize, Option<String>)> = Vec::new();
+    for pk in &def.primary_key {
+        let collation = column_collation(def, pk);
+        if seen.iter().any(|(column, existing)| {
+            *column == pk.column && same_collation(existing.as_deref(), collation.as_deref())
+        }) {
+            continue;
+        }
+        seen.push((pk.column, collation.clone()));
+        fields.push(KeyField::new(
+            resolve_collation(collation.as_deref())?,
+            pk.descending,
+        ));
+    }
+    let pk_columns: Vec<usize> = seen.iter().map(|(column, _)| *column).collect();
+    for column in 0..def.columns.len() {
+        if !pk_columns.contains(&column) {
+            fields.push(KeyField::ASC_BINARY);
+        }
+    }
+    Ok(KeyInfo::new(fields))
 }
 
 /// Enforces the implicit NOT NULL and uniqueness of a WITHOUT ROWID
@@ -4928,7 +5093,7 @@ fn check_without_rowid_pk(
     if key.iter().any(Value::is_nan) {
         return Ok(());
     }
-    if key_exists(pager, root, &key, &without_rowid_key_collations(def))? {
+    if key_exists(pager, root, &key, &without_rowid_key_info(def)?)? {
         let columns: Vec<String> = def
             .primary_key
             .iter()
@@ -4951,17 +5116,18 @@ fn rebuild_without_rowid(
     table: &str,
     rows: &[Vec<Value>],
 ) -> Result<()> {
+    let table_key = without_rowid_key_info(def)?;
     free::free_children(pager, root)?;
-    BtreeWriter::index(pager, root).reset()?;
+    BtreeWriter::index_with_key_info(pager, root, table_key.clone()).reset()?;
     for index in indexes {
         free::free_children(pager, index.root)?;
-        BtreeWriter::index(pager, index.root).reset()?;
+        BtreeWriter::index_with_key_info(pager, index.root, index.key_info.clone()).reset()?;
     }
     for values in rows {
         check_without_rowid_pk(pager, root, def, values, table)?;
         check_index_conflicts(pager, indexes, values, table, def)?;
         let payload = without_rowid_payload(def, values);
-        BtreeWriter::index(pager, root).insert_entry(&payload)?;
+        BtreeWriter::index_with_key_info(pager, root, table_key.clone()).insert_entry(&payload)?;
         insert_index_entries(pager, indexes, values, None)?;
     }
     Ok(())
@@ -4971,7 +5137,8 @@ fn rebuild_without_rowid(
 struct IndexInfo {
     root: u32,
     column_indices: Vec<usize>,
-    collations: Vec<Collation>,
+    /// Comparison rules for the whole index record, including its suffix.
+    key_info: KeyInfo,
     unique: bool,
     /// Primary key columns appended after the key on WITHOUT ROWID tables.
     pk_suffix: Vec<usize>,
@@ -4984,24 +5151,6 @@ fn column_collation(def: &TableDef, indexed: &IndexedColumn) -> Option<String> {
             .get(indexed.column)
             .and_then(|c| c.collation.clone())
     })
-}
-
-/// Primary key columns not already present in an index key, in PK order.
-fn primary_key_suffix(def: &TableDef, key: &[(usize, Option<String>)]) -> Vec<usize> {
-    if !def.without_rowid {
-        return Vec::new();
-    }
-    let mut suffix = Vec::new();
-    for pk in &def.primary_key {
-        let collation = column_collation(def, pk);
-        if key.iter().any(|(column, existing)| {
-            *column == pk.column && same_collation(existing.as_deref(), collation.as_deref())
-        }) {
-            continue;
-        }
-        suffix.push(pk.column);
-    }
-    suffix
 }
 
 fn load_indexes(pager: &mut Pager, table_name: &str, def: &TableDef) -> Result<Vec<IndexInfo>> {
@@ -5025,40 +5174,18 @@ fn load_indexes(pager: &mut Pager, table_name: &str, def: &TableDef) -> Result<V
                 .iter()
                 .map(|column| column.column)
                 .collect();
-            if constraint.columns.iter().any(|column| column.descending) {
-                return Err(Error::Unsupported("descending automatic indexes"));
-            }
-            let collations = constraint
+            let terms: Vec<(usize, Option<String>, bool)> = constraint
                 .columns
                 .iter()
-                .map(|column| match column.collation.as_deref() {
-                    Some(name) => {
-                        Collation::from_name(name).ok_or_else(|| Error::Collation(name.to_owned()))
-                    }
-                    None => Ok(Collation::default()),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if collations
-                .iter()
-                .any(|collation| *collation != Collation::Binary)
-            {
-                return Err(Error::Unsupported(
-                    "automatic indexes on non-BINARY collations",
-                ));
-            }
+                .map(|column| (column.column, column.collation.clone(), column.descending))
+                .collect();
+            let (key_info, pk_suffix) = index_key_info(def, &terms)?;
             indexes.push(IndexInfo {
                 root: entry.root_page,
                 column_indices,
-                collations,
+                key_info,
                 unique: true,
-                pk_suffix: {
-                    let key: Vec<(usize, Option<String>)> = constraint
-                        .columns
-                        .iter()
-                        .map(|column| (column.column, column_collation(def, column)))
-                        .collect();
-                    primary_key_suffix(def, &key)
-                },
+                pk_suffix,
             });
             continue;
         };
@@ -5066,39 +5193,24 @@ fn load_indexes(pager: &mut Pager, table_name: &str, def: &TableDef) -> Result<V
         if create.unique {
             return Err(Error::Unsupported("UNIQUE indexes"));
         }
-        let column_indices = create
-            .columns
-            .iter()
-            .map(|name| {
-                def.columns
-                    .iter()
-                    .position(|column| column.name.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| Error::NoSuchColumn(name.clone()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if !index_is_binary(def, &column_indices) {
-            return Err(Error::Unsupported("indexes on non-BINARY collations"));
+        let mut column_indices = Vec::with_capacity(create.columns.len());
+        let mut terms = Vec::with_capacity(create.columns.len());
+        for term in &create.columns {
+            let index = def
+                .columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(&term.name))
+                .ok_or_else(|| Error::NoSuchColumn(term.name.clone()))?;
+            column_indices.push(index);
+            terms.push((index, term.collation.clone(), term.descending));
         }
-        let collations = column_indices
-            .iter()
-            .map(|&index| {
-                def.columns[index]
-                    .collation
-                    .as_deref()
-                    .and_then(Collation::from_name)
-                    .unwrap_or_default()
-            })
-            .collect();
-        let key: Vec<(usize, Option<String>)> = column_indices
-            .iter()
-            .map(|&index| (index, def.columns[index].collation.clone()))
-            .collect();
+        let (key_info, pk_suffix) = index_key_info(def, &terms)?;
         indexes.push(IndexInfo {
             root: entry.root_page,
             column_indices,
-            collations,
+            key_info,
             unique: false,
-            pk_suffix: primary_key_suffix(def, &key),
+            pk_suffix,
         });
     }
     Ok(indexes)
@@ -5150,7 +5262,8 @@ fn insert_index_entries(
 ) -> Result<()> {
     for index in indexes {
         let payload = record::encode(&index_record_for(index, values, rowid));
-        BtreeWriter::index(pager, index.root).insert_entry(&payload)?;
+        BtreeWriter::index_with_key_info(pager, index.root, index.key_info.clone())
+            .insert_entry(&payload)?;
     }
     Ok(())
 }
@@ -5163,7 +5276,9 @@ fn delete_index_entries(
 ) -> Result<()> {
     for index in indexes {
         let payload = record::encode(&index_record_for(index, values, rowid));
-        if !BtreeWriter::index(pager, index.root).delete_entry(&payload)? {
+        if !BtreeWriter::index_with_key_info(pager, index.root, index.key_info.clone())
+            .delete_entry(&payload)?
+        {
             return Err(Error::InvalidDatabase("index entry not found"));
         }
     }
@@ -5184,40 +5299,23 @@ fn index_key(values: &[Value], column_indices: &[usize]) -> Option<Vec<Value>> {
     }
 }
 
-fn compare_key_columns(values: &[Value], key: &[Value], collations: &[Collation]) -> Ordering {
-    for (index, expected) in key.iter().enumerate() {
-        let Some(actual) = values.get(index) else {
-            return Ordering::Less;
-        };
-        let collation = collations.get(index).copied().unwrap_or_default();
-        let ordering = actual.sort_cmp_with(expected, collation);
-        if ordering != Ordering::Equal {
-            return ordering;
-        }
-    }
-    Ordering::Equal
-}
-
-fn key_exists(
-    pager: &mut Pager,
-    root: u32,
-    key: &[Value],
-    collations: &[Collation],
-) -> Result<bool> {
-    let mut cursor = IndexCursor::seek(pager, root, key)?;
+fn key_exists(pager: &mut Pager, root: u32, key: &[Value], key_info: &KeyInfo) -> Result<bool> {
+    let mut cursor = IndexCursor::seek_with_key_info(pager, root, key, key_info)?;
     while let Some(entry) = cursor.next_row() {
         let values = record::parse(&entry?)?;
-        match compare_key_columns(&values, key, collations) {
-            Ordering::Less => {}
+        match key_info.compare_prefix(key, &values) {
             Ordering::Equal => return Ok(true),
-            Ordering::Greater => return Ok(false),
+            // The key sorts after this entry: keep scanning.
+            Ordering::Greater => {}
+            // The key sorts before this entry: it cannot appear later.
+            Ordering::Less => return Ok(false),
         }
     }
     Ok(false)
 }
 
 fn index_key_exists(pager: &mut Pager, index: &IndexInfo, key: &[Value]) -> Result<bool> {
-    key_exists(pager, index.root, key, &index.collations)
+    key_exists(pager, index.root, key, &index.key_info)
 }
 
 fn unique_constraint_error(table: &str, columns: &[String]) -> Error {
@@ -5289,40 +5387,35 @@ fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
             create.name
         )));
     }
-    let column_indices: Vec<usize> = create
-        .columns
-        .iter()
-        .map(|name| {
-            def.columns
-                .iter()
-                .position(|column| column.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| Error::NoSuchColumn(name.clone()))
-        })
-        .collect::<Result<_>>()?;
-
-    if !index_is_binary(&def, &column_indices) {
-        return Err(Error::Unsupported("indexes on non-BINARY collations"));
+    let mut column_indices = Vec::with_capacity(create.columns.len());
+    let mut terms = Vec::with_capacity(create.columns.len());
+    for term in &create.columns {
+        let index = def
+            .columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(&term.name))
+            .ok_or_else(|| Error::NoSuchColumn(term.name.clone()))?;
+        column_indices.push(index);
+        terms.push((index, term.collation.clone(), term.descending));
     }
+    let (key_info, pk_suffix) = index_key_info(&def, &terms)?;
 
     let index_root = btree_write::create_empty_tree(pager, btree_write::TreeKind::Index)?;
     if def.without_rowid {
-        let key: Vec<(usize, Option<String>)> = column_indices
-            .iter()
-            .map(|&index| (index, def.columns[index].collation.clone()))
-            .collect();
-        let pk_suffix = primary_key_suffix(&def, &key);
         for values in load_without_rowid_rows(pager, table_root, &def)?.1 {
             let mut entry: Vec<Value> = column_indices
                 .iter()
                 .map(|&index| values[index].clone())
                 .collect();
             entry.extend(pk_suffix.iter().map(|&index| values[index].clone()));
-            BtreeWriter::index(pager, index_root).insert_entry(&record::encode(&entry))?;
+            BtreeWriter::index_with_key_info(pager, index_root, key_info.clone())
+                .insert_entry(&record::encode(&entry))?;
         }
     } else {
         for (rowid, values) in load_rows_with_alias(pager, table_root, &def)?.1 {
             let payload = record::encode(&index_record(&column_indices, &values, rowid));
-            BtreeWriter::index(pager, index_root).insert_entry(&payload)?;
+            BtreeWriter::index_with_key_info(pager, index_root, key_info.clone())
+                .insert_entry(&payload)?;
         }
     }
 
@@ -6017,29 +6110,14 @@ fn validate_without_rowid_primary_key(table: &str, def: &TableDef) -> Result<()>
     }
     let mut seen: Vec<usize> = Vec::new();
     for pk in &def.primary_key {
-        if pk.descending {
-            return Err(Error::Unsupported(
-                "DESC primary key columns on WITHOUT ROWID tables",
-            ));
-        }
+        // A repeated column with a different collation would need more than
+        // one record field, which the layout does not model yet.
         if seen.contains(&pk.column) {
             return Err(Error::Unsupported(
                 "repeated primary key columns on WITHOUT ROWID tables",
             ));
         }
         seen.push(pk.column);
-        let collation = pk.collation.as_deref().or_else(|| {
-            def.columns
-                .get(pk.column)
-                .and_then(|c| c.collation.as_deref())
-        });
-        if let Some(name) = collation
-            && !name.eq_ignore_ascii_case("BINARY")
-        {
-            return Err(Error::Unsupported(
-                "non-BINARY primary key collations on WITHOUT ROWID tables",
-            ));
-        }
     }
     Ok(())
 }
@@ -6532,11 +6610,12 @@ fn index_conflicting_row(
     index: &IndexInfo,
     key: &[Value],
 ) -> Result<Option<(i64, Vec<Value>)>> {
-    let mut cursor = IndexCursor::seek(pager, index.root, key)?;
+    let mut cursor = IndexCursor::seek_with_key_info(pager, index.root, key, &index.key_info)?;
     while let Some(entry) = cursor.next_row() {
         let values = record::parse(&entry?)?;
-        match compare_key_columns(&values, key, &index.collations) {
-            Ordering::Less => {}
+        match index.key_info.compare_prefix(key, &values) {
+            // The key sorts after this entry: keep scanning.
+            Ordering::Greater => {}
             Ordering::Equal => {
                 let rowid = match values.last() {
                     Some(Value::Integer(rowid)) => *rowid,
@@ -6547,7 +6626,8 @@ fn index_conflicting_row(
                 ))?;
                 return Ok(Some((rowid, row)));
             }
-            Ordering::Greater => return Ok(None),
+            // The key sorts before this entry: it cannot appear later.
+            Ordering::Less => return Ok(None),
         }
     }
     Ok(None)
@@ -7221,6 +7301,7 @@ fn execute_insert_without_rowid(
         .map(|column| column.name.clone())
         .collect();
     let indexes = load_indexes(pager, table_name, def)?;
+    let table_key = without_rowid_key_info(def)?;
 
     let input_rows: Vec<Vec<Value>> = match &insert.source {
         InsertSource::Values(rows) => {
@@ -7282,7 +7363,7 @@ fn execute_insert_without_rowid(
         check_without_rowid_pk(pager, root, def, &values, table_name)?;
         check_index_conflicts(pager, &indexes, &values, table_name, def)?;
         let payload = without_rowid_payload(def, &values);
-        BtreeWriter::index(pager, root).insert_entry(&payload)?;
+        BtreeWriter::index_with_key_info(pager, root, table_key.clone()).insert_entry(&payload)?;
         insert_index_entries(pager, &indexes, &values, None)?;
 
         if after {
