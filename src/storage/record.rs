@@ -552,6 +552,12 @@ pub fn decode_projected(payload: &[u8], targets: &[FieldTarget], out: &mut [Valu
     let mut header = varint_len;
     let mut body = header_size;
     let mut field = 0;
+    // Sorted targets (the common identity projection) advance a cursor
+    // instead of rescanning the list for every field.
+    let sorted = targets
+        .windows(2)
+        .all(|pair| pair[0].field <= pair[1].field);
+    let mut cursor = 0;
     while header < header_size {
         let (serial_type, len) = varint::read(&payload[header..header_size])?;
         header += len;
@@ -562,21 +568,48 @@ pub fn decode_projected(payload: &[u8], targets: &[FieldTarget], out: &mut [Valu
         let bytes = payload
             .get(body..end)
             .ok_or(Error::InvalidDatabase("record body truncated"))?;
-        let mut decoded: Option<Value> = None;
-        for target in targets.iter().filter(|target| target.field == field) {
-            let slot = out.get_mut(target.out).ok_or(Error::InvalidDatabase(
-                "projected decode output slot out of range",
-            ))?;
-            *slot = if let Some(value) = &decoded {
-                value.clone()
-            } else {
-                let value = decode(serial_type, bytes)?;
-                decoded = Some(value.clone());
-                value
-            };
+        if sorted {
+            while cursor < targets.len() && targets[cursor].field < field {
+                cursor += 1;
+            }
+            let start = cursor;
+            while cursor < targets.len() && targets[cursor].field == field {
+                cursor += 1;
+            }
+            assign_targets(targets[start..cursor].iter(), out, serial_type, bytes)?;
+        } else {
+            assign_targets(
+                targets.iter().filter(|target| target.field == field),
+                out,
+                serial_type,
+                bytes,
+            )?;
         }
         body = end;
         field += 1;
+    }
+    Ok(())
+}
+
+/// Decodes one field once and writes it to every target slot.
+fn assign_targets<'a>(
+    targets: impl Iterator<Item = &'a FieldTarget>,
+    out: &mut [Value],
+    serial_type: u64,
+    bytes: &[u8],
+) -> Result<()> {
+    let mut decoded: Option<Value> = None;
+    for target in targets {
+        let slot = out.get_mut(target.out).ok_or(Error::InvalidDatabase(
+            "projected decode output slot out of range",
+        ))?;
+        *slot = if let Some(value) = &decoded {
+            value.clone()
+        } else {
+            let value = decode(serial_type, bytes)?;
+            decoded = Some(value.clone());
+            value
+        };
     }
     Ok(())
 }
