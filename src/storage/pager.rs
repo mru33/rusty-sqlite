@@ -175,6 +175,22 @@ fn journal_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Makes directory entry changes (journal create/delete) durable.
+fn sync_parent_directory(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent()
+            && let Ok(directory) = File::open(parent)
+        {
+            let _ = directory.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 struct Journal {
     file: File,
     path: PathBuf,
@@ -202,6 +218,9 @@ pub struct Pager {
     /// Set once commit starts writing the database file, so a failed commit
     /// keeps its journal for recovery.
     started_writing: bool,
+    /// Set when a failed commit may have left the database half written;
+    /// the pager must not be used again until reopened.
+    poisoned: bool,
     /// Whether an explicit transaction is open.
     in_transaction: bool,
     /// Snapshots for `SAVEPOINT`, outermost first.
@@ -266,6 +285,10 @@ impl Pager {
             header.database_size_pages = wal.db_size();
         }
 
+        if wal.is_none() {
+            clamp_database_size(&mut header, &file)?;
+        }
+
         let db_size_pages = header.database_size_pages;
         Ok(Self {
             file,
@@ -279,6 +302,7 @@ impl Pager {
             writable: false,
             wal,
             started_writing: false,
+            poisoned: false,
             in_transaction: false,
             savepoints: Vec::new(),
             recursive_triggers: false,
@@ -353,6 +377,9 @@ impl Pager {
             // The log header is unusable; start a fresh log on commit.
             wal = Some(Wal::empty(header.page_size));
         }
+        if wal.is_none() {
+            clamp_database_size(&mut header, &file)?;
+        }
 
         let db_size_pages = header.database_size_pages;
         Ok(Self {
@@ -367,6 +394,7 @@ impl Pager {
             writable: true,
             wal,
             started_writing: false,
+            poisoned: false,
             in_transaction: false,
             savepoints: Vec::new(),
             recursive_triggers: false,
@@ -411,7 +439,14 @@ impl Pager {
         match self.file.read_exact(&mut page) {
             Ok(()) => {}
             // Pages allocated but not written yet read as zeros.
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => page.fill(0),
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                if page_number > self.db_size_pages {
+                    return Err(Error::InvalidDatabase(
+                        "page number is past the end of the database",
+                    ));
+                }
+                page.fill(0);
+            }
             Err(err) => return Err(err.into()),
         }
         self.cache.insert(page_number, page.clone());
@@ -445,6 +480,8 @@ impl Pager {
         if self.header.freelist_pages > 0
             && let Some(page) = self.allocate_from_freelist()?
         {
+            // Reused pages may still hold old rows; never expose them.
+            self.write_page(page, &vec![0u8; self.header.page_size as usize])?;
             return Ok(page);
         }
         self.db_size_pages = self
@@ -452,6 +489,9 @@ impl Pager {
             .checked_add(1)
             .ok_or(Error::InvalidDatabase("database is full"))?;
         let page_number = self.db_size_pages;
+        if page_number == 1 {
+            return Err(Error::InvalidDatabase("cannot allocate page 1"));
+        }
         self.write_page(page_number, &vec![0u8; self.header.page_size as usize])?;
         Ok(page_number)
     }
@@ -459,6 +499,9 @@ impl Pager {
     fn allocate_from_freelist(&mut self) -> Result<Option<u32>> {
         let trunk_number = self.header.freelist_trunk;
         if trunk_number == 0 || trunk_number > self.db_size_pages {
+            // Inconsistent freelist metadata: ignore it rather than leak.
+            self.header.freelist_trunk = 0;
+            self.header.freelist_pages = 0;
             return Ok(None);
         }
         let mut trunk = self.read_page(trunk_number)?;
@@ -489,6 +532,11 @@ impl Pager {
         }
         if page_number == 0 || page_number > self.db_size_pages {
             return Err(Error::InvalidDatabase("cannot free an out-of-range page"));
+        }
+        if page_number == 1 || page_number == self.header.freelist_trunk {
+            return Err(Error::InvalidDatabase(
+                "cannot free the database header or the freelist trunk",
+            ));
         }
         let max_entries = self.header.usable_size() as usize / 4 - 2;
 
@@ -535,20 +583,34 @@ impl Pager {
 
     /// Sets `PRAGMA user_version`.
     pub fn set_user_version(&mut self, value: u32) -> Result<()> {
+        self.ensure_writable()?;
         self.header.user_version = value;
         self.write_header_u32(60, value)
     }
 
     /// Sets `PRAGMA application_id`.
     pub fn set_application_id(&mut self, value: u32) -> Result<()> {
+        self.ensure_writable()?;
         self.header.application_id = value;
         self.write_header_u32(68, value)
     }
 
     /// Sets `PRAGMA schema_version`.
     pub fn set_schema_version(&mut self, value: u32) -> Result<()> {
+        self.ensure_writable()?;
         self.header.schema_cookie = value;
         self.write_header_u32(40, value)
+    }
+
+    /// Fails when the pager cannot write.
+    fn ensure_writable(&self) -> Result<()> {
+        if self.writable {
+            Ok(())
+        } else {
+            Err(Error::Message(
+                "attempt to write a readonly database".to_owned(),
+            ))
+        }
     }
 
     /// Sets the schema format number. Format 4 enables descending indexes
@@ -789,6 +851,11 @@ impl Pager {
 
     /// Commits all staged pages, updating the database header.
     pub fn commit(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Unsupported(
+                "pager needs crash recovery; reopen the database",
+            ));
+        }
         if !self.writable {
             return Err(Error::Unsupported("committing a read-only database"));
         }
@@ -807,10 +874,40 @@ impl Pager {
             journal.file.write_all(&journal.count.to_be_bytes())?;
             journal.file.sync_all()?;
         }
+        // The journal's directory entry must be durable before the database
+        // is touched, or a crash can leave a half-written file with no
+        // journal to recover from.
+        if let Some(path) = &self.path {
+            sync_parent_directory(path);
+        }
 
         let order: Vec<u32> = self.dirty.iter().copied().collect();
         self.started_writing = true;
-        for page_number in order {
+        if let Err(err) = self.write_dirty_pages(&order) {
+            // The database may be half written: keep the journal and refuse
+            // further use until the file is reopened (recovery happens then).
+            self.poisoned = true;
+            return Err(err);
+        }
+
+        if let Err(err) = self.delete_journal() {
+            // A journal that outlives a committed write would roll the
+            // commit back on the next open.
+            self.poisoned = true;
+            return Err(err);
+        }
+        if let Some(path) = &self.path {
+            sync_parent_directory(path);
+        }
+        self.dirty.clear();
+        self.savepoints.clear();
+        self.started_writing = false;
+        self.original_pages = self.db_size_pages;
+        Ok(())
+    }
+
+    fn write_dirty_pages(&mut self, order: &[u32]) -> Result<()> {
+        for &page_number in order {
             let data = self
                 .cache
                 .get(&page_number)
@@ -821,12 +918,6 @@ impl Pager {
             self.file.write_all(&data)?;
         }
         self.file.sync_all()?;
-
-        self.delete_journal()?;
-        self.dirty.clear();
-        self.savepoints.clear();
-        self.started_writing = false;
-        self.original_pages = self.db_size_pages;
         Ok(())
     }
 
@@ -1089,6 +1180,19 @@ fn create_database(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Trusts the header's page count only when it is self-consistent and fits
+/// the file, like SQLite.
+fn clamp_database_size(header: &mut Header, file: &File) -> Result<()> {
+    let file_pages = file.metadata()?.len() / u64::from(header.page_size);
+    if header.version_valid_for != header.change_counter
+        || header.database_size_pages == 0
+        || u64::from(header.database_size_pages) > file_pages
+    {
+        header.database_size_pages = u32::try_from(file_pages.max(1)).unwrap_or(u32::MAX);
+    }
+    Ok(())
+}
+
 fn read_header(file: &mut File) -> Result<Header> {
     let mut header_bytes = [0u8; 100];
     file.seek(SeekFrom::Start(0))?;
@@ -1125,8 +1229,12 @@ fn recover_hot_journal(file: &mut File, path: &Path) -> Result<()> {
     }
     if !page_size.is_power_of_two()
         || !(512..=65536).contains(&page_size)
+        || !sector_size.is_power_of_two()
         || sector_size < JOURNAL_HEADER_SIZE
+        || original_pages == 0
     {
+        // Not a usable journal: leave the database alone and drop it.
+        let _ = std::fs::remove_file(&journal_path);
         return Ok(());
     }
     // A journal only applies to a database with the same page size.
