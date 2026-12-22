@@ -860,8 +860,10 @@ impl Pager {
         self.cache.clear();
         self.dirty.clear();
         self.savepoints.clear();
-        if !self.started_writing {
-            let _ = self.delete_journal();
+        if !self.started_writing && self.delete_journal().is_err() {
+            // A journal we cannot delete would roll back a later commit on
+            // reopen; refuse further use.
+            self.poisoned = true;
         }
         // In WAL mode the main database may be stale; the last commit in
         // the log is the committed state to return to.
