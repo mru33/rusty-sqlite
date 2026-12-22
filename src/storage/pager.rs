@@ -511,9 +511,8 @@ impl Pager {
             return Ok(page.to_vec());
         }
         let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
-        self.file.seek(SeekFrom::Start(offset))?;
         let mut page = vec![0u8; self.header.page_size as usize];
-        match self.file.read_exact(&mut page) {
+        match self.read_page_at(offset, &mut page) {
             Ok(()) => {}
             // Pages allocated but not written yet read as zeros.
             Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -528,6 +527,23 @@ impl Pager {
         }
         self.insert_cached(page_number, Rc::new(page.clone()));
         Ok(page)
+    }
+
+    /// Reads exactly `buffer.len()` bytes at `offset`.
+    ///
+    /// Unix uses a positioned read, avoiding a seek and the shared file
+    /// position; other platforms fall back to seek plus read.
+    fn read_page_at(&mut self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(buffer, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read_exact(buffer)
+        }
     }
 
     /// Stages a page write. The page reaches the file at commit.
