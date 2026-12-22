@@ -1221,8 +1221,26 @@ pub enum Statement {
     Vacuum(Vacuum),
 }
 
+/// How a generated column is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneratedKind {
+    /// Computed on every read (`VIRTUAL`, the default).
+    Virtual,
+    /// Computed on write and stored in the record (`STORED`).
+    Stored,
+}
+
+/// A `GENERATED ALWAYS AS (expr)` column definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeneratedColumn {
+    /// The generating expression.
+    pub expr: Expr,
+    /// Whether the value is stored or computed on read.
+    pub kind: GeneratedKind,
+}
+
 /// A column declaration from `CREATE TABLE`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     /// Column name.
     pub name: String,
@@ -1232,6 +1250,8 @@ pub struct ColumnDef {
     pub collation: Option<String>,
     /// Declared type name, exactly as written, if any.
     pub type_name: Option<String>,
+    /// Generated-column definition, if any.
+    pub generated: Option<GeneratedColumn>,
 }
 
 /// One key column of an automatic index.
@@ -1345,4 +1365,182 @@ pub struct TableDef {
     pub autoincrement: bool,
     /// Foreign key constraints, in declaration order.
     pub foreign_keys: Vec<ForeignKey>,
+}
+
+impl TableDef {
+    /// Whether the column at `index` is generated.
+    #[must_use]
+    pub fn is_generated(&self, index: usize) -> bool {
+        self.columns
+            .get(index)
+            .is_some_and(|column| column.generated.is_some())
+    }
+
+    /// Whether the column at `index` is a `VIRTUAL` generated column.
+    #[must_use]
+    pub fn is_virtual(&self, index: usize) -> bool {
+        self.columns.get(index).is_some_and(|column| {
+            matches!(
+                column.generated,
+                Some(GeneratedColumn {
+                    kind: GeneratedKind::Virtual,
+                    ..
+                })
+            )
+        })
+    }
+
+    /// Columns stored in the record, in declaration order (virtual generated
+    /// columns are omitted).
+    #[must_use]
+    pub fn stored_columns(&self) -> Vec<usize> {
+        (0..self.columns.len())
+            .filter(|&index| !self.is_virtual(index))
+            .collect()
+    }
+
+    /// Generated columns in dependency order.
+    ///
+    /// Returns the offending column name when the dependencies form a loop.
+    pub fn generated_order(&self) -> Result<Vec<usize>, String> {
+        let mut order = Vec::new();
+        let mut done = vec![false; self.columns.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for index in 0..self.columns.len() {
+            if self.is_generated(index) {
+                self.visit_generated(index, &mut done, &mut stack, &mut order)?;
+            }
+        }
+        Ok(order)
+    }
+
+    fn visit_generated(
+        &self,
+        index: usize,
+        done: &mut [bool],
+        stack: &mut Vec<usize>,
+        order: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        if done[index] {
+            return Ok(());
+        }
+        if let Some(position) = stack.iter().position(|&column| column == index) {
+            let loop_columns = &stack[position..];
+            let culprit = loop_columns.iter().copied().max().unwrap_or(index);
+            return Err(self.columns[culprit].name.clone());
+        }
+        stack.push(index);
+        let mut dependencies = Vec::new();
+        if let Some(generated) = &self.columns[index].generated {
+            collect_column_names(&generated.expr, &mut dependencies);
+        }
+        for dependency in dependencies {
+            if let Some(position) = self
+                .columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(&dependency))
+                && self.is_generated(position)
+            {
+                self.visit_generated(position, done, stack, order)?;
+            }
+        }
+        stack.pop();
+        done[index] = true;
+        order.push(index);
+        Ok(())
+    }
+}
+
+/// Collects the unqualified column names an expression reads.
+pub fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => {}
+        Expr::Column { name, .. } => out.push(name.clone()),
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::InSubquery { expr, .. } => {
+            collect_column_names(expr, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_column_names(left, out);
+            collect_column_names(right, out);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_column_names(expr, out);
+            collect_column_names(low, out);
+            collect_column_names(high, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_column_names(expr, out);
+            for item in list {
+                collect_column_names(item, out);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_column_names(arg, out);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            collect_column_names(expr, out);
+            collect_column_names(pattern, out);
+            if let Some(escape) = escape {
+                collect_column_names(escape, out);
+            }
+        }
+        Expr::Row(items) => {
+            for item in items {
+                collect_column_names(item, out);
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                collect_column_names(base, out);
+            }
+            for (when, then) in whens {
+                collect_column_names(when, out);
+                collect_column_names(then, out);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_column_names(else_expr, out);
+            }
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                collect_column_names(message, out);
+            }
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            collect_column_names(function, out);
+            if let Some(filter) = filter {
+                collect_column_names(filter, out);
+            }
+            for expr in &window.partition_by {
+                collect_column_names(expr, out);
+            }
+            for term in &window.order_by {
+                collect_column_names(&term.expr, out);
+            }
+        }
+    }
 }

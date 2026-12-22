@@ -9,11 +9,12 @@ use crate::{
             AlterTable, AlterTableAction, AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp,
             ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Cte, Delete,
             DropIndex, DropTable, DropTrigger, DropView, Expr, ForeignKey, ForeignKeyAction,
-            FrameBound, FrameExclude, FrameSpec, FrameUnits, IndexOrigin, IndexTerm, IndexedColumn,
-            Insert, InsertSource, JoinConstraint, JoinKind, Literal, OrderTerm, ParameterKind,
-            ParameterRef, Pragma, PragmaValue, Query, RaiseAction, Select, SelectItem, Statement,
-            TableDef, TableRef, TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert,
-            UpsertAction, UpsertTarget, Vacuum, WindowDef, WindowSpec, With,
+            FrameBound, FrameExclude, FrameSpec, FrameUnits, GeneratedColumn, GeneratedKind,
+            IndexOrigin, IndexTerm, IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind,
+            Literal, OrderTerm, ParameterKind, ParameterRef, Pragma, PragmaValue, Query,
+            RaiseAction, Select, SelectItem, Statement, TableDef, TableRef, TableSource,
+            TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert, UpsertAction, UpsertTarget,
+            Vacuum, WindowDef, WindowSpec, With,
         },
         lexer::{self, Keyword, ParameterToken, Punct, Token, TokenKind},
     },
@@ -127,6 +128,7 @@ struct PendingColumn {
     column_unique: bool,
     collation: Option<String>,
     type_name: Option<String>,
+    generated: Option<GeneratedColumn>,
 }
 
 /// An indexed column inside a table-level `PRIMARY KEY` or `UNIQUE`.
@@ -2001,20 +2003,29 @@ impl<'a> Parser<'a> {
                 let TokenKind::Parameter(parameter) = &segment[position] else {
                     unreachable!("position found a parameter token")
                 };
-                // The nearest preceding DEFAULT or CHECK decides the message,
-                // matching SQLite's errors.
-                let in_check = segment[..position]
+                // The nearest preceding DEFAULT, CHECK or AS decides the
+                // message, matching SQLite's errors.
+                let context = segment[..position]
                     .iter()
                     .rev()
                     .find_map(|token| match token {
-                        TokenKind::Keyword(Keyword::Check) => Some(true),
-                        TokenKind::Keyword(Keyword::Default) => Some(false),
+                        TokenKind::Keyword(Keyword::Check) => Some("check"),
+                        TokenKind::Keyword(Keyword::Default) => Some("default"),
+                        TokenKind::Keyword(Keyword::As | Keyword::Generated) => Some("generated"),
                         _ => None,
                     });
-                if in_check == Some(true) {
-                    return Err(Error::Message(
-                        "parameters prohibited in CHECK constraints".to_owned(),
-                    ));
+                match context {
+                    Some("check") => {
+                        return Err(Error::Message(
+                            "parameters prohibited in CHECK constraints".to_owned(),
+                        ));
+                    }
+                    Some("generated") => {
+                        return Err(Error::Message(
+                            "parameters prohibited in generated columns".to_owned(),
+                        ));
+                    }
+                    _ => {}
                 }
                 return Err(Error::Syntax {
                     message: format!("near \"{}\": syntax error", parameter_text(parameter)),
@@ -2074,6 +2085,7 @@ impl<'a> Parser<'a> {
                                 | Keyword::References
                                 | Keyword::Generated
                                 | Keyword::Constraint
+                                | Keyword::As
                                 | Keyword::Autoincrement,
                             ) => break,
                             token => {
@@ -2137,6 +2149,7 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
+                    let generated = parse_generated(&name, &segment[index..])?;
                     let column_index = pending.len();
                     if autoincrement {
                         column_autoincrement = Some(column_index);
@@ -2175,6 +2188,7 @@ impl<'a> Parser<'a> {
                         } else {
                             Some(type_tokens.iter().map(token_text).collect())
                         },
+                        generated,
                     });
                 }
             }
@@ -2224,6 +2238,7 @@ impl<'a> Parser<'a> {
                 rowid_alias,
                 collation: column.collation,
                 type_name: column.type_name,
+                generated: column.generated,
             });
         }
         for constraint in table_constraints {
@@ -2360,27 +2375,244 @@ impl<'a> Parser<'a> {
 
         self.eat_keyword(Keyword::Strict);
 
-        Ok((
-            name,
-            TableDef {
-                columns,
-                without_rowid,
-                strict,
-                primary_key,
-                not_null,
-                defaults,
-                checks,
-                auto_indexes,
-                autoincrement: autoincrement_requested,
-                foreign_keys,
-            },
-            if_not_exists,
-        ))
+        if strict {
+            for pk in &primary_key {
+                if !columns
+                    .get(pk.column)
+                    .is_some_and(|column| column.rowid_alias)
+                    && !not_null.contains(&pk.column)
+                {
+                    not_null.push(pk.column);
+                }
+            }
+        }
+
+        let def = TableDef {
+            columns,
+            without_rowid,
+            strict,
+            primary_key,
+            not_null,
+            defaults,
+            checks,
+            auto_indexes,
+            autoincrement: autoincrement_requested,
+            foreign_keys,
+        };
+        validate_table_def(&name, &def)?;
+        Ok((name, def, if_not_exists))
     }
 }
 
 fn only_integer_pk() -> Error {
     Error::Constraint("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY".to_owned())
+}
+
+/// Validates a parsed table definition that the grammar alone cannot judge:
+/// `STRICT` datatypes and generated-column restrictions.
+fn validate_table_def(name: &str, def: &TableDef) -> Result<()> {
+    if def.strict {
+        for column in &def.columns {
+            match column.type_name.as_deref() {
+                None => {
+                    return Err(Error::Message(format!(
+                        "missing datatype for {name}.{}",
+                        column.name
+                    )));
+                }
+                Some(type_name) if !strict_type_name(type_name) => {
+                    return Err(Error::Message(format!(
+                        "unknown datatype for {name}.{}: \"{type_name}\"",
+                        column.name
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    for (index, column) in def.columns.iter().enumerate() {
+        if column.generated.is_none() {
+            continue;
+        }
+        if def.defaults.iter().any(|(target, _)| *target == index) {
+            return Err(Error::Message(
+                "cannot use DEFAULT on a generated column".to_owned(),
+            ));
+        }
+        if def.primary_key.iter().any(|pk| pk.column == index) {
+            return Err(Error::Message(
+                "generated columns cannot be part of the PRIMARY KEY".to_owned(),
+            ));
+        }
+    }
+    if !def.columns.is_empty() && def.columns.iter().all(|column| column.generated.is_some()) {
+        return Err(Error::Message(
+            "must have at least one non-generated column".to_owned(),
+        ));
+    }
+    for column in &def.columns {
+        if let Some(generated) = &column.generated {
+            validate_generated_expr(def, &generated.expr)?;
+        }
+    }
+    if let Err(column) = def.generated_order() {
+        return Err(Error::Message(format!(
+            "generated column loop on \"{column}\""
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `type_name` is one of the datatypes `STRICT` tables accept.
+pub(crate) fn strict_type_name(type_name: &str) -> bool {
+    ["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"]
+        .iter()
+        .any(|allowed| type_name.eq_ignore_ascii_case(allowed))
+}
+
+/// Rejects constructs that cannot appear in a generated-column expression.
+#[allow(clippy::too_many_lines)]
+fn validate_generated_expr(def: &TableDef, expr: &Expr) -> Result<()> {
+    match expr {
+        Expr::Literal(_) | Expr::TriggerValue { .. } => Ok(()),
+        Expr::Parameter(_) => Err(Error::Message(
+            "parameters prohibited in generated columns".to_owned(),
+        )),
+        Expr::Column { table, name } => {
+            if table.is_some() {
+                return Err(Error::Message(
+                    "the \".\" operator prohibited in generated columns".to_owned(),
+                ));
+            }
+            if def
+                .columns
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case(name))
+            {
+                Ok(())
+            } else {
+                Err(Error::NoSuchColumn(name.clone()))
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Parenthesized(expr) | Expr::Collate { expr, .. } => {
+            validate_generated_expr(def, expr)
+        }
+        Expr::Cast { expr, .. } => validate_generated_expr(def, expr),
+        Expr::Binary { left, right, .. } => {
+            validate_generated_expr(def, left)?;
+            validate_generated_expr(def, right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            validate_generated_expr(def, expr)?;
+            validate_generated_expr(def, low)?;
+            validate_generated_expr(def, high)
+        }
+        Expr::InList { expr, list, .. } => {
+            validate_generated_expr(def, expr)?;
+            for item in list {
+                validate_generated_expr(def, item)?;
+            }
+            Ok(())
+        }
+        Expr::Function { name, args, .. } => {
+            let lower = name.to_ascii_lowercase();
+            if is_aggregate_function(&lower, args.len()) {
+                return Err(Error::Message(format!(
+                    "misuse of aggregate function {name}()"
+                )));
+            }
+            if is_non_deterministic(&lower) {
+                return Err(Error::Message(
+                    "non-deterministic functions prohibited in generated columns".to_owned(),
+                ));
+            }
+            for arg in args {
+                validate_generated_expr(def, arg)?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            validate_generated_expr(def, expr)?;
+            validate_generated_expr(def, pattern)?;
+            if let Some(escape) = escape {
+                validate_generated_expr(def, escape)?;
+            }
+            Ok(())
+        }
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => Err(Error::Message(
+            "subqueries prohibited in generated columns".to_owned(),
+        )),
+        Expr::Row(items) => {
+            for item in items {
+                validate_generated_expr(def, item)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                validate_generated_expr(def, base)?;
+            }
+            for (when, then) in whens {
+                validate_generated_expr(def, when)?;
+                validate_generated_expr(def, then)?;
+            }
+            if let Some(else_expr) = else_expr {
+                validate_generated_expr(def, else_expr)?;
+            }
+            Ok(())
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                validate_generated_expr(def, message)?;
+            }
+            Ok(())
+        }
+        Expr::Window { function, .. } => {
+            let name = match &**function {
+                Expr::Function { name, .. } => name.as_str(),
+                _ => "window",
+            };
+            Err(Error::Message(format!(
+                "misuse of window function {name}()"
+            )))
+        }
+    }
+}
+
+/// Whether a function name is an aggregate, for generated-column checks.
+fn is_aggregate_function(name: &str, arg_count: usize) -> bool {
+    match name {
+        "count" | "sum" | "total" | "avg" | "group_concat" => true,
+        "min" | "max" => arg_count <= 1,
+        _ => false,
+    }
+}
+
+/// Whether a function must not appear in a generated column.
+fn is_non_deterministic(name: &str) -> bool {
+    matches!(
+        name,
+        "random"
+            | "randomblob"
+            | "last_insert_rowid"
+            | "changes"
+            | "total_changes"
+            | "sqlite_version"
+            | "current_date"
+            | "current_time"
+            | "current_timestamp"
+    )
 }
 
 fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
@@ -2519,6 +2751,99 @@ fn expression_from_tokens(tokens: Vec<TokenKind>) -> Option<Expr> {
         end: 0,
     });
     Parser::new(tokens, "").parse_expr().ok()
+}
+
+/// Extracts a `[GENERATED ALWAYS] AS (expr) [VIRTUAL|STORED]` column
+/// constraint from the tokens after a column's type.
+fn parse_generated(name: &str, tokens: &[TokenKind]) -> Result<Option<GeneratedColumn>> {
+    let mut index = 0;
+    match tokens.first() {
+        Some(TokenKind::Keyword(Keyword::Generated)) => {
+            index += 1;
+            if tokens
+                .get(index)
+                .and_then(token_identifier)
+                .is_some_and(|name| name.eq_ignore_ascii_case("always"))
+            {
+                index += 1;
+            }
+        }
+        Some(TokenKind::Keyword(Keyword::As)) => {}
+        _ => return Ok(None),
+    }
+    if !matches!(tokens.get(index), Some(TokenKind::Keyword(Keyword::As))) {
+        return Ok(None);
+    }
+    index += 1;
+    if !matches!(tokens.get(index), Some(TokenKind::Punct(Punct::LParen))) {
+        return Ok(None);
+    }
+    index += 1;
+    let mut depth = 1usize;
+    let mut collected = Vec::new();
+    while index < tokens.len() {
+        match &tokens[index] {
+            TokenKind::Punct(Punct::LParen) => {
+                depth += 1;
+                collected.push(tokens[index].clone());
+            }
+            TokenKind::Punct(Punct::RParen) => {
+                depth -= 1;
+                if depth == 0 {
+                    index += 1;
+                    break;
+                }
+                collected.push(tokens[index].clone());
+            }
+            token => collected.push(token.clone()),
+        }
+        index += 1;
+    }
+    let expr = expression_from_tokens(collected);
+    // Only VIRTUAL or STORED may follow; a type written after AS is an error.
+    let mut constraint_depth = 0i32;
+    let mut trailing_type = false;
+    for token in &tokens[index..] {
+        match token {
+            TokenKind::Punct(Punct::LParen) => constraint_depth += 1,
+            TokenKind::Punct(Punct::RParen) => constraint_depth -= 1,
+            TokenKind::Ident(text)
+                if constraint_depth == 0
+                    && !text.eq_ignore_ascii_case("virtual")
+                    && !text.eq_ignore_ascii_case("stored") =>
+            {
+                trailing_type = true;
+            }
+            TokenKind::Keyword(
+                Keyword::Text | Keyword::Integer | Keyword::Real | Keyword::Blob,
+            ) if constraint_depth == 0 => {
+                trailing_type = true;
+            }
+            _ => {}
+        }
+    }
+    if trailing_type {
+        return Err(Error::Message(format!(
+            "error in generated column \"{name}\""
+        )));
+    }
+    let Some(expr) = expr else {
+        return Err(Error::Message(format!(
+            "error in generated column \"{name}\""
+        )));
+    };
+    let kind =
+        tokens[index..]
+            .iter()
+            .find_map(token_identifier)
+            .map_or(GeneratedKind::Virtual, |name| {
+                if name.eq_ignore_ascii_case("stored") {
+                    GeneratedKind::Stored
+                } else {
+                    GeneratedKind::Virtual
+                }
+            });
+    Ok(Some(GeneratedColumn { expr, kind }))
 }
 
 /// Extracts the expression after `DEFAULT` in a column definition.
@@ -2907,18 +3232,21 @@ mod tests {
                     rowid_alias: true,
                     collation: None,
                     type_name: Some("INTEGER".into()),
+                    generated: None,
                 },
                 ColumnDef {
                     name: "name".into(),
                     rowid_alias: false,
                     collation: None,
                     type_name: Some("TEXT".into()),
+                    generated: None,
                 },
                 ColumnDef {
                     name: "x".into(),
                     rowid_alias: false,
                     collation: None,
                     type_name: Some("REAL".into()),
+                    generated: None,
                 },
             ]
         );

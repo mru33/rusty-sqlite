@@ -156,7 +156,7 @@ pub(crate) fn normalize_number(value: Value) -> Value {
     match value {
         Value::Real(real) => {
             let integer = real as i64;
-            if real == integer as f64 && integer > i64::MIN && (integer != 0 || real >= 0.0) {
+            if real >= i64::MIN as f64 && real < i64::MAX as f64 && real == integer as f64 {
                 Value::Integer(integer)
             } else {
                 Value::Real(real)

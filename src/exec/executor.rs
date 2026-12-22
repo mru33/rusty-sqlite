@@ -13,10 +13,10 @@ use crate::{
             AlterTable, AlterTableAction, AutoIndex, BinaryOp, Compound, CompoundOp,
             ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Delete, DropIndex,
             DropTable, DropTrigger, DropView, Expr, ForeignKey, ForeignKeyAction, FrameBound,
-            FrameExclude, FrameSpec, FrameUnits, IndexOrigin, IndexedColumn, Insert, InsertSource,
-            JoinConstraint, JoinKind, Literal, OrderTerm, Query, RaiseAction, Select, SelectItem,
-            Statement, TableDef, TableRef, TableSource, TriggerTiming, Update, Upsert,
-            UpsertAction, UpsertTarget, WindowDef, WindowSpec, With,
+            FrameExclude, FrameSpec, FrameUnits, GeneratedColumn, GeneratedKind, IndexOrigin,
+            IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind, Literal, OrderTerm,
+            Query, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef, TableSource,
+            TriggerTiming, Update, Upsert, UpsertAction, UpsertTarget, WindowDef, WindowSpec, With,
         },
         parser,
     },
@@ -1142,6 +1142,15 @@ fn try_vector_select(pager: &mut Pager, select: &Select) -> Result<Option<QueryR
         return Ok(None);
     };
     if info.without_rowid {
+        return Ok(None);
+    }
+    if info
+        .def
+        .as_ref()
+        .is_some_and(|def| def.columns.iter().any(|column| column.generated.is_some()))
+    {
+        // Generated columns need expression evaluation per row: use the
+        // general path.
         return Ok(None);
     }
 
@@ -3880,11 +3889,10 @@ struct TableInfo {
     alias_indices: Vec<usize>,
     indexes: Vec<IndexInfo>,
     without_rowid: bool,
-    pk_columns: Vec<IndexedColumn>,
-    /// Record field position -> declared column index, for WITHOUT ROWID tables.
-    record_layout: Vec<usize>,
     /// Declared defaults, used to pad records written before ADD COLUMN.
     defaults: Vec<(usize, Expr)>,
+    /// Table definition, for generated columns and `STRICT` metadata.
+    def: Option<Rc<TableDef>>,
 }
 
 fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
@@ -3914,9 +3922,8 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
             alias_indices: Vec::new(),
             indexes: Vec::new(),
             without_rowid: false,
-            pk_columns: Vec::new(),
-            record_layout: Vec::new(),
             defaults: Vec::new(),
+            def: None,
         });
     }
 
@@ -3951,11 +3958,6 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
     } else {
         readable_indexes(&entries, table_name, &def)
     };
-    let record_layout = if def.without_rowid {
-        without_rowid_layout(&def)
-    } else {
-        Vec::new()
-    };
 
     Ok(TableInfo {
         name: table_ref
@@ -3969,9 +3971,8 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
         alias_indices,
         indexes,
         without_rowid: def.without_rowid,
-        pk_columns: def.primary_key.clone(),
-        record_layout,
         defaults: def.defaults.clone(),
+        def: Some(def),
     })
 }
 
@@ -4008,7 +4009,7 @@ fn without_rowid_pk_columns(def: &TableDef) -> Vec<usize> {
 fn without_rowid_layout(def: &TableDef) -> Vec<usize> {
     let mut layout = without_rowid_pk_columns(def);
     for index in 0..def.columns.len() {
-        if !layout.contains(&index) {
+        if !def.is_virtual(index) && !layout.contains(&index) {
             layout.push(index);
         }
     }
@@ -4032,8 +4033,181 @@ fn column_collations(def: &TableDef) -> Result<Vec<Collation>> {
 fn column_affinities(def: &TableDef) -> Vec<Affinity> {
     def.columns
         .iter()
-        .map(|column| Affinity::of_type(column.type_name.as_deref()))
+        .map(|column| {
+            // `ANY` has no affinity in a STRICT table, but keeps NUMERIC
+            // affinity elsewhere.
+            if def.strict
+                && column
+                    .type_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("ANY"))
+            {
+                Affinity::Blob
+            } else {
+                Affinity::of_type(column.type_name.as_deref())
+            }
+        })
         .collect()
+}
+
+/// Record field position -> declared column index.
+fn stored_layout(def: &TableDef) -> Vec<usize> {
+    if def.without_rowid {
+        without_rowid_layout(def)
+    } else {
+        def.stored_columns()
+    }
+}
+
+/// Encodes the stored columns of a row, dropping virtual generated columns.
+fn encode_stored(def: &TableDef, values: &[Value]) -> Vec<u8> {
+    let record: Vec<Value> = stored_layout(def)
+        .iter()
+        .map(|&column| values.get(column).cloned().unwrap_or(Value::Null))
+        .collect();
+    record::encode(&record)
+}
+
+/// Rebuilds a full row (all declared columns) from a stored record.
+fn decode_row(def: &TableDef, fields: &[Value], rowid: Option<i64>) -> Result<Vec<Value>> {
+    let layout = stored_layout(def);
+    let mut values = vec![Value::Null; def.columns.len()];
+    let mut seen = vec![false; def.columns.len()];
+    for (position, field) in fields.iter().enumerate() {
+        let Some(&column) = layout.get(position) else {
+            break;
+        };
+        // A repeated primary key column keeps its first occurrence.
+        if !seen[column] {
+            values[column] = field.clone();
+            seen[column] = true;
+        }
+    }
+    let affinities = column_affinities(def);
+    for &column in layout.iter().skip(fields.len()) {
+        if let Some((_, expr)) = def.defaults.iter().find(|(target, _)| *target == column) {
+            values[column] = eval_constant(expr)?.apply_affinity(affinities[column]);
+        }
+    }
+    if let Some(rowid) = rowid
+        && let Some(index) = def.columns.iter().position(|column| column.rowid_alias)
+    {
+        values[index] = Value::Integer(rowid);
+    }
+    // SQLite stores integral reals as integers and restores them for
+    // REAL-affinity columns on read.
+    for (index, affinity) in affinities.iter().enumerate() {
+        if *affinity == Affinity::Real
+            && let Value::Integer(integer) = values[index]
+        {
+            values[index] = Value::Real(integer as f64);
+        }
+    }
+    compute_generated(def, &mut values, rowid, true)?;
+    Ok(values)
+}
+
+/// Computes generated columns in dependency order.
+///
+/// With `virtual_only`, stored generated columns are left as read from the
+/// record; otherwise every generated column is (re)computed, as on a write.
+fn compute_generated(
+    def: &TableDef,
+    values: &mut [Value],
+    rowid: Option<i64>,
+    virtual_only: bool,
+) -> Result<()> {
+    if !def.columns.iter().any(|column| column.generated.is_some()) {
+        return Ok(());
+    }
+    let order = def
+        .generated_order()
+        .map_err(|column| Error::Message(format!("generated column loop on \"{column}\"")))?;
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let collations = column_collations(def)?;
+    let affinities = column_affinities(def);
+    let alias = def.columns.iter().position(|column| column.rowid_alias);
+    let saved_alias = alias.and_then(|index| values.get(index).cloned());
+    if let (Some(index), Some(rowid)) = (alias, rowid)
+        && values[index].is_null()
+    {
+        values[index] = Value::Integer(rowid);
+    }
+    for index in order {
+        if virtual_only && !def.is_virtual(index) {
+            continue;
+        }
+        let Some(generated) = def.columns[index].generated.as_ref() else {
+            continue;
+        };
+        let value = {
+            let scope = [TableRow {
+                name: "",
+                columns: &columns,
+                values,
+                collations: &collations,
+                affinities: &affinities,
+                rowid,
+                hidden: &[],
+                merged: Vec::new(),
+            }];
+            eval::eval(&generated.expr, &RowContext::new(&scope))?
+        };
+        values[index] = value.apply_affinity(affinities[index]);
+    }
+    if let (Some(index), Some(value)) = (alias, saved_alias) {
+        values[index] = value;
+    }
+    Ok(())
+}
+
+/// Enforces `STRICT` column datatypes on one row.
+fn check_strict_types(table: &str, def: &TableDef, values: &[Value]) -> Result<()> {
+    if !def.strict {
+        return Ok(());
+    }
+    for (index, column) in def.columns.iter().enumerate() {
+        let value = values.get(index).unwrap_or(&Value::Null);
+        if value.is_null() {
+            continue;
+        }
+        let Some(type_name) = column.type_name.as_deref() else {
+            continue;
+        };
+        let declared = type_name.to_ascii_uppercase();
+        let accepted = match declared.as_str() {
+            "INT" | "INTEGER" => matches!(value, Value::Integer(_)),
+            "REAL" => matches!(value, Value::Real(_)),
+            "TEXT" => matches!(value, Value::Text(_)),
+            "BLOB" => matches!(value, Value::Blob(_)),
+            _ => true,
+        };
+        if !accepted {
+            return Err(Error::Message(format!(
+                "cannot store {} value in {} column {}.{}",
+                storage_class(value),
+                declared,
+                table,
+                column.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Storage class name used by `STRICT` table errors.
+fn storage_class(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NULL",
+        Value::Integer(_) => "INT",
+        Value::Real(_) => "REAL",
+        Value::Text(_) => "TEXT",
+        Value::Blob(_) => "BLOB",
+    }
 }
 
 /// Column values before an INSERT fills them: declared defaults or NULL.
@@ -4045,25 +4219,6 @@ fn default_values(def: &TableDef) -> Result<Vec<Value>> {
         }
     }
     Ok(values)
-}
-
-/// Fills record fields missing from rows written before an `ADD COLUMN`
-/// with the added column's default, after applying its affinity.
-fn pad_missing_columns(
-    values: &mut Vec<Value>,
-    columns: usize,
-    defaults: &[(usize, Expr)],
-    affinities: &[Affinity],
-) -> Result<()> {
-    let stored = values.len();
-    values.resize(columns, Value::Null);
-    for (index, expr) in defaults {
-        if *index >= stored && *index < columns {
-            values[*index] = eval_constant(expr)?
-                .apply_affinity(affinities.get(*index).copied().unwrap_or_default());
-        }
-    }
-    Ok(())
 }
 
 /// Enforces NOT NULL and CHECK constraints for one row.
@@ -4127,20 +4282,10 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
         let mut cursor = IndexCursor::seek(pager, info.root, &[])?;
         while let Some(entry) = cursor.next_row() {
             let fields = record::parse(&entry?)?;
-            let mut values = vec![Value::Null; info.columns.len()];
-            let mut seen = vec![false; info.columns.len()];
-            let pk_fields = info.pk_columns.len();
-            for (position, (field, &column)) in fields.iter().zip(&info.record_layout).enumerate() {
-                // A repeated primary key column keeps its first occurrence.
-                if position < pk_fields && seen[column] {
-                    continue;
-                }
-                if let Some(slot) = values.get_mut(column) {
-                    *slot = field.clone();
-                    seen[column] = true;
-                }
-            }
-            restore_real_affinity(info, &mut values);
+            let values = match info.def.as_ref() {
+                Some(def) => decode_row(def, &fields, None)?,
+                None => fields,
+            };
             rows.push(SourceRow {
                 values,
                 rowids: vec![None],
@@ -4175,17 +4320,11 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
         table::scan(pager, info.root)?
     };
 
-    for (rowid, mut values) in scanned {
-        pad_missing_columns(
-            &mut values,
-            info.columns.len(),
-            &info.defaults,
-            &info.affinities,
-        )?;
-        for &index in &info.alias_indices {
-            values[index] = Value::Integer(rowid);
-        }
-        restore_real_affinity(info, &mut values);
+    for (rowid, fields) in scanned {
+        let values = match info.def.as_ref() {
+            Some(def) => decode_row(def, &fields, Some(rowid))?,
+            None => fields,
+        };
         rows.push(SourceRow {
             values,
             rowids: vec![Some(rowid)],
@@ -4201,18 +4340,6 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
         )],
         rows,
     })
-}
-
-/// SQLite stores integral reals as integers and restores them for
-/// REAL-affinity columns on read.
-fn restore_real_affinity(info: &TableInfo, values: &mut [Value]) {
-    for (index, affinity) in info.affinities.iter().enumerate() {
-        if *affinity == Affinity::Real
-            && let Some(Value::Integer(integer)) = values.get(index)
-        {
-            values[index] = Value::Real(*integer as f64);
-        }
-    }
 }
 
 fn load_table(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) -> Result<Source> {
@@ -4313,7 +4440,11 @@ fn join_with_lookup(
             continue;
         }
 
-        for (rowid, mut right_values) in matches {
+        for (rowid, right_fields) in matches {
+            let mut right_values = match info.def.as_ref() {
+                Some(def) => decode_row(def, &right_fields, Some(rowid))?,
+                None => right_fields,
+            };
             right_values.resize(right_width, Value::Null);
             for &index in &info.alias_indices {
                 right_values[index] = Value::Integer(rowid);
@@ -6392,15 +6523,9 @@ fn load_rows_with_alias(pager: &mut Pager, root: u32, def: &TableDef) -> Result<
         .iter()
         .map(|column| column.name.clone())
         .collect();
-    let alias_index = def.columns.iter().position(|column| column.rowid_alias);
-    let affinities = column_affinities(def);
     let mut rows = Vec::new();
-    for (rowid, mut values) in table::scan(pager, root)? {
-        pad_missing_columns(&mut values, columns.len(), &def.defaults, &affinities)?;
-        if let Some(index) = alias_index {
-            values[index] = Value::Integer(rowid);
-        }
-        rows.push((rowid, values));
+    for (rowid, fields) in table::scan(pager, root)? {
+        rows.push((rowid, decode_row(def, &fields, Some(rowid))?));
     }
     Ok((columns, rows))
 }
@@ -6410,30 +6535,21 @@ fn load_rows_with_alias(pager: &mut Pager, root: u32, def: &TableDef) -> Result<
 fn lookup_aliased(
     pager: &mut Pager,
     root: u32,
-    columns: &[String],
-    alias_index: Option<usize>,
+    _columns: &[String],
+    _alias_index: Option<usize>,
     rowid: i64,
     def: &TableDef,
 ) -> Result<Option<Vec<Value>>> {
-    let Some(mut values) = table::lookup(pager, root, rowid)? else {
+    let Some(fields) = table::lookup(pager, root, rowid)? else {
         return Ok(None);
     };
-    let affinities = column_affinities(def);
-    pad_missing_columns(&mut values, columns.len(), &def.defaults, &affinities)?;
-    if let Some(index) = alias_index {
-        values[index] = Value::Integer(rowid);
-    }
-    Ok(Some(values))
+    Ok(Some(decode_row(def, &fields, Some(rowid))?))
 }
 
 /// Encodes one row of a WITHOUT ROWID table: primary key fields first, then
 /// the remaining columns in declared order.
 fn without_rowid_payload(def: &TableDef, values: &[Value]) -> Vec<u8> {
-    let record: Vec<Value> = without_rowid_layout(def)
-        .iter()
-        .map(|&column| values.get(column).cloned().unwrap_or(Value::Null))
-        .collect();
-    record::encode(&record)
+    encode_stored(def, values)
 }
 
 /// Loads every row of a WITHOUT ROWID table in declared column order.
@@ -6451,25 +6567,14 @@ fn load_without_rowid_rows(
     let mut cursor = IndexCursor::seek(pager, root, &[])?;
     while let Some(entry) = cursor.next_row() {
         let fields = record::parse(&entry?)?;
-        rows.push(without_rowid_row_values(def, &fields));
+        rows.push(without_rowid_row_values(def, &fields)?);
     }
     Ok((columns, rows))
 }
 
 /// Rebuilds a row in declared column order from a stored record's fields.
-fn without_rowid_row_values(def: &TableDef, fields: &[Value]) -> Vec<Value> {
-    let layout = without_rowid_layout(def);
-    let mut values = vec![Value::Null; def.columns.len()];
-    let mut seen = vec![false; def.columns.len()];
-    for (field, &column) in fields.iter().zip(&layout) {
-        if let Some(slot) = values.get_mut(column)
-            && !seen[column]
-        {
-            *slot = field.clone();
-            seen[column] = true;
-        }
-    }
-    values
+fn without_rowid_row_values(def: &TableDef, fields: &[Value]) -> Result<Vec<Value>> {
+    decode_row(def, fields, None)
 }
 
 /// Finds a WITHOUT ROWID row by its primary key, returning its current values.
@@ -6488,7 +6593,7 @@ fn without_rowid_lookup(
     while let Some(entry) = cursor.next_row() {
         let fields = record::parse(&entry?)?;
         match key_info.compare_prefix(&probe, &fields) {
-            Ordering::Equal => return Ok(Some(without_rowid_row_values(def, &fields))),
+            Ordering::Equal => return Ok(Some(without_rowid_row_values(def, &fields)?)),
             // The key sorts after this entry: keep scanning.
             Ordering::Greater => {}
             // The key sorts before this entry: it cannot appear later.
@@ -7180,6 +7285,12 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
                 .iter()
                 .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
                 .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
+            if def.is_generated(index) {
+                return Err(Error::Message(format!(
+                    "cannot UPDATE generated column \"{}\"",
+                    def.columns[index].name
+                )));
+            }
             let mut hooks = ExecutorHooks { pager: &mut *pager };
             let value = eval::eval_with(expr, &context, &mut hooks)?;
             if Some(index) == alias_index {
@@ -7196,6 +7307,8 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
             // The alias column is stored as NULL; its value is the rowid.
             new_values[index] = Value::Null;
         }
+        compute_generated(&def, &mut new_values, Some(new_rowid), false)?;
+        check_strict_types(&update.table, &def, &new_values)?;
         let resolved = image_values(&new_values, alias_index, new_rowid);
         let old_image = RowImage::collated(
             columns.clone(),
@@ -7241,6 +7354,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
         if let Some(index) = alias_index {
             new_values[index] = Value::Null;
         }
+        compute_generated(&def, &mut new_values, Some(new_rowid), false)?;
         let resolved = image_values(&new_values, alias_index, new_rowid);
         let new_image = RowImage::collated(
             columns.clone(),
@@ -7272,6 +7386,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
                 &indexes,
                 &resolved,
                 new_rowid,
+                &def,
             )?
         {
             match action {
@@ -7319,7 +7434,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
                 }
                 let source = ConflictSource::Index(position);
                 if let Some((conflict_rowid, conflict_values)) =
-                    source_conflict(pager, root, source, &indexes, &resolved, new_rowid)?
+                    source_conflict(pager, root, source, &indexes, &resolved, new_rowid, &def)?
                 {
                     hit = Some((position, conflict_rowid, conflict_values));
                     break;
@@ -7380,7 +7495,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
 
         insert_index_entries(pager, &indexes, &resolved, Some(new_rowid))?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
-        BtreeWriter::table(pager, root).insert_row(new_rowid, &record::encode(&new_values))?;
+        BtreeWriter::table(pager, root).insert_row(new_rowid, &encode_stored(&def, &new_values))?;
         check_child_foreign_keys(
             pager,
             &update.table,
@@ -7497,12 +7612,20 @@ fn execute_update_without_rowid(
                     .iter()
                     .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
                     .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
+                if def.is_generated(index) {
+                    return Err(Error::Message(format!(
+                        "cannot UPDATE generated column \"{}\"",
+                        def.columns[index].name
+                    )));
+                }
                 let mut hooks = ExecutorHooks { pager: &mut *pager };
                 new_values[index] =
                     eval::eval_with(expr, &context, &mut hooks)?.apply_affinity(affinities[index]);
                 assigned_indices.push(index);
             }
         }
+        compute_generated(def, &mut new_values, None, false)?;
+        check_strict_types(&update.table, def, &new_values)?;
         let old_image =
             RowImage::collated(columns.clone(), current.clone(), None, collations.clone());
         let new_image = RowImage::collated(
@@ -7536,6 +7659,7 @@ fn execute_update_without_rowid(
                 new_values[index] = value.clone();
             }
         }
+        compute_generated(def, &mut new_values, None, false)?;
         check_constraints(&update.table, def, &new_values, None)?;
 
         let old_key: Vec<Value> = pk_columns
@@ -8105,6 +8229,7 @@ fn is_constant_expr(expr: &Expr) -> bool {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn alter_add_column(
     pager: &mut Pager,
     entry: &schema::SchemaEntry,
@@ -8120,12 +8245,48 @@ fn alter_add_column(
         .sql
         .as_deref()
         .ok_or(Error::Unsupported("ALTER TABLE without stored SQL"))?;
-    let synthetic = format!("CREATE TABLE x({definition})");
-    let added = parser::parse_table_def(&synthetic)?;
-    if added.columns.len() != 1 {
+    let mut synthetic = String::from("CREATE TABLE x(");
+    for (position, column) in def.columns.iter().enumerate() {
+        if position > 0 {
+            synthetic.push(',');
+        }
+        synthetic.push_str(&alter::quote_ident(&column.name));
+    }
+    if !def.columns.is_empty() {
+        synthetic.push(',');
+    }
+    synthetic.push_str(definition);
+    synthetic.push(')');
+    let added = match parser::parse_table_def(&synthetic) {
+        Ok(added) => added,
+        Err(err) => {
+            let message = err.to_string();
+            let schema_level = matches!(err, Error::NoSuchColumn(_))
+                || [
+                    "non-deterministic functions prohibited",
+                    "subqueries prohibited",
+                    "misuse of aggregate function",
+                    "misuse of window function",
+                    "parameters prohibited",
+                    "the \".\" operator prohibited",
+                    "generated column loop",
+                ]
+                .iter()
+                .any(|prefix| message.starts_with(prefix));
+            if schema_level {
+                return Err(Error::Message(format!(
+                    "error in table {} after add column: {message}",
+                    entry.name
+                )));
+            }
+            return Err(err);
+        }
+    };
+    let index = def.columns.len();
+    if added.columns.len() != index + 1 {
         return Err(Error::Message("near \",\": syntax error".to_owned()));
     }
-    let Some(new_column) = added.columns.first() else {
+    let Some(new_column) = added.columns.get(index) else {
         return Err(Error::Message("expected a column definition".to_owned()));
     };
     if def
@@ -8138,7 +8299,23 @@ fn alter_add_column(
             new_column.name
         )));
     }
-    let index = def.columns.len();
+    if def.strict {
+        match new_column.type_name.as_deref() {
+            None => {
+                return Err(Error::Message(format!(
+                    "error in table {} after add column: missing datatype for {}.{}",
+                    entry.name, entry.name, new_column.name
+                )));
+            }
+            Some(type_name) if !parser::strict_type_name(type_name) => {
+                return Err(Error::Message(format!(
+                    "error in table {} after add column: unknown datatype for {}.{}: \"{type_name}\"",
+                    entry.name, entry.name, new_column.name
+                )));
+            }
+            Some(_) => {}
+        }
+    }
     if !added.primary_key.is_empty()
         || new_column.rowid_alias
         || added
@@ -8157,10 +8334,21 @@ fn alter_add_column(
     }
 
     let has_rows = !table::scan(pager, entry.root_page)?.is_empty();
+    if has_rows
+        && matches!(
+            new_column.generated,
+            Some(GeneratedColumn {
+                kind: GeneratedKind::Stored,
+                ..
+            })
+        )
+    {
+        return Err(Error::Message("cannot add a STORED column".to_owned()));
+    }
     let default_expr = added
         .defaults
         .iter()
-        .find(|(column, _)| *column == 0)
+        .find(|(column, _)| *column == index)
         .map(|(_, expr)| expr);
     if has_rows
         && let Some(expr) = default_expr
@@ -8171,8 +8359,9 @@ fn alter_add_column(
         ));
     }
     let default_value = default_expr.map(eval_constant).transpose()?;
-    let affinities = column_affinities(def);
-    if has_rows && added.not_null.contains(&0) && default_value.as_ref().is_none_or(Value::is_null)
+    if has_rows
+        && added.not_null.contains(&index)
+        && default_value.as_ref().is_none_or(Value::is_null)
     {
         return Err(Error::Message(
             "Cannot add a NOT NULL column with default value NULL".to_owned(),
@@ -8183,10 +8372,10 @@ fn alter_add_column(
         let mut combined = def.clone();
         combined.columns.push(new_column.clone());
         for (column, expr) in &added.defaults {
-            combined.defaults.push((column + index, expr.clone()));
+            combined.defaults.push((*column, expr.clone()));
         }
         for column in &added.not_null {
-            combined.not_null.push(column + index);
+            combined.not_null.push(*column);
         }
         combined.checks.extend(added.checks.iter().cloned());
         let combined_affinities = column_affinities(&combined);
@@ -8194,8 +8383,8 @@ fn alter_add_column(
             .clone()
             .unwrap_or(Value::Null)
             .apply_affinity(combined_affinities[index]);
-        for (rowid, mut values) in table::scan(pager, entry.root_page)? {
-            pad_missing_columns(&mut values, index, &def.defaults, &affinities)?;
+        for (rowid, fields) in table::scan(pager, entry.root_page)? {
+            let mut values = decode_row(def, &fields, Some(rowid))?;
             values.push(new_value.clone());
             check_constraints(&entry.name, &combined, &values, Some(rowid))?;
         }
@@ -8442,11 +8631,11 @@ fn alter_drop_column(
         }
     }
 
-    let affinities = column_affinities(def);
     let mut rows = table::scan(pager, entry.root_page)?;
+    let rewritten_def = parser::parse_table_def(&new_sql).ok();
     let mut rewritten_rows = Vec::with_capacity(rows.len());
-    for (rowid, mut values) in rows.drain(..) {
-        pad_missing_columns(&mut values, def.columns.len(), &def.defaults, &affinities)?;
+    for (rowid, fields) in rows.drain(..) {
+        let mut values = decode_row(def, &fields, Some(rowid))?;
         if index < values.len() {
             values.remove(index);
         }
@@ -8457,7 +8646,11 @@ fn alter_drop_column(
         let mut writer = BtreeWriter::table(pager, entry.root_page);
         writer.reset()?;
         for (rowid, values) in rewritten_rows {
-            writer.insert_row(rowid, &record::encode(&values))?;
+            let payload = match &rewritten_def {
+                Some(new_def) => encode_stored(new_def, &values),
+                None => record::encode(&values),
+            };
+            writer.insert_row(rowid, &payload)?;
         }
     }
 
@@ -8808,6 +9001,7 @@ fn index_conflicting_row(
     root: u32,
     index: &IndexInfo,
     key: &[Value],
+    def: &TableDef,
 ) -> Result<Option<(i64, Vec<Value>)>> {
     let mut cursor = IndexCursor::seek_with_key_info(pager, index.root, key, &index.key_info)?;
     while let Some(entry) = cursor.next_row() {
@@ -8820,10 +9014,10 @@ fn index_conflicting_row(
                     Some(Value::Integer(rowid)) => *rowid,
                     _ => return Err(Error::InvalidDatabase("index entry has no rowid")),
                 };
-                let row = table::lookup(pager, root, rowid)?.ok_or(Error::InvalidDatabase(
+                let fields = table::lookup(pager, root, rowid)?.ok_or(Error::InvalidDatabase(
                     "index entry points to a missing row",
                 ))?;
-                return Ok(Some((rowid, row)));
+                return Ok(Some((rowid, decode_row(def, &fields, Some(rowid))?)));
             }
             // The key sorts before this entry: it cannot appear later.
             Ordering::Less => return Ok(None),
@@ -8840,17 +9034,19 @@ fn source_conflict(
     indexes: &[IndexInfo],
     resolved: &[Value],
     rowid: i64,
+    def: &TableDef,
 ) -> Result<Option<(i64, Vec<Value>)>> {
     match source {
-        ConflictSource::Rowid => {
-            Ok(table::lookup(pager, root, rowid)?.map(|values| (rowid, values)))
-        }
+        ConflictSource::Rowid => match table::lookup(pager, root, rowid)? {
+            Some(fields) => Ok(Some((rowid, decode_row(def, &fields, Some(rowid))?))),
+            None => Ok(None),
+        },
         ConflictSource::Index(position) => {
             let index = &indexes[position];
             let Some(key) = index_key(resolved, &index.column_indices) else {
                 return Ok(None);
             };
-            index_conflicting_row(pager, root, index, &key)
+            index_conflicting_row(pager, root, index, &key, def)
         }
     }
 }
@@ -9054,6 +9250,12 @@ fn upsert_update(
             .iter()
             .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
             .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
+        if def.is_generated(index) {
+            return Err(Error::Message(format!(
+                "cannot UPDATE generated column \"{}\"",
+                def.columns[index].name
+            )));
+        }
         let mut hooks = ExecutorHooks { pager: &mut *pager };
         let value = eval::eval_with(expr, &context, &mut hooks)?;
         if Some(index) == alias_index {
@@ -9068,6 +9270,8 @@ fn upsert_update(
     if let Some(index) = alias_index {
         new_values[index] = Value::Null;
     }
+    compute_generated(def, &mut new_values, Some(new_rowid), false)?;
+    check_strict_types(table, def, &new_values)?;
     let resolved = image_values(&new_values, alias_index, new_rowid);
 
     let old_image = RowImage::collated(
@@ -9118,7 +9322,7 @@ fn upsert_update(
     check_index_conflicts(pager, indexes, &resolved, table, def)?;
     insert_index_entries(pager, indexes, &resolved, Some(new_rowid))?;
     BtreeWriter::table(pager, root).delete_row(existing_rowid)?;
-    BtreeWriter::table(pager, root).insert_row(new_rowid, &record::encode(&new_values))?;
+    BtreeWriter::table(pager, root).insert_row(new_rowid, &encode_stored(def, &new_values))?;
     let assigned_indices: Vec<usize> = assignments
         .iter()
         .filter_map(|(column, _)| {
@@ -9173,16 +9377,26 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
     let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
         Vec::new()
     } else if insert.columns.is_empty() {
-        (0..def.columns.len()).collect()
+        (0..def.columns.len())
+            .filter(|&index| !def.is_generated(index))
+            .collect()
     } else {
         insert
             .columns
             .iter()
             .map(|name| {
-                def.columns
+                let index = def
+                    .columns
                     .iter()
                     .position(|column| column.name.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| Error::NoSuchColumn(name.clone()))
+                    .ok_or_else(|| Error::NoSuchColumn(name.clone()))?;
+                if def.is_generated(index) {
+                    return Err(Error::Message(format!(
+                        "cannot INSERT into generated column \"{}\"",
+                        def.columns[index].name
+                    )));
+                }
+                Ok(index)
             })
             .collect::<Result<_>>()?
     };
@@ -9232,11 +9446,15 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
 
     for row in &input_rows {
         if row.len() != target_indices.len() {
-            return Err(Error::Constraint(format!(
-                "{} values for {} columns",
-                row.len(),
-                target_indices.len()
-            )));
+            return Err(Error::Message(if insert.columns.is_empty() {
+                format!(
+                    "table {table_name} has {} columns but {} values were supplied",
+                    target_indices.len(),
+                    row.len()
+                )
+            } else {
+                format!("{} values for {} columns", row.len(), target_indices.len())
+            }));
         }
 
         let mut values = default_values(&def)?;
@@ -9262,6 +9480,10 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
 
         // A BEFORE trigger sees -1 when the rowid is not known yet.
         let provisional = explicit_rowid.unwrap_or(-1);
+        compute_generated(&def, &mut values, Some(provisional), false)?;
+        // STRICT types are checked before BEFORE triggers, and cannot be
+        // suppressed by a conflict clause.
+        check_strict_types(&table_name, &def, &values)?;
         if before {
             let new_image = RowImage::collated(
                 columns.clone(),
@@ -9299,6 +9521,8 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
             }
             rowid
         };
+        // The rowid is known now: recompute generated columns that read it.
+        compute_generated(&def, &mut values, Some(rowid), false)?;
         let resolved = image_values(&values, alias_index, rowid);
 
         // NOT NULL and CHECK: IGNORE skips, REPLACE still aborts.
@@ -9319,14 +9543,14 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
             let mut hit = None;
             for source in &sources {
                 if let Some((conflict_rowid, conflict_values)) =
-                    source_conflict(pager, root, *source, &indexes, &resolved, rowid)?
+                    source_conflict(pager, root, *source, &indexes, &resolved, rowid, &def)?
                 {
                     hit = Some((*source, conflict_rowid, conflict_values));
                     break;
                 }
             }
             let Some((source, conflict_rowid, conflict_values)) = hit else {
-                BtreeWriter::table(pager, root).insert_row(rowid, &record::encode(&values))?;
+                BtreeWriter::table(pager, root).insert_row(rowid, &encode_stored(&def, &values))?;
                 insert_index_entries(pager, &indexes, &resolved, Some(rowid))?;
                 if explicit_rowid.is_none() && !allocator.auto {
                     allocator.commit(rowid);
@@ -9513,16 +9737,26 @@ fn execute_insert_without_rowid(
     let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
         Vec::new()
     } else if insert.columns.is_empty() {
-        (0..def.columns.len()).collect()
+        (0..def.columns.len())
+            .filter(|&index| !def.is_generated(index))
+            .collect()
     } else {
         insert
             .columns
             .iter()
             .map(|name| {
-                def.columns
+                let index = def
+                    .columns
                     .iter()
                     .position(|column| column.name.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| Error::NoSuchColumn(name.clone()))
+                    .ok_or_else(|| Error::NoSuchColumn(name.clone()))?;
+                if def.is_generated(index) {
+                    return Err(Error::Message(format!(
+                        "cannot INSERT into generated column \"{}\"",
+                        def.columns[index].name
+                    )));
+                }
+                Ok(index)
             })
             .collect::<Result<_>>()?
     };
@@ -9558,11 +9792,15 @@ fn execute_insert_without_rowid(
 
     for row in &input_rows {
         if row.len() != target_indices.len() {
-            return Err(Error::Constraint(format!(
-                "{} values for {} columns",
-                row.len(),
-                target_indices.len()
-            )));
+            return Err(Error::Message(if insert.columns.is_empty() {
+                format!(
+                    "table {table_name} has {} columns but {} values were supplied",
+                    target_indices.len(),
+                    row.len()
+                )
+            } else {
+                format!("{} values for {} columns", row.len(), target_indices.len())
+            }));
         }
 
         let mut values = default_values(def)?;
@@ -9572,6 +9810,8 @@ fn execute_insert_without_rowid(
         for (index, value) in values.iter_mut().enumerate() {
             *value = value.apply_affinity(affinities[index]);
         }
+        compute_generated(def, &mut values, None, false)?;
+        check_strict_types(table_name, def, &values)?;
 
         if before {
             let new_image =

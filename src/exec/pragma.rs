@@ -3,7 +3,7 @@
 use crate::{
     error::{Error, Result},
     sql::{
-        ast::{Expr, IndexOrigin, Pragma, PragmaValue},
+        ast::{Expr, GeneratedKind, IndexOrigin, Pragma, PragmaValue},
         parser,
     },
     storage::{
@@ -518,11 +518,18 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
     }
 
     let mut rows = Vec::with_capacity(def.columns.len());
+    let mut visible = 0i64;
     for (index, column) in def.columns.iter().enumerate() {
+        let generated = column.generated.as_ref();
+        if generated.is_some() && !extended {
+            continue;
+        }
         // WITHOUT ROWID primary key columns are implicitly NOT NULL.
         let not_null = def.not_null.contains(&index) || (def.without_rowid && pk[index] > 0);
+        let cid = if extended { index as i64 } else { visible };
+        visible += 1;
         let mut row = vec![
-            Value::Integer(index as i64),
+            Value::Integer(cid),
             Value::Text(column.name.clone()),
             Value::Text(column.type_name.clone().unwrap_or_default()),
             Value::Integer(i64::from(not_null)),
@@ -533,7 +540,12 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
             Value::Integer(pk[index]),
         ];
         if extended {
-            row.push(Value::Integer(0));
+            let hidden = match generated.map(|generated| generated.kind) {
+                Some(GeneratedKind::Stored) => 3,
+                Some(GeneratedKind::Virtual) => 2,
+                None => 0,
+            };
+            row.push(Value::Integer(hidden));
         }
         rows.push(row);
     }
