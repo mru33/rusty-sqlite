@@ -42,7 +42,17 @@ run_all() {
   bench "group by value % 100" "$1" "SELECT value % 100 AS g, count(*) FROM bench GROUP BY g ORDER BY g;"
   bench "order by text limit 10" "$1" "SELECT text FROM bench ORDER BY text LIMIT 10;"
   bench "join on rowid" "$1" "SELECT count(*) FROM bench a JOIN bench b ON a.id = b.id WHERE a.id < 5000;"
+  # Analytical shapes: these are where vectorized/columnar execution pays.
+  bench "group by with 4 aggregates" "$1" "SELECT value % 100 AS g, count(*), sum(value), avg(value), max(text) FROM bench GROUP BY g ORDER BY g;"
+  bench "join + group by" "$1" "SELECT b.value % 100 AS g, count(*) FROM bench a JOIN bench b ON a.id = b.id WHERE a.id < 20000 GROUP BY g ORDER BY g;"
+  bench "wide filter + aggregate" "$1" "SELECT count(*), sum(value) FROM bench WHERE text LIKE 'row 1%' AND value > 500;"
+  bench "order by with offset" "$1" "SELECT id FROM bench ORDER BY value DESC LIMIT 100 OFFSET 90000;"
 }
 
 run_all sqlite
 run_all ours
+
+# Storage: the same table built by each engine.
+echo
+echo "storage for $ROWS rows:"
+printf "%-7s %-44s %7s pages\n" sqlite "(bench.db)" "$("$SQLITE" "$DB" 'PRAGMA page_count;' | tr -d '\r')"
