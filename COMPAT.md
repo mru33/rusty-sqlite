@@ -34,7 +34,10 @@ sqllogictest test.
 | Derived tables | done: `FROM (SELECT ...)` | tests/sql_differential.rs |
 | `LIKE ... ESCAPE` | done | tests/sql_differential.rs |
 | Multi-statement input | done | tests/cli.rs |
-| `PRAGMA` | done: introspection, header settings, integrity checks; `foreign_keys=ON` refused | tests/sql_differential.rs |
+| `PRAGMA` | done: introspection, header settings, integrity checks, `foreign_keys` | tests/sql_differential.rs |
+| Foreign keys | done: parse, store, enforce when enabled, actions, deferred checks, `foreign_key_check`/`foreign_key_list` | tests/foreign_keys.rs |
+| `GENERATED` columns | done: virtual and stored, topological evaluation, restrictions, `table_xinfo` | tests/generated_columns.rs |
+| `STRICT` tables | done: type validation and storage-class enforcement, implicit PK NOT NULL | tests/strict.rs |
 | Triggers | done: row triggers, `WHEN`, `UPDATE OF`, `RAISE`, `INSTEAD OF` views, `recursive_triggers`; `TEMP` rejected | tests/triggers.rs |
 | Window functions | done: ranking, value, lag/lead, aggregate windows, frames, `FILTER`, named windows | tests/window.rs |
 | `ALTER TABLE` | done: `RENAME TO`/`COLUMN`, `ADD`/`DROP COLUMN` (rowid tables) | tests/alter.rs |
@@ -76,13 +79,14 @@ sqllogictest test.
   that need all 17 significant digits: we round correctly, SQLite's own
   conversion is approximate.
 - `TEMP` triggers and views are rejected.
-- Foreign keys are parsed and stored, but not enforced: `PRAGMA
-  foreign_keys=ON` is refused and no constraint checks or actions run.
+- Foreign keys are enforced only when `PRAGMA foreign_keys=ON` (default off),
+  like SQLite; `ALTER TABLE RENAME COLUMN` does not rewrite other tables'
+  `REFERENCES` column lists, and REPLACE deletes do not run parent FK actions.
+- `GENERATED` columns and `STRICT` tables are enforced; `date('now')` in a
+  generated column is accepted at CREATE but not re-checked at INSERT, and
+  `) STRICT WITHOUT ROWID` without a comma is accepted by our parser.
 - Not implemented: `ATTACH`/`DETACH`, recursive CTEs, `TEMP` tables, and
   partial or expression indexes (rejected at parse time).
-- `GENERATED` columns and `STRICT` tables are accepted, but the generated
-  value is not computed and strict type enforcement is not applied; the
-  flags are only recorded.
 - Auto-vacuum databases are not supported: pointer-map pages are not
   maintained.
 
