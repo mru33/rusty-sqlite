@@ -969,7 +969,15 @@ impl<'a> Parser<'a> {
         let mut defaults: Vec<(usize, Expr)> = Vec::new();
         let mut checks: Vec<Expr> = Vec::new();
 
-        for segment in segments {
+        for mut segment in segments {
+            // `CONSTRAINT name <constraint>`: skip only the name.
+            if matches!(
+                segment.first(),
+                Some(TokenKind::Keyword(Keyword::Constraint))
+            ) && segment.len() > 2
+            {
+                segment.drain(..2);
+            }
             let Some(first) = segment.first() else {
                 continue;
             };

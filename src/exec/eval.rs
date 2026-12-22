@@ -724,10 +724,11 @@ fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
             [Value::Null] => Value::Null,
             [value] => {
                 let text = value.to_cli_string();
+                // SQLite only folds ASCII.
                 Value::Text(if lower == "lower" {
-                    text.to_lowercase()
+                    text.to_ascii_lowercase()
                 } else {
-                    text.to_uppercase()
+                    text.to_ascii_uppercase()
                 })
             }
             _ => return Err(Error::Function(name.to_owned())),
@@ -796,16 +797,19 @@ fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
             _ => return Err(Error::Function(name.to_owned())),
         },
         "trim" | "ltrim" | "rtrim" => match args {
-            [Value::Null] | [Value::Null, _] => Value::Null,
+            [value] if value.is_null() => Value::Null,
             [value] => {
                 let text = value.to_cli_string();
                 Value::Text(match lower.as_str() {
-                    "trim" => text.trim().to_owned(),
-                    "ltrim" => text.trim_start().to_owned(),
-                    _ => text.trim_end().to_owned(),
+                    "trim" => text.trim_matches(' ').to_owned(),
+                    "ltrim" => text.trim_start_matches(' ').to_owned(),
+                    _ => text.trim_end_matches(' ').to_owned(),
                 })
             }
             [value, chars] => {
+                if value.is_null() || chars.is_null() {
+                    return Ok(Value::Null);
+                }
                 let text = value.to_cli_string();
                 let chars = chars.to_cli_string();
                 let set: Vec<char> = chars.chars().collect();
@@ -820,7 +824,7 @@ fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
         },
         "replace" => match args {
             [value, from, to] => {
-                if from.is_null() || to.is_null() {
+                if value.is_null() || from.is_null() || to.is_null() {
                     Value::Null
                 } else {
                     let text = value.to_cli_string();

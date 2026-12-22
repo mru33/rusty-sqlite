@@ -614,20 +614,22 @@ impl<'p> BtreeWriter<'p> {
             return Err(Error::InvalidDatabase("b-tree page overflow"));
         }
 
-        let mut page = if header_offset == 0 {
+        let mut page = if header_offset == 0 && usable == page_size {
             vec![0u8; page_size]
         } else {
-            // Page 1 starts with the database header, which the b-tree
-            // rebuild must preserve.
+            // Preserve the page-1 database header and any reserved tail.
             let existing = self.pager.read_page(pgno)?;
             let mut page = vec![0u8; page_size];
             page[..header_offset].copy_from_slice(&existing[..header_offset]);
+            if usable < page_size {
+                page[usable..].copy_from_slice(&existing[usable..]);
+            }
             page
         };
         page[header_offset] = kind;
         page[header_offset + 3..header_offset + 5]
             .copy_from_slice(&(cells.len() as u16).to_be_bytes());
-        let content_start = page_size - content;
+        let content_start = usable - content;
         let encoded_start = if content_start == 65536 {
             0
         } else {
@@ -639,7 +641,7 @@ impl<'p> BtreeWriter<'p> {
                 .copy_from_slice(&rightmost.unwrap_or(0).to_be_bytes());
         }
 
-        let mut offset = page_size;
+        let mut offset = usable;
         for (index, cell) in cells.iter().enumerate() {
             offset -= cell.len();
             page[offset..offset + cell.len()].copy_from_slice(cell);

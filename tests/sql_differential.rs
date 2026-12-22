@@ -224,6 +224,9 @@ const QUERIES: &[&str] = &[
     "SELECT type, name FROM sqlite_schema WHERE type = 'table' ORDER BY name",
     "SELECT count(*) FROM sqlite_master WHERE type = 'index'",
     "SELECT name FROM sqlite_schema WHERE name LIKE 't%' ORDER BY name",
+    "SELECT lower('Ä'), upper('ä'), lower('ABC'), upper('abc')",
+    "SELECT length(trim('\tx\t')), trim('  x  ')",
+    "SELECT trim('x', NULL), replace(NULL, 'a', 'b'), lower(NULL)",
 ];
 
 #[test]
