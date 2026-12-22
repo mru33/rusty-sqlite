@@ -137,10 +137,13 @@ fn table_list(pager: &mut Pager) -> QueryResult {
         }
         let sql = entry.sql.as_deref();
         let (ncol, wr, strict) = if entry.kind == "view" {
-            let count = sql
-                .and_then(|sql| parser::parse_view_def(sql).ok())
-                .map_or(0, |view| view.select.items.len());
-            (count, 0, 0)
+            // Execute the view so wildcards expand.
+            (
+                super::executor::view_columns(pager, &entry.name)
+                    .map_or(0, |columns| columns.len()),
+                0,
+                0,
+            )
         } else {
             match sql.and_then(|sql| parser::parse_table_def(sql).ok()) {
                 Some(def) => (

@@ -6556,7 +6556,7 @@ fn view_select(view: &str, filter: Option<&Expr>, no_rows: bool) -> Select {
     }
 }
 
-fn view_columns(pager: &mut Pager, view: &str) -> Result<Vec<String>> {
+pub(crate) fn view_columns(pager: &mut Pager, view: &str) -> Result<Vec<String>> {
     Ok(execute_select(pager, &view_select(view, None, true))?.columns)
 }
 

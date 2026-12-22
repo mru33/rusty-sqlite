@@ -129,6 +129,32 @@ const SQL_FRAGMENTS: &[&str] = &[
     "HAVING",
     "DESC",
     "ASC",
+    "ON",
+    "CONFLICT",
+    "DO",
+    "NOTHING",
+    "EXCLUDED",
+    "RETURNING",
+    "WINDOW",
+    "ROWS",
+    "RANGE",
+    "GROUPS",
+    "PRECEDING",
+    "FOLLOWING",
+    "CURRENT",
+    "ROW",
+    "UNBOUNDED",
+    "NATURAL",
+    "USING",
+    "RIGHT",
+    "FULL",
+    "OUTER",
+    "COLLATE",
+    "NOCASE",
+    "INDEXED",
+    "RECURSIVE",
+    "ABORT",
+    "FAIL",
     "(",
     ")",
     ",",
@@ -233,10 +259,13 @@ impl Rng {
 }
 
 /// A stress table: exercised by arbitrary SQL but not part of the model.
+#[derive(Clone)]
 struct StressTable {
     name: String,
     columns: Vec<String>,
     rowid: bool,
+    /// Single-column `UNIQUE` constraints, so duplicates can be ruled out.
+    unique_columns: Vec<String>,
     /// For a simple one-column `INTEGER` table, the rows the harness can track
     /// exactly, keyed by rowid. Arbitrary tables leave this `None`.
     shadow: Option<BTreeMap<i64, Cell>>,
@@ -248,12 +277,24 @@ struct IndexInfo {
     name: String,
     table: String,
     column: String,
+    unique: bool,
+    /// Whether the indexed expression forces an explicit collation, which can
+    /// make equality probes differ from a plain column comparison.
+    collated: bool,
 }
 
 /// Modelled tables: `table -> (rowid -> value)`.
 type Model = BTreeMap<String, BTreeMap<i64, Cell>>;
-/// Shadow snapshots for every stress table, taken at `BEGIN`.
-type Shadows = Vec<Option<BTreeMap<i64, Cell>>>;
+
+/// Everything the harness tracks, captured at `BEGIN` and restored on
+/// `ROLLBACK` (the engine undoes the DDL too).
+#[derive(Clone)]
+struct TransactionSnapshot {
+    model: Model,
+    stress: Vec<StressTable>,
+    views: Vec<String>,
+    indexes: Vec<IndexInfo>,
+}
 
 /// One stateful run: the pager, the modelled tables and the statement log.
 struct Fuzzer {
@@ -266,8 +307,8 @@ struct Fuzzer {
     stress: Vec<StressTable>,
     views: Vec<String>,
     indexes: Vec<IndexInfo>,
-    /// Model and shadow snapshots taken at `BEGIN`, restored on `ROLLBACK`.
-    transaction_snapshot: Option<(Model, Shadows)>,
+    /// Model and schema snapshots taken at `BEGIN`, restored on `ROLLBACK`.
+    transaction_snapshot: Option<TransactionSnapshot>,
     /// Whether the engine understands `INDEXED BY`/`NOT INDEXED`, probed once.
     indexed_by_supported: Option<bool>,
     counter: u32,
@@ -342,21 +383,21 @@ impl Fuzzer {
 
     /// Remembers the modelled state so a rollback can restore it.
     fn snapshot_transaction(&mut self) {
-        let shadows = self
-            .stress
-            .iter()
-            .map(|table| table.shadow.clone())
-            .collect();
-        self.transaction_snapshot = Some((self.model.clone(), shadows));
+        self.transaction_snapshot = Some(TransactionSnapshot {
+            model: self.model.clone(),
+            stress: self.stress.clone(),
+            views: self.views.clone(),
+            indexes: self.indexes.clone(),
+        });
     }
 
     /// Puts the modelled state back the way it was at `BEGIN`.
     fn restore_transaction(&mut self) {
-        if let Some((model, shadows)) = self.transaction_snapshot.take() {
-            self.model = model;
-            for (table, shadow) in self.stress.iter_mut().zip(shadows) {
-                table.shadow = shadow;
-            }
+        if let Some(snapshot) = self.transaction_snapshot.take() {
+            self.model = snapshot.model;
+            self.stress = snapshot.stress;
+            self.views = snapshot.views;
+            self.indexes = snapshot.indexes;
         }
     }
 
@@ -391,6 +432,8 @@ impl Fuzzer {
         self.check_model();
         self.check_shadows();
         self.check_indexes();
+        self.check_uniqueness();
+        self.check_window_invariants();
     }
 
     /// Compares each modelled table against the engine's `(rowid, value)` rows.
@@ -542,7 +585,7 @@ impl Fuzzer {
                     self.seed,
                     self.log.join("\n"),
                 );
-            } else {
+            } else if !index.collated {
                 self.check_index_probe(&index);
             }
         }
@@ -599,6 +642,101 @@ impl Fuzzer {
                 self.log.join("\n"),
             );
         }
+    }
+
+    /// Checks that every tracked `UNIQUE` constraint still rejects duplicates.
+    ///
+    /// Only rowid tables are checked, with a self-join whose `=` comparison
+    /// matches the collation of a plain column index; an explicitly collated
+    /// index is skipped because `=` may disagree with its ordering.
+    fn check_uniqueness(&mut self) {
+        let mut checks: Vec<(String, String)> = Vec::new();
+        for table in &self.stress {
+            if !table.rowid {
+                continue;
+            }
+            for column in &table.unique_columns {
+                checks.push((table.name.clone(), column.clone()));
+            }
+        }
+        for index in &self.indexes {
+            if index.unique && !index.collated {
+                checks.push((index.table.clone(), index.column.clone()));
+            }
+        }
+        for (table, column) in checks {
+            let sql = format!(
+                "SELECT count(*) FROM {table} AS x, {table} AS y \
+                 WHERE x.rowid < y.rowid AND x.{column} = y.{column}"
+            );
+            let Ok(result) = self.execute_logged(&sql) else {
+                continue;
+            };
+            if let Some([Value::Integer(duplicates)]) = result.rows.first().map(Vec::as_slice) {
+                assert_eq!(
+                    *duplicates,
+                    0,
+                    "UNIQUE constraint on {table}({column}) is violated for seed {:#x}\nstatements:\n{}",
+                    self.seed,
+                    self.log.join("\n"),
+                );
+            }
+        }
+    }
+
+    /// Cheap window invariants: `row_number()` is a gap-free permutation of
+    /// `1..=n` and `count(*) OVER ()` is always the total row count.
+    fn check_window_invariants(&mut self) {
+        let Some((name, column)) = self.stress.iter().find_map(|table| {
+            table
+                .columns
+                .first()
+                .map(|column| (table.name.clone(), column.clone()))
+        }) else {
+            return;
+        };
+        let sql =
+            format!("SELECT row_number() OVER (ORDER BY {column}), count(*) OVER () FROM {name}");
+        let Ok(result) = self.execute_logged(&sql) else {
+            return;
+        };
+        let total = result.rows.len();
+        let expected_count = i64::try_from(total).unwrap();
+        let mut numbers = Vec::with_capacity(total);
+        for row in &result.rows {
+            let [Value::Integer(number), Value::Integer(count)] = row.as_slice() else {
+                return;
+            };
+            assert_eq!(
+                *count,
+                expected_count,
+                "count(*) OVER () disagreed with the row count for seed {:#x}\nstatements:\n{}",
+                self.seed,
+                self.log.join("\n"),
+            );
+            numbers.push(*number);
+        }
+        numbers.sort_unstable();
+        let expected: Vec<i64> = (1..=expected_count).collect();
+        assert_eq!(
+            numbers,
+            expected,
+            "row_number() OVER (ORDER BY ...) has gaps or duplicates for seed {:#x}\nstatements:\n{}",
+            self.seed,
+            self.log.join("\n"),
+        );
+    }
+
+    /// Asserts a `RETURNING` statement produced the number of rows the harness
+    /// expected to change.
+    fn check_returning(&self, result: &QueryResult, expected: usize, what: &str) {
+        assert_eq!(
+            result.rows.len(),
+            expected,
+            "{what} RETURNING returned the wrong number of rows for seed {:#x}\nstatements:\n{}",
+            self.seed,
+            self.log.join("\n"),
+        );
     }
 
     fn next_name(&mut self, prefix: &str) -> String {
@@ -710,6 +848,7 @@ impl Fuzzer {
                     name,
                     columns: vec!["a".to_owned()],
                     rowid: true,
+                    unique_columns: Vec::new(),
                     shadow: Some(BTreeMap::new()),
                 });
             }
@@ -718,6 +857,7 @@ impl Fuzzer {
         let column_count = 1 + self.rng.below(4);
         let mut columns = Vec::with_capacity(column_count);
         let mut definitions = Vec::new();
+        let mut unique_columns = Vec::new();
         let mut has_primary_key = false;
         for index in 0..column_count {
             let column = format!("c{index}");
@@ -728,6 +868,7 @@ impl Fuzzer {
                 has_primary_key = true;
             } else if self.rng.chance(6) {
                 definition.push_str(" UNIQUE");
+                unique_columns.push(column.clone());
             }
             if self.rng.chance(5) {
                 definition.push_str(" NOT NULL");
@@ -754,6 +895,7 @@ impl Fuzzer {
         } else if self.rng.chance(4) {
             let column = self.rng.pick(&columns).clone();
             definitions.push(format!("UNIQUE ({column})"));
+            unique_columns.push(column);
         }
         let without_rowid = has_primary_key && self.rng.chance(4);
         let mut sql = format!("CREATE TABLE {name} ({})", definitions.join(", "));
@@ -765,6 +907,7 @@ impl Fuzzer {
                 name,
                 columns,
                 rowid: !without_rowid,
+                unique_columns,
                 shadow: None,
             });
         }
@@ -813,11 +956,16 @@ impl Fuzzer {
                 let used: Vec<i64> = self.model.get(&name).unwrap().keys().copied().collect();
                 let rowid = self.fresh_rowid(&used);
                 let value = self.random_cell();
+                let returning = self.rng.chance(3);
+                let suffix = if returning { " RETURNING rowid, a" } else { "" };
                 let sql = format!(
-                    "INSERT INTO {name} (rowid, a) VALUES ({rowid}, {})",
+                    "INSERT INTO {name} (rowid, a) VALUES ({rowid}, {}){suffix}",
                     value.to_literal()
                 );
-                if self.execute_logged(&sql).is_ok() {
+                if let Ok(result) = self.execute_logged(&sql) {
+                    if returning {
+                        self.check_returning(&result, 1, "INSERT");
+                    }
                     self.model.get_mut(&name).unwrap().insert(rowid, value);
                 }
             }
@@ -835,8 +983,14 @@ impl Fuzzer {
                     2 => ("NULL".to_owned(), Cell::Null),
                     _ => ("a".to_owned(), old),
                 };
-                let sql = format!("UPDATE {name} SET a = {expression} WHERE rowid = {rowid}");
-                if self.execute_logged(&sql).is_ok() {
+                let returning = self.rng.chance(3);
+                let suffix = if returning { " RETURNING rowid, a" } else { "" };
+                let sql =
+                    format!("UPDATE {name} SET a = {expression} WHERE rowid = {rowid}{suffix}");
+                if let Ok(result) = self.execute_logged(&sql) {
+                    if returning {
+                        self.check_returning(&result, 1, "UPDATE");
+                    }
                     self.model.get_mut(&name).unwrap().insert(rowid, new);
                 }
             }
@@ -844,22 +998,35 @@ impl Fuzzer {
                 let Some(rowid) = self.pick_rowid(&rowids) else {
                     return;
                 };
-                let sql = format!("DELETE FROM {name} WHERE rowid = {rowid}");
-                if self.execute_logged(&sql).is_ok() {
+                let returning = self.rng.chance(3);
+                let suffix = if returning { " RETURNING rowid, a" } else { "" };
+                let sql = format!("DELETE FROM {name} WHERE rowid = {rowid}{suffix}");
+                if let Ok(result) = self.execute_logged(&sql) {
+                    if returning {
+                        self.check_returning(&result, 1, "DELETE");
+                    }
                     self.model.get_mut(&name).unwrap().remove(&rowid);
                 }
             }
             _ => {
+                let returning = self.rng.chance(3);
+                let suffix = if returning { " RETURNING rowid, a" } else { "" };
                 if self.rng.bool() {
-                    let sql = format!("UPDATE {name} SET a = a + 1");
-                    if self.execute_logged(&sql).is_ok() {
+                    let sql = format!("UPDATE {name} SET a = a + 1{suffix}");
+                    if let Ok(result) = self.execute_logged(&sql) {
+                        if returning {
+                            self.check_returning(&result, rowids.len(), "UPDATE all");
+                        }
                         for value in self.model.get_mut(&name).unwrap().values_mut() {
                             *value = value.add_one();
                         }
                     }
                 } else {
-                    let sql = format!("DELETE FROM {name}");
-                    if self.execute_logged(&sql).is_ok() {
+                    let sql = format!("DELETE FROM {name}{suffix}");
+                    if let Ok(result) = self.execute_logged(&sql) {
+                        if returning {
+                            self.check_returning(&result, rowids.len(), "DELETE all");
+                        }
                         self.model.get_mut(&name).unwrap().clear();
                     }
                 }
@@ -885,9 +1052,14 @@ impl Fuzzer {
             self.insert_shadow(selected);
             return;
         }
-        let (name, columns, rowid) = {
+        let (name, columns, rowid, unique) = {
             let table = &self.stress[selected];
-            (table.name.clone(), table.columns.clone(), table.rowid)
+            (
+                table.name.clone(),
+                table.columns.clone(),
+                table.rowid,
+                table.unique_columns.clone(),
+            )
         };
         let rows = 1 + self.rng.below(3);
         let mut tuples = Vec::with_capacity(rows);
@@ -895,8 +1067,13 @@ impl Fuzzer {
             let values: Vec<String> = (0..columns.len()).map(|_| self.literal()).collect();
             tuples.push(format!("({})", values.join(", ")));
         }
-        let sql = match self.rng.below(5) {
-            0 => format!("INSERT INTO {name} VALUES {}", tuples.join(", ")),
+        let returning = if self.rng.chance(3) {
+            format!(" RETURNING {}", self.returning_expression(&columns))
+        } else {
+            String::new()
+        };
+        let sql = match self.rng.below(9) {
+            0 => format!("INSERT INTO {name} VALUES {}{returning}", tuples.join(", ")),
             1 => {
                 let mut chosen = columns.clone();
                 if chosen.len() > 1 && self.rng.bool() {
@@ -904,7 +1081,7 @@ impl Fuzzer {
                 }
                 let values: Vec<String> = (0..chosen.len()).map(|_| self.literal()).collect();
                 format!(
-                    "INSERT INTO {name} ({}) VALUES ({})",
+                    "INSERT INTO {name} ({}) VALUES ({}){returning}",
                     chosen.join(", "),
                     values.join(", ")
                 )
@@ -917,13 +1094,44 @@ impl Fuzzer {
                 };
                 let values: Vec<String> = (0..columns.len()).map(|_| self.literal()).collect();
                 format!(
-                    "INSERT INTO {name} (rowid, {}) VALUES ({rid}, {})",
+                    "INSERT INTO {name} (rowid, {}) VALUES ({rid}, {}){returning}",
                     columns.join(", "),
                     values.join(", ")
                 )
             }
             3 => format!("INSERT OR IGNORE INTO {name} VALUES {}", tuples.join(", ")),
-            _ => format!("INSERT OR REPLACE INTO {name} VALUES {}", tuples.join(", ")),
+            4 => format!("INSERT OR REPLACE INTO {name} VALUES {}", tuples.join(", ")),
+            5 => format!("INSERT OR FAIL INTO {name} VALUES {}", tuples.join(", ")),
+            6 => format!("INSERT OR ABORT INTO {name} VALUES {}", tuples.join(", ")),
+            7 => {
+                let target = if unique.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", self.rng.pick(&unique))
+                };
+                if self.rng.bool() {
+                    format!(
+                        "INSERT INTO {name} VALUES {} ON CONFLICT{target} DO NOTHING",
+                        tuples.join(", ")
+                    )
+                } else {
+                    let column = self.rng.pick(&columns).clone();
+                    let filter = if self.rng.chance(2) {
+                        format!(" WHERE {column} IS NOT NULL")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "INSERT INTO {name} VALUES {} ON CONFLICT{target} \
+                         DO UPDATE SET {column} = excluded.{column}{filter}{returning}",
+                        tuples.join(", ")
+                    )
+                }
+            }
+            _ => format!(
+                "INSERT OR REPLACE INTO {name} VALUES {}{returning}",
+                tuples.join(", ")
+            ),
         };
         let _ = self.execute_logged(&sql);
     }
@@ -953,7 +1161,17 @@ impl Fuzzer {
         } else {
             format!(" WHERE {}", self.where_clause(&columns))
         };
-        let sql = format!("UPDATE {name} SET {target} = {expression}{filter}");
+        let returning = if self.rng.chance(3) {
+            format!(" RETURNING {}", self.returning_expression(&columns))
+        } else {
+            String::new()
+        };
+        let sql = match self.rng.below(5) {
+            0 => format!("UPDATE OR IGNORE {name} SET {target} = {expression}{filter}{returning}"),
+            1 => format!("UPDATE OR REPLACE {name} SET {target} = {expression}{filter}{returning}"),
+            2 => format!("UPDATE OR FAIL {name} SET {target} = {expression}{filter}{returning}"),
+            _ => format!("UPDATE {name} SET {target} = {expression}{filter}{returning}"),
+        };
         let _ = self.execute_logged(&sql);
     }
 
@@ -970,12 +1188,32 @@ impl Fuzzer {
             let table = &self.stress[selected];
             (table.name.clone(), table.columns.clone())
         };
-        let sql = if self.rng.chance(4) {
-            format!("DELETE FROM {name}")
+        let returning = if self.rng.chance(3) {
+            format!(" RETURNING {}", self.returning_expression(&columns))
         } else {
-            format!("DELETE FROM {name} WHERE {}", self.where_clause(&columns))
+            String::new()
+        };
+        let sql = if self.rng.chance(4) {
+            format!("DELETE FROM {name}{returning}")
+        } else {
+            format!(
+                "DELETE FROM {name} WHERE {}{returning}",
+                self.where_clause(&columns)
+            )
         };
         let _ = self.execute_logged(&sql);
+    }
+
+    /// A `RETURNING` expression over `columns`.
+    fn returning_expression(&mut self, columns: &[String]) -> String {
+        let column = self.rng.pick(columns).clone();
+        match self.rng.below(5) {
+            0 => "*".to_owned(),
+            1 => column,
+            2 => "rowid".to_owned(),
+            3 => format!("{column} + 1"),
+            _ => format!("coalesce({column}, 0)"),
+        }
     }
 
     /// Inserts into a shadowed table, keeping the shadow in step.
@@ -1001,15 +1239,23 @@ impl Fuzzer {
                 .next_back()
                 .map_or(1, |max| max.saturating_add(1))
         };
+        let returning = self.rng.chance(3);
+        let suffix = if returning { " RETURNING rowid, a" } else { "" };
         let sql = if explicit {
             format!(
-                "INSERT INTO {name} (rowid, a) VALUES ({rowid}, {})",
+                "INSERT INTO {name} (rowid, a) VALUES ({rowid}, {}){suffix}",
                 value.to_literal()
             )
         } else {
-            format!("INSERT INTO {name} (a) VALUES ({})", value.to_literal())
+            format!(
+                "INSERT INTO {name} (a) VALUES ({}){suffix}",
+                value.to_literal()
+            )
         };
-        if self.execute_logged(&sql).is_ok() {
+        if let Ok(result) = self.execute_logged(&sql) {
+            if returning {
+                self.check_returning(&result, 1, "INSERT");
+            }
             self.stress[index]
                 .shadow
                 .as_mut()
@@ -1041,8 +1287,13 @@ impl Fuzzer {
             2 => ("NULL".to_owned(), Cell::Null),
             _ => ("a".to_owned(), old),
         };
-        let sql = format!("UPDATE {name} SET a = {expression} WHERE rowid = {rowid}");
-        if self.execute_logged(&sql).is_ok() {
+        let returning = self.rng.chance(3);
+        let suffix = if returning { " RETURNING rowid, a" } else { "" };
+        let sql = format!("UPDATE {name} SET a = {expression} WHERE rowid = {rowid}{suffix}");
+        if let Ok(result) = self.execute_logged(&sql) {
+            if returning {
+                self.check_returning(&result, 1, "UPDATE");
+            }
             self.stress[index]
                 .shadow
                 .as_mut()
@@ -1061,13 +1312,21 @@ impl Fuzzer {
             .keys()
             .copied()
             .collect();
+        let returning = self.rng.chance(3);
+        let suffix = if returning { " RETURNING rowid, a" } else { "" };
         if self.rng.chance(4) {
-            if self.execute_logged(&format!("DELETE FROM {name}")).is_ok() {
+            if let Ok(result) = self.execute_logged(&format!("DELETE FROM {name}{suffix}")) {
+                if returning {
+                    self.check_returning(&result, rowids.len(), "DELETE all");
+                }
                 self.stress[index].shadow.as_mut().unwrap().clear();
             }
         } else if let Some(rowid) = self.pick_rowid(&rowids) {
-            let sql = format!("DELETE FROM {name} WHERE rowid = {rowid}");
-            if self.execute_logged(&sql).is_ok() {
+            let sql = format!("DELETE FROM {name} WHERE rowid = {rowid}{suffix}");
+            if let Ok(result) = self.execute_logged(&sql) {
+                if returning {
+                    self.check_returning(&result, 1, "DELETE");
+                }
                 self.stress[index].shadow.as_mut().unwrap().remove(&rowid);
             }
         }
@@ -1079,7 +1338,7 @@ impl Fuzzer {
         }
         let (name, columns, _) = self.pick_stress();
         let column = self.rng.pick(&columns).clone();
-        let sql = match self.rng.below(10) {
+        let sql = match self.rng.below(16) {
             0 => {
                 let limit = self.rng.below(5) + 1;
                 let filter = self.where_clause(&columns);
@@ -1119,9 +1378,89 @@ impl Fuzzer {
                     format!("SELECT * FROM {view} LIMIT 3")
                 }
             }
-            _ => format!("SELECT * FROM {name} ORDER BY {column} DESC LIMIT 2 OFFSET 1"),
+            9 => format!("SELECT * FROM {name} ORDER BY {column} DESC LIMIT 2 OFFSET 1"),
+            10 | 11 => self.window_select(&name, &columns),
+            12 | 13 => self.join_select(&name, &columns),
+            14 => {
+                let (other, other_columns, _) = self.pick_stress();
+                let other_column = self.rng.pick(&other_columns).clone();
+                format!(
+                    "WITH a AS (SELECT {column} FROM {name}), \
+                     b AS (SELECT {other_column} FROM {other}) \
+                     SELECT * FROM a UNION ALL SELECT * FROM b LIMIT 5"
+                )
+            }
+            _ => {
+                let indexes = self.indexes.clone();
+                if indexes.is_empty() {
+                    format!("SELECT rowid, {column} FROM {name} WHERE {column} IS NOT NULL LIMIT 3")
+                } else {
+                    let index = self.rng.pick(&indexes).clone();
+                    let literal = self.literal();
+                    format!(
+                        "SELECT rowid, {} FROM {} WHERE {} = {literal} ORDER BY rowid LIMIT 3",
+                        index.column, index.table, index.column
+                    )
+                }
+            }
         };
         let _ = self.execute_logged(&sql);
+    }
+
+    /// A window-function query over `name`.
+    fn window_select(&mut self, name: &str, columns: &[String]) -> String {
+        let column = self.rng.pick(columns).clone();
+        let partition = self.rng.pick(columns).clone();
+        let order = self.rng.pick(columns).clone();
+        match self.rng.below(4) {
+            0 => format!(
+                "SELECT row_number() OVER (PARTITION BY {partition} ORDER BY {order} \
+                 ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM {name} LIMIT 5"
+            ),
+            1 => format!(
+                "SELECT rank() OVER (ORDER BY {column}), \
+                 dense_rank() OVER (ORDER BY {column}) FROM {name} LIMIT 5"
+            ),
+            2 => format!(
+                "SELECT sum({column}) OVER (PARTITION BY {partition} ORDER BY {order} \
+                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM {name} LIMIT 5"
+            ),
+            _ => format!(
+                "SELECT {column}, count(*) OVER (PARTITION BY {partition}) \
+                 FROM {name} ORDER BY {column} LIMIT 5"
+            ),
+        }
+    }
+
+    /// A RIGHT/FULL/NATURAL/USING join between two stress tables.
+    fn join_select(&mut self, name: &str, columns: &[String]) -> String {
+        let (other, other_columns, _) = self.pick_stress();
+        let column = self.rng.pick(columns).clone();
+        let other_column = self.rng.pick(&other_columns).clone();
+        match self.rng.below(4) {
+            0 => format!(
+                "SELECT a.{column}, b.{other_column} FROM {name} AS a \
+                 RIGHT JOIN {other} AS b ON a.{column} = b.{other_column} LIMIT 5"
+            ),
+            1 => format!(
+                "SELECT a.{column}, b.{other_column} FROM {name} AS a \
+                 FULL JOIN {other} AS b ON a.{column} = b.{other_column} LIMIT 5"
+            ),
+            2 => format!("SELECT * FROM {name} NATURAL LEFT JOIN {other} LIMIT 5"),
+            _ => {
+                let common: Vec<String> = columns
+                    .iter()
+                    .filter(|column| other_columns.contains(column))
+                    .cloned()
+                    .collect();
+                if common.is_empty() {
+                    format!("SELECT * FROM {name} CROSS JOIN {other} LIMIT 5")
+                } else {
+                    let using = self.rng.pick(&common).clone();
+                    format!("SELECT * FROM {name} FULL JOIN {other} USING ({using}) LIMIT 5")
+                }
+            }
+        }
     }
 
     fn create_index(&mut self) {
@@ -1131,13 +1470,22 @@ impl Fuzzer {
         let (name, columns, _) = self.pick_stress();
         let column = self.rng.pick(&columns).clone();
         let index_name = self.next_name("i");
-        let unique = if self.rng.chance(4) { "UNIQUE " } else { "" };
-        let sql = format!("CREATE {unique}INDEX {index_name} ON {name} ({column})");
+        let unique = self.rng.chance(4);
+        let (definition, collated) = match self.rng.below(4) {
+            0 => (column.clone(), false),
+            1 => (format!("{column} DESC"), false),
+            2 => (format!("{column} COLLATE NOCASE"), true),
+            _ => (format!("{column} COLLATE BINARY"), true),
+        };
+        let unique_keyword = if unique { "UNIQUE " } else { "" };
+        let sql = format!("CREATE {unique_keyword}INDEX {index_name} ON {name} ({definition})");
         if self.execute_logged(&sql).is_ok() {
             self.indexes.push(IndexInfo {
                 name: index_name,
                 table: name,
                 column,
+                unique,
+                collated,
             });
         }
     }
