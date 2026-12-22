@@ -1,0 +1,34 @@
+# Aggregate functions and GROUP BY.
+
+statement ok
+CREATE TABLE sales(region TEXT, amount INTEGER)
+
+statement ok
+INSERT INTO sales VALUES ('east', 10), ('east', 20), ('west', 5), ('west', 15), ('north', NULL)
+
+query IT rowsort
+SELECT region, sum(amount) FROM sales GROUP BY region
+----
+east 30
+north NULL
+west 20
+
+query I
+SELECT count(*) FROM sales
+----
+5
+
+query I
+SELECT count(amount) FROM sales
+----
+4
+
+query I
+SELECT max(amount) - min(amount) FROM sales
+----
+15
+
+query R
+SELECT avg(amount) FROM sales
+----
+12.500

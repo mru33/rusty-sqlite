@@ -8,9 +8,9 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropIndex, DropTable,
-            Expr, Insert, InsertSource, JoinKind, Literal, Select, SelectItem, Statement, TableDef,
-            TableRef, TableSource, Update,
+            AutoIndex, BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropIndex,
+            DropTable, Expr, Insert, InsertSource, JoinKind, Literal, Select, SelectItem,
+            Statement, TableDef, TableRef, TableSource, Update,
         },
         parser,
     },
@@ -1404,9 +1404,21 @@ fn readable_indexes(
             }
         }
         if resolved && index_is_binary(def, &column_indices) {
+            let collations = column_indices
+                .iter()
+                .map(|&index| {
+                    def.columns[index]
+                        .collation
+                        .as_deref()
+                        .and_then(Collation::from_name)
+                        .unwrap_or_default()
+                })
+                .collect();
             indexes.push(IndexInfo {
                 root: entry.root_page,
                 column_indices,
+                collations,
+                unique: false,
             });
         }
     }
@@ -2221,6 +2233,8 @@ fn load_rows_with_alias(pager: &mut Pager, root: u32, def: &TableDef) -> Result<
 struct IndexInfo {
     root: u32,
     column_indices: Vec<usize>,
+    collations: Vec<Collation>,
+    unique: bool,
 }
 
 fn load_indexes(pager: &mut Pager, table_name: &str, def: &TableDef) -> Result<Vec<IndexInfo>> {
@@ -2231,7 +2245,47 @@ fn load_indexes(pager: &mut Pager, table_name: &str, def: &TableDef) -> Result<V
         .filter(|entry| entry.kind == "index" && entry.table_name.eq_ignore_ascii_case(table_name))
     {
         let Some(sql) = entry.sql.as_deref() else {
-            return Err(Error::Unsupported("tables with automatic indexes"));
+            if !entry
+                .name
+                .to_ascii_lowercase()
+                .starts_with("sqlite_autoindex_")
+            {
+                return Err(Error::Unsupported("tables with automatic indexes"));
+            }
+            let constraint = auto_index_constraint(def, &entry.name)?;
+            let column_indices: Vec<usize> = constraint
+                .columns
+                .iter()
+                .map(|column| column.column)
+                .collect();
+            if constraint.columns.iter().any(|column| column.descending) {
+                return Err(Error::Unsupported("descending automatic indexes"));
+            }
+            let collations = constraint
+                .columns
+                .iter()
+                .map(|column| match column.collation.as_deref() {
+                    Some(name) => {
+                        Collation::from_name(name).ok_or_else(|| Error::Collation(name.to_owned()))
+                    }
+                    None => Ok(Collation::default()),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if collations
+                .iter()
+                .any(|collation| *collation != Collation::Binary)
+            {
+                return Err(Error::Unsupported(
+                    "automatic indexes on non-BINARY collations",
+                ));
+            }
+            indexes.push(IndexInfo {
+                root: entry.root_page,
+                column_indices,
+                collations,
+                unique: true,
+            });
+            continue;
         };
         let create = parser::parse_index_def(sql)?;
         if create.unique {
@@ -2250,12 +2304,38 @@ fn load_indexes(pager: &mut Pager, table_name: &str, def: &TableDef) -> Result<V
         if !index_is_binary(def, &column_indices) {
             return Err(Error::Unsupported("indexes on non-BINARY collations"));
         }
+        let collations = column_indices
+            .iter()
+            .map(|&index| {
+                def.columns[index]
+                    .collation
+                    .as_deref()
+                    .and_then(Collation::from_name)
+                    .unwrap_or_default()
+            })
+            .collect();
         indexes.push(IndexInfo {
             root: entry.root_page,
             column_indices,
+            collations,
+            unique: false,
         });
     }
     Ok(indexes)
+}
+
+/// Finds the constraint that created `sqlite_autoindex_<table>_<N>`.
+fn auto_index_constraint<'a>(def: &'a TableDef, name: &str) -> Result<&'a AutoIndex> {
+    let number = name
+        .rsplit_once('_')
+        .and_then(|(_, suffix)| suffix.parse::<usize>().ok())
+        .filter(|number| *number > 0)
+        .ok_or(Error::InvalidDatabase("automatic index without a number"))?;
+    def.auto_indexes
+        .get(number - 1)
+        .ok_or(Error::InvalidDatabase(
+            "automatic index does not match the schema",
+        ))
 }
 
 fn index_record(column_indices: &[usize], values: &[Value], rowid: i64) -> Vec<Value> {
@@ -2290,6 +2370,98 @@ fn delete_index_entries(
         let payload = record::encode(&index_record(&index.column_indices, values, rowid));
         if !BtreeWriter::index(pager, index.root).delete_entry(&payload)? {
             return Err(Error::InvalidDatabase("index entry not found"));
+        }
+    }
+    Ok(())
+}
+
+/// The unique key for a row, or `None` when a key column is NULL or NaN
+/// (which never conflicts, as in SQLite).
+fn index_key(values: &[Value], column_indices: &[usize]) -> Option<Vec<Value>> {
+    let key: Vec<Value> = column_indices
+        .iter()
+        .map(|&index| values.get(index).cloned().unwrap_or(Value::Null))
+        .collect();
+    if key.iter().any(|value| value.is_null() || value.is_nan()) {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+fn compare_key_columns(values: &[Value], key: &[Value], collations: &[Collation]) -> Ordering {
+    for (index, expected) in key.iter().enumerate() {
+        let Some(actual) = values.get(index) else {
+            return Ordering::Less;
+        };
+        let collation = collations.get(index).copied().unwrap_or_default();
+        let ordering = actual.sort_cmp_with(expected, collation);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
+fn index_key_exists(pager: &mut Pager, index: &IndexInfo, key: &[Value]) -> Result<bool> {
+    let mut cursor = IndexCursor::seek(pager, index.root, key)?;
+    while let Some(entry) = cursor.next_row() {
+        let values = record::parse(&entry?)?;
+        match compare_key_columns(&values, key, &index.collations) {
+            Ordering::Less => {}
+            Ordering::Equal => return Ok(true),
+            Ordering::Greater => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+fn unique_constraint_error(table: &str, columns: &[String]) -> Error {
+    let list = columns
+        .iter()
+        .map(|column| format!("{table}.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Error::Constraint(format!("UNIQUE constraint failed: {list}"))
+}
+
+/// Checks the rowid alias first, then the unique indexes newest-first.
+fn check_rowid_conflict(
+    pager: &mut Pager,
+    root: u32,
+    rowid: i64,
+    table: &str,
+    alias_index: Option<usize>,
+    def: &TableDef,
+) -> Result<()> {
+    if table::lookup(pager, root, rowid)?.is_some() {
+        let column = alias_index.map_or_else(
+            || "rowid".to_owned(),
+            |index| def.columns[index].name.clone(),
+        );
+        return Err(unique_constraint_error(table, &[column]));
+    }
+    Ok(())
+}
+
+fn check_index_conflicts(
+    pager: &mut Pager,
+    indexes: &[IndexInfo],
+    values: &[Value],
+    table: &str,
+    def: &TableDef,
+) -> Result<()> {
+    for index in indexes.iter().rev().filter(|index| index.unique) {
+        let Some(key) = index_key(values, &index.column_indices) else {
+            continue;
+        };
+        if index_key_exists(pager, index, &key)? {
+            let columns: Vec<String> = index
+                .column_indices
+                .iter()
+                .map(|&column| def.columns[column].name.clone())
+                .collect();
+            return Err(unique_constraint_error(table, &columns));
         }
     }
     Ok(())
@@ -2429,14 +2601,9 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
                 .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
             let value = eval::eval(expr, &context)?;
             if Some(index) == alias_index {
-                match value {
-                    Value::Null => {}
+                match value.apply_affinity(Affinity::Integer) {
                     Value::Integer(rowid) => new_rowid = rowid,
-                    _ => {
-                        return Err(Error::Constraint(
-                            "INTEGER PRIMARY KEY must be an integer".to_owned(),
-                        ));
-                    }
+                    _ => return Err(Error::Message("datatype mismatch".to_owned())),
                 }
             } else {
                 new_values[index] = value.apply_affinity(affinities[index]);
@@ -2456,11 +2623,15 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
 
     let indexes = load_indexes(pager, &update.table, &def)?;
     for (old_rowid, old_values, new_rowid, new_values) in changes {
+        if new_rowid != old_rowid {
+            check_rowid_conflict(pager, root, new_rowid, &update.table, alias_index, &def)?;
+        }
         delete_index_entries(pager, &indexes, &old_values, old_rowid)?;
         let mut resolved = new_values.clone();
         if let Some(index) = alias_index {
             resolved[index] = Value::Integer(new_rowid);
         }
+        check_index_conflicts(pager, &indexes, &resolved, &update.table, &def)?;
         insert_index_entries(pager, &indexes, &resolved, new_rowid)?;
         BtreeWriter::table(pager, root).delete_row(old_rowid)?;
         BtreeWriter::table(pager, root).insert_row(new_rowid, &record::encode(&new_values))?;
@@ -2516,6 +2687,21 @@ fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
         let mut writer = BtreeWriter::table(pager, 1);
         writer.insert_row(schema_rowid, &payload)?;
     }
+    for number in 0..create.def.auto_indexes.len() {
+        let index_root = btree_write::create_empty_tree(pager, btree_write::TreeKind::Index)?;
+        let index_rowid = max_rowid(pager, 1)?
+            .checked_add(1)
+            .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
+        let payload = record::encode(&[
+            Value::Text("index".to_owned()),
+            Value::Text(format!("sqlite_autoindex_{}_{}", create.name, number + 1)),
+            Value::Text(create.name.clone()),
+            Value::Integer(i64::from(index_root)),
+            Value::Null,
+        ]);
+        BtreeWriter::table(pager, 1).insert_row(index_rowid, &payload)?;
+    }
+    pager.set_schema_format(4)?;
     pager.bump_schema_cookie();
     finish(pager)
 }
@@ -2588,6 +2774,11 @@ fn execute_drop_index(pager: &mut Pager, drop_index: &DropIndex) -> Result<()> {
             )))
         };
     };
+    if target.sql.is_none() {
+        return Err(Error::Constraint(
+            "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped".to_owned(),
+        ));
+    }
     let root = target.root_page;
     if root > 0 {
         free::free_tree(pager, root)?;
@@ -2675,14 +2866,10 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
         let mut explicit_rowid = None;
         for (value, &index) in row.iter().zip(&target_indices) {
             if Some(index) == alias_index {
-                match value {
+                match value.apply_affinity(Affinity::Integer) {
                     Value::Null => {}
-                    Value::Integer(rowid) => explicit_rowid = Some(*rowid),
-                    _ => {
-                        return Err(Error::Constraint(
-                            "INTEGER PRIMARY KEY must be an integer".to_owned(),
-                        ));
-                    }
+                    Value::Integer(rowid) => explicit_rowid = Some(rowid),
+                    _ => return Err(Error::Message("datatype mismatch".to_owned())),
                 }
                 // The rowid alias is stored as NULL in the record.
             } else {
@@ -2708,12 +2895,14 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
         }
         check_constraints(&insert.table, &def, &values, rowid)?;
 
-        BtreeWriter::table(pager, root).insert_row(rowid, &record::encode(&values))?;
-
-        let mut resolved = values;
+        let mut resolved = values.clone();
         if let Some(index) = alias_index {
             resolved[index] = Value::Integer(rowid);
         }
+        check_rowid_conflict(pager, root, rowid, &insert.table, alias_index, &def)?;
+        check_index_conflicts(pager, &indexes, &resolved, &insert.table, &def)?;
+
+        BtreeWriter::table(pager, root).insert_row(rowid, &record::encode(&values))?;
         insert_index_entries(pager, &indexes, &resolved, rowid)?;
     }
     finish(pager)

@@ -584,6 +584,35 @@ pub struct ColumnDef {
     pub type_name: Option<String>,
 }
 
+/// One key column of an automatic index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedColumn {
+    /// Index of the column in the table definition.
+    pub column: usize,
+    /// Declared collation, if any (otherwise BINARY).
+    pub collation: Option<String>,
+    /// Whether the key is stored in descending order.
+    pub descending: bool,
+}
+
+/// What created an automatic index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexOrigin {
+    /// A `UNIQUE` constraint.
+    Unique,
+    /// A `PRIMARY KEY` constraint.
+    PrimaryKey,
+}
+
+/// An automatic index created by a `UNIQUE` or `PRIMARY KEY` constraint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoIndex {
+    /// Key columns, in declaration order.
+    pub columns: Vec<IndexedColumn>,
+    /// Whether a `UNIQUE` or `PRIMARY KEY` constraint created it.
+    pub origin: IndexOrigin,
+}
+
 /// The parts of a `CREATE TABLE` we need to interpret rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableDef {
@@ -597,4 +626,6 @@ pub struct TableDef {
     pub defaults: Vec<(usize, Expr)>,
     /// `CHECK` constraints (column-level and table-level).
     pub checks: Vec<Expr>,
+    /// Automatic indexes from `UNIQUE` and `PRIMARY KEY`, in creation order.
+    pub auto_indexes: Vec<AutoIndex>,
 }

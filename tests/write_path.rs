@@ -9,6 +9,7 @@ use std::{
 };
 
 use rusty_sqlite::{
+    error::Error,
     exec::executor,
     storage::{btree_write::BtreeWriter, pager::Pager, record, record::Value, schema},
 };
@@ -640,6 +641,365 @@ fn uncommitted_changes_are_discarded() {
 
     assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "1");
     assert!(!journal_path(&db).exists(), "journal should be deleted");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn autoindexes_are_created_and_maintained() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("autoindex");
+    let _ = fs::remove_file(&db);
+    sqlite3(&db, "PRAGMA user_version = 1;");
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT UNIQUE, b INTEGER, c TEXT, UNIQUE(b, c))",
+        )
+        .unwrap();
+        executor::execute(
+            &mut pager,
+            "INSERT INTO t(id, a, b, c) VALUES (1, 'x', 1, 'p'), (2, 'y', 2, 'q')",
+        )
+        .unwrap();
+        // Duplicate UNIQUE key.
+        assert!(executor::execute(&mut pager, "INSERT INTO t(a) VALUES ('x')").is_err());
+        // Duplicate multi-column UNIQUE key.
+        assert!(executor::execute(&mut pager, "INSERT INTO t(b, c) VALUES (1, 'p')").is_err());
+        // Duplicate rowid alias.
+        assert!(executor::execute(&mut pager, "INSERT INTO t(id) VALUES (1)").is_err());
+        // NULLs never conflict.
+        executor::execute(
+            &mut pager,
+            "INSERT INTO t(a, b, c) VALUES (NULL, 3, 'r'), (NULL, 3, 's')",
+        )
+        .unwrap();
+        executor::execute(&mut pager, "UPDATE t SET a = 'z' WHERE id = 2").unwrap();
+        executor::execute(&mut pager, "DELETE FROM t WHERE id = 1").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(
+        sqlite3(&db, "SELECT id, a, b, c FROM t ORDER BY id;").trim(),
+        "2|z|2|q\n3||3|r\n4||3|s"
+    );
+    assert_eq!(
+        sqlite3(
+            &db,
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name LIKE 'sqlite_autoindex%';"
+        )
+        .trim(),
+        "2"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn autoindexes_from_reference_schema_are_maintained() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("autoindex_reference");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "CREATE TABLE t(a TEXT PRIMARY KEY, b INTEGER UNIQUE, c TEXT);\
+         CREATE INDEX t_c ON t(c);\
+         INSERT INTO t VALUES ('x', 1, 'p'), ('y', 2, 'q');",
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        assert!(executor::execute(&mut pager, "INSERT INTO t(a) VALUES ('x')").is_err());
+        assert!(executor::execute(&mut pager, "INSERT INTO t(b) VALUES (1)").is_err());
+        executor::execute(&mut pager, "INSERT INTO t(a, b, c) VALUES ('z', 3, 'r')").unwrap();
+        executor::execute(&mut pager, "UPDATE t SET b = 4 WHERE a = 'y'").unwrap();
+        executor::execute(&mut pager, "DELETE FROM t WHERE a = 'x'").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(
+        sqlite3(&db, "SELECT a, b, c FROM t ORDER BY a;").trim(),
+        "y|4|q\nz|3|r"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn update_applies_rows_in_rowid_order_for_unique_keys() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("unique_update_order");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "CREATE TABLE t(a INTEGER UNIQUE, p INTEGER PRIMARY KEY);\
+         INSERT INTO t VALUES (10, 1), (20, 2), (30, 3);",
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        // Row by row, oldest entry deleted first: every key moves down safely.
+        executor::execute(&mut pager, "UPDATE t SET a = a - 10").unwrap();
+        // Moving up collides with the next row's old key.
+        assert!(executor::execute(&mut pager, "UPDATE t SET a = a + 10").is_err());
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(
+        sqlite3(&db, "SELECT a FROM t ORDER BY p;").trim(),
+        "0\n10\n20"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn descending_and_nocase_autoindexes_are_created_but_refuse_writes() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("autoindex_unsupported");
+    let _ = fs::remove_file(&db);
+    sqlite3(&db, "PRAGMA user_version = 1;");
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(
+            &mut pager,
+            "CREATE TABLE d(a INTEGER PRIMARY KEY DESC, b TEXT)",
+        )
+        .unwrap();
+        executor::execute(&mut pager, "CREATE TABLE n(a TEXT COLLATE NOCASE UNIQUE)").unwrap();
+        assert!(matches!(
+            executor::execute(&mut pager, "INSERT INTO d VALUES (1, 'x')"),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            executor::execute(&mut pager, "INSERT INTO n VALUES ('x')"),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    // The schema rows are faithful: the reference engine can use the tables.
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    sqlite3(
+        &db,
+        "INSERT INTO d VALUES (1, 'x'); INSERT INTO n VALUES ('x');",
+    );
+    let duplicate = Command::new(SQLITE3)
+        .arg(&db)
+        .arg("INSERT INTO d VALUES (1, 'y');")
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert_eq!(
+        sqlite3(
+            &db,
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND sql IS NULL;"
+        )
+        .trim(),
+        "2"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn autoindex_schema_matches_reference() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let definitions = [
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c TEXT UNIQUE)",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY DESC, b UNIQUE)",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY ASC, b)",
+        "CREATE TABLE t(a TEXT UNIQUE, b TEXT PRIMARY KEY)",
+        "CREATE TABLE t(a TEXT, b TEXT, UNIQUE(a), UNIQUE(a))",
+        "CREATE TABLE t(a TEXT, b TEXT, UNIQUE(a), PRIMARY KEY(a))",
+        "CREATE TABLE t(a TEXT, b TEXT, PRIMARY KEY(b), UNIQUE(a))",
+        "CREATE TABLE t(a TEXT COLLATE NOCASE, b TEXT, UNIQUE(a, b), UNIQUE(b, a))",
+        "CREATE TABLE t(a TEXT, b TEXT, UNIQUE(a), UNIQUE(a COLLATE NOCASE))",
+        "CREATE TABLE t(a TEXT COLLATE NOCASE UNIQUE, UNIQUE(a))",
+        "CREATE TABLE t(a TEXT UNIQUE, b TEXT UNIQUE, PRIMARY KEY(b, a))",
+        "CREATE TABLE t(a INTEGER, b TEXT, PRIMARY KEY(a DESC, b))",
+        "CREATE TABLE t(a TEXT, b TEXT, UNIQUE(a DESC), PRIMARY KEY(a))",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, UNIQUE(a))",
+        "CREATE TABLE t(a INTEGER, UNIQUE(a), PRIMARY KEY(a))",
+        "CREATE TABLE t(a INTEGER, UNIQUE(a), PRIMARY KEY(a DESC))",
+        "CREATE TABLE t(a INTEGER, b TEXT, PRIMARY KEY(b), UNIQUE(a, b))",
+        "CREATE TABLE t(a TEXT, b TEXT, CONSTRAINT u UNIQUE(a, b), CONSTRAINT p PRIMARY KEY(b))",
+        "CREATE TABLE t(a INTEGER COLLATE NOCASE, PRIMARY KEY(a))",
+        "CREATE TABLE t(a INTEGER COLLATE NOCASE PRIMARY KEY)",
+        "CREATE TABLE t(a INTEGER COLLATE RTRIM PRIMARY KEY DESC)",
+    ];
+
+    for (number, definition) in definitions.iter().enumerate() {
+        let ours = temp_db(&format!("autoindex_schema_ours_{number}"));
+        let reference = temp_db(&format!("autoindex_schema_reference_{number}"));
+        let _ = fs::remove_file(&ours);
+        let _ = fs::remove_file(&reference);
+        sqlite3(&ours, "PRAGMA user_version = 1;");
+        sqlite3(&reference, &format!("{definition};"));
+
+        {
+            let mut pager = Pager::open_rw(&ours).unwrap();
+            executor::execute(&mut pager, definition).unwrap();
+        }
+
+        let schema_sql =
+            "SELECT type, name, tbl_name, ifnull(sql, '') FROM sqlite_schema ORDER BY rowid;";
+        assert_eq!(
+            sqlite3(&ours, schema_sql),
+            sqlite3(&reference, schema_sql),
+            "schema mismatch for {definition}"
+        );
+        assert_eq!(
+            sqlite3(&ours, "PRAGMA index_list(t);"),
+            sqlite3(&reference, "PRAGMA index_list(t);"),
+            "index list mismatch for {definition}"
+        );
+        for index in sqlite3(
+            &reference,
+            "SELECT name FROM sqlite_schema WHERE type = 'index';",
+        )
+        .lines()
+        {
+            let details = format!("PRAGMA index_xinfo({index});");
+            assert_eq!(
+                sqlite3(&ours, &details),
+                sqlite3(&reference, &details),
+                "index details mismatch for {definition} ({index})"
+            );
+        }
+        assert_eq!(sqlite3(&ours, "PRAGMA integrity_check;").trim(), "ok");
+
+        let _ = fs::remove_dir_all(ours.parent().unwrap());
+        let _ = fs::remove_dir_all(reference.parent().unwrap());
+    }
+}
+
+#[test]
+fn primary_key_indexes_allow_nulls_and_enforce_composite_keys() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("pk_semantics");
+    let _ = fs::remove_file(&db);
+    sqlite3(&db, "PRAGMA user_version = 1;");
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(
+            &mut pager,
+            "CREATE TABLE t(a TEXT PRIMARY KEY, b TEXT UNIQUE)",
+        )
+        .unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (NULL, 'x'), (NULL, 'y')").unwrap();
+        assert!(executor::execute(&mut pager, "INSERT INTO t VALUES ('z', 'x')").is_err());
+
+        executor::execute(
+            &mut pager,
+            "CREATE TABLE m(a TEXT, b TEXT, PRIMARY KEY(a, b))",
+        )
+        .unwrap();
+        executor::execute(
+            &mut pager,
+            "INSERT INTO m VALUES (NULL, 'x'), (NULL, 'x'), ('a', NULL), ('a', NULL), ('a', 'b')",
+        )
+        .unwrap();
+        assert!(executor::execute(&mut pager, "INSERT INTO m VALUES ('a', 'b')").is_err());
+        assert!(executor::execute(&mut pager, "UPDATE m SET b = 'b' WHERE a = 'a'").is_err());
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "2");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM m;").trim(), "5");
+    assert_eq!(
+        sqlite3(&db, "SELECT a, b FROM m ORDER BY a, b;").trim(),
+        "|x\n|x\na|\na|\na|b"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn dropping_an_autoindex_is_rejected() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("drop_autoindex");
+    let _ = fs::remove_file(&db);
+    sqlite3(&db, "CREATE TABLE t(a TEXT UNIQUE);");
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        let error = executor::execute(&mut pager, "DROP INDEX sqlite_autoindex_t_1").unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Constraint(message)
+                if message == "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"
+        ));
+        assert!(
+            executor::execute(&mut pager, "DROP INDEX IF EXISTS sqlite_autoindex_t_1").is_err()
+        );
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(
+        sqlite3(
+            &db,
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'sqlite_autoindex_t_1';"
+        )
+        .trim(),
+        "1"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn updating_the_rowid_alias_requires_an_integer() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("alias_update");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT); INSERT INTO t VALUES (1, 'x');",
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        assert!(executor::execute(&mut pager, "UPDATE t SET a = NULL").is_err());
+        assert!(executor::execute(&mut pager, "UPDATE t SET a = 2.5").is_err());
+        assert!(executor::execute(&mut pager, "UPDATE t SET a = 'nope'").is_err());
+        // Numeric text and integral reals are accepted, as in SQLite.
+        executor::execute(&mut pager, "UPDATE t SET a = '5'").unwrap();
+        executor::execute(&mut pager, "UPDATE t SET a = 6.0").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(
+        sqlite3(&db, "SELECT a, typeof(a), b FROM t;").trim(),
+        "6|integer|x"
+    );
 
     let _ = fs::remove_dir_all(db.parent().unwrap());
 }

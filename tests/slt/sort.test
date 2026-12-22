@@ -1,0 +1,46 @@
+# Sort modes: nosort, rowsort and valuesort.
+
+statement ok
+CREATE TABLE n(x INTEGER)
+
+statement ok
+INSERT INTO n VALUES (3), (1), (2)
+
+query I rowsort
+SELECT x FROM n
+----
+1
+2
+3
+
+query I valuesort
+SELECT x FROM n
+----
+1
+2
+3
+
+query I nosort
+SELECT x FROM n ORDER BY x DESC
+----
+3
+2
+1
+
+query II rowsort
+SELECT x, x * 10 FROM n
+----
+1 10
+2 20
+3 30
+
+# valuesort sorts the flattened values ordinally: "10" before "2".
+query II valuesort
+SELECT x, x * 10 FROM n
+----
+1
+10
+2
+20
+3
+30

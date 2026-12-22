@@ -4,9 +4,10 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropIndex,
-            DropTable, Expr, Insert, InsertSource, JoinKind, Literal, OrderTerm, Select,
-            SelectItem, Statement, TableDef, TableRef, TableSource, UnaryOp, Update,
+            AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable, Delete,
+            DropIndex, DropTable, Expr, IndexOrigin, IndexedColumn, Insert, InsertSource, JoinKind,
+            Literal, OrderTerm, Select, SelectItem, Statement, TableDef, TableRef, TableSource,
+            UnaryOp, Update,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -36,12 +37,29 @@ struct Parser<'a> {
 }
 
 /// A column declaration while the column list is being classified.
+#[allow(clippy::struct_excessive_bools)]
 struct PendingColumn {
     name: String,
     integer_type: bool,
     column_pk: bool,
+    /// Whether the column-level `PRIMARY KEY` was written `DESC`.
+    pk_descending: bool,
+    column_unique: bool,
     collation: Option<String>,
     type_name: Option<String>,
+}
+
+/// An indexed column inside a table-level `PRIMARY KEY` or `UNIQUE`.
+struct PendingIndexedColumn {
+    name: String,
+    collation: Option<String>,
+    descending: bool,
+}
+
+/// A table-level constraint while the column list is being classified.
+struct PendingConstraint {
+    origin: IndexOrigin,
+    columns: Vec<PendingIndexedColumn>,
 }
 
 /// What follows `IN`: a value list or a subquery.
@@ -997,6 +1015,7 @@ impl<'a> Parser<'a> {
 
         let mut pending: Vec<PendingColumn> = Vec::new();
         let mut table_pk: Vec<String> = Vec::new();
+        let mut table_constraints: Vec<PendingConstraint> = Vec::new();
         let mut not_null: Vec<usize> = Vec::new();
         let mut defaults: Vec<(usize, Expr)> = Vec::new();
         let mut checks: Vec<Expr> = Vec::new();
@@ -1016,21 +1035,22 @@ impl<'a> Parser<'a> {
             match first {
                 TokenKind::Keyword(Keyword::Constraint) => {}
                 TokenKind::Keyword(Keyword::Primary) => {
-                    let mut inside = false;
-                    for token in &segment {
-                        match token {
-                            TokenKind::Punct(Punct::LParen) => inside = true,
-                            TokenKind::Punct(Punct::RParen) => inside = false,
-                            _ if inside => {
-                                if let Some(name) = token_identifier(token) {
-                                    table_pk.push(name);
-                                }
-                            }
-                            _ => {}
-                        }
+                    let columns = indexed_columns(&segment);
+                    if table_pk.is_empty() {
+                        table_pk.extend(columns.iter().map(|column| column.name.clone()));
                     }
+                    table_constraints.push(PendingConstraint {
+                        origin: IndexOrigin::PrimaryKey,
+                        columns,
+                    });
                 }
-                TokenKind::Keyword(Keyword::Unique | Keyword::Foreign) => {}
+                TokenKind::Keyword(Keyword::Unique) => {
+                    table_constraints.push(PendingConstraint {
+                        origin: IndexOrigin::Unique,
+                        columns: indexed_columns(&segment),
+                    });
+                }
+                TokenKind::Keyword(Keyword::Foreign) => {}
                 TokenKind::Keyword(Keyword::Check) => {
                     if let Some(check) = parse_check(&segment) {
                         checks.push(check);
@@ -1071,6 +1091,14 @@ impl<'a> Parser<'a> {
                         matches!(window[0], TokenKind::Keyword(Keyword::Primary))
                             && matches!(window[1], TokenKind::Keyword(Keyword::Key))
                     });
+                    let pk_descending = segment[index..].windows(3).any(|window| {
+                        matches!(window[0], TokenKind::Keyword(Keyword::Primary))
+                            && matches!(window[1], TokenKind::Keyword(Keyword::Key))
+                            && matches!(window[2], TokenKind::Keyword(Keyword::Desc))
+                    });
+                    let column_unique = segment[index..]
+                        .iter()
+                        .any(|token| matches!(token, TokenKind::Keyword(Keyword::Unique)));
                     let mut collation = None;
                     for window in segment[index..].windows(2) {
                         if matches!(window[0], TokenKind::Keyword(Keyword::Collate)) {
@@ -1095,6 +1123,8 @@ impl<'a> Parser<'a> {
                         name,
                         integer_type,
                         column_pk,
+                        pk_descending,
+                        column_unique,
                         collation,
                         type_name: if type_tokens.is_empty() {
                             None
@@ -1111,21 +1141,81 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let mut columns: Vec<ColumnDef> = pending
-            .into_iter()
-            .map(|column| {
-                let rowid_alias = column.integer_type
-                    && (column.column_pk
-                        || single_table_pk
-                            .is_some_and(|name| name.eq_ignore_ascii_case(&column.name)));
-                ColumnDef {
-                    name: column.name,
-                    rowid_alias,
-                    collation: column.collation,
-                    type_name: column.type_name,
-                }
-            })
-            .collect();
+        let column_names: Vec<String> = pending.iter().map(|column| column.name.clone()).collect();
+        let mut columns: Vec<ColumnDef> = Vec::with_capacity(pending.len());
+        let mut auto_indexes: Vec<AutoIndex> = Vec::new();
+        for (index, column) in pending.into_iter().enumerate() {
+            let table_pk_match =
+                single_table_pk.is_some_and(|name| name.eq_ignore_ascii_case(&column.name));
+            let rowid_alias = column.integer_type
+                && ((column.column_pk && !column.pk_descending) || table_pk_match);
+            if column.column_pk && !rowid_alias {
+                add_auto_index(
+                    &mut auto_indexes,
+                    AutoIndex {
+                        columns: vec![IndexedColumn {
+                            column: index,
+                            collation: column.collation.clone(),
+                            descending: column.pk_descending,
+                        }],
+                        origin: IndexOrigin::PrimaryKey,
+                    },
+                );
+            }
+            if column.column_unique {
+                add_auto_index(
+                    &mut auto_indexes,
+                    AutoIndex {
+                        columns: vec![IndexedColumn {
+                            column: index,
+                            collation: column.collation.clone(),
+                            descending: false,
+                        }],
+                        origin: IndexOrigin::Unique,
+                    },
+                );
+            }
+            columns.push(ColumnDef {
+                name: column.name,
+                rowid_alias,
+                collation: column.collation,
+                type_name: column.type_name,
+            });
+        }
+        for constraint in table_constraints {
+            let mut indexed = Vec::with_capacity(constraint.columns.len());
+            for pending_column in constraint.columns {
+                let Some(index) = column_names
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(&pending_column.name))
+                else {
+                    return Err(Error::NoSuchColumn(pending_column.name));
+                };
+                let collation = pending_column
+                    .collation
+                    .or_else(|| columns[index].collation.clone());
+                indexed.push(IndexedColumn {
+                    column: index,
+                    collation,
+                    descending: pending_column.descending,
+                });
+            }
+            // A single-column table-level PRIMARY KEY on an INTEGER column is
+            // the rowid alias, so it gets no automatic index.
+            if constraint.origin == IndexOrigin::PrimaryKey
+                && indexed.len() == 1
+                && columns[indexed[0].column].rowid_alias
+            {
+                continue;
+            }
+            add_auto_index(
+                &mut auto_indexes,
+                AutoIndex {
+                    columns: indexed,
+                    origin: constraint.origin,
+                },
+            );
+        }
 
         let mut without_rowid = false;
         if self.eat_keyword(Keyword::Without) {
@@ -1152,6 +1242,7 @@ impl<'a> Parser<'a> {
                 not_null,
                 defaults,
                 checks,
+                auto_indexes,
             },
             if_not_exists,
         ))
@@ -1164,6 +1255,109 @@ fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
         op,
         right: Box::new(right),
     }
+}
+
+/// Parses the parenthesized column list of a table-level `PRIMARY KEY` or
+/// `UNIQUE` constraint, including per-column `COLLATE` and `ASC`/`DESC`.
+fn indexed_columns(tokens: &[TokenKind]) -> Vec<PendingIndexedColumn> {
+    let Some(open) = tokens
+        .iter()
+        .position(|token| matches!(token, TokenKind::Punct(Punct::LParen)))
+    else {
+        return Vec::new();
+    };
+    let mut items: Vec<Vec<TokenKind>> = vec![Vec::new()];
+    let mut depth = 0usize;
+    for token in &tokens[open..] {
+        match token {
+            TokenKind::Punct(Punct::LParen) => {
+                depth += 1;
+                if depth > 1 {
+                    items
+                        .last_mut()
+                        .expect("items is never empty")
+                        .push(token.clone());
+                }
+            }
+            TokenKind::Punct(Punct::RParen) => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                items
+                    .last_mut()
+                    .expect("items is never empty")
+                    .push(token.clone());
+            }
+            TokenKind::Punct(Punct::Comma) if depth == 1 => items.push(Vec::new()),
+            other => items
+                .last_mut()
+                .expect("items is never empty")
+                .push(other.clone()),
+        }
+    }
+
+    let mut columns = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item.first().and_then(token_identifier) else {
+            continue;
+        };
+        let mut collation = None;
+        let mut descending = false;
+        let mut index = 0;
+        while index < item.len() {
+            match &item[index] {
+                TokenKind::Keyword(Keyword::Collate) => {
+                    collation = item.get(index + 1).and_then(token_identifier);
+                    index += 2;
+                }
+                TokenKind::Keyword(Keyword::Desc) => {
+                    descending = true;
+                    index += 1;
+                }
+                TokenKind::Keyword(Keyword::Asc) => {
+                    descending = false;
+                    index += 1;
+                }
+                _ => index += 1,
+            }
+        }
+        columns.push(PendingIndexedColumn {
+            name,
+            collation,
+            descending,
+        });
+    }
+    columns
+}
+
+/// Whether two collation declarations name the same collation.
+fn same_collation(left: Option<&str>, right: Option<&str>) -> bool {
+    left.unwrap_or("BINARY")
+        .eq_ignore_ascii_case(right.unwrap_or("BINARY"))
+}
+
+/// Adds a constraint's index unless an identical one exists. A matching
+/// `PRIMARY KEY` upgrades an existing `UNIQUE` index's origin; the first
+/// declaration wins for sort order and collation.
+fn add_auto_index(indexes: &mut Vec<AutoIndex>, candidate: AutoIndex) {
+    if let Some(existing) = indexes.iter_mut().find(|existing| {
+        existing.columns.len() == candidate.columns.len()
+            && existing
+                .columns
+                .iter()
+                .zip(&candidate.columns)
+                .all(|(left, right)| {
+                    left.column == right.column
+                        && same_collation(left.collation.as_deref(), right.collation.as_deref())
+                })
+    }) {
+        if candidate.origin == IndexOrigin::PrimaryKey {
+            existing.origin = IndexOrigin::PrimaryKey;
+        }
+        return;
+    }
+    indexes.push(candidate);
 }
 
 /// An identifier, including keywords that may double as names.

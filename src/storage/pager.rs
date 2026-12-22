@@ -19,6 +19,8 @@ use std::{
 
 use crate::error::{Error, Result};
 
+use super::wal::{self, Wal};
+
 /// Magic string at the start of every SQLite 3 database file.
 pub const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
@@ -194,6 +196,8 @@ pub struct Pager {
     /// Current database size, in pages.
     db_size_pages: u32,
     writable: bool,
+    /// Committed pages from a write-ahead log, when one exists.
+    wal: Option<Wal>,
     /// Set once commit starts writing the database file, so a failed commit
     /// keeps its journal for recovery.
     started_writing: bool,
@@ -231,8 +235,27 @@ impl Pager {
                 "database has a hot journal; open it read-write to recover",
             ));
         }
-        let header = read_header(&mut file)?;
-        reject_wal(&header)?;
+
+        let wal = Wal::read(&path, None)?;
+        let mut header = match read_header(&mut file) {
+            Ok(header) => header,
+            // A brand-new WAL database can have an empty main file with
+            // everything, including page 1, still in the WAL.
+            Err(err) => match wal.as_ref().and_then(|wal| wal.page(1)) {
+                Some(page) => Header::parse(page)?,
+                None => return Err(err),
+            },
+        };
+        if let Some(wal) = &wal {
+            if wal.page_size() != header.page_size {
+                return Err(Error::InvalidDatabase(
+                    "WAL page size does not match the database",
+                ));
+            }
+            // The WAL is authoritative for the database size.
+            header.database_size_pages = wal.db_size();
+        }
+
         let db_size_pages = header.database_size_pages;
         Ok(Self {
             file,
@@ -244,10 +267,27 @@ impl Pager {
             original_pages: db_size_pages,
             db_size_pages,
             writable: false,
+            wal,
             started_writing: false,
             in_transaction: false,
             savepoints: Vec::new(),
         })
+    }
+
+    /// Opens a database for reading and writing, creating it if it is
+    /// missing or empty.
+    pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let empty = std::fs::metadata(&path).map_or(true, |metadata| metadata.len() == 0);
+        if empty {
+            if std::fs::metadata(wal::wal_path(&path)).is_ok_and(|metadata| metadata.len() > 0) {
+                return Err(Error::Unsupported(
+                    "database is empty but has a write-ahead log",
+                ));
+            }
+            create_database(&path)?;
+        }
+        Self::open_rw(path)
     }
 
     /// Opens a database file for reading and writing.
@@ -256,11 +296,13 @@ impl Pager {
     /// previous crash before reading the header.
     pub fn open_rw(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        if std::fs::metadata(wal::wal_path(&path)).is_ok_and(|metadata| metadata.len() > 0) {
+            return Err(Error::Unsupported("writing to WAL databases"));
+        }
         let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         file.lock()?;
         recover_hot_journal(&mut file, &path)?;
         let header = read_header(&mut file)?;
-        reject_wal(&header)?;
         let db_size_pages = header.database_size_pages;
         Ok(Self {
             file,
@@ -272,6 +314,7 @@ impl Pager {
             original_pages: db_size_pages,
             db_size_pages,
             writable: true,
+            wal: None,
             started_writing: false,
             in_transaction: false,
             savepoints: Vec::new(),
@@ -294,6 +337,12 @@ impl Pager {
     pub fn read_page(&mut self, page_number: u32) -> Result<Vec<u8>> {
         if page_number == 0 {
             return Err(Error::InvalidDatabase("page numbers are 1-based"));
+        }
+        // Committed WAL frames take precedence over the main file.
+        if let Some(wal) = &self.wal
+            && let Some(page) = wal.page(page_number)
+        {
+            return Ok(page.to_vec());
         }
         if let Some(page) = self.cache.get(&page_number) {
             return Ok(page.clone());
@@ -412,6 +461,43 @@ impl Pager {
     /// Increments the schema cookie, signalling a schema change.
     pub fn bump_schema_cookie(&mut self) {
         self.header.schema_cookie = self.header.schema_cookie.wrapping_add(1);
+    }
+
+    /// The database file path.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Sets `PRAGMA user_version`.
+    pub fn set_user_version(&mut self, value: u32) -> Result<()> {
+        self.header.user_version = value;
+        self.write_header_u32(60, value)
+    }
+
+    /// Sets `PRAGMA application_id`.
+    pub fn set_application_id(&mut self, value: u32) -> Result<()> {
+        self.header.application_id = value;
+        self.write_header_u32(68, value)
+    }
+
+    /// Sets the schema format number. Format 4 enables descending indexes
+    /// and other modern schema features.
+    pub fn set_schema_format(&mut self, value: u32) -> Result<()> {
+        self.header.schema_format = value;
+        self.write_header_u32(44, value)
+    }
+
+    /// Stages a big-endian u32 in the database header on page 1.
+    fn write_header_u32(&mut self, offset: usize, value: u32) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Message(
+                "attempt to write a readonly database".to_owned(),
+            ));
+        }
+        let mut page = self.read_page(1)?;
+        page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        self.write_page(1, &page)
     }
 
     /// Whether an explicit transaction is open.
@@ -692,20 +778,47 @@ impl Drop for Pager {
     }
 }
 
+/// Writes a fresh database: header plus an empty schema b-tree on page 1.
+fn create_database(path: &Path) -> Result<()> {
+    const PAGE_SIZE: usize = 4096;
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+
+    let mut page = vec![0u8; PAGE_SIZE];
+    page[0..16].copy_from_slice(MAGIC);
+    page[16..18].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+    page[18] = 1; // write version: rollback journal
+    page[19] = 1; // read version
+    page[21] = 64;
+    page[22] = 32;
+    page[23] = 32;
+    page[24..28].copy_from_slice(&1u32.to_be_bytes()); // change counter
+    page[28..32].copy_from_slice(&1u32.to_be_bytes()); // database size in pages
+    page[40..44].copy_from_slice(&1u32.to_be_bytes()); // schema cookie
+    page[44..48].copy_from_slice(&4u32.to_be_bytes()); // schema format
+    page[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
+    page[92..96].copy_from_slice(&1u32.to_be_bytes()); // version valid for
+    page[96..100].copy_from_slice(&3_055_000u32.to_be_bytes()); // sqlite version
+
+    // Page 1 is an empty table leaf after the 100-byte database header.
+    page[100] = 0x0d;
+    page[105..107].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+
+    file.write_all(&page)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 fn read_header(file: &mut File) -> Result<Header> {
     let mut header_bytes = [0u8; 100];
     file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut header_bytes)?;
     Header::parse(&header_bytes)
-}
-
-/// Rejects databases in write-ahead-log mode, which this pager does not
-/// implement: reading them could silently miss committed data.
-fn reject_wal(header: &Header) -> Result<()> {
-    if header.write_version == 2 || header.read_version == 2 {
-        return Err(Error::Unsupported("WAL databases"));
-    }
-    Ok(())
 }
 
 /// Rolls back a journal left behind by a crashed writer, on open.

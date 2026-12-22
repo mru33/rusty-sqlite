@@ -1,0 +1,32 @@
+# Basic statements and queries: CREATE, INSERT, SELECT, NULL and expressions.
+
+statement ok
+CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, score REAL)
+
+statement ok
+INSERT INTO people(name, score) VALUES ('Ada', 1.5), ('Grace', 2.25), ('Linus', NULL)
+
+query IT nosort
+SELECT id, name FROM people ORDER BY id
+----
+1 Ada
+2 Grace
+3 Linus
+
+query TR nosort
+SELECT name, score FROM people ORDER BY id
+----
+Ada 1.500
+Grace 2.250
+Linus NULL
+
+query II nosort
+SELECT id, id * 10 FROM people WHERE id > 1 ORDER BY id
+----
+2 20
+3 30
+
+query I
+SELECT count(*) FROM people
+----
+3

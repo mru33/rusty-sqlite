@@ -1,0 +1,33 @@
+# Inner and outer joins across two tables.
+
+statement ok
+CREATE TABLE authors(id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+CREATE TABLE books(id INTEGER PRIMARY KEY, author_id INTEGER, title TEXT)
+
+statement ok
+INSERT INTO authors(name) VALUES ('Ada'), ('Grace'), ('Linus')
+
+statement ok
+INSERT INTO books(author_id, title) VALUES (1, 'Notes'), (1, 'Tables'), (2, 'Compilers')
+
+query TI rowsort
+SELECT authors.name, books.title FROM authors JOIN books ON authors.id = books.author_id
+----
+Ada Notes
+Ada Tables
+Grace Compilers
+
+query TI rowsort
+SELECT authors.name, books.title FROM authors LEFT JOIN books ON authors.id = books.author_id
+----
+Ada Notes
+Ada Tables
+Grace Compilers
+Linus NULL
+
+query I
+SELECT count(*) FROM authors, books
+----
+9

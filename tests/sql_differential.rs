@@ -273,6 +273,16 @@ const QUERIES: &[&str] = &[
     "SELECT 'a.b' LIKE 'a.b' ESCAPE '.'",
     "SELECT 'a' LIKE 'a' ESCAPE '!' = '!'",
     "SELECT 'a' LIKE 'a' ESCAPE '!' AND 0",
+    "SELECT round(2.567, 2), round(2.5)",
+    "SELECT 1e15 + 0.0, 1e-5 + 0.0, 1.5/2.0",
+    "SELECT CAST(1e15 AS TEXT), 1234567890123445.0 + 0.0",
+    "SELECT 9007199254740993 = 9007199254740992.0",
+    "SELECT abs('12'), typeof(abs('12')), abs('abc'), typeof(abs('abc'))",
+    "SELECT 7.5 % 2, typeof(7.5 % 2)",
+    "SELECT 'abc' + 1, typeof('abc' + 1)",
+    "SELECT substr('abcdef', 3, -1), substr('abcdef', 2, -10)",
+    "SELECT max(NULL, 1), min(1, NULL)",
+    "SELECT 1 LIMIT 5.0",
 ];
 
 #[test]

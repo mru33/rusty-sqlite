@@ -37,7 +37,7 @@ sqllogictest test.
 | Read SQLite database files | done: header, records, table b-trees, overflow pages |
 | Write SQLite database files | done: INSERT with page splits and overflow |
 | Rollback journal | done: commit, rollback and hot-journal recovery |
-| Write-ahead log | planned |
+| Write-ahead log | partial: WAL databases are read (committed frames); writing is refused |
 
 ## Known gaps
 
@@ -61,11 +61,15 @@ sqllogictest test.
 - Collations apply to comparisons and ORDER BY, not yet to GROUP BY,
   DISTINCT, compound set operations or index ordering. Indexes on
   non-BINARY collations are refused for writes and ignored for reads.
-- WAL-mode databases are rejected until the write-ahead log is implemented.
+- WAL-mode databases: committed WAL frames are read; writing to a database
+  with a write-ahead log is refused until WAL writing is implemented.
 - `UNIQUE` / non-integer `PRIMARY KEY` constraints are not enforced, and
   `AUTOINCREMENT` is not maintained; `WITHOUT ROWID` tables are rejected.
 - Correlated subqueries are not supported; they fail (or, when names
   shadow, can resolve differently).
+- Real-to-text output can differ from SQLite in the last digit for values
+  that need all 17 significant digits: we round correctly, SQLite's own
+  conversion is approximate.
 - The freelist is not reused; pages freed by future DELETE/DROP will need it.
 
 ## CLI
@@ -73,6 +77,5 @@ sqllogictest test.
 | Feature | Status |
 | --- | --- |
 | Execute SQL argument | done |
-| REPL | planned |
-| `.tables`, `.schema` | planned |
+| REPL, dot-commands | done: `.tables`, `.schema`, `.indexes`, `.headers`, `.help`, `.quit` |
 | `.mode` output formats | planned |

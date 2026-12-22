@@ -1,0 +1,795 @@
+//! A self-contained [SQLLogicTest] (SLT) harness for rusty-sqlite.
+//!
+//! The harness discovers `tests/slt/*.test`, parses the SLT record format and
+//! runs every record against our own engine on a throwaway database file.  It
+//! intentionally uses only the public API (`Pager` plus `executor::execute`)
+//! and the Rust standard library, so `cargo test` needs no reference SQLite
+//! binary and no network access.
+//!
+//! The official corpus (see `scripts/fetch-slt.sh`) lives under
+//! `tests/slt/corpus/` and is *not* discovered by the default glob.  Set
+//! `SLT_CORPUS=1` to run it as a lenient report, and `SLT_CORPUS_STRICT=1` to
+//! make failures fatal.  Most corpus scripts are not self-contained: they
+//! assume a database created by the mirror's own tooling, so honest failures
+//! there are expected.
+//!
+//! [SQLLogicTest]: https://www.sqlite.org/sqllogictest/
+
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use rusty_sqlite::{
+    exec::executor,
+    storage::{pager::Pager, record::Value},
+};
+
+/// Engine name reported to `skipif`/`onlyif`.  We are SQLite-compatible, so
+/// the official corpus' `sqlite` conditionals apply to us as well.
+const ENGINE: &str = "sqlite";
+const PAGE_SIZE: usize = 4096;
+static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bundled_slt_scripts_pass() {
+    let files = bundled_files();
+    assert!(!files.is_empty(), "no .test files found in tests/slt");
+
+    let mut reports = Vec::new();
+    for file in &files {
+        reports.push(run_file(file));
+    }
+    summarize(&reports, true);
+}
+
+#[test]
+fn corpus_slt_scripts_when_requested() {
+    if std::env::var_os("SLT_CORPUS").is_none() {
+        eprintln!(
+            "skipping the official corpus; run scripts/fetch-slt.sh and set SLT_CORPUS=1 to try it"
+        );
+        return;
+    }
+    let filter = std::env::var("SLT_CORPUS_FILTER").ok();
+    let files = corpus_files()
+        .into_iter()
+        .filter(|path| {
+            filter
+                .as_ref()
+                .is_none_or(|needle| path.to_string_lossy().contains(needle))
+        })
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        eprintln!("corpus directory is empty; run scripts/fetch-slt.sh first");
+        return;
+    }
+    let strict = std::env::var_os("SLT_CORPUS_STRICT").is_some();
+    let mut reports = Vec::new();
+    for file in &files {
+        reports.push(run_file(file));
+    }
+    summarize(&reports, strict);
+}
+
+#[test]
+fn md5_matches_known_vectors() {
+    let cases = [
+        ("", "d41d8cd98f00b204e9800998ecf8427e"),
+        ("a", "0cc175b9c0f1b6a831c399e269772661"),
+        ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+        ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+        (
+            "The quick brown fox jumps over the lazy dog",
+            "9e107d9d372bb6826bd81d3542a419d6",
+        ),
+        (
+            "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+            "57edf4a22be3c955ac49da2e2107b67a",
+        ),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            hex_digest(&md5(input.as_bytes())),
+            expected,
+            "MD5({input:?})"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discovering and running files
+// ---------------------------------------------------------------------------
+
+fn slt_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/slt")
+}
+
+fn test_files_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "test")
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
+fn bundled_files() -> Vec<PathBuf> {
+    test_files_in(&slt_dir())
+}
+
+fn corpus_files() -> Vec<PathBuf> {
+    let root = slt_dir().join("corpus");
+    let mut files = Vec::new();
+    let mut pending = vec![root];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "test")
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+struct FileReport {
+    passed: usize,
+    skipped: usize,
+    failures: Vec<String>,
+}
+
+fn summarize(reports: &[FileReport], strict: bool) {
+    let passed: usize = reports.iter().map(|report| report.passed).sum();
+    let skipped: usize = reports.iter().map(|report| report.skipped).sum();
+    let failed: usize = reports.iter().map(|report| report.failures.len()).sum();
+    eprintln!(
+        "sqllogictest: {} files, {passed} records passed, {skipped} skipped, {failed} failed",
+        reports.len()
+    );
+    if failed == 0 {
+        return;
+    }
+    let mut details = String::new();
+    for report in reports {
+        for failure in &report.failures {
+            writeln!(details, "{failure}").expect("writing to a String cannot fail");
+        }
+    }
+    assert!(!strict, "sqllogictest failures:\n{details}");
+    eprintln!("sqllogictest failures (lenient mode):\n{details}");
+}
+
+fn run_file(path: &Path) -> FileReport {
+    let text = fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+    let records = parse(&text);
+    let database = database_path(path);
+    create_empty_database(&database)
+        .unwrap_or_else(|error| panic!("failed to create {}: {error}", database.display()));
+    let mut pager = Pager::open_rw(&database)
+        .unwrap_or_else(|error| panic!("failed to open {}: {error}", database.display()));
+
+    let mut report = FileReport {
+        passed: 0,
+        skipped: 0,
+        failures: Vec::new(),
+    };
+    let mut labels: BTreeMap<String, String> = BTreeMap::new();
+    for record in records {
+        if record.skip {
+            report.skipped += 1;
+            continue;
+        }
+        match run_record(&mut pager, &record, &mut labels) {
+            Ok(()) => report.passed += 1,
+            Err(message) => {
+                report
+                    .failures
+                    .push(format!("{}:{}: {message}", path.display(), record.line));
+            }
+        }
+    }
+
+    drop(pager);
+    let _ = fs::remove_file(&database);
+    let _ = fs::remove_file(journal_path(&database));
+    report
+}
+
+fn database_path(test: &Path) -> PathBuf {
+    let stem = test
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace(|character: char| !character.is_ascii_alphanumeric(), "_");
+    let id = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "rusty-sqlite-slt-{}-{id}-{stem}.db",
+        std::process::id()
+    ))
+}
+
+fn journal_path(database: &Path) -> PathBuf {
+    let mut name = database.as_os_str().to_owned();
+    name.push("-journal");
+    PathBuf::from(name)
+}
+
+/// Writes a minimal empty SQLite database (one 4096-byte page).
+///
+/// `Pager::open_rw` opens an existing file, so the harness supplies the
+/// header and the empty `sqlite_schema` leaf page itself instead of relying on
+/// an external `sqlite3` binary.
+fn create_empty_database(path: &Path) -> io::Result<()> {
+    let mut page = vec![0u8; PAGE_SIZE];
+    page[..16].copy_from_slice(b"SQLite format 3\0");
+    page[16..18].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+    page[18] = 1; // write version: rollback journal
+    page[19] = 1; // read version: rollback journal
+    page[21] = 64; // maximum embedded payload fraction
+    page[22] = 32; // minimum embedded payload fraction
+    page[23] = 32; // leaf payload fraction
+    page[24..28].copy_from_slice(&1u32.to_be_bytes()); // change counter
+    page[28..32].copy_from_slice(&1u32.to_be_bytes()); // database size in pages
+    page[44..48].copy_from_slice(&4u32.to_be_bytes()); // schema format
+    page[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
+    page[92..96].copy_from_slice(&1u32.to_be_bytes()); // version-valid-for
+    page[96..100].copy_from_slice(&3_045_000u32.to_be_bytes()); // SQLite version
+
+    // Page 1 is also the root of sqlite_schema: a table b-tree leaf.
+    page[100] = 0x0d;
+    page[105..107].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+    fs::write(path, page)
+}
+
+// ---------------------------------------------------------------------------
+// Running a single record
+// ---------------------------------------------------------------------------
+
+fn run_record(
+    pager: &mut Pager,
+    record: &Record,
+    labels: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    match &record.kind {
+        Kind::Statement { expect_error } => {
+            let result = executor::execute(pager, &record.sql);
+            match (expect_error, result) {
+                (false, Ok(_)) | (true, Err(_)) => Ok(()),
+                (false, Err(error)) => Err(format!(
+                    "statement failed: {error}\n  SQL: {}",
+                    one_line(&record.sql)
+                )),
+                (true, Ok(_)) => Err(format!(
+                    "statement succeeded but an error was expected\n  SQL: {}",
+                    one_line(&record.sql)
+                )),
+            }
+        }
+        Kind::Query { types, sort, label } => {
+            let result = executor::execute(pager, &record.sql).map_err(|error| {
+                format!("query failed: {error}\n  SQL: {}", one_line(&record.sql))
+            })?;
+            if !types.is_empty() && types.len() != result.columns.len() {
+                return Err(format!(
+                    "type string {types:?} has {} columns but the query returned {}",
+                    types.len(),
+                    result.columns.len()
+                ));
+            }
+            let rows = result
+                .rows
+                .iter()
+                .map(|row| row.iter().map(render_value).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            let rows = sorted_rows(rows, *sort);
+            let lines = output_lines(&rows, *sort);
+
+            if let Some(label) = label {
+                let rendered = lines.value_major.join("\n");
+                if let Some(previous) = labels.get(label) {
+                    if previous != &rendered {
+                        return Err(format!(
+                            "label {label:?} produced a different result than an earlier query"
+                        ));
+                    }
+                } else {
+                    labels.insert(label.clone(), rendered);
+                }
+            }
+
+            match record
+                .expected
+                .first()
+                .filter(|_| record.expected.len() == 1)
+                .and_then(|line| parse_hash_line(line))
+            {
+                Some((count, digest)) => {
+                    let values = rows.iter().flatten().cloned().collect::<Vec<_>>();
+                    if count != values.len() {
+                        return Err(format!(
+                            "expected a hash of {count} values but the query produced {} (hash-threshold {})",
+                            values.len(),
+                            record.hash_threshold
+                        ));
+                    }
+                    let actual = hash_values(&values);
+                    if !actual.eq_ignore_ascii_case(digest) {
+                        return Err(format!(
+                            "hash mismatch: expected {digest}, got {actual} (hash-threshold {})",
+                            record.hash_threshold
+                        ));
+                    }
+                    Ok(())
+                }
+                None => {
+                    // Hand-written scripts use one space-joined line per row;
+                    // the official corpus writes one value per line. Accept
+                    // both renderings of the same result.
+                    if record.expected == lines.row_major || record.expected == lines.value_major {
+                        Ok(())
+                    } else {
+                        Err(describe_mismatch(&record.expected, &lines.row_major))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn one_line(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn describe_mismatch(expected: &[String], actual: &[String]) -> String {
+    let mut message = format!(
+        "result mismatch: expected {} lines, got {}",
+        expected.len(),
+        actual.len()
+    );
+    let mut shown = 0usize;
+    for (index, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+        if expected != actual {
+            writeln!(
+                message,
+                "  line {}: expected {expected:?}, got {actual:?}",
+                index + 1
+            )
+            .expect("writing to a String cannot fail");
+            shown += 1;
+            if shown == 10 {
+                message.push_str("  ... more differences omitted");
+                break;
+            }
+        }
+    }
+    if expected.len() != actual.len() {
+        for line in expected.iter().skip(actual.len()).take(5) {
+            writeln!(message, "  missing expected line: {line:?}")
+                .expect("writing to a String cannot fail");
+        }
+        for line in actual.iter().skip(expected.len()).take(5) {
+            writeln!(message, "  unexpected actual line: {line:?}")
+                .expect("writing to a String cannot fail");
+        }
+    }
+    message
+}
+
+// ---------------------------------------------------------------------------
+// Value rendering and sorting
+// ---------------------------------------------------------------------------
+
+fn render_value(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_string(),
+        Value::Integer(integer) => integer.to_string(),
+        Value::Real(real) => format!("{real:.3}"),
+        Value::Text(text) => text.clone(),
+        Value::Blob(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+fn sorted_rows(mut rows: Vec<Vec<String>>, sort: SortMode) -> Vec<Vec<String>> {
+    match sort {
+        SortMode::Keep => rows,
+        SortMode::Rows => {
+            rows.sort();
+            rows
+        }
+        SortMode::Values => {
+            let mut values = rows.into_iter().flatten().collect::<Vec<_>>();
+            values.sort();
+            values.into_iter().map(|value| vec![value]).collect()
+        }
+    }
+}
+
+struct OutputLines {
+    /// One line per row, values space-joined (the style this harness' scripts
+    /// use).
+    row_major: Vec<String>,
+    /// One line per value (the style the official corpus uses).
+    value_major: Vec<String>,
+}
+
+fn output_lines(rows: &[Vec<String>], sort: SortMode) -> OutputLines {
+    let row_major = match sort {
+        SortMode::Values => rows.iter().flatten().cloned().collect(),
+        SortMode::Keep | SortMode::Rows => rows.iter().map(|row| row.join(" ")).collect(),
+    };
+    let value_major = rows.iter().flatten().cloned().collect();
+    OutputLines {
+        row_major,
+        value_major,
+    }
+}
+
+fn parse_hash_line(line: &str) -> Option<(usize, &str)> {
+    let parts = line.split(' ').collect::<Vec<_>>();
+    if parts.len() != 5 || parts[1] != "values" || parts[2] != "hashing" || parts[3] != "to" {
+        return None;
+    }
+    let count = parts[0].parse().ok()?;
+    let digest = parts[4];
+    if digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some((count, digest))
+    } else {
+        None
+    }
+}
+
+/// MD5 over every value followed by `\n`, as the sqllogictest format specifies.
+fn hash_values(values: &[String]) -> String {
+    let mut input = String::new();
+    for value in values {
+        input.push_str(value);
+        input.push('\n');
+    }
+    hex_digest(&md5(input.as_bytes()))
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    Keep,
+    Rows,
+    Values,
+}
+
+#[derive(Debug)]
+enum Kind {
+    Statement {
+        expect_error: bool,
+    },
+    Query {
+        types: String,
+        sort: SortMode,
+        label: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+struct Record {
+    /// 1-based line number of the record header.
+    line: usize,
+    skip: bool,
+    hash_threshold: usize,
+    kind: Kind,
+    sql: String,
+    expected: Vec<String>,
+}
+
+#[derive(Default)]
+struct Conditions {
+    skipif: Vec<String>,
+    onlyif: Vec<String>,
+}
+
+impl Conditions {
+    fn allows(&self) -> bool {
+        if self
+            .skipif
+            .iter()
+            .any(|engine| engine.eq_ignore_ascii_case(ENGINE))
+        {
+            return false;
+        }
+        self.onlyif.is_empty()
+            || self
+                .onlyif
+                .iter()
+                .any(|engine| engine.eq_ignore_ascii_case(ENGINE))
+    }
+
+    fn clear(&mut self) {
+        self.skipif.clear();
+        self.onlyif.clear();
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse(text: &str) -> Vec<Record> {
+    let lines = text
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect::<Vec<_>>();
+    let mut records = Vec::new();
+    let mut conditions = Conditions::default();
+    let mut hash_threshold = 0usize;
+    let mut index = 0usize;
+
+    while index < lines.len() {
+        let line = lines[index];
+        if line.is_empty() || line.starts_with('#') {
+            index += 1;
+            continue;
+        }
+        let words = line.split_whitespace().collect::<Vec<_>>();
+        match words.first().copied().unwrap_or_default() {
+            "hash-threshold" => {
+                if let Some(value) = words.get(1).and_then(|word| word.parse().ok()) {
+                    hash_threshold = value;
+                }
+                index += 1;
+            }
+            "halt" => {
+                if conditions.allows() {
+                    break;
+                }
+                conditions.clear();
+                index += 1;
+            }
+            "skipif" => {
+                if let Some(engine) = words.get(1) {
+                    conditions.skipif.push((*engine).to_string());
+                }
+                index += 1;
+            }
+            "onlyif" => {
+                if let Some(engine) = words.get(1) {
+                    conditions.onlyif.push((*engine).to_string());
+                }
+                index += 1;
+            }
+            "statement" => {
+                let start = index + 1;
+                let expect_error = words.get(1) == Some(&"error");
+                index += 1;
+                let mut sql = Vec::new();
+                while index < lines.len() && !lines[index].is_empty() {
+                    let current = lines[index];
+                    if current == "----" {
+                        index += 1;
+                        while index < lines.len() && !lines[index].is_empty() {
+                            index += 1;
+                        }
+                        break;
+                    }
+                    if !current.starts_with('#') {
+                        sql.push(current);
+                    }
+                    index += 1;
+                }
+                records.push(Record {
+                    line: start,
+                    skip: !conditions.allows(),
+                    hash_threshold,
+                    kind: Kind::Statement { expect_error },
+                    sql: sql.join("\n"),
+                    expected: Vec::new(),
+                });
+                conditions.clear();
+            }
+            "query" => {
+                let start = index + 1;
+                let types = words.get(1).copied().unwrap_or_default().to_string();
+                let mut sort = SortMode::Keep;
+                let mut label = None;
+                match words.get(2).copied() {
+                    Some("rowsort") => sort = SortMode::Rows,
+                    Some("valuesort") => sort = SortMode::Values,
+                    Some("nosort") | None => {}
+                    Some(other) => label = Some(other.to_string()),
+                }
+                if label.is_none()
+                    && let Some(other) = words.get(3)
+                {
+                    label = Some((*other).to_string());
+                }
+                index += 1;
+                let mut sql = Vec::new();
+                let mut expected = Vec::new();
+                let mut in_expected = false;
+                while index < lines.len() && !lines[index].is_empty() {
+                    let current = lines[index];
+                    if !in_expected && current == "----" {
+                        in_expected = true;
+                    } else if in_expected {
+                        expected.push(current.to_string());
+                    } else if !current.starts_with('#') {
+                        sql.push(current);
+                    }
+                    index += 1;
+                }
+                records.push(Record {
+                    line: start,
+                    skip: !conditions.allows(),
+                    hash_threshold,
+                    kind: Kind::Query { types, sort, label },
+                    sql: sql.join("\n"),
+                    expected,
+                });
+                conditions.clear();
+            }
+            _ => {
+                // Unknown control record: ignore it and its body.
+                index += 1;
+                while index < lines.len() && !lines[index].is_empty() {
+                    index += 1;
+                }
+            }
+        }
+    }
+    records
+}
+
+// ---------------------------------------------------------------------------
+// MD5 (RFC 1321), implemented in safe std-only Rust
+// ---------------------------------------------------------------------------
+
+const MD5_SHIFTS: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
+    14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
+    21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+
+const MD5_CONSTANTS: [u32; 64] = [
+    0xd76a_a478,
+    0xe8c7_b756,
+    0x2420_70db,
+    0xc1bd_ceee,
+    0xf57c_0faf,
+    0x4787_c62a,
+    0xa830_4613,
+    0xfd46_9501,
+    0x6980_98d8,
+    0x8b44_f7af,
+    0xffff_5bb1,
+    0x895c_d7be,
+    0x6b90_1122,
+    0xfd98_7193,
+    0xa679_438e,
+    0x49b4_0821,
+    0xf61e_2562,
+    0xc040_b340,
+    0x265e_5a51,
+    0xe9b6_c7aa,
+    0xd62f_105d,
+    0x0244_1453,
+    0xd8a1_e681,
+    0xe7d3_fbc8,
+    0x21e1_cde6,
+    0xc337_07d6,
+    0xf4d5_0d87,
+    0x455a_14ed,
+    0xa9e3_e905,
+    0xfcef_a3f8,
+    0x676f_02d9,
+    0x8d2a_4c8a,
+    0xfffa_3942,
+    0x8771_f681,
+    0x6d9d_6122,
+    0xfde5_380c,
+    0xa4be_ea44,
+    0x4bde_cfa9,
+    0xf6bb_4b60,
+    0xbebf_bc70,
+    0x289b_7ec6,
+    0xeaa1_27fa,
+    0xd4ef_3085,
+    0x0488_1d05,
+    0xd9d4_d039,
+    0xe6db_99e5,
+    0x1fa2_7cf8,
+    0xc4ac_5665,
+    0xf429_2244,
+    0x432a_ff97,
+    0xab94_23a7,
+    0xfc93_a039,
+    0x655b_59c3,
+    0x8f0c_cc92,
+    0xffef_f47d,
+    0x8584_5dd1,
+    0x6fa8_7e4f,
+    0xfe2c_e6e0,
+    0xa301_4314,
+    0x4e08_11a1,
+    0xf753_7e82,
+    0xbd3a_f235,
+    0x2ad7_d2bb,
+    0xeb86_d391,
+];
+
+#[allow(clippy::many_single_char_names, clippy::similar_names)]
+fn md5(input: &[u8]) -> [u8; 16] {
+    let mut message = input.to_vec();
+    let bit_length = (input.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_length.to_le_bytes());
+
+    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    for chunk in message.as_chunks::<64>().0 {
+        let mut words = [0u32; 16];
+        for (word, bytes) in words.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        let [mut a, mut b, mut c, mut d] = state;
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let rotated = a
+                .wrapping_add(f)
+                .wrapping_add(MD5_CONSTANTS[i])
+                .wrapping_add(words[g])
+                .rotate_left(MD5_SHIFTS[i]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(rotated);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+    }
+
+    let mut digest = [0u8; 16];
+    for (slot, value) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+    digest
+}
+
+fn hex_digest(digest: &[u8; 16]) -> String {
+    digest
+        .iter()
+        .fold(String::with_capacity(32), |mut out, byte| {
+            write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+            out
+        })
+}

@@ -1,0 +1,9 @@
+# halt stops the script: anything after it must not run.
+
+statement ok
+CREATE TABLE before_halt(x)
+
+halt
+
+statement ok
+this record is deliberately not SQL

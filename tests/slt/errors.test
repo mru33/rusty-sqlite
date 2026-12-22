@@ -1,0 +1,22 @@
+# Expected errors and conditional records.
+
+statement ok
+CREATE TABLE once(x)
+
+statement error
+CREATE TABLE once(x)
+
+statement error
+INSERT INTO missing VALUES (1)
+
+skipif sqlite
+statement ok
+this record is deliberately not SQL
+
+onlyif sqlite
+statement ok
+CREATE TABLE conditional(x)
+
+onlyif mysql
+statement ok
+this record is deliberately not SQL
