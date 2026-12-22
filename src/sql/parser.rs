@@ -696,6 +696,13 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Null) => Ok(Expr::Literal(Literal::Null)),
             TokenKind::Keyword(Keyword::True) => Ok(Expr::Literal(Literal::Integer(1))),
             TokenKind::Keyword(Keyword::False) => Ok(Expr::Literal(Literal::Integer(0))),
+            TokenKind::Keyword(keyword) => match keyword.identifier_text() {
+                Some(name) => Ok(Expr::Column {
+                    table: None,
+                    name: name.to_owned(),
+                }),
+                None => self.syntax(format!("unexpected token in expression: {keyword:?}")),
+            },
             TokenKind::Ident(name) => {
                 if self.eat_punct(Punct::LParen) {
                     let mut args = Vec::new();
@@ -806,13 +813,20 @@ impl<'a> Parser<'a> {
                         match token {
                             TokenKind::Punct(Punct::LParen) => inside = true,
                             TokenKind::Punct(Punct::RParen) => inside = false,
-                            TokenKind::Ident(name) if inside => table_pk.push(name.clone()),
+                            _ if inside => {
+                                if let Some(name) = token_identifier(token) {
+                                    table_pk.push(name);
+                                }
+                            }
                             _ => {}
                         }
                     }
                 }
                 TokenKind::Keyword(Keyword::Unique | Keyword::Check | Keyword::Foreign) => {}
-                TokenKind::Ident(name) => {
+                other => {
+                    let Some(name) = token_identifier(other) else {
+                        continue;
+                    };
                     let mut index = 1;
                     let mut type_tokens = Vec::new();
                     while index < segment.len() {
@@ -845,12 +859,11 @@ impl<'a> Parser<'a> {
                             && matches!(window[1], TokenKind::Keyword(Keyword::Key))
                     });
                     pending.push(PendingColumn {
-                        name: name.clone(),
+                        name,
                         integer_type,
                         column_pk,
                     });
                 }
-                _ => {}
             }
         }
 
@@ -905,6 +918,15 @@ fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
         left: Box::new(left),
         op,
         right: Box::new(right),
+    }
+}
+
+/// An identifier, including keywords that may double as names.
+fn token_identifier(kind: &TokenKind) -> Option<String> {
+    match kind {
+        TokenKind::Ident(name) => Some(name.clone()),
+        TokenKind::Keyword(keyword) => keyword.identifier_text().map(str::to_owned),
+        _ => None,
     }
 }
 

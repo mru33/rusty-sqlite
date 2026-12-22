@@ -134,6 +134,10 @@ fn cell_len(kind: TreeKind, cell: &[u8], interior: bool, usable: u32) -> Result<
 
 /// Picks the split index that balances the two halves by bytes.
 ///
+/// Keeping both halves reasonably full leaves room for future inserts;
+/// greedy packing looks smaller at first but produces many nearly-empty
+/// sibling pages under random insertion orders.
+///
 /// For interior pages the cell at `index - 1` is promoted to the parent,
 /// so it counts toward neither half.
 fn split_point(cells: &[Vec<u8>], kind: u8, header_offset: usize) -> usize {

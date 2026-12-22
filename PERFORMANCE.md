@@ -1,0 +1,89 @@
+# Performance and storage efficiency
+
+A cross-cutting phase: every other phase must ship with measurements, not
+assumptions. The reference implementation is the pinned `sqlite3` in
+`no rust/`, built by the same compiler settings as ours.
+
+## Ground rules
+
+1. **Same semantics.** Every feature we execute must be executable by the
+   reference SQLite, so behaviour can always be diffed against the oracle.
+2. **Same file format.** Databases we write stay readable by `sqlite3`
+   (`PRAGMA integrity_check` must return `ok`). This rules out a custom
+   compressed page format for compatible files.
+3. **Measure first.** No optimization lands without a before/after number
+   from `scripts/bench.sh` (wall time) or a page-count comparison.
+
+## Where storage can shrink
+
+The page layout is fixed by the format, but the amount of the file we
+actually use is ours to decide:
+
+- **Higher page fill.** SQLite balances toward half-full pages. Our
+  byte-balanced splits can target ~90% fill, which directly cuts page count
+  for the same data.
+- **Minimal record widths.** Already done: smallest integer serial type,
+  zero-length NULL, no padding.
+- **No slack on rewrite.** Pages are rebuilt and defragmented on every
+  modification, so freeblocks and fragmentation never accumulate.
+- **Reuse before growth.** Freed pages go back to the freelist and are
+  reused (done for DROP TABLE).
+- **Right-sized overflow thresholds** so large values do not waste the tail
+  of a page.
+
+Success metric: `PRAGMA page_count` after loading the same data as SQLite,
+per workload (many small rows, wide text, indexed columns).
+
+Measured so far (20,000 rows, 4 KiB pages, same records):
+
+- Sequential inserts: SQLite 133 pages, ours 133 (both near-optimal).
+- Random-order inserts: SQLite 147 pages, ours 218.
+
+The random-order gap is the next storage task: SQLite's balancer
+redistributes cells across sibling pages, while ours only splits the
+overflowing page in half. Sibling redistribution should close most of it.
+
+A greedy "keep the left page as full as possible" split was tried and
+rejected: it looks good for appends but produces nearly-empty siblings
+under random insertion (1101 pages for the same data).
+
+## Where speed can improve
+
+- **Indexed joins.** Nested loops are O(n*m); probe the right table by
+  rowid or index instead. This is the first fix: the benchmark join never
+  finished.
+- **Predicate pushdown** so filters shrink inputs before joins.
+- **Streaming execution** for aggregates instead of materializing rows.
+- **Hash grouping** instead of the linear group search (O(n*g) today).
+- **No page copies.** The pager cache hands out clones of whole pages; an
+  `Rc`-based handle or a borrow-based visitor removes that.
+- **Metadata caching.** The schema is re-read for every statement.
+- **Fewer allocations** in record decoding and row materialization.
+
+Success metric: wall time relative to `sqlite3` on the benchmark workloads,
+reported honestly. SQLite is extraordinarily optimized; the goal is parity
+or better on our workloads, with the storage win as the differentiator.
+
+## Benchmark workloads
+
+See `scripts/bench.sh`: aggregate, full scan, unindexed filter, primary-key
+range, group by, order by, and a join. Both engines run as separate
+processes with the same release settings, so startup cost is included for
+both.
+
+## Rust practice notes
+
+From a Rust course transcript reviewed for this project, the ideas that
+apply here:
+
+- Prefer the type system to comments: newtypes, enums and `Result` instead
+  of stringly-typed state (the `TrackingCode` example).
+- Make invalid states unrepresentable (status transitions in methods).
+- `&str` for reading, owned `String` for keeping.
+- Iterators over manual index loops where they express intent; both compile
+  to the same code in release builds.
+- Generic code is monomorphized, so it is fast but costs compile time and
+  binary size; dynamic dispatch trades a table lookup for one copy.
+- Measure with a release build; debug builds are unoptimized.
+- Zero-cost abstraction means no *runtime* cost, not free: you pay in
+  compile time and binary size.

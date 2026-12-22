@@ -79,6 +79,18 @@ pub enum Keyword {
 }
 
 impl Keyword {
+    /// Text for keywords that may also be used as identifiers.
+    pub(crate) fn identifier_text(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Integer => "integer",
+            Self::Text => "text",
+            Self::Real => "real",
+            Self::Blob => "blob",
+            Self::Numeric => "numeric",
+            _ => return None,
+        })
+    }
+
     fn from_ident(ident: &str) -> Option<Self> {
         Some(match ident.to_ascii_uppercase().as_str() {
             "ALL" => Self::All,

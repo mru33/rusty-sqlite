@@ -166,11 +166,16 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
         .iter()
         .map(|term| Ok((resolve_order_expr(&term.expr, select)?, term.descending)))
         .collect::<Result<Vec<_>>>()?;
+    let group_by = select
+        .group_by
+        .iter()
+        .map(|expr| resolve_order_expr(expr, select))
+        .collect::<Result<Vec<_>>>()?;
     let columns = output_columns(&source, select)?;
 
     let mut rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
     if is_aggregate_query(select, &order_terms) {
-        for group in group_indices(&source, &select.group_by)? {
+        for group in group_indices(&source, &group_by)? {
             let group_rows: Vec<&SourceRow> =
                 group.iter().map(|&index| &source.rows[index]).collect();
             if let Some(having) = &select.having
@@ -384,7 +389,15 @@ fn output_columns(source: &Source, select: &Select) -> Result<Vec<String>> {
     Ok(columns)
 }
 
-fn load_table(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) -> Result<Source> {
+struct TableInfo {
+    name: String,
+    root: u32,
+    columns: Vec<String>,
+    alias_indices: Vec<usize>,
+    indexes: Vec<IndexInfo>,
+}
+
+fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
     let entries = schema::load(pager)?;
     let entry = entries
         .iter()
@@ -400,11 +413,6 @@ fn load_table(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) ->
         return Err(Error::Unsupported("WITHOUT ROWID tables"));
     }
 
-    let indexes = readable_indexes(&entries, &table_ref.name, &def);
-    let scanned = match filter.and_then(|filter| equality_probe(filter, &def, &indexes)) {
-        Some((index, probe)) => index_lookup(pager, index, &probe, entry.root_page)?,
-        None => table::scan(pager, entry.root_page)?,
-    };
     let columns: Vec<String> = def
         .columns
         .iter()
@@ -417,11 +425,31 @@ fn load_table(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) ->
         .filter(|(_, column)| column.rowid_alias)
         .map(|(index, _)| index)
         .collect();
+    let indexes = readable_indexes(&entries, &table_ref.name, &def);
+
+    Ok(TableInfo {
+        name: table_ref
+            .alias
+            .clone()
+            .unwrap_or_else(|| table_ref.name.clone()),
+        root: entry.root_page,
+        columns,
+        alias_indices,
+        indexes,
+    })
+}
+
+fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Result<Source> {
+    let scanned =
+        match filter.and_then(|filter| equality_probe(filter, &info.columns, &info.indexes)) {
+            Some((index, probe)) => index_lookup(pager, index, &probe, info.root)?,
+            None => table::scan(pager, info.root)?,
+        };
 
     let mut rows = Vec::with_capacity(scanned.len());
     for (rowid, mut values) in scanned {
-        values.resize(columns.len(), Value::Null);
-        for &index in &alias_indices {
+        values.resize(info.columns.len(), Value::Null);
+        for &index in &info.alias_indices {
             values[index] = Value::Integer(rowid);
         }
         rows.push(SourceRow {
@@ -432,14 +460,128 @@ fn load_table(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) ->
 
     Ok(Source {
         tables: vec![SourceTable {
-            name: table_ref
-                .alias
-                .clone()
-                .unwrap_or_else(|| table_ref.name.clone()),
-            columns,
+            name: info.name.clone(),
+            columns: info.columns.clone(),
         }],
         rows,
     })
+}
+
+fn load_table(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) -> Result<Source> {
+    let info = table_info(pager, table_ref)?;
+    scan_table(pager, &info, filter)
+}
+
+/// How the right side of a join can be probed.
+#[derive(Clone)]
+enum Lookup {
+    Rowid,
+    Index(IndexInfo),
+}
+
+fn lookup_kind(info: &TableInfo, column_index: usize) -> Option<Lookup> {
+    if info.alias_indices.contains(&column_index) {
+        return Some(Lookup::Rowid);
+    }
+    info.indexes
+        .iter()
+        .find(|index| index.column_indices.first() == Some(&column_index))
+        .cloned()
+        .map(Lookup::Index)
+}
+
+/// Matches `ON left_expr = right.column` against the table being joined.
+fn join_equality<'a>(on: Option<&'a Expr>, info: &TableInfo) -> Option<(&'a Expr, usize)> {
+    let Some(Expr::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    }) = on
+    else {
+        return None;
+    };
+    if let Expr::Column { table, name } = &**left
+        && let Some(index) = resolve_right_column(info, table.as_deref(), name)
+    {
+        return Some((right, index));
+    }
+    if let Expr::Column { table, name } = &**right
+        && let Some(index) = resolve_right_column(info, table.as_deref(), name)
+    {
+        return Some((left, index));
+    }
+    None
+}
+
+fn resolve_right_column(info: &TableInfo, table: Option<&str>, name: &str) -> Option<usize> {
+    if let Some(qualifier) = table
+        && !qualifier.eq_ignore_ascii_case(&info.name)
+    {
+        return None;
+    }
+    info.columns
+        .iter()
+        .position(|column| column.eq_ignore_ascii_case(name))
+}
+
+/// Joins one table by probing it for each left row.
+fn join_with_lookup(
+    pager: &mut Pager,
+    mut left: Source,
+    info: &TableInfo,
+    lookup: &Lookup,
+    left_expr: &Expr,
+    is_left_join: bool,
+) -> Result<Source> {
+    let right_width = info.columns.len();
+    let mut rows = Vec::new();
+
+    for left_row in &left.rows {
+        let scope = row_scope(&left.tables, left_row);
+        let context = RowContext { tables: &scope };
+        let key = eval::eval(left_expr, &context)?;
+
+        let matches = match lookup {
+            Lookup::Rowid => match key {
+                Value::Integer(rowid) => match table::lookup(pager, info.root, rowid)? {
+                    Some(values) => vec![(rowid, values)],
+                    None => Vec::new(),
+                },
+                _ => Vec::new(),
+            },
+            Lookup::Index(index) => index_lookup(pager, index, &key, info.root)?,
+        };
+
+        if matches.is_empty() {
+            if is_left_join {
+                let mut values = left_row.values.clone();
+                values.extend(std::iter::repeat_n(Value::Null, right_width));
+                let mut rowids = left_row.rowids.clone();
+                rowids.push(0);
+                rows.push(SourceRow { values, rowids });
+            }
+            continue;
+        }
+
+        for (rowid, mut right_values) in matches {
+            right_values.resize(right_width, Value::Null);
+            for &index in &info.alias_indices {
+                right_values[index] = Value::Integer(rowid);
+            }
+            let mut values = left_row.values.clone();
+            values.extend(right_values);
+            let mut rowids = left_row.rowids.clone();
+            rowids.push(rowid);
+            rows.push(SourceRow { values, rowids });
+        }
+    }
+
+    left.tables.push(SourceTable {
+        name: info.name.clone(),
+        columns: info.columns.clone(),
+    });
+    left.rows = rows;
+    Ok(left)
 }
 
 /// Loads the FROM clause, joining tables left to right.
@@ -465,7 +607,25 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
         }],
     };
     for table_ref in from {
-        let right = load_table(pager, table_ref, None)?;
+        let info = table_info(pager, table_ref)?;
+        if source.tables.is_empty() {
+            source = scan_table(pager, &info, None)?;
+            continue;
+        }
+        if let Some((left_expr, column_index)) = join_equality(table_ref.on.as_ref(), &info)
+            && let Some(lookup) = lookup_kind(&info, column_index)
+        {
+            source = join_with_lookup(
+                pager,
+                source,
+                &info,
+                &lookup,
+                left_expr,
+                table_ref.join == JoinKind::Left,
+            )?;
+            continue;
+        }
+        let right = scan_table(pager, &info, None)?;
         source = join(source, right, table_ref)?;
     }
     Ok(source)
@@ -563,7 +723,7 @@ fn readable_indexes(
 /// Matches `column = constant` against the first column of an index.
 fn equality_probe<'a>(
     filter: &Expr,
-    def: &TableDef,
+    columns: &[String],
     indexes: &'a [IndexInfo],
 ) -> Option<(&'a IndexInfo, Value)> {
     let Expr::Binary {
@@ -582,10 +742,9 @@ fn equality_probe<'a>(
         return None;
     };
     let value = eval_constant(value_expr).ok()?;
-    let column_index = def
-        .columns
+    let column_index = columns
         .iter()
-        .position(|candidate| candidate.name.eq_ignore_ascii_case(column))?;
+        .position(|candidate| candidate.eq_ignore_ascii_case(column))?;
     let index = indexes
         .iter()
         .find(|index| index.column_indices.first() == Some(&column_index))?;
@@ -1017,6 +1176,7 @@ fn load_rows_with_alias(pager: &mut Pager, root: u32, def: &TableDef) -> Result<
     Ok((columns, rows))
 }
 
+#[derive(Clone)]
 struct IndexInfo {
     root: u32,
     column_indices: Vec<usize>,

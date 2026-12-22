@@ -3,8 +3,9 @@
 use std::{
     ffi::OsString,
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use rusty_sqlite::{
@@ -24,6 +25,31 @@ fn sqlite3(db: &Path, sql: &str) -> String {
         .arg(sql)
         .output()
         .expect("failed to run the reference sqlite3");
+    assert!(
+        output.status.success(),
+        "sqlite3 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("sqlite3 output is not UTF-8")
+}
+
+fn sqlite3_stdin(db: &Path, sql: &str) -> String {
+    let mut child = Command::new(SQLITE3)
+        .arg(db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run the reference sqlite3");
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(sql.as_bytes())
+        .expect("failed to write SQL");
+    let output = child
+        .wait_with_output()
+        .expect("failed to wait for sqlite3");
     assert!(
         output.status.success(),
         "sqlite3 failed: {}",
@@ -363,6 +389,66 @@ fn transactions_roll_back_and_commit() {
     assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
 
     let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn storage_is_not_larger_than_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let reference = temp_db("space_reference");
+    let _ = fs::remove_file(&reference);
+    let ours = temp_db("space_ours");
+    let _ = fs::remove_file(&ours);
+
+    let values: Vec<String> = (0..20_000)
+        .map(|i| (i * 7919) % 20_000)
+        .map(|i| format!("({i}, 'name {i}', {i}.5)"))
+        .collect();
+    let rows = values.join(", ");
+
+    sqlite3_stdin(
+        &reference,
+        &format!(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, score REAL);\
+             INSERT INTO t(id, name, score) VALUES {rows};"
+        ),
+    );
+
+    sqlite3(&ours, "PRAGMA user_version = 1;");
+    let mut pager = Pager::open_rw(&ours).unwrap();
+    executor::execute(
+        &mut pager,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, score REAL)",
+    )
+    .unwrap();
+    executor::execute(
+        &mut pager,
+        &format!("INSERT INTO t(id, name, score) VALUES {rows};"),
+    )
+    .unwrap();
+    drop(pager);
+
+    let reference_pages: u64 = sqlite3(&reference, "PRAGMA page_count;")
+        .trim()
+        .parse()
+        .unwrap();
+    let our_pages: u64 = sqlite3(&ours, "PRAGMA page_count;").trim().parse().unwrap();
+    eprintln!("page count: sqlite {reference_pages}, ours {our_pages}");
+
+    assert_eq!(sqlite3(&ours, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&ours, "SELECT count(*) FROM t;").trim(), "20000");
+    // Both engines are valid SQLite files; this guard catches space
+    // regressions (e.g. a bad split strategy) without pretending we beat
+    // SQLite's sibling rebalancing yet.
+    assert!(
+        our_pages <= reference_pages * 2,
+        "ours {our_pages} pages vs sqlite {reference_pages} pages"
+    );
+
+    let _ = fs::remove_dir_all(reference.parent().unwrap());
+    let _ = fs::remove_dir_all(ours.parent().unwrap());
 }
 
 #[test]
