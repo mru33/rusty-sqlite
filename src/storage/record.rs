@@ -689,7 +689,6 @@ fn decode(serial_type: u64, body: &[u8]) -> Result<Value> {
         }
         8 => Value::Integer(0),
         9 => Value::Integer(1),
-        10 | 11 => return Err(Error::InvalidDatabase("reserved serial type")),
         n if n % 2 == 0 => Value::Blob(body.to_vec()),
         _ => Value::Text(
             std::str::from_utf8(body)
