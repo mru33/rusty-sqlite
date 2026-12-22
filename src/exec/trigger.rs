@@ -140,9 +140,12 @@ pub(super) fn fire(
 
         if let Some(when) = &trigger.when {
             let when = substitute_expr(when, old, new, &[])?;
-            let when = executor::resolve_subqueries(&when, pager)?;
             let context = RowContext { tables: &[] };
-            match eval::eval(&when, &context) {
+            // Resolving a subquery can itself raise, so both steps share
+            // the IGNORE handling.
+            let evaluated = executor::resolve_subqueries(&when, pager)
+                .and_then(|when| eval::eval(&when, &context));
+            match evaluated {
                 Ok(value) => {
                     if !eval::is_truthy(&value) {
                         continue;
