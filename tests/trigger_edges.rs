@@ -1,0 +1,260 @@
+//! Trigger corner cases, differential against the reference SQLite CLI.
+
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use rusty_sqlite::{
+    exec::executor,
+    storage::{pager::Pager, record::Value},
+};
+
+const SQLITE3: &str = "no rust/sqlite3";
+
+fn oracle_available() -> bool {
+    Path::new(SQLITE3).exists()
+}
+
+/// Runs SQL through the reference CLI, returning stdout even when a
+/// statement fails (the CLI keeps going, like an interactive session).
+fn sqlite3_stdin(db: &Path, sql: &str) -> String {
+    let mut child = Command::new(SQLITE3)
+        .arg(db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run the reference sqlite3");
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(sql.as_bytes())
+        .expect("failed to write SQL");
+    let output = child
+        .wait_with_output()
+        .expect("failed to wait for sqlite3");
+    String::from_utf8(output.stdout).expect("sqlite3 output is not UTF-8")
+}
+
+/// Runs one SQL statement through the reference CLI and returns stderr.
+fn sqlite3_error(db: &Path, sql: &str) -> String {
+    let output = Command::new(SQLITE3)
+        .arg(db)
+        .arg(sql)
+        .output()
+        .expect("failed to run the reference sqlite3");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "rusty-sqlite-trigger-edge-{}-{name}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_file(dir.join("ours.db"));
+    let _ = fs::remove_file(dir.join("ref.db"));
+    dir
+}
+
+fn render(results: &[executor::QueryResult]) -> String {
+    results
+        .iter()
+        .flat_map(|result| result.rows.iter())
+        .map(|row| {
+            row.iter()
+                .map(Value::to_cli_string)
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn ours_script(db: &Path, sql: &str) -> String {
+    let mut pager = Pager::open_or_create(db).expect("failed to open the database");
+    let results = executor::execute_all(&mut pager, sql).expect("script failed");
+    render(&results)
+}
+
+/// Runs the same script through both engines and compares their output.
+fn assert_script(name: &str, sql: &str) {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir(name);
+    let expected = sqlite3_stdin(&dir.join("ref.db"), sql);
+    let actual = ours_script(&dir.join("ours.db"), sql);
+    assert_eq!(
+        actual.trim_end(),
+        expected.trim_end(),
+        "trigger script mismatch for {name}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Runs `sql` after `setup` and asserts both engines reject it with `expected`.
+fn assert_error(name: &str, setup: &str, sql: &str, expected: &str) {
+    let dir = temp_dir(name);
+    let mut pager = Pager::open_or_create(dir.join("ours.db")).unwrap();
+    if !setup.is_empty() {
+        executor::execute_all(&mut pager, setup).unwrap();
+    }
+    let err = executor::execute_all(&mut pager, sql).unwrap_err();
+    assert!(
+        err.to_string().contains(expected),
+        "{name}: expected {expected:?}, got {err}"
+    );
+    drop(pager);
+
+    if oracle_available() {
+        let ref_db = dir.join("ref.db");
+        if !setup.is_empty() {
+            let mut ref_pager = Pager::open_or_create(&ref_db).unwrap();
+            executor::execute_all(&mut ref_pager, setup).unwrap();
+            drop(ref_pager);
+        }
+        let stderr = sqlite3_error(&ref_db, sql);
+        assert!(
+            stderr.contains(expected),
+            "{name}: reference said {stderr:?}, expected {expected:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn insert_trigger_on_without_rowid_sees_new_primary_key_and_column() {
+    // WITHOUT ROWID rows have no rowid, so NEW.<pk> comes from the record
+    // itself; NEW.other and a later AFTER image must agree.
+    assert_script(
+        "without_rowid_insert",
+        "CREATE TABLE t(id TEXT PRIMARY KEY, n) WITHOUT ROWID;\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER bi BEFORE INSERT ON t BEGIN \
+             INSERT INTO log VALUES('b ' || NEW.id || '=' || NEW.n);\
+         END;\
+         CREATE TRIGGER ai AFTER INSERT ON t BEGIN \
+             INSERT INTO log VALUES('a ' || NEW.id || '=' || NEW.n);\
+         END;\
+         INSERT INTO t VALUES('k1', 7), ('k2', 8);\
+         SELECT * FROM log;\
+         SELECT id, n FROM t ORDER BY id;",
+    );
+}
+
+#[test]
+fn old_in_instead_of_insert_is_rejected() {
+    assert_error(
+        "old_instead_of_insert",
+        "CREATE TABLE base(a, b);\
+         CREATE VIEW v AS SELECT a, b FROM base;\
+         CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT OLD.a; END;",
+        "INSERT INTO v VALUES(1, 2);",
+        "no such column: OLD.a",
+    );
+}
+
+#[test]
+fn new_in_instead_of_delete_is_rejected() {
+    assert_error(
+        "new_instead_of_delete",
+        "CREATE TABLE base(a, b); INSERT INTO base VALUES(1, 2);\
+         CREATE VIEW v AS SELECT a, b FROM base;\
+         CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN SELECT NEW.a; END;",
+        "DELETE FROM v;",
+        "no such column: NEW.a",
+    );
+}
+
+#[test]
+fn update_of_multiple_columns_fires_once_per_row() {
+    // One trigger per row even when both listed columns are assigned, and
+    // never for an assignment that only touches an unlisted column.
+    assert_script(
+        "update_of_multi",
+        "CREATE TABLE t(a, b, c);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER u AFTER UPDATE OF a, b ON t BEGIN \
+             INSERT INTO log VALUES(OLD.a || '>' || NEW.a || ',' || OLD.b || '>' || NEW.b);\
+         END;\
+         INSERT INTO t VALUES(1, 2, 3);\
+         UPDATE t SET b = 20;\
+         UPDATE t SET a = 10, b = 200;\
+         UPDATE t SET c = 30;\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn raise_ignore_in_a_when_subquery_skips_the_row() {
+    assert_script(
+        "when_subquery_ignore",
+        "CREATE TABLE t(a);\
+         CREATE TRIGGER tr BEFORE INSERT ON t WHEN (SELECT RAISE(IGNORE)) IS NULL BEGIN \
+             SELECT 1;\
+         END;\
+         INSERT INTO t VALUES(1), (2);\
+         SELECT * FROM t;",
+    );
+}
+
+#[test]
+fn raise_abort_in_a_when_subquery_fails_the_statement() {
+    assert_error(
+        "when_subquery_abort",
+        "CREATE TABLE t(a);\
+         CREATE TRIGGER tr BEFORE INSERT ON t WHEN (SELECT RAISE(ABORT, 'boom')) IS NULL BEGIN \
+             SELECT 1;\
+         END;",
+        "INSERT INTO t VALUES(1);",
+        "boom",
+    );
+}
+
+#[test]
+fn instead_of_update_and_delete_see_old_and_new() {
+    assert_script(
+        "instead_of_update_delete",
+        "CREATE TABLE base(a, b);\
+         INSERT INTO base VALUES(1, 2), (3, 4);\
+         CREATE VIEW v AS SELECT a, b FROM base;\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN \
+             INSERT INTO log VALUES('u ' || OLD.a || '>' || NEW.a || ' b ' || OLD.b || '>' || NEW.b);\
+             UPDATE base SET a = NEW.a, b = NEW.b WHERE a = OLD.a;\
+         END;\
+         CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN \
+             INSERT INTO log VALUES('d ' || OLD.a || ',' || OLD.b);\
+             DELETE FROM base WHERE a = OLD.a;\
+         END;\
+         UPDATE v SET a = 10 WHERE a = 1;\
+         DELETE FROM v WHERE a = 3;\
+         SELECT * FROM log;\
+         SELECT * FROM base ORDER BY a;",
+    );
+}
+
+#[test]
+fn before_insert_nested_update_does_not_change_new() {
+    // The nested UPDATE rewrites the existing row, but NEW keeps the values
+    // the INSERT statement supplied.
+    assert_script(
+        "before_insert_nested_update",
+        "CREATE TABLE t(id, a, b);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER bi BEFORE INSERT ON t WHEN NEW.a = 10 BEGIN \
+             UPDATE t SET b = 'changed' WHERE id = NEW.id;\
+             INSERT INTO log VALUES('bi ' || NEW.a || '/' || NEW.b);\
+         END;\
+         INSERT INTO t VALUES(1, 1, 'old');\
+         INSERT INTO t VALUES(1, 10, 'orig');\
+         SELECT * FROM t ORDER BY b;\
+         SELECT * FROM log;",
+    );
+}
