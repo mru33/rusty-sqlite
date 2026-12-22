@@ -1808,7 +1808,7 @@ impl<'a> Parser<'a> {
         let mut defaults: Vec<(usize, Expr)> = Vec::new();
         let mut checks: Vec<Expr> = Vec::new();
         let mut column_autoincrement: Option<usize> = None;
-        let mut table_pk_autoincrement = false;
+        let table_pk_autoincrement = false;
 
         for mut segment in segments {
             // `CONSTRAINT name <constraint>`: skip only the name.
@@ -1830,7 +1830,8 @@ impl<'a> Parser<'a> {
                         .iter()
                         .any(|token| matches!(token, TokenKind::Keyword(Keyword::Autoincrement)))
                     {
-                        table_pk_autoincrement = true;
+                        // AUTOINCREMENT is a column constraint only.
+                        return self.syntax("near \"AUTOINCREMENT\": syntax error");
                     }
                     if table_pk.is_empty() {
                         table_pk.extend(columns.iter().map(|column| column.name.clone()));
