@@ -212,6 +212,12 @@ pub struct Pager {
     trigger_stack: Vec<String>,
     /// Names of the views currently being expanded, outermost first.
     view_stack: Vec<String>,
+    /// `PRAGMA synchronous` for this connection.
+    synchronous: u8,
+    /// `PRAGMA cache_size` override for this connection.
+    cache_size: Option<i64>,
+    /// `PRAGMA journal_mode` override for this connection.
+    journal_mode: Option<String>,
 }
 
 /// A `SAVEPOINT` snapshot of the uncommitted state.
@@ -278,6 +284,9 @@ impl Pager {
             recursive_triggers: false,
             trigger_stack: Vec::new(),
             view_stack: Vec::new(),
+            synchronous: 2,
+            cache_size: None,
+            journal_mode: None,
         })
     }
 
@@ -363,6 +372,9 @@ impl Pager {
             recursive_triggers: false,
             trigger_stack: Vec::new(),
             view_stack: Vec::new(),
+            synchronous: 2,
+            cache_size: None,
+            journal_mode: None,
         })
     }
 
@@ -579,6 +591,39 @@ impl Pager {
     /// Sets `PRAGMA recursive_triggers`.
     pub fn set_recursive_triggers(&mut self, enabled: bool) {
         self.recursive_triggers = enabled;
+    }
+
+    /// `PRAGMA synchronous` for this connection.
+    #[must_use]
+    pub fn synchronous(&self) -> u8 {
+        self.synchronous
+    }
+
+    /// Sets `PRAGMA synchronous`.
+    pub fn set_synchronous(&mut self, value: u8) {
+        self.synchronous = value;
+    }
+
+    /// `PRAGMA cache_size` override for this connection.
+    #[must_use]
+    pub fn cache_size(&self) -> Option<i64> {
+        self.cache_size
+    }
+
+    /// Sets `PRAGMA cache_size`.
+    pub fn set_cache_size(&mut self, value: i64) {
+        self.cache_size = Some(value);
+    }
+
+    /// `PRAGMA journal_mode` override for this connection.
+    #[must_use]
+    pub fn journal_mode(&self) -> Option<&str> {
+        self.journal_mode.as_deref()
+    }
+
+    /// Sets `PRAGMA journal_mode`.
+    pub fn set_journal_mode(&mut self, mode: String) {
+        self.journal_mode = Some(mode);
     }
 
     /// Number of trigger programs currently executing.

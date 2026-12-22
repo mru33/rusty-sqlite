@@ -84,24 +84,37 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
         ),
         "encoding" => Ok(encoding(pager, pragma)),
         "journal_mode" => journal_mode(pager, pragma),
-        "synchronous" => Ok(match &pragma.value {
-            None => result(&["synchronous"], vec![vec![Value::Integer(2)]]),
-            Some(_) => empty(),
-        }),
+        "synchronous" => match &pragma.value {
+            None => Ok(result(
+                &["synchronous"],
+                vec![vec![Value::Integer(i64::from(pager.synchronous()))]],
+            )),
+            Some(value) => {
+                pager.set_synchronous(u8::try_from(value.integer()?.clamp(0, 3)).unwrap_or(2));
+                Ok(empty())
+            }
+        },
         "foreign_keys" => foreign_keys(pragma),
         "recursive_triggers" => Ok(recursive_triggers(pager, pragma)),
-        "cache_size" => Ok(match &pragma.value {
+        "cache_size" => match &pragma.value {
             None => {
-                let size = pager.header().default_cache_size;
-                let size = if size == 0 {
-                    -2000
+                let size = if let Some(size) = pager.cache_size() {
+                    size
                 } else {
-                    i64::from(size as i32)
+                    let size = pager.header().default_cache_size;
+                    if size == 0 {
+                        -2000
+                    } else {
+                        i64::from(size as i32)
+                    }
                 };
-                result(&["cache_size"], vec![vec![Value::Integer(size)]])
+                Ok(result(&["cache_size"], vec![vec![Value::Integer(size)]]))
             }
-            Some(_) => empty(),
-        }),
+            Some(value) => {
+                pager.set_cache_size(value.integer()?);
+                Ok(empty())
+            }
+        },
         "database_list" => Ok(database_list(pager)),
         "compile_options" => Ok(compile_options()),
         "integrity_check" => integrity_check(pager, pragma, "integrity_check"),
@@ -145,10 +158,19 @@ fn encoding(pager: &Pager, pragma: &Pragma) -> QueryResult {
     result(&["encoding"], vec![vec![Value::Text(name.to_owned())]])
 }
 
-fn journal_mode(pager: &Pager, pragma: &Pragma) -> Result<QueryResult> {
-    let current = if pager.has_wal() { "wal" } else { "delete" };
+fn journal_mode(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    let current = match pager.journal_mode() {
+        Some(mode) => mode.to_owned(),
+        None => {
+            if pager.has_wal() {
+                "wal".to_owned()
+            } else {
+                "delete".to_owned()
+            }
+        }
+    };
     let mode = match &pragma.value {
-        None => current.to_owned(),
+        None => current,
         Some(value) => {
             let mode = value.text().to_ascii_lowercase();
             match mode.as_str() {
@@ -158,7 +180,10 @@ fn journal_mode(pager: &Pager, pragma: &Pragma) -> Result<QueryResult> {
                 "delete" if current == "wal" => {
                     return Err(Error::Unsupported("leaving WAL journal mode"));
                 }
-                "wal" | "delete" | "truncate" | "persist" | "memory" | "off" => mode,
+                "wal" | "delete" | "truncate" | "persist" | "memory" | "off" => {
+                    pager.set_journal_mode(mode.clone());
+                    mode
+                }
                 other => return Err(Error::Message(format!("unknown journal mode: {other}"))),
             }
         }
