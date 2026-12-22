@@ -43,13 +43,24 @@ Nothing queued here: see the sections below.
   it can accept updates SQLite rejects; repeated PK columns are numbered
   wrongly in `table_info`.
 - UNIQUE/PK: a deferred integer PK autoindex is not deduped with a matching
-  UNIQUE constraint; `OR REPLACE`/`OR IGNORE`/UPSERT are not implemented.
-- Window functions: huge `lag`/`lead` offsets and ROWS/GROUPS frame bounds
-  can panic (unchecked i64 arithmetic); `OVER name` with a framed named
-  window is wrongly rejected; `group_concat(x, sep)` uses the first frame
-  row's separator; `min`/`max` windows ignore argument collation; GROUP BY
-  emits groups in first-seen order; a bare column in a grouped query does
-  not follow the min/max row.
+  UNIQUE constraint; WITHOUT ROWID conflict clauses are ignored (RETURNING
+  dropped, OR actions and UPSERT not applied); a REPLACE on a NOT NULL column
+  does not use its DEFAULT; the rowid allocator can be raised by skipped rows.
+- Window functions: `OVER name` with a framed named window is wrongly
+  rejected; `group_concat(x, sep)` uses the first frame row's separator;
+  `min`/`max` windows ignore argument collation; GROUP BY emits groups in
+  first-seen order; a bare column in a grouped query does not follow the
+  min/max row.
+- ALTER TABLE: name rewriting is token-based, so RENAME COLUMN/TABLE can
+  rename same-named columns of other tables in views/triggers (and type,
+  collation or constraint names in the table's own SQL); self-references in
+  the renamed table's SQL are not updated, nor are other tables' FK
+  references; DROP COLUMN dependency checks are table-blind and miss
+  table-level FOREIGN KEY clauses and unparseable indexes; ADD COLUMN with a
+  CHECK is not validated on an empty table.
+- Subqueries: `1 OR (SELECT 1,2)` is not lazy; correlated subqueries are
+  unsupported; an ambiguous alias-versus-column inside an inlined subquery
+  prefers the alias.
 - Collations are not applied to GROUP BY, DISTINCT, compound operators or
   executor-level index ordering (KeyInfo is threaded through the b-tree;
   the executor does not build it yet).
