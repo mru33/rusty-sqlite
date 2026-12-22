@@ -58,9 +58,12 @@ Nothing queued here: see the sections below.
   references; DROP COLUMN dependency checks are table-blind and miss
   table-level FOREIGN KEY clauses and unparseable indexes; ADD COLUMN with a
   CHECK is not validated on an empty table.
-- Subqueries: `1 OR (SELECT 1,2)` is not lazy; correlated subqueries are
-  unsupported; an ambiguous alias-versus-column inside an inlined subquery
-  prefers the alias.
+- Subqueries: DML still resolves subqueries eagerly, so `UPDATE`/`DELETE`/
+  `INSERT`/`RETURNING`/upsert lose result affinity and collation, reject
+  matching multi-column `IN`, and cannot correlate; an inlined trivial
+  subquery ignores its `COLLATE`/`CAST`; compound and nested subquery results
+  lose column metadata; a select alias shadows a real column inside a
+  subquery; `1 OR (SELECT 1,2)` stays lazy only on the SELECT path.
 - Collations are not applied to GROUP BY, DISTINCT, compound operators or
   executor-level index ordering (KeyInfo is threaded through the b-tree;
   the executor does not build it yet).
