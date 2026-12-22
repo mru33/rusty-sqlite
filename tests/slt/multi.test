@@ -1,0 +1,28 @@
+# A record may hold several statements, like sqlite3_exec.
+
+statement ok
+CREATE TABLE multi(x INTEGER); INSERT INTO multi VALUES (3), (1), (2)
+
+query I rowsort
+SELECT x FROM multi
+----
+1
+2
+3
+
+# Earlier statements in a multi-statement record take effect, and a query
+# record returns the last statement's result.
+query I
+INSERT INTO multi VALUES (4); SELECT count(*) FROM multi
+----
+4
+
+statement ok
+UPDATE multi SET x = x + 10 WHERE x = 4; DELETE FROM multi WHERE x = 3
+
+query I nosort
+SELECT x FROM multi ORDER BY x
+----
+1
+2
+14

@@ -524,6 +524,37 @@ const QUERIES: &[&str] = &[
     "SELECT 100000000000000000000.0, 1e20 + 0.0",
     "SELECT CAST('1e3' AS INTEGER), CAST('12.9' AS INTEGER), CAST('  -5x' AS INTEGER), CAST('abc' AS INTEGER)",
     "SELECT round(1.2345, 3), round(2.567, 2), round(2.5), round(2.5, 0), round(-1.2345, 3), round(1.5), round(-1.5)",
+    // Date and time functions. Only deterministic forms are compared exactly;
+    // `now` is checked for shape and nullness instead.
+    "SELECT date('2024-02-29','+1 year')",
+    "SELECT date('2024-01-31','+1 month')",
+    "SELECT date('2024-01-31','+1 month','floor')",
+    "SELECT datetime('2024-05-17T13:45:12+02:00')",
+    "SELECT strftime('%Y-%m-%d %H:%M:%S','2024-05-17 13:45:12')",
+    "SELECT julianday('2000-01-01')",
+    "SELECT unixepoch('2024-01-01')",
+    "SELECT date(0)",
+    "SELECT datetime(1704067200,'unixepoch')",
+    "SELECT date('now') IS NOT NULL, time('now') IS NOT NULL, datetime('now') IS NOT NULL",
+    "SELECT CURRENT_DATE IS NOT NULL, CURRENT_TIME IS NOT NULL, CURRENT_TIMESTAMP IS NOT NULL",
+    "SELECT length(CURRENT_DATE), length(CURRENT_TIME), length(CURRENT_TIMESTAMP)",
+    "SELECT date(NULL), time(NULL), datetime(NULL), julianday(NULL), unixepoch(NULL), strftime('%Y',NULL)",
+    "SELECT date('not a date'), date('2024-13-01'), date('2024-02-30'), time('25:00')",
+    "SELECT strftime('%j %W %U %w %u %s','2024-05-17 13:45:12')",
+    "SELECT strftime('%f %J','2024-05-17 13:45:12.678')",
+    "SELECT date('2024-05-17','start of month'), date('2024-05-17','start of year'), date('2024-05-17','weekday 0')",
+    "SELECT datetime('2024-05-17 13:45:12','+1 day','-2 hours')",
+    "SELECT time('2024-05-17 13:45:12.678'), time('2024-05-17 13:45:12.678','subsec')",
+    "SELECT datetime('2024-05-17 13:45:12.678','subsec')",
+    "SELECT unixepoch('2024-05-17 13:45:12'), unixepoch('2024-05-17 13:45:12.678','subsec')",
+    "SELECT datetime(0,'unixepoch'), datetime(-1,'unixepoch')",
+    "SELECT julianday('2024-05-17 13:45:12'), julianday('2024-05-17T13:45:12Z')",
+    "SELECT date('2024-05-17T13:45:12Z'), datetime('2024-05-17 13:45:12+05:30'), date('2024-05-17 13:45:12-08:00')",
+    "SELECT date(2460447.5), datetime(2460447.5), time(2460447.5)",
+    "SELECT date('2024-05-17','+2024-01-01')",
+    "SELECT date('2024-05-17','unixepoch'), datetime('2024-05-17','julianday')",
+    "SELECT typeof(julianday('2024-05-17')), typeof(unixepoch('2024-05-17')), typeof(date('2024-05-17'))",
+    "SELECT date('2024-05-17','bogus'), date('2024-05-17','+1 fortnight')",
 ];
 
 #[test]
@@ -549,6 +580,48 @@ fn queries_match_reference_sqlite() {
     assert!(
         failures.is_empty(),
         "differential mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn date_default_clause_matches_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("date_default");
+    sqlite3(
+        &db,
+        "CREATE TABLE dt(id INTEGER PRIMARY KEY, ts TEXT DEFAULT CURRENT_TIMESTAMP, d TEXT DEFAULT CURRENT_DATE);",
+    );
+    {
+        let mut pager = Pager::open_rw(&db).expect("failed to open the database for writing");
+        executor::execute(&mut pager, "INSERT INTO dt(id) VALUES (1)")
+            .expect("insert with CURRENT_TIMESTAMP default failed");
+        executor::execute(&mut pager, "INSERT INTO dt(id) VALUES (2)")
+            .expect("insert with CURRENT_DATE default failed");
+    }
+
+    let mut failures = Vec::new();
+    for query in [
+        "SELECT typeof(ts), length(ts), typeof(d), length(d) FROM dt ORDER BY id",
+        "SELECT substr(ts, 5, 1), substr(ts, 11, 1), substr(d, 5, 1) FROM dt ORDER BY id",
+        "SELECT ts = d FROM dt ORDER BY id",
+    ] {
+        let expected = sqlite3(&db, query);
+        let actual = ours(&db, query);
+        if actual.trim_end() != expected.trim_end() {
+            failures.push(format!(
+                "query: {query}\n  ours:     {actual:?}\n  sqlite:   {expected:?}"
+            ));
+        }
+    }
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "date default differential mismatches:\n{}",
         failures.join("\n\n")
     );
 }

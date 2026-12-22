@@ -88,6 +88,26 @@ fn compare_keys(left: CellKey<'_>, right: CellKey<'_>) -> Ordering {
     }
 }
 
+/// Position of the first cell whose key is not less than `key`.
+fn lower_bound(
+    kind: TreeKind,
+    cells: &[Vec<u8>],
+    key: CellKey<'_>,
+    interior: bool,
+) -> Result<usize> {
+    let mut low = 0;
+    let mut high = cells.len();
+    while low < high {
+        let mid = low.midpoint(high);
+        if compare_keys(cell_key(kind, &cells[mid], interior)?, key) == Ordering::Less {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(low)
+}
+
 fn interior_child(cell: &[u8]) -> Result<u32> {
     let bytes = cell
         .get(0..4)
@@ -326,22 +346,120 @@ impl<'p> BtreeWriter<'p> {
     }
 
     fn delete_key(&mut self, key: CellKey<'_>) -> Result<bool> {
+        if self.kind == TreeKind::Index {
+            return self.delete_index_key(key);
+        }
         let path = self.find_leaf_for(key)?;
+        self.delete_leaf_key(&path, key, true)
+    }
+
+    /// Deletes an index entry, which may live in an interior cell.
+    ///
+    /// Unlike a table interior cell (a redundant separator), an index
+    /// interior cell is a real entry. When the key is found there, the entry
+    /// is replaced by its in-order predecessor and the predecessor is then
+    /// deleted from its leaf, which may empty it and unlink it.
+    fn delete_index_key(&mut self, key: CellKey<'_>) -> Result<bool> {
+        let mut pgno = self.root;
+        let mut interior = Vec::new();
+        loop {
+            let (kind, cells, rightmost) = self.read_cells(pgno)?;
+            if kind == self.kind.leaf() {
+                let path = LeafPath {
+                    leaf: pgno,
+                    interior,
+                };
+                return self.delete_leaf_key(&path, key, true);
+            }
+            if kind != self.kind.interior() {
+                return Err(Error::InvalidDatabase("expected an interior page"));
+            }
+            let index = lower_bound(self.kind, &cells, key, true)?;
+            if index < cells.len()
+                && compare_keys(cell_key(self.kind, &cells[index], true)?, key) == Ordering::Equal
+            {
+                let child = interior_child(&cells[index])?;
+                let (predecessor_path, predecessor) = self.rightmost_leaf_cell(child)?;
+                // The interior payload layout matches a leaf cell after the
+                // 4-byte child pointer, so the predecessor (including any
+                // overflow pointer) moves verbatim.
+                let mut replacement = child.to_be_bytes().to_vec();
+                replacement.extend_from_slice(&predecessor);
+                self.free_index_interior_overflow(&cells[index])?;
+                let mut new_cells = cells;
+                new_cells[index] = replacement;
+                self.write_cells(pgno, self.kind.interior(), &new_cells, rightmost)?;
+                let predecessor_key = cell_key(self.kind, &predecessor, false)?;
+                // The predecessor's overflow chain now belongs to the
+                // interior cell, so do not free it here.
+                return self.delete_leaf_key(&predecessor_path, predecessor_key, false);
+            }
+            let child = if index < cells.len() {
+                interior_child(&cells[index])?
+            } else {
+                rightmost.ok_or(Error::InvalidDatabase(
+                    "interior page has no rightmost child",
+                ))?
+            };
+            interior.push((pgno, index));
+            pgno = child;
+        }
+    }
+
+    /// Descends the rightmost path below `pgno`, returning the leaf path and
+    /// its largest cell.
+    fn rightmost_leaf_cell(&mut self, mut pgno: u32) -> Result<(LeafPath, Vec<u8>)> {
+        let mut interior = Vec::new();
+        loop {
+            let (kind, cells, rightmost) = self.read_cells(pgno)?;
+            if kind == self.kind.leaf() {
+                let cell = cells
+                    .last()
+                    .ok_or(Error::InvalidDatabase("empty predecessor leaf"))?
+                    .clone();
+                return Ok((
+                    LeafPath {
+                        leaf: pgno,
+                        interior,
+                    },
+                    cell,
+                ));
+            }
+            if kind != self.kind.interior() {
+                return Err(Error::InvalidDatabase("expected an interior page"));
+            }
+            let child = rightmost.ok_or(Error::InvalidDatabase(
+                "interior page has no rightmost child",
+            ))?;
+            interior.push((pgno, cells.len()));
+            pgno = child;
+        }
+    }
+
+    /// Frees the overflow chain of an index interior cell's payload.
+    fn free_index_interior_overflow(&mut self, cell: &[u8]) -> Result<()> {
+        let payload = cell
+            .get(4..)
+            .ok_or(Error::InvalidDatabase("truncated interior cell"))?;
+        free::free_index_leaf_overflow(self.pager, payload)
+    }
+
+    /// Removes `key` from the leaf at `path`.
+    ///
+    /// `free_removed` is false when the removed cell's overflow chain was
+    /// moved into an interior cell instead of being freed.
+    fn delete_leaf_key(
+        &mut self,
+        path: &LeafPath,
+        key: CellKey<'_>,
+        free_removed: bool,
+    ) -> Result<bool> {
         let (kind, mut cells, _) = self.read_cells(path.leaf)?;
         if kind != self.kind.leaf() {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
 
-        let mut low = 0;
-        let mut high = cells.len();
-        while low < high {
-            let mid = low.midpoint(high);
-            if compare_keys(cell_key(self.kind, &cells[mid], false)?, key) == Ordering::Less {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
+        let low = lower_bound(self.kind, &cells, key, false)?;
         let Some(found) = cells.get(low) else {
             return Ok(false);
         };
@@ -350,7 +468,9 @@ impl<'p> BtreeWriter<'p> {
         }
 
         let removed = cells.remove(low);
-        self.free_cell_overflow(&removed)?;
+        if free_removed {
+            self.free_cell_overflow(&removed)?;
+        }
 
         if !cells.is_empty() || path.leaf == self.root {
             self.write_cells(path.leaf, self.kind.leaf(), &cells, None)?;

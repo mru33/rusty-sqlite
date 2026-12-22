@@ -1109,3 +1109,167 @@ fn updating_the_rowid_alias_requires_an_integer() {
 
     let _ = fs::remove_dir_all(db.parent().unwrap());
 }
+
+/// Builds an indexed table of `rows` rows with the reference engine.
+fn indexed_table(db: &Path, definition: &str, index: &str, rows: u32) {
+    sqlite3(
+        db,
+        &format!(
+            "{definition};\
+             {index};\
+             WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < {rows})\
+             INSERT INTO t SELECT x, 'value ' || x FROM c;"
+        ),
+    );
+}
+
+#[test]
+fn deleting_many_indexed_rows_keeps_the_index_consistent() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("index_bulk_delete");
+    let _ = fs::remove_file(&db);
+    indexed_table(
+        &db,
+        "CREATE TABLE t(a INTEGER, b TEXT)",
+        "CREATE INDEX i_a ON t(a)",
+        2000,
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        // Deleting every other row churns interior index cells as leaves
+        // empty and unlink.
+        executor::execute(&mut pager, "DELETE FROM t WHERE a % 2 = 0").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "1000");
+    assert_eq!(
+        sqlite3(&db, "SELECT count(*) FROM t WHERE a % 2 = 0;").trim(),
+        "0"
+    );
+    assert_eq!(
+        sqlite3(&db, "SELECT count(*) FROM t WHERE a = 999;").trim(),
+        "1"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn deleting_every_indexed_row_empties_the_index() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("index_delete_all");
+    let _ = fs::remove_file(&db);
+    indexed_table(
+        &db,
+        "CREATE TABLE t(a INTEGER, b TEXT)",
+        "CREATE INDEX i_a ON t(a)",
+        2000,
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        // Interleaved deletes churn interior cells before the final sweep.
+        executor::execute(&mut pager, "DELETE FROM t WHERE a % 2 = 0").unwrap();
+        executor::execute(&mut pager, "DELETE FROM t").unwrap();
+        // The emptied trees must be reusable.
+        executor::execute(&mut pager, "INSERT INTO t VALUES (1, 'fresh')").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT a, b FROM t;").trim(), "1|fresh");
+    assert_eq!(
+        sqlite3(&db, "SELECT count(*) FROM t WHERE a = 1;").trim(),
+        "1"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn updating_indexed_rows_moves_index_entries() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("index_update");
+    let _ = fs::remove_file(&db);
+    indexed_table(
+        &db,
+        "CREATE TABLE t(a INTEGER, b TEXT)",
+        "CREATE INDEX i_a ON t(a)",
+        2000,
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        // Move every key far to the right, then back into the middle.
+        executor::execute(&mut pager, "UPDATE t SET a = a + 100000").unwrap();
+        executor::execute(&mut pager, "UPDATE t SET a = a - 50000 WHERE a % 3 = 0").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "2000");
+    assert_eq!(
+        sqlite3(&db, "SELECT count(*) FROM t WHERE a >= 100001;").trim(),
+        "1333"
+    );
+    assert_eq!(
+        sqlite3(
+            &db,
+            "SELECT count(*) FROM t WHERE a BETWEEN 50001 AND 51500;"
+        )
+        .trim(),
+        "500"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn deleting_from_a_unique_index_keeps_entries_exact() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("unique_index_delete");
+    let _ = fs::remove_file(&db);
+    // A UNIQUE column uses an automatic index, which the executor supports
+    // for writes (an explicit CREATE UNIQUE INDEX is not yet supported).
+    sqlite3(
+        &db,
+        "CREATE TABLE t(a INTEGER UNIQUE, b TEXT);\
+         WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 2000)\
+         INSERT INTO t SELECT x, 'value ' || x FROM c;",
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "DELETE FROM t WHERE a BETWEEN 500 AND 1499").unwrap();
+        executor::execute(&mut pager, "UPDATE t SET a = a + 10000 WHERE a < 500").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "1000");
+    assert_eq!(
+        sqlite3(&db, "SELECT count(*) FROM t WHERE a BETWEEN 500 AND 1499;").trim(),
+        "0"
+    );
+    assert_eq!(
+        sqlite3(
+            &db,
+            "SELECT count(*) FROM t WHERE a BETWEEN 10001 AND 10499;"
+        )
+        .trim(),
+        "499"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}

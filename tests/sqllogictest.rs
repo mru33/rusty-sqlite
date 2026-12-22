@@ -27,6 +27,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs, io,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -196,23 +197,61 @@ fn summarize(reports: &[FileReport], strict: bool) {
     eprintln!("sqllogictest failures (lenient mode):\n{details}");
 }
 
+/// Runs one script, isolating a panic to that file so the rest still run.
 fn run_file(path: &Path) -> FileReport {
+    let database = database_path(path);
+    remove_database_files(&database);
+    let outcome = catch_unwind(AssertUnwindSafe(|| run_file_inner(path, &database)));
+    remove_database_files(&database);
+    match outcome {
+        Ok(report) => report,
+        Err(payload) => FileReport {
+            passed: 0,
+            skipped: 0,
+            failures: vec![format!(
+                "{}: harness panicked: {}",
+                path.display(),
+                panic_message(payload.as_ref())
+            )],
+        },
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+fn run_file_inner(path: &Path, database: &Path) -> FileReport {
     let text = fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-    let records = parse(&text);
-    let database = database_path(path);
-    create_empty_database(&database)
+    let parsed = parse(&text);
+    create_empty_database(database)
         .unwrap_or_else(|error| panic!("failed to create {}: {error}", database.display()));
-    let mut pager = Pager::open_rw(&database)
+    let mut pager = Pager::open_rw(database)
         .unwrap_or_else(|error| panic!("failed to open {}: {error}", database.display()));
 
     let mut report = FileReport {
         passed: 0,
         skipped: 0,
-        failures: Vec::new(),
+        failures: parsed
+            .unsupported
+            .iter()
+            .map(|(line, kind)| {
+                format!(
+                    "{}:{line}: unsupported record kind {kind:?}",
+                    path.display()
+                )
+            })
+            .collect(),
     };
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
-    for record in records {
+    for record in parsed.records {
         if record.skip {
             report.skipped += 1;
             continue;
@@ -228,9 +267,24 @@ fn run_file(path: &Path) -> FileReport {
     }
 
     drop(pager);
-    let _ = fs::remove_file(&database);
-    let _ = fs::remove_file(journal_path(&database));
     report
+}
+
+/// Removes a database and every sidecar a run may have left behind.
+fn remove_database_files(database: &Path) {
+    let files = [
+        database.to_path_buf(),
+        journal_path(database),
+        sidecar_path(database, "-wal"),
+        sidecar_path(database, "-shm"),
+    ];
+    for file in files {
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("warning: failed to remove {}: {error}", file.display()),
+        }
+    }
 }
 
 fn database_path(test: &Path) -> PathBuf {
@@ -246,10 +300,14 @@ fn database_path(test: &Path) -> PathBuf {
     ))
 }
 
-fn journal_path(database: &Path) -> PathBuf {
+fn sidecar_path(database: &Path, suffix: &str) -> PathBuf {
     let mut name = database.as_os_str().to_owned();
-    name.push("-journal");
+    name.push(suffix);
     PathBuf::from(name)
+}
+
+fn journal_path(database: &Path) -> PathBuf {
+    sidecar_path(database, "-journal")
 }
 
 /// Writes a minimal empty SQLite database (one 4096-byte page).
@@ -341,39 +399,52 @@ fn run_record(
                 }
             }
 
-            match record
+            if let Some((count, digest)) = record
                 .expected
                 .first()
                 .filter(|_| record.expected.len() == 1)
                 .and_then(|line| parse_hash_line(line))
             {
-                Some((count, digest)) => {
-                    let values = rows.iter().flatten().cloned().collect::<Vec<_>>();
-                    if count != values.len() {
-                        return Err(format!(
-                            "expected a hash of {count} values but the query produced {} (hash-threshold {})",
-                            values.len(),
-                            record.hash_threshold
-                        ));
-                    }
-                    let actual = hash_values(&values);
-                    if !actual.eq_ignore_ascii_case(digest) {
-                        return Err(format!(
-                            "hash mismatch: expected {digest}, got {actual} (hash-threshold {})",
-                            record.hash_threshold
-                        ));
-                    }
-                    Ok(())
+                let values = rows.iter().flatten().cloned().collect::<Vec<_>>();
+                if values.len() <= record.hash_threshold {
+                    return Err(format!(
+                        "the script hashes {} values but hash-threshold is {}; \
+                         list the values instead",
+                        values.len(),
+                        record.hash_threshold
+                    ));
                 }
-                None => {
-                    // Hand-written scripts use one space-joined line per row;
-                    // the official corpus writes one value per line. Accept
-                    // both renderings of the same result.
-                    if record.expected == lines.row_major || record.expected == lines.value_major {
-                        Ok(())
-                    } else {
-                        Err(describe_mismatch(&record.expected, &lines.row_major))
-                    }
+                if count != values.len() {
+                    return Err(format!(
+                        "expected a hash of {count} values but the query produced {} (hash-threshold {})",
+                        values.len(),
+                        record.hash_threshold
+                    ));
+                }
+                let actual = hash_values(&values);
+                if !actual.eq_ignore_ascii_case(digest) {
+                    return Err(format!(
+                        "hash mismatch: expected {digest}, got {actual} (hash-threshold {})",
+                        record.hash_threshold
+                    ));
+                }
+                Ok(())
+            } else {
+                if lines.value_major.len() > record.hash_threshold {
+                    return Err(format!(
+                        "the query produced {} values, above hash-threshold {}; \
+                         the script must list a hash line",
+                        lines.value_major.len(),
+                        record.hash_threshold
+                    ));
+                }
+                // Hand-written scripts use one space-joined line per row;
+                // the official corpus writes one value per line. Accept
+                // both renderings of the same result.
+                if record.expected == lines.row_major || record.expected == lines.value_major {
+                    Ok(())
+                } else {
+                    Err(describe_mismatch(&record.expected, &lines.row_major))
                 }
             }
         }
@@ -554,15 +625,25 @@ impl Conditions {
     }
 }
 
+/// A parsed script plus the control records the harness does not understand.
+struct Parsed {
+    records: Vec<Record>,
+    /// `(1-based line, record kind)` for unsupported control records.
+    unsupported: Vec<(usize, String)>,
+}
+
 #[allow(clippy::too_many_lines)]
-fn parse(text: &str) -> Vec<Record> {
+fn parse(text: &str) -> Parsed {
     let lines = text
         .lines()
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect::<Vec<_>>();
     let mut records = Vec::new();
+    let mut unsupported = Vec::new();
     let mut conditions = Conditions::default();
-    let mut hash_threshold = 0usize;
+    // The reference sqllogictest runner hashes results with more than 8
+    // values unless a script sets hash-threshold.
+    let mut hash_threshold = 8usize;
     let mut index = 0usize;
 
     while index < lines.len() {
@@ -580,11 +661,9 @@ fn parse(text: &str) -> Vec<Record> {
                 index += 1;
             }
             "halt" => {
-                if conditions.allows() {
-                    break;
-                }
-                conditions.clear();
-                index += 1;
+                // Like the reference runner, halt ends the script regardless of
+                // any conditions left over from earlier control records.
+                break;
             }
             "skipif" => {
                 if let Some(engine) = words.get(1) {
@@ -669,7 +748,13 @@ fn parse(text: &str) -> Vec<Record> {
                 conditions.clear();
             }
             _ => {
-                // Unknown control record: ignore it and its body.
+                // Unknown control record: remember it for the report (unless a
+                // condition skips it) and skip its body.
+                if conditions.allows() {
+                    let kind = words.first().copied().unwrap_or_default().to_string();
+                    unsupported.push((index + 1, kind));
+                }
+                conditions.clear();
                 index += 1;
                 while index < lines.len() && !lines[index].is_empty() {
                     index += 1;
@@ -677,7 +762,10 @@ fn parse(text: &str) -> Vec<Record> {
             }
         }
     }
-    records
+    Parsed {
+        records,
+        unsupported,
+    }
 }
 
 // ---------------------------------------------------------------------------

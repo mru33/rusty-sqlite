@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 
 use crate::{
     error::{Error, Result},
+    exec::datetime::{UNIX_EPOCH_JD_MS, date_function},
     sql::ast::{BinaryOp, Expr, Literal, UnaryOp},
     storage::record::{Affinity, Collation, Value},
 };
@@ -959,8 +960,44 @@ fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
                 .map(Value::to_cli_string)
                 .collect(),
         ),
+        "date" | "time" | "datetime" | "julianday" | "unixepoch" | "strftime" | "current_date"
+        | "current_time" | "current_timestamp" => {
+            let name = match lower.as_str() {
+                "current_date" => "date",
+                "current_time" => "time",
+                "current_timestamp" => "datetime",
+                other => other,
+            };
+            date_function(name, &date_arguments(args), current_jd_ms())
+        }
         _ => return Err(Error::Function(name.to_owned())),
     })
+}
+
+/// The current time as milliseconds since Julian day 0.
+///
+/// This is recomputed on every call, so `now` may differ by a few
+/// microseconds between two date functions in the same statement.
+fn current_jd_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        });
+    UNIX_EPOCH_JD_MS.saturating_add(unix_ms)
+}
+
+/// The date functions take every argument as text: non-TEXT values are
+/// stringified and NULL is kept as NULL so it propagates.
+fn date_arguments(args: &[Value]) -> Vec<Value> {
+    args.iter()
+        .map(|arg| match arg {
+            Value::Null | Value::Text(_) => arg.clone(),
+            other => Value::Text(other.to_cli_string()),
+        })
+        .collect()
 }
 
 /// SQLite's `quote()` representation of a value.
@@ -1189,6 +1226,31 @@ mod tests {
         assert_eq!(eval_sql("'12abc' + 1"), Value::Integer(13));
         assert_eq!(eval_sql("'abc' + 1"), Value::Integer(1));
         assert_eq!(eval_sql("'1.5e2x' + 0"), Value::Real(150.0));
+    }
+
+    #[test]
+    fn date_time_functions() {
+        assert_eq!(
+            eval_sql("date('2024-02-29','+1 year')"),
+            Value::Text("2025-03-01".into())
+        );
+        assert_eq!(
+            eval_sql("datetime('2024-05-17T13:45:12+02:00')"),
+            Value::Text("2024-05-17 11:45:12".into())
+        );
+        assert_eq!(
+            eval_sql("julianday('2000-01-01')"),
+            Value::Real(2_451_544.5)
+        );
+        assert_eq!(
+            eval_sql("unixepoch('2024-01-01')"),
+            Value::Integer(1_704_067_200)
+        );
+        assert_eq!(eval_sql("date(0)"), Value::Text("-4713-11-24".into()));
+        assert_eq!(eval_sql("date(NULL)"), Value::Null);
+        assert_eq!(eval_sql("date('2024-13-01')"), Value::Null);
+        assert_eq!(eval_sql("CURRENT_DATE IS NOT NULL"), Value::Integer(1));
+        assert_eq!(eval_sql("length(CURRENT_TIMESTAMP)"), Value::Integer(19));
     }
 
     #[test]

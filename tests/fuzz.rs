@@ -9,6 +9,10 @@
 //!
 //! Every random choice comes from a seeded xorshift64, so a failure prints
 //! the seed and the exact statement list that reproduces it.
+//!
+//! `FUZZ_SEED` (comma-separated integers, decimal or `0x` hex) replaces the
+//! default seed lists and `FUZZ_ROUNDS` replaces the default statement/soup
+//! counts, so a run can be widened or narrowed without editing the file.
 
 use std::{
     collections::BTreeMap,
@@ -233,7 +237,23 @@ struct StressTable {
     name: String,
     columns: Vec<String>,
     rowid: bool,
+    /// For a simple one-column `INTEGER` table, the rows the harness can track
+    /// exactly, keyed by rowid. Arbitrary tables leave this `None`.
+    shadow: Option<BTreeMap<i64, Cell>>,
 }
+
+/// An index the harness created, remembered so it can be cross-checked.
+#[derive(Clone)]
+struct IndexInfo {
+    name: String,
+    table: String,
+    column: String,
+}
+
+/// Modelled tables: `table -> (rowid -> value)`.
+type Model = BTreeMap<String, BTreeMap<i64, Cell>>;
+/// Shadow snapshots for every stress table, taken at `BEGIN`.
+type Shadows = Vec<Option<BTreeMap<i64, Cell>>>;
 
 /// One stateful run: the pager, the modelled tables and the statement log.
 struct Fuzzer {
@@ -241,11 +261,15 @@ struct Fuzzer {
     rng: Rng,
     db: PathBuf,
     pager: Option<Pager>,
-    /// Simple one-column tables mirrored in memory.
-    model: BTreeMap<String, Vec<Cell>>,
+    /// Modelled tables mirrored in memory as `rowid -> value`.
+    model: Model,
     stress: Vec<StressTable>,
     views: Vec<String>,
-    indexes: Vec<String>,
+    indexes: Vec<IndexInfo>,
+    /// Model and shadow snapshots taken at `BEGIN`, restored on `ROLLBACK`.
+    transaction_snapshot: Option<(Model, Shadows)>,
+    /// Whether the engine understands `INDEXED BY`/`NOT INDEXED`, probed once.
+    indexed_by_supported: Option<bool>,
     counter: u32,
     since_checkpoint: usize,
     log: Vec<String>,
@@ -263,6 +287,8 @@ impl Fuzzer {
             stress: Vec::new(),
             views: Vec::new(),
             indexes: Vec::new(),
+            transaction_snapshot: None,
+            indexed_by_supported: None,
             counter: 0,
             since_checkpoint: 0,
             log: Vec::new(),
@@ -308,7 +334,38 @@ impl Fuzzer {
             if !open {
                 break;
             }
+            if self.execute_logged("ROLLBACK").is_ok() {
+                self.restore_transaction();
+            }
+        }
+    }
+
+    /// Remembers the modelled state so a rollback can restore it.
+    fn snapshot_transaction(&mut self) {
+        let shadows = self
+            .stress
+            .iter()
+            .map(|table| table.shadow.clone())
+            .collect();
+        self.transaction_snapshot = Some((self.model.clone(), shadows));
+    }
+
+    /// Puts the modelled state back the way it was at `BEGIN`.
+    fn restore_transaction(&mut self) {
+        if let Some((model, shadows)) = self.transaction_snapshot.take() {
+            self.model = model;
+            for (table, shadow) in self.stress.iter_mut().zip(shadows) {
+                table.shadow = shadow;
+            }
+        }
+    }
+
+    fn commit_transaction(&mut self) {
+        if self.execute_logged("COMMIT").is_ok() {
+            self.transaction_snapshot = None;
+        } else {
             let _ = self.execute_logged("ROLLBACK");
+            self.restore_transaction();
         }
     }
 
@@ -332,41 +389,212 @@ impl Fuzzer {
         );
 
         self.check_model();
+        self.check_shadows();
+        self.check_indexes();
     }
 
-    /// Compares each modelled table against the engine's rows.
+    /// Compares each modelled table against the engine's `(rowid, value)` rows.
     fn check_model(&mut self) {
         let names: Vec<String> = self.model.keys().cloned().collect();
         for name in names {
             let result = self
-                .execute_logged(&format!("SELECT a FROM {name}"))
+                .execute_logged(&format!("SELECT rowid, a FROM {name} ORDER BY rowid"))
                 .expect("select from a modelled table failed");
-            let mut actual = Vec::with_capacity(result.rows.len());
+            let mut actual = BTreeMap::new();
             for row in &result.rows {
                 match row.as_slice() {
-                    [value] => actual.push(model_value(value).unwrap_or_else(|| {
-                        panic!(
-                            "modelled table {name} returned an unexpected value {value:?} \
+                    [Value::Integer(rowid), value] => {
+                        let cell = model_value(value).unwrap_or_else(|| {
+                            panic!(
+                                "modelled table {name} returned an unexpected value {value:?} \
+                                 for seed {:#x}\nstatements:\n{}",
+                                self.seed,
+                                self.log.join("\n"),
+                            )
+                        });
+                        let previous = actual.insert(*rowid, cell);
+                        assert!(
+                            previous.is_none(),
+                            "modelled table {name} returned rowid {rowid} twice \
                              for seed {:#x}\nstatements:\n{}",
                             self.seed,
                             self.log.join("\n"),
-                        )
-                    })),
+                        );
+                    }
                     other => panic!(
-                        "modelled table {name} returned a row {other:?} with the wrong width \
+                        "modelled table {name} returned a row {other:?} with the wrong shape \
                          for seed {:#x}\nstatements:\n{}",
                         self.seed,
                         self.log.join("\n"),
                     ),
                 }
             }
-            actual.sort_unstable();
-            let mut expected = self.model.get(&name).cloned().unwrap_or_default();
-            expected.sort_unstable();
+            let expected = self.model.get(&name).cloned().unwrap_or_default();
             assert_eq!(
                 actual,
                 expected,
                 "model mismatch for {name} on seed {:#x}\nstatements:\n{}",
+                self.seed,
+                self.log.join("\n"),
+            );
+        }
+    }
+
+    /// Compares each shadowed stress table with `SELECT rowid, *`.
+    fn check_shadows(&mut self) {
+        let shadows: Vec<(String, BTreeMap<i64, Cell>)> = self
+            .stress
+            .iter()
+            .filter_map(|table| {
+                table
+                    .shadow
+                    .as_ref()
+                    .map(|shadow| (table.name.clone(), shadow.clone()))
+            })
+            .collect();
+        for (name, expected) in shadows {
+            let result = self
+                .execute_logged(&format!("SELECT rowid, * FROM {name} ORDER BY rowid"))
+                .expect("select from a shadowed table failed");
+            let mut actual = BTreeMap::new();
+            for row in &result.rows {
+                match row.as_slice() {
+                    [Value::Integer(rowid), value] => {
+                        let cell = model_value(value).unwrap_or_else(|| {
+                            panic!(
+                                "shadowed table {name} returned an unexpected value {value:?} \
+                                 for seed {:#x}\nstatements:\n{}",
+                                self.seed,
+                                self.log.join("\n"),
+                            )
+                        });
+                        assert!(
+                            actual.insert(*rowid, cell).is_none(),
+                            "shadowed table {name} returned rowid {rowid} twice \
+                             for seed {:#x}\nstatements:\n{}",
+                            self.seed,
+                            self.log.join("\n"),
+                        );
+                    }
+                    other => panic!(
+                        "shadowed table {name} returned a row {other:?} with the wrong shape \
+                         for seed {:#x}\nstatements:\n{}",
+                        self.seed,
+                        self.log.join("\n"),
+                    ),
+                }
+            }
+            assert_eq!(
+                actual,
+                expected,
+                "shadow mismatch for {name} on seed {:#x}\nstatements:\n{}",
+                self.seed,
+                self.log.join("\n"),
+            );
+        }
+    }
+
+    /// Cross-checks every live index against a full table scan.
+    ///
+    /// `INDEXED BY`/`NOT INDEXED` are tried first (the engine may support them
+    /// later); when it does not, an equality probe compares rows found through
+    /// the index-friendly `WHERE column = value` path with the rows a scan
+    /// finds.
+    fn check_indexes(&mut self) {
+        let indexes: Vec<IndexInfo> = self
+            .indexes
+            .iter()
+            .filter(|index| self.stress.iter().any(|table| table.name == index.table))
+            .cloned()
+            .collect();
+        for index in indexes {
+            let supported = if let Some(supported) = self.indexed_by_supported {
+                supported
+            } else {
+                let attempt = self.execute_logged(&format!(
+                    "SELECT {} FROM {} INDEXED BY {} ORDER BY {}",
+                    index.column, index.table, index.name, index.column
+                ));
+                let supported = attempt.is_ok();
+                self.indexed_by_supported = Some(supported);
+                supported
+            };
+            if supported {
+                let by_index = self
+                    .execute_logged(&format!(
+                        "SELECT {} FROM {} INDEXED BY {} ORDER BY {}",
+                        index.column, index.table, index.name, index.column
+                    ))
+                    .expect("INDEXED BY query failed after it had succeeded once");
+                let by_scan = self
+                    .execute_logged(&format!(
+                        "SELECT {} FROM {} NOT INDEXED ORDER BY {}",
+                        index.column, index.table, index.column
+                    ))
+                    .expect("NOT INDEXED query failed");
+                assert_eq!(
+                    by_index.rows,
+                    by_scan.rows,
+                    "index {} on {}({}) disagrees with a full scan for seed {:#x}\nstatements:\n{}",
+                    index.name,
+                    index.table,
+                    index.column,
+                    self.seed,
+                    self.log.join("\n"),
+                );
+            } else {
+                self.check_index_probe(&index);
+            }
+        }
+    }
+
+    /// Checks that `WHERE column = value` returns exactly the scanned rows.
+    fn check_index_probe(&mut self, index: &IndexInfo) {
+        let all = match self.execute_logged(&format!(
+            "SELECT rowid, {} FROM {} ORDER BY rowid",
+            index.column, index.table
+        )) {
+            Ok(result) => result.rows,
+            Err(_) => return,
+        };
+        let mut probes: Vec<(Value, Vec<i64>)> = Vec::new();
+        for row in all {
+            let [Value::Integer(rowid), value] = row.as_slice() else {
+                return;
+            };
+            if matches!(value, Value::Null | Value::Real(_) | Value::Blob(_)) {
+                continue;
+            }
+            if let Some((_, rowids)) = probes.iter_mut().find(|(probe, _)| probe == value) {
+                rowids.push(*rowid);
+            } else if probes.len() < 2 {
+                probes.push((value.clone(), vec![*rowid]));
+            }
+        }
+        for (value, mut expected) in probes {
+            expected.sort_unstable();
+            let literal = value_literal(&value);
+            let result = self
+                .execute_logged(&format!(
+                    "SELECT rowid FROM {} WHERE {} = {literal} ORDER BY rowid",
+                    index.table, index.column
+                ))
+                .expect("equality probe failed");
+            let actual: Vec<i64> = result
+                .rows
+                .iter()
+                .filter_map(|row| match row.as_slice() {
+                    [Value::Integer(rowid)] => Some(*rowid),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                expected,
+                "index {} on {}({}) returned the wrong rows for {value:?} on seed {:#x}\nstatements:\n{}",
+                index.name,
+                index.table,
+                index.column,
                 self.seed,
                 self.log.join("\n"),
             );
@@ -424,6 +652,12 @@ impl Fuzzer {
     }
 
     fn run_autocommit(&mut self) {
+        // A third of the statements exercise the modelled tables, so the
+        // oracle sees real mutation traffic instead of a rare corner.
+        if !self.model.is_empty() && self.rng.chance(3) {
+            self.modelled_op();
+            return;
+        }
         match self.rng.below(12) {
             0 => self.create_stress_table(),
             1 | 2 => self.insert_stress(),
@@ -445,27 +679,42 @@ impl Fuzzer {
     }
 
     fn run_transaction(&mut self) {
-        let _ = self.execute_logged("BEGIN");
+        if self.execute_logged("BEGIN").is_err() {
+            return;
+        }
+        self.snapshot_transaction();
         let count = 1 + self.rng.below(6);
         for _ in 0..count {
-            match self.rng.below(4) {
+            match self.rng.below(5) {
                 0 => self.insert_stress(),
                 1 => self.update_stress(),
                 2 => self.delete_stress(),
+                3 => self.modelled_op(),
                 _ => self.select_stress(),
             }
         }
         if self.rng.bool() {
-            if self.execute_logged("COMMIT").is_err() {
-                let _ = self.execute_logged("ROLLBACK");
-            }
-        } else {
-            let _ = self.execute_logged("ROLLBACK");
+            self.commit_transaction();
+        } else if self.execute_logged("ROLLBACK").is_ok() {
+            self.restore_transaction();
         }
     }
 
     fn create_stress_table(&mut self) {
         let name = self.next_name("t");
+        // A simple one-column table the harness can shadow exactly.
+        if self.rng.chance(4) {
+            let sql = format!("CREATE TABLE {name} (a INTEGER)");
+            if self.execute_logged(&sql).is_ok() {
+                self.stress.push(StressTable {
+                    name,
+                    columns: vec!["a".to_owned()],
+                    rowid: true,
+                    shadow: Some(BTreeMap::new()),
+                });
+            }
+            return;
+        }
         let column_count = 1 + self.rng.below(4);
         let mut columns = Vec::with_capacity(column_count);
         let mut definitions = Vec::new();
@@ -516,6 +765,7 @@ impl Fuzzer {
                 name,
                 columns,
                 rowid: !without_rowid,
+                shadow: None,
             });
         }
     }
@@ -524,49 +774,104 @@ impl Fuzzer {
         let name = self.next_name("m");
         let sql = format!("CREATE TABLE {name} (a INTEGER)");
         if self.execute_logged(&sql).is_ok() {
-            self.model.insert(name, Vec::new());
+            // An index on the modelled table keeps index maintenance in the
+            // path of every modelled mutation.
+            let _ = self.execute_logged(&format!("CREATE INDEX {name}_a ON {name} (a)"));
+            self.model.insert(name, BTreeMap::new());
         }
     }
 
+    fn random_cell(&mut self) -> Cell {
+        if self.rng.chance(5) {
+            Cell::Null
+        } else {
+            Cell::Int(self.rng.range_i64(-5, 10))
+        }
+    }
+
+    /// A rowid that is not used yet, preferring random ones.
+    fn fresh_rowid(&mut self, used: &[i64]) -> i64 {
+        for _ in 0..20 {
+            let candidate = self.rng.range_i64(1, 1000);
+            if !used.contains(&candidate) {
+                return candidate;
+            }
+        }
+        used.iter().max().map_or(1, |max| max.saturating_add(1))
+    }
+
     fn modelled_op(&mut self) {
+        if self.model.is_empty() {
+            self.create_modelled_table();
+            return;
+        }
         let index = self.rng.below(self.model.len());
         let name = self.model.keys().nth(index).unwrap().clone();
-        match self.rng.below(3) {
-            0 => {
-                let count = 1 + self.rng.below(3);
-                let values: Vec<Cell> = (0..count)
-                    .map(|_| {
-                        if self.rng.chance(5) {
-                            Cell::Null
-                        } else {
-                            Cell::Int(self.rng.range_i64(-5, 10))
-                        }
-                    })
-                    .collect();
-                let tuples: Vec<String> = values.iter().map(|value| value.to_literal()).collect();
-                let sql = format!("INSERT INTO {name} VALUES ({})", tuples.join("), ("));
+        let rowids: Vec<i64> = self.model.get(&name).unwrap().keys().copied().collect();
+        match self.rng.below(6) {
+            0 | 1 => {
+                let used: Vec<i64> = self.model.get(&name).unwrap().keys().copied().collect();
+                let rowid = self.fresh_rowid(&used);
+                let value = self.random_cell();
+                let sql = format!(
+                    "INSERT INTO {name} (rowid, a) VALUES ({rowid}, {})",
+                    value.to_literal()
+                );
                 if self.execute_logged(&sql).is_ok() {
-                    self.model.get_mut(&name).unwrap().extend(values);
+                    self.model.get_mut(&name).unwrap().insert(rowid, value);
                 }
             }
-            1 => {
-                let value = if self.rng.chance(4) {
-                    Cell::Null
-                } else {
-                    Cell::Int(self.rng.range_i64(-5, 10))
+            2 | 3 => {
+                let Some(rowid) = self.pick_rowid(&rowids) else {
+                    return;
                 };
-                let literal = value.to_literal();
-                let sql = format!("UPDATE {name} SET a = {literal}");
+                let old = self.model[&name][&rowid];
+                let (expression, new) = match self.rng.below(4) {
+                    0 => {
+                        let value = self.random_cell();
+                        (value.to_literal(), value)
+                    }
+                    1 => ("a + 1".to_owned(), old.add_one()),
+                    2 => ("NULL".to_owned(), Cell::Null),
+                    _ => ("a".to_owned(), old),
+                };
+                let sql = format!("UPDATE {name} SET a = {expression} WHERE rowid = {rowid}");
                 if self.execute_logged(&sql).is_ok() {
-                    self.model.get_mut(&name).unwrap().fill(value);
+                    self.model.get_mut(&name).unwrap().insert(rowid, new);
+                }
+            }
+            4 => {
+                let Some(rowid) = self.pick_rowid(&rowids) else {
+                    return;
+                };
+                let sql = format!("DELETE FROM {name} WHERE rowid = {rowid}");
+                if self.execute_logged(&sql).is_ok() {
+                    self.model.get_mut(&name).unwrap().remove(&rowid);
                 }
             }
             _ => {
-                let sql = format!("DELETE FROM {name}");
-                if self.execute_logged(&sql).is_ok() {
-                    self.model.get_mut(&name).unwrap().clear();
+                if self.rng.bool() {
+                    let sql = format!("UPDATE {name} SET a = a + 1");
+                    if self.execute_logged(&sql).is_ok() {
+                        for value in self.model.get_mut(&name).unwrap().values_mut() {
+                            *value = value.add_one();
+                        }
+                    }
+                } else {
+                    let sql = format!("DELETE FROM {name}");
+                    if self.execute_logged(&sql).is_ok() {
+                        self.model.get_mut(&name).unwrap().clear();
+                    }
                 }
             }
+        }
+    }
+
+    fn pick_rowid(&mut self, rowids: &[i64]) -> Option<i64> {
+        if rowids.is_empty() {
+            None
+        } else {
+            Some(rowids[self.rng.below(rowids.len())])
         }
     }
 
@@ -575,7 +880,15 @@ impl Fuzzer {
             self.create_stress_table();
             return;
         }
-        let (name, columns, rowid) = self.pick_stress();
+        let selected = self.rng.below(self.stress.len());
+        if self.stress[selected].shadow.is_some() {
+            self.insert_shadow(selected);
+            return;
+        }
+        let (name, columns, rowid) = {
+            let table = &self.stress[selected];
+            (table.name.clone(), table.columns.clone(), table.rowid)
+        };
         let rows = 1 + self.rng.below(3);
         let mut tuples = Vec::with_capacity(rows);
         for _ in 0..rows {
@@ -619,7 +932,15 @@ impl Fuzzer {
         if self.stress.is_empty() {
             return;
         }
-        let (name, columns, _) = self.pick_stress();
+        let selected = self.rng.below(self.stress.len());
+        if self.stress[selected].shadow.is_some() {
+            self.update_shadow(selected);
+            return;
+        }
+        let (name, columns) = {
+            let table = &self.stress[selected];
+            (table.name.clone(), table.columns.clone())
+        };
         let target = self.rng.pick(&columns).clone();
         let expression = match self.rng.below(4) {
             0 => self.literal(),
@@ -640,13 +961,116 @@ impl Fuzzer {
         if self.stress.is_empty() {
             return;
         }
-        let (name, columns, _) = self.pick_stress();
+        let selected = self.rng.below(self.stress.len());
+        if self.stress[selected].shadow.is_some() {
+            self.delete_shadow(selected);
+            return;
+        }
+        let (name, columns) = {
+            let table = &self.stress[selected];
+            (table.name.clone(), table.columns.clone())
+        };
         let sql = if self.rng.chance(4) {
             format!("DELETE FROM {name}")
         } else {
             format!("DELETE FROM {name} WHERE {}", self.where_clause(&columns))
         };
         let _ = self.execute_logged(&sql);
+    }
+
+    /// Inserts into a shadowed table, keeping the shadow in step.
+    fn insert_shadow(&mut self, index: usize) {
+        let name = self.stress[index].name.clone();
+        let value = self.random_cell();
+        let explicit = self.rng.bool();
+        let rowid = if explicit {
+            let used: Vec<i64> = self.stress[index]
+                .shadow
+                .as_ref()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect();
+            self.fresh_rowid(&used)
+        } else {
+            self.stress[index]
+                .shadow
+                .as_ref()
+                .unwrap()
+                .keys()
+                .next_back()
+                .map_or(1, |max| max.saturating_add(1))
+        };
+        let sql = if explicit {
+            format!(
+                "INSERT INTO {name} (rowid, a) VALUES ({rowid}, {})",
+                value.to_literal()
+            )
+        } else {
+            format!("INSERT INTO {name} (a) VALUES ({})", value.to_literal())
+        };
+        if self.execute_logged(&sql).is_ok() {
+            self.stress[index]
+                .shadow
+                .as_mut()
+                .unwrap()
+                .insert(rowid, value);
+        }
+    }
+
+    /// Updates one shadowed row by rowid, keeping the shadow in step.
+    fn update_shadow(&mut self, index: usize) {
+        let name = self.stress[index].name.clone();
+        let rowids: Vec<i64> = self.stress[index]
+            .shadow
+            .as_ref()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect();
+        let Some(rowid) = self.pick_rowid(&rowids) else {
+            return;
+        };
+        let old = self.stress[index].shadow.as_ref().unwrap()[&rowid];
+        let (expression, new) = match self.rng.below(4) {
+            0 => {
+                let value = self.random_cell();
+                (value.to_literal(), value)
+            }
+            1 => ("a + 1".to_owned(), old.add_one()),
+            2 => ("NULL".to_owned(), Cell::Null),
+            _ => ("a".to_owned(), old),
+        };
+        let sql = format!("UPDATE {name} SET a = {expression} WHERE rowid = {rowid}");
+        if self.execute_logged(&sql).is_ok() {
+            self.stress[index]
+                .shadow
+                .as_mut()
+                .unwrap()
+                .insert(rowid, new);
+        }
+    }
+
+    /// Deletes from a shadowed table, keeping the shadow in step.
+    fn delete_shadow(&mut self, index: usize) {
+        let name = self.stress[index].name.clone();
+        let rowids: Vec<i64> = self.stress[index]
+            .shadow
+            .as_ref()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect();
+        if self.rng.chance(4) {
+            if self.execute_logged(&format!("DELETE FROM {name}")).is_ok() {
+                self.stress[index].shadow.as_mut().unwrap().clear();
+            }
+        } else if let Some(rowid) = self.pick_rowid(&rowids) {
+            let sql = format!("DELETE FROM {name} WHERE rowid = {rowid}");
+            if self.execute_logged(&sql).is_ok() {
+                self.stress[index].shadow.as_mut().unwrap().remove(&rowid);
+            }
+        }
     }
 
     fn select_stress(&mut self) {
@@ -706,11 +1130,15 @@ impl Fuzzer {
         }
         let (name, columns, _) = self.pick_stress();
         let column = self.rng.pick(&columns).clone();
-        let index = self.next_name("i");
+        let index_name = self.next_name("i");
         let unique = if self.rng.chance(4) { "UNIQUE " } else { "" };
-        let sql = format!("CREATE {unique}INDEX {index} ON {name} ({column})");
+        let sql = format!("CREATE {unique}INDEX {index_name} ON {name} ({column})");
         if self.execute_logged(&sql).is_ok() {
-            self.indexes.push(index);
+            self.indexes.push(IndexInfo {
+                name: index_name,
+                table: name,
+                column,
+            });
         }
     }
 
@@ -732,7 +1160,7 @@ impl Fuzzer {
             .stress
             .iter()
             .enumerate()
-            .filter(|(_, table)| table.rowid && table.columns.len() >= 2)
+            .filter(|(_, table)| table.rowid && table.shadow.is_none() && table.columns.len() >= 2)
             .map(|(index, _)| index)
             .collect();
         if candidates.is_empty() {
@@ -762,11 +1190,12 @@ impl Fuzzer {
                     .is_ok()
                 {
                     self.stress.remove(index);
+                    self.indexes.retain(|index| index.table != name);
                 }
             }
             1 if !self.indexes.is_empty() => {
                 let index = self.rng.below(self.indexes.len());
-                let name = self.indexes[index].clone();
+                let name = self.indexes[index].name.clone();
                 if self
                     .execute_logged(&format!("DROP INDEX IF EXISTS {name}"))
                     .is_ok()
@@ -806,6 +1235,30 @@ impl Cell {
             Self::Int(number) => number.to_string(),
         }
     }
+
+    fn add_one(self) -> Self {
+        match self {
+            Self::Null => Self::Null,
+            Self::Int(number) => Self::Int(number.wrapping_add(1)),
+        }
+    }
+}
+
+/// Renders a value as a SQL literal, for equality probes.
+fn value_literal(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Integer(number) => number.to_string(),
+        Value::Real(real) => format!("{real:?}"),
+        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Value::Blob(bytes) => {
+            let mut hex = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            format!("x'{hex}'")
+        }
+    }
 }
 
 /// Projects an engine value onto the model's domain, or `None` when the
@@ -818,18 +1271,82 @@ fn model_value(value: &Value) -> Option<Cell> {
     }
 }
 
-fn temp_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("rusty-sqlite-fuzz-{}", std::process::id()))
+/// A temporary directory that is removed on drop, or checked by `cleanup`.
+struct TempDir {
+    path: Option<PathBuf>,
 }
 
-fn run_program(seed: u64) {
-    let dir = temp_dir().join(format!("seed-{seed:016x}"));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("fuzz.db");
+impl TempDir {
+    fn create(path: PathBuf) -> Self {
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("failed to create the fuzz temp directory");
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("the temp directory is gone")
+    }
+
+    /// Removes the directory and asserts that it really worked.
+    fn cleanup(mut self) {
+        let path = self.path.take().expect("the temp directory is gone");
+        fs::remove_dir_all(&path).expect("failed to remove the fuzz temp directory");
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn parse_seed(text: &str) -> u64 {
+    let parsed = match text.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => text.parse(),
+    };
+    parsed.unwrap_or_else(|_| panic!("invalid seed {text:?}; FUZZ_SEED takes integers"))
+}
+
+/// Reads a comma-separated seed list from `variable`, or the default.
+fn env_seeds(variable: &str, default: &[u64]) -> Vec<u64> {
+    let Ok(text) = std::env::var(variable) else {
+        return default.to_vec();
+    };
+    let seeds = text
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(parse_seed)
+        .collect::<Vec<_>>();
+    if seeds.is_empty() {
+        default.to_vec()
+    } else {
+        seeds
+    }
+}
+
+/// Reads a round count from `variable`, or the default.
+fn env_rounds(variable: &str, default: usize) -> usize {
+    match std::env::var(variable) {
+        Ok(text) => text
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid round count {text:?} in {variable}")),
+        Err(_) => default,
+    }
+}
+
+fn run_program(seed: u64, statements: usize) {
+    let dir = TempDir::create(std::env::temp_dir().join(format!(
+        "rusty-sqlite-fuzz-{}-{seed:016x}",
+        std::process::id()
+    )));
+    let db = dir.path().join("fuzz.db");
 
     let mut fuzzer = Fuzzer::new(seed, &db);
-    let outcome = catch_unwind(AssertUnwindSafe(|| fuzzer.run(STATEMENTS_PER_PROGRAM)));
+    let outcome = catch_unwind(AssertUnwindSafe(|| fuzzer.run(statements)));
     if let Err(payload) = outcome {
         eprintln!("fuzz failure for seed {seed:#x}; statement log:");
         for statement in &fuzzer.log {
@@ -838,13 +1355,14 @@ fn run_program(seed: u64) {
         resume_unwind(payload);
     }
     drop(fuzzer);
-    let _ = fs::remove_dir_all(&dir);
+    dir.cleanup();
 }
 
 #[test]
 fn random_sql_programs_never_panic_or_corrupt_the_database() {
-    for &seed in PROGRAM_SEEDS {
-        run_program(seed);
+    let statements = env_rounds("FUZZ_ROUNDS", STATEMENTS_PER_PROGRAM);
+    for seed in env_seeds("FUZZ_SEED", PROGRAM_SEEDS) {
+        run_program(seed, statements);
     }
 }
 
@@ -876,9 +1394,10 @@ fn byte_soup(rng: &mut Rng) -> String {
 
 #[test]
 fn parser_survives_random_token_soup() {
-    for &seed in PARSER_SEEDS {
+    let soups = env_rounds("FUZZ_ROUNDS", SOUPS_PER_SEED);
+    for seed in env_seeds("FUZZ_SEED", PARSER_SEEDS) {
         let mut rng = Rng::new(seed);
-        for round in 0..SOUPS_PER_SEED {
+        for round in 0..soups {
             let soup = if rng.bool() {
                 fragment_soup(&mut rng)
             } else {

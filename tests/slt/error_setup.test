@@ -1,0 +1,23 @@
+# `statement error`: setup SQL before the failing statement still runs.
+
+statement ok
+CREATE TABLE setup(x INTEGER)
+
+statement error
+INSERT INTO setup VALUES (1); INSERT INTO missing VALUES (2)
+
+# The first statement of the failed record took effect.
+query I
+SELECT x FROM setup
+----
+1
+
+# Statements after the failing one are not run.
+statement error
+INSERT INTO setup VALUES (2); INSERT INTO missing VALUES (3); INSERT INTO setup VALUES (99)
+
+query I rowsort
+SELECT x FROM setup
+----
+1
+2
