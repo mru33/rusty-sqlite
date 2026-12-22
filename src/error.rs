@@ -32,6 +32,13 @@ pub enum Error {
     Collation(String),
     /// A runtime error with a SQLite-style message.
     Message(String),
+    /// A `RAISE(...)` from a trigger program, handled by the executor.
+    Raise {
+        /// What the raise does.
+        action: crate::sql::ast::RaiseAction,
+        /// The message text.
+        message: String,
+    },
     /// The database is full (`SQLITE_FULL`).
     Full,
 }
@@ -52,6 +59,13 @@ impl fmt::Display for Error {
             Self::Function(name) => write!(f, "no such function: {name}"),
             Self::Collation(name) => write!(f, "no such collation sequence: {name}"),
             Self::Message(message) => write!(f, "{message}"),
+            Self::Raise { action, message } => {
+                if message.is_empty() {
+                    write!(f, "RAISE({})", action.name())
+                } else {
+                    write!(f, "{message}")
+                }
+            }
             Self::Full => write!(f, "database or disk is full"),
         }
     }

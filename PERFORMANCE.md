@@ -86,6 +86,29 @@ both.
   slower than SQLite; join is ~7x. The remaining items in the hotspot
   audit (Rc page handles, projected decoding, cursor reuse) target these.
 
+## Planned refactors (designed, not yet implemented)
+
+**Zero-copy page handles.** `Pager::read_page` returns a whole-page clone today,
+and a cache miss copies the page twice. The plan: `type Page = Rc<Vec<u8>>`,
+`read_page -> Page` (a refcount bump on a hit, zero-copy on a miss),
+`write_page_owned/shared` so writers insert a new `Rc` and any cursor holding
+the old one keeps its snapshot, and savepoints become shallow clones. Expected
+win is largest on the join workload (two descents per outer row) and on
+savepoint-heavy writes.
+
+**Cursor reuse.** Cursors borrow `&mut Pager` for their whole lifetime, which
+prevents reusing a probe cursor while also reading the table. The plan
+decouples the cursor from the pager (`next_row(&mut Pager)`, `seek_to`) and
+replaces the linear cell scan in `descend_seek` with a binary search.
+
+**Streaming execution.** The executor materializes rows several times per
+query. The plan replaces the pipeline with a `RowStream` trait whose `next`
+takes `&mut Pager` per call, so a join can hold a left stream open and still
+probe the right b-tree. First measurable steps: early-exit `LIMIT` without
+ORDER BY/DISTINCT, a single-pass aggregate fold, and a hashed `DISTINCT`.
+Expected wins: 2-4x on the aggregate workload, 2-3x on group by, 1.5-3x on the
+join, with much lower peak memory.
+
 ## Rust practice notes
 
 From a Rust course transcript reviewed for this project, the ideas that

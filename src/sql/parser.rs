@@ -5,9 +5,10 @@ use crate::{
     sql::{
         ast::{
             AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable,
-            CreateView, Cte, Delete, DropIndex, DropTable, DropView, Expr, IndexOrigin,
-            IndexedColumn, Insert, InsertSource, JoinKind, Literal, OrderTerm, Pragma, PragmaValue,
-            Select, SelectItem, Statement, TableDef, TableRef, TableSource, UnaryOp, Update, With,
+            CreateTrigger, CreateView, Cte, Delete, DropIndex, DropTable, DropTrigger, DropView,
+            Expr, IndexOrigin, IndexedColumn, Insert, InsertSource, JoinKind, Literal, OrderTerm,
+            Pragma, PragmaValue, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
+            TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, With,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -23,26 +24,52 @@ pub fn parse_statement(sql: &str) -> Result<Statement> {
 /// The stored schema text of created objects is the statement's own slice,
 /// not the whole input.
 pub fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
-    let mut parser = Parser::new(lexer::tokenize(sql)?, sql);
-    let mut statements = Vec::new();
-    loop {
-        while parser.eat_punct(Punct::Semicolon) {}
-        if matches!(parser.peek(), TokenKind::Eof) {
-            break;
+    let mut statements = Statements::new(sql)?;
+    let mut out = Vec::new();
+    while let Some(statement) = statements.next_statement()? {
+        out.push(statement);
+    }
+    Ok(out)
+}
+
+/// Parses statements one at a time, so callers can execute as they go.
+pub struct Statements<'a> {
+    parser: Parser<'a>,
+}
+
+impl<'a> Statements<'a> {
+    /// Starts parsing `sql`.
+    pub fn new(sql: &'a str) -> Result<Self> {
+        Ok(Self {
+            parser: Parser::new(lexer::tokenize(sql)?, sql),
+        })
+    }
+
+    /// Returns the next statement, or `None` at the end.
+    pub fn next_statement(&mut self) -> Result<Option<Statement>> {
+        while self.parser.eat_punct(Punct::Semicolon) {}
+        if matches!(self.parser.peek(), TokenKind::Eof) {
+            return Ok(None);
         }
-        let start = parser.start();
-        let mut statement = parser.parse_one_statement()?;
-        let end = parser.start();
-        let text = sql.get(start..end).unwrap_or("").trim().to_owned();
+        let start = self.parser.start();
+        let mut statement = self.parser.parse_one_statement()?;
+        let end = self.parser.start();
+        let text = self
+            .parser
+            .input
+            .get(start..end)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
         match &mut statement {
             Statement::CreateTable(create) => create.sql = text,
             Statement::CreateIndex(create) => create.sql = text,
             Statement::CreateView(create) => create.sql = text,
+            Statement::CreateTrigger(create) => create.sql = text,
             _ => {}
         }
-        statements.push(statement);
+        Ok(Some(statement))
     }
-    Ok(statements)
 }
 
 /// Parses the column list of a `CREATE TABLE` statement.
@@ -62,10 +89,18 @@ pub fn parse_view_def(sql: &str) -> Result<CreateView> {
     Parser::new(lexer::tokenize(sql)?, sql).parse_create_view()
 }
 
+/// Parses a `CREATE TRIGGER` statement from stored schema SQL.
+pub fn parse_trigger_def(sql: &str) -> Result<CreateTrigger> {
+    Parser::new(lexer::tokenize(sql)?, sql).parse_create_trigger()
+}
+
 struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     input: &'a str,
+    /// Whether the statement being parsed is a trigger body, where `RAISE`
+    /// is legal.
+    in_trigger: bool,
 }
 
 /// A column declaration while the column list is being classified.
@@ -107,6 +142,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             input,
+            in_trigger: false,
         }
     }
 
@@ -153,6 +189,32 @@ impl<'a> Parser<'a> {
         matches!(self.peek(), TokenKind::Keyword(k) if *k == keyword)
     }
 
+    /// Whether the next token is the bare word `word`, case-insensitively.
+    fn peek_is_word(&self, word: &str) -> bool {
+        matches!(self.peek(), TokenKind::Ident(name) if name.eq_ignore_ascii_case(word))
+    }
+
+    fn peek_at_is_word(&self, offset: usize, word: &str) -> bool {
+        matches!(self.peek_at(offset), TokenKind::Ident(name) if name.eq_ignore_ascii_case(word))
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        if self.peek_is_word(word) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_word(&mut self, word: &str) -> Result<()> {
+        if self.eat_word(word) {
+            Ok(())
+        } else {
+            self.syntax(format!("expected {word}, found {:?}", self.peek()))
+        }
+    }
+
     fn peek_at_is_keyword(&self, offset: usize, keyword: Keyword) -> bool {
         matches!(self.peek_at(offset), TokenKind::Keyword(k) if *k == keyword)
     }
@@ -197,10 +259,16 @@ impl<'a> Parser<'a> {
                 let index = self.peek_at_is_keyword(1, Keyword::Index)
                     || (self.peek_at_is_keyword(1, Keyword::Unique)
                         && self.peek_at_is_keyword(2, Keyword::Index));
+                let temp = self.peek_at_is_keyword(1, Keyword::Temp)
+                    || self.peek_at_is_keyword(1, Keyword::Temporary);
+                let trigger = self.peek_at_is_word(1, "trigger")
+                    || (temp && self.peek_at_is_word(2, "trigger"));
                 let view = self.peek_at_is_keyword(1, Keyword::View)
                     || self.peek_at_is_keyword(1, Keyword::Temp)
                     || self.peek_at_is_keyword(1, Keyword::Temporary);
-                if view {
+                if trigger {
+                    Statement::CreateTrigger(self.parse_create_trigger()?)
+                } else if view {
                     Statement::CreateView(self.parse_create_view()?)
                 } else if index {
                     Statement::CreateIndex(self.parse_create_index()?)
@@ -215,7 +283,9 @@ impl<'a> Parser<'a> {
                     })
                 }
             } else if self.eat_keyword(Keyword::Drop) {
-                if self.eat_keyword(Keyword::Index) {
+                if self.eat_word("trigger") {
+                    Statement::DropTrigger(self.parse_drop_trigger()?)
+                } else if self.eat_keyword(Keyword::Index) {
                     Statement::DropIndex(self.parse_drop_index()?)
                 } else if self.eat_keyword(Keyword::View) {
                     Statement::DropView(self.parse_drop_view()?)
@@ -665,6 +735,113 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_create_trigger(&mut self) -> Result<CreateTrigger> {
+        self.expect_keyword(Keyword::Create)?;
+        if self.eat_keyword(Keyword::Temp) || self.eat_keyword(Keyword::Temporary) {
+            return Err(Error::Unsupported("temporary triggers"));
+        }
+        self.expect_word("trigger")?;
+        let if_not_exists = if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let name = self.ident()?;
+
+        let timing = if self.eat_word("before") {
+            TriggerTiming::Before
+        } else if self.eat_word("after") {
+            TriggerTiming::After
+        } else if self.eat_word("instead") {
+            self.expect_word("of")?;
+            TriggerTiming::InsteadOf
+        } else {
+            TriggerTiming::Before
+        };
+
+        let event = if self.eat_keyword(Keyword::Insert) {
+            TriggerEvent::Insert
+        } else if self.eat_keyword(Keyword::Delete) {
+            TriggerEvent::Delete
+        } else if self.eat_keyword(Keyword::Update) {
+            let mut columns = Vec::new();
+            if self.eat_word("of") {
+                columns.push(self.ident()?);
+                while self.eat_punct(Punct::Comma) {
+                    columns.push(self.ident()?);
+                }
+            }
+            TriggerEvent::Update(columns)
+        } else {
+            return self.syntax(format!(
+                "expected INSERT, UPDATE or DELETE, found {:?}",
+                self.peek()
+            ));
+        };
+
+        self.expect_keyword(Keyword::On)?;
+        let table = self.ident()?;
+        if self.eat_word("for") {
+            self.expect_word("each")?;
+            self.expect_word("row")?;
+        }
+        let when = if self.eat_keyword(Keyword::When) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        self.expect_keyword(Keyword::Begin)?;
+        let was_in_trigger = self.in_trigger;
+        self.in_trigger = true;
+        let mut body = Vec::new();
+        loop {
+            if self.eat_keyword(Keyword::End) {
+                break;
+            }
+            let statement = self.parse_one_statement()?;
+            match &statement {
+                Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Select(_)
+                | Statement::Compound(_) => {}
+                _ => return self.syntax("unsupported statement in a trigger body"),
+            }
+            body.push(statement);
+            self.expect_punct(Punct::Semicolon)?;
+        }
+        self.in_trigger = was_in_trigger;
+
+        let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
+        Ok(CreateTrigger {
+            name,
+            table,
+            timing,
+            event,
+            when,
+            body,
+            sql,
+            if_not_exists,
+        })
+    }
+
+    fn parse_drop_trigger(&mut self) -> Result<DropTrigger> {
+        let if_exists = if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let mut name = self.ident()?;
+        while self.eat_punct(Punct::Dot) {
+            name = self.ident()?;
+        }
+        Ok(DropTrigger { name, if_exists })
+    }
+
     fn parse_drop_index(&mut self) -> Result<DropIndex> {
         let if_exists = if self.eat_keyword(Keyword::If) {
             self.expect_keyword(Keyword::Exists)?;
@@ -1047,6 +1224,42 @@ impl<'a> Parser<'a> {
                 None => self.syntax(format!("unexpected token in expression: {keyword:?}")),
             },
             TokenKind::Ident(name) => {
+                if name.eq_ignore_ascii_case("raise")
+                    && matches!(self.peek(), TokenKind::Punct(Punct::LParen))
+                {
+                    if !self.in_trigger {
+                        return Err(Error::Message(
+                            "RAISE() may only be used within a trigger-program".to_owned(),
+                        ));
+                    }
+                    self.advance();
+                    let word = match self.advance() {
+                        // ROLLBACK is a keyword; the other actions are bare words.
+                        TokenKind::Keyword(Keyword::Rollback) => "ROLLBACK".to_owned(),
+                        TokenKind::Ident(word) => word,
+                        other => {
+                            return self
+                                .syntax(format!("expected a RAISE action, found {other:?}"));
+                        }
+                    };
+                    let action = match word.to_ascii_uppercase().as_str() {
+                        "IGNORE" => RaiseAction::Ignore,
+                        "ABORT" => RaiseAction::Abort,
+                        "FAIL" => RaiseAction::Fail,
+                        "ROLLBACK" => RaiseAction::Rollback,
+                        _ => return self.syntax(format!("unknown RAISE action: {word}")),
+                    };
+                    let message = if self.eat_punct(Punct::Comma) {
+                        Some(Box::new(self.parse_expr()?))
+                    } else {
+                        None
+                    };
+                    self.expect_punct(Punct::RParen)?;
+                    if action != RaiseAction::Ignore && message.is_none() {
+                        return self.syntax("RAISE() with an action requires a message");
+                    }
+                    return Ok(Expr::Raise { action, message });
+                }
                 if self.eat_punct(Punct::LParen) {
                     let distinct = self.eat_keyword(Keyword::Distinct);
                     let mut args = Vec::new();

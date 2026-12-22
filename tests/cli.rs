@@ -63,6 +63,31 @@ fn cli_runs_multiple_statements_from_an_argument() {
 }
 
 #[test]
+fn cli_keeps_earlier_statements_when_a_later_one_fails() {
+    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-partial-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("partial.db");
+    let _ = std::fs::remove_file(&db);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
+        .arg(&db)
+        .arg("CREATE TABLE t(a); INSERT INTO t VALUES (1); SELECT FROM;")
+        .output()
+        .expect("failed to run the CLI");
+    assert!(!output.status.success(), "the bad statement must fail");
+
+    // The statements before the failure still ran, like sqlite3_exec.
+    let check = Command::new("no rust/sqlite3")
+        .arg(&db)
+        .arg("SELECT * FROM t;")
+        .output()
+        .expect("failed to run the reference sqlite3");
+    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_runs_statements_from_stdin() {
     let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

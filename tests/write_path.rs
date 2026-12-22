@@ -595,6 +595,32 @@ fn views_are_created_and_dropped_by_our_engine() {
 }
 
 #[test]
+fn circular_view_through_subquery_is_rejected() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("circular_view");
+    let _ = fs::remove_file(&db);
+    sqlite3(&db, "PRAGMA user_version = 1;");
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    executor::execute(&mut pager, "CREATE TABLE t(a)").unwrap();
+    executor::execute(
+        &mut pager,
+        "CREATE VIEW v AS SELECT * FROM (SELECT * FROM v)",
+    )
+    .unwrap();
+    assert!(
+        executor::execute(&mut pager, "SELECT * FROM v").is_err(),
+        "a view that reaches itself through a subquery must not recurse forever"
+    );
+    drop(pager);
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
 fn drop_index_is_visible_to_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

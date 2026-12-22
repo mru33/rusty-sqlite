@@ -184,6 +184,7 @@ struct Journal {
 }
 
 /// Reads and writes pages of a database file.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Pager {
     file: File,
     path: Option<PathBuf>,
@@ -205,6 +206,12 @@ pub struct Pager {
     in_transaction: bool,
     /// Snapshots for `SAVEPOINT`, outermost first.
     savepoints: Vec<Savepoint>,
+    /// Whether triggers may fire recursively (`PRAGMA recursive_triggers`).
+    recursive_triggers: bool,
+    /// Names of the trigger programs currently executing, outermost first.
+    trigger_stack: Vec<String>,
+    /// Names of the views currently being expanded, outermost first.
+    view_stack: Vec<String>,
 }
 
 /// A `SAVEPOINT` snapshot of the uncommitted state.
@@ -271,6 +278,9 @@ impl Pager {
             started_writing: false,
             in_transaction: false,
             savepoints: Vec::new(),
+            recursive_triggers: false,
+            trigger_stack: Vec::new(),
+            view_stack: Vec::new(),
         })
     }
 
@@ -357,6 +367,9 @@ impl Pager {
             started_writing: false,
             in_transaction: false,
             savepoints: Vec::new(),
+            recursive_triggers: false,
+            trigger_stack: Vec::new(),
+            view_stack: Vec::new(),
         })
     }
 
@@ -550,6 +563,59 @@ impl Pager {
     #[must_use]
     pub fn is_writable(&self) -> bool {
         self.writable
+    }
+
+    /// Whether recursive trigger firing is enabled.
+    #[must_use]
+    pub fn recursive_triggers(&self) -> bool {
+        self.recursive_triggers
+    }
+
+    /// Sets `PRAGMA recursive_triggers`.
+    pub fn set_recursive_triggers(&mut self, enabled: bool) {
+        self.recursive_triggers = enabled;
+    }
+
+    /// Number of trigger programs currently executing.
+    #[must_use]
+    pub fn trigger_depth(&self) -> usize {
+        self.trigger_stack.len()
+    }
+
+    /// Whether a trigger is already on the execution stack.
+    #[must_use]
+    pub fn trigger_active(&self, name: &str) -> bool {
+        self.trigger_stack
+            .iter()
+            .any(|active| active.eq_ignore_ascii_case(name))
+    }
+
+    /// Marks a trigger program as executing.
+    pub fn push_trigger(&mut self, name: String) {
+        self.trigger_stack.push(name);
+    }
+
+    /// Marks the innermost trigger program as finished.
+    pub fn pop_trigger(&mut self) {
+        self.trigger_stack.pop();
+    }
+
+    /// Whether a view is already being expanded.
+    #[must_use]
+    pub fn view_active(&self, name: &str) -> bool {
+        self.view_stack
+            .iter()
+            .any(|active| active.eq_ignore_ascii_case(name))
+    }
+
+    /// Marks a view as being expanded.
+    pub fn push_view(&mut self, name: String) {
+        self.view_stack.push(name);
+    }
+
+    /// Marks the innermost view as finished.
+    pub fn pop_view(&mut self) {
+        self.view_stack.pop();
     }
 
     /// Opens an explicit transaction.

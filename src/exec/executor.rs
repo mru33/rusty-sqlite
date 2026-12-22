@@ -8,9 +8,10 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            AutoIndex, BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, CreateView,
-            Delete, DropIndex, DropTable, DropView, Expr, Insert, InsertSource, JoinKind, Literal,
-            Select, SelectItem, Statement, TableDef, TableRef, TableSource, Update, With,
+            AutoIndex, BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, CreateTrigger,
+            CreateView, Delete, DropIndex, DropTable, DropTrigger, DropView, Expr, Insert,
+            InsertSource, JoinKind, Literal, RaiseAction, Select, SelectItem, Statement, TableDef,
+            TableRef, TableSource, TriggerTiming, Update, With,
         },
         parser,
     },
@@ -28,6 +29,7 @@ use crate::{
 use super::eval::{self, RowContext, TableRow};
 use super::pragma;
 use super::sequence;
+use super::trigger::{self, Event as TriggerEvent, Outcome as TriggerOutcome, RowImage};
 
 /// The result of a query.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,36 +50,100 @@ pub fn execute(pager: &mut Pager, sql: &str) -> Result<QueryResult> {
 }
 
 /// Executes every statement in `sql`, in order, returning each result.
+///
+/// Statements are parsed and executed one at a time, so earlier statements
+/// take effect even when a later one fails to parse.
 pub fn execute_all(pager: &mut Pager, sql: &str) -> Result<Vec<QueryResult>> {
-    parser::parse_statements(sql)?
-        .iter()
-        .map(|statement| execute_parsed(pager, statement))
-        .collect()
+    let mut statements = parser::Statements::new(sql)?;
+    let mut results = Vec::new();
+    while let Some(statement) = statements.next_statement()? {
+        results.push(execute_parsed(pager, &statement)?);
+    }
+    Ok(results)
 }
+
+/// Name of the savepoint that isolates one statement inside a transaction.
+const STATEMENT_SAVEPOINT: &str = "__rusty_statement__";
 
 fn execute_parsed(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
     if is_transaction_control(statement) {
         return execute_statement(pager, statement);
     }
-
-    let implicit = pager.is_writable() && !pager.in_transaction();
-    if implicit {
-        pager.begin()?;
+    if !pager.is_writable() {
+        return execute_statement(pager, statement);
     }
+
+    if !pager.in_transaction() {
+        pager.begin()?;
+        return match execute_statement(pager, statement) {
+            Ok(result) => {
+                pager.commit_transaction()?;
+                Ok(result)
+            }
+            Err(err) => {
+                // FAIL keeps the changes the statement already made.
+                if matches!(raise_action(&err), Some(RaiseAction::Fail)) {
+                    pager.commit_transaction()?;
+                } else {
+                    let _ = pager.rollback();
+                }
+                Err(err)
+            }
+        };
+    }
+
+    // Inside an explicit transaction, isolate the statement so ABORT can
+    // undo just its changes.
+    if !may_write(statement) {
+        return execute_statement(pager, statement);
+    }
+    pager.savepoint(STATEMENT_SAVEPOINT)?;
     match execute_statement(pager, statement) {
         Ok(result) => {
-            if implicit {
-                pager.commit_transaction()?;
-            }
+            pager.release(STATEMENT_SAVEPOINT)?;
             Ok(result)
         }
         Err(err) => {
-            if implicit {
-                let _ = pager.rollback();
+            match raise_action(&err) {
+                Some(RaiseAction::Fail) => {
+                    pager.release(STATEMENT_SAVEPOINT)?;
+                }
+                Some(RaiseAction::Rollback) => {
+                    let _ = pager.rollback();
+                }
+                _ => {
+                    let _ = pager.rollback_to(STATEMENT_SAVEPOINT);
+                    let _ = pager.release(STATEMENT_SAVEPOINT);
+                }
             }
             Err(err)
         }
     }
+}
+
+fn raise_action(err: &Error) -> Option<RaiseAction> {
+    match err {
+        Error::Raise { action, .. } => Some(*action),
+        _ => None,
+    }
+}
+
+fn may_write(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::CreateTable(_)
+            | Statement::CreateIndex(_)
+            | Statement::CreateView(_)
+            | Statement::CreateTrigger(_)
+            | Statement::DropTable(_)
+            | Statement::DropIndex(_)
+            | Statement::DropView(_)
+            | Statement::DropTrigger(_)
+            | Statement::Pragma(_)
+    )
 }
 
 fn is_transaction_control(statement: &Statement) -> bool {
@@ -93,7 +159,7 @@ fn is_transaction_control(statement: &Statement) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-fn execute_statement(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
+pub(super) fn execute_statement(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
     match statement {
         Statement::Select(select) => execute_select(pager, select),
         Statement::Compound(compound) => execute_compound(pager, compound),
@@ -141,6 +207,20 @@ fn execute_statement(pager: &mut Pager, statement: &Statement) -> Result<QueryRe
         }
         Statement::DropView(drop_view) => {
             execute_drop_view(pager, drop_view)?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        Statement::CreateTrigger(create) => {
+            execute_create_trigger(pager, create)?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        Statement::DropTrigger(drop_trigger) => {
+            execute_drop_trigger(pager, drop_trigger)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -257,8 +337,7 @@ fn row_scope<'a>(tables: &'a [SourceTable], row: &'a SourceRow) -> Vec<TableRow<
 #[allow(clippy::too_many_lines)]
 fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
     let mut select = select.clone();
-    let mut view_stack = Vec::new();
-    normalize_select(pager, &mut select, &mut view_stack)?;
+    normalize_select(pager, &mut select)?;
     resolve_select_subqueries(&mut select, pager)?;
     let select = &select;
 
@@ -421,7 +500,7 @@ fn resolve_select_subqueries(select: &mut Select, pager: &mut Pager) -> Result<(
 /// subqueries are not supported: they fail when their outer columns are
 /// resolved against the subquery alone.
 #[allow(clippy::too_many_lines)]
-fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
+pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
     Ok(match expr {
         Expr::Subquery(select) => {
             let result = execute_select(pager, select)?;
@@ -554,6 +633,13 @@ fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
                 .map(|expr| resolve_subqueries(expr, pager).map(Box::new))
                 .transpose()?,
         },
+        Expr::Raise { action, message } => Expr::Raise {
+            action: *action,
+            message: message
+                .as_ref()
+                .map(|message| resolve_subqueries(message, pager).map(Box::new))
+                .transpose()?,
+        },
     })
 }
 
@@ -669,6 +755,13 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
             subquery: subquery.clone(),
             not: *not,
         },
+        Expr::Raise { action, message } => Expr::Raise {
+            action: *action,
+            message: message
+                .as_ref()
+                .map(|message| resolve_aliases(message, select).map(Box::new))
+                .transpose()?,
+        },
         Expr::Column { table: Some(_), .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. }
@@ -678,8 +771,7 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
 
 fn execute_compound(pager: &mut Pager, compound: &Compound) -> Result<QueryResult> {
     let mut compound = compound.clone();
-    let mut view_stack = Vec::new();
-    normalize_compound(pager, &mut compound, &mut view_stack)?;
+    normalize_compound(pager, &mut compound)?;
     let compound = &compound;
 
     let mut result = execute_select(pager, &compound.parts[0])?;
@@ -1228,6 +1320,9 @@ fn only_references(expr: &Expr, table: &str) -> bool {
                     .as_deref()
                     .is_none_or(|escape| only_references(escape, table))
         }
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_none_or(|message| only_references(message, table)),
         Expr::Column { table: None, .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. }
@@ -1246,17 +1341,13 @@ fn combine_conjuncts(conjuncts: &[&Expr]) -> Option<Expr> {
 }
 
 /// Expands CTEs and views in a query before it runs.
-fn normalize_select(pager: &mut Pager, select: &mut Select, stack: &mut Vec<String>) -> Result<()> {
+fn normalize_select(pager: &mut Pager, select: &mut Select) -> Result<()> {
     let mut resolver = CteResolver::default();
     resolver.resolve_select(select)?;
-    resolve_views(pager, select, stack)
+    resolve_views(pager, select)
 }
 
-fn normalize_compound(
-    pager: &mut Pager,
-    compound: &mut Compound,
-    stack: &mut Vec<String>,
-) -> Result<()> {
+fn normalize_compound(pager: &mut Pager, compound: &mut Compound) -> Result<()> {
     let mut resolver = CteResolver::default();
     let pushed = match compound.with.take() {
         Some(with) => {
@@ -1268,11 +1359,20 @@ fn normalize_compound(
     for part in &mut compound.parts {
         resolver.resolve_select(part)?;
     }
+    for term in &mut compound.order_by {
+        resolver.resolve_expr(&mut term.expr)?;
+    }
+    if let Some(limit) = &mut compound.limit {
+        resolver.resolve_expr(limit)?;
+    }
+    if let Some(offset) = &mut compound.offset {
+        resolver.resolve_expr(offset)?;
+    }
     if pushed {
         resolver.pop();
     }
     for part in &mut compound.parts {
-        resolve_views(pager, part, stack)?;
+        resolve_views(pager, part)?;
     }
     Ok(())
 }
@@ -1354,6 +1454,12 @@ impl CteResolver {
         }
         for term in &mut select.order_by {
             self.resolve_expr(&mut term.expr)?;
+        }
+        if let Some(limit) = &mut select.limit {
+            self.resolve_expr(limit)?;
+        }
+        if let Some(offset) = &mut select.offset {
+            self.resolve_expr(offset)?;
         }
         if pushed {
             self.pop();
@@ -1498,6 +1604,11 @@ impl CteResolver {
                     self.resolve_expr(escape)?;
                 }
             }
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.resolve_expr(message)?;
+                }
+            }
             Expr::Literal(_) | Expr::Column { .. } => {}
         }
         Ok(())
@@ -1505,7 +1616,7 @@ impl CteResolver {
 }
 
 /// Replaces views in the FROM clause with their definitions.
-fn resolve_views(pager: &mut Pager, select: &mut Select, stack: &mut Vec<String>) -> Result<()> {
+fn resolve_views(pager: &mut Pager, select: &mut Select) -> Result<()> {
     for table_ref in &mut select.from {
         let TableSource::Table(name) = &table_ref.source else {
             continue;
@@ -1518,10 +1629,7 @@ fn resolve_views(pager: &mut Pager, select: &mut Select, stack: &mut Vec<String>
         else {
             continue;
         };
-        if stack
-            .iter()
-            .any(|view| view.eq_ignore_ascii_case(&entry.name))
-        {
+        if pager.view_active(&entry.name) {
             return Err(Error::Message(format!(
                 "view {} is circularly defined",
                 entry.name
@@ -1533,9 +1641,10 @@ fn resolve_views(pager: &mut Pager, select: &mut Select, stack: &mut Vec<String>
         let view = parser::parse_view_def(sql)?;
 
         let mut body = *view.select;
-        stack.push(entry.name.clone());
-        normalize_select(pager, &mut body, stack)?;
-        stack.pop();
+        pager.push_view(entry.name.clone());
+        let result = normalize_select(pager, &mut body);
+        pager.pop_view();
+        result?;
 
         if table_ref.alias.is_none() {
             table_ref.alias = Some(view.name.clone());
@@ -2109,6 +2218,7 @@ fn contains_aggregate(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => {
             contains_aggregate(expr) || list.iter().any(contains_aggregate)
         }
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(contains_aggregate),
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::Literal(_) | Expr::Column { .. } => false,
     }
 }
@@ -2325,6 +2435,13 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
             expr: Box::new(substitute_aggregates(expr, rows, source)?),
             subquery: subquery.clone(),
             not: *not,
+        },
+        Expr::Raise { action, message } => Expr::Raise {
+            action: *action,
+            message: message
+                .as_ref()
+                .map(|message| substitute_aggregates(message, rows, source).map(Box::new))
+                .transpose()?,
         },
     })
 }
@@ -2890,6 +3007,9 @@ fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
 }
 
 fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
+    if is_view(pager, &delete.table)? {
+        return execute_delete_view(pager, delete);
+    }
     let (root, def) = load_table_for_write(pager, &delete.table)?;
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
     let filter = match &delete.filter {
@@ -2922,14 +3042,51 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
     }
 
     let indexes = load_indexes(pager, &delete.table, &def)?;
+    let event = TriggerEvent::Delete;
+    let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
+    let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
     for (rowid, values) in doomed {
+        let old_image = RowImage {
+            columns: columns.clone(),
+            values: values.clone(),
+            rowid: Some(rowid),
+        };
+        if before
+            && matches!(
+                trigger::fire(
+                    pager,
+                    &delete.table,
+                    TriggerTiming::Before,
+                    &event,
+                    Some(&old_image),
+                    None,
+                )?,
+                TriggerOutcome::Ignore
+            )
+        {
+            continue;
+        }
         delete_index_entries(pager, &indexes, &values, rowid)?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
+        if after {
+            trigger::fire(
+                pager,
+                &delete.table,
+                TriggerTiming::After,
+                &event,
+                Some(&old_image),
+                None,
+            )?;
+        }
     }
     finish(pager)
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
+    if is_view(pager, &update.table)? {
+        return execute_update_view(pager, update);
+    }
     let (root, def) = load_table_for_write(pager, &update.table)?;
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
@@ -2938,9 +3095,18 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
         None => None,
     };
 
-    let mut changes = Vec::new();
     let collations = column_collations(&def)?;
     let affinities = column_affinities(&def);
+    let indexes = load_indexes(pager, &update.table, &def)?;
+    let assigned: Vec<String> = update
+        .assignments
+        .iter()
+        .map(|(column, _)| column.clone())
+        .collect();
+    let event = TriggerEvent::Update(&assigned);
+    let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
+    let after = trigger::has(pager, &update.table, TriggerTiming::After, &event)?;
+
     for (rowid, values) in rows {
         let scope = [TableRow {
             name: &update.table,
@@ -2986,23 +3152,150 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
             // The alias column is stored as NULL; its value is the rowid.
             new_values[index] = Value::Null;
         }
-        changes.push((rowid, values, new_rowid, new_values));
-    }
+        let resolved = image_values(&new_values, alias_index, new_rowid);
+        let old_image = RowImage {
+            columns: columns.clone(),
+            values: values.clone(),
+            rowid: Some(rowid),
+        };
+        let new_image = RowImage {
+            columns: columns.clone(),
+            values: resolved.clone(),
+            rowid: Some(new_rowid),
+        };
 
-    let indexes = load_indexes(pager, &update.table, &def)?;
-    for (old_rowid, old_values, new_rowid, new_values) in changes {
-        if new_rowid != old_rowid {
+        if before
+            && matches!(
+                trigger::fire(
+                    pager,
+                    &update.table,
+                    TriggerTiming::Before,
+                    &event,
+                    Some(&old_image),
+                    Some(&new_image),
+                )?,
+                TriggerOutcome::Ignore
+            )
+        {
+            continue;
+        }
+
+        if new_rowid != rowid {
             check_rowid_conflict(pager, root, new_rowid, &update.table, alias_index, &def)?;
         }
-        delete_index_entries(pager, &indexes, &old_values, old_rowid)?;
-        let mut resolved = new_values.clone();
-        if let Some(index) = alias_index {
-            resolved[index] = Value::Integer(new_rowid);
-        }
+        delete_index_entries(pager, &indexes, &values, rowid)?;
         check_index_conflicts(pager, &indexes, &resolved, &update.table, &def)?;
         insert_index_entries(pager, &indexes, &resolved, new_rowid)?;
-        BtreeWriter::table(pager, root).delete_row(old_rowid)?;
+        BtreeWriter::table(pager, root).delete_row(rowid)?;
         BtreeWriter::table(pager, root).insert_row(new_rowid, &record::encode(&new_values))?;
+
+        if after {
+            trigger::fire(
+                pager,
+                &update.table,
+                TriggerTiming::After,
+                &event,
+                Some(&old_image),
+                Some(&new_image),
+            )?;
+        }
+    }
+    finish(pager)
+}
+
+fn execute_delete_view(pager: &mut Pager, delete: &Delete) -> Result<()> {
+    let event = TriggerEvent::Delete;
+    if !trigger::has(pager, &delete.table, TriggerTiming::InsteadOf, &event)? {
+        return Err(cannot_modify_view(&delete.table));
+    }
+    let columns = view_columns(pager, &delete.table)?;
+    let rows = execute_select(
+        pager,
+        &view_select(&delete.table, delete.filter.as_ref(), false),
+    )?
+    .rows;
+    for row in rows {
+        let old_image = RowImage {
+            columns: columns.clone(),
+            values: row,
+            rowid: None,
+        };
+        trigger::fire(
+            pager,
+            &delete.table,
+            TriggerTiming::InsteadOf,
+            &event,
+            Some(&old_image),
+            None,
+        )?;
+    }
+    finish(pager)
+}
+
+fn execute_update_view(pager: &mut Pager, update: &Update) -> Result<()> {
+    let assigned: Vec<String> = update
+        .assignments
+        .iter()
+        .map(|(column, _)| column.clone())
+        .collect();
+    let event = TriggerEvent::Update(&assigned);
+    if !trigger::has(pager, &update.table, TriggerTiming::InsteadOf, &event)? {
+        return Err(cannot_modify_view(&update.table));
+    }
+    let columns = view_columns(pager, &update.table)?;
+    for (column, _) in &update.assignments {
+        if !columns
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(column))
+        {
+            return Err(Error::NoSuchColumn(column.clone()));
+        }
+    }
+    let collations = vec![Collation::Binary; columns.len()];
+    let affinities = vec![Affinity::Blob; columns.len()];
+    let rows = execute_select(
+        pager,
+        &view_select(&update.table, update.filter.as_ref(), false),
+    )?
+    .rows;
+    for row in rows {
+        let old_image = RowImage {
+            columns: columns.clone(),
+            values: row.clone(),
+            rowid: None,
+        };
+        let mut new_values = row.clone();
+        {
+            let scope = [TableRow {
+                name: &update.table,
+                columns: &columns,
+                values: &row,
+                collations: &collations,
+                affinities: &affinities,
+                rowid: None,
+            }];
+            let context = RowContext { tables: &scope };
+            for (column, expr) in &update.assignments {
+                let index = columns
+                    .iter()
+                    .position(|candidate| candidate.eq_ignore_ascii_case(column))
+                    .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
+                new_values[index] = eval::eval(expr, &context)?;
+            }
+        }
+        let new_image = RowImage {
+            columns: columns.clone(),
+            values: new_values,
+            rowid: None,
+        };
+        trigger::fire(
+            pager,
+            &update.table,
+            TriggerTiming::InsteadOf,
+            &event,
+            Some(&old_image),
+            Some(&new_image),
+        )?;
     }
     finish(pager)
 }
@@ -3027,17 +3320,18 @@ fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
         )));
     }
     let entries = schema::load(pager)?;
-    if entries
+    if let Some(existing) = entries
         .iter()
-        .any(|entry| entry.name.eq_ignore_ascii_case(&create.name))
+        .find(|entry| entry.name.eq_ignore_ascii_case(&create.name))
     {
         if create.if_not_exists {
             return Ok(());
         }
-        return Err(Error::Constraint(format!(
-            "table {} already exists",
-            create.name
-        )));
+        return Err(Error::Constraint(match existing.kind.as_str() {
+            "view" => format!("view {} already exists", create.name),
+            "index" => format!("there is already an index named {}", create.name),
+            _ => format!("table {} already exists", create.name),
+        }));
     }
 
     let root = btree_write::create_empty_tree(pager, btree_write::TreeKind::Table)?;
@@ -3236,6 +3530,101 @@ fn execute_create_view(pager: &mut Pager, create: &CreateView) -> Result<()> {
     finish(pager)
 }
 
+fn execute_create_trigger(pager: &mut Pager, create: &CreateTrigger) -> Result<()> {
+    if create.name.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err(Error::Constraint(format!(
+            "object name reserved for internal use: {}",
+            create.name
+        )));
+    }
+    let entries = schema::load(pager)?;
+    if entries
+        .iter()
+        .any(|entry| entry.kind == "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
+    {
+        if create.if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::Message(format!(
+            "trigger {} already exists",
+            create.name
+        )));
+    }
+    let Some(target) = entries.iter().find(|entry| {
+        matches!(entry.kind.as_str(), "table" | "view")
+            && entry.name.eq_ignore_ascii_case(&create.table)
+    }) else {
+        return Err(Error::TableNotFound(create.table.clone()));
+    };
+    match create.timing {
+        TriggerTiming::InsteadOf if target.kind == "table" => {
+            return Err(Error::Message(format!(
+                "cannot create INSTEAD OF trigger on table: {}",
+                create.table
+            )));
+        }
+        TriggerTiming::Before | TriggerTiming::After if target.kind == "view" => {
+            return Err(Error::Message(format!(
+                "cannot create {} trigger on view: {}",
+                create.timing.name(),
+                create.table
+            )));
+        }
+        _ => {}
+    }
+
+    let schema_rowid = max_rowid(pager, 1)?
+        .checked_add(1)
+        .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
+    let payload = record::encode(&[
+        Value::Text("trigger".to_owned()),
+        Value::Text(create.name.clone()),
+        Value::Text(create.table.clone()),
+        Value::Integer(0),
+        Value::Text(create.sql.clone()),
+    ]);
+    BtreeWriter::table(pager, 1).insert_row(schema_rowid, &payload)?;
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
+fn execute_drop_trigger(pager: &mut Pager, drop_trigger: &DropTrigger) -> Result<()> {
+    let entries = schema::load(pager)?;
+    if !entries
+        .iter()
+        .any(|entry| entry.kind == "trigger" && entry.name.eq_ignore_ascii_case(&drop_trigger.name))
+    {
+        return if drop_trigger.if_exists {
+            Ok(())
+        } else {
+            Err(Error::Message(format!(
+                "no such trigger: {}",
+                drop_trigger.name
+            )))
+        };
+    }
+
+    let schema_rows = table::scan(pager, 1)?;
+    let mut kept = Vec::with_capacity(schema_rows.len());
+    for (rowid, values) in schema_rows {
+        let kind = schema_text(&values, 0)?;
+        let name = schema_text(&values, 1)?;
+        if kind == "trigger" && name.eq_ignore_ascii_case(&drop_trigger.name) {
+            continue;
+        }
+        kept.push((rowid, values));
+    }
+
+    free::free_children(pager, 1)?;
+    let mut writer = BtreeWriter::table(pager, 1);
+    writer.reset()?;
+    for (rowid, values) in kept {
+        writer.insert_row(rowid, &record::encode(&values))?;
+    }
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
 fn execute_drop_index(pager: &mut Pager, drop_index: &DropIndex) -> Result<()> {
     let entries = schema::load(pager)?;
     let Some(target) = entries
@@ -3289,7 +3678,58 @@ fn schema_text(values: &[Value], index: usize) -> Result<String> {
     }
 }
 
+/// Column values with the rowid alias resolved to `rowid`.
+fn image_values(values: &[Value], alias_index: Option<usize>, rowid: i64) -> Vec<Value> {
+    let mut resolved = values.to_vec();
+    if let Some(index) = alias_index
+        && let Some(slot) = resolved.get_mut(index)
+    {
+        *slot = Value::Integer(rowid);
+    }
+    resolved
+}
+
+fn is_view(pager: &mut Pager, name: &str) -> Result<bool> {
+    Ok(schema::load(pager)?
+        .iter()
+        .any(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(name)))
+}
+
+fn cannot_modify_view(name: &str) -> Error {
+    Error::Message(format!("cannot modify {name} because it is a view"))
+}
+
+/// A query over a view, optionally filtered and with no rows.
+fn view_select(view: &str, filter: Option<&Expr>, no_rows: bool) -> Select {
+    Select {
+        with: None,
+        distinct: false,
+        items: vec![SelectItem::Wildcard],
+        from: vec![TableRef {
+            source: TableSource::Table(view.to_owned()),
+            alias: None,
+            join: JoinKind::Plain,
+            on: None,
+            column_aliases: Vec::new(),
+        }],
+        filter: filter.cloned(),
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: no_rows.then_some(Expr::Literal(Literal::Integer(0))),
+        offset: None,
+    }
+}
+
+fn view_columns(pager: &mut Pager, view: &str) -> Result<Vec<String>> {
+    Ok(execute_select(pager, &view_select(view, None, true))?.columns)
+}
+
+#[allow(clippy::too_many_lines)]
 fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
+    if is_view(pager, &insert.table)? {
+        return execute_insert_view(pager, insert);
+    }
     let (root, def) = load_table_for_write(pager, &insert.table)?;
 
     let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
@@ -3310,9 +3750,147 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
     };
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let affinities = column_affinities(&def);
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
 
     let mut allocator = RowidAllocator::new(pager, root, &def, &insert.table)?;
     let indexes = load_indexes(pager, &insert.table, &def)?;
+
+    let input_rows: Vec<Vec<Value>> = match &insert.source {
+        InsertSource::Values(rows) => {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut values = Vec::with_capacity(row.len());
+                for expr in row {
+                    let expr = resolve_subqueries(expr, pager)?;
+                    values.push(eval_constant(&expr)?);
+                }
+                out.push(values);
+            }
+            out
+        }
+        InsertSource::Select(select) => execute_select(pager, select)?.rows,
+        InsertSource::DefaultValues => vec![Vec::new()],
+    };
+
+    let event = TriggerEvent::Insert;
+    let before = trigger::has(pager, &insert.table, TriggerTiming::Before, &event)?;
+    let after = trigger::has(pager, &insert.table, TriggerTiming::After, &event)?;
+
+    for row in &input_rows {
+        if row.len() != target_indices.len() {
+            return Err(Error::Constraint(format!(
+                "{} values for {} columns",
+                row.len(),
+                target_indices.len()
+            )));
+        }
+
+        let mut values = default_values(&def)?;
+        let mut explicit_rowid = None;
+        for (value, &index) in row.iter().zip(&target_indices) {
+            if Some(index) == alias_index {
+                match value.apply_affinity(Affinity::Integer) {
+                    Value::Null => {}
+                    Value::Integer(rowid) => explicit_rowid = Some(rowid),
+                    _ => return Err(Error::Message("datatype mismatch".to_owned())),
+                }
+                // The rowid alias is stored as NULL in the record.
+            } else {
+                values[index] = value.clone();
+            }
+        }
+
+        for (index, value) in values.iter_mut().enumerate() {
+            if Some(index) != alias_index {
+                *value = value.apply_affinity(affinities[index]);
+            }
+        }
+
+        // A BEFORE trigger sees -1 when the rowid is not known yet.
+        let provisional = explicit_rowid.unwrap_or(-1);
+        if before {
+            let new_image = RowImage {
+                columns: columns.clone(),
+                values: image_values(&values, alias_index, provisional),
+                rowid: Some(provisional),
+            };
+            if matches!(
+                trigger::fire(
+                    pager,
+                    &insert.table,
+                    TriggerTiming::Before,
+                    &event,
+                    None,
+                    Some(&new_image),
+                )?,
+                TriggerOutcome::Ignore
+            ) {
+                continue;
+            }
+            // Trigger programs may have inserted rows of their own.
+            allocator.refresh(pager, root, &def, &insert.table)?;
+        }
+
+        let rowid = if let Some(rowid) = explicit_rowid {
+            allocator.explicit(rowid);
+            rowid
+        } else {
+            allocator.allocate()?
+        };
+        let resolved = image_values(&values, alias_index, rowid);
+        check_constraints(&insert.table, &def, &values, rowid)?;
+        check_rowid_conflict(pager, root, rowid, &insert.table, alias_index, &def)?;
+        check_index_conflicts(pager, &indexes, &resolved, &insert.table, &def)?;
+
+        BtreeWriter::table(pager, root).insert_row(rowid, &record::encode(&values))?;
+        insert_index_entries(pager, &indexes, &resolved, rowid)?;
+
+        if after {
+            let new_image = RowImage {
+                columns: columns.clone(),
+                values: resolved,
+                rowid: Some(rowid),
+            };
+            trigger::fire(
+                pager,
+                &insert.table,
+                TriggerTiming::After,
+                &event,
+                None,
+                Some(&new_image),
+            )?;
+        }
+    }
+    allocator.finish(pager)?;
+    finish(pager)
+}
+
+fn execute_insert_view(pager: &mut Pager, insert: &Insert) -> Result<()> {
+    let event = TriggerEvent::Insert;
+    if !trigger::has(pager, &insert.table, TriggerTiming::InsteadOf, &event)? {
+        return Err(cannot_modify_view(&insert.table));
+    }
+    let columns = view_columns(pager, &insert.table)?;
+    let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
+        Vec::new()
+    } else if insert.columns.is_empty() {
+        (0..columns.len()).collect()
+    } else {
+        insert
+            .columns
+            .iter()
+            .map(|name| {
+                columns
+                    .iter()
+                    .position(|column| column.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| Error::NoSuchColumn(name.clone()))
+            })
+            .collect::<Result<_>>()?
+    };
 
     let input_rows: Vec<Vec<Value>> = match &insert.source {
         InsertSource::Values(rows) => {
@@ -3339,47 +3917,24 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
                 target_indices.len()
             )));
         }
-
-        let mut values = default_values(&def)?;
-        let mut explicit_rowid = None;
+        let mut values = vec![Value::Null; columns.len()];
         for (value, &index) in row.iter().zip(&target_indices) {
-            if Some(index) == alias_index {
-                match value.apply_affinity(Affinity::Integer) {
-                    Value::Null => {}
-                    Value::Integer(rowid) => explicit_rowid = Some(rowid),
-                    _ => return Err(Error::Message("datatype mismatch".to_owned())),
-                }
-                // The rowid alias is stored as NULL in the record.
-            } else {
-                values[index] = value.clone();
-            }
+            values[index] = value.clone();
         }
-
-        let rowid = if let Some(rowid) = explicit_rowid {
-            allocator.explicit(rowid);
-            rowid
-        } else {
-            allocator.allocate()?
+        let new_image = RowImage {
+            columns: columns.clone(),
+            values,
+            rowid: None,
         };
-
-        for (index, value) in values.iter_mut().enumerate() {
-            if Some(index) != alias_index {
-                *value = value.apply_affinity(affinities[index]);
-            }
-        }
-        check_constraints(&insert.table, &def, &values, rowid)?;
-
-        let mut resolved = values.clone();
-        if let Some(index) = alias_index {
-            resolved[index] = Value::Integer(rowid);
-        }
-        check_rowid_conflict(pager, root, rowid, &insert.table, alias_index, &def)?;
-        check_index_conflicts(pager, &indexes, &resolved, &insert.table, &def)?;
-
-        BtreeWriter::table(pager, root).insert_row(rowid, &record::encode(&values))?;
-        insert_index_entries(pager, &indexes, &resolved, rowid)?;
+        trigger::fire(
+            pager,
+            &insert.table,
+            TriggerTiming::InsteadOf,
+            &event,
+            None,
+            Some(&new_image),
+        )?;
     }
-    allocator.finish(pager)?;
     finish(pager)
 }
 
@@ -3409,6 +3964,19 @@ impl RowidAllocator {
                 sequence: None,
             })
         }
+    }
+
+    /// Re-reads the high-water marks after a trigger program may have
+    /// inserted rows.
+    fn refresh(
+        &mut self,
+        pager: &mut Pager,
+        root: u32,
+        def: &TableDef,
+        table_name: &str,
+    ) -> Result<()> {
+        *self = Self::new(pager, root, def, table_name)?;
+        Ok(())
     }
 
     /// Accounts for an explicit rowid.

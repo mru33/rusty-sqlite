@@ -178,6 +178,16 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
             eval(expr, context)?
         }
         Expr::Cast { expr, type_name } => cast_value(&eval(expr, context)?, type_name),
+        Expr::Raise { action, message } => {
+            let message = match message {
+                Some(message) => eval(message, context)?.to_cli_string(),
+                None => String::new(),
+            };
+            return Err(Error::Raise {
+                action: *action,
+                message,
+            });
+        }
         Expr::Case {
             base,
             whens,

@@ -176,6 +176,39 @@ pub enum Expr {
         /// Optional `ELSE` result.
         else_expr: Option<Box<Expr>>,
     },
+    /// `RAISE(action[, message])`, only inside a trigger program.
+    Raise {
+        /// What the raise does.
+        action: RaiseAction,
+        /// Optional message expression.
+        message: Option<Box<Expr>>,
+    },
+}
+
+/// The action of a `RAISE(...)` expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaiseAction {
+    /// Stop the trigger program; a `BEFORE` row change is skipped.
+    Ignore,
+    /// Abort the statement and roll back its changes.
+    Abort,
+    /// Abort the statement but keep its changes.
+    Fail,
+    /// Roll back the whole transaction.
+    Rollback,
+}
+
+impl RaiseAction {
+    /// SQL text of the action.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ignore => "IGNORE",
+            Self::Abort => "ABORT",
+            Self::Fail => "FAIL",
+            Self::Rollback => "ROLLBACK",
+        }
+    }
 }
 
 impl fmt::Display for Expr {
@@ -270,6 +303,13 @@ impl fmt::Display for Expr {
                     write!(f, " ELSE {else_expr}")?;
                 }
                 write!(f, " END")
+            }
+            Self::Raise { action, message } => {
+                write!(f, "RAISE({}", action.name())?;
+                if let Some(message) = message {
+                    write!(f, ", {message}")?;
+                }
+                write!(f, ")")
             }
         }
     }
@@ -639,6 +679,82 @@ pub struct DropView {
     pub if_exists: bool,
 }
 
+/// When a trigger fires relative to the row change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+    /// `BEFORE` (the default).
+    Before,
+    /// `AFTER`.
+    After,
+    /// `INSTEAD OF`, only on views.
+    InsteadOf,
+}
+
+impl TriggerTiming {
+    /// SQL text of the timing.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Before => "BEFORE",
+            Self::After => "AFTER",
+            Self::InsteadOf => "INSTEAD OF",
+        }
+    }
+}
+
+/// The row change a trigger reacts to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerEvent {
+    /// `INSERT`.
+    Insert,
+    /// `DELETE`.
+    Delete,
+    /// `UPDATE`, optionally restricted to some columns (`UPDATE OF`).
+    Update(Vec<String>),
+}
+
+impl TriggerEvent {
+    /// SQL text of the event.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Insert => "INSERT",
+            Self::Delete => "DELETE",
+            Self::Update(_) => "UPDATE",
+        }
+    }
+}
+
+/// A CREATE TRIGGER statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTrigger {
+    /// Trigger name.
+    pub name: String,
+    /// Table or view the trigger is attached to.
+    pub table: String,
+    /// When it fires.
+    pub timing: TriggerTiming,
+    /// What it reacts to.
+    pub event: TriggerEvent,
+    /// Optional `WHEN` condition.
+    pub when: Option<Expr>,
+    /// The statements between `BEGIN` and `END`.
+    pub body: Vec<Statement>,
+    /// The original statement text, stored in `sqlite_schema`.
+    pub sql: String,
+    /// Whether `IF NOT EXISTS` was given.
+    pub if_not_exists: bool,
+}
+
+/// A DROP TRIGGER statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropTrigger {
+    /// Trigger name.
+    pub name: String,
+    /// Whether `IF EXISTS` was given.
+    pub if_exists: bool,
+}
+
 /// A parsed statement.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
@@ -661,6 +777,10 @@ pub enum Statement {
     CreateView(CreateView),
     /// A DROP VIEW statement.
     DropView(DropView),
+    /// A CREATE TRIGGER statement.
+    CreateTrigger(CreateTrigger),
+    /// A DROP TRIGGER statement.
+    DropTrigger(DropTrigger),
     /// An UPDATE statement.
     Update(Update),
     /// A DELETE statement.

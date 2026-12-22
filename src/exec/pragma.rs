@@ -89,6 +89,7 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             Some(_) => empty(),
         }),
         "foreign_keys" => foreign_keys(pragma),
+        "recursive_triggers" => Ok(recursive_triggers(pager, pragma)),
         "cache_size" => Ok(match &pragma.value {
             None => {
                 let size = pager.header().default_cache_size;
@@ -155,6 +156,22 @@ fn journal_mode(pragma: &Pragma) -> Result<QueryResult> {
         }
     };
     Ok(result(&["journal_mode"], vec![vec![Value::Text(mode)]]))
+}
+
+fn recursive_triggers(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
+    if let Some(value) = &pragma.value {
+        let enabled = matches!(
+            value.text().to_ascii_lowercase().as_str(),
+            "on" | "1" | "true" | "yes"
+        );
+        pager.set_recursive_triggers(enabled);
+        empty()
+    } else {
+        result(
+            &["recursive_triggers"],
+            vec![vec![Value::Integer(i64::from(pager.recursive_triggers()))]],
+        )
+    }
 }
 
 fn foreign_keys(pragma: &Pragma) -> Result<QueryResult> {

@@ -79,6 +79,8 @@ fn setup_select() -> PathBuf {
                                (1, 1, 1, 1, 1);\
          CREATE TABLE cmp(x INTEGER, y TEXT);\
          INSERT INTO cmp VALUES ('1', 1);\
+         CREATE TABLE c(n);\
+         INSERT INTO c VALUES (3);\
          CREATE TABLE d(x);\
          INSERT INTO d VALUES (1), (1.0), ('1'), (NULL), (2), (2.0), (2), (NULL), ('a'), ('A'), (0), (0.0);\
          CREATE VIEW v_t AS SELECT a, b FROM t;\
@@ -324,6 +326,8 @@ const QUERIES: &[&str] = &[
     "WITH x AS (SELECT * FROM x) SELECT 1",
     "SELECT * FROM (WITH c AS (SELECT 1) SELECT * FROM c) AS q",
     "SELECT (WITH c AS (SELECT 2) SELECT * FROM c)",
+    "WITH c AS (SELECT 1 AS n) SELECT a FROM t ORDER BY a LIMIT (SELECT n FROM c)",
+    "WITH c AS (SELECT 1 AS n) SELECT a FROM t ORDER BY a LIMIT 2 OFFSET (SELECT n FROM c)",
 ];
 
 #[test]
