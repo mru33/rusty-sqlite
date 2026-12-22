@@ -765,8 +765,15 @@ fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
     Ok(result(columns, rows))
 }
 
-fn integrity_check(pager: &mut Pager, _pragma: &Pragma, column: &str) -> Result<QueryResult> {
+fn integrity_check(pager: &mut Pager, pragma: &Pragma, column: &str) -> Result<QueryResult> {
     let mut problems = Vec::new();
+    let limit = pragma
+        .value
+        .as_ref()
+        .and_then(|value| value.integer().ok())
+        .and_then(|limit| usize::try_from(limit).ok())
+        .filter(|limit| *limit > 0)
+        .unwrap_or(100);
 
     // With a WAL the main file may be frozen at the last checkpoint, so
     // its length says nothing about the logical database size.
@@ -802,6 +809,7 @@ fn integrity_check(pager: &mut Pager, _pragma: &Pragma, column: &str) -> Result<
         problems.push(err.to_string());
     }
 
+    problems.truncate(limit);
     if problems.is_empty() {
         Ok(result(&[column], vec![vec![Value::Text("ok".to_owned())]]))
     } else {
