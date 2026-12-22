@@ -1911,11 +1911,18 @@ impl<'a> Parser<'a> {
                                 matches!(token, TokenKind::Keyword(Keyword::Autoincrement))
                             })
                             .unwrap_or(0);
-                        if segment[index + position + 1..]
-                            .iter()
-                            .any(|token| matches!(token, TokenKind::Keyword(Keyword::Desc)))
-                        {
-                            return self.syntax("near \"DESC\": syntax error");
+                        let invalid =
+                            segment[index + position + 1..]
+                                .iter()
+                                .any(|token| match token {
+                                    TokenKind::Keyword(
+                                        Keyword::Asc | Keyword::Desc | Keyword::On,
+                                    ) => true,
+                                    TokenKind::Ident(name) => name.eq_ignore_ascii_case("conflict"),
+                                    _ => false,
+                                });
+                        if invalid {
+                            return self.syntax("near \"AUTOINCREMENT\": syntax error");
                         }
                     }
                     let mut collation = None;
