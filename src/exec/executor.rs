@@ -27,6 +27,7 @@ use crate::{
 
 use super::eval::{self, RowContext, TableRow};
 use super::pragma;
+use super::sequence;
 
 /// The result of a query.
 #[derive(Debug, Clone, PartialEq)]
@@ -2703,6 +2704,9 @@ fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
         ]);
         BtreeWriter::table(pager, 1).insert_row(index_rowid, &payload)?;
     }
+    if create.def.autoincrement {
+        sequence::ensure_table(pager)?;
+    }
     pager.set_schema_format(4)?;
     pager.bump_schema_cookie();
     finish(pager)
@@ -2720,10 +2724,21 @@ fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
             Err(Error::TableNotFound(drop_table.name.clone()))
         };
     }
+    if drop_table.name.eq_ignore_ascii_case(sequence::TABLE) {
+        return Err(Error::Constraint(
+            "table sqlite_sequence may not be dropped".to_owned(),
+        ));
+    }
 
     // Read the schema before touching any pages, then free the dropped
     // objects and rebuild the schema b-tree from the remaining rows.
     let target = drop_table.name.clone();
+    let target_is_autoincrement = entries
+        .iter()
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&target))
+        .and_then(|entry| entry.sql.as_deref())
+        .and_then(|sql| parser::parse_table_def(sql).ok())
+        .is_some_and(|def| def.autoincrement);
     let schema_rows = table::scan(pager, 1)?;
     let mut kept = Vec::with_capacity(schema_rows.len());
     let mut dropped_roots = Vec::new();
@@ -2749,6 +2764,9 @@ fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
 
     for root in dropped_roots {
         free::free_tree(pager, root)?;
+    }
+    if target_is_autoincrement {
+        sequence::delete_rows_for(pager, &target)?;
     }
     free::free_children(pager, 1)?;
 
@@ -2817,7 +2835,9 @@ fn schema_text(values: &[Value], index: usize) -> Result<String> {
 fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
     let (root, def) = load_table_for_write(pager, &insert.table)?;
 
-    let target_indices: Vec<usize> = if insert.columns.is_empty() {
+    let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
+        Vec::new()
+    } else if insert.columns.is_empty() {
         (0..def.columns.len()).collect()
     } else {
         insert
@@ -2834,9 +2854,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let affinities = column_affinities(&def);
 
-    let mut next_rowid = max_rowid(pager, root)?
-        .checked_add(1)
-        .ok_or_else(|| Error::Constraint("rowid overflow".to_owned()))?;
+    let mut allocator = RowidAllocator::new(pager, root, &def, &insert.table)?;
     let indexes = load_indexes(pager, &insert.table, &def)?;
 
     let input_rows: Vec<Vec<Value>> = match &insert.source {
@@ -2853,6 +2871,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
             out
         }
         InsertSource::Select(select) => execute_select(pager, select)?.rows,
+        InsertSource::DefaultValues => vec![Vec::new()],
     };
 
     for row in &input_rows {
@@ -2880,14 +2899,10 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
         }
 
         let rowid = if let Some(rowid) = explicit_rowid {
-            next_rowid = next_rowid.max(rowid.saturating_add(1));
+            allocator.explicit(rowid);
             rowid
         } else {
-            let rowid = next_rowid;
-            next_rowid = next_rowid
-                .checked_add(1)
-                .ok_or_else(|| Error::Constraint("rowid overflow".to_owned()))?;
-            rowid
+            allocator.allocate()?
         };
 
         for (index, value) in values.iter_mut().enumerate() {
@@ -2907,5 +2922,67 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
         BtreeWriter::table(pager, root).insert_row(rowid, &record::encode(&values))?;
         insert_index_entries(pager, &indexes, &resolved, rowid)?;
     }
+    allocator.finish(pager)?;
     finish(pager)
+}
+
+/// Allocates rowids for one INSERT, honoring AUTOINCREMENT.
+struct RowidAllocator {
+    auto: bool,
+    /// Highest rowid used so far.
+    base: i64,
+    sequence: Option<sequence::Sequence>,
+}
+
+impl RowidAllocator {
+    fn new(pager: &mut Pager, root: u32, def: &TableDef, table_name: &str) -> Result<Self> {
+        let max = max_rowid(pager, root)?;
+        if def.autoincrement {
+            let sequence = sequence::begin(pager, table_name)?;
+            let base = max.max(sequence.numeric());
+            Ok(Self {
+                auto: true,
+                base,
+                sequence: Some(sequence),
+            })
+        } else {
+            Ok(Self {
+                auto: false,
+                base: max,
+                sequence: None,
+            })
+        }
+    }
+
+    /// Accounts for an explicit rowid.
+    fn explicit(&mut self, rowid: i64) {
+        self.base = self.base.max(rowid);
+        if let Some(sequence) = &mut self.sequence {
+            sequence.step(rowid);
+        }
+    }
+
+    /// Returns the next rowid.
+    fn allocate(&mut self) -> Result<i64> {
+        if self.base == i64::MAX {
+            return if self.auto {
+                Err(Error::Full)
+            } else {
+                Err(Error::Constraint("rowid overflow".to_owned()))
+            };
+        }
+        self.base += 1;
+        if let Some(sequence) = &mut self.sequence {
+            sequence.step(self.base);
+        }
+        Ok(self.base)
+    }
+
+    /// Writes the sequence row back, if any.
+    fn finish(self, pager: &mut Pager) -> Result<()> {
+        match self.sequence {
+            Some(sequence) => sequence.finish(pager),
+            None => Ok(()),
+        }
+    }
 }

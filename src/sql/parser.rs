@@ -420,6 +420,9 @@ impl<'a> Parser<'a> {
         let source = if self.peek_is_keyword(Keyword::Select) {
             self.advance();
             InsertSource::Select(Box::new(self.parse_subquery_body()?))
+        } else if self.eat_keyword(Keyword::Default) {
+            self.expect_keyword(Keyword::Values)?;
+            InsertSource::DefaultValues
         } else {
             self.expect_keyword(Keyword::Values)?;
             let mut rows = Vec::new();
@@ -1066,6 +1069,8 @@ impl<'a> Parser<'a> {
         let mut not_null: Vec<usize> = Vec::new();
         let mut defaults: Vec<(usize, Expr)> = Vec::new();
         let mut checks: Vec<Expr> = Vec::new();
+        let mut column_autoincrement: Option<usize> = None;
+        let mut table_pk_autoincrement = false;
 
         for mut segment in segments {
             // `CONSTRAINT name <constraint>`: skip only the name.
@@ -1083,6 +1088,12 @@ impl<'a> Parser<'a> {
                 TokenKind::Keyword(Keyword::Constraint) => {}
                 TokenKind::Keyword(Keyword::Primary) => {
                     let columns = indexed_columns(&segment);
+                    if segment
+                        .iter()
+                        .any(|token| matches!(token, TokenKind::Keyword(Keyword::Autoincrement)))
+                    {
+                        table_pk_autoincrement = true;
+                    }
                     if table_pk.is_empty() {
                         table_pk.extend(columns.iter().map(|column| column.name.clone()));
                     }
@@ -1119,7 +1130,8 @@ impl<'a> Parser<'a> {
                                 | Keyword::Default
                                 | Keyword::Collate
                                 | Keyword::References
-                                | Keyword::Generated,
+                                | Keyword::Generated
+                                | Keyword::Autoincrement,
                             ) => break,
                             token => {
                                 type_tokens.push(token.clone());
@@ -1146,6 +1158,12 @@ impl<'a> Parser<'a> {
                     let column_unique = segment[index..]
                         .iter()
                         .any(|token| matches!(token, TokenKind::Keyword(Keyword::Unique)));
+                    let autoincrement = segment[index..]
+                        .iter()
+                        .any(|token| matches!(token, TokenKind::Keyword(Keyword::Autoincrement)));
+                    if autoincrement && !column_pk {
+                        return self.syntax("near AUTOINCREMENT: syntax error");
+                    }
                     let mut collation = None;
                     for window in segment[index..].windows(2) {
                         if matches!(window[0], TokenKind::Keyword(Keyword::Collate)) {
@@ -1154,6 +1172,9 @@ impl<'a> Parser<'a> {
                         }
                     }
                     let column_index = pending.len();
+                    if autoincrement {
+                        column_autoincrement = Some(column_index);
+                    }
                     if segment[index..].windows(2).any(|window| {
                         matches!(window[0], TokenKind::Keyword(Keyword::Not))
                             && matches!(window[1], TokenKind::Keyword(Keyword::Null))
@@ -1279,6 +1300,30 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let autoincrement_requested = column_autoincrement.is_some() || table_pk_autoincrement;
+        if autoincrement_requested && without_rowid {
+            return Err(Error::Constraint(
+                "AUTOINCREMENT not allowed on WITHOUT ROWID tables".to_owned(),
+            ));
+        }
+        if let Some(index) = column_autoincrement
+            && !columns.get(index).is_some_and(|column| column.rowid_alias)
+        {
+            return Err(only_integer_pk());
+        }
+        if table_pk_autoincrement {
+            let Some(name) = single_table_pk else {
+                return Err(only_integer_pk());
+            };
+            let index = column_names
+                .iter()
+                .position(|column| column.eq_ignore_ascii_case(name))
+                .ok_or_else(only_integer_pk)?;
+            if !columns.get(index).is_some_and(|column| column.rowid_alias) {
+                return Err(only_integer_pk());
+            }
+        }
+
         self.eat_keyword(Keyword::Strict);
 
         Ok((
@@ -1290,10 +1335,15 @@ impl<'a> Parser<'a> {
                 defaults,
                 checks,
                 auto_indexes,
+                autoincrement: autoincrement_requested,
             },
             if_not_exists,
         ))
     }
+}
+
+fn only_integer_pk() -> Error {
+    Error::Constraint("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY".to_owned())
 }
 
 fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {

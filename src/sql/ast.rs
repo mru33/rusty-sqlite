@@ -426,6 +426,8 @@ pub enum InsertSource {
     Values(Vec<Vec<Expr>>),
     /// `INSERT ... SELECT ...`
     Select(Box<Select>),
+    /// `INSERT ... DEFAULT VALUES`
+    DefaultValues,
 }
 
 /// An INSERT statement.
@@ -682,4 +684,6 @@ pub struct TableDef {
     pub checks: Vec<Expr>,
     /// Automatic indexes from `UNIQUE` and `PRIMARY KEY`, in creation order.
     pub auto_indexes: Vec<AutoIndex>,
+    /// Whether the table uses `AUTOINCREMENT` rowid allocation.
+    pub autoincrement: bool,
 }
