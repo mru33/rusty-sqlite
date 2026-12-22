@@ -5852,6 +5852,9 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
                     )?;
                 }
                 other => {
+                    // FAIL keeps this row unchanged, so restore the index
+                    // entries deleted before the conflict check.
+                    insert_index_entries(pager, &indexes, &current, Some(rowid))?;
                     let message = ConflictSource::Index(position).message(
                         &update.table,
                         &def,
