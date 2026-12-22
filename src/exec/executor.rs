@@ -1229,17 +1229,21 @@ fn is_rowid_column(expr: &Expr, info: &TableInfo) -> bool {
     let Expr::Column { name, .. } = expr else {
         return false;
     };
-    if ["rowid", "_rowid_", "oid"]
+    if info
+        .columns
+        .iter()
+        .any(|column| column.eq_ignore_ascii_case(name))
+    {
+        // A real column shadows the rowid, unless it is the rowid alias.
+        return info.alias_indices.iter().any(|&index| {
+            info.columns
+                .get(index)
+                .is_some_and(|column| column.eq_ignore_ascii_case(name))
+        });
+    }
+    ["rowid", "_rowid_", "oid"]
         .iter()
         .any(|alias| name.eq_ignore_ascii_case(alias))
-    {
-        return true;
-    }
-    info.alias_indices.iter().any(|&index| {
-        info.columns
-            .get(index)
-            .is_some_and(|column| column.eq_ignore_ascii_case(name))
-    })
 }
 
 fn integer_constant(expr: &Expr) -> Option<i64> {
@@ -1444,17 +1448,13 @@ fn hash_values(values: &[Value]) -> u64 {
             Value::Null => 0u8.hash(&mut hasher),
             Value::Integer(integer) => {
                 1u8.hash(&mut hasher);
-                integer.hash(&mut hasher);
+                (*integer as f64).to_bits().hash(&mut hasher);
             }
             Value::Real(real) => {
-                // 1 and 1.0 compare equal, so they must hash equal.
-                if real.fract() == 0.0 && real.abs() < 9.0e15 {
-                    1u8.hash(&mut hasher);
-                    (*real as i64).hash(&mut hasher);
-                } else {
-                    2u8.hash(&mut hasher);
-                    real.to_bits().hash(&mut hasher);
-                }
+                1u8.hash(&mut hasher);
+                // Normalize -0.0 so it hashes like 0.
+                let real = if *real == 0.0 { 0.0 } else { *real };
+                real.to_bits().hash(&mut hasher);
             }
             Value::Text(text) => {
                 3u8.hash(&mut hasher);

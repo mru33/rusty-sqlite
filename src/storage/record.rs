@@ -151,12 +151,14 @@ pub(crate) fn parse_full_number(text: &str) -> Option<Value> {
 
 /// Integral reals become integers, as SQLite does with NUMERIC affinity.
 pub(crate) fn normalize_number(value: Value) -> Value {
+    // SQLite only converts when the integer round-trips exactly and the
+    // value is small enough for a double to represent every integer.
+    const EXACT_LIMIT: f64 = 2_251_798_813_685_248.0; // 2^51
     match value {
         Value::Real(real)
             if real.fract() == 0.0
                 && real.is_finite()
-                && real >= i64::MIN as f64
-                && real <= i64::MAX as f64 =>
+                && (-EXACT_LIMIT..=EXACT_LIMIT).contains(&real) =>
         {
             Value::Integer(real as i64)
         }
@@ -202,6 +204,10 @@ impl Value {
     /// Returns `None` when either value is NULL.
     #[must_use]
     pub fn compare_with(&self, other: &Self, collation: Collation) -> Option<Ordering> {
+        if self.is_nan() || other.is_nan() {
+            // SQLite treats NaN like NULL.
+            return None;
+        }
         match (self, other) {
             (Self::Null, _) | (_, Self::Null) => None,
             _ if self.class() != other.class() => Some(self.class().cmp(&other.class())),
@@ -230,6 +236,12 @@ impl Value {
     #[must_use]
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
+    }
+
+    /// Whether this value is a NaN real (which SQLite treats as NULL).
+    #[must_use]
+    pub fn is_nan(&self) -> bool {
+        matches!(self, Self::Real(real) if real.is_nan())
     }
 
     /// Renders the value the way the `sqlite3` shell does in list mode.
@@ -274,13 +286,27 @@ fn compare_numbers(left: &Value, right: &Value) -> Ordering {
         (Value::Real(left), Value::Real(right)) => {
             left.partial_cmp(right).unwrap_or(Ordering::Equal)
         }
-        (Value::Integer(left), Value::Real(right)) => {
-            (*left as f64).partial_cmp(right).unwrap_or(Ordering::Equal)
-        }
-        (Value::Real(left), Value::Integer(right)) => left
-            .partial_cmp(&(*right as f64))
-            .unwrap_or(Ordering::Equal),
+        (Value::Integer(left), Value::Real(right)) => compare_int_float(*left, *right),
+        (Value::Real(left), Value::Integer(right)) => compare_int_float(*right, *left).reverse(),
         _ => Ordering::Equal,
+    }
+}
+
+/// Exact integer/real comparison, like SQLite's `sqlite3IntFloatCompare`.
+fn compare_int_float(integer: i64, real: f64) -> Ordering {
+    const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
+    if real >= TWO_TO_63 {
+        return Ordering::Less;
+    }
+    if real < -TWO_TO_63 {
+        return Ordering::Greater;
+    }
+    let truncated = real as i64;
+    match integer.cmp(&truncated) {
+        Ordering::Equal => (integer as f64)
+            .partial_cmp(&real)
+            .unwrap_or(Ordering::Equal),
+        other => other,
     }
 }
 

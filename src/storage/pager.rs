@@ -520,6 +520,7 @@ impl Pager {
             return Err(Error::Unsupported("committing a read-only database"));
         }
         if self.dirty.is_empty() && self.journal.is_none() {
+            self.savepoints.clear();
             return Ok(());
         }
 

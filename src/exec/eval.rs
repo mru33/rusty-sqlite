@@ -828,11 +828,11 @@ fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
             if args.len() < 2 {
                 return Err(Error::Function(name.to_owned()));
             }
+            if args.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
             let mut best = args[0].clone();
             for value in &args[1..] {
-                if value.is_null() {
-                    return Ok(Value::Null);
-                }
                 let ordering = value.sort_cmp(&best);
                 let replace = if lower == "min" {
                     ordering == Ordering::Less
@@ -943,19 +943,30 @@ fn substr(text: &str, start: i64, length: Option<i64>) -> Value {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len() as i64;
 
-    let (begin, length) = match start.cmp(&0) {
-        Ordering::Greater => (start - 1, length),
-        Ordering::Equal => (0, length.map(|length| length - 1)),
-        Ordering::Less => ((n + start).max(0), length),
+    // With a start of 0 the length is reduced by one (SQLite's rule).
+    let length = match start.cmp(&0) {
+        Ordering::Equal => length.map(|length| length - 1),
+        _ => length,
     };
-    let begin = usize::try_from(begin.clamp(0, n)).unwrap_or(0);
+    let mut begin = match start.cmp(&0) {
+        Ordering::Greater => start - 1,
+        Ordering::Equal => 0,
+        Ordering::Less => n.saturating_add(start).max(0),
+    };
     let end = match length {
-        None => chars.len(),
-        Some(length) if length >= 0 => usize::try_from(begin as i64 + length)
-            .unwrap_or(usize::MAX)
-            .min(chars.len()),
-        Some(length) => usize::try_from((begin as i64 + length).max(0)).unwrap_or(0),
+        None => n,
+        Some(length) if length >= 0 => begin.saturating_add(length),
+        Some(length) => {
+            // Negative length: the characters before the start position.
+            let count = length.saturating_neg();
+            let end = begin;
+            begin = begin.saturating_sub(count).max(0);
+            end
+        }
     };
+
+    let begin = usize::try_from(begin.clamp(0, n)).unwrap_or(0);
+    let end = usize::try_from(end.clamp(0, n)).unwrap_or(0);
     if end <= begin {
         Value::Text(String::new())
     } else {

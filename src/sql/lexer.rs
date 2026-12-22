@@ -455,8 +455,8 @@ impl Lexer<'_> {
                 self.bump();
             }
             let digits = &self.input[digits_start..self.pos];
-            return i64::from_str_radix(digits, 16)
-                .map(TokenKind::Integer)
+            return u64::from_str_radix(digits, 16)
+                .map(|value| TokenKind::Integer(value as i64))
                 .map_err(|_| Error::Syntax {
                     message: "invalid hexadecimal literal".to_owned(),
                     offset: start,

@@ -480,6 +480,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_punct(Punct::RParen)?;
+        if self.peek_is_keyword(Keyword::Where) {
+            return self.syntax("partial indexes are not supported");
+        }
         let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
         Ok(CreateIndex {
             name,
