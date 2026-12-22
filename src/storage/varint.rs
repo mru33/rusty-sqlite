@@ -10,8 +10,16 @@ use crate::error::{Error, Result};
 
 /// Decodes a varint, returning the value and the number of bytes consumed.
 pub fn read(buf: &[u8]) -> Result<(u64, usize)> {
-    let mut value: u64 = 0;
-    for index in 0..9 {
+    // Most varints in a database are one byte (small serial types, short
+    // payload lengths).
+    let first = *buf
+        .first()
+        .ok_or(Error::InvalidDatabase("truncated varint"))?;
+    if first & 0x80 == 0 {
+        return Ok((u64::from(first), 1));
+    }
+    let mut value: u64 = u64::from(first & 0x7f);
+    for index in 1..9 {
         let byte = *buf
             .get(index)
             .ok_or(Error::InvalidDatabase("truncated varint"))?;
