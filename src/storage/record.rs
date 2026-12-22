@@ -494,7 +494,7 @@ pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
     let mut header = varint_len;
     let mut body = header_size;
     while header < header_size {
-        let (serial_type, len) = varint::read(&payload[header..])?;
+        let (serial_type, len) = varint::read(&payload[header..header_size])?;
         header += len;
         let end = body
             .checked_add(serial_size(serial_type))
@@ -506,6 +506,24 @@ pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
         body = end;
     }
     Ok(values)
+}
+
+/// Number of fields stored in a record payload.
+pub fn field_count(payload: &[u8]) -> Result<usize> {
+    let (header_size, varint_len) = varint::read(payload)?;
+    let header_size = usize::try_from(header_size)
+        .map_err(|_| Error::InvalidDatabase("record header too large"))?;
+    if header_size < varint_len || header_size > payload.len() {
+        return Err(Error::InvalidDatabase("record header size out of range"));
+    }
+    let mut header = varint_len;
+    let mut count = 0;
+    while header < header_size {
+        let (_, len) = varint::read(&payload[header..])?;
+        header += len;
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// One requested field of a projected decode.
@@ -535,7 +553,7 @@ pub fn decode_projected(payload: &[u8], targets: &[FieldTarget], out: &mut [Valu
     let mut body = header_size;
     let mut field = 0;
     while header < header_size {
-        let (serial_type, len) = varint::read(&payload[header..])?;
+        let (serial_type, len) = varint::read(&payload[header..header_size])?;
         header += len;
         let size = serial_size(serial_type);
         let end = body
@@ -838,6 +856,16 @@ mod tests {
         let mut payload = vec![0x02, 0x07];
         payload.extend_from_slice(&f64::NAN.to_be_bytes());
         assert_eq!(parse(&payload).unwrap(), vec![Value::Null]);
+    }
+
+    #[test]
+    fn serial_type_varint_may_not_cross_the_header_end() {
+        // Header size 2, then a two-byte serial-type varint that would
+        // otherwise consume the first body byte.
+        assert!(matches!(
+            parse(&[0x02, 0x80, 0x01, 0x2a]),
+            Err(Error::InvalidDatabase(_))
+        ));
     }
 
     #[test]
