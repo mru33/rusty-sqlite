@@ -1263,6 +1263,65 @@ pub struct AutoIndex {
     pub origin: IndexOrigin,
 }
 
+/// What a foreign key action does when a parent key changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyAction {
+    /// `NO ACTION` (the default): checked at the end of the statement.
+    NoAction,
+    /// `RESTRICT`: checked as soon as the parent key changes.
+    Restrict,
+    /// `SET NULL`: child key columns become NULL.
+    SetNull,
+    /// `SET DEFAULT`: child key columns take their default values.
+    SetDefault,
+    /// `CASCADE`: child rows are deleted or updated with the parent.
+    Cascade,
+}
+
+impl ForeignKeyAction {
+    /// SQL text of the action.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoAction => "NO ACTION",
+            Self::Restrict => "RESTRICT",
+            Self::SetNull => "SET NULL",
+            Self::SetDefault => "SET DEFAULT",
+            Self::Cascade => "CASCADE",
+        }
+    }
+}
+
+/// A foreign key constraint declared in `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    /// Child key columns, as indexes into [`TableDef::columns`].
+    pub columns: Vec<usize>,
+    /// Parent table name, as written.
+    pub parent_table: String,
+    /// Parent key column names; empty means the parent's primary key.
+    pub parent_columns: Vec<String>,
+    /// Action when a parent row is deleted.
+    pub on_delete: ForeignKeyAction,
+    /// Action when a parent key is updated.
+    pub on_update: ForeignKeyAction,
+    /// `MATCH` clause name, if written.
+    pub match_type: Option<String>,
+    /// Whether the constraint was declared `DEFERRABLE`.
+    pub deferrable: bool,
+    /// Whether a deferrable constraint starts `INITIALLY DEFERRED`.
+    pub initially_deferred: bool,
+}
+
+impl ForeignKey {
+    /// Whether this constraint may be deferred to the end of the
+    /// transaction.
+    #[must_use]
+    pub fn is_deferred(&self) -> bool {
+        self.deferrable && self.initially_deferred
+    }
+}
+
 /// The parts of a `CREATE TABLE` we need to interpret rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableDef {
@@ -1284,4 +1343,6 @@ pub struct TableDef {
     pub auto_indexes: Vec<AutoIndex>,
     /// Whether the table uses `AUTOINCREMENT` rowid allocation.
     pub autoincrement: bool,
+    /// Foreign key constraints, in declaration order.
+    pub foreign_keys: Vec<ForeignKey>,
 }

@@ -8,12 +8,12 @@ use crate::{
         ast::{
             AlterTable, AlterTableAction, AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp,
             ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Cte, Delete,
-            DropIndex, DropTable, DropTrigger, DropView, Expr, FrameBound, FrameExclude, FrameSpec,
-            FrameUnits, IndexOrigin, IndexTerm, IndexedColumn, Insert, InsertSource,
-            JoinConstraint, JoinKind, Literal, OrderTerm, ParameterKind, ParameterRef, Pragma,
-            PragmaValue, Query, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
-            TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert, UpsertAction,
-            UpsertTarget, Vacuum, WindowDef, WindowSpec, With,
+            DropIndex, DropTable, DropTrigger, DropView, Expr, ForeignKey, ForeignKeyAction,
+            FrameBound, FrameExclude, FrameSpec, FrameUnits, IndexOrigin, IndexTerm, IndexedColumn,
+            Insert, InsertSource, JoinConstraint, JoinKind, Literal, OrderTerm, ParameterKind,
+            ParameterRef, Pragma, PragmaValue, Query, RaiseAction, Select, SelectItem, Statement,
+            TableDef, TableRef, TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert,
+            UpsertAction, UpsertTarget, Vacuum, WindowDef, WindowSpec, With,
         },
         lexer::{self, Keyword, ParameterToken, Punct, Token, TokenKind},
     },
@@ -140,6 +140,19 @@ struct PendingIndexedColumn {
 struct PendingConstraint {
     origin: IndexOrigin,
     columns: Vec<PendingIndexedColumn>,
+}
+
+/// A foreign key while the column list is being classified, before its
+/// child column names are resolved to indexes.
+struct PendingForeignKey {
+    columns: Vec<String>,
+    parent_table: String,
+    parent_columns: Vec<String>,
+    on_delete: ForeignKeyAction,
+    on_update: ForeignKeyAction,
+    match_type: Option<String>,
+    deferrable: bool,
+    initially_deferred: bool,
 }
 
 /// What follows `IN`: a value list or a subquery.
@@ -1962,6 +1975,7 @@ impl<'a> Parser<'a> {
         let mut table_pk: Vec<String> = Vec::new();
         let mut primary_key: Vec<IndexedColumn> = Vec::new();
         let mut table_constraints: Vec<PendingConstraint> = Vec::new();
+        let mut pending_foreign_keys: Vec<PendingForeignKey> = Vec::new();
         let mut not_null: Vec<usize> = Vec::new();
         let mut defaults: Vec<(usize, Expr)> = Vec::new();
         let mut checks: Vec<Expr> = Vec::new();
@@ -2032,7 +2046,11 @@ impl<'a> Parser<'a> {
                         columns: indexed_columns(&segment),
                     });
                 }
-                TokenKind::Keyword(Keyword::Foreign) => {}
+                TokenKind::Keyword(Keyword::Foreign) => {
+                    if let Some(foreign) = parse_table_foreign_key(&segment) {
+                        pending_foreign_keys.push(foreign);
+                    }
+                }
                 TokenKind::Keyword(Keyword::Check) => {
                     if let Some(check) = parse_check(&segment) {
                         checks.push(check);
@@ -2142,6 +2160,9 @@ impl<'a> Parser<'a> {
                     if let Some(check) = parse_check(&segment) {
                         checks.push(check);
                     }
+                    if let Some(foreign) = parse_column_foreign_key(&segment[index..], &name) {
+                        pending_foreign_keys.push(foreign);
+                    }
                     pending.push(PendingColumn {
                         name,
                         integer_type,
@@ -2242,6 +2263,39 @@ impl<'a> Parser<'a> {
             );
         }
 
+        let mut foreign_keys = Vec::with_capacity(pending_foreign_keys.len());
+        for pending_fk in pending_foreign_keys {
+            let mut child_columns = Vec::with_capacity(pending_fk.columns.len());
+            for name in &pending_fk.columns {
+                let Some(index) = column_names
+                    .iter()
+                    .position(|column| column.eq_ignore_ascii_case(name))
+                else {
+                    return Err(Error::NoSuchColumn(name.clone()));
+                };
+                child_columns.push(index);
+            }
+            if !pending_fk.parent_columns.is_empty()
+                && pending_fk.parent_columns.len() != child_columns.len()
+            {
+                return Err(Error::Message(
+                    "number of columns in foreign key does not match the number of columns \
+                     in the referenced table"
+                        .to_owned(),
+                ));
+            }
+            foreign_keys.push(ForeignKey {
+                columns: child_columns,
+                parent_table: pending_fk.parent_table,
+                parent_columns: pending_fk.parent_columns,
+                on_delete: pending_fk.on_delete,
+                on_update: pending_fk.on_update,
+                match_type: pending_fk.match_type,
+                deferrable: pending_fk.deferrable,
+                initially_deferred: pending_fk.initially_deferred,
+            });
+        }
+
         let mut without_rowid = false;
         let mut strict = false;
         // Table options may appear in either order, comma separated.
@@ -2318,6 +2372,7 @@ impl<'a> Parser<'a> {
                 checks,
                 auto_indexes,
                 autoincrement: autoincrement_requested,
+                foreign_keys,
             },
             if_not_exists,
         ))
@@ -2468,10 +2523,16 @@ fn expression_from_tokens(tokens: Vec<TokenKind>) -> Option<Expr> {
 
 /// Extracts the expression after `DEFAULT` in a column definition.
 fn parse_default(tokens: &[TokenKind]) -> Option<Expr> {
-    let start = tokens
-        .iter()
-        .position(|token| matches!(token, TokenKind::Keyword(Keyword::Default)))?
-        + 1;
+    // A `SET DEFAULT` foreign key action also starts with DEFAULT; the real
+    // column default follows it.
+    let start = tokens.iter().enumerate().position(|(index, token)| {
+        matches!(token, TokenKind::Keyword(Keyword::Default))
+            && !(index > 0
+                && matches!(
+                    tokens.get(index - 1),
+                    Some(TokenKind::Keyword(Keyword::Set))
+                ))
+    })? + 1;
     let mut depth = 0i32;
     let mut end = start;
     while end < tokens.len() {
@@ -2489,6 +2550,9 @@ fn parse_default(tokens: &[TokenKind]) -> Option<Expr> {
                             | Keyword::Collate
                             | Keyword::References
                             | Keyword::Generated
+                            | Keyword::On
+                            | Keyword::Constraint
+                            | Keyword::Default
                     ) =>
             {
                 break;
@@ -2533,6 +2597,154 @@ fn parse_check(tokens: &[TokenKind]) -> Option<Expr> {
         return None;
     }
     expression_from_tokens(collected)
+}
+
+/// Upper-case SQL text of a token that may name a clause keyword, so
+/// constraint words are recognized whether they lex as keywords or as bare
+/// identifiers (`CASCADE`, `DEFERRABLE`, ...).
+fn token_word(kind: &TokenKind) -> Option<String> {
+    match kind {
+        TokenKind::Ident(name) => Some(name.to_ascii_uppercase()),
+        TokenKind::Keyword(keyword) => Some(format!("{keyword:?}").to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+/// Parses one `ON DELETE`/`ON UPDATE` action, returning it and how many
+/// tokens it consumed.
+fn parse_fk_action(tokens: &[TokenKind]) -> (ForeignKeyAction, usize) {
+    match tokens.first().and_then(token_word).as_deref() {
+        Some("CASCADE") => (ForeignKeyAction::Cascade, 1),
+        Some("RESTRICT") => (ForeignKeyAction::Restrict, 1),
+        Some("SET") => match tokens.get(1).and_then(token_word).as_deref() {
+            Some("NULL") => (ForeignKeyAction::SetNull, 2),
+            Some("DEFAULT") => (ForeignKeyAction::SetDefault, 2),
+            _ => (ForeignKeyAction::NoAction, 1),
+        },
+        Some("NO") => (ForeignKeyAction::NoAction, 2),
+        _ => (ForeignKeyAction::NoAction, 0),
+    }
+}
+
+/// Parses the `REFERENCES ...` clause of a column-level foreign key.
+fn parse_column_foreign_key(tokens: &[TokenKind], column: &str) -> Option<PendingForeignKey> {
+    let start = tokens
+        .iter()
+        .position(|token| matches!(token, TokenKind::Keyword(Keyword::References)))?;
+    parse_references(tokens, start, vec![column.to_owned()])
+}
+
+/// Parses a table-level `FOREIGN KEY (cols) REFERENCES ...` constraint.
+fn parse_table_foreign_key(tokens: &[TokenKind]) -> Option<PendingForeignKey> {
+    let open = tokens
+        .iter()
+        .position(|token| matches!(token, TokenKind::Punct(Punct::LParen)))?;
+    let mut columns = Vec::new();
+    let mut index = open + 1;
+    while let Some(token) = tokens.get(index) {
+        match token {
+            TokenKind::Punct(Punct::RParen) => {
+                index += 1;
+                break;
+            }
+            TokenKind::Punct(Punct::Comma) => index += 1,
+            other => {
+                if let Some(name) = token_identifier(other) {
+                    columns.push(name);
+                }
+                index += 1;
+            }
+        }
+    }
+    let start = index
+        + tokens[index..]
+            .iter()
+            .position(|token| matches!(token, TokenKind::Keyword(Keyword::References)))?;
+    parse_references(tokens, start, columns)
+}
+
+/// Parses a `REFERENCES parent [(cols)]` clause and its trailing
+/// `ON DELETE`/`ON UPDATE`/`MATCH`/`DEFERRABLE` options.
+fn parse_references(
+    tokens: &[TokenKind],
+    start: usize,
+    columns: Vec<String>,
+) -> Option<PendingForeignKey> {
+    let mut index = start + 1;
+    let mut parent_table = token_identifier(tokens.get(index)?)?;
+    index += 1;
+    // A schema qualifier selects a database, not part of the table name.
+    if matches!(tokens.get(index), Some(TokenKind::Punct(Punct::Dot))) {
+        parent_table = token_identifier(tokens.get(index + 1)?)?;
+        index += 2;
+    }
+    let mut parent_columns = Vec::new();
+    if matches!(tokens.get(index), Some(TokenKind::Punct(Punct::LParen))) {
+        index += 1;
+        while let Some(token) = tokens.get(index) {
+            match token {
+                TokenKind::Punct(Punct::RParen) => {
+                    index += 1;
+                    break;
+                }
+                TokenKind::Punct(Punct::Comma) => index += 1,
+                other => {
+                    if let Some(name) = token_identifier(other) {
+                        parent_columns.push(name);
+                    }
+                    index += 1;
+                }
+            }
+        }
+    }
+    let mut foreign = PendingForeignKey {
+        columns,
+        parent_table,
+        parent_columns,
+        on_delete: ForeignKeyAction::NoAction,
+        on_update: ForeignKeyAction::NoAction,
+        match_type: None,
+        deferrable: false,
+        initially_deferred: false,
+    };
+    while index < tokens.len() {
+        match token_word(&tokens[index]).as_deref() {
+            Some("ON") => {
+                let target = tokens.get(index + 1).and_then(token_word);
+                let (action, used) = parse_fk_action(&tokens[index + 2..]);
+                match target.as_deref() {
+                    Some("DELETE") => foreign.on_delete = action,
+                    Some("UPDATE") => foreign.on_update = action,
+                    _ => {}
+                }
+                index += 2 + used;
+            }
+            Some("MATCH") => {
+                foreign.match_type = tokens.get(index + 1).and_then(token_word);
+                index += 2;
+            }
+            Some("NOT")
+                if tokens.get(index + 1).and_then(token_word).as_deref() == Some("DEFERRABLE") =>
+            {
+                foreign.deferrable = false;
+                index += 2;
+            }
+            Some("DEFERRABLE") => {
+                foreign.deferrable = true;
+                index += 1;
+            }
+            Some("INITIALLY") => {
+                match tokens.get(index + 1).and_then(token_word).as_deref() {
+                    Some("DEFERRED") => foreign.initially_deferred = true,
+                    Some("IMMEDIATE") => foreign.initially_deferred = false,
+                    _ => {}
+                }
+                index += 2;
+            }
+            _ => index += 1,
+        }
+    }
+    Some(foreign)
 }
 
 /// SQL text of a keyword used as a pragma value.

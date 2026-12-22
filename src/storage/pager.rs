@@ -24,6 +24,7 @@ use crate::{
 };
 
 use super::{
+    record::Value,
     schema::{self, SchemaEntry},
     wal::{self, Wal},
 };
@@ -243,6 +244,18 @@ pub struct Pager {
     savepoints: Vec<Savepoint>,
     /// Whether triggers may fire recursively (`PRAGMA recursive_triggers`).
     recursive_triggers: bool,
+    /// Whether foreign key constraints are enforced (`PRAGMA foreign_keys`).
+    foreign_keys: bool,
+    /// Whether every foreign key check waits for COMMIT
+    /// (`PRAGMA defer_foreign_keys`).
+    defer_foreign_keys: bool,
+    /// Foreign key checks waiting for the end of the statement or COMMIT.
+    pending_foreign_keys: Vec<PendingForeignKeyCheck>,
+    /// Whether an explicit `BEGIN` opened the transaction.
+    explicit_transaction: bool,
+    /// Nesting depth of foreign key action programs, to stop runaway
+    /// recursion between tables.
+    foreign_key_depth: usize,
     /// Names of the trigger programs currently executing, outermost first.
     trigger_stack: Vec<String>,
     /// Names of the views currently being expanded, outermost first.
@@ -261,6 +274,20 @@ pub struct Pager {
     table_def_cache: HashMap<String, Rc<TableDef>>,
 }
 
+/// One foreign key check that still has to be verified, at the end of the
+/// statement for immediate constraints or at COMMIT for deferred ones.
+#[derive(Debug, Clone)]
+pub struct PendingForeignKeyCheck {
+    /// Child table the constraint belongs to.
+    pub child_table: String,
+    /// Position of the constraint in the child's [`TableDef::foreign_keys`].
+    pub fk_index: usize,
+    /// Child key values with the parent key's affinity applied.
+    pub key: Vec<Value>,
+    /// Whether the check waits for COMMIT.
+    pub deferred: bool,
+}
+
 /// A `SAVEPOINT` snapshot of the uncommitted state.
 struct Savepoint {
     name: String,
@@ -272,6 +299,8 @@ struct Savepoint {
     dirty: BTreeSet<u32>,
     db_size_pages: u32,
     header: Header,
+    /// Pending foreign key checks at savepoint time.
+    pending_foreign_keys: Vec<PendingForeignKeyCheck>,
 }
 
 impl Pager {
@@ -334,6 +363,11 @@ impl Pager {
             in_transaction: false,
             savepoints: Vec::new(),
             recursive_triggers: false,
+            foreign_keys: false,
+            defer_foreign_keys: false,
+            pending_foreign_keys: Vec::new(),
+            explicit_transaction: false,
+            foreign_key_depth: 0,
             trigger_stack: Vec::new(),
             view_stack: Vec::new(),
             synchronous: 2,
@@ -470,6 +504,11 @@ impl Pager {
             in_transaction: false,
             savepoints: Vec::new(),
             recursive_triggers: false,
+            foreign_keys: false,
+            defer_foreign_keys: false,
+            pending_foreign_keys: Vec::new(),
+            explicit_transaction: false,
+            foreign_key_depth: 0,
             trigger_stack: Vec::new(),
             view_stack: Vec::new(),
             synchronous: 2,
@@ -1088,6 +1127,81 @@ impl Pager {
         self.recursive_triggers = enabled;
     }
 
+    /// Whether foreign key constraints are enforced.
+    #[must_use]
+    pub fn foreign_keys(&self) -> bool {
+        self.foreign_keys
+    }
+
+    /// Sets `PRAGMA foreign_keys`.
+    pub fn set_foreign_keys(&mut self, enabled: bool) {
+        self.foreign_keys = enabled;
+    }
+
+    /// Whether every foreign key check waits for COMMIT.
+    #[must_use]
+    pub fn defer_foreign_keys(&self) -> bool {
+        self.defer_foreign_keys
+    }
+
+    /// Sets `PRAGMA defer_foreign_keys`.
+    pub fn set_defer_foreign_keys(&mut self, enabled: bool) {
+        self.defer_foreign_keys = enabled;
+    }
+
+    /// Whether an explicit `BEGIN` opened the current transaction.
+    #[must_use]
+    pub fn explicit_transaction(&self) -> bool {
+        self.explicit_transaction
+    }
+
+    /// Number of open savepoints.
+    #[must_use]
+    pub fn savepoint_count(&self) -> usize {
+        self.savepoints.len()
+    }
+
+    /// Marks the current transaction as explicitly started by `BEGIN`.
+    pub fn mark_explicit_transaction(&mut self) {
+        self.explicit_transaction = true;
+    }
+
+    /// Records a foreign key check to verify later.
+    pub fn push_pending_foreign_key(&mut self, check: PendingForeignKeyCheck) {
+        self.pending_foreign_keys.push(check);
+    }
+
+    /// Takes the foreign key checks recorded so far.
+    pub fn take_pending_foreign_keys(&mut self) -> Vec<PendingForeignKeyCheck> {
+        std::mem::take(&mut self.pending_foreign_keys)
+    }
+
+    /// Puts back checks that still wait for COMMIT.
+    pub fn restore_pending_foreign_keys(&mut self, checks: Vec<PendingForeignKeyCheck>) {
+        self.pending_foreign_keys = checks;
+    }
+
+    /// Forgets every pending foreign key check.
+    pub fn clear_pending_foreign_keys(&mut self) {
+        self.pending_foreign_keys.clear();
+    }
+
+    /// Enters a foreign key action program, refusing runaway recursion.
+    pub fn enter_foreign_key(&mut self) -> Result<()> {
+        if self.foreign_key_depth >= 100 {
+            return Err(Error::Constraint(
+                "too many levels of foreign key triggers".to_owned(),
+            ));
+        }
+        self.foreign_key_depth += 1;
+        Ok(())
+    }
+
+    /// Leaves a foreign key action program.
+    pub fn leave_foreign_key(&mut self) {
+        self.foreign_key_depth = self.foreign_key_depth.saturating_sub(1);
+    }
+
     /// `PRAGMA synchronous` for this connection.
     #[must_use]
     pub fn synchronous(&self) -> u8 {
@@ -1180,6 +1294,7 @@ impl Pager {
         }
         self.commit()?;
         self.in_transaction = false;
+        self.reset_foreign_key_state();
         Ok(())
     }
 
@@ -1190,7 +1305,16 @@ impl Pager {
         }
         self.discard();
         self.in_transaction = false;
+        self.reset_foreign_key_state();
         Ok(())
+    }
+
+    /// Resets the per-transaction foreign key state after a commit or
+    /// rollback.
+    fn reset_foreign_key_state(&mut self) {
+        self.defer_foreign_keys = false;
+        self.explicit_transaction = false;
+        self.pending_foreign_keys.clear();
     }
 
     /// Opens a savepoint, snapshotting the uncommitted state.
@@ -1208,6 +1332,7 @@ impl Pager {
             dirty: self.dirty.clone(),
             db_size_pages: self.db_size_pages,
             header: self.header.clone(),
+            pending_foreign_keys: self.pending_foreign_keys.clone(),
         });
         Ok(())
     }
@@ -1222,6 +1347,7 @@ impl Pager {
         if self.savepoints.is_empty() && started_transaction {
             self.commit()?;
             self.in_transaction = false;
+            self.reset_foreign_key_state();
         }
         Ok(())
     }
@@ -1229,13 +1355,14 @@ impl Pager {
     /// Rolls back to a savepoint, keeping it usable.
     pub fn rollback_to(&mut self, name: &str) -> Result<()> {
         let position = self.find_savepoint(name)?;
-        let (cache, dirty, db_size_pages, header) = {
+        let (cache, dirty, db_size_pages, header, pending_foreign_keys) = {
             let snapshot = &self.savepoints[position];
             (
                 snapshot.cache.clone(),
                 snapshot.dirty.clone(),
                 snapshot.db_size_pages,
                 snapshot.header.clone(),
+                snapshot.pending_foreign_keys.clone(),
             )
         };
         self.cache = cache;
@@ -1243,6 +1370,7 @@ impl Pager {
         self.dirty = dirty;
         self.db_size_pages = db_size_pages;
         self.header = header;
+        self.pending_foreign_keys = pending_foreign_keys;
         self.invalidate_schema_cache();
         self.savepoints.truncate(position + 1);
         Ok(())
@@ -1262,6 +1390,7 @@ impl Pager {
         self.reset_cache_ring();
         self.dirty.clear();
         self.savepoints.clear();
+        self.pending_foreign_keys.clear();
         if !self.started_writing && self.delete_journal().is_err() {
             // A journal we cannot delete would roll back a later commit on
             // reopen; refuse further use.

@@ -88,7 +88,10 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
                 Ok(empty())
             }
         },
-        "foreign_keys" => foreign_keys(pragma),
+        "foreign_keys" => Ok(foreign_keys(pager, pragma)),
+        "defer_foreign_keys" => Ok(defer_foreign_keys(pager, pragma)),
+        "foreign_key_list" => foreign_key_list(pager, pragma),
+        "foreign_key_check" => foreign_key_check(pager, pragma),
         "recursive_triggers" => Ok(recursive_triggers(pager, pragma)),
         "cache_size" => match &pragma.value {
             None => {
@@ -312,21 +315,91 @@ fn boolean_value(value: &PragmaValue) -> bool {
     matches!(text.as_str(), "on" | "yes" | "true")
 }
 
-fn foreign_keys(pragma: &Pragma) -> Result<QueryResult> {
+fn foreign_keys(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
     if let Some(value) = &pragma.value {
-        let enabled = matches!(
-            value.text().to_ascii_lowercase().as_str(),
-            "on" | "1" | "true"
-        );
-        if enabled {
-            return Err(Error::Unsupported("foreign key enforcement"));
+        // Like SQLite, the setting only changes outside a transaction.
+        if !pager.explicit_transaction() && pager.savepoint_count() == 0 {
+            pager.set_foreign_keys(boolean_value(value));
+        }
+        empty()
+    } else {
+        result(
+            &["foreign_keys"],
+            vec![vec![Value::Integer(i64::from(pager.foreign_keys()))]],
+        )
+    }
+}
+
+fn defer_foreign_keys(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
+    if let Some(value) = &pragma.value {
+        pager.set_defer_foreign_keys(boolean_value(value));
+        empty()
+    } else {
+        result(
+            &["defer_foreign_keys"],
+            vec![vec![Value::Integer(i64::from(pager.defer_foreign_keys()))]],
+        )
+    }
+}
+
+/// `PRAGMA foreign_key_list(table)`: one row per foreign key column, with the
+/// newest declared constraint numbered 0.
+fn foreign_key_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    let columns = [
+        "id",
+        "seq",
+        "table",
+        "from",
+        "to",
+        "on_update",
+        "on_delete",
+        "match",
+    ];
+    let Some(table_name) = pragma.value.as_ref().map(PragmaValue::text) else {
+        return Ok(empty());
+    };
+    let entries = schema::load(pager)?;
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&table_name))
+        .cloned()
+    else {
+        return Ok(empty());
+    };
+    drop(entries);
+    let Some(def) = pager.table_def(&entry.name)? else {
+        return Ok(empty());
+    };
+    let mut rows = Vec::new();
+    let count = def.foreign_keys.len();
+    for (index, foreign) in def.foreign_keys.iter().enumerate().rev() {
+        let id = count - 1 - index;
+        for (seq, &column) in foreign.columns.iter().enumerate() {
+            rows.push(vec![
+                Value::Integer(id as i64),
+                Value::Integer(seq as i64),
+                Value::Text(foreign.parent_table.clone()),
+                Value::Text(def.columns[column].name.clone()),
+                foreign
+                    .parent_columns
+                    .get(seq)
+                    .map_or(Value::Null, |name| Value::Text(name.clone())),
+                Value::Text(foreign.on_update.name().to_owned()),
+                Value::Text(foreign.on_delete.name().to_owned()),
+                // SQLite parses MATCH but reports NONE and never enforces it.
+                Value::Text("NONE".to_owned()),
+            ]);
         }
     }
-    if pragma.value.is_some() {
-        Ok(empty())
-    } else {
-        Ok(result(&["foreign_keys"], vec![vec![Value::Integer(0)]]))
-    }
+    Ok(result(&columns, rows))
+}
+
+/// `PRAGMA foreign_key_check[(table)]`: reports child rows whose parent key
+/// is missing, even when enforcement is off.
+fn foreign_key_check(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    let only = pragma.value.as_ref().map(PragmaValue::text);
+    let rows = super::executor::foreign_key_check(pager, only.as_deref())?;
+    Ok(result(&["table", "rowid", "parent", "fkid"], rows))
 }
 
 fn database_list(pager: &Pager) -> QueryResult {
