@@ -280,10 +280,9 @@ impl Pager {
         let path = path.as_ref().to_path_buf();
         let empty = std::fs::metadata(&path).map_or(true, |metadata| metadata.len() == 0);
         if empty {
+            // A WAL can hold the whole database, including page 1.
             if std::fs::metadata(wal::wal_path(&path)).is_ok_and(|metadata| metadata.len() > 0) {
-                return Err(Error::Unsupported(
-                    "database is empty but has a write-ahead log",
-                ));
+                return Self::open_rw(path);
             }
             create_database(&path)?;
         }
@@ -293,16 +292,56 @@ impl Pager {
     /// Opens a database file for reading and writing.
     ///
     /// Takes an exclusive file lock and rolls back a hot journal left by a
-    /// previous crash before reading the header.
+    /// previous crash before reading the header. When a write-ahead log
+    /// exists, writes are appended to it and the main database is left
+    /// alone (a checkpoint is the only operation that copies it back).
     pub fn open_rw(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        if std::fs::metadata(wal::wal_path(&path)).is_ok_and(|metadata| metadata.len() > 0) {
-            return Err(Error::Unsupported("writing to WAL databases"));
+        let has_wal =
+            std::fs::metadata(wal::wal_path(&path)).is_ok_and(|metadata| metadata.len() > 0);
+        // Updating the WAL-index in a -shm file correctly is out of scope;
+        // refuse rather than corrupt SQLite's shared state.
+        if has_wal && std::fs::metadata(wal::shm_path(&path)).is_ok() {
+            return Err(Error::Unsupported(
+                "writing to a WAL database with a shared-memory index",
+            ));
         }
+
         let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         file.lock()?;
-        recover_hot_journal(&mut file, &path)?;
-        let header = read_header(&mut file)?;
+        if !has_wal {
+            recover_hot_journal(&mut file, &path)?;
+        }
+
+        let mut wal = if has_wal {
+            Wal::open_for_write(&path, None)?
+        } else {
+            None
+        };
+        let mut header = match read_header(&mut file) {
+            Ok(header) => header,
+            // A brand-new WAL database can have an empty main file with
+            // everything, including page 1, still in the WAL.
+            Err(err) => match wal.as_ref().and_then(|wal| wal.page(1)) {
+                Some(page) => Header::parse(page)?,
+                None => return Err(err),
+            },
+        };
+        if let Some(log) = &wal {
+            if log.page_size() != header.page_size {
+                return Err(Error::InvalidDatabase(
+                    "WAL page size does not match the database",
+                ));
+            }
+            if log.mx_frame() > 0 {
+                // The WAL is authoritative for the database size.
+                header.database_size_pages = log.db_size();
+            }
+        } else if has_wal {
+            // The log header is unusable; start a fresh log on commit.
+            wal = Some(Wal::empty(header.page_size));
+        }
+
         let db_size_pages = header.database_size_pages;
         Ok(Self {
             file,
@@ -314,7 +353,7 @@ impl Pager {
             original_pages: db_size_pages,
             db_size_pages,
             writable: true,
-            wal: None,
+            wal,
             started_writing: false,
             in_transaction: false,
             savepoints: Vec::new(),
@@ -338,14 +377,15 @@ impl Pager {
         if page_number == 0 {
             return Err(Error::InvalidDatabase("page numbers are 1-based"));
         }
+        // Staged or cached pages are newer than the WAL snapshot.
+        if let Some(page) = self.cache.get(&page_number) {
+            return Ok(page.clone());
+        }
         // Committed WAL frames take precedence over the main file.
         if let Some(wal) = &self.wal
             && let Some(page) = wal.page(page_number)
         {
             return Ok(page.to_vec());
-        }
-        if let Some(page) = self.cache.get(&page_number) {
-            return Ok(page.clone());
         }
         let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
         self.file.seek(SeekFrom::Start(offset))?;
@@ -610,8 +650,21 @@ impl Pager {
         if !self.started_writing {
             let _ = self.delete_journal();
         }
-        // Reload the header: in-memory values may include discarded changes.
-        if let Ok(header) = read_header(&mut self.file) {
+        // In WAL mode the main database may be stale; the last commit in
+        // the log is the committed state to return to.
+        let committed = self.wal.as_ref().and_then(|wal| {
+            if wal.mx_frame() == 0 {
+                return None;
+            }
+            let header = wal.page(1).and_then(|page| Header::parse(page).ok())?;
+            Some((header, wal.db_size()))
+        });
+        if let Some((header, db_size)) = committed {
+            self.header = header;
+            self.db_size_pages = db_size;
+            self.original_pages = db_size;
+        } else if let Ok(header) = read_header(&mut self.file) {
+            // Reload the header: in-memory values may include discarded changes.
             self.header = header;
             self.db_size_pages = self.header.database_size_pages;
             self.original_pages = self.db_size_pages;
@@ -622,6 +675,9 @@ impl Pager {
     pub fn commit(&mut self) -> Result<()> {
         if !self.writable {
             return Err(Error::Unsupported("committing a read-only database"));
+        }
+        if self.wal.is_some() {
+            return self.commit_wal();
         }
         if self.dirty.is_empty() && self.journal.is_none() {
             self.savepoints.clear();
@@ -658,8 +714,101 @@ impl Pager {
         Ok(())
     }
 
-    /// Bytes reserved at the end of every page.
+    /// Commits staged pages by appending them to the write-ahead log.
+    fn commit_wal(&mut self) -> Result<()> {
+        if self.dirty.is_empty() {
+            self.savepoints.clear();
+            return Ok(());
+        }
+        self.update_header_page()?;
+
+        let path = self
+            .path
+            .clone()
+            .ok_or(Error::Unsupported("WAL for an unnamed database"))?;
+        let db_size = self.db_size_pages;
+        let frames: Vec<(u32, Vec<u8>)> = self
+            .dirty
+            .iter()
+            .map(|&page_number| {
+                self.cache
+                    .get(&page_number)
+                    .cloned()
+                    .map(|data| (page_number, data))
+                    .ok_or(Error::InvalidDatabase("dirty page missing from cache"))
+            })
+            .collect::<Result<_>>()?;
+
+        self.wal
+            .as_mut()
+            .ok_or(Error::Unsupported("write-ahead log unavailable"))?
+            .append(&path, &frames, db_size)?;
+
+        self.dirty.clear();
+        self.savepoints.clear();
+        self.original_pages = self.db_size_pages;
+        Ok(())
+    }
+
+    /// Copies every committed WAL frame back into the main database and
+    /// then restarts the log.
+    ///
+    /// The main database is only written here, while this pager holds the
+    /// exclusive lock. The WAL is truncated afterwards, so the next commit
+    /// starts a fresh generation with new salts. Refused while a `-shm`
+    /// index exists, because SQLite's shared state would go stale.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Unsupported("checkpointing a read-only database"));
+        }
+        let Some(wal) = &self.wal else {
+            return Ok(());
+        };
+        let path = self
+            .path
+            .clone()
+            .ok_or(Error::Unsupported("WAL for an unnamed database"))?;
+        if std::fs::metadata(wal::shm_path(&path)).is_ok() {
+            return Err(Error::Unsupported(
+                "checkpointing a WAL database with a shared-memory index",
+            ));
+        }
+        if !self.dirty.is_empty() {
+            return Err(Error::Unsupported("checkpointing with uncommitted changes"));
+        }
+
+        if wal.mx_frame() > 0 {
+            let page_size = wal.page_size();
+            let db_size = wal.db_size();
+            let pages = wal.committed_pages();
+            for (page_number, data) in pages {
+                let offset = u64::from(page_number - 1) * u64::from(page_size);
+                self.file.seek(SeekFrom::Start(offset))?;
+                self.file.write_all(&data)?;
+            }
+            self.file
+                .set_len(u64::from(db_size) * u64::from(page_size))?;
+            self.file.sync_all()?;
+        }
+
+        // Restart the log: keep the file, drop its frames.
+        self.wal
+            .as_mut()
+            .ok_or(Error::Unsupported("write-ahead log unavailable"))?
+            .reset_after_checkpoint();
+        let wal_file = OpenOptions::new().write(true).open(wal::wal_path(&path))?;
+        wal_file.set_len(0)?;
+        wal_file.sync_all()?;
+        Ok(())
+    }
+
+    /// Records the original content of a page in the rollback journal.
     fn journal_page(&mut self, page_number: u32) -> Result<()> {
+        // In WAL mode the uncommitted frames of the log are the rollback
+        // record; the main database is never written outside a checkpoint.
+        if self.wal.is_some() {
+            return Ok(());
+        }
         // Pages past the original end of file are recreated by truncation
         // during recovery, so they do not need a journal record.
         if page_number > self.original_pages {

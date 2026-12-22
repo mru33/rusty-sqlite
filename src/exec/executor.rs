@@ -8,9 +8,9 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            AutoIndex, BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropIndex,
-            DropTable, Expr, Insert, InsertSource, JoinKind, Literal, Select, SelectItem,
-            Statement, TableDef, TableRef, TableSource, Update,
+            AutoIndex, BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, CreateView,
+            Delete, DropIndex, DropTable, DropView, Expr, Insert, InsertSource, JoinKind, Literal,
+            Select, SelectItem, Statement, TableDef, TableRef, TableSource, Update,
         },
         parser,
     },
@@ -80,6 +80,7 @@ fn is_transaction_control(statement: &Statement) -> bool {
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_statement(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
     match statement {
         Statement::Select(select) => execute_select(pager, select),
@@ -114,6 +115,20 @@ fn execute_statement(pager: &mut Pager, statement: &Statement) -> Result<QueryRe
         }
         Statement::DropIndex(drop_index) => {
             execute_drop_index(pager, drop_index)?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        Statement::CreateView(create) => {
+            execute_create_view(pager, create)?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        Statement::DropView(drop_view) => {
+            execute_drop_view(pager, drop_view)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -230,6 +245,8 @@ fn row_scope<'a>(tables: &'a [SourceTable], row: &'a SourceRow) -> Vec<TableRow<
 #[allow(clippy::too_many_lines)]
 fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
     let mut select = select.clone();
+    let mut view_stack = Vec::new();
+    normalize_views(pager, &mut select, &mut view_stack)?;
     resolve_select_subqueries(&mut select, pager)?;
     let select = &select;
 
@@ -1211,21 +1228,85 @@ fn combine_conjuncts(conjuncts: &[&Expr]) -> Option<Expr> {
     }))
 }
 
+/// Replaces views in the FROM clause with their definitions.
+fn normalize_views(pager: &mut Pager, select: &mut Select, stack: &mut Vec<String>) -> Result<()> {
+    for table_ref in &mut select.from {
+        let TableSource::Table(name) = &table_ref.source else {
+            continue;
+        };
+        let name = name.clone();
+        let entries = schema::load(pager)?;
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(&name))
+        else {
+            continue;
+        };
+        if stack
+            .iter()
+            .any(|view| view.eq_ignore_ascii_case(&entry.name))
+        {
+            return Err(Error::Message(format!(
+                "view {} is circularly defined",
+                entry.name
+            )));
+        }
+        let Some(sql) = entry.sql.as_deref() else {
+            continue;
+        };
+        let view = parser::parse_view_def(sql)?;
+
+        let mut body = *view.select;
+        stack.push(entry.name.clone());
+        normalize_views(pager, &mut body, stack)?;
+        stack.pop();
+
+        if table_ref.alias.is_none() {
+            table_ref.alias = Some(view.name.clone());
+        }
+        table_ref.column_aliases = view.columns;
+        table_ref.source = TableSource::Subquery(Box::new(body));
+    }
+    Ok(())
+}
+
 /// Loads one FROM item, named table or derived subquery.
 fn load_source(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) -> Result<Source> {
     match &table_ref.source {
         TableSource::Table(_) => load_table(pager, table_ref, filter),
         // The outer query applies WHERE after the FROM clause; pushing it
         // into the subquery could change LIMIT semantics.
-        TableSource::Subquery(select) => load_derived(pager, select, table_ref.alias.as_deref()),
+        TableSource::Subquery(select) => load_derived(
+            pager,
+            select,
+            table_ref.alias.as_deref(),
+            &table_ref.column_aliases,
+        ),
     }
 }
 
 /// Materializes a derived table: the subquery's result as one source table
 /// without rowids.
-fn load_derived(pager: &mut Pager, select: &Select, alias: Option<&str>) -> Result<Source> {
+fn load_derived(
+    pager: &mut Pager,
+    select: &Select,
+    alias: Option<&str>,
+    column_aliases: &[String],
+) -> Result<Source> {
     let result = execute_select(pager, select)?;
-    let width = result.columns.len();
+    let mut columns = result.columns;
+    if !column_aliases.is_empty() {
+        if column_aliases.len() != columns.len() {
+            return Err(Error::Message(format!(
+                "expected {} columns for '{}' but got {}",
+                column_aliases.len(),
+                alias.unwrap_or(""),
+                columns.len()
+            )));
+        }
+        columns = column_aliases.to_vec();
+    }
+    let width = columns.len();
     let rows = result
         .rows
         .into_iter()
@@ -1238,7 +1319,7 @@ fn load_derived(pager: &mut Pager, select: &Select, alias: Option<&str>) -> Resu
         tables: vec![SourceTable {
             // An unaliased derived table cannot be qualified.
             name: alias.unwrap_or("").to_owned(),
-            columns: result.columns,
+            columns,
             collations: vec![Collation::Binary; width],
             affinities: vec![Affinity::Blob; width],
         }],
@@ -2195,6 +2276,14 @@ fn load_table_for_write(pager: &mut Pager, name: &str) -> Result<(u32, TableDef)
         return Err(Error::Unsupported("system tables"));
     }
     let entries = schema::load(pager)?;
+    if entries
+        .iter()
+        .any(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(name))
+    {
+        return Err(Error::Message(format!(
+            "cannot modify {name} because it is a view"
+        )));
+    }
     let entry = entries
         .iter()
         .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(name))
@@ -2718,6 +2807,15 @@ fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
         .iter()
         .any(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&drop_table.name));
     if !exists {
+        if entries
+            .iter()
+            .any(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(&drop_table.name))
+        {
+            return Err(Error::Message(format!(
+                "use DROP VIEW to delete view {}",
+                drop_table.name
+            )));
+        }
         return if drop_table.if_exists {
             Ok(())
         } else {
@@ -2775,6 +2873,89 @@ fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
     for (rowid, values) in kept {
         writer.insert_row(rowid, &record::encode(&values))?;
     }
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
+fn execute_drop_view(pager: &mut Pager, drop_view: &DropView) -> Result<()> {
+    let entries = schema::load(pager)?;
+    let Some(target) = entries
+        .iter()
+        .find(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(&drop_view.name))
+    else {
+        if entries
+            .iter()
+            .any(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&drop_view.name))
+        {
+            return Err(Error::Message(format!(
+                "use DROP TABLE to delete table {}",
+                drop_view.name
+            )));
+        }
+        return if drop_view.if_exists {
+            Ok(())
+        } else {
+            Err(Error::Message(format!("no such view: {}", drop_view.name)))
+        };
+    };
+    let target_name = target.name.clone();
+
+    let schema_rows = table::scan(pager, 1)?;
+    let mut kept = Vec::with_capacity(schema_rows.len());
+    for (rowid, values) in schema_rows {
+        let kind = schema_text(&values, 0)?;
+        let name = schema_text(&values, 1)?;
+        let table_name = schema_text(&values, 2)?;
+        let is_target = kind == "view" && name.eq_ignore_ascii_case(&target_name);
+        let belongs_to_target = kind == "trigger" && table_name.eq_ignore_ascii_case(&target_name);
+        if !is_target && !belongs_to_target {
+            kept.push((rowid, values));
+        }
+    }
+
+    free::free_children(pager, 1)?;
+    let mut writer = BtreeWriter::table(pager, 1);
+    writer.reset()?;
+    for (rowid, values) in kept {
+        writer.insert_row(rowid, &record::encode(&values))?;
+    }
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
+fn execute_create_view(pager: &mut Pager, create: &CreateView) -> Result<()> {
+    if create.name.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err(Error::Constraint(format!(
+            "object name reserved for internal use: {}",
+            create.name
+        )));
+    }
+    let entries = schema::load(pager)?;
+    if let Some(existing) = entries
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(&create.name))
+    {
+        if create.if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::Constraint(match existing.kind.as_str() {
+            "view" => format!("view {} already exists", create.name),
+            "index" => format!("there is already an index named {}", create.name),
+            _ => format!("table {} already exists", create.name),
+        }));
+    }
+
+    let schema_rowid = max_rowid(pager, 1)?
+        .checked_add(1)
+        .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
+    let payload = record::encode(&[
+        Value::Text("view".to_owned()),
+        Value::Text(create.name.clone()),
+        Value::Text(create.name.clone()),
+        Value::Integer(0),
+        Value::Text(create.sql.clone()),
+    ]);
+    BtreeWriter::table(pager, 1).insert_row(schema_rowid, &payload)?;
     pager.bump_schema_cookie();
     finish(pager)
 }

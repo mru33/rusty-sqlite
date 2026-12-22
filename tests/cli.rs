@@ -87,3 +87,115 @@ fn cli_supports_dot_commands() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_mode_csv_quotes_fields() {
+    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-csv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("csv.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, stdout, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(a, b);\n\
+         INSERT INTO t VALUES (1, 'x,y'), (2, 'q\"q');\n\
+         .headers on\n\
+         .mode csv\n\
+         SELECT a, b FROM t ORDER BY a;\n",
+    );
+    assert!(success, "stderr: {stderr}");
+    assert_eq!(stdout, "a,b\r\n1,\"x,y\"\r\n2,\"q\"\"q\"\r\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_mode_column_aligns_and_pads() {
+    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-col-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("column.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, stdout, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(a, b);\n\
+         INSERT INTO t VALUES (1, 'x'), (22, 'y');\n\
+         .headers on\n\
+         .mode column\n\
+         SELECT a, b FROM t ORDER BY a;\n",
+    );
+    assert!(success, "stderr: {stderr}");
+    assert_eq!(stdout, "a   b\n--  -\n 1  x\n22  y\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_read_executes_file_in_session() {
+    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-read-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("read.db");
+    let _ = std::fs::remove_file(&db);
+    let script = dir.join("script.sql");
+    std::fs::write(
+        &script,
+        "CREATE TABLE r(a);\n\
+         INSERT INTO r VALUES (7), (8);\n\
+         .headers on\n\
+         .mode csv\n\
+         SELECT * FROM r ORDER BY a;\n",
+    )
+    .unwrap();
+
+    let input = format!(".read {}\nSELECT a FROM r WHERE a = 7;\n", script.display());
+    let (success, stdout, stderr) = run_cli(&db, &input);
+    assert!(success, "stderr: {stderr}");
+    // The file's `.headers` and `.mode` settings persist for later statements.
+    assert_eq!(stdout, "a\r\n7\r\n8\r\na\r\n7\r\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_dump_renders_schema_and_data() {
+    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-dump-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("dump.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT);\n\
+         INSERT INTO people VALUES (1, 'ann'), (2, 'bob');\n\
+         CREATE INDEX idx_people_name ON people(name);\n",
+    );
+    assert!(success, "stderr: {stderr}");
+
+    let (success, stdout, stderr) = run_cli(&db, ".dump\n");
+    assert!(success, "stderr: {stderr}");
+    assert_eq!(
+        stdout,
+        "PRAGMA foreign_keys=OFF;\n\
+         BEGIN TRANSACTION;\n\
+         CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT);\n\
+         INSERT INTO people VALUES(1,'ann');\n\
+         INSERT INTO people VALUES(2,'bob');\n\
+         CREATE INDEX idx_people_name ON people(name);\n\
+         COMMIT;\n"
+    );
+
+    // A table argument limits the dump to that table's schema and rows.
+    let (success, stdout, stderr) = run_cli(&db, ".dump people\n");
+    assert!(success, "stderr: {stderr}");
+    assert_eq!(
+        stdout,
+        "PRAGMA foreign_keys=OFF;\n\
+         BEGIN TRANSACTION;\n\
+         CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT);\n\
+         INSERT INTO people VALUES(1,'ann');\n\
+         INSERT INTO people VALUES(2,'bob');\n\
+         COMMIT;\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

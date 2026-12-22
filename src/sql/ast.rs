@@ -365,6 +365,8 @@ pub struct TableRef {
     pub join: JoinKind,
     /// Optional `ON` condition.
     pub on: Option<Expr>,
+    /// Column names given by a view or CTE definition.
+    pub column_aliases: Vec<String>,
 }
 
 impl TableRef {
@@ -589,6 +591,30 @@ pub struct Pragma {
     pub value: Option<PragmaValue>,
 }
 
+/// A CREATE VIEW statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateView {
+    /// View name.
+    pub name: String,
+    /// Optional column names.
+    pub columns: Vec<String>,
+    /// The view's query.
+    pub select: Box<Select>,
+    /// The original statement text, stored in `sqlite_schema`.
+    pub sql: String,
+    /// Whether `IF NOT EXISTS` was given.
+    pub if_not_exists: bool,
+}
+
+/// A DROP VIEW statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropView {
+    /// View name.
+    pub name: String,
+    /// Whether `IF EXISTS` was given.
+    pub if_exists: bool,
+}
+
 /// A parsed statement.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
@@ -607,6 +633,10 @@ pub enum Statement {
     DropTable(DropTable),
     /// A DROP INDEX statement.
     DropIndex(DropIndex),
+    /// A CREATE VIEW statement.
+    CreateView(CreateView),
+    /// A DROP VIEW statement.
+    DropView(DropView),
     /// An UPDATE statement.
     Update(Update),
     /// A DELETE statement.

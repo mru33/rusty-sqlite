@@ -4,10 +4,10 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable, Delete,
-            DropIndex, DropTable, Expr, IndexOrigin, IndexedColumn, Insert, InsertSource, JoinKind,
-            Literal, OrderTerm, Pragma, PragmaValue, Select, SelectItem, Statement, TableDef,
-            TableRef, TableSource, UnaryOp, Update,
+            AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable,
+            CreateView, Delete, DropIndex, DropTable, DropView, Expr, IndexOrigin, IndexedColumn,
+            Insert, InsertSource, JoinKind, Literal, OrderTerm, Pragma, PragmaValue, Select,
+            SelectItem, Statement, TableDef, TableRef, TableSource, UnaryOp, Update,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -28,6 +28,11 @@ pub fn parse_table_def(sql: &str) -> Result<TableDef> {
 /// Parses a `CREATE INDEX` statement from stored schema SQL.
 pub fn parse_index_def(sql: &str) -> Result<CreateIndex> {
     Parser::new(lexer::tokenize(sql)?, sql).parse_create_index()
+}
+
+/// Parses a `CREATE VIEW` statement from stored schema SQL.
+pub fn parse_view_def(sql: &str) -> Result<CreateView> {
+    Parser::new(lexer::tokenize(sql)?, sql).parse_create_view()
 }
 
 struct Parser<'a> {
@@ -164,7 +169,12 @@ impl<'a> Parser<'a> {
             let index = self.peek_at_is_keyword(1, Keyword::Index)
                 || (self.peek_at_is_keyword(1, Keyword::Unique)
                     && self.peek_at_is_keyword(2, Keyword::Index));
-            if index {
+            let view = self.peek_at_is_keyword(1, Keyword::View)
+                || self.peek_at_is_keyword(1, Keyword::Temp)
+                || self.peek_at_is_keyword(1, Keyword::Temporary);
+            if view {
+                Statement::CreateView(self.parse_create_view()?)
+            } else if index {
                 Statement::CreateIndex(self.parse_create_index()?)
             } else {
                 let (name, def, if_not_exists) = self.parse_create_table()?;
@@ -179,6 +189,8 @@ impl<'a> Parser<'a> {
         } else if self.eat_keyword(Keyword::Drop) {
             if self.eat_keyword(Keyword::Index) {
                 Statement::DropIndex(self.parse_drop_index()?)
+            } else if self.eat_keyword(Keyword::View) {
+                Statement::DropView(self.parse_drop_view()?)
             } else {
                 Statement::DropTable(self.parse_drop_table()?)
             }
@@ -401,6 +413,7 @@ impl<'a> Parser<'a> {
             alias,
             join,
             on,
+            column_aliases: Vec::new(),
         })
     }
 
@@ -522,6 +535,61 @@ impl<'a> Parser<'a> {
             table,
             columns,
             unique,
+            sql,
+            if_not_exists,
+        })
+    }
+
+    fn parse_drop_view(&mut self) -> Result<DropView> {
+        let if_exists = if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let mut name = self.ident()?;
+        while self.eat_punct(Punct::Dot) {
+            name = self.ident()?;
+        }
+        Ok(DropView { name, if_exists })
+    }
+
+    fn parse_create_view(&mut self) -> Result<CreateView> {
+        self.expect_keyword(Keyword::Create)?;
+        if self.eat_keyword(Keyword::Temp) || self.eat_keyword(Keyword::Temporary) {
+            return Err(Error::Unsupported("temporary views"));
+        }
+        self.expect_keyword(Keyword::View)?;
+        let if_not_exists = if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let mut name = self.ident()?;
+        while self.eat_punct(Punct::Dot) {
+            name = self.ident()?;
+        }
+        let mut columns = Vec::new();
+        if self.eat_punct(Punct::LParen) {
+            columns.push(self.ident()?);
+            while self.eat_punct(Punct::Comma) {
+                columns.push(self.ident()?);
+            }
+            self.expect_punct(Punct::RParen)?;
+        }
+        self.expect_keyword(Keyword::As)?;
+        self.expect_keyword(Keyword::Select)?;
+        let select = match self.parse_select_statement()? {
+            Statement::Select(select) => Box::new(select),
+            _ => return Err(Error::Unsupported("compound SELECT in a view")),
+        };
+        let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
+        Ok(CreateView {
+            name,
+            columns,
+            select,
             sql,
             if_not_exists,
         })

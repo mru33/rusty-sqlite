@@ -546,6 +546,55 @@ fn a_failed_statement_leaves_no_changes() {
 }
 
 #[test]
+fn views_are_created_and_dropped_by_our_engine() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("views");
+    let _ = fs::remove_file(&db);
+    sqlite3(&db, "PRAGMA user_version = 1;");
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "CREATE TABLE t(a, b)").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (1, 'x'), (2, 'y')").unwrap();
+        executor::execute(
+            &mut pager,
+            "CREATE VIEW v AS SELECT a, b FROM t WHERE a > 1",
+        )
+        .unwrap();
+        executor::execute(&mut pager, "CREATE VIEW IF NOT EXISTS v AS SELECT 1").unwrap();
+        assert!(executor::execute(&mut pager, "INSERT INTO v VALUES (3, 'z')").is_err());
+    }
+
+    assert_eq!(sqlite3(&db, "SELECT * FROM v;").trim(), "2|y");
+    assert_eq!(
+        sqlite3(
+            &db,
+            "SELECT type, name, rootpage FROM sqlite_schema WHERE name = 'v';"
+        )
+        .trim(),
+        "view|v|0"
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "DROP VIEW v").unwrap();
+        assert!(executor::execute(&mut pager, "DROP VIEW v").is_err());
+        executor::execute(&mut pager, "DROP VIEW IF EXISTS v").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(
+        sqlite3(&db, "SELECT count(*) FROM sqlite_schema WHERE name = 'v';").trim(),
+        "0"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
 fn drop_index_is_visible_to_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

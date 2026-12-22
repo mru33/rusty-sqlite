@@ -1,4 +1,4 @@
-//! Read-side support for SQLite write-ahead logs.
+//! Read and write support for SQLite write-ahead logs.
 //!
 //! The WAL is a sequence of frames, each holding one database page. A
 //! frame whose "database size" field is non-zero commits everything up to
@@ -7,7 +7,10 @@
 
 use std::{
     collections::HashMap,
+    fs::OpenOptions,
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::error::{Error, Result};
@@ -51,6 +54,10 @@ fn word(bytes: &[u8], big_endian: bool) -> u32 {
     }
 }
 
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+}
+
 /// SQLite's cumulative WAL checksum over 32-bit words.
 pub fn checksum(big_endian: bool, mut state: [u32; 2], data: &[u8]) -> [u32; 2] {
     for pair in data.as_chunks::<8>().0 {
@@ -62,7 +69,16 @@ pub fn checksum(big_endian: bool, mut state: [u32; 2], data: &[u8]) -> [u32; 2] 
     state
 }
 
-/// A committed view of a WAL file, held in memory.
+/// A pseudo-random salt for a fresh WAL header. Sameness is harmless; the
+/// salt only distinguishes WAL generations.
+fn random_salt() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u32);
+    nanos ^ std::process::id().rotate_left(16)
+}
+
+/// A view of a WAL file that can also append frames.
 pub struct Wal {
     page_size: u32,
     db_size: u32,
@@ -70,6 +86,16 @@ pub struct Wal {
     image: Vec<u8>,
     /// Page number to the offset of its data in `image`.
     pages: HashMap<u32, usize>,
+    /// Whether frame checksums treat words as big-endian.
+    big_endian: bool,
+    /// The two salts in the current WAL header.
+    salt: [u32; 2],
+    /// Checkpoint sequence number from the WAL header.
+    checkpoint_seq: u32,
+    /// Checksum of the WAL header (also the start of the frame chain).
+    header_checksum: [u32; 2],
+    /// Checksum after the last committed frame.
+    commit_checksum: [u32; 2],
 }
 
 impl Wal {
@@ -79,6 +105,32 @@ impl Wal {
     /// ignored, and the whole file is snapshotted so a concurrent writer
     /// cannot change it under us.
     pub fn read(database: &Path, page_size_hint: Option<u32>) -> Result<Option<Self>> {
+        Ok(Self::read_inner(database, page_size_hint)?.filter(|wal| wal.mx_frame > 0))
+    }
+
+    /// Reads an existing WAL for appending, even when it has no committed
+    /// frames yet. Returns `None` when the header is missing or invalid.
+    pub fn open_for_write(database: &Path, page_size_hint: Option<u32>) -> Result<Option<Self>> {
+        Self::read_inner(database, page_size_hint)
+    }
+
+    /// An empty WAL state, used when the log file is empty or unusable.
+    pub fn empty(page_size: u32) -> Self {
+        Self {
+            page_size,
+            db_size: 0,
+            mx_frame: 0,
+            image: Vec::new(),
+            pages: HashMap::new(),
+            big_endian: false,
+            salt: [random_salt(), random_salt()],
+            checkpoint_seq: 0,
+            header_checksum: [0, 0],
+            commit_checksum: [0, 0],
+        }
+    }
+
+    fn read_inner(database: &Path, page_size_hint: Option<u32>) -> Result<Option<Self>> {
         let Ok(image) = std::fs::read(wal_path(database)) else {
             return Ok(None);
         };
@@ -106,6 +158,7 @@ impl Wal {
             ));
         }
 
+        let checkpoint_seq = be_u32(&image, 12);
         let salt = [be_u32(&image, 16), be_u32(&image, 20)];
         let header_checksum = [be_u32(&image, 24), be_u32(&image, 28)];
         if checksum(big_endian, [0, 0], &image[0..24]) != header_checksum {
@@ -114,6 +167,7 @@ impl Wal {
 
         let frame_size = FRAME_HEADER_SIZE + page_size as usize;
         let mut state = header_checksum;
+        let mut commit_checksum = header_checksum;
         let mut pending: Vec<(u32, usize)> = Vec::new();
         let mut pages: HashMap<u32, usize> = HashMap::new();
         let mut db_size = 0;
@@ -146,6 +200,7 @@ impl Wal {
             if truncate != 0 {
                 mx_frame = frame;
                 db_size = truncate;
+                commit_checksum = state;
                 for (page, data) in pending.drain(..) {
                     pages.insert(page, data);
                 }
@@ -153,9 +208,6 @@ impl Wal {
             offset += frame_size;
         }
 
-        if mx_frame == 0 {
-            return Ok(None);
-        }
         pages.retain(|&page, _| page <= db_size);
         Ok(Some(Self {
             page_size,
@@ -163,6 +215,11 @@ impl Wal {
             mx_frame,
             image,
             pages,
+            big_endian,
+            salt,
+            checkpoint_seq,
+            header_checksum,
+            commit_checksum,
         }))
     }
 
@@ -190,6 +247,160 @@ impl Wal {
         self.pages
             .get(&pgno)
             .map(|&offset| &self.image[offset..offset + self.page_size as usize])
+    }
+
+    /// Every committed page, in ascending page order.
+    #[must_use]
+    pub fn committed_pages(&self) -> Vec<(u32, Vec<u8>)> {
+        let mut numbers: Vec<u32> = self
+            .pages
+            .keys()
+            .copied()
+            .filter(|&page| page <= self.db_size)
+            .collect();
+        numbers.sort_unstable();
+        numbers
+            .into_iter()
+            .filter_map(|page| self.page(page).map(|data| (page, data.to_vec())))
+            .collect()
+    }
+
+    /// Appends frames for one transaction and commits them.
+    ///
+    /// `frames` must be ordered by ascending page number; the last frame
+    /// carries `db_size`. Frames after the last commit (from a crashed or
+    /// rolled-back writer) are overwritten and the file is truncated to the
+    /// new end.
+    pub fn append(
+        &mut self,
+        database: &Path,
+        frames: &[(u32, Vec<u8>)],
+        db_size: u32,
+    ) -> Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        if self.image.len() < WAL_HEADER_SIZE {
+            self.write_header(database)?;
+        }
+
+        let page_size = self.page_size as usize;
+        let frame_size = FRAME_HEADER_SIZE + page_size;
+        let start_frame = self.mx_frame;
+        let start_offset = WAL_HEADER_SIZE + start_frame as usize * frame_size;
+
+        let mut state = self.commit_checksum;
+        let mut buffer = Vec::with_capacity(frames.len() * frame_size);
+        for (index, (pgno, data)) in frames.iter().enumerate() {
+            if data.len() != page_size {
+                return Err(Error::InvalidDatabase("WAL frame has the wrong size"));
+            }
+            let commit_size = if index + 1 == frames.len() {
+                db_size
+            } else {
+                0
+            };
+
+            let mut frame_header = [0u8; FRAME_HEADER_SIZE];
+            put_u32(&mut frame_header, 0, *pgno);
+            put_u32(&mut frame_header, 4, commit_size);
+            put_u32(&mut frame_header, 8, self.salt[0]);
+            put_u32(&mut frame_header, 12, self.salt[1]);
+            state = checksum(self.big_endian, state, &frame_header[0..8]);
+            state = checksum(self.big_endian, state, data);
+            put_u32(&mut frame_header, 16, state[0]);
+            put_u32(&mut frame_header, 20, state[1]);
+
+            buffer.extend_from_slice(&frame_header);
+            buffer.extend_from_slice(data);
+        }
+
+        let end_offset = start_offset + buffer.len();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(wal_path(database))?;
+        file.seek(SeekFrom::Start(start_offset as u64))?;
+        file.write_all(&buffer)?;
+        file.set_len(end_offset as u64)?;
+        file.sync_all()?;
+
+        // Mirror the file in the in-memory snapshot used for reads.
+        if self.image.len() > start_offset {
+            self.image.truncate(start_offset);
+        } else if self.image.len() < start_offset {
+            self.image.resize(start_offset, 0);
+        }
+        self.image.extend_from_slice(&buffer);
+
+        let mut frame_number = start_frame;
+        for (pgno, _) in frames {
+            frame_number += 1;
+            let data_offset =
+                WAL_HEADER_SIZE + (frame_number as usize - 1) * frame_size + FRAME_HEADER_SIZE;
+            self.pages.insert(*pgno, data_offset);
+        }
+        self.mx_frame = frame_number;
+        self.db_size = db_size;
+        self.commit_checksum = state;
+        self.pages.retain(|&page, _| page <= db_size);
+        Ok(())
+    }
+
+    /// Writes a fresh WAL header, discarding any frames. Salts and the
+    /// checkpoint sequence advance when a checkpoint restarted the log.
+    fn write_header(&mut self, database: &Path) -> Result<()> {
+        let mut header = [0u8; WAL_HEADER_SIZE];
+        let magic = if self.big_endian {
+            WAL_MAGIC | 1
+        } else {
+            WAL_MAGIC
+        };
+        put_u32(&mut header, 0, magic);
+        put_u32(&mut header, 4, WAL_VERSION);
+        put_u32(&mut header, 8, self.page_size);
+        put_u32(&mut header, 12, self.checkpoint_seq);
+        put_u32(&mut header, 16, self.salt[0]);
+        put_u32(&mut header, 20, self.salt[1]);
+        let header_checksum = checksum(self.big_endian, [0, 0], &header[0..24]);
+        put_u32(&mut header, 24, header_checksum[0]);
+        put_u32(&mut header, 28, header_checksum[1]);
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(wal_path(database))?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header)?;
+        file.set_len(WAL_HEADER_SIZE as u64)?;
+        file.sync_all()?;
+
+        self.header_checksum = header_checksum;
+        self.commit_checksum = header_checksum;
+        self.image = header.to_vec();
+        self.pages.clear();
+        self.mx_frame = 0;
+        self.db_size = 0;
+        Ok(())
+    }
+
+    /// Prepares the next write to start at frame one of a fresh WAL.
+    ///
+    /// The next commit writes a new header with an incremented checkpoint
+    /// sequence, `salt1 + 1` and a fresh `salt2`, matching SQLite's log
+    /// restart protocol.
+    pub fn reset_after_checkpoint(&mut self) {
+        self.checkpoint_seq = self.checkpoint_seq.wrapping_add(1);
+        self.salt[0] = self.salt[0].wrapping_add(1);
+        self.salt[1] = random_salt();
+        self.image.clear();
+        self.pages.clear();
+        self.mx_frame = 0;
+        self.db_size = 0;
+        self.header_checksum = [0, 0];
+        self.commit_checksum = [0, 0];
     }
 }
 
@@ -264,6 +475,42 @@ mod tests {
         assert_eq!(wal.page(1), Some(&page1[..]));
         assert_eq!(wal.page(2), Some(&page2[..]));
         assert_eq!(wal.page(3), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appends_after_the_last_commit_and_overwrites_uncommitted_frames() {
+        let dir = std::env::temp_dir().join(format!("rusty-wal-append-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let database = dir.join("wal.db");
+        std::fs::write(&database, [0u8; 100]).unwrap();
+
+        let page_size = 512u32;
+        let salt = [3, 5];
+        let header = header(page_size, salt);
+        let mut state = [be_u32(&header, 24), be_u32(&header, 28)];
+        let mut image = header;
+        let (data, next) = frame(state, 1, 2, salt, &[1u8; 512]);
+        image.extend_from_slice(&data);
+        state = next;
+        let (data, _) = frame(state, 2, 0, salt, &[7u8; 512]);
+        image.extend_from_slice(&data);
+        std::fs::write(wal_path(&database), &image).unwrap();
+
+        let mut wal = Wal::open_for_write(&database, Some(page_size))
+            .unwrap()
+            .unwrap();
+        assert_eq!(wal.mx_frame(), 1);
+        wal.append(&database, &[(2, vec![2u8; 512])], 2).unwrap();
+        assert_eq!(wal.mx_frame(), 2);
+        assert_eq!(wal.page(2), Some(&[2u8; 512][..]));
+
+        let reread = Wal::read(&database, Some(page_size)).unwrap().unwrap();
+        assert_eq!(reread.db_size(), 2);
+        assert_eq!(reread.mx_frame(), 2);
+        assert_eq!(reread.page(1), Some(&[1u8; 512][..]));
+        assert_eq!(reread.page(2), Some(&[2u8; 512][..]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

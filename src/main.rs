@@ -1,5 +1,7 @@
 use std::{
-    io::{BufRead, IsTerminal, Write},
+    fmt::Write as _,
+    fs::File,
+    io::{BufRead, BufReader, IsTerminal, Write},
     process::ExitCode,
 };
 
@@ -35,37 +37,244 @@ fn open_database(path: &str) -> rusty_sqlite::Result<Pager> {
 
 fn run_query(path: &str, sql: &str) -> rusty_sqlite::Result<()> {
     let mut pager = open_database(path)?;
-    run_statement(&mut pager, sql, false)
+    run_statement(&mut pager, sql, &Settings::default())
 }
 
-fn run_statement(pager: &mut Pager, sql: &str, headers: bool) -> rusty_sqlite::Result<()> {
+fn run_statement(pager: &mut Pager, sql: &str, settings: &Settings) -> rusty_sqlite::Result<()> {
     let result = executor::execute(pager, sql)?;
-    if headers && !result.columns.is_empty() {
-        println!("{}", result.columns.join("|"));
-    }
-    for row in result.rows {
-        println!("{}", render_row(&row));
-    }
+    print_result(&result, settings);
     Ok(())
 }
 
-fn render_row(values: &[Value]) -> String {
-    values
-        .iter()
-        .map(Value::to_cli_string)
-        .collect::<Vec<_>>()
-        .join("|")
+/// Session state shared by the REPL, dot-commands and `.read` files.
+struct Settings {
+    headers: bool,
+    mode: Mode,
 }
 
-/// Reads SQL (and dot-commands) from standard input until EOF.
-fn repl(path: &str) -> rusty_sqlite::Result<()> {
-    let stdin = std::io::stdin();
-    let interactive = stdin.is_terminal();
-    let mut input = stdin.lock();
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            headers: false,
+            mode: Mode::List,
+        }
+    }
+}
 
-    let mut pager = open_database(path)?;
+/// Output formats supported by `.mode`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    List,
+    Csv,
+    Column,
+    Tabs,
+    Quote,
+}
+
+impl Mode {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "list" => Some(Self::List),
+            "csv" => Some(Self::Csv),
+            "column" => Some(Self::Column),
+            "tabs" => Some(Self::Tabs),
+            "quote" => Some(Self::Quote),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Csv => "csv",
+            Self::Column => "column",
+            Self::Tabs => "tabs",
+            Self::Quote => "quote",
+        }
+    }
+
+    fn separator(self) -> char {
+        match self {
+            Self::Csv | Self::Quote => ',',
+            Self::Tabs => '\t',
+            Self::List | Self::Column => '|',
+        }
+    }
+}
+
+fn print_result(result: &executor::QueryResult, settings: &Settings) {
+    let show_headers = settings.headers && !result.columns.is_empty();
+    match settings.mode {
+        Mode::List | Mode::Tabs => {
+            let separator = settings.mode.separator();
+            if show_headers {
+                println!("{}", result.columns.join(&separator.to_string()));
+            }
+            for row in &result.rows {
+                let cells: Vec<String> = row.iter().map(Value::to_cli_string).collect();
+                println!("{}", cells.join(&separator.to_string()));
+            }
+        }
+        Mode::Csv => {
+            if show_headers {
+                print_csv_row(
+                    &result
+                        .columns
+                        .iter()
+                        .map(|c| csv_text(c))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            for row in &result.rows {
+                let cells: Vec<String> = row
+                    .iter()
+                    .map(|value| match value {
+                        Value::Null => String::new(),
+                        other => csv_text(&other.to_cli_string()),
+                    })
+                    .collect();
+                print_csv_row(&cells);
+            }
+        }
+        Mode::Quote => {
+            if show_headers {
+                let cells: Vec<String> = result.columns.iter().map(|c| quote_text(c)).collect();
+                println!("{}", cells.join(","));
+            }
+            for row in &result.rows {
+                let cells: Vec<String> = row.iter().map(quote_value).collect();
+                println!("{}", cells.join(","));
+            }
+        }
+        Mode::Column => print_columns(result, settings.headers),
+    }
+}
+
+fn print_csv_row(cells: &[String]) {
+    println!("{}\r", cells.join(","));
+}
+
+/// Quotes a field the way sqlite3's CSV mode does: RFC 4180 quoting, plus
+/// quoting for empty strings and fields with leading or trailing spaces.
+fn csv_text(text: &str) -> String {
+    let needs_quotes = text.is_empty()
+        || text.starts_with(' ')
+        || text.ends_with(' ')
+        || text.contains(['"', ',', '\n', '\r']);
+    if needs_quotes {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_owned()
+    }
+}
+
+fn quote_text(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn quote_value(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Integer(_) | Value::Real(_) => value.to_cli_string(),
+        Value::Text(text) => quote_text(text),
+        Value::Blob(bytes) => {
+            let mut hex = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            format!("x'{hex}'")
+        }
+    }
+}
+
+fn print_columns(result: &executor::QueryResult, headers: bool) {
+    let mut table: Vec<Vec<String>> = Vec::new();
+    let mut numeric: Vec<Vec<bool>> = Vec::new();
+    if headers && !result.columns.is_empty() {
+        table.push(result.columns.clone());
+        numeric.push(vec![false; result.columns.len()]);
+    }
+    for row in &result.rows {
+        table.push(row.iter().map(Value::to_cli_string).collect());
+        numeric.push(
+            row.iter()
+                .map(|value| matches!(value, Value::Integer(_) | Value::Real(_)))
+                .collect(),
+        );
+    }
+
+    let columns = table.iter().map(Vec::len).max().unwrap_or(0);
+    let mut widths = vec![0; columns];
+    for row in &table {
+        for (index, cell) in row.iter().enumerate() {
+            widths[index] = widths[index].max(display_width(cell));
+        }
+    }
+
+    for (row_index, row) in table.iter().enumerate() {
+        let is_header = headers && row_index == 0;
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| {
+                let width = widths[index];
+                if is_header {
+                    center(cell, width)
+                } else if numeric[row_index][index] {
+                    pad_left(cell, width)
+                } else {
+                    pad_right(cell, width)
+                }
+            })
+            .collect();
+        println!("{}", cells.join("  ").trim_end());
+        if is_header {
+            let dashes: Vec<String> = widths.iter().map(|width| "-".repeat(*width)).collect();
+            println!("{}", dashes.join("  "));
+        }
+    }
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().count()
+}
+
+fn center(text: &str, width: usize) -> String {
+    let padding = width.saturating_sub(display_width(text));
+    let left = padding / 2;
+    format!("{}{}{}", " ".repeat(left), text, " ".repeat(padding - left))
+}
+
+fn pad_left(text: &str, width: usize) -> String {
+    format!(
+        "{}{text}",
+        " ".repeat(width.saturating_sub(display_width(text)))
+    )
+}
+
+fn pad_right(text: &str, width: usize) -> String {
+    format!(
+        "{text}{}",
+        " ".repeat(width.saturating_sub(display_width(text)))
+    )
+}
+
+#[derive(PartialEq, Eq)]
+enum DotResult {
+    Continue,
+    Quit,
+    Read(String),
+}
+
+/// Reads SQL (and dot-commands) until EOF, returning `Quit` when the input
+/// asked to exit. `.read` files recurse through the same loop.
+fn run_input<R: BufRead>(
+    input: &mut R,
+    pager: &mut Pager,
+    settings: &mut Settings,
+    interactive: bool,
+) -> rusty_sqlite::Result<DotResult> {
     let mut buffer = String::new();
-    let mut headers = false;
 
     loop {
         if interactive {
@@ -85,8 +294,14 @@ fn repl(path: &str) -> rusty_sqlite::Result<()> {
         let trimmed = line.trim();
 
         if buffer.trim().is_empty() && trimmed.starts_with('.') {
-            if dot_command(trimmed, &mut pager, &mut headers)? == DotResult::Quit {
-                return Ok(());
+            match dot_command(trimmed, pager, settings)? {
+                DotResult::Quit => return Ok(DotResult::Quit),
+                DotResult::Read(path) => {
+                    if let Some(result) = read_file(&path, pager, settings)? {
+                        return Ok(result);
+                    }
+                }
+                DotResult::Continue => {}
             }
             continue;
         }
@@ -95,7 +310,7 @@ fn repl(path: &str) -> rusty_sqlite::Result<()> {
         if trimmed.ends_with(';') {
             let sql = buffer.trim().to_owned();
             buffer.clear();
-            if let Err(err) = run_statement(&mut pager, &sql, headers) {
+            if let Err(err) = run_statement(pager, &sql, settings) {
                 eprintln!("error: {err}");
             }
         }
@@ -103,21 +318,53 @@ fn repl(path: &str) -> rusty_sqlite::Result<()> {
 
     let sql = buffer.trim().to_owned();
     if !sql.is_empty() {
-        run_statement(&mut pager, &sql, headers)?;
+        run_statement(pager, &sql, settings)?;
     }
-    Ok(())
+    Ok(DotResult::Continue)
 }
 
-#[derive(PartialEq, Eq)]
-enum DotResult {
-    Continue,
-    Quit,
+/// Executes a `.read` file in the current session. Returns `Some(Quit)` when
+/// the file asks to exit the whole shell.
+fn read_file(
+    path: &str,
+    pager: &mut Pager,
+    settings: &mut Settings,
+) -> rusty_sqlite::Result<Option<DotResult>> {
+    if path.is_empty() {
+        eprintln!("usage: .read FILE");
+        return Ok(None);
+    }
+    match File::open(path) {
+        Ok(file) => {
+            let mut reader = BufReader::new(file);
+            match run_input(&mut reader, pager, settings, false)? {
+                DotResult::Quit => Ok(Some(DotResult::Quit)),
+                DotResult::Continue | DotResult::Read(_) => Ok(None),
+            }
+        }
+        Err(err) => {
+            eprintln!("Error: cannot open \"{path}\": {err}");
+            Ok(None)
+        }
+    }
+}
+
+/// The interactive loop over standard input.
+fn repl(path: &str) -> rusty_sqlite::Result<()> {
+    let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
+    let mut input = stdin.lock();
+
+    let mut pager = open_database(path)?;
+    let mut settings = Settings::default();
+    run_input(&mut input, &mut pager, &mut settings, interactive)?;
+    Ok(())
 }
 
 fn dot_command(
     line: &str,
     pager: &mut Pager,
-    headers: &mut bool,
+    settings: &mut Settings,
 ) -> rusty_sqlite::Result<DotResult> {
     let mut parts = line.split_whitespace();
     let command = parts.next().unwrap_or("");
@@ -126,8 +373,11 @@ fn dot_command(
     match command {
         ".quit" | ".exit" => return Ok(DotResult::Quit),
         ".help" => {
+            println!(".dump [table]     render the database as SQL");
             println!(".headers on|off   show column names");
             println!(".indexes [table]  list indexes");
+            println!(".mode MODE        output format: list, csv, column, tabs, quote");
+            println!(".read FILE        execute SQL and dot-commands from FILE");
             println!(".schema [name]    show the schema SQL");
             println!(".tables           list tables");
             println!(".quit             exit");
@@ -159,12 +409,100 @@ fn dot_command(
                 }
             }
         }
+        ".mode" => match argument {
+            Some(name) => match Mode::parse(name) {
+                Some(mode) => settings.mode = mode,
+                None => eprintln!("unknown mode: {name} (use list, csv, column, tabs or quote)"),
+            },
+            None => println!(".mode {}", settings.mode.name()),
+        },
         ".headers" => match argument {
-            Some("on") => *headers = true,
-            Some("off") => *headers = false,
+            Some("on") => settings.headers = true,
+            Some("off") => settings.headers = false,
             _ => eprintln!("usage: .headers on|off"),
         },
+        ".read" => return Ok(DotResult::Read(argument.unwrap_or("").to_owned())),
+        ".dump" => dump(pager, argument)?,
         other => eprintln!("unknown command: {other}"),
     }
     Ok(DotResult::Continue)
+}
+
+/// Writes the database as SQL: schema, table contents, then views, triggers
+/// and indexes (matching sqlite3's `.dump` ordering).
+fn dump(pager: &mut Pager, table: Option<&str>) -> rusty_sqlite::Result<()> {
+    let entries = schema::load(pager)?;
+    println!("PRAGMA foreign_keys=OFF;");
+    println!("BEGIN TRANSACTION;");
+
+    if let Some(name) = table {
+        for entry in &entries {
+            if entry.kind == "table"
+                && entry.name.eq_ignore_ascii_case(name)
+                && !entry.name.starts_with("sqlite_")
+            {
+                dump_table(pager, entry)?;
+            }
+        }
+    } else {
+        for entry in &entries {
+            if entry.kind == "table" && !entry.name.starts_with("sqlite_") {
+                dump_table(pager, entry)?;
+            }
+        }
+        for kind in ["view", "trigger", "index"] {
+            for entry in &entries {
+                if entry.kind == kind
+                    && let Some(sql) = &entry.sql
+                {
+                    println!("{sql};");
+                }
+            }
+        }
+        if entries.iter().any(|entry| entry.name == "sqlite_sequence") {
+            dump_sequence(pager);
+        }
+    }
+
+    println!("COMMIT;");
+    Ok(())
+}
+
+fn dump_table(pager: &mut Pager, entry: &schema::SchemaEntry) -> rusty_sqlite::Result<()> {
+    if let Some(sql) = &entry.sql {
+        println!("{sql};");
+    }
+    let name = quote_identifier(&entry.name);
+    let result = executor::execute(pager, &format!("SELECT * FROM {name}"))?;
+    for row in result.rows {
+        let values: Vec<String> = row.iter().map(quote_value).collect();
+        println!("INSERT INTO {name} VALUES({});", values.join(","));
+    }
+    Ok(())
+}
+
+/// Dumps the `sqlite_sequence` bookkeeping table used by AUTOINCREMENT.
+fn dump_sequence(pager: &mut Pager) {
+    if let Ok(result) = executor::execute(pager, "SELECT name, seq FROM sqlite_sequence") {
+        println!("PRAGMA writable_schema=ON;");
+        println!("CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);");
+        println!("DELETE FROM sqlite_sequence;");
+        for row in result.rows {
+            let values: Vec<String> = row.iter().map(quote_value).collect();
+            println!("INSERT INTO sqlite_sequence VALUES({});", values.join(","));
+        }
+        println!("PRAGMA writable_schema=OFF;");
+    }
+}
+
+/// Quotes an identifier only when it is not a plain name.
+fn quote_identifier(name: &str) -> String {
+    let simple = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if simple {
+        name.to_owned()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
 }

@@ -80,7 +80,9 @@ fn setup_select() -> PathBuf {
          CREATE TABLE cmp(x INTEGER, y TEXT);\
          INSERT INTO cmp VALUES ('1', 1);\
          CREATE TABLE d(x);\
-         INSERT INTO d VALUES (1), (1.0), ('1'), (NULL), (2), (2.0), (2), (NULL), ('a'), ('A'), (0), (0.0);",
+         INSERT INTO d VALUES (1), (1.0), ('1'), (NULL), (2), (2.0), (2), (NULL), ('a'), ('A'), (0), (0.0);\
+         CREATE VIEW v_t AS SELECT a, b FROM t;\
+         CREATE VIEW v_u AS SELECT id, v FROM u WHERE id > 1;",
     );
     db
 }
@@ -301,6 +303,12 @@ const QUERIES: &[&str] = &[
     "PRAGMA index_list(t)",
     "PRAGMA integrity_check",
     "PRAGMA quick_check",
+    "SELECT * FROM v_t ORDER BY a",
+    "SELECT v_t.a FROM v_t WHERE v_t.b IS NOT NULL ORDER BY 1",
+    "SELECT * FROM v_t JOIN u ON v_t.a = u.id ORDER BY 1",
+    "SELECT count(*) FROM v_u",
+    "SELECT * FROM (SELECT * FROM v_t WHERE a < 3) AS q ORDER BY 1",
+    "SELECT * FROM v_t WHERE a IN (SELECT id FROM u) ORDER BY 1",
 ];
 
 #[test]
