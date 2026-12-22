@@ -27,6 +27,8 @@ pub const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 const JOURNAL_HEADER_SIZE: usize = 28;
 const JOURNAL_SECTOR_SIZE: u32 = 512;
+/// Checkpoint automatically once the WAL holds this many frames.
+const AUTO_CHECKPOINT_FRAMES: u32 = 1000;
 
 /// Text encoding of the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -934,9 +936,12 @@ impl Pager {
             .clone()
             .ok_or(Error::Unsupported("WAL for an unnamed database"))?;
         let db_size = self.db_size_pages;
+        // Frames past the committed database size are never read; SQLite
+        // drops them before writing too.
         let frames: Vec<(u32, Vec<u8>)> = self
             .dirty
             .iter()
+            .filter(|&&page_number| page_number <= db_size)
             .map(|&page_number| {
                 self.cache
                     .get(&page_number)
@@ -954,6 +959,17 @@ impl Pager {
         self.dirty.clear();
         self.savepoints.clear();
         self.original_pages = self.db_size_pages;
+
+        // Bound the log's growth like SQLite's automatic checkpoint. A
+        // failed checkpoint keeps the WAL authoritative, so it loses
+        // nothing.
+        if self
+            .wal
+            .as_ref()
+            .is_some_and(|wal| wal.mx_frame() >= AUTO_CHECKPOINT_FRAMES)
+        {
+            let _ = self.checkpoint();
+        }
         Ok(())
     }
 

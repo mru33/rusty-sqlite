@@ -54,14 +54,15 @@ fn run_statement(pager: &mut Pager, sql: &str, settings: &Settings) -> rusty_sql
 
 /// Session state shared by the REPL, dot-commands and `.read` files.
 struct Settings {
-    headers: bool,
+    /// `None` means the mode's default (headers on for column mode).
+    headers: Option<bool>,
     mode: Mode,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            headers: false,
+            headers: None,
             mode: Mode::List,
         }
     }
@@ -109,7 +110,13 @@ impl Mode {
 }
 
 fn print_result(result: &executor::QueryResult, settings: &Settings) {
-    let show_headers = settings.headers && !result.columns.is_empty();
+    // Column mode shows headers unless told otherwise; the others hide
+    // them by default.
+    let show_headers = !result.columns.is_empty()
+        && match settings.headers {
+            Some(value) => value,
+            None => settings.mode == Mode::Column,
+        };
     match settings.mode {
         Mode::List | Mode::Tabs => {
             let separator = settings.mode.separator();
@@ -152,7 +159,7 @@ fn print_result(result: &executor::QueryResult, settings: &Settings) {
                 println!("{}", cells.join(","));
             }
         }
-        Mode::Column => print_columns(result, settings.headers),
+        Mode::Column => print_columns(result, show_headers),
     }
 }
 
@@ -462,27 +469,32 @@ fn dot_command(
             println!(".quit             exit");
         }
         ".tables" => {
-            for entry in schema::load(pager)? {
-                if entry.kind == "table" && !entry.name.starts_with("sqlite_") {
-                    println!("{}", entry.name);
-                }
-            }
+            let pattern = argument.unwrap_or("%");
+            let names: Vec<String> = schema::load(pager)?
+                .into_iter()
+                .filter(|entry| matches!(entry.kind.as_str(), "table" | "view"))
+                .filter(|entry| !entry.name.starts_with("sqlite_"))
+                .map(|entry| entry.name)
+                .filter(|name| matches_pattern(name, pattern))
+                .collect();
+            print_columnized(&names);
         }
         ".indexes" => {
+            let pattern = argument.unwrap_or("%");
             for entry in schema::load(pager)? {
                 if entry.kind == "index"
-                    && argument.is_none_or(|table| entry.table_name.eq_ignore_ascii_case(table))
+                    && !entry.name.starts_with("sqlite_")
+                    && matches_pattern(&entry.name, pattern)
                 {
                     println!("{}", entry.name);
                 }
             }
         }
         ".schema" => {
+            let pattern = argument.unwrap_or("%");
             for entry in schema::load(pager)? {
-                let matches = argument.is_none_or(|name| {
-                    entry.name.eq_ignore_ascii_case(name)
-                        || entry.table_name.eq_ignore_ascii_case(name)
-                });
+                let matches = matches_pattern(&entry.name, pattern)
+                    || matches_pattern(&entry.table_name, pattern);
                 if matches && let Some(sql) = entry.sql {
                     println!("{sql};");
                 }
@@ -495,12 +507,19 @@ fn dot_command(
             },
             None => println!(".mode {}", settings.mode.name()),
         },
-        ".headers" => match argument {
-            Some("on") => settings.headers = true,
-            Some("off") => settings.headers = false,
+        ".headers" => match argument.map(str::to_ascii_lowercase).as_deref() {
+            Some("on" | "yes" | "true" | "1" | "always") => settings.headers = Some(true),
+            Some("off" | "no" | "false" | "0") => settings.headers = Some(false),
             _ => eprintln!("usage: .headers on|off"),
         },
-        ".read" => return Ok(DotResult::Read(argument.unwrap_or("").to_owned())),
+        ".read" => {
+            let target = line.strip_prefix(".read").unwrap_or("").trim();
+            let target = target
+                .strip_prefix('"')
+                .and_then(|target| target.strip_suffix('"'))
+                .unwrap_or(target);
+            return Ok(DotResult::Read(target.to_owned()));
+        }
         ".dump" => dump(pager, argument)?,
         other => eprintln!("unknown command: {other}"),
     }
@@ -578,10 +597,51 @@ fn dump_sequence(pager: &mut Pager) {
 fn quote_identifier(name: &str) -> String {
     let simple = !name.is_empty()
         && !name.starts_with(|c: char| c.is_ascii_digit())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !is_keyword(name);
     if simple {
         name.to_owned()
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+fn is_keyword(name: &str) -> bool {
+    matches!(
+        rusty_sqlite::sql::lexer::tokenize(name),
+        Ok(tokens) if matches!(tokens.first().map(|token| &token.kind), Some(TokenKind::Keyword(_)))
+    )
+}
+
+/// SQLite `LIKE` matching (`%` and `_`, ASCII case-insensitive).
+fn matches_pattern(name: &str, pattern: &str) -> bool {
+    fn helper(name: &[u8], pattern: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => name.is_empty(),
+            Some((b'%', rest)) => (0..=name.len()).any(|skip| helper(&name[skip..], rest)),
+            Some((b'_', rest)) => !name.is_empty() && helper(&name[1..], rest),
+            Some((expected, rest)) => {
+                name.first()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+                    && helper(&name[1..], rest)
+            }
+        }
+    }
+    helper(name.as_bytes(), pattern.as_bytes())
+}
+
+/// Prints names in padded columns.
+fn print_columnized(names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let width = names.iter().map(String::len).max().unwrap_or(0) + 2;
+    let per_line = (80 / width).max(1);
+    for chunk in names.chunks(per_line) {
+        let mut line = String::new();
+        for name in chunk {
+            let _ = write!(line, "{name:<width$}");
+        }
+        println!("{}", line.trim_end());
     }
 }
