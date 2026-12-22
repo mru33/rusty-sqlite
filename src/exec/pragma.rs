@@ -83,7 +83,7 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             None,
         ),
         "encoding" => Ok(encoding(pager, pragma)),
-        "journal_mode" => journal_mode(pragma),
+        "journal_mode" => journal_mode(pager, pragma),
         "synchronous" => Ok(match &pragma.value {
             None => result(&["synchronous"], vec![vec![Value::Integer(2)]]),
             Some(_) => empty(),
@@ -143,14 +143,20 @@ fn encoding(pager: &Pager, pragma: &Pragma) -> QueryResult {
     result(&["encoding"], vec![vec![Value::Text(name.to_owned())]])
 }
 
-fn journal_mode(pragma: &Pragma) -> Result<QueryResult> {
+fn journal_mode(pager: &Pager, pragma: &Pragma) -> Result<QueryResult> {
+    let current = if pager.has_wal() { "wal" } else { "delete" };
     let mode = match &pragma.value {
-        None => "delete".to_owned(),
+        None => current.to_owned(),
         Some(value) => {
             let mode = value.text().to_ascii_lowercase();
             match mode.as_str() {
-                "wal" => return Err(Error::Unsupported("WAL journal mode")),
-                "delete" | "truncate" | "persist" | "memory" | "off" => mode,
+                "wal" if current != "wal" => {
+                    return Err(Error::Unsupported("switching to WAL journal mode"));
+                }
+                "delete" if current == "wal" => {
+                    return Err(Error::Unsupported("leaving WAL journal mode"));
+                }
+                "wal" | "delete" | "truncate" | "persist" | "memory" | "off" => mode,
                 other => return Err(Error::Message(format!("unknown journal mode: {other}"))),
             }
         }
@@ -491,7 +497,10 @@ fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
 fn integrity_check(pager: &mut Pager, _pragma: &Pragma, column: &str) -> Result<QueryResult> {
     let mut problems = Vec::new();
 
-    if let Some(path) = pager.path()
+    // With a WAL the main file may be frozen at the last checkpoint, so
+    // its length says nothing about the logical database size.
+    if !pager.has_wal()
+        && let Some(path) = pager.path()
         && let Ok(metadata) = std::fs::metadata(path)
     {
         let page_size = u64::from(pager.header().page_size);
@@ -506,7 +515,9 @@ fn integrity_check(pager: &mut Pager, _pragma: &Pragma, column: &str) -> Result<
         if entry.root_page == 0 {
             continue;
         }
-        let check = if entry.kind == "index" {
+        // WITHOUT ROWID tables are index b-trees.
+        let is_index_tree = entry.kind == "index" || is_without_rowid(entry);
+        let check = if is_index_tree {
             check_index(pager, entry.root_page)
         } else {
             table::scan(pager, entry.root_page).map(|_| ())
@@ -531,6 +542,20 @@ fn integrity_check(pager: &mut Pager, _pragma: &Pragma, column: &str) -> Result<
                 .collect(),
         ))
     }
+}
+
+/// Whether a schema entry is a WITHOUT ROWID table (an index b-tree).
+fn is_without_rowid(entry: &schema::SchemaEntry) -> bool {
+    entry
+        .sql
+        .as_deref()
+        .filter(|sql| {
+            sql.trim_start()
+                .to_ascii_uppercase()
+                .starts_with("CREATE TABLE")
+        })
+        .and_then(|sql| parser::parse_table_def(sql).ok())
+        .is_some_and(|def| def.without_rowid)
 }
 
 fn check_index(pager: &mut Pager, root: u32) -> Result<()> {

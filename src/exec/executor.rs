@@ -2664,8 +2664,12 @@ fn max_rowid(pager: &mut Pager, root: u32) -> Result<i64> {
     Ok(btree::max_rowid(pager, root)?.unwrap_or(0))
 }
 
-fn load_table_for_write(pager: &mut Pager, name: &str) -> Result<(u32, TableDef)> {
-    if name.to_ascii_lowercase().starts_with("sqlite_") {
+fn load_table_for_write(pager: &mut Pager, name: &str) -> Result<(u32, TableDef, String)> {
+    // `sqlite_sequence` is a normal table for user statements; internal
+    // maintenance bypasses this path.
+    if name.to_ascii_lowercase().starts_with("sqlite_")
+        && !name.eq_ignore_ascii_case(sequence::TABLE)
+    {
         return Err(Error::Unsupported("system tables"));
     }
     let entries = schema::load(pager)?;
@@ -2689,7 +2693,7 @@ fn load_table_for_write(pager: &mut Pager, name: &str) -> Result<(u32, TableDef)
     if def.without_rowid {
         return Err(Error::Unsupported("WITHOUT ROWID tables"));
     }
-    Ok((entry.root_page, def))
+    Ok((entry.root_page, def, entry.name.clone()))
 }
 
 /// Column names and `(rowid, values)` pairs, with the rowid alias resolved.
@@ -2956,7 +2960,7 @@ fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
     if create.unique {
         return Err(Error::Unsupported("UNIQUE indexes"));
     }
-    let (table_root, def) = load_table_for_write(pager, &create.table)?;
+    let (table_root, def, _) = load_table_for_write(pager, &create.table)?;
     let entries = schema::load(pager)?;
     if entries
         .iter()
@@ -3010,7 +3014,7 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
     if is_view(pager, &delete.table)? {
         return execute_delete_view(pager, delete);
     }
-    let (root, def) = load_table_for_write(pager, &delete.table)?;
+    let (root, def, _) = load_table_for_write(pager, &delete.table)?;
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
     let filter = match &delete.filter {
         Some(filter) => Some(resolve_subqueries(filter, pager)?),
@@ -3087,7 +3091,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
     if is_view(pager, &update.table)? {
         return execute_update_view(pager, update);
     }
-    let (root, def) = load_table_for_write(pager, &update.table)?;
+    let (root, def, _) = load_table_for_write(pager, &update.table)?;
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let filter = match &update.filter {
@@ -3400,10 +3404,12 @@ fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
 
     // Read the schema before touching any pages, then free the dropped
     // objects and rebuild the schema b-tree from the remaining rows.
-    let target = drop_table.name.clone();
-    let target_is_autoincrement = entries
+    let target_entry = entries
         .iter()
-        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&target))
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&drop_table.name));
+    // `sqlite_sequence` rows are keyed by the canonical schema name.
+    let target = target_entry.map_or_else(|| drop_table.name.clone(), |entry| entry.name.clone());
+    let target_is_autoincrement = target_entry
         .and_then(|entry| entry.sql.as_deref())
         .and_then(|sql| parser::parse_table_def(sql).ok())
         .is_some_and(|def| def.autoincrement);
@@ -3730,7 +3736,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
     if is_view(pager, &insert.table)? {
         return execute_insert_view(pager, insert);
     }
-    let (root, def) = load_table_for_write(pager, &insert.table)?;
+    let (root, def, table_name) = load_table_for_write(pager, &insert.table)?;
 
     let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
         Vec::new()
@@ -3756,8 +3762,8 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
         .map(|column| column.name.clone())
         .collect();
 
-    let mut allocator = RowidAllocator::new(pager, root, &def, &insert.table)?;
-    let indexes = load_indexes(pager, &insert.table, &def)?;
+    let mut allocator = RowidAllocator::new(pager, root, &def, &table_name)?;
+    let indexes = load_indexes(pager, &table_name, &def)?;
 
     let input_rows: Vec<Vec<Value>> = match &insert.source {
         InsertSource::Values(rows) => {
@@ -3777,8 +3783,8 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
     };
 
     let event = TriggerEvent::Insert;
-    let before = trigger::has(pager, &insert.table, TriggerTiming::Before, &event)?;
-    let after = trigger::has(pager, &insert.table, TriggerTiming::After, &event)?;
+    let before = trigger::has(pager, &table_name, TriggerTiming::Before, &event)?;
+    let after = trigger::has(pager, &table_name, TriggerTiming::After, &event)?;
 
     for row in &input_rows {
         if row.len() != target_indices.len() {
@@ -3821,7 +3827,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
             if matches!(
                 trigger::fire(
                     pager,
-                    &insert.table,
+                    &table_name,
                     TriggerTiming::Before,
                     &event,
                     None,
@@ -3832,7 +3838,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
                 continue;
             }
             // Trigger programs may have inserted rows of their own.
-            allocator.refresh(pager, root, &def, &insert.table)?;
+            allocator.refresh(pager, root, &def, &table_name)?;
         }
 
         let rowid = if let Some(rowid) = explicit_rowid {
@@ -3842,9 +3848,9 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
             allocator.allocate()?
         };
         let resolved = image_values(&values, alias_index, rowid);
-        check_constraints(&insert.table, &def, &values, rowid)?;
-        check_rowid_conflict(pager, root, rowid, &insert.table, alias_index, &def)?;
-        check_index_conflicts(pager, &indexes, &resolved, &insert.table, &def)?;
+        check_constraints(&table_name, &def, &values, rowid)?;
+        check_rowid_conflict(pager, root, rowid, &table_name, alias_index, &def)?;
+        check_index_conflicts(pager, &indexes, &resolved, &table_name, &def)?;
 
         BtreeWriter::table(pager, root).insert_row(rowid, &record::encode(&values))?;
         insert_index_entries(pager, &indexes, &resolved, rowid)?;
@@ -3857,12 +3863,15 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
             };
             trigger::fire(
                 pager,
-                &insert.table,
+                &table_name,
                 TriggerTiming::After,
                 &event,
                 None,
                 Some(&new_image),
             )?;
+            // AFTER trigger programs may have inserted rows and raised the
+            // sequence too.
+            allocator.refresh(pager, root, &def, &table_name)?;
         }
     }
     allocator.finish(pager)?;
@@ -3967,7 +3976,8 @@ impl RowidAllocator {
     }
 
     /// Re-reads the high-water marks after a trigger program may have
-    /// inserted rows.
+    /// inserted rows. Pending raises are kept: the trigger may not have
+    /// touched the sequence.
     fn refresh(
         &mut self,
         pager: &mut Pager,
@@ -3975,7 +3985,14 @@ impl RowidAllocator {
         def: &TableDef,
         table_name: &str,
     ) -> Result<()> {
+        let pending = self.sequence.as_ref().map(sequence::Sequence::numeric);
         *self = Self::new(pager, root, def, table_name)?;
+        if let Some(pending) = pending {
+            self.base = self.base.max(pending);
+            if let Some(sequence) = &mut self.sequence {
+                sequence.step(pending);
+            }
+        }
         Ok(())
     }
 

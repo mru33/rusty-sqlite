@@ -244,14 +244,11 @@ impl Pager {
         }
 
         let wal = Wal::read(&path, None)?;
-        let mut header = match read_header(&mut file) {
-            Ok(header) => header,
-            // A brand-new WAL database can have an empty main file with
-            // everything, including page 1, still in the WAL.
-            Err(err) => match wal.as_ref().and_then(|wal| wal.page(1)) {
-                Some(page) => Header::parse(page)?,
-                None => return Err(err),
-            },
+        let mut header = match wal.as_ref().and_then(|wal| wal.page(1)) {
+            // The WAL's page 1 is authoritative: the main file may be
+            // frozen at the last checkpoint.
+            Some(page) => Header::parse(page)?,
+            None => read_header(&mut file)?,
         };
         if let Some(wal) = &wal {
             if wal.page_size() != header.page_size {
@@ -307,8 +304,7 @@ impl Pager {
     /// alone (a checkpoint is the only operation that copies it back).
     pub fn open_rw(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let has_wal =
-            std::fs::metadata(wal::wal_path(&path)).is_ok_and(|metadata| metadata.len() > 0);
+        let has_wal = std::fs::metadata(wal::wal_path(&path)).is_ok();
         // Updating the WAL-index in a -shm file correctly is out of scope;
         // refuse rather than corrupt SQLite's shared state.
         if has_wal && std::fs::metadata(wal::shm_path(&path)).is_ok() {
@@ -328,14 +324,11 @@ impl Pager {
         } else {
             None
         };
-        let mut header = match read_header(&mut file) {
-            Ok(header) => header,
-            // A brand-new WAL database can have an empty main file with
-            // everything, including page 1, still in the WAL.
-            Err(err) => match wal.as_ref().and_then(|wal| wal.page(1)) {
-                Some(page) => Header::parse(page)?,
-                None => return Err(err),
-            },
+        let mut header = match wal.as_ref().and_then(|log| log.page(1)) {
+            // The WAL's page 1 is authoritative: the main file may be
+            // frozen at the last checkpoint.
+            Some(page) => Header::parse(page)?,
+            None => read_header(&mut file)?,
         };
         if let Some(log) = &wal {
             if log.page_size() != header.page_size {
@@ -514,6 +507,12 @@ impl Pager {
     /// Increments the schema cookie, signalling a schema change.
     pub fn bump_schema_cookie(&mut self) {
         self.header.schema_cookie = self.header.schema_cookie.wrapping_add(1);
+    }
+
+    /// Whether a write-ahead log is active for this database.
+    #[must_use]
+    pub fn has_wal(&self) -> bool {
+        self.wal.is_some()
     }
 
     /// The database file path.
@@ -855,16 +854,26 @@ impl Pager {
             self.file
                 .set_len(u64::from(db_size) * u64::from(page_size))?;
             self.file.sync_all()?;
-        }
 
-        // Restart the log: keep the file, drop its frames.
-        self.wal
-            .as_mut()
-            .ok_or(Error::Unsupported("write-ahead log unavailable"))?
-            .reset_after_checkpoint();
-        let wal_file = OpenOptions::new().write(true).open(wal::wal_path(&path))?;
-        wal_file.set_len(0)?;
-        wal_file.sync_all()?;
+            // The checkpointed page 1 is now the authoritative header; the
+            // in-memory copy must not keep stale freelist/schema fields.
+            if let Some(page) = self.wal.as_ref().and_then(|wal| wal.page(1)) {
+                self.header = Header::parse(page)?;
+                self.header.database_size_pages = db_size;
+                self.db_size_pages = db_size;
+                self.original_pages = db_size;
+            }
+            self.cache.clear();
+
+            // Restart the log: keep the file, drop its frames.
+            self.wal
+                .as_mut()
+                .ok_or(Error::Unsupported("write-ahead log unavailable"))?
+                .reset_after_checkpoint();
+            let wal_file = OpenOptions::new().write(true).open(wal::wal_path(&path))?;
+            wal_file.set_len(0)?;
+            wal_file.sync_all()?;
+        }
         Ok(())
     }
 

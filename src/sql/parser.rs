@@ -1509,8 +1509,23 @@ impl<'a> Parser<'a> {
                     let autoincrement = segment[index..]
                         .iter()
                         .any(|token| matches!(token, TokenKind::Keyword(Keyword::Autoincrement)));
-                    if autoincrement && !column_pk {
-                        return self.syntax("near AUTOINCREMENT: syntax error");
+                    if autoincrement {
+                        if !column_pk {
+                            return self.syntax("near AUTOINCREMENT: syntax error");
+                        }
+                        // `AUTOINCREMENT` must end the constraint.
+                        let position = segment[index..]
+                            .iter()
+                            .position(|token| {
+                                matches!(token, TokenKind::Keyword(Keyword::Autoincrement))
+                            })
+                            .unwrap_or(0);
+                        if segment[index + position + 1..]
+                            .iter()
+                            .any(|token| matches!(token, TokenKind::Keyword(Keyword::Desc)))
+                        {
+                            return self.syntax("near \"DESC\": syntax error");
+                        }
                     }
                     let mut collation = None;
                     for window in segment[index..].windows(2) {

@@ -65,10 +65,8 @@ pub(crate) fn delete_rows_for(pager: &mut Pager, table: &str) -> Result<()> {
 /// One table's sequence row while an INSERT runs.
 pub(crate) struct Sequence {
     root: Option<u32>,
-    rowid: Option<i64>,
     numeric: i64,
     raw: Value,
-    original: Value,
     name: String,
 }
 
@@ -84,23 +82,19 @@ fn numeric_rowid(value: &Value) -> i64 {
 pub(crate) fn begin(pager: &mut Pager, name: &str) -> Result<Sequence> {
     let mut sequence = Sequence {
         root: None,
-        rowid: None,
         numeric: 0,
         raw: Value::Integer(0),
-        original: Value::Null,
         name: name.to_owned(),
     };
     let Some(entry) = find_table(pager)? else {
         return Ok(sequence);
     };
     sequence.root = Some(entry.root_page);
-    for (rowid, values) in table::scan(pager, entry.root_page)? {
+    for (_, values) in table::scan(pager, entry.root_page)? {
         if matches!(values.first(), Some(Value::Text(found)) if found == name) {
             let raw = values.get(1).cloned().unwrap_or(Value::Null);
-            sequence.rowid = Some(rowid);
             sequence.numeric = numeric_rowid(&raw);
-            sequence.raw = raw.clone();
-            sequence.original = raw;
+            sequence.raw = raw;
             break;
         }
     }
@@ -122,19 +116,26 @@ impl Sequence {
     }
 
     /// Writes the sequence row back (inserting it if missing).
+    ///
+    /// Never lowers the stored value: a trigger may already have raised it.
     pub(crate) fn finish(self, pager: &mut Pager) -> Result<()> {
         let Some(root) = self.root else {
             return Ok(());
         };
-        if self.rowid.is_some() && self.raw == self.original {
-            return Ok(());
-        }
-        let payload = record::encode(&[Value::Text(self.name), self.raw]);
-        if let Some(rowid) = self.rowid {
+        let existing = find_row(pager, root, &self.name)?;
+        if let Some((rowid, current)) = existing {
+            if numeric_rowid(&current) > self.numeric {
+                return Ok(());
+            }
+            if self.raw == current {
+                return Ok(());
+            }
+            let payload = record::encode(&[Value::Text(self.name), self.raw]);
             let mut writer = BtreeWriter::table(pager, root);
             writer.delete_row(rowid)?;
             writer.insert_row(rowid, &payload)?;
         } else {
+            let payload = record::encode(&[Value::Text(self.name), self.raw]);
             let rowid = max_rowid(pager, root)?
                 .unwrap_or(0)
                 .checked_add(1)
@@ -143,4 +144,14 @@ impl Sequence {
         }
         Ok(())
     }
+}
+
+/// First sequence row for `name`, in rowid order.
+fn find_row(pager: &mut Pager, root: u32, name: &str) -> Result<Option<(i64, Value)>> {
+    for (rowid, values) in table::scan(pager, root)? {
+        if matches!(values.first(), Some(Value::Text(found)) if found == name) {
+            return Ok(Some((rowid, values.get(1).cloned().unwrap_or(Value::Null))));
+        }
+    }
+    Ok(None)
 }
