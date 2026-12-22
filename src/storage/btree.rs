@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 
 use crate::{
     error::{Error, Result},
-    storage::{pager::Pager, record, varint},
+    storage::{keyinfo::KeyInfo, pager::Pager, record, varint},
 };
 
 /// Interior index b-tree page.
@@ -266,13 +266,19 @@ impl<'p> Cursor<'p> {
         Ok(cursor)
     }
 
-    fn seek(pager: &'p mut Pager, root: u32, kind: CursorKind, probe: &Probe<'_>) -> Result<Self> {
+    fn seek(
+        pager: &'p mut Pager,
+        root: u32,
+        kind: CursorKind,
+        probe: &Probe<'_>,
+        key_info: &KeyInfo,
+    ) -> Result<Self> {
         let mut cursor = Self {
             pager,
             stack: Vec::new(),
             kind,
         };
-        cursor.descend_seek(root, probe)?;
+        cursor.descend_seek(root, probe, key_info)?;
         Ok(cursor)
     }
 
@@ -398,14 +404,14 @@ impl<'p> Cursor<'p> {
 
     /// Descends to the first cell `>= probe`, leaving the stack positioned
     /// so later calls keep scanning forward.
-    fn descend_seek(&mut self, root: u32, probe: &Probe<'_>) -> Result<()> {
+    fn descend_seek(&mut self, root: u32, probe: &Probe<'_>, key_info: &KeyInfo) -> Result<()> {
         let mut pgno = root;
         loop {
             let page = self.pager.read_page(pgno)?;
             let header = PageHeader::parse(&page, pgno)?;
 
             if header.kind == self.kind.leaf() {
-                let cell = find_cell(self.kind, probe, &page, header, false)?;
+                let cell = find_cell(self.kind, probe, &page, header, false, key_info)?;
                 self.stack.push(Frame::Leaf { page, header, cell });
                 return Ok(());
             }
@@ -414,7 +420,7 @@ impl<'p> Cursor<'p> {
             }
 
             let rightmost = read_be_u32(&page, header.header_offset + 8)?;
-            let chosen = find_cell(self.kind, probe, &page, header, true)?;
+            let chosen = find_cell(self.kind, probe, &page, header, true, key_info)?;
             let child = if chosen < header.n_cells {
                 read_be_u32(&page, header.cell_pointer(&page, chosen)?)?
             } else {
@@ -444,6 +450,7 @@ fn find_cell(
     page: &[u8],
     header: PageHeader,
     interior: bool,
+    key_info: &KeyInfo,
 ) -> Result<usize> {
     // Index records can be truncated by overflow, and compare_probe treats
     // those conservatively (not a strict order), so only table keys -
@@ -454,7 +461,9 @@ fn find_cell(
         while low < high {
             let mid = low + (high - low) / 2;
             let pointer = header.cell_pointer(page, mid)?;
-            if compare_probe(kind, probe, &page[pointer..], interior)? == Ordering::Greater {
+            if compare_probe(kind, probe, &page[pointer..], interior, key_info)?
+                == Ordering::Greater
+            {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -464,7 +473,7 @@ fn find_cell(
     }
     for index in 0..header.n_cells {
         let pointer = header.cell_pointer(page, index)?;
-        if compare_probe(kind, probe, &page[pointer..], interior)? != Ordering::Greater {
+        if compare_probe(kind, probe, &page[pointer..], interior, key_info)? != Ordering::Greater {
             return Ok(index);
         }
     }
@@ -477,6 +486,7 @@ fn compare_probe(
     probe: &Probe<'_>,
     cell: &[u8],
     interior: bool,
+    key_info: &KeyInfo,
 ) -> Result<Ordering> {
     Ok(match (kind, probe) {
         (CursorKind::Table, Probe::Rowid(rowid)) => {
@@ -497,15 +507,7 @@ fn compare_probe(
                 .get(offset + len..)
                 .ok_or(Error::InvalidDatabase("truncated index cell"))?;
             match record::parse(payload) {
-                Ok(cell_values) => {
-                    for (a, b) in values.iter().zip(&cell_values) {
-                        let ordering = a.sort_cmp(b);
-                        if ordering != Ordering::Equal {
-                            return Ok(ordering);
-                        }
-                    }
-                    values.len().cmp(&cell_values.len())
-                }
+                Ok(cell_values) => key_info.compare_values(values, &cell_values),
                 // Truncated by overflow: descend conservatively into this
                 // subtree during the seek.
                 Err(_) => Ordering::Less,
@@ -553,7 +555,13 @@ impl<'p> TableCursor<'p> {
     /// Opens a cursor at the first row with `rowid` or greater.
     pub fn seek(pager: &'p mut Pager, root: u32, rowid: i64) -> Result<Self> {
         Ok(Self {
-            inner: Cursor::seek(pager, root, CursorKind::Table, &Probe::Rowid(rowid))?,
+            inner: Cursor::seek(
+                pager,
+                root,
+                CursorKind::Table,
+                &Probe::Rowid(rowid),
+                &KeyInfo::empty(),
+            )?,
         })
     }
 
@@ -573,10 +581,28 @@ pub struct IndexCursor<'p> {
 }
 
 impl<'p> IndexCursor<'p> {
-    /// Opens a cursor at the first entry whose key is `>= probe`.
+    /// Opens a cursor at the first entry whose key is `>= probe`, using
+    /// plain ascending BINARY order.
     pub fn seek(pager: &'p mut Pager, root: u32, probe: &[record::Value]) -> Result<Self> {
+        Self::seek_with_key_info(pager, root, probe, &KeyInfo::empty())
+    }
+
+    /// Opens a cursor at the first entry `>= probe` using the index's own
+    /// collation and sort order.
+    pub fn seek_with_key_info(
+        pager: &'p mut Pager,
+        root: u32,
+        probe: &[record::Value],
+        key_info: &KeyInfo,
+    ) -> Result<Self> {
         Ok(Self {
-            inner: Cursor::seek(pager, root, CursorKind::Index, &Probe::Record(probe))?,
+            inner: Cursor::seek(
+                pager,
+                root,
+                CursorKind::Index,
+                &Probe::Record(probe),
+                key_info,
+            )?,
         })
     }
 

@@ -15,8 +15,9 @@ use crate::{
             index_local_payload_size, local_payload_size, read_be_u32,
         },
         free,
+        keyinfo::KeyInfo,
         pager::Pager,
-        record, varint,
+        varint,
     },
 };
 
@@ -80,10 +81,10 @@ fn cell_key(kind: TreeKind, cell: &[u8], interior: bool) -> Result<CellKey<'_>> 
     }
 }
 
-fn compare_keys(left: CellKey<'_>, right: CellKey<'_>) -> Ordering {
+fn compare_keys(key_info: &KeyInfo, left: CellKey<'_>, right: CellKey<'_>) -> Ordering {
     match (left, right) {
         (CellKey::Rowid(left), CellKey::Rowid(right)) => left.cmp(&right),
-        (CellKey::Record(left), CellKey::Record(right)) => record::compare_records(left, right),
+        (CellKey::Record(left), CellKey::Record(right)) => key_info.compare_records(left, right),
         _ => Ordering::Equal,
     }
 }
@@ -91,6 +92,7 @@ fn compare_keys(left: CellKey<'_>, right: CellKey<'_>) -> Ordering {
 /// Position of the first cell whose key is not less than `key`.
 fn lower_bound(
     kind: TreeKind,
+    key_info: &KeyInfo,
     cells: &[Vec<u8>],
     key: CellKey<'_>,
     interior: bool,
@@ -99,7 +101,7 @@ fn lower_bound(
     let mut high = cells.len();
     while low < high {
         let mid = low.midpoint(high);
-        if compare_keys(cell_key(kind, &cells[mid], interior)?, key) == Ordering::Less {
+        if compare_keys(key_info, cell_key(kind, &cells[mid], interior)?, key) == Ordering::Less {
             low = mid + 1;
         } else {
             high = mid;
@@ -213,6 +215,8 @@ pub struct BtreeWriter<'p> {
     pager: &'p mut Pager,
     root: u32,
     kind: TreeKind,
+    /// Per-field comparison rules for index keys.
+    key_info: KeyInfo,
 }
 
 impl<'p> BtreeWriter<'p> {
@@ -222,15 +226,25 @@ impl<'p> BtreeWriter<'p> {
             pager,
             root,
             kind: TreeKind::Table,
+            key_info: KeyInfo::empty(),
         }
     }
 
-    /// Creates a writer for an index b-tree.
+    /// Creates a writer for an index b-tree with plain BINARY ordering.
+    ///
+    /// Prefer [`Self::index_with_key_info`] when the index has collations or
+    /// descending columns.
     pub fn index(pager: &'p mut Pager, root: u32) -> Self {
+        Self::index_with_key_info(pager, root, KeyInfo::empty())
+    }
+
+    /// Creates a writer for an index b-tree with the index's key rules.
+    pub fn index_with_key_info(pager: &'p mut Pager, root: u32, key_info: KeyInfo) -> Self {
         Self {
             pager,
             root,
             kind: TreeKind::Index,
+            key_info,
         }
     }
 
@@ -287,7 +301,7 @@ impl<'p> BtreeWriter<'p> {
         while low < high {
             let mid = low.midpoint(high);
             let key = cell_key(self.kind, &cells[mid], false)?;
-            if compare_keys(key, probe) == Ordering::Less {
+            if compare_keys(&self.key_info, key, probe) == Ordering::Less {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -295,7 +309,8 @@ impl<'p> BtreeWriter<'p> {
         }
         if self.kind == TreeKind::Table
             && let Some(existing) = cells.get(low)
-            && compare_keys(cell_key(self.kind, existing, false)?, probe) == Ordering::Equal
+            && compare_keys(&self.key_info, cell_key(self.kind, existing, false)?, probe)
+                == Ordering::Equal
         {
             // The cell's overflow chain was already written; do not leak it.
             self.free_cell_overflow(&cell)?;
@@ -374,9 +389,13 @@ impl<'p> BtreeWriter<'p> {
             if kind != self.kind.interior() {
                 return Err(Error::InvalidDatabase("expected an interior page"));
             }
-            let index = lower_bound(self.kind, &cells, key, true)?;
+            let index = lower_bound(self.kind, &self.key_info, &cells, key, true)?;
             if index < cells.len()
-                && compare_keys(cell_key(self.kind, &cells[index], true)?, key) == Ordering::Equal
+                && compare_keys(
+                    &self.key_info,
+                    cell_key(self.kind, &cells[index], true)?,
+                    key,
+                ) == Ordering::Equal
             {
                 let child = interior_child(&cells[index])?;
                 let (predecessor_path, predecessor) = self.rightmost_leaf_cell(child)?;
@@ -459,11 +478,12 @@ impl<'p> BtreeWriter<'p> {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
 
-        let low = lower_bound(self.kind, &cells, key, false)?;
+        let low = lower_bound(self.kind, &self.key_info, &cells, key, false)?;
         let Some(found) = cells.get(low) else {
             return Ok(false);
         };
-        if compare_keys(cell_key(self.kind, found, false)?, key) != Ordering::Equal {
+        if compare_keys(&self.key_info, cell_key(self.kind, found, false)?, key) != Ordering::Equal
+        {
             return Ok(false);
         }
 
@@ -719,7 +739,9 @@ impl<'p> BtreeWriter<'p> {
                 let cell = page
                     .get(pointer..)
                     .ok_or(Error::InvalidDatabase("cell out of range"))?;
-                if compare_keys(key, cell_key(self.kind, cell, true)?) != Ordering::Greater {
+                if compare_keys(&self.key_info, key, cell_key(self.kind, cell, true)?)
+                    != Ordering::Greater
+                {
                     child = read_be_u32(&page, pointer)?;
                     chosen = index;
                     break;
@@ -1017,6 +1039,7 @@ pub fn create_empty_tree(pager: &mut Pager, kind: TreeKind) -> Result<u32> {
         pager,
         root: pgno,
         kind,
+        key_info: KeyInfo::empty(),
     };
     writer.write_cells(pgno, kind.leaf(), &[], None)?;
     Ok(pgno)
