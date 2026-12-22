@@ -421,18 +421,14 @@ fn substitute_select(
     scope: &[String],
 ) -> Result<Select> {
     let mut select = select.clone();
-    let mut cte_scope = scope.to_vec();
-    if let Some(with) = &select.with {
-        for cte in &with.ctes {
-            cte_scope.push(cte.name.clone());
-        }
-    }
+    // A CTE name only shadows NEW/OLD when it is used in FROM, where the
+    // FROM loop below picks it up. Inside its own body it is not visible.
     if let Some(with) = &mut select.with {
         for cte in &mut with.ctes {
-            *cte.body = substitute_select(&cte.body, old, new, &cte_scope)?;
+            *cte.body = substitute_select(&cte.body, old, new, scope)?;
         }
     }
-    let mut local = cte_scope;
+    let mut local = scope.to_vec();
     for table in &select.from {
         if let Some(alias) = &table.alias {
             local.push(alias.clone());
@@ -450,7 +446,9 @@ fn substitute_select(
             *on = substitute_expr(on, old, new, &local)?;
         }
         if let TableSource::Subquery(subquery) = &mut table.source {
-            **subquery = substitute_select(subquery, old, new, &local)?;
+            // A FROM subquery cannot see its siblings (no LATERAL), only the
+            // enclosing scopes.
+            **subquery = substitute_select(subquery, old, new, scope)?;
         }
     }
     if let Some(filter) = &mut select.filter {
@@ -481,30 +479,25 @@ fn substitute_compound(
     scope: &[String],
 ) -> Result<Compound> {
     let mut compound = compound.clone();
-    let mut cte_scope = scope.to_vec();
-    if let Some(with) = &compound.with {
-        for cte in &with.ctes {
-            cte_scope.push(cte.name.clone());
-        }
-    }
+    // See substitute_select: CTE names only matter through FROM.
     if let Some(with) = &mut compound.with {
         for cte in &mut with.ctes {
-            *cte.body = substitute_select(&cte.body, old, new, &cte_scope)?;
+            *cte.body = substitute_select(&cte.body, old, new, scope)?;
         }
     }
     compound.parts = compound
         .parts
         .iter()
-        .map(|part| substitute_select(part, old, new, &cte_scope))
+        .map(|part| substitute_select(part, old, new, scope))
         .collect::<Result<_>>()?;
     for term in &mut compound.order_by {
-        term.expr = substitute_expr(&term.expr, old, new, &cte_scope)?;
+        term.expr = substitute_expr(&term.expr, old, new, scope)?;
     }
     if let Some(limit) = &mut compound.limit {
-        *limit = substitute_expr(limit, old, new, &cte_scope)?;
+        *limit = substitute_expr(limit, old, new, scope)?;
     }
     if let Some(offset) = &mut compound.offset {
-        *offset = substitute_expr(offset, old, new, &cte_scope)?;
+        *offset = substitute_expr(offset, old, new, scope)?;
     }
     Ok(compound)
 }
