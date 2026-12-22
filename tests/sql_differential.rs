@@ -87,6 +87,7 @@ fn setup_select() -> PathBuf {
          CREATE VIEW v_u AS SELECT id, v FROM u WHERE id > 1;\
          CREATE TABLE wr(a TEXT PRIMARY KEY, b TEXT UNIQUE) WITHOUT ROWID;\
          INSERT INTO wr VALUES ('k', 'u');\
+         CREATE TABLE p(a TEXT DEFAULT CURRENT_TIMESTAMP);\
          CREATE TABLE nums(n INTEGER);\
          INSERT INTO nums VALUES (-3), (-2), (-1), (0), (1), (2), (3);\
          CREATE TABLE coll(s TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM, b TEXT COLLATE BINARY);\
@@ -318,6 +319,7 @@ const QUERIES: &[&str] = &[
     "PRAGMA table_info(nope)",
     "PRAGMA index_list(wr)",
     "PRAGMA table_info(wr)",
+    "PRAGMA table_info(p)",
     "PRAGMA index_info(sqlite_autoindex_wr_1)",
     "PRAGMA index_xinfo(sqlite_autoindex_wr_1)",
     "PRAGMA index_list(t)",

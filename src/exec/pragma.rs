@@ -348,6 +348,16 @@ fn compile_options() -> QueryResult {
 fn default_text(expr: &Expr) -> String {
     match expr {
         Expr::Parenthesized(inner) => inner.to_string(),
+        // SQLite shows these keyword forms verbatim.
+        Expr::Function { name, args, .. }
+            if args.is_empty()
+                && matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "current_date" | "current_time" | "current_timestamp"
+                ) =>
+        {
+            name.to_ascii_uppercase()
+        }
         other => other.to_string(),
     }
 }
