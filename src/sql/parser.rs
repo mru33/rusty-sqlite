@@ -1885,6 +1885,7 @@ impl<'a> Parser<'a> {
                                 | Keyword::Collate
                                 | Keyword::References
                                 | Keyword::Generated
+                                | Keyword::Constraint
                                 | Keyword::Autoincrement,
                             ) => break,
                             token => {
@@ -1895,11 +1896,12 @@ impl<'a> Parser<'a> {
                     }
                     // SQLite only makes a column a rowid alias when its type
                     // is exactly INTEGER.
+                    // SQLite compares the declared type text, so a quoted
+                    // "INTEGER" counts too.
                     let integer_type = type_tokens.len() == 1
-                        && matches!(
-                            type_tokens.first(),
-                            Some(TokenKind::Keyword(Keyword::Integer))
-                        );
+                        && type_tokens
+                            .first()
+                            .is_some_and(|token| token_text(token).eq_ignore_ascii_case("integer"));
                     let column_pk = segment[index..].windows(2).any(|window| {
                         matches!(window[0], TokenKind::Keyword(Keyword::Primary))
                             && matches!(window[1], TokenKind::Keyword(Keyword::Key))
@@ -2556,6 +2558,14 @@ mod tests {
         assert_eq!(create.def.columns.len(), 2);
         assert!(create.def.columns[0].rowid_alias);
         assert!(create.sql.starts_with("CREATE TABLE t("));
+    }
+
+    #[test]
+    fn quoted_integer_primary_key_is_the_rowid_alias() {
+        let def = parse_table_def("CREATE TABLE t(a \"INTEGER\" PRIMARY KEY)").unwrap();
+        assert!(def.columns[0].rowid_alias);
+        let def = parse_table_def("CREATE TABLE t(a INTEGER CONSTRAINT c PRIMARY KEY)").unwrap();
+        assert!(def.columns[0].rowid_alias);
     }
 
     #[test]
