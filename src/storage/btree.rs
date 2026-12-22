@@ -122,6 +122,34 @@ pub(crate) fn index_local_payload_size(usable: u32, payload_len: usize) -> usize
     }
 }
 
+/// Reassembles a payload from a local prefix and the rest of its overflow
+/// chain, starting at page `next` (0 when there is no overflow).
+pub(crate) fn assemble_overflow(
+    pager: &mut Pager,
+    usable: u32,
+    local: &[u8],
+    mut next: u32,
+    payload_len: usize,
+) -> Result<Vec<u8>> {
+    if local.len() > payload_len {
+        return Err(Error::InvalidDatabase("local payload longer than payload"));
+    }
+    let mut payload = local.to_vec();
+    while payload.len() < payload_len {
+        if next == 0 {
+            return Err(Error::InvalidDatabase(
+                "overflow chain shorter than payload",
+            ));
+        }
+        let page = pager.read_page(next)?;
+        next = read_be_u32(&page, 0)?;
+        let available = usable as usize - 4;
+        let take = (payload_len - payload.len()).min(available);
+        payload.extend_from_slice(&page[4..4 + take]);
+    }
+    Ok(payload)
+}
+
 /// Reassembles a payload from its local part plus any overflow pages.
 fn assemble_payload(
     pager: &mut Pager,
@@ -133,23 +161,12 @@ fn assemble_payload(
     if local > data.len() {
         return Err(Error::InvalidDatabase("truncated local payload"));
     }
-    let mut payload = data[..local].to_vec();
-    if local < payload_len {
-        let mut next = read_be_u32(data, local)?;
-        while payload.len() < payload_len {
-            if next == 0 {
-                return Err(Error::InvalidDatabase(
-                    "overflow chain shorter than payload",
-                ));
-            }
-            let page = pager.read_page(next)?;
-            next = read_be_u32(&page, 0)?;
-            let available = usable as usize - 4;
-            let take = (payload_len - payload.len()).min(available);
-            payload.extend_from_slice(&page[4..4 + take]);
-        }
-    }
-    Ok(payload)
+    let next = if local < payload_len {
+        read_be_u32(data, local)?
+    } else {
+        0
+    };
+    assemble_overflow(pager, usable, &data[..local], next, payload_len)
 }
 
 /// Reads a table leaf cell: payload length, rowid and record payload.
@@ -410,8 +427,18 @@ impl<'p> Cursor<'p> {
             let page = self.pager.read_page(pgno)?;
             let header = PageHeader::parse(&page, pgno)?;
 
+            let usable = self.pager.header().usable_size();
             if header.kind == self.kind.leaf() {
-                let cell = find_cell(self.kind, probe, &page, header, false, key_info)?;
+                let cell = find_cell(
+                    &mut *self.pager,
+                    usable,
+                    self.kind,
+                    probe,
+                    &page,
+                    header,
+                    false,
+                    key_info,
+                )?;
                 self.stack.push(Frame::Leaf { page, header, cell });
                 return Ok(());
             }
@@ -420,7 +447,16 @@ impl<'p> Cursor<'p> {
             }
 
             let rightmost = read_be_u32(&page, header.header_offset + 8)?;
-            let chosen = find_cell(self.kind, probe, &page, header, true, key_info)?;
+            let chosen = find_cell(
+                &mut *self.pager,
+                usable,
+                self.kind,
+                probe,
+                &page,
+                header,
+                true,
+                key_info,
+            )?;
             let child = if chosen < header.n_cells {
                 read_be_u32(&page, header.cell_pointer(&page, chosen)?)?
             } else {
@@ -444,7 +480,10 @@ impl<'p> Cursor<'p> {
 }
 
 /// Position of the first cell whose key is not less than the probe.
+#[allow(clippy::too_many_arguments)]
 fn find_cell(
+    pager: &mut Pager,
+    usable: u32,
     kind: CursorKind,
     probe: &Probe<'_>,
     page: &[u8],
@@ -452,17 +491,23 @@ fn find_cell(
     interior: bool,
     key_info: &KeyInfo,
 ) -> Result<usize> {
-    // Index records can be truncated by overflow, and compare_probe treats
-    // those conservatively (not a strict order), so only table keys -
-    // integers - are binary searched.
+    // Table keys are integers and can be binary searched; index keys need
+    // the pager to assemble overflowed payloads, so scan them in order.
     if kind == CursorKind::Table {
         let mut low = 0;
         let mut high = header.n_cells;
         while low < high {
             let mid = low + (high - low) / 2;
             let pointer = header.cell_pointer(page, mid)?;
-            if compare_probe(kind, probe, &page[pointer..], interior, key_info)?
-                == Ordering::Greater
+            if compare_probe(
+                pager,
+                usable,
+                kind,
+                probe,
+                &page[pointer..],
+                interior,
+                key_info,
+            )? == Ordering::Greater
             {
                 low = mid + 1;
             } else {
@@ -473,7 +518,16 @@ fn find_cell(
     }
     for index in 0..header.n_cells {
         let pointer = header.cell_pointer(page, index)?;
-        if compare_probe(kind, probe, &page[pointer..], interior, key_info)? != Ordering::Greater {
+        if compare_probe(
+            pager,
+            usable,
+            kind,
+            probe,
+            &page[pointer..],
+            interior,
+            key_info,
+        )? != Ordering::Greater
+        {
             return Ok(index);
         }
     }
@@ -481,7 +535,10 @@ fn find_cell(
 }
 
 /// Compares a probe with a cell's key.
+#[allow(clippy::too_many_arguments)]
 fn compare_probe(
+    pager: &mut Pager,
+    usable: u32,
     kind: CursorKind,
     probe: &Probe<'_>,
     cell: &[u8],
@@ -499,19 +556,19 @@ fn compare_probe(
         }
         (CursorKind::Index, Probe::Record(values)) => {
             let offset = if interior { 4 } else { 0 };
-            let (_, len) = varint::read(
+            let (payload_len, len) = varint::read(
                 cell.get(offset..)
                     .ok_or(Error::InvalidDatabase("truncated index cell"))?,
             )?;
-            let payload = cell
+            let payload_len = usize::try_from(payload_len)
+                .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+            let data = cell
                 .get(offset + len..)
                 .ok_or(Error::InvalidDatabase("truncated index cell"))?;
-            match record::parse(payload) {
-                Ok(cell_values) => key_info.compare_values(values, &cell_values),
-                // Truncated by overflow: descend conservatively into this
-                // subtree during the seek.
-                Err(_) => Ordering::Less,
-            }
+            let local = index_local_payload_size(usable, payload_len);
+            let payload = assemble_payload(pager, usable, data, payload_len, local)?;
+            let cell_values = record::parse(&payload)?;
+            key_info.compare_values(values, &cell_values)
         }
         _ => Ordering::Equal,
     })

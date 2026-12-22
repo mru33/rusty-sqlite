@@ -12,12 +12,12 @@ use crate::{
     storage::{
         btree::{
             PAGE_INTERIOR_INDEX, PAGE_INTERIOR_TABLE, PAGE_LEAF_INDEX, PAGE_LEAF_TABLE, PageHeader,
-            index_local_payload_size, local_payload_size, read_be_u32,
+            assemble_overflow, index_local_payload_size, local_payload_size, read_be_u32,
         },
         free,
         keyinfo::KeyInfo,
         pager::Pager,
-        varint,
+        record, varint,
     },
 };
 
@@ -46,18 +46,41 @@ impl TreeKind {
     }
 }
 
+/// An index key: the local payload prefix plus what is needed to reassemble
+/// the full record through the pager.
+#[derive(Clone, Copy)]
+struct IndexKey<'a> {
+    /// Payload bytes stored directly in the cell.
+    local: &'a [u8],
+    /// First overflow page, or 0 when the payload is entirely local.
+    overflow: u32,
+    /// Total record length (the payload-length varint).
+    payload_len: usize,
+}
+
+impl<'a> IndexKey<'a> {
+    /// A key for an in-memory payload that has no overflow.
+    fn from_payload(payload: &'a [u8]) -> Self {
+        Self {
+            local: payload,
+            overflow: 0,
+            payload_len: payload.len(),
+        }
+    }
+}
+
 /// A cell's ordering key.
 #[derive(Clone, Copy)]
 enum CellKey<'a> {
     Rowid(i64),
-    Record(&'a [u8]),
+    Record(IndexKey<'a>),
 }
 
 /// Extracts the ordering key of a cell.
 ///
-/// For index cells the record is the *local* payload; a record that spilled
-/// to overflow pages is compared by its local prefix.
-fn cell_key(kind: TreeKind, cell: &[u8], interior: bool) -> Result<CellKey<'_>> {
+/// Index keys keep the local payload prefix, the overflow page number and
+/// the total payload length so comparisons can reassemble the full record.
+fn cell_key(kind: TreeKind, cell: &[u8], interior: bool, usable: u32) -> Result<CellKey<'_>> {
     match kind {
         TreeKind::Table => {
             let offset = if interior { 4 } else { varint::read(cell)?.1 };
@@ -69,28 +92,67 @@ fn cell_key(kind: TreeKind, cell: &[u8], interior: bool) -> Result<CellKey<'_>> 
         }
         TreeKind::Index => {
             let offset = if interior { 4 } else { 0 };
-            let (_, len) = varint::read(
+            let (payload_len, len) = varint::read(
                 cell.get(offset..)
                     .ok_or(Error::InvalidDatabase("truncated index cell"))?,
             )?;
-            let payload = cell
+            let payload_len = usize::try_from(payload_len)
+                .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+            let data = cell
                 .get(offset + len..)
                 .ok_or(Error::InvalidDatabase("truncated index cell"))?;
-            Ok(CellKey::Record(payload))
+            let local_len = index_local_payload_size(usable, payload_len);
+            let local = data
+                .get(..local_len)
+                .ok_or(Error::InvalidDatabase("truncated local payload"))?;
+            let overflow = if local_len < payload_len {
+                read_be_u32(data, local_len)?
+            } else {
+                0
+            };
+            Ok(CellKey::Record(IndexKey {
+                local,
+                overflow,
+                payload_len,
+            }))
         }
     }
 }
 
-fn compare_keys(key_info: &KeyInfo, left: CellKey<'_>, right: CellKey<'_>) -> Ordering {
+/// Compares two cell keys, reassembling index payloads from overflow.
+fn compare_keys(
+    pager: &mut Pager,
+    usable: u32,
+    key_info: &KeyInfo,
+    left: CellKey<'_>,
+    right: CellKey<'_>,
+) -> Result<Ordering> {
     match (left, right) {
-        (CellKey::Rowid(left), CellKey::Rowid(right)) => left.cmp(&right),
-        (CellKey::Record(left), CellKey::Record(right)) => key_info.compare_records(left, right),
-        _ => Ordering::Equal,
+        (CellKey::Rowid(left), CellKey::Rowid(right)) => Ok(left.cmp(&right)),
+        (CellKey::Record(left), CellKey::Record(right)) => {
+            let left =
+                assemble_overflow(pager, usable, left.local, left.overflow, left.payload_len)?;
+            let right = assemble_overflow(
+                pager,
+                usable,
+                right.local,
+                right.overflow,
+                right.payload_len,
+            )?;
+            // Index keys are always compared as complete records; there is
+            // no raw-byte fallback for malformed or truncated payloads.
+            let left = record::parse(&left)?;
+            let right = record::parse(&right)?;
+            Ok(key_info.compare_values(&left, &right))
+        }
+        _ => Ok(Ordering::Equal),
     }
 }
 
 /// Position of the first cell whose key is not less than `key`.
 fn lower_bound(
+    pager: &mut Pager,
+    usable: u32,
     kind: TreeKind,
     key_info: &KeyInfo,
     cells: &[Vec<u8>],
@@ -101,7 +163,14 @@ fn lower_bound(
     let mut high = cells.len();
     while low < high {
         let mid = low.midpoint(high);
-        if compare_keys(key_info, cell_key(kind, &cells[mid], interior)?, key) == Ordering::Less {
+        if compare_keys(
+            pager,
+            usable,
+            key_info,
+            cell_key(kind, &cells[mid], interior, usable)?,
+            key,
+        )? == Ordering::Less
+        {
             low = mid + 1;
         } else {
             high = mid;
@@ -279,7 +348,7 @@ impl<'p> BtreeWriter<'p> {
         if self.kind != TreeKind::Index {
             return Err(Error::Unsupported("index entry delete from a table b-tree"));
         }
-        self.delete_key(CellKey::Record(payload))
+        self.delete_key(CellKey::Record(IndexKey::from_payload(payload)))
     }
 
     /// Replaces the page with an empty page of the writer's kind.
@@ -288,20 +357,21 @@ impl<'p> BtreeWriter<'p> {
     }
 
     fn insert_cell(&mut self, cell: Vec<u8>) -> Result<()> {
-        let path = self.find_leaf_for(cell_key(self.kind, &cell, false)?)?;
+        let usable = self.pager.header().usable_size();
+        let path = self.find_leaf_for(cell_key(self.kind, &cell, false, usable)?)?;
 
         let (kind, mut cells, _) = self.read_cells(path.leaf)?;
         if kind != self.kind.leaf() {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
 
-        let probe = cell_key(self.kind, &cell, false)?;
+        let probe = cell_key(self.kind, &cell, false, usable)?;
         let mut low = 0;
         let mut high = cells.len();
         while low < high {
             let mid = low.midpoint(high);
-            let key = cell_key(self.kind, &cells[mid], false)?;
-            if compare_keys(&self.key_info, key, probe) == Ordering::Less {
+            let key = cell_key(self.kind, &cells[mid], false, usable)?;
+            if compare_keys(self.pager, usable, &self.key_info, key, probe)? == Ordering::Less {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -309,8 +379,13 @@ impl<'p> BtreeWriter<'p> {
         }
         if self.kind == TreeKind::Table
             && let Some(existing) = cells.get(low)
-            && compare_keys(&self.key_info, cell_key(self.kind, existing, false)?, probe)
-                == Ordering::Equal
+            && compare_keys(
+                self.pager,
+                usable,
+                &self.key_info,
+                cell_key(self.kind, existing, false, usable)?,
+                probe,
+            )? == Ordering::Equal
         {
             // The cell's overflow chain was already written; do not leak it.
             self.free_cell_overflow(&cell)?;
@@ -375,6 +450,7 @@ impl<'p> BtreeWriter<'p> {
     /// is replaced by its in-order predecessor and the predecessor is then
     /// deleted from its leaf, which may empty it and unlink it.
     fn delete_index_key(&mut self, key: CellKey<'_>) -> Result<bool> {
+        let usable = self.pager.header().usable_size();
         let mut pgno = self.root;
         let mut interior = Vec::new();
         loop {
@@ -389,13 +465,23 @@ impl<'p> BtreeWriter<'p> {
             if kind != self.kind.interior() {
                 return Err(Error::InvalidDatabase("expected an interior page"));
             }
-            let index = lower_bound(self.kind, &self.key_info, &cells, key, true)?;
+            let index = lower_bound(
+                self.pager,
+                usable,
+                self.kind,
+                &self.key_info,
+                &cells,
+                key,
+                true,
+            )?;
             if index < cells.len()
                 && compare_keys(
+                    self.pager,
+                    usable,
                     &self.key_info,
-                    cell_key(self.kind, &cells[index], true)?,
+                    cell_key(self.kind, &cells[index], true, usable)?,
                     key,
-                ) == Ordering::Equal
+                )? == Ordering::Equal
             {
                 let child = interior_child(&cells[index])?;
                 let (predecessor_path, predecessor) = self.rightmost_leaf_cell(child)?;
@@ -408,7 +494,7 @@ impl<'p> BtreeWriter<'p> {
                 let mut new_cells = cells;
                 new_cells[index] = replacement;
                 self.write_cells(pgno, self.kind.interior(), &new_cells, rightmost)?;
-                let predecessor_key = cell_key(self.kind, &predecessor, false)?;
+                let predecessor_key = cell_key(self.kind, &predecessor, false, usable)?;
                 // The predecessor's overflow chain now belongs to the
                 // interior cell, so do not free it here.
                 return self.delete_leaf_key(&predecessor_path, predecessor_key, false);
@@ -467,6 +553,7 @@ impl<'p> BtreeWriter<'p> {
     ///
     /// `free_removed` is false when the removed cell's overflow chain was
     /// moved into an interior cell instead of being freed.
+    #[allow(clippy::too_many_lines)]
     fn delete_leaf_key(
         &mut self,
         path: &LeafPath,
@@ -478,11 +565,26 @@ impl<'p> BtreeWriter<'p> {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
 
-        let low = lower_bound(self.kind, &self.key_info, &cells, key, false)?;
+        let usable = self.pager.header().usable_size();
+        let low = lower_bound(
+            self.pager,
+            usable,
+            self.kind,
+            &self.key_info,
+            &cells,
+            key,
+            false,
+        )?;
         let Some(found) = cells.get(low) else {
             return Ok(false);
         };
-        if compare_keys(&self.key_info, cell_key(self.kind, found, false)?, key) != Ordering::Equal
+        if compare_keys(
+            self.pager,
+            usable,
+            &self.key_info,
+            cell_key(self.kind, found, false, usable)?,
+            key,
+        )? != Ordering::Equal
         {
             return Ok(false);
         }
@@ -718,6 +820,7 @@ impl<'p> BtreeWriter<'p> {
     }
 
     fn find_leaf_for(&mut self, key: CellKey<'_>) -> Result<LeafPath> {
+        let usable = self.pager.header().usable_size();
         let mut pgno = self.root;
         let mut interior = Vec::new();
         loop {
@@ -739,8 +842,13 @@ impl<'p> BtreeWriter<'p> {
                 let cell = page
                     .get(pointer..)
                     .ok_or(Error::InvalidDatabase("cell out of range"))?;
-                if compare_keys(&self.key_info, key, cell_key(self.kind, cell, true)?)
-                    != Ordering::Greater
+                if compare_keys(
+                    self.pager,
+                    usable,
+                    &self.key_info,
+                    key,
+                    cell_key(self.kind, cell, true, usable)?,
+                )? != Ordering::Greater
                 {
                     child = read_be_u32(&page, pointer)?;
                     chosen = index;

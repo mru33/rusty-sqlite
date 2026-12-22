@@ -1273,3 +1273,114 @@ fn deleting_from_a_unique_index_keeps_entries_exact() {
 
     let _ = fs::remove_dir_all(db.parent().unwrap());
 }
+
+#[test]
+fn long_index_keys_with_a_shared_prefix_keep_the_index_consistent() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("index_long_prefix");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "PRAGMA page_size = 4096;\
+         CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);\
+         CREATE INDEX i_b ON t(b);",
+    );
+
+    // Every key shares a prefix longer than the local payload, so the
+    // distinguishing bytes only exist on overflow pages.
+    let prefix = "p".repeat(1500);
+    let values: Vec<String> = (0..200).map(|i| format!("{prefix}{i:04}")).collect();
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        for value in &values {
+            executor::execute(&mut pager, &format!("INSERT INTO t(b) VALUES ('{value}')")).unwrap();
+        }
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "200");
+    for index in [0usize, 42, 100, 199] {
+        assert_eq!(
+            sqlite3(
+                &db,
+                &format!("SELECT count(*) FROM t WHERE b = '{}';", values[index])
+            )
+            .trim(),
+            "1",
+            "index lookup for key {index}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn identical_long_indexed_values_are_ordered_by_rowid() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("index_long_identical");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "PRAGMA page_size = 4096;\
+         CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);\
+         CREATE INDEX i_b ON t(b);",
+    );
+
+    // The text is identical for every row; only the trailing rowid differs,
+    // and it lies past the local payload prefix.
+    let value = "q".repeat(1500);
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        for _ in 0..200 {
+            executor::execute(&mut pager, &format!("INSERT INTO t(b) VALUES ('{value}')")).unwrap();
+        }
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "200");
+    assert_eq!(
+        sqlite3(&db, &format!("SELECT count(*) FROM t WHERE b = '{value}';")).trim(),
+        "200"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn unique_index_on_long_values_rejects_a_duplicate() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("unique_long_index");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "PRAGMA page_size = 4096;\
+         CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE);",
+    );
+
+    let value = "u".repeat(1500);
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, &format!("INSERT INTO t(b) VALUES ('{value}')")).unwrap();
+        let err = executor::execute(&mut pager, &format!("INSERT INTO t(b) VALUES ('{value}')"))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Constraint(_) | Error::Conflict { .. }),
+            "expected a UNIQUE constraint error, got {err:?}"
+        );
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "1");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
