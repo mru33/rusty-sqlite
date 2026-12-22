@@ -406,6 +406,12 @@ fn explicit_collation(expr: &Expr) -> Option<Collation> {
             expr,
         }
         | Expr::Cast { expr, .. } => explicit_collation(expr),
+        // SQLite propagates an explicit COLLATE up through operators
+        // (left operand first) and function arguments.
+        Expr::Binary { left, right, .. } => {
+            explicit_collation(left).or_else(|| explicit_collation(right))
+        }
+        Expr::Function { args, .. } => args.iter().find_map(explicit_collation),
         _ => None,
     }
 }
