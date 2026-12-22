@@ -957,10 +957,16 @@ impl Pager {
             })
             .collect::<Result<_>>()?;
 
-        self.wal
+        let appended = self
+            .wal
             .as_mut()
             .ok_or(Error::Unsupported("write-ahead log unavailable"))?
-            .append(&path, &frames, db_size)?;
+            .append(&path, &frames, db_size);
+        if let Err(err) = appended {
+            // The WAL may hold a partial tail; refuse further use.
+            self.poisoned = true;
+            return Err(err);
+        }
 
         self.dirty.clear();
         self.savepoints.clear();
@@ -1007,6 +1013,14 @@ impl Pager {
         }
 
         if wal.mx_frame() > 0 {
+            // The WAL must be durable before its pages are trusted in the
+            // main database.
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(wal::wal_path(&path))?
+                .sync_all()?;
+
             let page_size = wal.page_size();
             let db_size = wal.db_size();
             let pages = wal.committed_pages();

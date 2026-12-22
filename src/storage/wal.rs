@@ -321,9 +321,16 @@ impl Wal {
             .write(true)
             .open(wal_path(database))?;
         file.seek(SeekFrom::Start(start_offset as u64))?;
-        file.write_all(&buffer)?;
-        file.set_len(end_offset as u64)?;
-        file.sync_all()?;
+        let written = file
+            .write_all(&buffer)
+            .and_then(|()| file.set_len(end_offset as u64))
+            .and_then(|()| file.sync_all());
+        if let Err(err) = written {
+            // Never leave a (possibly committed) frame tail behind.
+            let _ = file.set_len(start_offset as u64);
+            let _ = file.sync_all();
+            return Err(err.into());
+        }
 
         // Mirror the file in the in-memory snapshot used for reads.
         if self.image.len() > start_offset {
