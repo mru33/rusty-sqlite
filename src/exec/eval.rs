@@ -829,9 +829,15 @@ fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
             },
             [value, digits] => match (numeric(value), numeric(digits)) {
                 (Some(number), Some(digits)) => {
-                    let factor =
-                        10f64.powi(i32::try_from(digits.to_i64()).unwrap_or(0).clamp(0, 30));
-                    Value::Real((number.to_f64() * factor).round() / factor)
+                    let digits = usize::try_from(digits.to_i64().clamp(0, 30)).unwrap_or(0);
+                    if digits == 0 {
+                        Value::Real(number.to_f64().round())
+                    } else {
+                        // SQLite rounds the decimal representation, not the
+                        // product of the value and a power of ten.
+                        let text = format!("{:.digits$}", number.to_f64());
+                        Value::Real(text.parse::<f64>().unwrap_or(0.0))
+                    }
                 }
                 _ => Value::Null,
             },
@@ -998,7 +1004,7 @@ fn cast_value(value: &Value, type_name: &str) -> Value {
         },
         Affinity::Integer => match value {
             Value::Null => Value::Null,
-            _ => Value::Integer(numeric(&numeric_text(value)).map_or(0, |number| number.to_i64())),
+            other => Value::Integer(cast_integer(other)),
         },
         Affinity::Real => match value {
             Value::Null => Value::Null,
@@ -1030,6 +1036,40 @@ fn numeric_text(value: &Value) -> Value {
         Value::Blob(bytes) => Value::Text(String::from_utf8_lossy(bytes).into_owned()),
         other => other.clone(),
     }
+}
+
+/// SQLite's CAST to INTEGER: an integer prefix for text, truncation for reals.
+fn cast_integer(value: &Value) -> i64 {
+    match value {
+        Value::Integer(integer) => *integer,
+        Value::Real(real) => *real as i64,
+        Value::Text(text) => integer_prefix(text),
+        Value::Blob(bytes) => integer_prefix(&String::from_utf8_lossy(bytes)),
+        Value::Null => 0,
+    }
+}
+
+fn integer_prefix(text: &str) -> i64 {
+    let trimmed = text.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut end = 0;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        end = 1;
+    }
+    let digits_start = end;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == digits_start {
+        return 0;
+    }
+    trimmed[..end].parse::<i64>().unwrap_or_else(|_| {
+        if trimmed.starts_with('-') {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    })
 }
 
 /// SQLite's `substr`: 1-based, negative starts count from the end.
