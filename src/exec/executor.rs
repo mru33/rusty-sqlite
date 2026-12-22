@@ -35,6 +35,7 @@ use crate::{
 use super::accumulator::Accumulator;
 use super::alter;
 use super::eval::{self, RowContext, SubqueryHooks, TableRow};
+use super::params::{Params, bind_parameters};
 use super::pragma;
 use super::sequence;
 use super::trigger::{self, Event as TriggerEvent, Outcome as TriggerOutcome, RowImage};
@@ -72,8 +73,20 @@ thread_local! {
 ///
 /// Every statement outside an explicit transaction runs in its own implicit
 /// transaction, so a failure discards its partial changes.
+///
+/// Parameters are left unbound, so they evaluate to `NULL`; use
+/// [`execute_with_params`] to bind values.
 pub fn execute(pager: &mut Pager, sql: &str) -> Result<QueryResult> {
-    let statement = parser::parse_statement(sql)?;
+    execute_with_params(pager, sql, &Params::new())
+}
+
+/// Executes a single SQL statement with bound parameters.
+///
+/// Parameters are substituted with their bound values before execution;
+/// unbound parameters evaluate to `NULL`.
+pub fn execute_with_params(pager: &mut Pager, sql: &str, params: &Params) -> Result<QueryResult> {
+    let mut statement = parser::parse_statement(sql)?;
+    bind_parameters(&mut statement, params);
     execute_parsed(pager, &statement)
 }
 
@@ -81,10 +94,26 @@ pub fn execute(pager: &mut Pager, sql: &str) -> Result<QueryResult> {
 ///
 /// Statements are parsed and executed one at a time, so earlier statements
 /// take effect even when a later one fails to parse.
+///
+/// Parameters are left unbound, so they evaluate to `NULL`; use
+/// [`execute_all_with_params`] to bind values.
 pub fn execute_all(pager: &mut Pager, sql: &str) -> Result<Vec<QueryResult>> {
+    execute_all_with_params(pager, sql, &Params::new())
+}
+
+/// Executes every statement in `sql` with bound parameters.
+///
+/// Each statement is bound and executed in turn; parameter numbering
+/// restarts for every statement.
+pub fn execute_all_with_params(
+    pager: &mut Pager,
+    sql: &str,
+    params: &Params,
+) -> Result<Vec<QueryResult>> {
     let mut statements = parser::Statements::new(sql)?;
     let mut results = Vec::new();
-    while let Some(statement) = statements.next_statement()? {
+    while let Some(mut statement) = statements.next_statement()? {
+        bind_parameters(&mut statement, params);
         results.push(execute_parsed(pager, &statement)?);
     }
     Ok(results)
@@ -741,7 +770,7 @@ fn visit_window(window: &WindowSpec, visit: &mut impl FnMut(Option<&str>, &str))
 fn visit_expr(expr: &Expr, visit: &mut impl FnMut(Option<&str>, &str)) {
     match expr {
         Expr::Column { table, name } => visit(table.as_deref(), name),
-        Expr::Literal(_) | Expr::TriggerValue { .. } => {}
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => {}
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::Collate { expr, .. }
@@ -1364,7 +1393,7 @@ fn vector_expr_supported(expr: &Expr, info: &TableInfo) -> bool {
                     .iter()
                     .any(|column| column.eq_ignore_ascii_case(name))
         }
-        Expr::Literal(_) | Expr::TriggerValue { .. } => true,
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => true,
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::Collate { expr, .. }
@@ -1526,6 +1555,7 @@ fn collect_aggregates(expr: &Expr, specs: &mut Vec<AggregateSpec>) -> Result<()>
         }
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
         | Expr::Column { .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. }
@@ -1581,6 +1611,7 @@ fn substitute_vector_expr(
     }
     Ok(match expr {
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::Parameter(parameter) => Expr::Parameter(parameter.clone()),
         Expr::Row(items) => Expr::Row(
             items
                 .iter()
@@ -2800,6 +2831,7 @@ fn find_window(expr: &Expr) -> Option<&Expr> {
         Expr::Raise { message, .. } => message.as_deref().and_then(find_window),
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
         | Expr::Column { .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. } => None,
@@ -2976,6 +3008,7 @@ fn check_window_placement(expr: &Expr, inside_aggregate: bool) -> Result<()> {
         }
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
         | Expr::Column { .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. } => Ok(()),
@@ -3052,6 +3085,7 @@ fn collect_windows<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         }
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
         | Expr::Column { .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. } => {}
@@ -3166,6 +3200,7 @@ fn substitute_window_values(
         Expr::Row(items) => Expr::Row(items.iter().map(|item| substitute(item, counter)).collect()),
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
         | Expr::Column { .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. } => expr.clone(),
@@ -3227,6 +3262,7 @@ pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr>
             }
         }
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::Parameter(parameter) => Expr::Parameter(parameter.clone()),
         Expr::TriggerValue {
             literal,
             collation,
@@ -3544,6 +3580,7 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
         | Expr::Row(_)
         | Expr::Window { .. }
         | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
         | Expr::Literal(_) => expr.clone(),
     })
 }
@@ -4307,7 +4344,7 @@ fn only_references(expr: &Expr, table: &str) -> bool {
             table: Some(qualifier),
             ..
         } => qualifier.eq_ignore_ascii_case(table),
-        Expr::Literal(_) | Expr::TriggerValue { .. } => true,
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => true,
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::Collate { expr, .. }
@@ -4692,7 +4729,10 @@ impl CteResolver {
                 }
                 self.resolve_window_spec(window)?;
             }
-            Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Column { .. } => {}
+            Expr::Literal(_)
+            | Expr::TriggerValue { .. }
+            | Expr::Parameter(_)
+            | Expr::Column { .. } => {}
         }
         Ok(())
     }
@@ -5788,6 +5828,7 @@ fn contains_window(expr: &Expr) -> bool {
         Expr::Raise { message, .. } => message.as_deref().is_some_and(recurse),
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
         | Expr::Column { .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. } => false,
@@ -5868,6 +5909,7 @@ fn contains_aggregate_inner(expr: &Expr, through_windows: bool) -> bool {
         Expr::Subquery(_)
         | Expr::Exists { .. }
         | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
         | Expr::Literal(_)
         | Expr::Column { .. } => false,
     }
@@ -5969,6 +6011,7 @@ fn substitute_aggregates(
 ) -> Result<Expr> {
     Ok(match expr {
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::Parameter(parameter) => Expr::Parameter(parameter.clone()),
         Expr::TriggerValue {
             literal,
             collation,

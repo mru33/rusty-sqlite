@@ -304,6 +304,7 @@ fn substitute_expr(
             resolve_pseudo(qualifier, name, old, new, scope)?
         }
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::Parameter(parameter) => Expr::Parameter(parameter.clone()),
         Expr::TriggerValue {
             literal,
             collation,

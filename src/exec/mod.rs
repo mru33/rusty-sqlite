@@ -6,6 +6,7 @@ pub mod batch;
 pub mod datetime;
 pub mod eval;
 pub mod executor;
+pub mod params;
 pub mod pragma;
 mod sequence;
 mod trigger;

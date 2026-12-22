@@ -539,7 +539,7 @@ fn compile_like(
 /// Whether an expression can be evaluated once, with no row values.
 fn is_constant(expr: &Expr) -> bool {
     match expr {
-        Expr::Literal(_) | Expr::TriggerValue { .. } => true,
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => true,
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::Collate { expr, .. }

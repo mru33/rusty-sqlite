@@ -231,11 +231,29 @@ pub enum Punct {
     Concat,
 }
 
+/// A bound-parameter token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParameterToken {
+    /// `?`, numbered automatically by the parser.
+    Question,
+    /// `?NNN`, with an explicit index.
+    Numbered(u32),
+    /// `:name`, `@name` or `$name`, keyed by the sigil and name.
+    Named {
+        /// The leading `:`, `@` or `$`.
+        sigil: char,
+        /// The binding name, without the sigil or a Tcl suffix.
+        name: String,
+    },
+}
+
 /// The kind of a token.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     /// Bare or quoted identifier.
     Ident(String),
+    /// A bound parameter (`?`, `?NNN`, `:name`, `@name`, `$name`).
+    Parameter(ParameterToken),
     /// String literal (already unescaped).
     String(String),
     /// Blob literal `X'..'`.
@@ -359,6 +377,7 @@ impl Lexer<'_> {
             'x' | 'X' if self.peek_second() == Some('\'') => self.blob(),
             c if c.is_ascii_digit() => self.number(),
             '.' if self.peek_second().is_some_and(|c| c.is_ascii_digit()) => self.number(),
+            '?' | ':' | '@' | '$' => self.parameter(c),
             c if is_ident_start(c) => Ok(self.ident()),
             _ => self.punct(c),
         }
@@ -372,6 +391,96 @@ impl Lexer<'_> {
         let text = &self.input[start..self.pos];
         Keyword::from_ident(text)
             .map_or_else(|| TokenKind::Ident(text.to_owned()), TokenKind::Keyword)
+    }
+
+    /// A parameter token: `?`, `?NNN`, `:name`, `@name` or `$name`.
+    fn parameter(&mut self, sigil: char) -> Result<TokenKind> {
+        let start = self.pos;
+        self.bump();
+        match sigil {
+            '?' => {
+                let digits = self.pos;
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.bump();
+                }
+                if self.pos == digits {
+                    Ok(TokenKind::Parameter(ParameterToken::Question))
+                } else {
+                    // An index too large for u32 is out of range anyway.
+                    let index = self.input[digits..self.pos]
+                        .parse::<u32>()
+                        .unwrap_or(u32::MAX);
+                    Ok(TokenKind::Parameter(ParameterToken::Numbered(index)))
+                }
+            }
+            ':' | '@' => {
+                let name = self.parameter_name(start)?;
+                Ok(TokenKind::Parameter(ParameterToken::Named { sigil, name }))
+            }
+            '$' => {
+                let name = self.parameter_name(start)?;
+                // Tcl-style suffixes are part of the token but not the name.
+                loop {
+                    if self.peek() == Some('(') {
+                        self.skip_balanced(start)?;
+                    } else if self.peek() == Some(':') && self.peek_second() == Some(':') {
+                        self.bump();
+                        self.bump();
+                        if !self.peek().is_some_and(is_ident_continue) {
+                            return Err(Error::Syntax {
+                                message: "unexpected ':'".to_owned(),
+                                offset: start,
+                            });
+                        }
+                        while self.peek().is_some_and(is_ident_continue) {
+                            self.bump();
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Ok(TokenKind::Parameter(ParameterToken::Named { sigil, name }))
+            }
+            _ => unreachable!("parameter sigils are ? : @ $"),
+        }
+    }
+
+    /// Consumes identifier characters, requiring at least one.
+    fn parameter_name(&mut self, start: usize) -> Result<String> {
+        let begin = self.pos;
+        while self.peek().is_some_and(is_ident_continue) {
+            self.bump();
+        }
+        if self.pos == begin {
+            return Err(Error::Syntax {
+                message: "unexpected character after parameter sigil".to_owned(),
+                offset: start,
+            });
+        }
+        Ok(self.input[begin..self.pos].to_owned())
+    }
+
+    /// Skips a balanced `(...)` suffix.
+    fn skip_balanced(&mut self, start: usize) -> Result<()> {
+        let mut depth = 0usize;
+        loop {
+            match self.bump() {
+                Some('(') => depth += 1,
+                Some(')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    return Err(Error::Syntax {
+                        message: "unterminated parameter suffix".to_owned(),
+                        offset: start,
+                    });
+                }
+            }
+        }
     }
 
     fn string(&mut self) -> Result<TokenKind> {
@@ -698,6 +807,59 @@ mod tests {
                 TokenKind::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn tokenizes_parameters() {
+        assert_eq!(
+            kinds("? ?12 :x @x $x $a(1,2)::b"),
+            vec![
+                TokenKind::Parameter(ParameterToken::Question),
+                TokenKind::Parameter(ParameterToken::Numbered(12)),
+                TokenKind::Parameter(ParameterToken::Named {
+                    sigil: ':',
+                    name: "x".into()
+                }),
+                TokenKind::Parameter(ParameterToken::Named {
+                    sigil: '@',
+                    name: "x".into()
+                }),
+                TokenKind::Parameter(ParameterToken::Named {
+                    sigil: '$',
+                    name: "x".into()
+                }),
+                TokenKind::Parameter(ParameterToken::Named {
+                    sigil: '$',
+                    name: "a".into()
+                }),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn parameter_characters_in_other_tokens() {
+        // `?` inside a string is just text, and `$` continues an identifier.
+        assert_eq!(
+            kinds("'?' '?1' a$b"),
+            vec![
+                TokenKind::String("?".into()),
+                TokenKind::String("?1".into()),
+                TokenKind::Ident("a$b".into()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_parameters_without_a_name() {
+        assert!(matches!(tokenize(":"), Err(Error::Syntax { .. })));
+        assert!(matches!(tokenize("$"), Err(Error::Syntax { .. })));
+    }
+
+    #[test]
+    fn rejects_unterminated_parameter_suffix() {
+        assert!(matches!(tokenize("$a(1,2"), Err(Error::Syntax { .. })));
     }
 
     #[test]

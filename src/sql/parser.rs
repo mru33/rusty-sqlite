@@ -1,5 +1,7 @@
 //! Recursive-descent SQL parser.
 
+use std::collections::HashMap;
+
 use crate::{
     error::{Error, Result},
     sql::{
@@ -8,12 +10,12 @@ use crate::{
             ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Cte, Delete,
             DropIndex, DropTable, DropTrigger, DropView, Expr, FrameBound, FrameExclude, FrameSpec,
             FrameUnits, IndexOrigin, IndexTerm, IndexedColumn, Insert, InsertSource,
-            JoinConstraint, JoinKind, Literal, OrderTerm, Pragma, PragmaValue, Query, RaiseAction,
-            Select, SelectItem, Statement, TableDef, TableRef, TableSource, TriggerEvent,
-            TriggerTiming, UnaryOp, Update, Upsert, UpsertAction, UpsertTarget, Vacuum, WindowDef,
-            WindowSpec, With,
+            JoinConstraint, JoinKind, Literal, OrderTerm, ParameterKind, ParameterRef, Pragma,
+            PragmaValue, Query, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
+            TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert, UpsertAction,
+            UpsertTarget, Vacuum, WindowDef, WindowSpec, With,
         },
-        lexer::{self, Keyword, Punct, Token, TokenKind},
+        lexer::{self, Keyword, ParameterToken, Punct, Token, TokenKind},
     },
 };
 
@@ -54,6 +56,7 @@ impl<'a> Statements<'a> {
         if matches!(self.parser.peek(), TokenKind::Eof) {
             return Ok(None);
         }
+        self.parser.reset_parameters();
         let start = self.parser.start();
         let mut statement = self.parser.parse_one_statement()?;
         let end = self.parser.start();
@@ -107,6 +110,10 @@ struct Parser<'a> {
     /// Whether an INSERT is being parsed, where `RETURNING` must not be
     /// mistaken for a SELECT item alias.
     in_insert: bool,
+    /// Highest parameter index seen so far in the current statement.
+    max_param: u32,
+    /// Named parameters of the current statement, keyed by sigil and name.
+    named_params: HashMap<String, u32>,
 }
 
 /// A column declaration while the column list is being classified.
@@ -150,7 +157,15 @@ impl<'a> Parser<'a> {
             input,
             in_trigger: false,
             in_insert: false,
+            max_param: 0,
+            named_params: HashMap::new(),
         }
+    }
+
+    /// Restarts parameter numbering for a new statement.
+    fn reset_parameters(&mut self) {
+        self.max_param = 0;
+        self.named_params.clear();
     }
 
     fn peek(&self) -> &TokenKind {
@@ -343,6 +358,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Result<Statement> {
+        self.reset_parameters();
         let statement = self.parse_one_statement()?;
         self.eat_punct(Punct::Semicolon);
         if !matches!(self.peek(), TokenKind::Eof) {
@@ -1438,6 +1454,7 @@ impl<'a> Parser<'a> {
             TokenKind::Real(value) => Ok(Expr::Literal(Literal::Real(value))),
             TokenKind::String(value) => Ok(Expr::Literal(Literal::Text(value))),
             TokenKind::Blob(value) => Ok(Expr::Literal(Literal::Blob(value))),
+            TokenKind::Parameter(token) => self.parameter_expr(token),
             TokenKind::Keyword(Keyword::Null) => Ok(Expr::Literal(Literal::Null)),
             TokenKind::Keyword(Keyword::True) => Ok(Expr::Literal(Literal::Integer(1))),
             TokenKind::Keyword(Keyword::False) => Ok(Expr::Literal(Literal::Integer(0))),
@@ -1633,6 +1650,37 @@ impl<'a> Parser<'a> {
             }
             other => self.syntax(format!("unexpected token in expression: {other:?}")),
         }
+    }
+
+    /// Numbers a parameter and turns it into an AST node.
+    fn parameter_expr(&mut self, token: ParameterToken) -> Result<Expr> {
+        let (index, kind) = match token {
+            ParameterToken::Question => {
+                self.max_param = self.max_param.saturating_add(1);
+                (self.max_param, ParameterKind::Question)
+            }
+            ParameterToken::Numbered(index) => {
+                self.max_param = self.max_param.max(index);
+                (index, ParameterKind::Numbered(index))
+            }
+            ParameterToken::Named { sigil, name } => {
+                let key = format!("{sigil}{name}");
+                let index = if let Some(&index) = self.named_params.get(&key) {
+                    index
+                } else {
+                    self.max_param = self.max_param.saturating_add(1);
+                    self.named_params.insert(key, self.max_param);
+                    self.max_param
+                };
+                (index, ParameterKind::Named { sigil, name })
+            }
+        };
+        if index == 0 || index > 32766 {
+            return Err(Error::Message(
+                "variable number must be between ?1 and ?32766".to_owned(),
+            ));
+        }
+        Ok(Expr::Parameter(ParameterRef { index, kind }))
     }
 
     fn parse_subquery_body(&mut self) -> Result<Query> {
@@ -1932,6 +1980,33 @@ impl<'a> Parser<'a> {
             let Some(first) = segment.first() else {
                 continue;
             };
+            if let Some(position) = segment
+                .iter()
+                .position(|token| matches!(token, TokenKind::Parameter(_)))
+            {
+                let TokenKind::Parameter(parameter) = &segment[position] else {
+                    unreachable!("position found a parameter token")
+                };
+                // The nearest preceding DEFAULT or CHECK decides the message,
+                // matching SQLite's errors.
+                let in_check = segment[..position]
+                    .iter()
+                    .rev()
+                    .find_map(|token| match token {
+                        TokenKind::Keyword(Keyword::Check) => Some(true),
+                        TokenKind::Keyword(Keyword::Default) => Some(false),
+                        _ => None,
+                    });
+                if in_check == Some(true) {
+                    return Err(Error::Message(
+                        "parameters prohibited in CHECK constraints".to_owned(),
+                    ));
+                }
+                return Err(Error::Syntax {
+                    message: format!("near \"{}\": syntax error", parameter_text(parameter)),
+                    offset: self.start(),
+                });
+            }
             match first {
                 TokenKind::Keyword(Keyword::Constraint) => {}
                 TokenKind::Keyword(Keyword::Primary) => {
@@ -2477,6 +2552,15 @@ fn pragma_keyword(keyword: Keyword) -> Result<String> {
     .to_owned())
 }
 
+/// SQL text of a parameter token, as written.
+fn parameter_text(token: &ParameterToken) -> String {
+    match token {
+        ParameterToken::Question => "?".to_owned(),
+        ParameterToken::Numbered(index) => format!("?{index}"),
+        ParameterToken::Named { sigil, name } => format!("{sigil}{name}"),
+    }
+}
+
 /// SQL text of a token, used to rebuild declared type names.
 fn token_text(kind: &TokenKind) -> String {
     match kind {
@@ -2684,5 +2768,107 @@ mod tests {
             parse_table_def("CREATE TABLE t(a INTEGER, b TEXT CHECK (b IN ('x', 'y')))").unwrap();
         assert_eq!(def.columns.len(), 2);
         assert_eq!(def.columns[1].name, "b");
+    }
+
+    fn parameter_indexes(sql: &str) -> Vec<u32> {
+        let select = select(sql);
+        select
+            .items
+            .iter()
+            .map(|item| match item {
+                SelectItem::Expr {
+                    expr: Expr::Parameter(parameter),
+                    ..
+                } => parameter.index,
+                other => panic!("expected a parameter, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn numbers_parameters() {
+        assert_eq!(parameter_indexes("SELECT ?"), [1]);
+        assert_eq!(parameter_indexes("SELECT ?, ?"), [1, 2]);
+        assert_eq!(parameter_indexes("SELECT ?2, ?"), [2, 3]);
+        assert_eq!(parameter_indexes("SELECT ?1, ?, ?1"), [1, 2, 1]);
+        assert_eq!(parameter_indexes("SELECT :a, @a, :a"), [1, 2, 1]);
+        assert_eq!(parameter_indexes("SELECT :a, ?1"), [1, 1]);
+        assert_eq!(parameter_indexes("SELECT ?3, ?, ?"), [3, 4, 5]);
+    }
+
+    #[test]
+    fn named_parameters_are_case_sensitive() {
+        assert_eq!(parameter_indexes("SELECT :a, :A, :a"), [1, 2, 1]);
+        assert_eq!(parameter_indexes("SELECT $a, $A, @a"), [1, 2, 3]);
+    }
+
+    #[test]
+    fn parameter_numbering_resets_per_statement() {
+        let statements = parse_statements("SELECT ?; SELECT ?2, ?;").unwrap();
+        let indexes: Vec<Vec<u32>> = statements
+            .iter()
+            .map(|statement| {
+                let Statement::Select(select) = statement else {
+                    panic!("expected a SELECT statement");
+                };
+                select
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        SelectItem::Expr {
+                            expr: Expr::Parameter(parameter),
+                            ..
+                        } => Some(parameter.index),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(indexes, [vec![1], vec![2, 3]]);
+    }
+
+    #[test]
+    fn rejects_out_of_range_parameters() {
+        for sql in ["SELECT ?0", "SELECT ?32767"] {
+            let error = parse_statement(sql).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "variable number must be between ?1 and ?32766"
+            );
+        }
+        assert!(parse_statement("SELECT ?32766").is_ok());
+    }
+
+    #[test]
+    fn parameter_display_keeps_its_spelling() {
+        let select = select("SELECT ?, ?5, :x, @y, $z");
+        let text: Vec<String> = select
+            .items
+            .iter()
+            .map(|item| match item {
+                SelectItem::Expr { expr, .. } => expr.to_string(),
+                SelectItem::Wildcard => panic!("expected an expression"),
+            })
+            .collect();
+        assert_eq!(text, ["?", "?5", ":x", "@y", "$z"]);
+    }
+
+    #[test]
+    fn rejects_parameters_in_schema_definitions() {
+        assert!(matches!(
+            parse_statement("CREATE TABLE t(a DEFAULT ?1)"),
+            Err(Error::Syntax { .. })
+        ));
+        let error = parse_statement("CREATE TABLE t(a CHECK(a > ?1))").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parameters prohibited in CHECK constraints"
+        );
+    }
+
+    #[test]
+    fn parameters_are_not_identifiers() {
+        assert!(parse_statement("SELECT * FROM ?1").is_err());
+        assert!(parse_statement("SELECT ?1 AS ?2").is_err());
     }
 }

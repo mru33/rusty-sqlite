@@ -81,11 +81,38 @@ pub enum BinaryOp {
     Glob,
 }
 
+/// How a bound parameter was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParameterKind {
+    /// `?`, numbered by position.
+    Question,
+    /// `?NNN`, with an explicit index.
+    Numbered(u32),
+    /// `:name`, `@name` or `$name`.
+    Named {
+        /// The leading `:`, `@` or `$`.
+        sigil: char,
+        /// The binding name, without the sigil.
+        name: String,
+    },
+}
+
+/// A bound parameter, resolved to its index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParameterRef {
+    /// 1-based parameter index.
+    pub index: u32,
+    /// How it was written.
+    pub kind: ParameterKind,
+}
+
 /// An expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// A literal.
     Literal(Literal),
+    /// A bound parameter.
+    Parameter(ParameterRef),
     /// A value substituted for `OLD.column` / `NEW.column` in a trigger body.
     ///
     /// Carries the column's declared collation and, for `rowid` and the
@@ -343,6 +370,11 @@ impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Literal(literal) | Self::TriggerValue { literal, .. } => write!(f, "{literal}"),
+            Self::Parameter(parameter) => match &parameter.kind {
+                ParameterKind::Question => write!(f, "?"),
+                ParameterKind::Numbered(index) => write!(f, "?{index}"),
+                ParameterKind::Named { sigil, name } => write!(f, "{sigil}{name}"),
+            },
             Self::Column {
                 table: Some(table),
                 name,

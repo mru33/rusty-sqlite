@@ -112,6 +112,7 @@ pub fn eval_with(
 ) -> Result<Value> {
     Ok(match expr {
         Expr::Literal(literal) | Expr::TriggerValue { literal, .. } => literal_value(literal),
+        Expr::Parameter(_) => Value::Null,
         Expr::Parenthesized(inner) => eval_with(inner, context, hooks)?,
         Expr::Column { table, name } => resolve_column(table.as_deref(), name, context)?,
         Expr::Unary { op, expr } => {

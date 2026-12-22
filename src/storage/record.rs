@@ -548,6 +548,12 @@ pub fn decode_projected(payload: &[u8], targets: &[FieldTarget], out: &mut [Valu
     if header_size < varint_len || header_size > payload.len() {
         return Err(Error::InvalidDatabase("record header size out of range"));
     }
+    // Validate every slot once, even for fields the record does not have.
+    if targets.iter().any(|target| target.out >= out.len()) {
+        return Err(Error::InvalidDatabase(
+            "projected decode output slot out of range",
+        ));
+    }
 
     let mut header = varint_len;
     let mut body = header_size;
@@ -903,6 +909,18 @@ mod tests {
         // otherwise consume the first body byte.
         assert!(matches!(
             parse(&[0x02, 0x80, 0x01, 0x2a]),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn projected_decode_validates_slots_up_front() {
+        // The target names a field the record does not have, but its slot
+        // is still validated before walking.
+        let targets = [FieldTarget { field: 5, out: 9 }];
+        let mut out = [Value::Null];
+        assert!(matches!(
+            decode_projected(&[0x02, 0x00], &targets, &mut out),
             Err(Error::InvalidDatabase(_))
         ));
     }
