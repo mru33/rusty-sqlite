@@ -678,6 +678,83 @@ fn subquery_mutations_match_reference_sqlite() {
     );
 }
 
+/// Subqueries in every DML expression path are evaluated lazily with the same
+/// row scope and result metadata as the SELECT path.
+#[test]
+fn subquery_dml_expressions_match_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let reference = setup("subquery_dml_ref");
+    let ours_db = setup("subquery_dml_ours");
+    let seed = "CREATE TABLE t(a INTEGER, b);\
+         INSERT INTO t VALUES (1,0),(2,0);\
+         CREATE TABLE m(a,b);\
+         INSERT INTO m VALUES (1,2),(3,4);\
+         CREATE TABLE c(a,b);\
+         INSERT INTO c VALUES (1,0),(2,0),(3,0);\
+         CREATE TABLE apples(color);\
+         INSERT INTO apples VALUES ('green'),('red');\
+         CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT);\
+         INSERT INTO p VALUES (1,'a');\
+         CREATE TABLE u(n INTEGER);";
+    for db in [&reference, &ours_db] {
+        sqlite3(db, seed);
+    }
+
+    let script = [
+        // UPDATE SET keeps the subquery result's affinity.
+        "UPDATE t SET b = '1' = (SELECT a FROM t WHERE a = 1)",
+        "SELECT * FROM t ORDER BY a",
+        // RETURNING keeps it too.
+        "UPDATE t SET b = 0 RETURNING a, '1' = (SELECT a FROM t WHERE a = 1)",
+        "SELECT * FROM t ORDER BY a",
+        // A multi-column IN subquery is accepted.
+        "UPDATE m SET b = (a,b) IN (SELECT a,b FROM m)",
+        "SELECT * FROM m ORDER BY a",
+        // A correlated subquery sees the row being updated.
+        "UPDATE c SET b = 99 WHERE a > (SELECT max(x.a) FROM c x WHERE x.a < c.a)",
+        "SELECT * FROM c ORDER BY a",
+        // A subquery in an unevaluated CASE branch never runs.
+        "UPDATE t SET b = CASE WHEN 1 THEN 7 ELSE (SELECT abs(-9223372036854775807 - 1)) END",
+        "SELECT * FROM t ORDER BY a",
+        // Nor does one short-circuited by WHERE.
+        "UPDATE t SET b = 8 WHERE 0 AND (SELECT abs(-9223372036854775807 - 1)) IS NULL",
+        "SELECT * FROM t ORDER BY a",
+        // A select alias does not shadow a real column in the FROM scope.
+        "SELECT count(*) AS color FROM apples WHERE (SELECT color) = 'green'",
+        // DELETE RETURNING runs the subquery against the post-delete table.
+        "DELETE FROM m WHERE a = 3 RETURNING a, (SELECT count(*) FROM m)",
+        // INSERT VALUES and RETURNING evaluate their subqueries too.
+        "INSERT INTO u VALUES ((SELECT max(a) FROM c)) RETURNING n, (SELECT count(*) FROM u)",
+        // UPSERT SET and WHERE use the existing row and excluded scopes.
+        "INSERT INTO p VALUES (1,'b') ON CONFLICT(id) DO UPDATE SET v = (SELECT 'up') WHERE (SELECT 1) = 1",
+        "SELECT * FROM p ORDER BY id",
+        "INSERT INTO p VALUES (1,'c') ON CONFLICT(id) DO UPDATE SET v = (SELECT p.v || excluded.v FROM p WHERE p.id = excluded.id)",
+        "SELECT * FROM p ORDER BY id",
+    ];
+
+    let mut failures = Vec::new();
+    for statement in script {
+        let expected = sqlite3(&reference, statement);
+        let actual = ours_rw(&ours_db, statement);
+        if actual.trim_end() != expected.trim_end() {
+            failures.push(format!(
+                "statement: {statement}\n  ours:     {actual:?}\n  sqlite:   {expected:?}"
+            ));
+        }
+    }
+
+    let _ = fs::remove_dir_all(reference.parent().unwrap());
+    let _ = fs::remove_dir_all(ours_db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "subquery DML mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
 #[test]
 fn multi_column_in_subquery_is_rejected_without_rows() {
     let db = setup("multi_column_in");

@@ -874,12 +874,9 @@ fn execute_select_scalar(
 ) -> Result<SelectOutput> {
     let mut select = select.clone();
     normalize_select(pager, &mut select)?;
-    // Select-list aliases are visible in WHERE, GROUP BY, HAVING and ORDER BY
-    // (a SQLite extension), including from inside a subquery.
+    // Select-list aliases are visible in GROUP BY, HAVING and ORDER BY (a
+    // SQLite extension), including from inside a subquery.
     let alias_scope = select.clone();
-    if let Some(filter) = &mut select.filter {
-        *filter = resolve_aliases(filter, &alias_scope)?;
-    }
     for group in &mut select.group_by {
         *group = resolve_aliases(group, &alias_scope)?;
     }
@@ -893,16 +890,20 @@ fn execute_select_scalar(
 
     validate_select_windows(select)?;
 
+    // The FROM clause is loaded before WHERE aliases are resolved: a real
+    // column always wins over a select alias in WHERE, so the alias needs to
+    // know which column names the FROM scope actually exposes.
     let mut source = load_from(pager, &select.from, select.filter.as_ref(), outer)?;
 
     if let Some(filter) = &select.filter {
+        let filter = resolve_where_aliases(filter, select, &source.tables)?;
         let mut kept = Vec::with_capacity(source.rows.len());
         for row in source.rows.drain(..) {
             let keep = {
                 let scope = row_scope(&source.tables, &row);
                 let context = RowContext::nested(&scope, outer);
                 let mut hooks = ExecutorHooks { pager: &mut *pager };
-                eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+                eval::is_truthy(&eval::eval_with(&filter, &context, &mut hooks)?)
             };
             if keep {
                 kept.push(row);
@@ -3171,27 +3172,14 @@ fn substitute_window_values(
     }
 }
 
-/// Executes uncorrelated subqueries in a select-item list.
-fn resolve_select_items(items: &mut [SelectItem], pager: &mut Pager) -> Result<()> {
-    for item in items {
-        if let SelectItem::Expr { expr, .. } = item {
-            *expr = resolve_subqueries(expr, pager)?;
-        }
-    }
-    Ok(())
-}
-
-/// Executes uncorrelated subqueries in `SET` assignments.
-fn resolve_assignments(assignments: &mut [(String, Expr)], pager: &mut Pager) -> Result<()> {
-    for (_, expr) in assignments {
-        *expr = resolve_subqueries(expr, pager)?;
-    }
-    Ok(())
-}
-
 /// Rewrites an expression, running any subquery it contains. Correlated
 /// subqueries are not supported: they fail when their outer columns are
 /// resolved against the subquery alone.
+///
+/// Statement paths evaluate expressions lazily with [`eval::eval_with`]
+/// instead; this eager resolver remains for a trigger's `WHEN` clause, which
+/// has a fixed scope (only `NEW`/`OLD` values are substituted, with no row
+/// context for subqueries to correlate against).
 #[allow(clippy::too_many_lines)]
 pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
     Ok(match expr {
@@ -3558,6 +3546,46 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
         | Expr::TriggerValue { .. }
         | Expr::Literal(_) => expr.clone(),
     })
+}
+
+/// Resolves select-list aliases in a WHERE clause.
+///
+/// Unlike GROUP BY, HAVING and ORDER BY, WHERE prefers a real column over a
+/// select alias of the same name, so aliases shadowed by a column in the FROM
+/// scope are left out of the alias scope (including inside inlined
+/// subqueries).
+fn resolve_where_aliases(expr: &Expr, select: &Select, tables: &[SourceTable]) -> Result<Expr> {
+    let shadowed: Vec<&str> = select
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr {
+                alias: Some(alias), ..
+            } if scope_has_column(tables, alias) => Some(alias.as_str()),
+            _ => None,
+        })
+        .collect();
+    if shadowed.is_empty() {
+        return resolve_aliases(expr, select);
+    }
+    let mut scope = select.clone();
+    scope.items.retain(|item| match item {
+        SelectItem::Expr {
+            alias: Some(alias), ..
+        } => !shadowed
+            .iter()
+            .any(|shadowed| shadowed.eq_ignore_ascii_case(alias)),
+        _ => true,
+    });
+    resolve_aliases(expr, &scope)
+}
+
+/// Whether an unqualified name resolves to a column in `tables`.
+fn scope_has_column(tables: &[SourceTable], name: &str) -> bool {
+    tables.iter().any(|table| {
+        (0..table.columns.len())
+            .any(|index| table.is_visible(index) && table.columns[index].eq_ignore_ascii_case(name))
+    }) || (eval::is_rowid_name(name) && !tables.is_empty())
 }
 
 /// The expression of a `(SELECT expr)` subquery that has no FROM and nothing
@@ -6816,19 +6844,13 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
         execute_delete_view(pager, delete)?;
         return Ok(empty_result());
     }
-    let mut delete = delete.clone();
-    resolve_select_items(&mut delete.returning, pager)?;
-    let delete = &delete;
     let (root, def, _) = load_table_for_write(pager, &delete.table)?;
     if def.without_rowid {
         execute_delete_without_rowid(pager, delete, root, &def)?;
         return Ok(empty_result());
     }
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
-    let filter = match &delete.filter {
-        Some(filter) => Some(resolve_subqueries(filter, pager)?),
-        None => None,
-    };
+    let filter = delete.filter.as_ref();
 
     let indexes = load_indexes(pager, &delete.table, &def)?;
     let collations = column_collations(&def)?;
@@ -6842,7 +6864,7 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
     // list only holds rowids: each row is re-read (existence) but not filtered.
     let mut doomed = Vec::new();
     for (rowid, values) in rows {
-        let matches = match &filter {
+        let matches = match filter {
             Some(filter) => {
                 let scope = [TableRow {
                     name: &delete.table,
@@ -6855,7 +6877,8 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
                     merged: Vec::new(),
                 }];
                 let context = RowContext::new(&scope);
-                eval::is_truthy(&eval::eval(filter, &context)?)
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
             }
             None => true,
         };
@@ -6902,6 +6925,7 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         if !delete.returning.is_empty() {
             returned.push(eval_returning(
+                pager,
                 &delete.returning,
                 &delete.table,
                 &columns,
@@ -6937,17 +6961,14 @@ fn execute_delete_without_rowid(
     def: &TableDef,
 ) -> Result<()> {
     let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
-    let filter = match &delete.filter {
-        Some(filter) => Some(resolve_subqueries(filter, pager)?),
-        None => None,
-    };
+    let filter = delete.filter.as_ref();
     let collations = column_collations(def)?;
     let affinities = column_affinities(def);
     // WHERE is evaluated once against the snapshot; the primary keys it
     // selects are then processed against the live tree one at a time.
     let mut doomed = Vec::new();
     for values in rows {
-        let matches = match &filter {
+        let matches = match filter {
             Some(filter) => {
                 let scope = [TableRow {
                     name: &delete.table,
@@ -6960,7 +6981,8 @@ fn execute_delete_without_rowid(
                     merged: Vec::new(),
                 }];
                 let context = RowContext::new(&scope);
-                eval::is_truthy(&eval::eval(filter, &context)?)
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
             }
             None => true,
         };
@@ -7021,10 +7043,6 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
         execute_update_view(pager, update)?;
         return Ok(empty_result());
     }
-    let mut update = update.clone();
-    resolve_assignments(&mut update.assignments, pager)?;
-    resolve_select_items(&mut update.returning, pager)?;
-    let update = &update;
     let (root, def, _) = load_table_for_write(pager, &update.table)?;
     if def.without_rowid {
         execute_update_without_rowid(pager, update, root, &def)?;
@@ -7032,10 +7050,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
     }
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
-    let filter = match &update.filter {
-        Some(filter) => Some(resolve_subqueries(filter, pager)?),
-        None => None,
-    };
+    let filter = update.filter.as_ref();
 
     let collations = column_collations(&def)?;
     let affinities = column_affinities(&def);
@@ -7056,7 +7071,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
     // list only holds rowids: each row is re-read (existence) but not filtered.
     let mut doomed = Vec::new();
     for (rowid, values) in rows {
-        let matches = match &filter {
+        let matches = match filter {
             Some(filter) => {
                 let scope = [TableRow {
                     name: &update.table,
@@ -7069,7 +7084,8 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
                     merged: Vec::new(),
                 }];
                 let context = RowContext::new(&scope);
-                eval::is_truthy(&eval::eval(filter, &context)?)
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
             }
             None => true,
         };
@@ -7104,7 +7120,8 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
                 .iter()
                 .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
                 .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
-            let value = eval::eval(expr, &context)?;
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            let value = eval::eval_with(expr, &context, &mut hooks)?;
             if Some(index) == alias_index {
                 match value.apply_affinity(Affinity::Integer) {
                     Value::Integer(rowid) => new_rowid = rowid,
@@ -7307,6 +7324,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
 
         if !update.returning.is_empty() {
             returned.push(eval_returning(
+                pager,
                 &update.returning,
                 &update.table,
                 &columns,
@@ -7342,10 +7360,7 @@ fn execute_update_without_rowid(
     def: &TableDef,
 ) -> Result<()> {
     let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
-    let filter = match &update.filter {
-        Some(filter) => Some(resolve_subqueries(filter, pager)?),
-        None => None,
-    };
+    let filter = update.filter.as_ref();
     let collations = column_collations(def)?;
     let affinities = column_affinities(def);
     let indexes = load_indexes(pager, &update.table, def)?;
@@ -7365,7 +7380,7 @@ fn execute_update_without_rowid(
     // selects are then processed against the live tree one at a time.
     let mut doomed = Vec::new();
     for values in rows {
-        let matches = match &filter {
+        let matches = match filter {
             Some(filter) => {
                 let scope = [TableRow {
                     name: &update.table,
@@ -7378,7 +7393,8 @@ fn execute_update_without_rowid(
                     merged: Vec::new(),
                 }];
                 let context = RowContext::new(&scope);
-                eval::is_truthy(&eval::eval(filter, &context)?)
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
             }
             None => true,
         };
@@ -7413,7 +7429,9 @@ fn execute_update_without_rowid(
                     .iter()
                     .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
                     .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
-                new_values[index] = eval::eval(expr, &context)?.apply_affinity(affinities[index]);
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                new_values[index] =
+                    eval::eval_with(expr, &context, &mut hooks)?.apply_affinity(affinities[index]);
                 assigned_indices.push(index);
             }
         }
@@ -7576,7 +7594,8 @@ fn execute_update_view(pager: &mut Pager, update: &Update) -> Result<()> {
                     .iter()
                     .position(|candidate| candidate.eq_ignore_ascii_case(column))
                     .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
-                new_values[index] = eval::eval(expr, &context)?;
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                new_values[index] = eval::eval_with(expr, &context, &mut hooks)?;
             }
         }
         let new_image = RowImage::new(columns.clone(), new_values, None);
@@ -8910,10 +8929,11 @@ fn upsert_update(
         },
     ];
     let context = RowContext::new(&scope);
-    if let Some(filter) = filter
-        && !eval::is_truthy(&eval::eval(filter, &context)?)
-    {
-        return Ok(None);
+    if let Some(filter) = filter {
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        if !eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+            return Ok(None);
+        }
     }
 
     let mut new_values = existing_values.to_vec();
@@ -8924,7 +8944,8 @@ fn upsert_update(
             .iter()
             .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
             .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
-        let value = eval::eval(expr, &context)?;
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        let value = eval::eval_with(expr, &context, &mut hooks)?;
         if Some(index) == alias_index {
             match value.apply_affinity(Affinity::Integer) {
                 Value::Integer(rowid) => new_rowid = rowid,
@@ -8993,6 +9014,7 @@ fn upsert_update(
         None
     } else {
         Some(eval_returning(
+            pager,
             returning,
             table,
             &columns,
@@ -9022,28 +9044,6 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
         execute_insert_view(pager, insert)?;
         return Ok(empty_result());
     }
-    let mut insert = insert.clone();
-    resolve_select_items(&mut insert.returning, pager)?;
-    for upsert in &mut insert.upserts {
-        if let UpsertAction::DoUpdate {
-            assignments,
-            filter,
-        } = &mut upsert.action
-        {
-            resolve_assignments(assignments, pager)?;
-            if let Some(filter) = filter {
-                *filter = resolve_subqueries(filter, pager)?;
-            }
-        }
-    }
-    if let InsertSource::Values(rows) = &mut insert.source {
-        for row in rows {
-            for expr in row {
-                *expr = resolve_subqueries(expr, pager)?;
-            }
-        }
-    }
-    let insert = &insert;
     let (root, def, table_name) = load_table_for_write(pager, &insert.table)?;
     if def.without_rowid {
         execute_insert_without_rowid(pager, insert, root, &def, &table_name)?;
@@ -9095,8 +9095,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
             for row in rows {
                 let mut values = Vec::with_capacity(row.len());
                 for expr in row {
-                    let expr = resolve_subqueries(expr, pager)?;
-                    values.push(eval_constant(&expr)?);
+                    values.push(eval_constant_query(pager, expr)?);
                 }
                 out.push(values);
             }
@@ -9278,6 +9277,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
         if inserted {
             if !insert.returning.is_empty() {
                 returned.push(eval_returning(
+                    pager,
                     &insert.returning,
                     &table_name,
                     &columns,
@@ -9346,6 +9346,7 @@ fn returning_columns(items: &[SelectItem], columns: &[String]) -> Vec<String> {
 /// Evaluates a RETURNING list against one changed row.
 #[allow(clippy::too_many_arguments)]
 fn eval_returning(
+    pager: &mut Pager,
     items: &[SelectItem],
     table: &str,
     columns: &[String],
@@ -9369,7 +9370,10 @@ fn eval_returning(
     for item in items {
         match item {
             SelectItem::Wildcard => out.extend(values.iter().cloned()),
-            SelectItem::Expr { expr, .. } => out.push(eval::eval(expr, &context)?),
+            SelectItem::Expr { expr, .. } => {
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                out.push(eval::eval_with(expr, &context, &mut hooks)?);
+            }
         }
     }
     Ok(out)
@@ -9417,8 +9421,7 @@ fn execute_insert_without_rowid(
             for row in rows {
                 let mut values = Vec::with_capacity(row.len());
                 for expr in row {
-                    let expr = resolve_subqueries(expr, pager)?;
-                    values.push(eval_constant(&expr)?);
+                    values.push(eval_constant_query(pager, expr)?);
                 }
                 out.push(values);
             }
@@ -9518,8 +9521,7 @@ fn execute_insert_view(pager: &mut Pager, insert: &Insert) -> Result<()> {
             for row in rows {
                 let mut values = Vec::with_capacity(row.len());
                 for expr in row {
-                    let expr = resolve_subqueries(expr, pager)?;
-                    values.push(eval_constant(&expr)?);
+                    values.push(eval_constant_query(pager, expr)?);
                 }
                 out.push(values);
             }
