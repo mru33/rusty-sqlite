@@ -1455,6 +1455,13 @@ impl<'a> Parser<'a> {
                     return Ok(Expr::Raise { action, message });
                 }
                 if self.eat_punct(Punct::LParen) {
+                    // CURRENT_DATE and friends take no parentheses.
+                    if matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "current_date" | "current_time" | "current_timestamp"
+                    ) {
+                        return self.syntax("near \"(\": syntax error");
+                    }
                     let distinct = self.eat_keyword(Keyword::Distinct);
                     let mut args = Vec::new();
                     if !self.eat_punct(Punct::RParen) {
