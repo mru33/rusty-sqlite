@@ -2,10 +2,12 @@
 
 use std::{
     io::Write,
+    path::Path,
     process::{Command, Stdio},
 };
 
-fn run_cli(db: &std::path::Path, input: &str) -> (bool, String, String) {
+/// Runs the CLI with `input` on stdin, returning raw stdout bytes.
+fn run_cli_bytes(db: &Path, input: &str) -> (bool, Vec<u8>, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
         .arg(db)
         .stdin(Stdio::piped())
@@ -24,15 +26,68 @@ fn run_cli(db: &std::path::Path, input: &str) -> (bool, String, String) {
         .expect("failed to wait for the CLI");
     (
         output.status.success(),
+        output.stdout,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn run_cli(db: &Path, input: &str) -> (bool, String, String) {
+    let (success, stdout, stderr) = run_cli_bytes(db, input);
+    (
+        success,
+        String::from_utf8_lossy(&stdout).into_owned(),
+        stderr,
+    )
+}
+
+/// Runs the reference shell with `input` on stdin.
+fn run_ref_bytes(db: &Path, input: &str) -> (bool, Vec<u8>, String) {
+    let mut child = Command::new("no rust/sqlite3")
+        .arg(db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to start the reference sqlite3");
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(input.as_bytes())
+        .expect("failed to write input");
+    let output = child
+        .wait_with_output()
+        .expect("failed to wait for the reference sqlite3");
+    (
+        output.status.success(),
+        output.stdout,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Runs the CLI with command-line arguments instead of stdin.
+fn run_cli_args(db: &Path, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
+        .arg(db)
+        .args(args)
+        .output()
+        .expect("failed to run the CLI");
+    (
+        output.status.success(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
 }
 
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 #[test]
 fn cli_runs_multiple_statements_from_an_argument() {
-    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-batch-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("batch");
     let db = dir.join("batch.db");
     let _ = std::fs::remove_file(&db);
 
@@ -64,8 +119,7 @@ fn cli_runs_multiple_statements_from_an_argument() {
 
 #[test]
 fn cli_keeps_earlier_statements_when_a_later_one_fails() {
-    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-partial-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("partial");
     let db = dir.join("partial.db");
     let _ = std::fs::remove_file(&db);
 
@@ -89,8 +143,7 @@ fn cli_keeps_earlier_statements_when_a_later_one_fails() {
 
 #[test]
 fn cli_handles_multiple_statements_and_semicolons_in_strings() {
-    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-split-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("split");
     let db = dir.join("split.db");
     let _ = std::fs::remove_file(&db);
 
@@ -116,8 +169,7 @@ fn cli_handles_multiple_statements_and_semicolons_in_strings() {
 
 #[test]
 fn cli_runs_statements_from_stdin() {
-    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("stdin");
     let db = dir.join("cli.db");
     let _ = std::fs::remove_file(&db);
 
@@ -142,8 +194,7 @@ fn cli_runs_statements_from_stdin() {
 
 #[test]
 fn cli_supports_dot_commands() {
-    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-dots-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("dots");
     let db = dir.join("dots.db");
     let _ = std::fs::remove_file(&db);
 
@@ -175,8 +226,7 @@ fn cli_supports_dot_commands() {
 
 #[test]
 fn cli_mode_csv_quotes_fields() {
-    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-csv-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("csv");
     let db = dir.join("csv.db");
     let _ = std::fs::remove_file(&db);
 
@@ -195,9 +245,84 @@ fn cli_mode_csv_quotes_fields() {
 }
 
 #[test]
+fn cli_mode_csv_matches_reference_quoting() {
+    let dir = temp_dir("csv-ref");
+    let db = dir.join("csv.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(a,b);\n\
+         INSERT INTO t VALUES ('has space','plain'),('it''s','dq\"x'),\
+         ('\u{1}c','high\u{e9}'),(NULL,x'00ff4122');\n",
+    );
+    assert!(success, "stderr: {stderr}");
+
+    let input = ".mode csv\nSELECT a, b FROM t ORDER BY rowid;\n";
+    let (ours_ok, ours, ours_err) = run_cli_bytes(&db, input);
+    let (ref_ok, reference, ref_err) = run_ref_bytes(&db, input);
+    assert!(ours_ok, "stderr: {ours_err}");
+    assert!(ref_ok, "stderr: {ref_err}");
+    assert_eq!(ours, reference);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_mode_list_escapes_controls_and_keeps_blob_bytes() {
+    let dir = temp_dir("list-ref");
+    let db = dir.join("list.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(a,b);\n\
+         INSERT INTO t VALUES ('\u{1}\u{2}\t\n\u{7f}A', x'00ff4127');\n",
+    );
+    assert!(success, "stderr: {stderr}");
+
+    for mode in ["list", "tabs"] {
+        let input = format!(".mode {mode}\nSELECT a, b FROM t;\n");
+        let (ours_ok, ours, ours_err) = run_cli_bytes(&db, &input);
+        let (ref_ok, reference, ref_err) = run_ref_bytes(&db, &input);
+        assert!(ours_ok, "stderr: {ours_err}");
+        assert!(ref_ok, "stderr: {ref_err}");
+        assert_eq!(ours, reference, "mode {mode}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_mode_quote_uses_unistr_for_controls() {
+    let dir = temp_dir("quote-ref");
+    let db = dir.join("quote.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(a);\n\
+         INSERT INTO t VALUES ('\u{1}A\tB''C\\D');\n\
+         INSERT INTO t VALUES ('no ctrl '' here');\n",
+    );
+    assert!(success, "stderr: {stderr}");
+
+    let input = ".headers on\n.mode quote\nSELECT a FROM t;\n";
+    let (ours_ok, ours, ours_err) = run_cli_bytes(&db, input);
+    let (ref_ok, reference, ref_err) = run_ref_bytes(&db, input);
+    assert!(ours_ok, "stderr: {ours_err}");
+    assert!(ref_ok, "stderr: {ref_err}");
+    assert_eq!(
+        String::from_utf8_lossy(&ours),
+        String::from_utf8_lossy(&reference)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_mode_column_aligns_and_pads() {
-    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-col-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("col");
     let db = dir.join("column.db");
     let _ = std::fs::remove_file(&db);
 
@@ -216,9 +341,38 @@ fn cli_mode_column_aligns_and_pads() {
 }
 
 #[test]
+fn cli_mode_column_handles_wide_combining_multiline_and_tabs() {
+    let dir = temp_dir("col-ref");
+    let db = dir.join("column.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(a,b);\n\
+         INSERT INTO t VALUES (1,'line1');\n\
+         INSERT INTO t VALUES (2,'x\nyy');\n\
+         INSERT INTO t VALUES (3,'\u{4e2d}\u{6587}');\n\
+         INSERT INTO t VALUES (4,'e\u{301}');\n\
+         INSERT INTO t VALUES (5,'\ttab');\n",
+    );
+    assert!(success, "stderr: {stderr}");
+
+    let input = ".headers on\n.mode column\nSELECT a, b FROM t ORDER BY a;\n";
+    let (ours_ok, ours, ours_err) = run_cli_bytes(&db, input);
+    let (ref_ok, reference, ref_err) = run_ref_bytes(&db, input);
+    assert!(ours_ok, "stderr: {ours_err}");
+    assert!(ref_ok, "stderr: {ref_err}");
+    assert_eq!(
+        String::from_utf8_lossy(&ours),
+        String::from_utf8_lossy(&reference)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_read_executes_file_in_session() {
-    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-read-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("read");
     let db = dir.join("read.db");
     let _ = std::fs::remove_file(&db);
     let script = dir.join("script.sql");
@@ -242,9 +396,24 @@ fn cli_read_executes_file_in_session() {
 }
 
 #[test]
+fn cli_read_accepts_quoted_filename_with_spaces() {
+    let dir = temp_dir("read-quoted");
+    let db = dir.join("read.db");
+    let _ = std::fs::remove_file(&db);
+    let script = dir.join("script with space.sql");
+    std::fs::write(&script, "CREATE TABLE q(a);\nINSERT INTO q VALUES (42);\n").unwrap();
+
+    let input = format!(".read \"{}\"\nSELECT a FROM q;\n", script.display());
+    let (success, stdout, stderr) = run_cli(&db, &input);
+    assert!(success, "stderr: {stderr}");
+    assert_eq!(stdout.trim(), "42");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_dump_renders_schema_and_data() {
-    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-dump-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("dump");
     let db = dir.join("dump.db");
     let _ = std::fs::remove_file(&db);
 
@@ -262,7 +431,7 @@ fn cli_dump_renders_schema_and_data() {
         stdout,
         "PRAGMA foreign_keys=OFF;\n\
          BEGIN TRANSACTION;\n\
-         CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT);\n\
+         CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, name TEXT);\n\
          INSERT INTO people VALUES(1,'ann');\n\
          INSERT INTO people VALUES(2,'bob');\n\
          CREATE INDEX idx_people_name ON people(name);\n\
@@ -276,11 +445,183 @@ fn cli_dump_renders_schema_and_data() {
         stdout,
         "PRAGMA foreign_keys=OFF;\n\
          BEGIN TRANSACTION;\n\
-         CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT);\n\
+         CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, name TEXT);\n\
          INSERT INTO people VALUES(1,'ann');\n\
          INSERT INTO people VALUES(2,'bob');\n\
          COMMIT;\n"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_dump_treats_argument_as_like_pattern() {
+    let dir = temp_dir("dump-like");
+    let db = dir.join("dump.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE people(a);\nINSERT INTO people VALUES (1);\n\
+         CREATE TABLE pets(a);\nINSERT INTO pets VALUES (2);\n",
+    );
+    assert!(success, "stderr: {stderr}");
+
+    let (success, stdout, stderr) = run_cli(&db, ".dump peo%\n");
+    assert!(success, "stderr: {stderr}");
+    assert!(
+        stdout.contains("CREATE TABLE IF NOT EXISTS people"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("INSERT INTO people VALUES(1);"), "{stdout}");
+    assert!(!stdout.contains("pets"), "{stdout}");
+
+    let (success, stdout, stderr) = run_cli(&db, ".dump p_ts\n");
+    assert!(success, "stderr: {stderr}");
+    assert!(stdout.contains("INSERT INTO pets VALUES(2);"), "{stdout}");
+    assert!(!stdout.contains("people"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_dump_includes_view_schema_for_single_object() {
+    let dir = temp_dir("dump-view");
+    let db = dir.join("dump.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(a);\nCREATE VIEW v AS SELECT a FROM t;\n",
+    );
+    assert!(success, "stderr: {stderr}");
+
+    let (success, stdout, stderr) = run_cli(&db, ".dump v\n");
+    assert!(success, "stderr: {stderr}");
+    assert_eq!(
+        stdout,
+        "PRAGMA foreign_keys=OFF;\n\
+         BEGIN TRANSACTION;\n\
+         CREATE VIEW v AS SELECT a FROM t;\n\
+         COMMIT;\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_dump_emits_sqlite_sequence_only_when_nonempty() {
+    let dir = temp_dir("dump-seq");
+    let db = dir.join("dump.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE e(id INTEGER PRIMARY KEY AUTOINCREMENT, x);\n",
+    );
+    assert!(success, "stderr: {stderr}");
+    let (success, stdout, stderr) = run_cli(&db, ".dump\n");
+    assert!(success, "stderr: {stderr}");
+    assert!(!stdout.contains("sqlite_sequence"), "{stdout}");
+
+    let (success, _, stderr) = run_cli(&db, "INSERT INTO e(x) VALUES ('a');\n");
+    assert!(success, "stderr: {stderr}");
+    let (success, stdout, stderr) = run_cli(&db, ".dump\n");
+    assert!(success, "stderr: {stderr}");
+    assert!(
+        stdout.contains("CREATE TABLE IF NOT EXISTS sqlite_sequence"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("INSERT INTO sqlite_sequence VALUES('e',1);"),
+        "{stdout}"
+    );
+    // writable_schema is turned off just before COMMIT.
+    assert!(
+        stdout.contains("PRAGMA writable_schema=OFF;\nCOMMIT;\n"),
+        "{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_dot_commands_accept_unique_prefixes() {
+    let dir = temp_dir("prefix");
+    let db = dir.join("prefix.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, stdout, stderr) = run_cli(
+        &db,
+        "CREATE TABLE alpha(x);\n\
+         .tab\n\
+         .head on\n\
+         SELECT 1 AS one;\n\
+         .mode\n",
+    );
+    assert!(success, "stderr: {stderr}");
+    assert!(stdout.contains("alpha"), "stdout: {stdout}");
+    assert!(stdout.contains("one\n1"), "stdout: {stdout}");
+    assert!(
+        stdout.contains(".mode list --titles on"),
+        "stdout: {stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_dot_commands_run_as_arguments_in_order() {
+    let dir = temp_dir("args");
+    let db = dir.join("args.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, stdout, stderr) = run_cli_args(
+        &db,
+        &[
+            "CREATE TABLE m(x);",
+            "INSERT INTO m VALUES (5);",
+            "SELECT x FROM m;",
+            ".tables",
+        ],
+    );
+    assert!(success, "stderr: {stderr}");
+    assert_eq!(stdout, "5\nm\n");
+
+    let (success, stdout, stderr) = run_cli_args(&db, &[".dump m"]);
+    assert!(success, "stderr: {stderr}");
+    assert!(
+        stdout.contains("CREATE TABLE IF NOT EXISTS m(x)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("INSERT INTO m VALUES(5);"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_indented_dot_command_is_sql() {
+    let dir = temp_dir("indent");
+    let db = dir.join("indent.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, stdout, stderr) = run_cli(&db, "CREATE TABLE t(a);\n  .tables\n");
+    assert!(!success, "an indented dot-command must be parsed as SQL");
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    assert!(!stderr.is_empty(), "expected a SQL error");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_unknown_dot_command_fails_non_interactively() {
+    let dir = temp_dir("unknown");
+    let db = dir.join("unknown.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(&db, ".bogus\n");
+    assert!(!success, "unknown dot commands must exit non-zero");
+    assert!(stderr.contains("unknown command"), "stderr: {stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
