@@ -10,7 +10,7 @@ use crate::{
         ast::{
             BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropIndex, DropTable,
             Expr, Insert, InsertSource, JoinKind, Literal, Select, SelectItem, Statement, TableDef,
-            TableRef, Update,
+            TableRef, TableSource, Update,
         },
         parser,
     },
@@ -195,7 +195,9 @@ struct SourceTable {
 
 struct SourceRow {
     values: Vec<Value>,
-    rowids: Vec<i64>,
+    /// One entry per source table; `None` for derived tables and unmatched
+    /// outer-join rows.
+    rowids: Vec<Option<i64>>,
 }
 
 /// Combined column count across all source tables.
@@ -215,7 +217,7 @@ fn row_scope<'a>(tables: &'a [SourceTable], row: &'a SourceRow) -> Vec<TableRow<
             values: row.values.get(offset..offset + width).unwrap_or(&[]),
             collations: &table.collations,
             affinities: &table.affinities,
-            rowid: row.rowids.get(index).copied().unwrap_or(0),
+            rowid: row.rowids.get(index).copied().flatten(),
         });
         offset += width;
     }
@@ -248,13 +250,23 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
     let order_terms = select
         .order_by
         .iter()
-        .map(|term| Ok((resolve_order_expr(&term.expr, select)?, term.descending)))
+        .map(|term| {
+            Ok((
+                resolve_order_term(&term.expr, select, &source)?,
+                term.descending,
+            ))
+        })
         .collect::<Result<Vec<_>>>()?;
     let group_by = select
         .group_by
         .iter()
         .map(|expr| resolve_order_expr(expr, select))
         .collect::<Result<Vec<_>>>()?;
+    let having = select
+        .having
+        .as_ref()
+        .map(|having| resolve_aliases(having, select))
+        .transpose()?;
     let columns = output_columns(&source, select)?;
     let order_collations: Vec<Collation> = order_terms
         .iter()
@@ -266,7 +278,7 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
         for group in group_indices(&source, &group_by)? {
             let group_rows: Vec<&SourceRow> =
                 group.iter().map(|&index| &source.rows[index]).collect();
-            if let Some(having) = &select.having
+            if let Some(having) = &having
                 && !eval::is_truthy(&eval_group(having, &group_rows, &source)?)
             {
                 continue;
@@ -496,6 +508,107 @@ fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
     })
 }
 
+/// Replaces references to select-list aliases with their expressions.
+fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
+    Ok(match expr {
+        Expr::Column { table: None, name } => {
+            let mut resolved = None;
+            for item in &select.items {
+                if let SelectItem::Expr {
+                    expr,
+                    alias: Some(alias),
+                } = item
+                    && alias.eq_ignore_ascii_case(name)
+                {
+                    resolved = Some(expr.clone());
+                    break;
+                }
+            }
+            resolved.unwrap_or_else(|| expr.clone())
+        }
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(resolve_aliases(expr, select)?),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(resolve_aliases(left, select)?),
+            op: *op,
+            right: Box::new(resolve_aliases(right, select)?),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => Expr::Between {
+            expr: Box::new(resolve_aliases(expr, select)?),
+            low: Box::new(resolve_aliases(low, select)?),
+            high: Box::new(resolve_aliases(high, select)?),
+            not: *not,
+        },
+        Expr::InList { expr, list, not } => Expr::InList {
+            expr: Box::new(resolve_aliases(expr, select)?),
+            list: list
+                .iter()
+                .map(|item| resolve_aliases(item, select))
+                .collect::<Result<_>>()?,
+            not: *not,
+        },
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| resolve_aliases(arg, select))
+                .collect::<Result<_>>()?,
+        },
+        Expr::Parenthesized(expr) => Expr::Parenthesized(Box::new(resolve_aliases(expr, select)?)),
+        Expr::Cast { expr, type_name } => Expr::Cast {
+            expr: Box::new(resolve_aliases(expr, select)?),
+            type_name: type_name.clone(),
+        },
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(resolve_aliases(expr, select)?),
+            collation: collation.clone(),
+        },
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => Expr::Case {
+            base: base
+                .as_ref()
+                .map(|base| resolve_aliases(base, select).map(Box::new))
+                .transpose()?,
+            whens: whens
+                .iter()
+                .map(|(when, then)| {
+                    Ok((
+                        resolve_aliases(when, select)?,
+                        resolve_aliases(then, select)?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+            else_expr: else_expr
+                .as_ref()
+                .map(|expr| resolve_aliases(expr, select).map(Box::new))
+                .transpose()?,
+        },
+        Expr::InSubquery {
+            expr,
+            subquery,
+            not,
+        } => Expr::InSubquery {
+            expr: Box::new(resolve_aliases(expr, select)?),
+            subquery: subquery.clone(),
+            not: *not,
+        },
+        Expr::Column { table: Some(_), .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::Literal(_) => expr.clone(),
+    })
+}
+
 fn execute_compound(pager: &mut Pager, compound: &Compound) -> Result<QueryResult> {
     let mut result = execute_select(pager, &compound.parts[0])?;
     for (op, part) in compound.ops.iter().zip(&compound.parts[1..]) {
@@ -590,11 +703,11 @@ fn order_column_index(expr: &Expr, columns: &[String]) -> Result<usize> {
 
 fn compound_limits(compound: &Compound) -> Result<(Option<usize>, usize)> {
     let limit = match &compound.limit {
-        Some(expr) => limit_value(&eval_constant(expr)?),
+        Some(expr) => limit_value(&eval_constant(expr)?)?,
         None => None,
     };
     let offset = match &compound.offset {
-        Some(expr) => offset_value(&eval_constant(expr)?).unwrap_or(0),
+        Some(expr) => offset_value(&eval_constant(expr)?)?,
         None => 0,
     };
     Ok((limit, offset))
@@ -638,7 +751,7 @@ fn output_columns(source: &Source, select: &Select) -> Result<Vec<String>> {
                 }
             }
             SelectItem::Expr { expr, alias } => {
-                columns.push(alias.clone().unwrap_or_else(|| expr.to_string()));
+                columns.push(alias.clone().unwrap_or_else(|| output_name(expr)));
             }
         }
     }
@@ -656,8 +769,11 @@ struct TableInfo {
 }
 
 fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
-    if table_ref.name.eq_ignore_ascii_case("sqlite_schema")
-        || table_ref.name.eq_ignore_ascii_case("sqlite_master")
+    let Some(table_name) = table_ref.table_name() else {
+        return Err(Error::Unsupported("table metadata for a derived table"));
+    };
+    if table_name.eq_ignore_ascii_case("sqlite_schema")
+        || table_name.eq_ignore_ascii_case("sqlite_master")
     {
         return Ok(TableInfo {
             name: table_ref
@@ -684,8 +800,8 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
     let entries = schema::load(pager)?;
     let entry = entries
         .iter()
-        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&table_ref.name))
-        .ok_or_else(|| Error::TableNotFound(table_ref.name.clone()))?;
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(table_name))
+        .ok_or_else(|| Error::TableNotFound(table_name.to_owned()))?;
 
     let sql = entry
         .sql
@@ -710,13 +826,13 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
         .filter(|(_, column)| column.rowid_alias)
         .map(|(index, _)| index)
         .collect();
-    let indexes = readable_indexes(&entries, &table_ref.name, &def);
+    let indexes = readable_indexes(&entries, table_name, &def);
 
     Ok(TableInfo {
         name: table_ref
             .alias
             .clone()
-            .unwrap_or_else(|| table_ref.name.clone()),
+            .unwrap_or_else(|| table_name.to_owned()),
         root: entry.root_page,
         columns,
         collations,
@@ -787,7 +903,7 @@ fn check_constraints(table: &str, def: &TableDef, values: &[Value], rowid: i64) 
         values,
         collations: &collations,
         affinities: &affinities,
-        rowid,
+        rowid: Some(rowid),
     }];
     let context = RowContext { tables: &scope };
     for check in &def.checks {
@@ -839,7 +955,7 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
         }
         rows.push(SourceRow {
             values,
-            rowids: vec![rowid],
+            rowids: vec![Some(rowid)],
         });
     }
 
@@ -944,7 +1060,7 @@ fn join_with_lookup(
                 let mut values = left_row.values.clone();
                 values.extend(std::iter::repeat_n(Value::Null, right_width));
                 let mut rowids = left_row.rowids.clone();
-                rowids.push(0);
+                rowids.push(None);
                 rows.push(SourceRow { values, rowids });
             }
             continue;
@@ -958,7 +1074,7 @@ fn join_with_lookup(
             let mut values = left_row.values.clone();
             values.extend(right_values);
             let mut rowids = left_row.rowids.clone();
-            rowids.push(rowid);
+            rowids.push(Some(rowid));
             rows.push(SourceRow { values, rowids });
         }
     }
@@ -1046,6 +1162,41 @@ fn combine_conjuncts(conjuncts: &[&Expr]) -> Option<Expr> {
     }))
 }
 
+/// Loads one FROM item, named table or derived subquery.
+fn load_source(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) -> Result<Source> {
+    match &table_ref.source {
+        TableSource::Table(_) => load_table(pager, table_ref, filter),
+        // The outer query applies WHERE after the FROM clause; pushing it
+        // into the subquery could change LIMIT semantics.
+        TableSource::Subquery(select) => load_derived(pager, select, table_ref.alias.as_deref()),
+    }
+}
+
+/// Materializes a derived table: the subquery's result as one source table
+/// without rowids.
+fn load_derived(pager: &mut Pager, select: &Select, alias: Option<&str>) -> Result<Source> {
+    let result = execute_select(pager, select)?;
+    let width = result.columns.len();
+    let rows = result
+        .rows
+        .into_iter()
+        .map(|values| SourceRow {
+            values,
+            rowids: vec![None],
+        })
+        .collect();
+    Ok(Source {
+        tables: vec![SourceTable {
+            // An unaliased derived table cannot be qualified.
+            name: alias.unwrap_or("").to_owned(),
+            columns: result.columns,
+            collations: vec![Collation::Binary; width],
+            affinities: vec![Affinity::Blob; width],
+        }],
+        rows,
+    })
+}
+
 /// Loads the FROM clause, joining tables left to right.
 fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Result<Source> {
     if from.is_empty() {
@@ -1058,18 +1209,22 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
         });
     }
     if from.len() == 1 {
-        return load_table(pager, &from[0], filter);
+        return load_source(pager, &from[0], filter);
     }
 
     // Push WHERE conjuncts that only touch the first table into its scan.
-    let first_name = from[0].alias.as_deref().unwrap_or(&from[0].name);
-    let pushed: Vec<&Expr> = filter
-        .map(split_conjuncts)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|conjunct| only_references(conjunct, first_name))
-        .collect();
-    let first_filter = combine_conjuncts(&pushed);
+    let first_filter = if from[0].table_name().is_some() {
+        let first_name = from[0].display_name();
+        let pushed: Vec<&Expr> = filter
+            .map(split_conjuncts)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|conjunct| only_references(conjunct, first_name))
+            .collect();
+        combine_conjuncts(&pushed)
+    } else {
+        None
+    };
 
     let mut source = Source {
         tables: Vec::new(),
@@ -1079,26 +1234,31 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
         }],
     };
     for table_ref in from {
-        let info = table_info(pager, table_ref)?;
         if source.tables.is_empty() {
-            source = scan_table(pager, &info, first_filter.as_ref())?;
+            source = load_source(pager, table_ref, first_filter.as_ref())?;
             continue;
         }
-        if let Some((left_expr, column_index)) = join_equality(table_ref.on.as_ref(), &info)
-            && let Some(lookup) = lookup_kind(&info, column_index)
-        {
-            source = join_with_lookup(
-                pager,
-                source,
-                &info,
-                &lookup,
-                left_expr,
-                table_ref.join == JoinKind::Left,
-            )?;
-            continue;
+        if table_ref.table_name().is_some() {
+            let info = table_info(pager, table_ref)?;
+            if let Some((left_expr, column_index)) = join_equality(table_ref.on.as_ref(), &info)
+                && let Some(lookup) = lookup_kind(&info, column_index)
+            {
+                source = join_with_lookup(
+                    pager,
+                    source,
+                    &info,
+                    &lookup,
+                    left_expr,
+                    table_ref.join == JoinKind::Left,
+                )?;
+                continue;
+            }
+            let right = scan_table(pager, &info, None)?;
+            source = join(source, right, table_ref)?;
+        } else {
+            let right = load_source(pager, table_ref, None)?;
+            source = join(source, right, table_ref)?;
         }
-        let right = scan_table(pager, &info, None)?;
-        source = join(source, right, table_ref)?;
     }
     Ok(source)
 }
@@ -1138,7 +1298,7 @@ fn join(mut left: Source, right: Source, table_ref: &TableRef) -> Result<Source>
             let mut values = left_row.values.clone();
             values.extend(std::iter::repeat_n(Value::Null, right_width));
             let mut rowids = left_row.rowids.clone();
-            rowids.push(0);
+            rowids.push(None);
             rows.push(SourceRow { values, rowids });
         }
     }
@@ -1398,10 +1558,56 @@ fn scope_collation(expr: &Expr, tables: &[SourceTable]) -> Collation {
             values: &empty,
             collations: &table.collations,
             affinities: &table.affinities,
-            rowid: 0,
+            rowid: None,
         })
         .collect();
     eval::sort_collation(expr, &RowContext { tables: &scope })
+}
+
+/// Resolves an ORDER BY term, expanding ordinals that point into a
+/// wildcard to a column reference.
+fn resolve_order_term(expr: &Expr, select: &Select, source: &Source) -> Result<Expr> {
+    if let Expr::Literal(Literal::Integer(ordinal)) = expr
+        && let Ok(index) = usize::try_from(*ordinal)
+    {
+        let mut position = 0usize;
+        for item in &select.items {
+            match item {
+                SelectItem::Wildcard => {
+                    let width = column_count(&source.tables);
+                    if index > position && index <= position + width {
+                        let target = index - 1 - position;
+                        let (table, column) = column_reference(&source.tables, target)?;
+                        return Ok(Expr::Column {
+                            table: Some(table.to_owned()),
+                            name: column.to_owned(),
+                        });
+                    }
+                    position += width;
+                }
+                SelectItem::Expr { expr, .. } => {
+                    if index == position + 1 {
+                        return Ok(expr.clone());
+                    }
+                    position += 1;
+                }
+            }
+        }
+        return Err(Error::Constraint(format!(
+            "ORDER BY term out of range: {index}"
+        )));
+    }
+    resolve_order_expr(expr, select)
+}
+
+fn column_reference(tables: &[SourceTable], mut offset: usize) -> Result<(&str, &str)> {
+    for table in tables {
+        if offset < table.columns.len() {
+            return Ok((&table.name, &table.columns[offset]));
+        }
+        offset -= table.columns.len();
+    }
+    Err(Error::Constraint("ORDER BY term out of range".to_owned()))
 }
 
 /// Resolves ORDER BY aliases and ordinals to the underlying expressions.
@@ -1428,6 +1634,14 @@ fn resolve_order_expr(expr: &Expr, select: &Select) -> Result<Expr> {
         };
     }
     Ok(expr.clone())
+}
+
+/// The name SQLite gives an output column.
+fn output_name(expr: &Expr) -> String {
+    match expr {
+        Expr::Column { name, .. } => name.clone(),
+        _ => expr.to_string(),
+    }
 }
 
 fn is_aggregate_query(select: &Select, order_terms: &[(Expr, bool)]) -> bool {
@@ -1516,6 +1730,7 @@ fn hash_values(values: &[Value]) -> u64 {
                 1u8.hash(&mut hasher);
                 (*integer as f64).to_bits().hash(&mut hasher);
             }
+            Value::Real(real) if real.is_nan() => 0u8.hash(&mut hasher),
             Value::Real(real) => {
                 1u8.hash(&mut hasher);
                 // Normalize -0.0 so it hashes like 0.
@@ -1557,7 +1772,7 @@ fn eval_group(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Value
             values: &empty_values,
             collations: &table.collations,
             affinities: &table.affinities,
-            rowid: 0,
+            rowid: None,
         })
         .collect();
     let scope = match rows.first() {
@@ -1812,11 +2027,11 @@ fn dedupe(rows: Vec<KeyedRow>) -> Vec<KeyedRow> {
 
 fn row_limits(select: &Select) -> Result<(Option<usize>, usize)> {
     let limit = match &select.limit {
-        Some(expr) => limit_value(&eval_constant(expr)?),
+        Some(expr) => limit_value(&eval_constant(expr)?)?,
         None => None,
     };
     let offset = match &select.offset {
-        Some(expr) => offset_value(&eval_constant(expr)?).unwrap_or(0),
+        Some(expr) => offset_value(&eval_constant(expr)?)?,
         None => 0,
     };
     Ok((limit, offset))
@@ -1827,28 +2042,20 @@ fn eval_constant(expr: &Expr) -> Result<Value> {
     eval::eval(expr, &context)
 }
 
-fn limit_value(value: &Value) -> Option<usize> {
-    match value {
-        Value::Integer(value) if *value >= 0 => usize::try_from(*value).ok(),
-        Value::Real(value) if *value >= 0.0 => Some(*value as usize),
-        Value::Null => None,
-        // SQLite converts text with sqlite3_value_int64.
-        other => eval::numeric(other)
-            .map(|number| number.to_i64())
-            .filter(|value| *value >= 0)
-            .and_then(|value| usize::try_from(value).ok()),
+fn limit_value(value: &Value) -> Result<Option<usize>> {
+    // SQLite's OP_MustBeInt: the value must be an integer number.
+    match value.apply_affinity(Affinity::Numeric) {
+        Value::Integer(value) if value >= 0 => Ok(usize::try_from(value).ok()),
+        Value::Integer(_) => Ok(None),
+        _ => Err(Error::Message("datatype mismatch".to_owned())),
     }
 }
 
-fn offset_value(value: &Value) -> Option<usize> {
-    match value {
-        Value::Integer(value) if *value > 0 => usize::try_from(*value).ok(),
-        Value::Real(value) if *value > 0.0 => Some(*value as usize),
-        Value::Null => None,
-        other => eval::numeric(other)
-            .map(|number| number.to_i64())
-            .filter(|value| *value > 0)
-            .and_then(|value| usize::try_from(value).ok()),
+fn offset_value(value: &Value) -> Result<usize> {
+    match value.apply_affinity(Affinity::Numeric) {
+        Value::Integer(value) if value > 0 => Ok(usize::try_from(value).unwrap_or(usize::MAX)),
+        Value::Integer(_) => Ok(0),
+        _ => Err(Error::Message("datatype mismatch".to_owned())),
     }
 }
 
@@ -2050,7 +2257,7 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
                     values: &values,
                     collations: &collations,
                     affinities: &affinities,
-                    rowid,
+                    rowid: Some(rowid),
                 }];
                 let context = RowContext { tables: &scope };
                 eval::is_truthy(&eval::eval(filter, &context)?)
@@ -2089,7 +2296,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
             values: &values,
             collations: &collations,
             affinities: &affinities,
-            rowid,
+            rowid: Some(rowid),
         }];
         let context = RowContext { tables: &scope };
         let matches = match &filter {

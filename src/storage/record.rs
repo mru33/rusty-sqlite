@@ -149,18 +149,40 @@ pub(crate) fn parse_full_number(text: &str) -> Option<Value> {
     trimmed.parse::<f64>().ok().map(Value::Real)
 }
 
-/// Integral reals become integers, as SQLite does with NUMERIC affinity.
+/// Integral reals become integers for column affinity, as in
+/// SQLite's `sqlite3VdbeIntegerAffinity`.
+#[allow(clippy::float_cmp)]
 pub(crate) fn normalize_number(value: Value) -> Value {
-    // SQLite only converts when the integer round-trips exactly and the
-    // value is small enough for a double to represent every integer.
-    const EXACT_LIMIT: f64 = 2_251_798_813_685_248.0; // 2^51
     match value {
-        Value::Real(real)
-            if real.fract() == 0.0
-                && real.is_finite()
-                && (-EXACT_LIMIT..=EXACT_LIMIT).contains(&real) =>
-        {
-            Value::Integer(real as i64)
+        Value::Real(real) => {
+            let integer = real as i64;
+            if real == integer as f64 && integer > i64::MIN && (integer != 0 || real >= 0.0) {
+                Value::Integer(integer)
+            } else {
+                Value::Real(real)
+            }
+        }
+        other => other,
+    }
+}
+
+/// Like [`normalize_number`], for CAST text to NUMERIC, which only converts
+/// values below `2^51` exactly.
+#[allow(clippy::float_cmp)]
+pub(crate) fn normalize_cast_number(value: Value) -> Value {
+    const MAX_EXACT: f64 = 2_251_798_813_685_248.0; // 2^51
+    match value {
+        Value::Real(real) => {
+            let integer = real as i64;
+            if real.abs() < MAX_EXACT
+                && real == integer as f64
+                && integer > i64::MIN
+                && (integer != 0 || real >= 0.0)
+            {
+                Value::Integer(integer)
+            } else {
+                Value::Real(real)
+            }
         }
         other => other,
     }
@@ -219,14 +241,16 @@ impl Value {
         }
     }
 
-    /// Total order for sorting with `collation`: NULL sorts first.
+    /// Total order for sorting with `collation`: NULL and NaN sort first.
     #[must_use]
     pub fn sort_cmp_with(&self, other: &Self, collation: Collation) -> Ordering {
-        match (self, other) {
-            (Self::Null, Self::Null) => Ordering::Equal,
-            (Self::Null, _) => Ordering::Less,
-            (_, Self::Null) => Ordering::Greater,
-            _ => self
+        let self_null = self.is_null() || self.is_nan();
+        let other_null = other.is_null() || other.is_nan();
+        match (self_null, other_null) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => self
                 .compare_with(other, collation)
                 .unwrap_or(Ordering::Equal),
         }
@@ -310,8 +334,11 @@ fn compare_int_float(integer: i64, real: f64) -> Ordering {
     }
 }
 
-/// Formats a float like SQLite's shell (`%!.15g`).
+/// Formats a float like SQLite 3.55 (`%!.17g` with round-trip reduction).
+#[allow(clippy::too_many_lines, clippy::float_cmp)]
 fn format_real(value: f64) -> String {
+    use std::fmt::Write as _;
+
     if value.is_nan() {
         return "NaN".to_owned();
     }
@@ -326,40 +353,130 @@ fn format_real(value: f64) -> String {
         return "0.0".to_owned();
     }
 
-    // Exponent from the exact scientific form, to avoid log10 rounding.
-    let exponent: i32 = format!("{value:e}")
-        .rsplit_once('e')
-        .and_then(|(_, exponent)| exponent.parse().ok())
-        .unwrap_or(0);
+    let negative = value < 0.0;
+    let magnitude = value.abs();
 
-    if !(-4..15).contains(&exponent) {
-        let formatted = format!("{value:.14e}");
-        let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
-        let mut mantissa = mantissa.trim_end_matches('0').to_owned();
-        if mantissa.ends_with('.') {
-            mantissa.push('0');
+    // 17 correctly rounded significant digits and the decimal exponent.
+    let scientific = format!("{magnitude:.16e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let mut digits: Vec<u8> = mantissa
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .map(|byte| byte - b'0')
+        .collect();
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    // Position of the decimal point relative to the digits.
+    let mut i_dp = exponent + 1;
+    let mut n = digits.len();
+
+    // SQLite reduces the precision when a shorter decimal round-trips.
+    let mut round = digits.len();
+    let round_trips = |prefix: u128, exponent: i32| -> bool {
+        format!("{prefix}e{exponent}")
+            .parse::<f64>()
+            .is_ok_and(|parsed| parsed == magnitude)
+    };
+    if digits[15] == 9 && digits[14] == 9 {
+        let mut jj = 14;
+        while jj > 0 && digits[jj - 1] == 9 {
+            jj -= 1;
         }
-        let exponent: i32 = exponent.parse().unwrap_or(0);
-        return format!(
-            "{mantissa}e{}{:02}",
+        let mut prefix: u128 = 0;
+        for &digit in &digits[..jj] {
+            prefix = prefix * 10 + u128::from(digit);
+        }
+        prefix += 1;
+        if round_trips(prefix, i_dp - jj as i32) {
+            round = jj + 1;
+        }
+    } else if i_dp >= n as i32 || (digits[15] == 0 && digits[14] == 0 && digits[13] == 0) {
+        let mut jj = 13;
+        while jj > 0 && digits[jj - 1] == 0 {
+            jj -= 1;
+        }
+        let mut prefix: u128 = 0;
+        for &digit in &digits[..jj] {
+            prefix = prefix * 10 + u128::from(digit);
+        }
+        if round_trips(prefix, i_dp - jj as i32) {
+            round = jj + 1;
+        }
+    }
+
+    n = round;
+    if n < digits.len() && digits[n] >= 5 {
+        let mut j = n - 1;
+        loop {
+            digits[j] += 1;
+            if digits[j] <= 9 {
+                break;
+            }
+            digits[j] = 0;
+            if j == 0 {
+                digits.insert(0, 1);
+                n += 1;
+                i_dp += 1;
+                break;
+            }
+            j -= 1;
+        }
+    }
+    while n > 1 && digits[n - 1] == 0 {
+        n -= 1;
+    }
+
+    let digits = &digits[..n];
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+
+    let exponent = i_dp - 1;
+    if !(-4..17).contains(&exponent) {
+        out.push(char::from(b'0' + digits[0]));
+        out.push('.');
+        if n > 1 {
+            for &digit in &digits[1..] {
+                out.push(char::from(b'0' + digit));
+            }
+        } else {
+            out.push('0');
+        }
+        out.push('e');
+        let _ = write!(
+            out,
+            "{}{:02}",
             if exponent < 0 { '-' } else { '+' },
             exponent.abs()
         );
+        return out;
     }
 
-    let decimals = usize::try_from((14 - exponent).max(0)).unwrap_or(0);
-    let mut formatted = format!("{value:.decimals$}");
-    if formatted.contains('.') {
-        while formatted.ends_with('0') {
-            formatted.pop();
+    if i_dp <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-i_dp) {
+            out.push('0');
         }
-        if formatted.ends_with('.') {
-            formatted.push('0');
+        for &digit in digits {
+            out.push(char::from(b'0' + digit));
         }
+    } else if i_dp as usize >= n {
+        for &digit in digits {
+            out.push(char::from(b'0' + digit));
+        }
+        for _ in 0..(i_dp as usize - n) {
+            out.push('0');
+        }
+        out.push_str(".0");
     } else {
-        formatted.push_str(".0");
+        for (index, &digit) in digits.iter().enumerate() {
+            if index == i_dp as usize {
+                out.push('.');
+            }
+            out.push(char::from(b'0' + digit));
+        }
     }
-    formatted
+    out
 }
 
 /// Parses a record payload into its values.

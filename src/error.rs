@@ -30,6 +30,8 @@ pub enum Error {
     Function(String),
     /// A collation does not exist.
     Collation(String),
+    /// A runtime error with a SQLite-style message.
+    Message(String),
 }
 
 impl fmt::Display for Error {
@@ -47,6 +49,7 @@ impl fmt::Display for Error {
             Self::Constraint(message) => write!(f, "constraint failed: {message}"),
             Self::Function(name) => write!(f, "no such function: {name}"),
             Self::Collation(name) => write!(f, "no such collation sequence: {name}"),
+            Self::Message(message) => write!(f, "{message}"),
         }
     }
 }

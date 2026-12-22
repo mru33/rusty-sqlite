@@ -318,17 +318,46 @@ pub enum JoinKind {
     Cross,
 }
 
+/// What a FROM item reads from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableSource {
+    /// A named table (or view).
+    Table(String),
+    /// A parenthesized subquery: `(SELECT ...)`.
+    Subquery(Box<Select>),
+}
+
 /// A table in the FROM clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableRef {
-    /// Table name.
-    pub name: String,
+    /// Named table or derived subquery.
+    pub source: TableSource,
     /// Optional alias.
     pub alias: Option<String>,
     /// How the table is joined to the previous ones.
     pub join: JoinKind,
     /// Optional `ON` condition.
     pub on: Option<Expr>,
+}
+
+impl TableRef {
+    /// The underlying table name, if this is not a derived table.
+    #[must_use]
+    pub fn table_name(&self) -> Option<&str> {
+        match &self.source {
+            TableSource::Table(name) => Some(name),
+            TableSource::Subquery(_) => None,
+        }
+    }
+
+    /// Alias, else table name, else empty for an unaliased subquery.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        self.alias
+            .as_deref()
+            .or_else(|| self.table_name())
+            .unwrap_or("")
+    }
 }
 
 /// One ORDER BY term.

@@ -227,6 +227,19 @@ const QUERIES: &[&str] = &[
     "SELECT lower('Ä'), upper('ä'), lower('ABC'), upper('abc')",
     "SELECT length(trim('\tx\t')), trim('  x  ')",
     "SELECT trim('x', NULL), replace(NULL, 'a', 'b'), lower(NULL)",
+    "SELECT * FROM (SELECT a, b FROM t WHERE a > 1) AS s ORDER BY a",
+    "SELECT * FROM (SELECT a, b FROM t) JOIN u ON a = id ORDER BY a",
+    "SELECT s.a, u.v FROM (SELECT a, b FROM t WHERE a > 1) AS s JOIN u ON s.a = u.id ORDER BY s.a",
+    "SELECT * FROM (SELECT a FROM t ORDER BY a DESC LIMIT 2) ORDER BY a",
+    "SELECT * FROM t LEFT JOIN (SELECT id, v FROM u WHERE id > 1) AS d ON t.a = d.id ORDER BY t.a",
+    "SELECT * FROM (SELECT * FROM (SELECT a FROM t) AS i) AS o ORDER BY a",
+    "SELECT s.a FROM (SELECT t.a FROM t) AS s ORDER BY 1",
+    "SELECT a FROM (SELECT t.a FROM t) ORDER BY 1",
+    "SELECT * FROM (SELECT b, count(*) AS n FROM t GROUP BY b HAVING n >= 1) ORDER BY b",
+    "SELECT * FROM (SELECT a, c FROM t WHERE c IS NOT NULL) AS s WHERE s.c > 0 ORDER BY s.a",
+    "SELECT * FROM (SELECT a FROM t) AS s, u WHERE s.a = u.id ORDER BY 1",
+    "SELECT count(*) FROM (SELECT * FROM t)",
+    "SELECT * FROM (SELECT a AS x FROM t) WHERE x BETWEEN 2 AND 3 ORDER BY x",
 ];
 
 #[test]
@@ -254,6 +267,25 @@ fn queries_match_reference_sqlite() {
         "differential mismatches:\n{}",
         failures.join("\n\n")
     );
+}
+
+#[test]
+fn derived_table_rowid_is_rejected() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("rowid_error");
+    sqlite3(&db, "CREATE TABLE t(a); INSERT INTO t VALUES (1);");
+
+    let mut pager = Pager::open(&db).unwrap();
+    assert!(
+        executor::execute(&mut pager, "SELECT rowid FROM (SELECT a FROM t)").is_err(),
+        "rowid on a derived table should not resolve"
+    );
+    drop(pager);
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
 }
 
 #[test]

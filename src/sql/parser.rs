@@ -6,7 +6,7 @@ use crate::{
         ast::{
             BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropIndex,
             DropTable, Expr, Insert, InsertSource, JoinKind, Literal, OrderTerm, Select,
-            SelectItem, Statement, TableDef, TableRef, UnaryOp, Update,
+            SelectItem, Statement, TableDef, TableRef, TableSource, UnaryOp, Update,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -355,7 +355,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_table_ref(&mut self, join: JoinKind) -> Result<TableRef> {
-        let name = self.ident()?;
+        let source = if matches!(self.peek(), TokenKind::Punct(Punct::LParen))
+            && self.peek_at_is_keyword(1, Keyword::Select)
+        {
+            self.expect_punct(Punct::LParen)?;
+            self.expect_keyword(Keyword::Select)?;
+            let select = self.parse_subquery_body()?;
+            self.expect_punct(Punct::RParen)?;
+            TableSource::Subquery(Box::new(select))
+        } else {
+            TableSource::Table(self.ident()?)
+        };
         let alias = if self.eat_keyword(Keyword::As) || matches!(self.peek(), TokenKind::Ident(_)) {
             Some(self.ident()?)
         } else {
@@ -367,7 +377,7 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(TableRef {
-            name,
+            source,
             alias,
             join,
             on,
@@ -1310,7 +1320,7 @@ mod tests {
             "SELECT a, b AS x FROM t WHERE a = 1 AND b IS NOT NULL ORDER BY x DESC LIMIT 2 OFFSET 1",
         );
         assert_eq!(select.items.len(), 2);
-        assert_eq!(select.from[0].name, "t");
+        assert_eq!(select.from[0].table_name(), Some("t"));
         assert!(select.filter.is_some());
         assert_eq!(select.order_by.len(), 1);
         assert!(select.order_by[0].descending);

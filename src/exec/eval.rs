@@ -23,8 +23,8 @@ pub struct TableRow<'a> {
     pub collations: &'a [Collation],
     /// Column affinities, parallel to `columns`.
     pub affinities: &'a [Affinity],
-    /// Rowid of the row in this table.
-    pub rowid: i64,
+    /// Rowid of the row in this table (`None` for derived tables).
+    pub rowid: Option<i64>,
 }
 
 /// The row (or joined rows) an expression is evaluated against.
@@ -253,7 +253,10 @@ fn resolve_column(table: Option<&str>, name: &str, context: &RowContext<'_>) -> 
     if is_rowid_name(name) {
         return match context.tables {
             [] => Err(Error::NoSuchColumn(name.to_owned())),
-            [single] => Ok(Value::Integer(single.rowid)),
+            [single] => single
+                .rowid
+                .map(Value::Integer)
+                .ok_or_else(|| Error::NoSuchColumn(name.to_owned())),
             _ => Err(Error::AmbiguousColumn(name.to_owned())),
         };
     }
@@ -282,7 +285,11 @@ fn column_affinity_of(source: &TableRow<'_>, name: &str) -> Option<Affinity> {
 }
 
 fn rowid_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
-    is_rowid_name(name).then_some(Value::Integer(source.rowid))
+    // Derived tables and unmatched outer-join rows have no rowid at all.
+    is_rowid_name(name)
+        .then_some(source.rowid)
+        .flatten()
+        .map(Value::Integer)
 }
 
 fn is_rowid_name(name: &str) -> bool {
@@ -584,7 +591,7 @@ pub fn numeric(value: &Value) -> Option<Num> {
         Value::Integer(value) => Some(Num::Int(*value)),
         Value::Real(value) => Some(Num::Real(*value)),
         Value::Text(text) => Some(text_to_num(text)),
-        Value::Blob(_) => Some(Num::Int(0)),
+        Value::Blob(bytes) => Some(text_to_num(&String::from_utf8_lossy(bytes))),
     }
 }
 
@@ -596,7 +603,7 @@ fn text_to_num(text: &str) -> Num {
         .next()
         .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
     {
-        return Num::Real(0.0);
+        return Num::Int(0);
     }
     for end in (1..=trimmed.len()).rev() {
         if !trimmed.is_char_boundary(end) {
@@ -610,15 +617,7 @@ fn text_to_num(text: &str) -> Num {
             return Num::Real(value);
         }
     }
-    Num::Real(0.0)
-}
-
-/// Whether text starts with something numeric.
-fn has_numeric_prefix(text: &str) -> bool {
-    text.trim_start()
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+    Num::Int(0)
 }
 
 fn negate(value: &Value) -> Value {
@@ -627,7 +626,7 @@ fn negate(value: &Value) -> Value {
         Some(Num::Int(value)) => value
             .checked_neg()
             .map_or_else(|| Value::Real(-(value as f64)), Value::Integer),
-        Some(Num::Real(value)) => Value::Real(-value),
+        Some(Num::Real(value)) => real_result(-value),
     }
 }
 
@@ -697,20 +696,18 @@ fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
     let lower = name.to_ascii_lowercase();
     Ok(match lower.as_str() {
         "abs" => match args {
-            [value] => {
-                if matches!(value, Value::Blob(_))
-                    || matches!(value, Value::Text(text) if !has_numeric_prefix(text))
-                {
-                    return Ok(Value::Null);
+            [value] => match value {
+                Value::Null => Value::Null,
+                Value::Integer(integer) => match integer.checked_abs() {
+                    Some(value) => Value::Integer(value),
+                    None => return Err(Error::Message("integer overflow".to_owned())),
+                },
+                Value::Real(real) => real_result(real.abs()),
+                // Text and blobs are treated as doubles, always REAL.
+                Value::Text(_) | Value::Blob(_) => {
+                    Value::Real(numeric(value).map_or(0.0, |number| number.to_f64()).abs())
                 }
-                match numeric(value) {
-                    Some(Num::Int(value)) => value
-                        .checked_abs()
-                        .map_or(Value::Real((value as f64).abs()), Value::Integer),
-                    Some(Num::Real(value)) => Value::Real(value.abs()),
-                    None => Value::Null,
-                }
-            }
+            },
             _ => return Err(Error::Function(name.to_owned())),
         },
         "length" => match args {
@@ -965,11 +962,20 @@ fn cast_value(value: &Value, type_name: &str) -> Value {
         },
         Affinity::Numeric => match value {
             Value::Null => Value::Null,
-            _ => match numeric_text(value) {
-                Value::Text(text) => crate::storage::record::parse_full_number(&text)
-                    .map_or(Value::Integer(0), crate::storage::record::normalize_number),
-                other => other,
-            },
+            Value::Text(_) | Value::Blob(_) => {
+                let text = match value {
+                    Value::Text(text) => text.clone(),
+                    Value::Blob(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                    _ => unreachable!("only text and blobs reach here"),
+                };
+                let number = text_to_num(&text);
+                let value = match number {
+                    Num::Int(value) => Value::Integer(value),
+                    Num::Real(value) => Value::Real(value),
+                };
+                crate::storage::record::normalize_cast_number(value)
+            }
+            other => other.clone(),
         },
     }
 }
@@ -1088,7 +1094,7 @@ mod tests {
     #[test]
     fn text_numeric_conversion() {
         assert_eq!(eval_sql("'12abc' + 1"), Value::Integer(13));
-        assert_eq!(eval_sql("'abc' + 1"), Value::Real(1.0));
+        assert_eq!(eval_sql("'abc' + 1"), Value::Integer(1));
         assert_eq!(eval_sql("'1.5e2x' + 0"), Value::Real(150.0));
     }
 
