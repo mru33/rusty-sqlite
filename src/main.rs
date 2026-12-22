@@ -966,8 +966,14 @@ fn resolve_backslashes(text: &str) -> String {
     out
 }
 
-/// Writes the database as SQL: schema, table contents, then views, triggers
-/// and indexes (matching sqlite3's `.dump` ordering).
+/// Writes the database as SQL, mirroring the sqlite3 shell's `.dump`:
+///
+/// * tables first, in schema order (but `sqlite_sequence` is always last),
+///   each with its schema and rows;
+/// * then views, triggers and indexes.
+///
+/// The optional argument is a `LIKE` pattern (with `\` as the escape) over
+/// object names, so `.dump t` restricts the dump to matching objects.
 fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
     let entries = schema::load(pager)?;
     let matches = |name: &str| pattern.is_none_or(|pattern| like_match(name, pattern, Some(b'\\')));
@@ -978,29 +984,41 @@ fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
     let mut errors = 0usize;
     let mut writable_schema = false;
 
-    for entry in entries.iter() {
-        if entry.kind == "table"
-            && !entry.name.starts_with("sqlite_")
-            && matches(&entry.name)
-            && let Err(err) = dump_table(pager, entry)
-        {
+    // The shell orders tables with `ORDER BY tbl_name='sqlite_sequence', rowid`,
+    // so every table comes first and sqlite_sequence comes last.
+    let mut tables: Vec<&schema::SchemaEntry> = entries
+        .iter()
+        .filter(|entry| entry.kind == "table" && entry.sql.is_some() && matches(&entry.name))
+        .collect();
+    tables.sort_by_key(|entry| entry.name == "sqlite_sequence");
+
+    for entry in tables {
+        let name = entry.name.as_str();
+        if name == "sqlite_sequence" {
+            // The shell only recreates and clears sqlite_sequence when it has
+            // rows; an empty table is left alone so prior repopulations of a
+            // not-yet-recreated table are not clobbered.
+            if table_has_rows(pager, name) {
+                if !writable_schema {
+                    println!("PRAGMA writable_schema=ON;");
+                    writable_schema = true;
+                }
+                println!("CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);");
+                println!("DELETE FROM sqlite_sequence;");
+            }
+        } else if is_stat_table(name) {
+            println!("ANALYZE sqlite_schema;");
+        } else if name.starts_with("sqlite_") {
+            continue;
+        } else if let Some(sql) = &entry.sql {
+            println!("{};", rewrite_create_table(sql));
+        }
+
+        // The shell dumps the rows of every selected table, including
+        // sqlite_sequence and the sqlite_stat? tables, after their schema.
+        if let Err(err) = dump_table_rows(pager, name) {
             eprintln!("error: {err}");
             errors += 1;
-        }
-    }
-
-    if matches("sqlite_sequence")
-        && entries.iter().any(|entry| entry.name == "sqlite_sequence")
-        && let Ok(result) = executor::execute(pager, "SELECT name, seq FROM sqlite_sequence")
-        && !result.rows.is_empty()
-    {
-        writable_schema = true;
-        println!("PRAGMA writable_schema=ON;");
-        println!("CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);");
-        println!("DELETE FROM sqlite_sequence;");
-        for row in result.rows {
-            let values: Vec<String> = row.iter().map(quote_value).collect();
-            println!("INSERT INTO sqlite_sequence VALUES({});", values.join(","));
         }
     }
 
@@ -1027,11 +1045,24 @@ fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
     Ok(())
 }
 
-fn dump_table(pager: &mut Pager, entry: &schema::SchemaEntry) -> rusty_sqlite::Result<()> {
-    if let Some(sql) = &entry.sql {
-        println!("{};", rewrite_create_table(sql));
-    }
-    let name = quote_identifier(&entry.name);
+/// True for `sqlite_stat1`, `sqlite_stat4`, ... (the shell's `sqlite_stat?`).
+fn is_stat_table(name: &str) -> bool {
+    name.strip_prefix("sqlite_stat")
+        .is_some_and(|rest| rest.chars().count() == 1)
+}
+
+/// True when the table exists and holds at least one row.
+fn table_has_rows(pager: &mut Pager, name: &str) -> bool {
+    executor::execute(
+        pager,
+        &format!("SELECT 1 FROM {} LIMIT 1", quote_identifier(name)),
+    )
+    .is_ok_and(|result| !result.rows.is_empty())
+}
+
+/// Prints the table's rows as replayable INSERT statements.
+fn dump_table_rows(pager: &mut Pager, name: &str) -> rusty_sqlite::Result<()> {
+    let name = quote_identifier(name);
     let result = executor::execute(pager, &format!("SELECT * FROM {name}"))?;
     for row in result.rows {
         let values: Vec<String> = row.iter().map(quote_value).collect();
@@ -1041,6 +1072,10 @@ fn dump_table(pager: &mut Pager, entry: &schema::SchemaEntry) -> rusty_sqlite::R
 }
 
 /// Makes a table dump replayable into a database that already has the table.
+///
+/// This is a deliberate deviation from SQLite 3.55, which only adds
+/// `IF NOT EXISTS` for quoted table names: we always add it so a dump can be
+/// replayed into a database that already has the table.
 fn rewrite_create_table(sql: &str) -> String {
     let trimmed = sql.trim_start();
     let upper = trimmed.to_ascii_uppercase();

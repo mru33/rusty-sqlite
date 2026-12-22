@@ -65,6 +65,34 @@ fn run_ref_bytes(db: &Path, input: &str) -> (bool, Vec<u8>, String) {
     )
 }
 
+fn run_ref(db: &Path, input: &str) -> (bool, String, String) {
+    let (success, stdout, stderr) = run_ref_bytes(db, input);
+    (
+        success,
+        String::from_utf8_lossy(&stdout).into_owned(),
+        stderr,
+    )
+}
+
+/// Normalizes a dump for comparison with the reference shell: we always emit
+/// `IF NOT EXISTS` for table schemas (a deliberate deviation from 3.55),
+/// except for the hardcoded `sqlite_sequence` line which the shell also emits.
+fn normalize_dump(dump: &str) -> String {
+    let mut out: String = dump
+        .lines()
+        .map(|line| {
+            if line.starts_with("CREATE TABLE IF NOT EXISTS sqlite_sequence") {
+                line.to_owned()
+            } else {
+                line.replace("CREATE TABLE IF NOT EXISTS", "CREATE TABLE")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push('\n');
+    out
+}
+
 /// Runs the CLI with command-line arguments instead of stdin.
 fn run_cli_args(db: &Path, args: &[&str]) -> (bool, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
@@ -541,6 +569,69 @@ fn cli_dump_emits_sqlite_sequence_only_when_nonempty() {
         stdout.contains("PRAGMA writable_schema=OFF;\nCOMMIT;\n"),
         "{stdout}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_dump_matches_reference_for_autoincrement_view_and_index() {
+    let dir = temp_dir("dump-ref");
+    let db = dir.join("dump.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, x);\n\
+         INSERT INTO t(x) VALUES ('a'), ('b');\n\
+         CREATE TABLE u(a);\n\
+         INSERT INTO u VALUES (1);\n\
+         CREATE VIEW v AS SELECT x FROM t;\n\
+         CREATE INDEX idx_u ON u(a);\n",
+    );
+    assert!(success, "stderr: {stderr}");
+
+    let (ours_ok, ours, ours_err) = run_cli(&db, ".dump\n");
+    assert!(ours_ok, "stderr: {ours_err}");
+    let (ref_ok, reference, ref_err) = run_ref(&db, ".dump\n");
+    assert!(ref_ok, "stderr: {ref_err}");
+    assert_eq!(normalize_dump(&ours), reference);
+
+    // A single-object argument is a LIKE pattern for views and indexes too.
+    for arg in ["v", "idx_u", "t"] {
+        let (ours_ok, ours, ours_err) = run_cli(&db, &format!(".dump {arg}\n"));
+        assert!(ours_ok, "stderr: {ours_err}");
+        let (ref_ok, reference, ref_err) = run_ref(&db, &format!(".dump {arg}\n"));
+        assert!(ref_ok, "stderr: {ref_err}");
+        assert_eq!(normalize_dump(&ours), reference, ".dump {arg}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_dump_matches_reference_after_analyze() {
+    let dir = temp_dir("dump-analyze");
+    let db = dir.join("dump.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(a);\n\
+         INSERT INTO t VALUES (1), (2), (3);\n\
+         CREATE INDEX idx ON t(a);\n",
+    );
+    assert!(success, "stderr: {stderr}");
+
+    // ANALYZE is not implemented by this engine yet, so let the reference
+    // shell create sqlite_stat1 and then compare how both dump it.
+    let (ref_ok, _, ref_err) = run_ref(&db, "ANALYZE;\n");
+    assert!(ref_ok, "stderr: {ref_err}");
+
+    let (ours_ok, ours, ours_err) = run_cli(&db, ".dump\n");
+    assert!(ours_ok, "stderr: {ours_err}");
+    let (ref_ok, reference, ref_err) = run_ref(&db, ".dump\n");
+    assert!(ref_ok, "stderr: {ref_err}");
+    assert_eq!(normalize_dump(&ours), reference);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
