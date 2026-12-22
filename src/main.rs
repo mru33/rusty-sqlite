@@ -37,7 +37,11 @@ fn open_database(path: &str) -> rusty_sqlite::Result<Pager> {
 
 fn run_query(path: &str, sql: &str) -> rusty_sqlite::Result<()> {
     let mut pager = open_database(path)?;
-    run_statement(&mut pager, sql, &Settings::default())
+    let settings = Settings::default();
+    for result in executor::execute_all(&mut pager, sql)? {
+        print_result(&result, &settings);
+    }
+    Ok(())
 }
 
 fn run_statement(pager: &mut Pager, sql: &str, settings: &Settings) -> rusty_sqlite::Result<()> {

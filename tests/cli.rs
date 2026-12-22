@@ -30,6 +30,39 @@ fn run_cli(db: &std::path::Path, input: &str) -> (bool, String, String) {
 }
 
 #[test]
+fn cli_runs_multiple_statements_from_an_argument() {
+    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-batch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("batch.db");
+    let _ = std::fs::remove_file(&db);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
+        .arg(&db)
+        .arg("CREATE TABLE t(a); INSERT INTO t VALUES (1), (2); SELECT a FROM t ORDER BY a;")
+        .output()
+        .expect("failed to run the CLI");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1\n2");
+
+    // The schema text is the statement's own slice, not the whole batch.
+    let schema = Command::new("no rust/sqlite3")
+        .arg(&db)
+        .arg("SELECT sql FROM sqlite_schema WHERE name = 't';")
+        .output()
+        .expect("failed to run the reference sqlite3");
+    assert_eq!(
+        String::from_utf8_lossy(&schema.stdout).trim(),
+        "CREATE TABLE t(a)"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_runs_statements_from_stdin() {
     let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

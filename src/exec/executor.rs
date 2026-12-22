@@ -44,15 +44,27 @@ pub struct QueryResult {
 /// transaction, so a failure discards its partial changes.
 pub fn execute(pager: &mut Pager, sql: &str) -> Result<QueryResult> {
     let statement = parser::parse_statement(sql)?;
-    if is_transaction_control(&statement) {
-        return execute_statement(pager, &statement);
+    execute_parsed(pager, &statement)
+}
+
+/// Executes every statement in `sql`, in order, returning each result.
+pub fn execute_all(pager: &mut Pager, sql: &str) -> Result<Vec<QueryResult>> {
+    parser::parse_statements(sql)?
+        .iter()
+        .map(|statement| execute_parsed(pager, statement))
+        .collect()
+}
+
+fn execute_parsed(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
+    if is_transaction_control(statement) {
+        return execute_statement(pager, statement);
     }
 
     let implicit = pager.is_writable() && !pager.in_transaction();
     if implicit {
         pager.begin()?;
     }
-    match execute_statement(pager, &statement) {
+    match execute_statement(pager, statement) {
         Ok(result) => {
             if implicit {
                 pager.commit_transaction()?;

@@ -18,6 +18,33 @@ pub fn parse_statement(sql: &str) -> Result<Statement> {
     Parser::new(lexer::tokenize(sql)?, sql).parse_statement()
 }
 
+/// Parses every statement in the input.
+///
+/// The stored schema text of created objects is the statement's own slice,
+/// not the whole input.
+pub fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
+    let mut parser = Parser::new(lexer::tokenize(sql)?, sql);
+    let mut statements = Vec::new();
+    loop {
+        while parser.eat_punct(Punct::Semicolon) {}
+        if matches!(parser.peek(), TokenKind::Eof) {
+            break;
+        }
+        let start = parser.start();
+        let mut statement = parser.parse_one_statement()?;
+        let end = parser.start();
+        let text = sql.get(start..end).unwrap_or("").trim().to_owned();
+        match &mut statement {
+            Statement::CreateTable(create) => create.sql = text,
+            Statement::CreateIndex(create) => create.sql = text,
+            Statement::CreateView(create) => create.sql = text,
+            _ => {}
+        }
+        statements.push(statement);
+    }
+    Ok(statements)
+}
+
 /// Parses the column list of a `CREATE TABLE` statement.
 pub fn parse_table_def(sql: &str) -> Result<TableDef> {
     Parser::new(lexer::tokenize(sql)?, sql)
@@ -160,7 +187,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_statement(&mut self) -> Result<Statement> {
+    fn parse_one_statement(&mut self) -> Result<Statement> {
         let statement =
             if self.peek_is_keyword(Keyword::Select) || self.peek_is_keyword(Keyword::With) {
                 self.parse_select_statement()?
@@ -223,6 +250,11 @@ impl<'a> Parser<'a> {
             } else {
                 return self.syntax(format!("expected a statement, found {:?}", self.peek()));
             };
+        Ok(statement)
+    }
+
+    fn parse_statement(&mut self) -> Result<Statement> {
+        let statement = self.parse_one_statement()?;
         self.eat_punct(Punct::Semicolon);
         if !matches!(self.peek(), TokenKind::Eof) {
             return self.syntax("unexpected trailing input");
