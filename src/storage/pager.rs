@@ -577,6 +577,12 @@ impl Pager {
         self.wal.is_some()
     }
 
+    /// Number of committed frames in the write-ahead log.
+    #[must_use]
+    pub fn wal_frame_count(&self) -> u32 {
+        self.wal.as_ref().map_or(0, Wal::mx_frame)
+    }
+
     /// The database file path.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {

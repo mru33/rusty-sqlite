@@ -317,6 +317,7 @@ const QUERIES: &[&str] = &[
     "PRAGMA index_list(t)",
     "PRAGMA integrity_check",
     "PRAGMA quick_check",
+    "PRAGMA wal_checkpoint",
     "SELECT * FROM v_t ORDER BY a",
     "SELECT v_t.a FROM v_t WHERE v_t.b IS NOT NULL ORDER BY 1",
     "SELECT * FROM v_t JOIN u ON v_t.a = u.id ORDER BY 1",

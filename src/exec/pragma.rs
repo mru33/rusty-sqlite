@@ -119,7 +119,43 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
         "compile_options" => Ok(compile_options()),
         "integrity_check" => integrity_check(pager, pragma, "integrity_check"),
         "quick_check" => integrity_check(pager, pragma, "quick_check"),
+        "wal_checkpoint" => wal_checkpoint(pager),
         _ => Ok(empty()),
+    }
+}
+
+fn wal_checkpoint(pager: &mut Pager) -> Result<QueryResult> {
+    let columns = ["busy", "log", "checkpointed"];
+    if !pager.has_wal() {
+        return Ok(result(
+            &columns,
+            vec![vec![
+                Value::Integer(0),
+                Value::Integer(-1),
+                Value::Integer(-1),
+            ]],
+        ));
+    }
+    let log = i64::from(pager.wal_frame_count());
+    match pager.checkpoint() {
+        Ok(()) => Ok(result(
+            &columns,
+            vec![vec![
+                Value::Integer(0),
+                Value::Integer(log),
+                Value::Integer(log),
+            ]],
+        )),
+        // A checkpoint that cannot run reports busy.
+        Err(Error::Unsupported(_)) => Ok(result(
+            &columns,
+            vec![vec![
+                Value::Integer(1),
+                Value::Integer(log),
+                Value::Integer(0),
+            ]],
+        )),
+        Err(err) => Err(err),
     }
 }
 
