@@ -264,7 +264,7 @@ fn get_digits(input: &[u8], format: &str) -> Option<Vec<i32>> {
 /// Parses a complete numeric string the way `sqlite3AtoF` does (returning
 /// `Some` only when it succeeds and consumes the whole string).
 fn parse_number(z: &str) -> Option<f64> {
-    let t = z.trim_matches(|c: char| c.is_ascii_whitespace());
+    let t = z.trim_matches(is_space_char);
     let b = t.as_bytes();
     let mut i = 0;
     let mut neg = false;
@@ -411,7 +411,7 @@ fn parse_hh_mm_ss(input: &[u8], p: &mut DateTime, allow_tz: bool) -> bool {
     p.mi = m;
     p.s = f64::from(s) + ms;
     if !allow_tz {
-        while input.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        while input.get(pos).is_some_and(|byte| is_space(*byte)) {
             pos += 1;
         }
         if pos < input.len() {
@@ -424,7 +424,7 @@ fn parse_hh_mm_ss(input: &[u8], p: &mut DateTime, allow_tz: bool) -> bool {
 /// Parses a trailing timezone (`Z` or `(+|-)HH:MM`).  Returns true on success.
 fn parse_timezone(input: &[u8], p: &mut DateTime) -> bool {
     let mut pos = 0;
-    while input.get(pos).is_some_and(u8::is_ascii_whitespace) {
+    while input.get(pos).is_some_and(|byte| is_space(*byte)) {
         pos += 1;
     }
     p.tz = 0;
@@ -435,7 +435,7 @@ fn parse_timezone(input: &[u8], p: &mut DateTime) -> bool {
         1
     } else if c == b'Z' || c == b'z' {
         pos += 1;
-        while input.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        while input.get(pos).is_some_and(|byte| is_space(*byte)) {
             pos += 1;
         }
         return pos == input.len();
@@ -448,7 +448,7 @@ fn parse_timezone(input: &[u8], p: &mut DateTime) -> bool {
     };
     pos += 5;
     p.tz = sign * (vals[1] + vals[0] * 60);
-    while input.get(pos).is_some_and(u8::is_ascii_whitespace) {
+    while input.get(pos).is_some_and(|byte| is_space(*byte)) {
         pos += 1;
     }
     pos == input.len()
@@ -471,10 +471,7 @@ fn parse_yyyy_mm_dd(input: &[u8], p: &mut DateTime) -> bool {
     let mut m = vals[1];
     let mut d = vals[2];
     let mut pos = start + 10;
-    while input
-        .get(pos)
-        .is_some_and(|c| c.is_ascii_whitespace() || *c == b'T')
-    {
+    while input.get(pos).is_some_and(|c| is_space(*c) || *c == b'T') {
         pos += 1;
     }
     if parse_hh_mm_ss(&input[pos..], p, true) {
@@ -532,10 +529,23 @@ fn parse_date_or_time(z: &str, p: &mut DateTime, now_ms: i64) -> bool {
 }
 
 /// Converts text/numeric values to text for parsing.
+/// SQLite's whitespace set (`sqlite3Isspace`), which includes the vertical tab.
+fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0B' | b'\x0C' | b'\r')
+}
+
+fn is_space_char(character: char) -> bool {
+    character.is_ascii() && is_space(character as u8)
+}
+
 fn value_as_text(v: &Value) -> Option<String> {
     match v {
         Value::Null => None,
-        Value::Text(s) => Some(s.clone()),
+        // C strings stop at the first NUL.
+        Value::Text(s) => Some(match s.find('\0') {
+            Some(index) => s[..index].to_owned(),
+            None => s.clone(),
+        }),
         Value::Integer(i) => Some(i.to_string()),
         Value::Real(r) => Some(format!("{r}")),
         Value::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
@@ -680,7 +690,7 @@ fn numeric_modifier(b: &[u8], p: &mut DateTime) -> bool {
     let mut n = 1;
     while n < b.len() {
         let c = b[n];
-        if c == b':' || c.is_ascii_whitespace() {
+        if c == b':' || is_space(c) {
             break;
         }
         if c == b'-' {
@@ -749,7 +759,7 @@ fn numeric_modifier(b: &[u8], p: &mut DateTime) -> bool {
         if at(11) == 0 {
             return false;
         }
-        if at(11).is_ascii_whitespace() && get_digits(&b[zoff + 12..], "20c:20e").is_some() {
+        if is_space(at(11)) && get_digits(&b[zoff + 12..], "20c:20e").is_some() {
             return time_shift(b, p, zoff + 12, false);
         }
         return true;
@@ -759,7 +769,7 @@ fn numeric_modifier(b: &[u8], p: &mut DateTime) -> bool {
     }
     // "NNN units"
     let mut rest = &b[n..];
-    while rest.first().is_some_and(u8::is_ascii_whitespace) {
+    while rest.first().is_some_and(|byte| is_space(*byte)) {
         rest = &rest[1..];
     }
     let mut len = rest.len();
@@ -1705,6 +1715,18 @@ mod tests {
             &[s("%f"), s("2000-01-01 00:00:12.0625")],
             Some("12.063"),
         );
+    }
+
+    #[test]
+    fn vertical_tab_and_embedded_nul() {
+        // The vertical tab is whitespace for SQLite.
+        assert_text(
+            "datetime",
+            &[s("2024-01-01\u{b}12:00")],
+            Some("2024-01-01 12:00:00"),
+        );
+        // C strings stop at the first NUL.
+        assert_text("date", &[s("2451545\u{0}abc")], Some("2000-01-01"));
     }
 
     #[test]
