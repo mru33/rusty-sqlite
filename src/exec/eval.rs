@@ -596,7 +596,7 @@ fn text_to_num(text: &str) -> Num {
         .next()
         .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
     {
-        return Num::Int(0);
+        return Num::Real(0.0);
     }
     for end in (1..=trimmed.len()).rev() {
         if !trimmed.is_char_boundary(end) {
@@ -610,7 +610,15 @@ fn text_to_num(text: &str) -> Num {
             return Num::Real(value);
         }
     }
-    Num::Int(0)
+    Num::Real(0.0)
+}
+
+/// Whether text starts with something numeric.
+fn has_numeric_prefix(text: &str) -> bool {
+    text.trim_start()
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
 }
 
 fn negate(value: &Value) -> Value {
@@ -633,7 +641,13 @@ fn arithmetic(op: BinaryOp, left: &Value, right: &Value) -> Value {
         if divisor == 0 {
             return Value::Null;
         }
-        return Value::Integer(left.to_i64().wrapping_rem(divisor));
+        let result = left.to_i64().wrapping_rem(divisor);
+        let was_real = matches!(left, Num::Real(_)) || matches!(right, Num::Real(_));
+        return if was_real {
+            Value::Real(result as f64)
+        } else {
+            Value::Integer(result)
+        };
     }
 
     if op == BinaryOp::Div && right.to_f64() == 0.0 {
@@ -650,11 +664,20 @@ fn arithmetic(op: BinaryOp, left: &Value, right: &Value) -> Value {
                 _ => unreachable!("only arithmetic operators reach here"),
             };
             result.map_or_else(
-                || Value::Real(apply_f64(op, left as f64, right as f64)),
+                || real_result(apply_f64(op, left as f64, right as f64)),
                 Value::Integer,
             )
         }
-        (left, right) => Value::Real(apply_f64(op, left.to_f64(), right.to_f64())),
+        (left, right) => real_result(apply_f64(op, left.to_f64(), right.to_f64())),
+    }
+}
+
+/// A floating point result; NaN becomes NULL like in SQLite.
+fn real_result(value: f64) -> Value {
+    if value.is_nan() {
+        Value::Null
+    } else {
+        Value::Real(value)
     }
 }
 
@@ -674,13 +697,20 @@ fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
     let lower = name.to_ascii_lowercase();
     Ok(match lower.as_str() {
         "abs" => match args {
-            [value] => match numeric(value) {
-                Some(Num::Int(value)) => value
-                    .checked_abs()
-                    .map_or(Value::Real((value as f64).abs()), Value::Integer),
-                Some(Num::Real(value)) => Value::Real(value.abs()),
-                None => Value::Null,
-            },
+            [value] => {
+                if matches!(value, Value::Blob(_))
+                    || matches!(value, Value::Text(text) if !has_numeric_prefix(text))
+                {
+                    return Ok(Value::Null);
+                }
+                match numeric(value) {
+                    Some(Num::Int(value)) => value
+                        .checked_abs()
+                        .map_or(Value::Real((value as f64).abs()), Value::Integer),
+                    Some(Num::Real(value)) => Value::Real(value.abs()),
+                    None => Value::Null,
+                }
+            }
             _ => return Err(Error::Function(name.to_owned())),
         },
         "length" => match args {
@@ -923,18 +953,28 @@ fn cast_value(value: &Value, type_name: &str) -> Value {
         },
         Affinity::Integer => match value {
             Value::Null => Value::Null,
-            other => Value::Integer(numeric(other).map_or(0, |number| number.to_i64())),
+            _ => Value::Integer(numeric(&numeric_text(value)).map_or(0, |number| number.to_i64())),
         },
         Affinity::Real => match value {
             Value::Null => Value::Null,
-            other => Value::Real(numeric(other).map_or(0.0, |number| number.to_f64())),
+            _ => Value::Real(numeric(&numeric_text(value)).map_or(0.0, |number| number.to_f64())),
         },
         Affinity::Numeric => match value {
             Value::Null => Value::Null,
-            Value::Text(text) => crate::storage::record::parse_full_number(text)
-                .map_or(Value::Integer(0), crate::storage::record::normalize_number),
-            other => other.clone(),
+            _ => match numeric_text(value) {
+                Value::Text(text) => crate::storage::record::parse_full_number(&text)
+                    .map_or(Value::Integer(0), crate::storage::record::normalize_number),
+                other => other,
+            },
         },
+    }
+}
+
+/// Blobs are interpreted as text before numeric conversion.
+fn numeric_text(value: &Value) -> Value {
+    match value {
+        Value::Blob(bytes) => Value::Text(String::from_utf8_lossy(bytes).into_owned()),
+        other => other.clone(),
     }
 }
 
@@ -1044,7 +1084,7 @@ mod tests {
     #[test]
     fn text_numeric_conversion() {
         assert_eq!(eval_sql("'12abc' + 1"), Value::Integer(13));
-        assert_eq!(eval_sql("'abc' + 1"), Value::Integer(1));
+        assert_eq!(eval_sql("'abc' + 1"), Value::Real(1.0));
         assert_eq!(eval_sql("'1.5e2x' + 0"), Value::Real(150.0));
     }
 

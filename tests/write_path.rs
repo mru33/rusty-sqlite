@@ -522,6 +522,29 @@ fn constraints_and_defaults_are_enforced() {
 }
 
 #[test]
+fn a_failed_statement_leaves_no_changes() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("statement_rollback");
+    let _ = fs::remove_file(&db);
+    sqlite3(&db, "CREATE TABLE t(x INTEGER PRIMARY KEY);");
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        // The second row violates the primary key, so the whole statement
+        // must be rolled back.
+        assert!(executor::execute(&mut pager, "INSERT INTO t VALUES (1), (1)").is_err());
+        executor::execute(&mut pager, "INSERT INTO t VALUES (2)").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "SELECT * FROM t;").trim(), "2");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
 fn drop_index_is_visible_to_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

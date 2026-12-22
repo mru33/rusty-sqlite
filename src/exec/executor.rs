@@ -37,54 +37,95 @@ pub struct QueryResult {
 }
 
 /// Executes a single SQL statement.
+///
+/// Every statement outside an explicit transaction runs in its own implicit
+/// transaction, so a failure discards its partial changes.
 pub fn execute(pager: &mut Pager, sql: &str) -> Result<QueryResult> {
-    match parser::parse_statement(sql)? {
-        Statement::Select(select) => execute_select(pager, &select),
-        Statement::Compound(compound) => execute_compound(pager, &compound),
+    let statement = parser::parse_statement(sql)?;
+    if is_transaction_control(&statement) {
+        return execute_statement(pager, &statement);
+    }
+
+    let implicit = pager.is_writable() && !pager.in_transaction();
+    if implicit {
+        pager.begin()?;
+    }
+    match execute_statement(pager, &statement) {
+        Ok(result) => {
+            if implicit {
+                pager.commit_transaction()?;
+            }
+            Ok(result)
+        }
+        Err(err) => {
+            if implicit {
+                let _ = pager.rollback();
+            }
+            Err(err)
+        }
+    }
+}
+
+fn is_transaction_control(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::Release(_)
+            | Statement::RollbackTo(_)
+    )
+}
+
+fn execute_statement(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
+    match statement {
+        Statement::Select(select) => execute_select(pager, select),
+        Statement::Compound(compound) => execute_compound(pager, compound),
         Statement::Insert(insert) => {
-            execute_insert(pager, &insert)?;
+            execute_insert(pager, insert)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             })
         }
         Statement::CreateTable(create) => {
-            execute_create_table(pager, &create)?;
+            execute_create_table(pager, create)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             })
         }
         Statement::CreateIndex(create) => {
-            execute_create_index(pager, &create)?;
+            execute_create_index(pager, create)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             })
         }
         Statement::DropTable(drop_table) => {
-            execute_drop_table(pager, &drop_table)?;
+            execute_drop_table(pager, drop_table)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             })
         }
         Statement::DropIndex(drop_index) => {
-            execute_drop_index(pager, &drop_index)?;
+            execute_drop_index(pager, drop_index)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             })
         }
         Statement::Update(update) => {
-            execute_update(pager, &update)?;
+            execute_update(pager, update)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             })
         }
         Statement::Delete(delete) => {
-            execute_delete(pager, &delete)?;
+            execute_delete(pager, delete)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -112,21 +153,21 @@ pub fn execute(pager: &mut Pager, sql: &str) -> Result<QueryResult> {
             })
         }
         Statement::Savepoint(name) => {
-            pager.savepoint(&name)?;
+            pager.savepoint(name)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             })
         }
         Statement::Release(name) => {
-            pager.release(&name)?;
+            pager.release(name)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             })
         }
         Statement::RollbackTo(name) => {
-            pager.rollback_to(&name)?;
+            pager.rollback_to(name)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -615,6 +656,31 @@ struct TableInfo {
 }
 
 fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
+    if table_ref.name.eq_ignore_ascii_case("sqlite_schema")
+        || table_ref.name.eq_ignore_ascii_case("sqlite_master")
+    {
+        return Ok(TableInfo {
+            name: table_ref
+                .alias
+                .clone()
+                .unwrap_or_else(|| "sqlite_schema".to_owned()),
+            root: 1,
+            columns: ["type", "name", "tbl_name", "rootpage", "sql"]
+                .map(str::to_owned)
+                .to_vec(),
+            collations: vec![Collation::Binary; 5],
+            affinities: vec![
+                Affinity::Text,
+                Affinity::Text,
+                Affinity::Text,
+                Affinity::Integer,
+                Affinity::Text,
+            ],
+            alias_indices: Vec::new(),
+            indexes: Vec::new(),
+        });
+    }
+
     let entries = schema::load(pager)?;
     let entry = entries
         .iter()
@@ -1765,7 +1831,12 @@ fn limit_value(value: &Value) -> Option<usize> {
     match value {
         Value::Integer(value) if *value >= 0 => usize::try_from(*value).ok(),
         Value::Real(value) if *value >= 0.0 => Some(*value as usize),
-        _ => None,
+        Value::Null => None,
+        // SQLite converts text with sqlite3_value_int64.
+        other => eval::numeric(other)
+            .map(|number| number.to_i64())
+            .filter(|value| *value >= 0)
+            .and_then(|value| usize::try_from(value).ok()),
     }
 }
 
@@ -1773,7 +1844,11 @@ fn offset_value(value: &Value) -> Option<usize> {
     match value {
         Value::Integer(value) if *value > 0 => usize::try_from(*value).ok(),
         Value::Real(value) if *value > 0.0 => Some(*value as usize),
-        _ => None,
+        Value::Null => None,
+        other => eval::numeric(other)
+            .map(|number| number.to_i64())
+            .filter(|value| *value > 0)
+            .and_then(|value| usize::try_from(value).ok()),
     }
 }
 

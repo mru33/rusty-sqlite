@@ -310,15 +310,56 @@ fn compare_int_float(integer: i64, real: f64) -> Ordering {
     }
 }
 
-/// Formats a float the way SQLite's shell prints it (`%!.15g`), matching
-/// the common cases.
+/// Formats a float like SQLite's shell (`%!.15g`).
 fn format_real(value: f64) -> String {
-    let rendered = format!("{value}");
-    if value.is_finite() && !rendered.contains(['.', 'e', 'E']) {
-        format!("{rendered}.0")
-    } else {
-        rendered
+    if value.is_nan() {
+        return "NaN".to_owned();
     }
+    if value.is_infinite() {
+        return if value > 0.0 {
+            "Inf".to_owned()
+        } else {
+            "-Inf".to_owned()
+        };
+    }
+    if value == 0.0 {
+        return "0.0".to_owned();
+    }
+
+    // Exponent from the exact scientific form, to avoid log10 rounding.
+    let exponent: i32 = format!("{value:e}")
+        .rsplit_once('e')
+        .and_then(|(_, exponent)| exponent.parse().ok())
+        .unwrap_or(0);
+
+    if !(-4..15).contains(&exponent) {
+        let formatted = format!("{value:.14e}");
+        let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
+        let mut mantissa = mantissa.trim_end_matches('0').to_owned();
+        if mantissa.ends_with('.') {
+            mantissa.push('0');
+        }
+        let exponent: i32 = exponent.parse().unwrap_or(0);
+        return format!(
+            "{mantissa}e{}{:02}",
+            if exponent < 0 { '-' } else { '+' },
+            exponent.abs()
+        );
+    }
+
+    let decimals = usize::try_from((14 - exponent).max(0)).unwrap_or(0);
+    let mut formatted = format!("{value:.decimals$}");
+    if formatted.contains('.') {
+        while formatted.ends_with('0') {
+            formatted.pop();
+        }
+        if formatted.ends_with('.') {
+            formatted.push('0');
+        }
+    } else {
+        formatted.push_str(".0");
+    }
+    formatted
 }
 
 /// Parses a record payload into its values.

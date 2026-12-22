@@ -221,6 +221,9 @@ const QUERIES: &[&str] = &[
     "SELECT concat('a', 'b', 'c'), concat(1, 2, 3)",
     "SELECT group_concat(a, '-') FROM t",
     "SELECT b, group_concat(a, ':') FROM t GROUP BY b ORDER BY b",
+    "SELECT type, name FROM sqlite_schema WHERE type = 'table' ORDER BY name",
+    "SELECT count(*) FROM sqlite_master WHERE type = 'index'",
+    "SELECT name FROM sqlite_schema WHERE name LIKE 't%' ORDER BY name",
 ];
 
 #[test]

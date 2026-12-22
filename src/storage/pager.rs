@@ -216,9 +216,21 @@ struct Savepoint {
 
 impl Pager {
     /// Opens a database file read-only.
+    ///
+    /// Takes a shared file lock. A hot journal is refused: only a read-write
+    /// connection can roll it back.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path)?;
+        file.lock_shared()?;
+        let journal = journal_path(&path);
+        if let Ok(metadata) = std::fs::metadata(&journal)
+            && metadata.len() > u64::from(JOURNAL_SECTOR_SIZE)
+        {
+            return Err(Error::Unsupported(
+                "database has a hot journal; open it read-write to recover",
+            ));
+        }
         let header = read_header(&mut file)?;
         reject_wal(&header)?;
         let db_size_pages = header.database_size_pages;
@@ -406,6 +418,12 @@ impl Pager {
     #[must_use]
     pub fn in_transaction(&self) -> bool {
         self.in_transaction
+    }
+
+    /// Whether the pager can write.
+    #[must_use]
+    pub fn is_writable(&self) -> bool {
+        self.writable
     }
 
     /// Opens an explicit transaction.
@@ -665,12 +683,9 @@ impl Pager {
 
 impl Drop for Pager {
     fn drop(&mut self) {
-        if !self.writable {
-            return;
-        }
-        // Discard uncommitted work. If a commit was interrupted, keep the
-        // journal so the next open rolls the database back.
-        if !self.started_writing {
+        if self.writable && !self.started_writing {
+            // Discard uncommitted work. If a commit was interrupted, keep
+            // the journal so the next open rolls the database back.
             let _ = self.delete_journal();
         }
         let _ = self.file.unlock();
@@ -726,6 +741,16 @@ fn recover_hot_journal(file: &mut File, path: &Path) -> Result<()> {
     {
         return Ok(());
     }
+    // A journal only applies to a database with the same page size.
+    if let Ok(database_header) = read_header(file)
+        && database_header.page_size as usize != page_size
+    {
+        let _ = std::fs::remove_file(&journal_path);
+        return Ok(());
+    }
+    // Never trust the journal to grow the database.
+    let file_pages = file.metadata()?.len() / page_size as u64;
+    let original_pages = original_pages.min(u32::try_from(file_pages).unwrap_or(u32::MAX));
 
     journal.seek(SeekFrom::Start(sector_size as u64))?;
     let mut restored: u32 = 0;
@@ -743,7 +768,10 @@ fn recover_hot_journal(file: &mut File, path: &Path) -> Result<()> {
         if journal.read_exact(&mut checksum_bytes).is_err() {
             break;
         }
-        if page_number == 0 || u32::from_be_bytes(checksum_bytes) != checksum(nonce, &page) {
+        if page_number == 0
+            || page_number > original_pages
+            || u32::from_be_bytes(checksum_bytes) != checksum(nonce, &page)
+        {
             break;
         }
         file.seek(SeekFrom::Start(
