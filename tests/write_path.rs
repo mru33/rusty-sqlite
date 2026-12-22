@@ -452,6 +452,44 @@ fn storage_is_not_larger_than_reference_sqlite() {
 }
 
 #[test]
+fn insert_select_is_visible_to_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("insert_select");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "CREATE TABLE source(x INTEGER, y TEXT);\
+         INSERT INTO source VALUES (1, 'a'), (2, 'b');\
+         CREATE TABLE target(id INTEGER PRIMARY KEY, label TEXT);",
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(
+            &mut pager,
+            "INSERT INTO target(label) SELECT y FROM source ORDER BY x",
+        )
+        .unwrap();
+        executor::execute(
+            &mut pager,
+            "INSERT INTO target(id, label) SELECT x + 10, y FROM source",
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        sqlite3(&db, "SELECT * FROM target ORDER BY id;").trim(),
+        "1|a\n2|b\n11|a\n12|b"
+    );
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
 fn constraints_and_defaults_are_enforced() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

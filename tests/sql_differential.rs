@@ -215,6 +215,12 @@ const QUERIES: &[&str] = &[
     "SELECT CASE WHEN a > 2 THEN b ELSE d END FROM t ORDER BY a",
     "SELECT sum(CASE WHEN a > 2 THEN a ELSE 0 END) FROM t",
     "SELECT CASE WHEN b IS NULL THEN 'none' ELSE b END FROM t ORDER BY a",
+    "SELECT quote(1), quote(1.5), quote('it''s'), quote(NULL), quote(x'00ff')",
+    "SELECT hex('abc'), hex(x'00ff')",
+    "SELECT iif(1, 'yes', 'no'), iif(0, 'yes', 'no'), iif(NULL, 'yes', 'no')",
+    "SELECT concat('a', 'b', 'c'), concat(1, 2, 3)",
+    "SELECT group_concat(a, '-') FROM t",
+    "SELECT b, group_concat(a, ':') FROM t GROUP BY b ORDER BY b",
 ];
 
 #[test]

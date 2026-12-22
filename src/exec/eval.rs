@@ -845,7 +845,66 @@ fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
             }
             if best.is_null() { Value::Null } else { best }
         }
+        "quote" => match args {
+            [value] => Value::Text(quote_value(value)),
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "hex" => match args {
+            [value] => Value::Text(hex_value(value)),
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "iif" => match args {
+            [condition, then, otherwise] => {
+                if truthy(condition) {
+                    then.clone()
+                } else {
+                    otherwise.clone()
+                }
+            }
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "concat" => Value::Text(
+            args.iter()
+                .filter(|value| !value.is_null())
+                .map(Value::to_cli_string)
+                .collect(),
+        ),
         _ => return Err(Error::Function(name.to_owned())),
+    })
+}
+
+/// SQLite's `quote()` representation of a value.
+fn quote_value(value: &Value) -> String {
+    use std::fmt::Write as _;
+
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Integer(_) | Value::Real(_) => value.to_cli_string(),
+        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Value::Blob(blob) => {
+            let mut out = String::from("X'");
+            for byte in blob {
+                let _ = write!(out, "{byte:02X}");
+            }
+            out.push('\'');
+            out
+        }
+    }
+}
+
+/// Uppercase hex of a value's bytes.
+fn hex_value(value: &Value) -> String {
+    use std::fmt::Write as _;
+
+    let bytes: Vec<u8> = match value {
+        Value::Null => return String::new(),
+        Value::Text(text) => text.as_bytes().to_vec(),
+        Value::Blob(blob) => blob.clone(),
+        other => other.to_cli_string().into_bytes(),
+    };
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02X}");
+        out
     })
 }
 

@@ -5,8 +5,8 @@ use crate::{
     sql::{
         ast::{
             BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropIndex,
-            DropTable, Expr, Insert, JoinKind, Literal, OrderTerm, Select, SelectItem, Statement,
-            TableDef, TableRef, UnaryOp, Update,
+            DropTable, Expr, Insert, InsertSource, JoinKind, Literal, OrderTerm, Select,
+            SelectItem, Statement, TableDef, TableRef, UnaryOp, Update,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -387,25 +387,31 @@ impl<'a> Parser<'a> {
             self.expect_punct(Punct::RParen)?;
         }
 
-        self.expect_keyword(Keyword::Values)?;
-        let mut rows = Vec::new();
-        loop {
-            self.expect_punct(Punct::LParen)?;
-            let mut row = vec![self.parse_expr()?];
-            while self.eat_punct(Punct::Comma) {
-                row.push(self.parse_expr()?);
+        let source = if self.peek_is_keyword(Keyword::Select) {
+            self.advance();
+            InsertSource::Select(Box::new(self.parse_subquery_body()?))
+        } else {
+            self.expect_keyword(Keyword::Values)?;
+            let mut rows = Vec::new();
+            loop {
+                self.expect_punct(Punct::LParen)?;
+                let mut row = vec![self.parse_expr()?];
+                while self.eat_punct(Punct::Comma) {
+                    row.push(self.parse_expr()?);
+                }
+                self.expect_punct(Punct::RParen)?;
+                rows.push(row);
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
             }
-            self.expect_punct(Punct::RParen)?;
-            rows.push(row);
-            if !self.eat_punct(Punct::Comma) {
-                break;
-            }
-        }
+            InsertSource::Values(rows)
+        };
 
         Ok(Insert {
             table,
             columns,
-            rows,
+            source,
         })
     }
 

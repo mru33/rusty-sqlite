@@ -363,6 +363,15 @@ pub struct Select {
     pub offset: Option<Expr>,
 }
 
+/// Where an INSERT gets its rows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    /// `VALUES (...), (...)`
+    Values(Vec<Vec<Expr>>),
+    /// `INSERT ... SELECT ...`
+    Select(Box<Select>),
+}
+
 /// An INSERT statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Insert {
@@ -370,8 +379,8 @@ pub struct Insert {
     pub table: String,
     /// Column list; empty when omitted.
     pub columns: Vec<String>,
-    /// Rows of values.
-    pub rows: Vec<Vec<Expr>>,
+    /// Rows of values or a SELECT.
+    pub source: InsertSource,
 }
 
 /// A CREATE TABLE statement.

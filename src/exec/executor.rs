@@ -9,8 +9,8 @@ use crate::{
     sql::{
         ast::{
             BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropIndex, DropTable,
-            Expr, Insert, JoinKind, Literal, Select, SelectItem, Statement, TableDef, TableRef,
-            Update,
+            Expr, Insert, InsertSource, JoinKind, Literal, Select, SelectItem, Statement, TableDef,
+            TableRef, Update,
         },
         parser,
     },
@@ -1619,7 +1619,7 @@ fn aggregate(name: &str, args: &[Expr], rows: &[&SourceRow], source: &Source) ->
     {
         return Ok(Value::Integer(rows.len() as i64));
     }
-    if args.len() != 1 {
+    if args.len() != 1 && !(lower == "group_concat" && args.len() == 2) {
         return Err(Error::Function(name.to_owned()));
     }
 
@@ -1698,6 +1698,18 @@ fn aggregate(name: &str, args: &[Expr], rows: &[&SourceRow], source: &Source) ->
             best.unwrap_or(Value::Null)
         }
         "group_concat" => {
+            let separator = if args.len() == 2 {
+                match rows.first() {
+                    Some(row) => {
+                        let scope = row_scope(&source.tables, row);
+                        let context = RowContext { tables: &scope };
+                        eval::eval(&args[1], &context)?.to_cli_string()
+                    }
+                    None => ",".to_owned(),
+                }
+            } else {
+                ",".to_owned()
+            };
             let parts: Vec<String> = values
                 .iter()
                 .filter(|value| !value.is_null())
@@ -1706,7 +1718,7 @@ fn aggregate(name: &str, args: &[Expr], rows: &[&SourceRow], source: &Source) ->
             if parts.is_empty() {
                 Value::Null
             } else {
-                Value::Text(parts.join(","))
+                Value::Text(parts.join(&separator))
             }
         }
         _ => return Err(Error::Function(name.to_owned())),
@@ -2240,7 +2252,23 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
         .ok_or_else(|| Error::Constraint("rowid overflow".to_owned()))?;
     let indexes = load_indexes(pager, &insert.table, &def)?;
 
-    for row in &insert.rows {
+    let input_rows: Vec<Vec<Value>> = match &insert.source {
+        InsertSource::Values(rows) => {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut values = Vec::with_capacity(row.len());
+                for expr in row {
+                    let expr = resolve_subqueries(expr, pager)?;
+                    values.push(eval_constant(&expr)?);
+                }
+                out.push(values);
+            }
+            out
+        }
+        InsertSource::Select(select) => execute_select(pager, select)?.rows,
+    };
+
+    for row in &input_rows {
         if row.len() != target_indices.len() {
             return Err(Error::Constraint(format!(
                 "{} values for {} columns",
@@ -2251,12 +2279,11 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
 
         let mut values = default_values(&def)?;
         let mut explicit_rowid = None;
-        for (expr, &index) in row.iter().zip(&target_indices) {
-            let value = eval_constant(expr)?;
+        for (value, &index) in row.iter().zip(&target_indices) {
             if Some(index) == alias_index {
                 match value {
                     Value::Null => {}
-                    Value::Integer(rowid) => explicit_rowid = Some(rowid),
+                    Value::Integer(rowid) => explicit_rowid = Some(*rowid),
                     _ => {
                         return Err(Error::Constraint(
                             "INTEGER PRIMARY KEY must be an integer".to_owned(),
@@ -2265,7 +2292,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
                 }
                 // The rowid alias is stored as NULL in the record.
             } else {
-                values[index] = value;
+                values[index] = value.clone();
             }
         }
 
