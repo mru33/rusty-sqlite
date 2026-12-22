@@ -88,13 +88,16 @@ pub enum Expr {
     Literal(Literal),
     /// A value substituted for `OLD.column` / `NEW.column` in a trigger body.
     ///
-    /// Carries the column's declared collation but no affinity, so an
-    /// explicit `COLLATE` on either operand still takes precedence.
+    /// Carries the column's declared collation and, for `rowid` and the
+    /// `INTEGER PRIMARY KEY` alias, its `INTEGER` affinity. An explicit
+    /// `COLLATE` on either operand still takes precedence.
     TriggerValue {
         /// The substituted value.
         literal: Literal,
         /// The column's declared collation, when it is not `BINARY`.
         collation: Option<String>,
+        /// The column's affinity, when it affects comparisons.
+        affinity: Option<String>,
     },
     /// A column reference, optionally qualified by a table name.
     Column {

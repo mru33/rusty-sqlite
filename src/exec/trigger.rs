@@ -31,6 +31,9 @@ pub(super) struct RowImage {
     pub rowid: Option<i64>,
     /// Declared collations, parallel to `columns`.
     pub collations: Vec<Collation>,
+    /// Position of the `INTEGER PRIMARY KEY` alias, which has `INTEGER`
+    /// affinity even though its record field is stored as NULL.
+    pub alias_index: Option<usize>,
 }
 
 impl RowImage {
@@ -42,6 +45,7 @@ impl RowImage {
             values,
             rowid,
             collations,
+            alias_index: None,
         }
     }
 
@@ -57,7 +61,14 @@ impl RowImage {
             values,
             rowid,
             collations,
+            alias_index: None,
         }
+    }
+
+    /// Marks the `INTEGER PRIMARY KEY` alias column.
+    pub(super) fn with_alias_index(mut self, alias_index: Option<usize>) -> Self {
+        self.alias_index = alias_index;
+        self
     }
 }
 
@@ -211,15 +222,18 @@ fn collation_name(collation: Collation) -> &'static str {
     }
 }
 
-/// A substituted pseudo-column value, keeping its declared collation.
-fn pseudo_value(value: Value, collation: Collation) -> Expr {
+/// A substituted pseudo-column value, keeping its declared collation and
+/// affinity.
+fn pseudo_value(value: Value, collation: Collation, affinity: Option<&str>) -> Expr {
     let literal = value_to_literal(value);
-    if collation == Collation::Binary {
+    if collation == Collation::Binary && affinity.is_none() {
         Expr::Literal(literal)
     } else {
         Expr::TriggerValue {
             literal,
-            collation: Some(collation_name(collation).to_owned()),
+            collation: (collation != Collation::Binary)
+                .then(|| collation_name(collation).to_owned()),
+            affinity: affinity.map(str::to_owned),
         }
     }
 }
@@ -259,12 +273,18 @@ fn resolve_pseudo(
     {
         let value = image.values.get(index).cloned().unwrap_or(Value::Null);
         let collation = image.collations.get(index).copied().unwrap_or_default();
-        return Ok(pseudo_value(value, collation));
+        // The INTEGER PRIMARY KEY alias keeps INTEGER affinity.
+        let affinity = (image.alias_index == Some(index)).then_some("INTEGER");
+        return Ok(pseudo_value(value, collation, affinity));
     }
     if is_rowid_name(name)
         && let Some(rowid) = image.rowid
     {
-        return Ok(Expr::Literal(Literal::Integer(rowid)));
+        return Ok(Expr::TriggerValue {
+            literal: Literal::Integer(rowid),
+            collation: None,
+            affinity: Some("INTEGER".to_owned()),
+        });
     }
     Err(Error::NoSuchColumn(format!("{side}.{name}")))
 }
@@ -284,9 +304,14 @@ fn substitute_expr(
             resolve_pseudo(qualifier, name, old, new, scope)?
         }
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
-        Expr::TriggerValue { literal, collation } => Expr::TriggerValue {
+        Expr::TriggerValue {
+            literal,
+            collation,
+            affinity,
+        } => Expr::TriggerValue {
             literal: literal.clone(),
             collation: collation.clone(),
+            affinity: affinity.clone(),
         },
         Expr::Column { table, name } => Expr::Column {
             table: table.clone(),

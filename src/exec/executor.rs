@@ -1189,9 +1189,14 @@ fn substitute_vector_expr(
     }
     Ok(match expr {
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
-        Expr::TriggerValue { literal, collation } => Expr::TriggerValue {
+        Expr::TriggerValue {
+            literal,
+            collation,
+            affinity,
+        } => Expr::TriggerValue {
             literal: literal.clone(),
             collation: collation.clone(),
+            affinity: affinity.clone(),
         },
         Expr::Column { .. } => return Err(Error::Unsupported("bare column")),
         Expr::Unary { op, expr } => Expr::Unary {
@@ -2808,9 +2813,14 @@ pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr>
             }
         }
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
-        Expr::TriggerValue { literal, collation } => Expr::TriggerValue {
+        Expr::TriggerValue {
+            literal,
+            collation,
+            affinity,
+        } => Expr::TriggerValue {
             literal: literal.clone(),
             collation: collation.clone(),
+            affinity: affinity.clone(),
         },
         Expr::Column { table, name } => Expr::Column {
             table: table.clone(),
@@ -3448,8 +3458,8 @@ fn same_collation(left: Option<&str>, right: Option<&str>) -> bool {
         .eq_ignore_ascii_case(right.unwrap_or("BINARY"))
 }
 
-fn without_rowid_layout(def: &TableDef) -> Vec<usize> {
-    let mut layout: Vec<usize> = Vec::new();
+fn without_rowid_pk_columns(def: &TableDef) -> Vec<usize> {
+    let mut columns: Vec<usize> = Vec::new();
     let mut seen: Vec<(usize, Option<String>)> = Vec::new();
     for pk in &def.primary_key {
         let collation = pk.collation.clone().or_else(|| {
@@ -3463,8 +3473,13 @@ fn without_rowid_layout(def: &TableDef) -> Vec<usize> {
             continue;
         }
         seen.push((pk.column, collation));
-        layout.push(pk.column);
+        columns.push(pk.column);
     }
+    columns
+}
+
+fn without_rowid_layout(def: &TableDef) -> Vec<usize> {
+    let mut layout = without_rowid_pk_columns(def);
     for index in 0..def.columns.len() {
         if !layout.contains(&index) {
             layout.push(index);
@@ -5361,9 +5376,14 @@ fn eval_group(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Value
 fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Expr> {
     Ok(match expr {
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
-        Expr::TriggerValue { literal, collation } => Expr::TriggerValue {
+        Expr::TriggerValue {
+            literal,
+            collation,
+            affinity,
+        } => Expr::TriggerValue {
             literal: literal.clone(),
             collation: collation.clone(),
+            affinity: affinity.clone(),
         },
         Expr::Column { table, name } => Expr::Column {
             table: table.clone(),
@@ -5749,24 +5769,87 @@ fn load_without_rowid_rows(
         .iter()
         .map(|column| column.name.clone())
         .collect();
-    let layout = without_rowid_layout(def);
     let mut rows = Vec::new();
     let mut cursor = IndexCursor::seek(pager, root, &[])?;
     while let Some(entry) = cursor.next_row() {
         let fields = record::parse(&entry?)?;
-        let mut values = vec![Value::Null; columns.len()];
-        let mut seen = vec![false; columns.len()];
-        for (field, &column) in fields.iter().zip(&layout) {
-            if let Some(slot) = values.get_mut(column)
-                && !seen[column]
-            {
-                *slot = field.clone();
-                seen[column] = true;
-            }
-        }
-        rows.push(values);
+        rows.push(without_rowid_row_values(def, &fields));
     }
     Ok((columns, rows))
+}
+
+/// Rebuilds a row in declared column order from a stored record's fields.
+fn without_rowid_row_values(def: &TableDef, fields: &[Value]) -> Vec<Value> {
+    let layout = without_rowid_layout(def);
+    let mut values = vec![Value::Null; def.columns.len()];
+    let mut seen = vec![false; def.columns.len()];
+    for (field, &column) in fields.iter().zip(&layout) {
+        if let Some(slot) = values.get_mut(column)
+            && !seen[column]
+        {
+            *slot = field.clone();
+            seen[column] = true;
+        }
+    }
+    values
+}
+
+/// Finds a WITHOUT ROWID row by its primary key, returning its current values.
+fn without_rowid_lookup(
+    pager: &mut Pager,
+    root: u32,
+    def: &TableDef,
+    values: &[Value],
+) -> Result<Option<Vec<Value>>> {
+    let key_info = without_rowid_key_info(def)?;
+    let probe: Vec<Value> = without_rowid_pk_columns(def)
+        .iter()
+        .map(|&column| values.get(column).cloned().unwrap_or(Value::Null))
+        .collect();
+    let mut cursor = IndexCursor::seek_with_key_info(pager, root, &probe, &key_info)?;
+    while let Some(entry) = cursor.next_row() {
+        let fields = record::parse(&entry?)?;
+        match key_info.compare_prefix(&probe, &fields) {
+            Ordering::Equal => return Ok(Some(without_rowid_row_values(def, &fields))),
+            // The key sorts after this entry: keep scanning.
+            Ordering::Greater => {}
+            // The key sorts before this entry: it cannot appear later.
+            Ordering::Less => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Inserts one row into a WITHOUT ROWID table and its secondary indexes.
+fn insert_without_rowid_row(
+    pager: &mut Pager,
+    root: u32,
+    def: &TableDef,
+    indexes: &[IndexInfo],
+    values: &[Value],
+) -> Result<()> {
+    let payload = without_rowid_payload(def, values);
+    BtreeWriter::index_with_key_info(pager, root, without_rowid_key_info(def)?)
+        .insert_entry(&payload)?;
+    insert_index_entries(pager, indexes, values, None)
+}
+
+/// Deletes one row from a WITHOUT ROWID table and its secondary indexes.
+fn delete_without_rowid_row(
+    pager: &mut Pager,
+    root: u32,
+    def: &TableDef,
+    indexes: &[IndexInfo],
+    values: &[Value],
+) -> Result<()> {
+    delete_index_entries(pager, indexes, values, None)?;
+    let payload = without_rowid_payload(def, values);
+    if !BtreeWriter::index_with_key_info(pager, root, without_rowid_key_info(def)?)
+        .delete_entry(&payload)?
+    {
+        return Err(Error::InvalidDatabase("row not found"));
+    }
+    Ok(())
 }
 
 /// Key rules of a WITHOUT ROWID table b-tree: primary key fields (deduped by
@@ -5830,35 +5913,6 @@ fn check_without_rowid_pk(
             .map(|pk| def.columns[pk.column].name.clone())
             .collect();
         return Err(unique_constraint_error(table, &columns));
-    }
-    Ok(())
-}
-
-/// Rebuilds a WITHOUT ROWID table and its secondary indexes from `rows`.
-///
-/// Index interior pages hold real entries, which the incremental delete path
-/// cannot remove, so UPDATE and DELETE rewrite the trees instead.
-fn rebuild_without_rowid(
-    pager: &mut Pager,
-    root: u32,
-    def: &TableDef,
-    indexes: &[IndexInfo],
-    table: &str,
-    rows: &[Vec<Value>],
-) -> Result<()> {
-    let table_key = without_rowid_key_info(def)?;
-    free::free_children(pager, root)?;
-    BtreeWriter::index_with_key_info(pager, root, table_key.clone()).reset()?;
-    for index in indexes {
-        free::free_children(pager, index.root)?;
-        BtreeWriter::index_with_key_info(pager, index.root, index.key_info.clone()).reset()?;
-    }
-    for values in rows {
-        check_without_rowid_pk(pager, root, def, values, table)?;
-        check_index_conflicts(pager, indexes, values, table, def)?;
-        let payload = without_rowid_payload(def, values);
-        BtreeWriter::index_with_key_info(pager, root, table_key.clone()).insert_entry(&payload)?;
-        insert_index_entries(pager, indexes, values, None)?;
     }
     Ok(())
 }
@@ -6191,13 +6245,11 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
     let event = TriggerEvent::Delete;
     let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
-    let mut returned = Vec::new();
-    for (rowid, _) in rows {
-        // Triggers fired for earlier rows may have deleted or rewritten this
-        // one, so re-read it instead of trusting the initial snapshot.
-        let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid)? else {
-            continue;
-        };
+    // SQLite evaluates WHERE once, while building the rowid list, and never
+    // re-tests it. Triggers may still delete or rewrite a later row, so the
+    // list only holds rowids: each row is re-read (existence) but not filtered.
+    let mut doomed = Vec::new();
+    for (rowid, values) in rows {
         let matches = match &filter {
             Some(filter) => {
                 let scope = [TableRow {
@@ -6215,15 +6267,25 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
             }
             None => true,
         };
-        if !matches {
-            continue;
+        if matches {
+            doomed.push(rowid);
         }
+    }
+    let mut returned = Vec::new();
+    for rowid in doomed {
+        // Triggers fired for earlier rows may have deleted this one.
+        let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid)? else {
+            continue;
+        };
+        // OLD is loaded before the BEFORE triggers and never reloaded: the
+        // AFTER image and RETURNING use these values.
         let old_image = RowImage::collated(
             columns.clone(),
             values.clone(),
             Some(rowid),
             collations.clone(),
-        );
+        )
+        .with_alias_index(alias_index);
         if before
             && matches!(
                 trigger::fire(
@@ -6251,21 +6313,19 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
                 &delete.returning,
                 &delete.table,
                 &columns,
-                &current,
+                &values,
                 Some(rowid),
                 &collations,
                 &affinities,
             )?);
         }
         if after {
-            let after_image =
-                RowImage::collated(columns.clone(), current, Some(rowid), collations.clone());
             trigger::fire(
                 pager,
                 &delete.table,
                 TriggerTiming::After,
                 &event,
-                Some(&after_image),
+                Some(&old_image),
                 None,
             )?;
         }
@@ -6291,7 +6351,8 @@ fn execute_delete_without_rowid(
     };
     let collations = column_collations(def)?;
     let affinities = column_affinities(def);
-    let mut kept = Vec::new();
+    // WHERE is evaluated once against the snapshot; the primary keys it
+    // selects are then processed against the live tree one at a time.
     let mut doomed = Vec::new();
     for values in rows {
         let matches = match &filter {
@@ -6313,8 +6374,6 @@ fn execute_delete_without_rowid(
         };
         if matches {
             doomed.push(values);
-        } else {
-            kept.push(values);
         }
     }
 
@@ -6322,8 +6381,12 @@ fn execute_delete_without_rowid(
     let event = TriggerEvent::Delete;
     let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
-    let mut deleted = Vec::new();
-    for values in doomed {
+    for snapshot in doomed {
+        // A trigger on an earlier row may have deleted this one or changed
+        // its key; re-read it from the live tree.
+        let Some(values) = without_rowid_lookup(pager, root, def, &snapshot)? else {
+            continue;
+        };
         let old_image =
             RowImage::collated(columns.clone(), values.clone(), None, collations.clone());
         if before
@@ -6339,17 +6402,14 @@ fn execute_delete_without_rowid(
                 TriggerOutcome::Ignore
             )
         {
-            kept.push(values);
             continue;
         }
-        deleted.push(values);
-    }
-
-    rebuild_without_rowid(pager, root, def, &indexes, &delete.table, &kept)?;
-
-    if after {
-        for values in deleted {
-            let old_image = RowImage::collated(columns.clone(), values, None, collations.clone());
+        // A BEFORE trigger may have rewritten the row; delete what is live.
+        let Some(current) = without_rowid_lookup(pager, root, def, &values)? else {
+            continue;
+        };
+        delete_without_rowid_row(pager, root, def, &indexes, &current)?;
+        if after {
             trigger::fire(
                 pager,
                 &delete.table,
@@ -6399,7 +6459,34 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
     let action = update.conflict.unwrap_or(ConflictAction::Abort);
     let mut returned = Vec::new();
 
-    for (rowid, _) in rows {
+    // SQLite evaluates WHERE once, while building the rowid list, and never
+    // re-tests it. Triggers may still delete or rewrite a later row, so the
+    // list only holds rowids: each row is re-read (existence) but not filtered.
+    let mut doomed = Vec::new();
+    for (rowid, values) in rows {
+        let matches = match &filter {
+            Some(filter) => {
+                let scope = [TableRow {
+                    name: &update.table,
+                    columns: &columns,
+                    values: &values,
+                    collations: &collations,
+                    affinities: &affinities,
+                    rowid: Some(rowid),
+                    hidden: &[],
+                    merged: Vec::new(),
+                }];
+                let context = RowContext { tables: &scope };
+                eval::is_truthy(&eval::eval(filter, &context)?)
+            }
+            None => true,
+        };
+        if matches {
+            doomed.push(rowid);
+        }
+    }
+
+    for rowid in doomed {
         // Re-read: an earlier row's trigger may have rewritten or deleted it.
         let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid)? else {
             continue;
@@ -6415,13 +6502,6 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
             merged: Vec::new(),
         }];
         let context = RowContext { tables: &scope };
-        let matches = match &filter {
-            Some(filter) => eval::is_truthy(&eval::eval(filter, &context)?),
-            None => true,
-        };
-        if !matches {
-            continue;
-        }
 
         let mut new_values = values.clone();
         let mut new_rowid = rowid;
@@ -6453,13 +6533,15 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
             values.clone(),
             Some(rowid),
             collations.clone(),
-        );
+        )
+        .with_alias_index(alias_index);
         let new_image = RowImage::collated(
             columns.clone(),
             resolved.clone(),
             Some(new_rowid),
             collations.clone(),
-        );
+        )
+        .with_alias_index(alias_index);
 
         if before
             && matches!(
@@ -6496,7 +6578,8 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
             resolved.clone(),
             Some(new_rowid),
             collations.clone(),
-        );
+        )
+        .with_alias_index(alias_index);
 
         // SQLite checks constraints after BEFORE triggers, so RAISE(IGNORE)
         // can suppress a violation.
@@ -6526,7 +6609,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
                 ConflictAction::Ignore => continue,
                 ConflictAction::Replace => {
                     let fire = pager.recursive_triggers();
-                    replace_delete_row(
+                    if !replace_delete_row(
                         pager,
                         &update.table,
                         root,
@@ -6536,7 +6619,15 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
                         &conflict_values,
                         alias_index,
                         fire,
-                    )?;
+                    )? {
+                        let message = ConflictSource::Rowid.message(
+                            &update.table,
+                            &def,
+                            &indexes,
+                            alias_index,
+                        );
+                        return Err(Error::Constraint(message));
+                    }
                 }
                 other => {
                     let message =
@@ -6576,7 +6667,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
                 }
                 ConflictAction::Replace => {
                     let fire = pager.recursive_triggers();
-                    replace_delete_row(
+                    if !replace_delete_row(
                         pager,
                         &update.table,
                         root,
@@ -6586,7 +6677,16 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
                         &conflict_values,
                         alias_index,
                         fire,
-                    )?;
+                    )? {
+                        insert_index_entries(pager, &indexes, &current, Some(rowid))?;
+                        let message = ConflictSource::Index(position).message(
+                            &update.table,
+                            &def,
+                            &indexes,
+                            alias_index,
+                        );
+                        return Err(Error::Constraint(message));
+                    }
                 }
                 other => {
                     // FAIL keeps this row unchanged, so restore the index
@@ -6642,6 +6742,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_update_without_rowid(
     pager: &mut Pager,
     update: &Update,
@@ -6665,40 +6766,67 @@ fn execute_update_without_rowid(
     let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &update.table, TriggerTiming::After, &event)?;
 
-    let mut final_rows = Vec::with_capacity(rows.len());
-    let mut changed = Vec::new();
+    let key_info = without_rowid_key_info(def)?;
+    let pk_columns = without_rowid_pk_columns(def);
+
+    // WHERE is evaluated once against the snapshot; the primary keys it
+    // selects are then processed against the live tree one at a time.
+    let mut doomed = Vec::new();
     for values in rows {
-        let scope = [TableRow {
-            name: &update.table,
-            columns: &columns,
-            values: &values,
-            collations: &collations,
-            affinities: &affinities,
-            rowid: None,
-            hidden: &[],
-            merged: Vec::new(),
-        }];
-        let context = RowContext { tables: &scope };
         let matches = match &filter {
-            Some(filter) => eval::is_truthy(&eval::eval(filter, &context)?),
+            Some(filter) => {
+                let scope = [TableRow {
+                    name: &update.table,
+                    columns: &columns,
+                    values: &values,
+                    collations: &collations,
+                    affinities: &affinities,
+                    rowid: None,
+                    hidden: &[],
+                    merged: Vec::new(),
+                }];
+                let context = RowContext { tables: &scope };
+                eval::is_truthy(&eval::eval(filter, &context)?)
+            }
             None => true,
         };
-        if !matches {
-            final_rows.push(values);
-            continue;
+        if matches {
+            doomed.push(values);
         }
+    }
 
-        let mut new_values = values.clone();
-        for (column, expr) in &update.assignments {
-            let index = def
-                .columns
-                .iter()
-                .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
-                .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
-            new_values[index] = eval::eval(expr, &context)?.apply_affinity(affinities[index]);
+    for snapshot in doomed {
+        // A trigger on an earlier row may have deleted this one or changed
+        // its key; re-read it from the live tree.
+        let Some(current) = without_rowid_lookup(pager, root, def, &snapshot)? else {
+            continue;
+        };
+        let mut new_values = current.clone();
+        let mut assigned_indices = Vec::new();
+        {
+            let scope = [TableRow {
+                name: &update.table,
+                columns: &columns,
+                values: &current,
+                collations: &collations,
+                affinities: &affinities,
+                rowid: None,
+                hidden: &[],
+                merged: Vec::new(),
+            }];
+            let context = RowContext { tables: &scope };
+            for (column, expr) in &update.assignments {
+                let index = def
+                    .columns
+                    .iter()
+                    .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+                    .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
+                new_values[index] = eval::eval(expr, &context)?.apply_affinity(affinities[index]);
+                assigned_indices.push(index);
+            }
         }
         let old_image =
-            RowImage::collated(columns.clone(), values.clone(), None, collations.clone());
+            RowImage::collated(columns.clone(), current.clone(), None, collations.clone());
         let new_image = RowImage::collated(
             columns.clone(),
             new_values.clone(),
@@ -6718,19 +6846,60 @@ fn execute_update_without_rowid(
                 TriggerOutcome::Ignore
             )
         {
-            final_rows.push(values);
             continue;
+        }
+        // A BEFORE trigger may have rewritten the row: refresh the columns
+        // this statement did not assign.
+        let Some(after_before) = without_rowid_lookup(pager, root, def, &current)? else {
+            continue;
+        };
+        for (index, value) in after_before.iter().enumerate() {
+            if !assigned_indices.contains(&index) {
+                new_values[index] = value.clone();
+            }
         }
         check_constraints(&update.table, def, &new_values, None)?;
 
-        changed.push((old_image, new_image));
-        final_rows.push(new_values);
-    }
+        let old_key: Vec<Value> = pk_columns
+            .iter()
+            .map(|&column| after_before[column].clone())
+            .collect();
+        let new_key: Vec<Value> = pk_columns
+            .iter()
+            .map(|&column| new_values[column].clone())
+            .collect();
+        if key_info.compare_prefix(&old_key, &new_key) != Ordering::Equal {
+            check_without_rowid_pk(pager, root, def, &new_values, &update.table)?;
+        }
+        for index in indexes.iter().rev().filter(|index| index.unique) {
+            let Some(key) = index_key(&new_values, &index.column_indices) else {
+                continue;
+            };
+            if !index_key_exists(pager, index, &key)? {
+                continue;
+            }
+            // The old row is still indexed; it is not a conflict.
+            let previous: Vec<Value> = index
+                .column_indices
+                .iter()
+                .map(|&column| after_before[column].clone())
+                .collect();
+            if index.key_info.compare_prefix(&key, &previous) != Ordering::Equal {
+                let columns: Vec<String> = index
+                    .column_indices
+                    .iter()
+                    .map(|&column| def.columns[column].name.clone())
+                    .collect();
+                return Err(unique_constraint_error(&update.table, &columns));
+            }
+        }
 
-    rebuild_without_rowid(pager, root, def, &indexes, &update.table, &final_rows)?;
+        delete_without_rowid_row(pager, root, def, &indexes, &after_before)?;
+        insert_without_rowid_row(pager, root, def, &indexes, &new_values)?;
 
-    if after {
-        for (old_image, new_image) in changed {
+        if after {
+            let new_image =
+                RowImage::collated(columns.clone(), new_values, None, collations.clone());
             trigger::fire(
                 pager,
                 &update.table,
@@ -7480,6 +7649,9 @@ fn matching_upsert<'a>(
 }
 
 /// Deletes one row, firing DELETE triggers when `fire` is set.
+///
+/// Returns `false` when a BEFORE DELETE trigger raised `IGNORE`: the row is
+/// then left alone and the caller reports the original UNIQUE error.
 #[allow(clippy::too_many_arguments)]
 fn replace_delete_row(
     pager: &mut Pager,
@@ -7491,20 +7663,26 @@ fn replace_delete_row(
     values: &[Value],
     alias_index: Option<usize>,
     fire: bool,
-) -> Result<()> {
+) -> Result<bool> {
     // Rows read straight from the table store the rowid alias as NULL.
     let resolved = image_values(values, alias_index, rowid);
-    let old_image = RowImage::new(columns.to_vec(), resolved.clone(), Some(rowid));
+    let old_image = RowImage::new(columns.to_vec(), resolved.clone(), Some(rowid))
+        .with_alias_index(alias_index);
     let event = TriggerEvent::Delete;
-    if fire {
-        trigger::fire(
-            pager,
-            table,
-            TriggerTiming::Before,
-            &event,
-            Some(&old_image),
-            None,
-        )?;
+    if fire
+        && matches!(
+            trigger::fire(
+                pager,
+                table,
+                TriggerTiming::Before,
+                &event,
+                Some(&old_image),
+                None,
+            )?,
+            TriggerOutcome::Ignore
+        )
+    {
+        return Ok(false);
     }
     delete_index_entries(pager, indexes, &resolved, Some(rowid))?;
     BtreeWriter::table(pager, root).delete_row(rowid)?;
@@ -7518,7 +7696,7 @@ fn replace_delete_row(
             None,
         )?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Runs the `DO UPDATE` arm of an UPSERT. Returns the `RETURNING` row, if the
@@ -7605,13 +7783,15 @@ fn upsert_update(
         existing_resolved.clone(),
         Some(existing_rowid),
         collations.clone(),
-    );
+    )
+    .with_alias_index(alias_index);
     let new_image = RowImage::collated(
         columns.clone(),
         resolved.clone(),
         Some(new_rowid),
         collations.clone(),
-    );
+    )
+    .with_alias_index(alias_index);
     let assigned: Vec<String> = assignments
         .iter()
         .map(|(column, _)| column.clone())
@@ -7808,7 +7988,8 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
                 image_values(&values, alias_index, provisional),
                 Some(provisional),
                 collations.clone(),
-            );
+            )
+            .with_alias_index(alias_index);
             if matches!(
                 trigger::fire(
                     pager,
@@ -7906,7 +8087,7 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
                 ConflictAction::Ignore => break,
                 ConflictAction::Replace => {
                     let fire = pager.recursive_triggers();
-                    replace_delete_row(
+                    if !replace_delete_row(
                         pager,
                         &table_name,
                         root,
@@ -7916,7 +8097,10 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
                         &conflict_values,
                         alias_index,
                         fire,
-                    )?;
+                    )? {
+                        let message = source.message(&table_name, &def, &indexes, alias_index);
+                        return Err(Error::Constraint(message));
+                    }
                     // Another constraint may now be free; re-check from the
                     // start so the delete order stays rowid then newest index.
                 }
@@ -7944,7 +8128,8 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
             }
             if after {
                 let new_image =
-                    RowImage::collated(columns.clone(), resolved, Some(rowid), collations.clone());
+                    RowImage::collated(columns.clone(), resolved, Some(rowid), collations.clone())
+                        .with_alias_index(alias_index);
                 trigger::fire(
                     pager,
                     &table_name,

@@ -48,7 +48,8 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
         Expr::Unary { op, expr } => {
             let value = eval(expr, context)?;
             match op {
-                UnaryOp::Plus => numeric(&value).map_or(Value::Null, Num::into_value),
+                // SQLite's unary `+` is a no-op: it keeps the value's type.
+                UnaryOp::Plus => value,
                 UnaryOp::Minus => negate(&value),
                 UnaryOp::Not => logical_not(&value),
             }
@@ -441,25 +442,32 @@ fn subquery_collation(expr: &Expr) -> Option<Collation> {
     }
 }
 
-/// A column's declared collation.
+/// A column's declared collation, looking through parentheses, unary `+` and
+/// `CAST` the way [`explicit_collation`] does.
 fn declared_collation(expr: &Expr, context: &RowContext<'_>) -> Option<Collation> {
-    if let Expr::TriggerValue { collation, .. } = expr {
-        return collation.as_deref().and_then(Collation::from_name);
+    match expr {
+        Expr::TriggerValue { collation, .. } => collation.as_deref().and_then(Collation::from_name),
+        Expr::Parenthesized(inner) => declared_collation(inner, context),
+        Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+        }
+        | Expr::Cast { expr, .. } => declared_collation(expr, context),
+        Expr::Column { table, name } => {
+            if let Some(qualifier) = table {
+                return context
+                    .tables
+                    .iter()
+                    .find(|source| source.name.eq_ignore_ascii_case(qualifier))
+                    .and_then(|source| column_collation_of(source, name));
+            }
+            context
+                .tables
+                .iter()
+                .find_map(|source| visible_column_collation_of(source, name))
+        }
+        _ => None,
     }
-    let Expr::Column { table, name } = expr else {
-        return None;
-    };
-    if let Some(qualifier) = table {
-        return context
-            .tables
-            .iter()
-            .find(|source| source.name.eq_ignore_ascii_case(qualifier))
-            .and_then(|source| column_collation_of(source, name));
-    }
-    context
-        .tables
-        .iter()
-        .find_map(|source| visible_column_collation_of(source, name))
 }
 
 fn visible_column_collation_of(source: &TableRow<'_>, name: &str) -> Option<Collation> {
@@ -513,7 +521,8 @@ pub(crate) fn expression_affinity(expr: &Expr, context: &RowContext<'_>) -> Opti
                 })
             }
         }
-        Expr::Literal(Literal::SubqueryValue { affinity, .. }) => affinity
+        Expr::Literal(Literal::SubqueryValue { affinity, .. })
+        | Expr::TriggerValue { affinity, .. } => affinity
             .as_deref()
             .map(|name| Affinity::of_type(Some(name))),
         Expr::Parenthesized(inner) => expression_affinity(inner, context),
@@ -682,13 +691,6 @@ pub enum Num {
     Real(f64),
 }
 impl Num {
-    fn into_value(self) -> Value {
-        match self {
-            Self::Int(value) => Value::Integer(value),
-            Self::Real(value) => Value::Real(value),
-        }
-    }
-
     /// The value as a float.
     #[must_use]
     pub fn to_f64(&self) -> f64 {

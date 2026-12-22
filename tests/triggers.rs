@@ -755,3 +755,161 @@ fn fail_inside_a_transaction_keeps_changes() {
     assert_eq!(during.trim_end(), reference.trim_end());
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn update_evaluates_where_once_before_triggers() {
+    // WHERE picks the rowid list up front. A trigger making a later row stop
+    // matching must not skip it, and one making it match must not add it.
+    assert_script(
+        "update_where_once",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);\
+         CREATE TRIGGER tr AFTER UPDATE ON t WHEN NEW.id = 1 BEGIN \
+             UPDATE t SET b = 5 WHERE id = 2;\
+             UPDATE t SET b = 0 WHERE id = 3;\
+         END;\
+         INSERT INTO t VALUES(1, 1, 0), (2, 2, 0), (3, 3, 9);\
+         UPDATE t SET a = a + 10 WHERE b = 0;\
+         SELECT id, a, b FROM t ORDER BY id;",
+    );
+}
+
+#[test]
+fn delete_evaluates_where_once_before_triggers() {
+    // Same as the UPDATE case: the doomed rowid list is fixed before any
+    // trigger runs.
+    assert_script(
+        "delete_where_once",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, b);\
+         CREATE TRIGGER tr AFTER DELETE ON t WHEN OLD.id = 1 BEGIN \
+             UPDATE t SET b = 0 WHERE id = 3;\
+             UPDATE t SET b = 9 WHERE id = 2;\
+         END;\
+         INSERT INTO t VALUES(1, 0), (2, 0), (3, 9);\
+         DELETE FROM t WHERE b = 0;\
+         SELECT id, b FROM t ORDER BY id;",
+    );
+}
+
+#[test]
+fn delete_after_and_returning_use_the_pre_before_image() {
+    // OLD is loaded before the BEFORE trigger and never reloaded, even when
+    // that trigger rewrites the row that is about to be deleted.
+    assert_script(
+        "delete_old_before",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER bd BEFORE DELETE ON t WHEN OLD.id = 1 BEGIN \
+             UPDATE t SET a = 99 WHERE id = 1;\
+         END;\
+         CREATE TRIGGER ad AFTER DELETE ON t BEGIN INSERT INTO log VALUES(OLD.a); END;\
+         INSERT INTO t VALUES(1, 'x', 'y'), (2, 'p', 'q');\
+         DELETE FROM t WHERE id = 1 RETURNING a;\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn without_rowid_update_processes_live_rows() {
+    // A trigger on the first row changes a later one; the outer UPDATE must
+    // see the live value instead of rebuilding from its snapshot.
+    assert_script(
+        "without_rowid_update_live",
+        "CREATE TABLE t(id TEXT PRIMARY KEY, a) WITHOUT ROWID;\
+         CREATE TRIGGER tr AFTER UPDATE ON t WHEN NEW.id = 'a' BEGIN \
+             UPDATE t SET a = 99 WHERE id = 'b';\
+         END;\
+         INSERT INTO t VALUES('a', 1), ('b', 2);\
+         UPDATE t SET a = a + 1;\
+         SELECT id, a FROM t ORDER BY id;",
+    );
+}
+
+#[test]
+fn without_rowid_delete_processes_live_rows() {
+    // The AFTER DELETE trigger inserts a row of its own; it must survive
+    // instead of being discarded by a rebuild from the snapshot.
+    assert_script(
+        "without_rowid_delete_live",
+        "CREATE TABLE t(id TEXT PRIMARY KEY, a) WITHOUT ROWID;\
+         CREATE TRIGGER tr AFTER DELETE ON t WHEN OLD.id = 'a' BEGIN \
+             INSERT INTO t VALUES('c', 3);\
+         END;\
+         INSERT INTO t VALUES('a', 1), ('b', 2);\
+         DELETE FROM t WHERE id = 'a';\
+         SELECT id, a FROM t ORDER BY id;",
+    );
+}
+
+#[test]
+fn without_rowid_update_does_not_resurrect_a_deleted_row() {
+    assert_script(
+        "without_rowid_update_resurrect",
+        "CREATE TABLE t(id TEXT PRIMARY KEY, a) WITHOUT ROWID;\
+         CREATE TRIGGER tr AFTER UPDATE ON t WHEN NEW.id = 'a' BEGIN \
+             DELETE FROM t WHERE id = 'b';\
+         END;\
+         INSERT INTO t VALUES('a', 1), ('b', 2);\
+         UPDATE t SET a = a + 1;\
+         SELECT id, a FROM t ORDER BY id;",
+    );
+}
+
+#[test]
+fn new_carries_collation_through_parentheses_plus_and_cast() {
+    assert_script(
+        "new_collation_wrappers",
+        "CREATE TABLE t(a TEXT COLLATE NOCASE);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER t1 AFTER INSERT ON t WHEN (NEW.a) = 'ABC' BEGIN INSERT INTO log VALUES('paren'); END;\
+         CREATE TRIGGER t2 AFTER INSERT ON t WHEN +NEW.a = 'ABC' BEGIN INSERT INTO log VALUES('plus'); END;\
+         CREATE TRIGGER t3 AFTER INSERT ON t WHEN CAST(NEW.a AS TEXT) = 'ABC' BEGIN INSERT INTO log VALUES('cast'); END;\
+         INSERT INTO t VALUES('abc');\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn new_rowid_and_integer_primary_key_keep_integer_affinity() {
+    assert_script(
+        "new_rowid_affinity",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER tr1 AFTER INSERT ON t WHEN NEW.rowid = '1' BEGIN INSERT INTO log VALUES('rowid'); END;\
+         CREATE TRIGGER tr2 AFTER INSERT ON t WHEN NEW.id = '1' BEGIN INSERT INTO log VALUES('id'); END;\
+         INSERT INTO t VALUES(1, 'x');\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn replace_delete_trigger_ignore_aborts_the_insert() {
+    // With recursive triggers on, the REPLACE conflict resolution runs the
+    // DELETE triggers. RAISE(IGNORE) there must abort with the original
+    // UNIQUE error instead of deleting the conflicting row.
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("replace_ignore");
+    let setup = "PRAGMA recursive_triggers = on;\
+                CREATE TABLE t(a UNIQUE);\
+                CREATE TRIGGER bd BEFORE DELETE ON t BEGIN SELECT RAISE(IGNORE); END;\
+                INSERT INTO t VALUES(1);";
+
+    let mut pager = Pager::open_or_create(dir.join("ours.db")).unwrap();
+    executor::execute_all(&mut pager, setup).unwrap();
+    let err = executor::execute_all(&mut pager, "INSERT OR REPLACE INTO t VALUES(1);").unwrap_err();
+    assert!(
+        err.to_string().contains("UNIQUE constraint failed: t.a"),
+        "unexpected error: {err}"
+    );
+    let actual = render(&executor::execute_all(&mut pager, "SELECT * FROM t").unwrap());
+    drop(pager);
+
+    let reference = sqlite3_stdin(
+        &dir.join("ref.db"),
+        &format!("{setup}\nINSERT OR REPLACE INTO t VALUES(1);\nSELECT * FROM t;"),
+    );
+    assert_eq!(actual.trim_end(), reference.trim_end());
+    let _ = fs::remove_dir_all(dir);
+}
