@@ -324,6 +324,37 @@ fn deleting_from_an_indexed_table_keeps_the_index_intact() {
 }
 
 #[test]
+fn update_or_fail_keeps_the_index_consistent() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("update_or_fail");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "CREATE TABLE t(c0 TEXT PRIMARY KEY);\
+         CREATE INDEX i ON t(c0);\
+         INSERT INTO t VALUES ('25'), ('2xx');",
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        // The second row conflicts with the first after the update.
+        assert!(executor::execute(&mut pager, "UPDATE OR FAIL t SET c0 = 25").is_err());
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    // The failed row must keep its index entry.
+    assert_eq!(
+        sqlite3(&db, "SELECT rowid FROM t WHERE c0 = '2xx';").trim(),
+        "2"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
 fn create_index_is_visible_to_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
