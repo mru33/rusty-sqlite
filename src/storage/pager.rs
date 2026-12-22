@@ -533,6 +533,12 @@ impl Pager {
         self.write_header_u32(68, value)
     }
 
+    /// Sets `PRAGMA schema_version`.
+    pub fn set_schema_version(&mut self, value: u32) -> Result<()> {
+        self.header.schema_cookie = value;
+        self.write_header_u32(40, value)
+    }
+
     /// Sets the schema format number. Format 4 enables descending indexes
     /// and other modern schema features.
     pub fn set_schema_format(&mut self, value: u32) -> Result<()> {

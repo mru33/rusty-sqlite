@@ -65,7 +65,7 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             pragma,
             "schema_version",
             |pager| pager.header().schema_cookie,
-            None,
+            Some(Pager::set_schema_version),
         ),
         "page_size" => integer_pragma(
             pager,
@@ -123,7 +123,9 @@ fn integer_pragma(
             vec![vec![Value::Integer(i64::from(read(pager) as i32))]],
         )),
         (Some(value), Some(write)) => {
-            write(pager, u32::try_from(value.integer()?).unwrap_or(0))?;
+            // SQLite stores two's complement within i32 range, else 0.
+            let raw = i32::try_from(value.integer()?).map_or(0, |value| value as u32);
+            write(pager, raw)?;
             Ok(empty())
         }
         (Some(_), None) => Ok(empty()),
@@ -199,7 +201,7 @@ fn foreign_keys(pragma: &Pragma) -> Result<QueryResult> {
 
 fn database_list(pager: &Pager) -> QueryResult {
     let path = pager.path().map_or_else(String::new, |path| {
-        std::fs::canonicalize(path).map_or_else(
+        std::path::absolute(path).map_or_else(
             |_| path.display().to_string(),
             |path| path.display().to_string(),
         )
@@ -250,6 +252,7 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
     let name = argument.text();
 
     if name.eq_ignore_ascii_case("sqlite_schema") || name.eq_ignore_ascii_case("sqlite_master") {
+        let column_types = ["TEXT", "TEXT", "TEXT", "INT", "TEXT"];
         let rows = ["type", "name", "tbl_name", "rootpage", "sql"]
             .iter()
             .enumerate()
@@ -257,7 +260,7 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
                 let mut row = vec![
                     Value::Integer(index as i64),
                     Value::Text((*column).to_owned()),
-                    Value::Text("TEXT".to_owned()),
+                    Value::Text(column_types[index].to_owned()),
                     Value::Integer(0),
                     Value::Null,
                     Value::Integer(0),
@@ -301,11 +304,13 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
 
     let mut rows = Vec::with_capacity(def.columns.len());
     for (index, column) in def.columns.iter().enumerate() {
+        // WITHOUT ROWID primary key columns are implicitly NOT NULL.
+        let not_null = def.not_null.contains(&index) || (def.without_rowid && pk[index] > 0);
         let mut row = vec![
             Value::Integer(index as i64),
             Value::Text(column.name.clone()),
             Value::Text(column.type_name.clone().unwrap_or_default()),
-            Value::Integer(i64::from(def.not_null.contains(&index))),
+            Value::Integer(i64::from(not_null)),
             def.defaults
                 .iter()
                 .find(|(column, _)| *column == index)
@@ -407,33 +412,37 @@ fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
         .transpose()?;
 
     let keys: Vec<IndexKey> = if let Some(sql) = entry.sql.as_deref() {
-        parser::parse_index_def(sql)?
-            .columns
-            .iter()
-            .map(|name| {
-                let column = def.as_ref().and_then(|def| {
-                    def.columns
-                        .iter()
-                        .position(|candidate| candidate.name.eq_ignore_ascii_case(name))
-                });
-                let collation = def
-                    .as_ref()
-                    .zip(column)
-                    .and_then(|(def, index)| {
+        match parser::parse_index_def(sql) {
+            Ok(create) => create
+                .columns
+                .iter()
+                .map(|name| {
+                    let column = def.as_ref().and_then(|def| {
                         def.columns
-                            .get(index)?
-                            .collation
-                            .as_deref()
-                            .and_then(Collation::from_name)
-                    })
-                    .unwrap_or_default();
-                IndexKey {
-                    column,
-                    collation,
-                    descending: false,
-                }
-            })
-            .collect()
+                            .iter()
+                            .position(|candidate| candidate.name.eq_ignore_ascii_case(name))
+                    });
+                    let collation = def
+                        .as_ref()
+                        .zip(column)
+                        .and_then(|(def, index)| {
+                            def.columns
+                                .get(index)?
+                                .collation
+                                .as_deref()
+                                .and_then(Collation::from_name)
+                        })
+                        .unwrap_or_default();
+                    IndexKey {
+                        column,
+                        collation,
+                        descending: false,
+                    }
+                })
+                .collect(),
+            // Partial, expression or COLLATE indexes are not parsed yet.
+            Err(_) => Vec::new(),
+        }
     } else if let Some(def) = &def {
         let suffix: usize = entry
             .name
