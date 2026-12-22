@@ -362,7 +362,10 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
         .find(|auto| auto.origin == IndexOrigin::PrimaryKey)
     {
         for (position, indexed) in auto.columns.iter().enumerate() {
-            if let Some(slot) = pk.get_mut(indexed.column) {
+            // A repeated primary key column keeps its first position.
+            if let Some(slot) = pk.get_mut(indexed.column)
+                && *slot == 0
+            {
                 *slot = (position + 1) as i64;
             }
         }
