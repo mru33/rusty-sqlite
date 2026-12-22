@@ -1271,6 +1271,9 @@ impl<'a> Parser<'a> {
                         _ => return self.syntax(format!("unknown RAISE action: {word}")),
                     };
                     let message = if self.eat_punct(Punct::Comma) {
+                        if action == RaiseAction::Ignore {
+                            return self.syntax("near \",\": syntax error");
+                        }
                         Some(Box::new(self.parse_expr()?))
                     } else {
                         None
@@ -1312,6 +1315,15 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Column {
                         table: Some(name),
                         name: column,
+                    })
+                } else if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "current_date" | "current_time" | "current_timestamp"
+                ) {
+                    Ok(Expr::Function {
+                        name: name.to_ascii_lowercase(),
+                        args: Vec::new(),
+                        distinct: false,
                     })
                 } else {
                     Ok(Expr::Column { table: None, name })
