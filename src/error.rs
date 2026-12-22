@@ -28,6 +28,8 @@ pub enum Error {
     Constraint(String),
     /// A SQL function does not exist.
     Function(String),
+    /// A collation does not exist.
+    Collation(String),
 }
 
 impl fmt::Display for Error {
@@ -44,6 +46,7 @@ impl fmt::Display for Error {
             Self::AmbiguousColumn(name) => write!(f, "ambiguous column name: {name}"),
             Self::Constraint(message) => write!(f, "constraint failed: {message}"),
             Self::Function(name) => write!(f, "no such function: {name}"),
+            Self::Collation(name) => write!(f, "no such collation sequence: {name}"),
         }
     }
 }

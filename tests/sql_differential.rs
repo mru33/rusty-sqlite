@@ -69,7 +69,9 @@ fn setup_select() -> PathBuf {
              (3, NULL, NULL, 'tail'),\
              (4, 'Hello', 3.75, '');\
          CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT);\
-         INSERT INTO u(v) VALUES ('a'), ('b'), ('c');",
+         INSERT INTO u(v) VALUES ('a'), ('b'), ('c');\
+         CREATE TABLE words(x TEXT COLLATE NOCASE);\
+         INSERT INTO words VALUES ('a'), ('A'), ('b'), ('B'), ('ä'), ('Ä'), ('a '), ('ab');",
     );
     db
 }
@@ -150,6 +152,46 @@ const QUERIES: &[&str] = &[
     "SELECT a FROM t EXCEPT SELECT id FROM u ORDER BY 1",
     "SELECT b FROM t UNION SELECT v FROM u ORDER BY 1",
     "SELECT a FROM t UNION SELECT id FROM u ORDER BY 1 DESC LIMIT 3",
+    "SELECT a FROM t WHERE a IN (SELECT id FROM u) ORDER BY a",
+    "SELECT a FROM t WHERE a NOT IN (SELECT id FROM u) ORDER BY a",
+    "SELECT a FROM t WHERE a IN (SELECT id FROM u WHERE id > 1) ORDER BY a",
+    "SELECT a FROM t WHERE a NOT IN (SELECT id FROM u WHERE id > 1) ORDER BY a",
+    "SELECT a, (SELECT max(id) FROM u) AS m FROM t ORDER BY a",
+    "SELECT (SELECT count(*) FROM u) AS c",
+    "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u) ORDER BY a",
+    "SELECT a FROM t WHERE (SELECT count(*) FROM u) > 2 ORDER BY a",
+    "SELECT (SELECT v FROM u WHERE id = 1) AS x",
+    "SELECT 'abc' = 'ABC'",
+    "SELECT 'abc' = 'ABC' COLLATE NOCASE",
+    "SELECT 'abc' = 'ABC ' COLLATE NOCASE",
+    "SELECT 'a' = 'A' COLLATE NOCASE COLLATE BINARY",
+    "SELECT 'a' = 'A' COLLATE BINARY COLLATE NOCASE",
+    "SELECT 'Ä' = 'ä' COLLATE NOCASE",
+    "SELECT 'abc' = 'abc ' COLLATE RTRIM",
+    "SELECT '' = '   ' COLLATE RTRIM",
+    "SELECT 'a' = 'a\t' COLLATE RTRIM",
+    "SELECT 'abc' < 'abd'",
+    "SELECT 'Z' < 'a'",
+    "SELECT 'a' < 'ä'",
+    "SELECT 'a' < 'B' COLLATE NOCASE",
+    "SELECT 'a' < 'B' COLLATE RTRIM",
+    "SELECT 1 = '1' COLLATE NOCASE",
+    "SELECT 2 < '1' COLLATE NOCASE",
+    "SELECT 'a' = x'61' COLLATE NOCASE",
+    "SELECT x'41' = x'61' COLLATE NOCASE",
+    "SELECT NULL = NULL COLLATE NOCASE",
+    "SELECT NULL IS NULL COLLATE NOCASE",
+    "SELECT 'B' BETWEEN 'a' AND 'c'",
+    "SELECT 'B' COLLATE NOCASE BETWEEN 'a' AND 'c'",
+    "SELECT 'A' IN ('a', 'b')",
+    "SELECT 'A' COLLATE NOCASE IN ('a', 'b')",
+    "SELECT 'A' IN ('a' COLLATE NOCASE)",
+    "SELECT x FROM words ORDER BY x, x COLLATE BINARY",
+    "SELECT x FROM words ORDER BY x COLLATE BINARY, x",
+    "SELECT x FROM words ORDER BY x COLLATE RTRIM, x",
+    "SELECT count(*) FROM words WHERE x = 'A'",
+    "SELECT count(*) FROM words WHERE x = 'A' COLLATE BINARY",
+    "SELECT count(*) FROM words WHERE x = 'a ' COLLATE RTRIM",
 ];
 
 #[test]

@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use crate::{
     error::{Error, Result},
     sql::ast::{BinaryOp, Expr, Literal, UnaryOp},
-    storage::record::Value,
+    storage::record::{Collation, Value},
 };
 
 /// One table's slice of the current row.
@@ -19,6 +19,8 @@ pub struct TableRow<'a> {
     pub columns: &'a [String],
     /// Column values, parallel to `columns`.
     pub values: &'a [Value],
+    /// Column collations, parallel to `columns`.
+    pub collations: &'a [Collation],
     /// Rowid of the row in this table.
     pub rowid: i64,
 }
@@ -62,12 +64,13 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
                 or3(&left, &right)
             }
             BinaryOp::Is | BinaryOp::IsNot => {
-                let left = eval(left, context)?;
-                let right = eval(right, context)?;
-                let equal = match (&left, &right) {
+                let left_value = eval(left, context)?;
+                let right_value = eval(right, context)?;
+                let collation = comparison_collation(left, right, context);
+                let equal = match (&left_value, &right_value) {
                     (Value::Null, Value::Null) => true,
                     (Value::Null, _) | (_, Value::Null) => false,
-                    _ => left.compare(&right) == Some(Ordering::Equal),
+                    _ => left_value.compare_with(&right_value, collation) == Some(Ordering::Equal),
                 };
                 let equal = if *op == BinaryOp::Is { equal } else { !equal };
                 Value::Integer(i64::from(equal))
@@ -81,9 +84,10 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
                 like(&left, &right)
             }
             _ => {
-                let left = eval(left, context)?;
-                let right = eval(right, context)?;
-                apply_binary(*op, &left, &right)
+                let left_value = eval(left, context)?;
+                let right_value = eval(right, context)?;
+                let collation = comparison_collation(left, right, context);
+                apply_binary(*op, &left_value, &right_value, collation)
             }
         },
         Expr::Between {
@@ -93,16 +97,27 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
             not,
         } => {
             let value = eval(expr, context)?;
-            let low = eval(low, context)?;
-            let high = eval(high, context)?;
+            let low_value = eval(low, context)?;
+            let high_value = eval(high, context)?;
             let result = and3(
-                &apply_binary(BinaryOp::GtEq, &value, &low),
-                &apply_binary(BinaryOp::LtEq, &value, &high),
+                &apply_binary(
+                    BinaryOp::GtEq,
+                    &value,
+                    &low_value,
+                    comparison_collation(expr, low, context),
+                ),
+                &apply_binary(
+                    BinaryOp::LtEq,
+                    &value,
+                    &high_value,
+                    comparison_collation(expr, high, context),
+                ),
             );
             if *not { logical_not(&result) } else { result }
         }
         Expr::InList { expr, list, not } => {
             let value = eval(expr, context)?;
+            let collation = lhs_collation(expr, context);
             let mut saw_null = value.is_null();
             let mut found = false;
             if !value.is_null() {
@@ -112,7 +127,7 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
                         saw_null = true;
                         continue;
                     }
-                    if value.compare(&item) == Some(Ordering::Equal) {
+                    if value.compare_with(&item, collation) == Some(Ordering::Equal) {
                         found = true;
                         break;
                     }
@@ -133,6 +148,15 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
                 .map(|arg| eval(arg, context))
                 .collect::<Result<Vec<_>>>()?;
             scalar_function(name, &values)?
+        }
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+            return Err(Error::Unsupported("correlated subqueries"));
+        }
+        Expr::Collate { expr, collation } => {
+            if Collation::from_name(collation).is_none() {
+                return Err(Error::Collation(collation.clone()));
+            }
+            eval(expr, context)?
         }
     })
 }
@@ -197,11 +221,19 @@ fn resolve_column(table: Option<&str>, name: &str, context: &RowContext<'_>) -> 
 }
 
 fn column_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
+    column_index(source, name).map(|index| source.values.get(index).cloned().unwrap_or(Value::Null))
+}
+
+fn column_index(source: &TableRow<'_>, name: &str) -> Option<usize> {
     source
         .columns
         .iter()
         .position(|column| column.eq_ignore_ascii_case(name))
-        .map(|index| source.values.get(index).cloned().unwrap_or(Value::Null))
+}
+
+fn column_collation_of(source: &TableRow<'_>, name: &str) -> Option<Collation> {
+    let index = column_index(source, name)?;
+    source.collations.get(index).copied()
 }
 
 fn rowid_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
@@ -214,7 +246,7 @@ fn is_rowid_name(name: &str) -> bool {
         .any(|alias| name.eq_ignore_ascii_case(alias))
 }
 
-fn apply_binary(op: BinaryOp, left: &Value, right: &Value) -> Value {
+fn apply_binary(op: BinaryOp, left: &Value, right: &Value, collation: Collation) -> Value {
     match op {
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
             arithmetic(op, left, right)
@@ -223,12 +255,24 @@ fn apply_binary(op: BinaryOp, left: &Value, right: &Value) -> Value {
             (Some(left), Some(right)) => Value::Text(left + &right),
             _ => Value::Null,
         },
-        BinaryOp::Eq => comparison(left, right, |ordering| ordering == Ordering::Equal),
-        BinaryOp::NotEq => comparison(left, right, |ordering| ordering != Ordering::Equal),
-        BinaryOp::Lt => comparison(left, right, |ordering| ordering == Ordering::Less),
-        BinaryOp::LtEq => comparison(left, right, |ordering| ordering != Ordering::Greater),
-        BinaryOp::Gt => comparison(left, right, |ordering| ordering == Ordering::Greater),
-        BinaryOp::GtEq => comparison(left, right, |ordering| ordering != Ordering::Less),
+        BinaryOp::Eq => comparison(left, right, collation, |ordering| {
+            ordering == Ordering::Equal
+        }),
+        BinaryOp::NotEq => comparison(left, right, collation, |ordering| {
+            ordering != Ordering::Equal
+        }),
+        BinaryOp::Lt => comparison(left, right, collation, |ordering| {
+            ordering == Ordering::Less
+        }),
+        BinaryOp::LtEq => comparison(left, right, collation, |ordering| {
+            ordering != Ordering::Greater
+        }),
+        BinaryOp::Gt => comparison(left, right, collation, |ordering| {
+            ordering == Ordering::Greater
+        }),
+        BinaryOp::GtEq => comparison(left, right, collation, |ordering| {
+            ordering != Ordering::Less
+        }),
         BinaryOp::Is
         | BinaryOp::IsNot
         | BinaryOp::And
@@ -238,10 +282,72 @@ fn apply_binary(op: BinaryOp, left: &Value, right: &Value) -> Value {
     }
 }
 
-fn comparison(left: &Value, right: &Value, test: impl FnOnce(Ordering) -> bool) -> Value {
-    left.compare(right).map_or(Value::Null, |ordering| {
-        Value::Integer(i64::from(test(ordering)))
-    })
+fn comparison(
+    left: &Value,
+    right: &Value,
+    collation: Collation,
+    test: impl FnOnce(Ordering) -> bool,
+) -> Value {
+    left.compare_with(right, collation)
+        .map_or(Value::Null, |ordering| {
+            Value::Integer(i64::from(test(ordering)))
+        })
+}
+
+/// A collation written explicitly on an expression.
+fn explicit_collation(expr: &Expr) -> Option<Collation> {
+    match expr {
+        Expr::Collate { collation, .. } => Collation::from_name(collation),
+        Expr::Parenthesized(inner) => explicit_collation(inner),
+        Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+        } => explicit_collation(expr),
+        _ => None,
+    }
+}
+
+/// A column's declared collation.
+fn declared_collation(expr: &Expr, context: &RowContext<'_>) -> Option<Collation> {
+    let Expr::Column { table, name } = expr else {
+        return None;
+    };
+    if let Some(qualifier) = table {
+        return context
+            .tables
+            .iter()
+            .find(|source| source.name.eq_ignore_ascii_case(qualifier))
+            .and_then(|source| column_collation_of(source, name));
+    }
+    context
+        .tables
+        .iter()
+        .find_map(|source| column_collation_of(source, name))
+}
+
+/// Collation for a binary comparison: explicit left, explicit right,
+/// declared left, declared right, then BINARY.
+fn comparison_collation(left: &Expr, right: &Expr, context: &RowContext<'_>) -> Collation {
+    explicit_collation(left)
+        .or_else(|| explicit_collation(right))
+        .or_else(|| declared_collation(left, context))
+        .or_else(|| declared_collation(right, context))
+        .unwrap_or_default()
+}
+
+/// Collation of an ORDER BY / GROUP BY expression.
+#[must_use]
+pub fn sort_collation(expr: &Expr, context: &RowContext<'_>) -> Collation {
+    explicit_collation(expr)
+        .or_else(|| declared_collation(expr, context))
+        .unwrap_or_default()
+}
+
+/// Collation of the left operand, as used by `IN`.
+fn lhs_collation(expr: &Expr, context: &RowContext<'_>) -> Collation {
+    explicit_collation(expr)
+        .or_else(|| declared_collation(expr, context))
+        .unwrap_or_default()
 }
 
 fn truthy(value: &Value) -> bool {

@@ -22,9 +22,9 @@ sqllogictest test.
 | Scalar functions | done: common built-ins | tests/sql_differential.rs |
 | Compound selects | done: UNION, UNION ALL, INTERSECT, EXCEPT | tests/sql_differential.rs |
 | Transactions | done: BEGIN/COMMIT/ROLLBACK | tests/write_path.rs |
-| Savepoints | planned | |
-| Subqueries | planned | |
-| Collations | planned | |
+| Savepoints | done: SAVEPOINT/RELEASE/ROLLBACK TO | tests/write_path.rs |
+| Subqueries | done: uncorrelated scalar, IN, EXISTS | tests/sql_differential.rs |
+| Collations | partial: BINARY/NOCASE/RTRIM in comparisons and ORDER BY | tests/sql_differential.rs | |
 | WAL | planned | |
 
 ## File format
@@ -55,6 +55,9 @@ sqllogictest test.
 - `DROP INDEX` is not implemented; `DROP TABLE` frees its indexes.
 - Subqueries, `COLLATE` (NOCASE/RTRIM), savepoints and WITHOUT ROWID
   tables are not implemented yet.
+- Collations apply to comparisons and ORDER BY, not yet to GROUP BY,
+  DISTINCT, compound set operations or index ordering. Indexes on
+  non-BINARY collations are refused for writes and ignored for reads.
 - The freelist is not reused; pages freed by future DELETE/DROP will need it.
 
 ## CLI

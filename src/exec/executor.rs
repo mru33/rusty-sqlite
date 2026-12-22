@@ -2,13 +2,15 @@
 //! single-table SELECTs, plus INSERT and CREATE TABLE.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropTable, Expr,
-            Insert, JoinKind, Literal, Select, SelectItem, Statement, TableDef, TableRef, Update,
+            BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropIndex, DropTable,
+            Expr, Insert, JoinKind, Literal, Select, SelectItem, Statement, TableDef, TableRef,
+            Update,
         },
         parser,
     },
@@ -19,7 +21,7 @@ use crate::{
         free,
         pager::Pager,
         record,
-        record::Value,
+        record::{Collation, Value},
         schema, table,
     },
 };
@@ -68,6 +70,13 @@ pub fn execute(pager: &mut Pager, sql: &str) -> Result<QueryResult> {
                 rows: Vec::new(),
             })
         }
+        Statement::DropIndex(drop_index) => {
+            execute_drop_index(pager, &drop_index)?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
         Statement::Update(update) => {
             execute_update(pager, &update)?;
             Ok(QueryResult {
@@ -103,8 +112,34 @@ pub fn execute(pager: &mut Pager, sql: &str) -> Result<QueryResult> {
                 rows: Vec::new(),
             })
         }
+        Statement::Savepoint(name) => {
+            pager.savepoint(&name)?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        Statement::Release(name) => {
+            pager.release(&name)?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        Statement::RollbackTo(name) => {
+            pager.rollback_to(&name)?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
     }
 }
+
+/// An ORDER BY key with the collation used to compare it.
+type SortKey = (Value, Collation);
+/// A projected row paired with its ORDER BY keys.
+type KeyedRow = (Vec<SortKey>, Vec<Value>);
 
 struct Source {
     tables: Vec<SourceTable>,
@@ -114,6 +149,7 @@ struct Source {
 struct SourceTable {
     name: String,
     columns: Vec<String>,
+    collations: Vec<Collation>,
 }
 
 struct SourceRow {
@@ -136,6 +172,7 @@ fn row_scope<'a>(tables: &'a [SourceTable], row: &'a SourceRow) -> Vec<TableRow<
             name: &table.name,
             columns: &table.columns,
             values: row.values.get(offset..offset + width).unwrap_or(&[]),
+            collations: &table.collations,
             rowid: row.rowids.get(index).copied().unwrap_or(0),
         });
         offset += width;
@@ -143,7 +180,12 @@ fn row_scope<'a>(tables: &'a [SourceTable], row: &'a SourceRow) -> Vec<TableRow<
     scope
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
+    let mut select = select.clone();
+    resolve_select_subqueries(&mut select, pager)?;
+    let select = &select;
+
     let mut source = load_from(pager, &select.from, select.filter.as_ref())?;
 
     if let Some(filter) = &select.filter {
@@ -172,8 +214,12 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
         .map(|expr| resolve_order_expr(expr, select))
         .collect::<Result<Vec<_>>>()?;
     let columns = output_columns(&source, select)?;
+    let order_collations: Vec<Collation> = order_terms
+        .iter()
+        .map(|(expr, _)| scope_collation(expr, &source.tables))
+        .collect();
 
-    let mut rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    let mut rows: Vec<KeyedRow> = Vec::new();
     if is_aggregate_query(select, &order_terms) {
         for group in group_indices(&source, &group_by)? {
             let group_rows: Vec<&SourceRow> =
@@ -185,7 +231,10 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
             }
             let order_keys = order_terms
                 .iter()
-                .map(|(expr, _)| eval_group(expr, &group_rows, &source))
+                .zip(&order_collations)
+                .map(|((expr, _), collation)| {
+                    Ok((eval_group(expr, &group_rows, &source)?, *collation))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let mut projected = Vec::new();
             for item in &select.items {
@@ -212,7 +261,8 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
             let context = RowContext { tables: &scope };
             let order_keys = order_terms
                 .iter()
-                .map(|(expr, _)| eval::eval(expr, &context))
+                .zip(&order_collations)
+                .map(|((expr, _), collation)| Ok((eval::eval(expr, &context)?, *collation)))
                 .collect::<Result<Vec<_>>>()?;
             let mut projected = Vec::new();
             for item in &select.items {
@@ -225,12 +275,25 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
         }
     }
 
+    let (limit, offset) = row_limits(select)?;
+    if !select.distinct
+        && let Some(limit) = limit
+    {
+        let boundary = limit.saturating_add(offset);
+        if rows.len() > boundary {
+            // Only the first `boundary` rows can survive, so partition in
+            // linear time and sort just those.
+            rows.select_nth_unstable_by(boundary, |(left, _), (right, _)| {
+                compare_order_keys(left, right, &order_terms)
+            });
+            rows.truncate(boundary);
+        }
+    }
     sort_rows_by_keys(&mut rows, &order_terms);
     if select.distinct {
         rows = dedupe(rows);
     }
 
-    let (limit, offset) = row_limits(select)?;
     let rows = rows
         .into_iter()
         .skip(offset)
@@ -238,6 +301,129 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
         .map(|(_, row)| row)
         .collect();
     Ok(QueryResult { columns, rows })
+}
+
+/// Executes uncorrelated subqueries and substitutes their results.
+fn resolve_select_subqueries(select: &mut Select, pager: &mut Pager) -> Result<()> {
+    for item in &mut select.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            *expr = resolve_subqueries(expr, pager)?;
+        }
+    }
+    if let Some(filter) = &mut select.filter {
+        *filter = resolve_subqueries(filter, pager)?;
+    }
+    for group in &mut select.group_by {
+        *group = resolve_subqueries(group, pager)?;
+    }
+    if let Some(having) = &mut select.having {
+        *having = resolve_subqueries(having, pager)?;
+    }
+    for term in &mut select.order_by {
+        term.expr = resolve_subqueries(&term.expr, pager)?;
+    }
+    if let Some(limit) = &mut select.limit {
+        *limit = resolve_subqueries(limit, pager)?;
+    }
+    if let Some(offset) = &mut select.offset {
+        *offset = resolve_subqueries(offset, pager)?;
+    }
+    Ok(())
+}
+
+/// Rewrites an expression, running any subquery it contains. Correlated
+/// subqueries are not supported: they fail when their outer columns are
+/// resolved against the subquery alone.
+fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
+    Ok(match expr {
+        Expr::Subquery(select) => {
+            let result = execute_select(pager, select)?;
+            if result.columns.len() > 1 {
+                return Err(Error::Unsupported("multi-column scalar subqueries"));
+            }
+            let value = result
+                .rows
+                .into_iter()
+                .next()
+                .and_then(|row| row.into_iter().next())
+                .unwrap_or(Value::Null);
+            Expr::Literal(value_to_literal(value))
+        }
+        Expr::Exists { subquery, not } => {
+            let exists = !execute_select(pager, subquery)?.rows.is_empty();
+            let value = i64::from(if *not { !exists } else { exists });
+            Expr::Literal(Literal::Integer(value))
+        }
+        Expr::InSubquery {
+            expr,
+            subquery,
+            not,
+        } => {
+            let expr = resolve_subqueries(expr, pager)?;
+            let result = execute_select(pager, subquery)?;
+            let mut list = Vec::with_capacity(result.rows.len());
+            for row in result.rows {
+                if row.len() != 1 {
+                    return Err(Error::Unsupported("multi-column IN subqueries"));
+                }
+                if let Some(value) = row.into_iter().next() {
+                    list.push(Expr::Literal(value_to_literal(value)));
+                }
+            }
+            Expr::InList {
+                expr: Box::new(expr),
+                list,
+                not: *not,
+            }
+        }
+        Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::Column { table, name } => Expr::Column {
+            table: table.clone(),
+            name: name.clone(),
+        },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(resolve_subqueries(left, pager)?),
+            op: *op,
+            right: Box::new(resolve_subqueries(right, pager)?),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => Expr::Between {
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+            low: Box::new(resolve_subqueries(low, pager)?),
+            high: Box::new(resolve_subqueries(high, pager)?),
+            not: *not,
+        },
+        Expr::InList { expr, list, not } => Expr::InList {
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+            list: list
+                .iter()
+                .map(|item| resolve_subqueries(item, pager))
+                .collect::<Result<_>>()?,
+            not: *not,
+        },
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| resolve_subqueries(arg, pager))
+                .collect::<Result<_>>()?,
+        },
+        Expr::Parenthesized(expr) => {
+            Expr::Parenthesized(Box::new(resolve_subqueries(expr, pager)?))
+        }
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+            collation: collation.clone(),
+        },
+    })
 }
 
 fn execute_compound(pager: &mut Pager, compound: &Compound) -> Result<QueryResult> {
@@ -393,6 +579,7 @@ struct TableInfo {
     name: String,
     root: u32,
     columns: Vec<String>,
+    collations: Vec<Collation>,
     alias_indices: Vec<usize>,
     indexes: Vec<IndexInfo>,
 }
@@ -418,6 +605,7 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
         .iter()
         .map(|column| column.name.clone())
         .collect();
+    let collations = column_collations(&def)?;
     let alias_indices: Vec<usize> = def
         .columns
         .iter()
@@ -434,17 +622,35 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
             .unwrap_or_else(|| table_ref.name.clone()),
         root: entry.root_page,
         columns,
+        collations,
         alias_indices,
         indexes,
     })
 }
 
+/// Resolves each column's declared collation, defaulting to BINARY.
+fn column_collations(def: &TableDef) -> Result<Vec<Collation>> {
+    def.columns
+        .iter()
+        .map(|column| match column.collation.as_deref() {
+            Some(name) => {
+                Collation::from_name(name).ok_or_else(|| Error::Collation(name.to_owned()))
+            }
+            None => Ok(Collation::default()),
+        })
+        .collect()
+}
+
 fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Result<Source> {
-    let scanned =
-        match filter.and_then(|filter| equality_probe(filter, &info.columns, &info.indexes)) {
-            Some((index, probe)) => index_lookup(pager, index, &probe, info.root)?,
-            None => table::scan(pager, info.root)?,
-        };
+    let scanned = if let Some((start, end)) = filter.and_then(|filter| rowid_bounds(filter, info)) {
+        table::scan_range(pager, info.root, start, end)?
+    } else if let Some((index, probe)) =
+        filter.and_then(|filter| equality_probe(filter, &info.columns, &info.indexes))
+    {
+        index_lookup(pager, index, &probe, info.root)?
+    } else {
+        table::scan(pager, info.root)?
+    };
 
     let mut rows = Vec::with_capacity(scanned.len());
     for (rowid, mut values) in scanned {
@@ -462,6 +668,7 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
         tables: vec![SourceTable {
             name: info.name.clone(),
             columns: info.columns.clone(),
+            collations: info.collations.clone(),
         }],
         rows,
     })
@@ -579,9 +786,68 @@ fn join_with_lookup(
     left.tables.push(SourceTable {
         name: info.name.clone(),
         columns: info.columns.clone(),
+        collations: info.collations.clone(),
     });
     left.rows = rows;
     Ok(left)
+}
+
+/// Splits a WHERE clause into AND-ed conjuncts.
+fn split_conjuncts(expr: &Expr) -> Vec<&Expr> {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            let mut conjuncts = split_conjuncts(left);
+            conjuncts.extend(split_conjuncts(right));
+            conjuncts
+        }
+        _ => vec![expr],
+    }
+}
+
+/// Whether an expression refers only to `table` (qualified references).
+fn only_references(expr: &Expr, table: &str) -> bool {
+    match expr {
+        Expr::Column {
+            table: Some(qualifier),
+            ..
+        } => qualifier.eq_ignore_ascii_case(table),
+        Expr::Literal(_) => true,
+        Expr::Unary { expr, .. } | Expr::Parenthesized(expr) | Expr::Collate { expr, .. } => {
+            only_references(expr, table)
+        }
+        Expr::Binary { left, right, .. } => {
+            only_references(left, table) && only_references(right, table)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            only_references(expr, table)
+                && only_references(low, table)
+                && only_references(high, table)
+        }
+        Expr::InList { expr, list, .. } => {
+            only_references(expr, table) && list.iter().all(|item| only_references(item, table))
+        }
+        Expr::Function { args, .. } => args.iter().all(|arg| only_references(arg, table)),
+        Expr::Column { table: None, .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. } => false,
+    }
+}
+
+fn combine_conjuncts(conjuncts: &[&Expr]) -> Option<Expr> {
+    let mut iter = conjuncts.iter();
+    let first = (*iter.next()?).clone();
+    Some(iter.fold(first, |left, right| Expr::Binary {
+        left: Box::new(left),
+        op: BinaryOp::And,
+        right: Box::new((*right).clone()),
+    }))
 }
 
 /// Loads the FROM clause, joining tables left to right.
@@ -599,6 +865,16 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
         return load_table(pager, &from[0], filter);
     }
 
+    // Push WHERE conjuncts that only touch the first table into its scan.
+    let first_name = from[0].alias.as_deref().unwrap_or(&from[0].name);
+    let pushed: Vec<&Expr> = filter
+        .map(split_conjuncts)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|conjunct| only_references(conjunct, first_name))
+        .collect();
+    let first_filter = combine_conjuncts(&pushed);
+
     let mut source = Source {
         tables: Vec::new(),
         rows: vec![SourceRow {
@@ -609,7 +885,7 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
     for table_ref in from {
         let info = table_info(pager, table_ref)?;
         if source.tables.is_empty() {
-            source = scan_table(pager, &info, None)?;
+            source = scan_table(pager, &info, first_filter.as_ref())?;
             continue;
         }
         if let Some((left_expr, column_index)) = join_equality(table_ref.on.as_ref(), &info)
@@ -676,6 +952,21 @@ fn join(mut left: Source, right: Source, table_ref: &TableRef) -> Result<Source>
     Ok(left)
 }
 
+/// Whether every indexed column compares with BINARY collation, so our
+/// byte-ordered index agrees with SQLite's.
+fn index_is_binary(def: &TableDef, column_indices: &[usize]) -> bool {
+    column_indices.iter().all(|&index| {
+        def.columns.get(index).is_none_or(|column| {
+            column
+                .collation
+                .as_deref()
+                .and_then(Collation::from_name)
+                .unwrap_or_default()
+                == Collation::Binary
+        })
+    })
+}
+
 /// Builds index metadata for indexes we can parse and safely use.
 fn readable_indexes(
     entries: &[schema::SchemaEntry],
@@ -710,7 +1001,7 @@ fn readable_indexes(
                 break;
             }
         }
-        if resolved {
+        if resolved && index_is_binary(def, &column_indices) {
             indexes.push(IndexInfo {
                 root: entry.root_page,
                 column_indices,
@@ -751,6 +1042,97 @@ fn equality_probe<'a>(
     Some((index, value))
 }
 
+/// Extracts rowid bounds from `rowid BETWEEN ..`, comparisons and their
+/// AND combinations. Bounds are inclusive; anything unrecognized is None.
+fn rowid_bounds(expr: &Expr, info: &TableInfo) -> Option<(Option<i64>, Option<i64>)> {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => match (rowid_bounds(left, info), rowid_bounds(right, info)) {
+            (Some((left_start, left_end)), Some((right_start, right_end))) => Some((
+                max_bound(left_start, right_start),
+                min_bound(left_end, right_end),
+            )),
+            (Some(bounds), None) | (None, Some(bounds)) => Some(bounds),
+            (None, None) => None,
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not: false,
+        } if is_rowid_column(expr, info) => {
+            Some((Some(integer_constant(low)?), Some(integer_constant(high)?)))
+        }
+        Expr::Binary { left, op, right } => {
+            if is_rowid_column(left, info) {
+                let value = integer_constant(right)?;
+                match op {
+                    BinaryOp::Eq => Some((Some(value), Some(value))),
+                    BinaryOp::Gt => Some((Some(value.saturating_add(1)), None)),
+                    BinaryOp::GtEq => Some((Some(value), None)),
+                    BinaryOp::Lt => Some((None, Some(value.saturating_sub(1)))),
+                    BinaryOp::LtEq => Some((None, Some(value))),
+                    _ => None,
+                }
+            } else if is_rowid_column(right, info) {
+                let value = integer_constant(left)?;
+                match op {
+                    BinaryOp::Eq => Some((Some(value), Some(value))),
+                    BinaryOp::Lt => Some((Some(value.saturating_add(1)), None)),
+                    BinaryOp::LtEq => Some((Some(value), None)),
+                    BinaryOp::Gt => Some((None, Some(value.saturating_sub(1)))),
+                    BinaryOp::GtEq => Some((None, Some(value))),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_rowid_column(expr: &Expr, info: &TableInfo) -> bool {
+    let Expr::Column { name, .. } = expr else {
+        return false;
+    };
+    if ["rowid", "_rowid_", "oid"]
+        .iter()
+        .any(|alias| name.eq_ignore_ascii_case(alias))
+    {
+        return true;
+    }
+    info.alias_indices.iter().any(|&index| {
+        info.columns
+            .get(index)
+            .is_some_and(|column| column.eq_ignore_ascii_case(name))
+    })
+}
+
+fn integer_constant(expr: &Expr) -> Option<i64> {
+    match eval_constant(expr).ok()? {
+        Value::Integer(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn max_bound(left: Option<i64>, right: Option<i64>) -> Option<i64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        (left, right) => left.or(right),
+    }
+}
+
+fn min_bound(left: Option<i64>, right: Option<i64>) -> Option<i64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    }
+}
+
 /// Fetches table rows through an index equality probe.
 fn index_lookup(
     pager: &mut Pager,
@@ -785,21 +1167,40 @@ fn index_lookup(
     Ok(rows)
 }
 
-fn sort_rows_by_keys(rows: &mut [(Vec<Value>, Vec<Value>)], terms: &[(Expr, bool)]) {
-    rows.sort_by(|(left, _), (right, _)| {
-        for (index, (_, descending)) in terms.iter().enumerate() {
-            let ordering = left[index].sort_cmp(&right[index]);
-            let ordering = if *descending {
-                ordering.reverse()
-            } else {
-                ordering
-            };
-            if ordering != Ordering::Equal {
-                return ordering;
-            }
+fn compare_order_keys(left: &[SortKey], right: &[SortKey], terms: &[(Expr, bool)]) -> Ordering {
+    for (index, (_, descending)) in terms.iter().enumerate() {
+        let (left_value, collation) = &left[index];
+        let ordering = left_value.sort_cmp_with(&right[index].0, *collation);
+        let ordering = if *descending {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
         }
-        Ordering::Equal
-    });
+    }
+    Ordering::Equal
+}
+
+fn sort_rows_by_keys(rows: &mut [KeyedRow], terms: &[(Expr, bool)]) {
+    rows.sort_by(|(left, _), (right, _)| compare_order_keys(left, right, terms));
+}
+
+/// Collation of an expression given only table metadata.
+fn scope_collation(expr: &Expr, tables: &[SourceTable]) -> Collation {
+    let empty: Vec<Value> = Vec::new();
+    let scope: Vec<TableRow<'_>> = tables
+        .iter()
+        .map(|table| TableRow {
+            name: &table.name,
+            columns: &table.columns,
+            values: &empty,
+            collations: &table.collations,
+            rowid: 0,
+        })
+        .collect();
+    eval::sort_collation(expr, &RowContext { tables: &scope })
 }
 
 /// Resolves ORDER BY aliases and ordinals to the underlying expressions.
@@ -843,7 +1244,10 @@ fn contains_aggregate(expr: &Expr) -> bool {
         Expr::Function { name, args } => {
             eval::is_aggregate(name, args.len()) || args.iter().any(contains_aggregate)
         }
-        Expr::Unary { expr, .. } | Expr::Parenthesized(expr) => contains_aggregate(expr),
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::InSubquery { expr, .. }
+        | Expr::Collate { expr, .. } => contains_aggregate(expr),
         Expr::Binary { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
         Expr::Between {
             expr, low, high, ..
@@ -851,7 +1255,7 @@ fn contains_aggregate(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => {
             contains_aggregate(expr) || list.iter().any(contains_aggregate)
         }
-        Expr::Literal(_) | Expr::Column { .. } => false,
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::Literal(_) | Expr::Column { .. } => false,
     }
 }
 
@@ -861,6 +1265,7 @@ fn group_indices(source: &Source, group_by: &[Expr]) -> Result<Vec<Vec<usize>>> 
     if group_by.is_empty() {
         return Ok(vec![(0..source.rows.len()).collect()]);
     }
+    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
     for (index, row) in source.rows.iter().enumerate() {
         let scope = row_scope(&source.tables, row);
@@ -869,16 +1274,56 @@ fn group_indices(source: &Source, group_by: &[Expr]) -> Result<Vec<Vec<usize>>> 
             .iter()
             .map(|expr| eval::eval(expr, &context))
             .collect::<Result<Vec<_>>>()?;
-        if let Some((_, indices)) = groups
-            .iter_mut()
-            .find(|(existing, _)| values_equal(existing, &key))
-        {
-            indices.push(index);
+
+        let hash = hash_values(&key);
+        let candidates = buckets.entry(hash).or_default();
+        let existing = candidates
+            .iter()
+            .copied()
+            .find(|&group| values_equal(&groups[group].0, &key));
+        if let Some(group) = existing {
+            groups[group].1.push(index);
         } else {
+            candidates.push(groups.len());
             groups.push((key, vec![index]));
         }
     }
     Ok(groups.into_iter().map(|(_, indices)| indices).collect())
+}
+
+/// Hashes a grouping key so that values SQLite considers equal collide.
+fn hash_values(values: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for value in values {
+        match value {
+            Value::Null => 0u8.hash(&mut hasher),
+            Value::Integer(integer) => {
+                1u8.hash(&mut hasher);
+                integer.hash(&mut hasher);
+            }
+            Value::Real(real) => {
+                // 1 and 1.0 compare equal, so they must hash equal.
+                if real.fract() == 0.0 && real.abs() < 9.0e15 {
+                    1u8.hash(&mut hasher);
+                    (*real as i64).hash(&mut hasher);
+                } else {
+                    2u8.hash(&mut hasher);
+                    real.to_bits().hash(&mut hasher);
+                }
+            }
+            Value::Text(text) => {
+                3u8.hash(&mut hasher);
+                text.hash(&mut hasher);
+            }
+            Value::Blob(blob) => {
+                4u8.hash(&mut hasher);
+                blob.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 fn values_equal(left: &[Value], right: &[Value]) -> bool {
@@ -901,6 +1346,7 @@ fn eval_group(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Value
             name: &table.name,
             columns: &table.columns,
             values: &empty_values,
+            collations: &table.collations,
             rowid: 0,
         })
         .collect();
@@ -961,6 +1407,24 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
         Expr::Parenthesized(expr) => {
             Expr::Parenthesized(Box::new(substitute_aggregates(expr, rows, source)?))
         }
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+            collation: collation.clone(),
+        },
+        Expr::Subquery(select) => Expr::Subquery(select.clone()),
+        Expr::Exists { subquery, not } => Expr::Exists {
+            subquery: subquery.clone(),
+            not: *not,
+        },
+        Expr::InSubquery {
+            expr,
+            subquery,
+            not,
+        } => Expr::InSubquery {
+            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+            subquery: subquery.clone(),
+            not: *not,
+        },
     })
 }
 
@@ -1078,8 +1542,8 @@ fn aggregate(name: &str, args: &[Expr], rows: &[&SourceRow], source: &Source) ->
     })
 }
 
-fn dedupe(rows: Vec<(Vec<Value>, Vec<Value>)>) -> Vec<(Vec<Value>, Vec<Value>)> {
-    let mut out: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+fn dedupe(rows: Vec<KeyedRow>) -> Vec<KeyedRow> {
+    let mut out: Vec<KeyedRow> = Vec::new();
     'row: for entry in rows {
         for existing in &out {
             if existing.1.len() == entry.1.len()
@@ -1206,6 +1670,9 @@ fn load_indexes(pager: &mut Pager, table_name: &str, def: &TableDef) -> Result<V
                     .ok_or_else(|| Error::NoSuchColumn(name.clone()))
             })
             .collect::<Result<Vec<_>>>()?;
+        if !index_is_binary(def, &column_indices) {
+            return Err(Error::Unsupported("indexes on non-BINARY collations"));
+        }
         indexes.push(IndexInfo {
             root: entry.root_page,
             column_indices,
@@ -1277,6 +1744,10 @@ fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
         })
         .collect::<Result<_>>()?;
 
+    if !index_is_binary(&def, &column_indices) {
+        return Err(Error::Unsupported("indexes on non-BINARY collations"));
+    }
+
     let index_root = btree_write::create_empty_tree(pager, btree_write::TreeKind::Index)?;
     for (rowid, values) in load_rows_with_alias(pager, table_root, &def)?.1 {
         let payload = record::encode(&index_record(&column_indices, &values, rowid));
@@ -1301,15 +1772,21 @@ fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
 fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
     let (root, def) = load_table_for_write(pager, &delete.table)?;
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
+    let filter = match &delete.filter {
+        Some(filter) => Some(resolve_subqueries(filter, pager)?),
+        None => None,
+    };
 
     let mut doomed = Vec::new();
+    let collations = column_collations(&def)?;
     for (rowid, values) in rows {
-        let matches = match &delete.filter {
+        let matches = match &filter {
             Some(filter) => {
                 let scope = [TableRow {
                     name: &delete.table,
                     columns: &columns,
                     values: &values,
+                    collations: &collations,
                     rowid,
                 }];
                 let context = RowContext { tables: &scope };
@@ -1334,17 +1811,23 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
     let (root, def) = load_table_for_write(pager, &update.table)?;
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
+    let filter = match &update.filter {
+        Some(filter) => Some(resolve_subqueries(filter, pager)?),
+        None => None,
+    };
 
     let mut changes = Vec::new();
+    let collations = column_collations(&def)?;
     for (rowid, values) in rows {
         let scope = [TableRow {
             name: &update.table,
             columns: &columns,
             values: &values,
+            collations: &collations,
             rowid,
         }];
         let context = RowContext { tables: &scope };
-        let matches = match &update.filter {
+        let matches = match &filter {
             Some(filter) => eval::is_truthy(&eval::eval(filter, &context)?),
             None => true,
         };
@@ -1489,6 +1972,47 @@ fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
     }
     free::free_children(pager, 1)?;
 
+    let mut writer = BtreeWriter::table(pager, 1);
+    writer.reset()?;
+    for (rowid, values) in kept {
+        writer.insert_row(rowid, &record::encode(&values))?;
+    }
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
+fn execute_drop_index(pager: &mut Pager, drop_index: &DropIndex) -> Result<()> {
+    let entries = schema::load(pager)?;
+    let Some(target) = entries
+        .iter()
+        .find(|entry| entry.kind == "index" && entry.name.eq_ignore_ascii_case(&drop_index.name))
+    else {
+        return if drop_index.if_exists {
+            Ok(())
+        } else {
+            Err(Error::Constraint(format!(
+                "no such index: {}",
+                drop_index.name
+            )))
+        };
+    };
+    let root = target.root_page;
+    if root > 0 {
+        free::free_tree(pager, root)?;
+    }
+
+    let schema_rows = table::scan(pager, 1)?;
+    let mut kept = Vec::with_capacity(schema_rows.len());
+    for (rowid, values) in schema_rows {
+        let kind = schema_text(&values, 0)?;
+        let name = schema_text(&values, 1)?;
+        if kind == "index" && name.eq_ignore_ascii_case(&drop_index.name) {
+            continue;
+        }
+        kept.push((rowid, values));
+    }
+
+    free::free_children(pager, 1)?;
     let mut writer = BtreeWriter::table(pager, 1);
     writer.reset()?;
     for (rowid, values) in kept {

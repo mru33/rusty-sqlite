@@ -20,6 +20,30 @@ pub fn scan(pager: &mut Pager, root_page: u32) -> Result<Vec<(i64, Vec<Value>)>>
     Ok(rows)
 }
 
+/// Scans rows with `start <= rowid <= end` (either bound optional).
+pub fn scan_range(
+    pager: &mut Pager,
+    root_page: u32,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> Result<Vec<(i64, Vec<Value>)>> {
+    let mut rows = Vec::new();
+    let mut cursor = match start {
+        Some(start) => TableCursor::seek(pager, root_page, start)?,
+        None => TableCursor::new(pager, root_page)?,
+    };
+    while let Some(row) = cursor.next_row() {
+        let (rowid, payload) = row?;
+        if let Some(end) = end
+            && rowid > end
+        {
+            break;
+        }
+        rows.push((rowid, record::parse(&payload)?));
+    }
+    Ok(rows)
+}
+
 /// Fetches one row by rowid.
 pub fn lookup(pager: &mut Pager, root_page: u32, rowid: i64) -> Result<Option<Vec<Value>>> {
     let mut cursor = TableCursor::seek(pager, root_page, rowid)?;

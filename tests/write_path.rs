@@ -452,6 +452,73 @@ fn storage_is_not_larger_than_reference_sqlite() {
 }
 
 #[test]
+fn drop_index_is_visible_to_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("drop_index");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "CREATE TABLE t(x); CREATE INDEX ix ON t(x); INSERT INTO t VALUES (1);",
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "DROP INDEX ix").unwrap();
+        assert!(executor::execute(&mut pager, "DROP INDEX ix").is_err());
+        executor::execute(&mut pager, "DROP INDEX IF EXISTS ix").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(
+        sqlite3(&db, "SELECT count(*) FROM sqlite_schema WHERE name = 'ix';").trim(),
+        "0"
+    );
+    assert_eq!(sqlite3(&db, "SELECT * FROM t;").trim(), "1");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn savepoints_roll_back_partially() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("savepoint");
+    let _ = fs::remove_file(&db);
+    sqlite3(&db, "CREATE TABLE t(x INTEGER);");
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "BEGIN").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (1)").unwrap();
+        executor::execute(&mut pager, "SAVEPOINT s1").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (2)").unwrap();
+        executor::execute(&mut pager, "ROLLBACK TO s1").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (3)").unwrap();
+        executor::execute(&mut pager, "RELEASE s1").unwrap();
+        executor::execute(&mut pager, "COMMIT").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "SELECT * FROM t ORDER BY x;").trim(), "1\n3");
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+
+    // A savepoint outside an explicit transaction commits on release.
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "SAVEPOINT s2").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (4)").unwrap();
+        executor::execute(&mut pager, "RELEASE s2").unwrap();
+    }
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "3");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
 fn uncommitted_changes_are_discarded() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

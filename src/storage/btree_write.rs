@@ -283,6 +283,12 @@ impl<'p> BtreeWriter<'p> {
         }
         cells.insert(low, cell);
 
+        if !self.fits(path.leaf, self.kind.leaf(), &cells)
+            && self.try_rebalance_leaf(&path, &cells)?
+        {
+            return Ok(());
+        }
+
         let mut pending = if self.fits(path.leaf, self.kind.leaf(), &cells) {
             self.write_cells(path.leaf, self.kind.leaf(), &cells, None)?;
             None
@@ -404,6 +410,113 @@ impl<'p> BtreeWriter<'p> {
             self.kind.interior(),
             &grandparent_cells,
             grandparent_rightmost,
+        )?;
+        Ok(true)
+    }
+
+    /// Tries to make room by sharing cells with a sibling page instead of
+    /// splitting. Returns whether the pages were rewritten.
+    fn try_rebalance_leaf(&mut self, path: &LeafPath, cells: &[Vec<u8>]) -> Result<bool> {
+        let Some(&(parent, child_index)) = path.interior.last() else {
+            return Ok(false);
+        };
+        let (parent_kind, parent_cells, parent_rightmost) = self.read_cells(parent)?;
+        if parent_kind != self.kind.interior() {
+            return Err(Error::InvalidDatabase("expected an interior page"));
+        }
+        let parent_rightmost = parent_rightmost.ok_or(Error::InvalidDatabase(
+            "interior page without a rightmost child",
+        ))?;
+        let n = parent_cells.len();
+        let child = |index: usize| -> Result<u32> {
+            if index < n {
+                interior_child(&parent_cells[index])
+            } else {
+                Ok(parent_rightmost)
+            }
+        };
+
+        if child_index < n {
+            let right = child(child_index + 1)?;
+            let (kind, right_cells, _) = self.read_cells(right)?;
+            if kind == self.kind.leaf()
+                && self.merge_leaf_pair(
+                    path.leaf,
+                    cells,
+                    right,
+                    &right_cells,
+                    parent,
+                    child_index,
+                    &parent_cells,
+                    parent_rightmost,
+                )?
+            {
+                return Ok(true);
+            }
+        }
+        if child_index > 0 {
+            let left = child(child_index - 1)?;
+            let (kind, left_cells, _) = self.read_cells(left)?;
+            if kind == self.kind.leaf()
+                && self.merge_leaf_pair(
+                    left,
+                    &left_cells,
+                    path.leaf,
+                    cells,
+                    parent,
+                    child_index - 1,
+                    &parent_cells,
+                    parent_rightmost,
+                )?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Redistributes the cells of two leaf siblings. Writes nothing unless
+    /// both pages and the parent separator all fit.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_leaf_pair(
+        &mut self,
+        left_page: u32,
+        left_cells: &[Vec<u8>],
+        right_page: u32,
+        right_cells: &[Vec<u8>],
+        parent: u32,
+        separator_index: usize,
+        parent_cells: &[Vec<u8>],
+        parent_rightmost: u32,
+    ) -> Result<bool> {
+        let mut combined = left_cells.to_vec();
+        combined.extend_from_slice(right_cells);
+        let mid = split_point(&combined, self.kind.leaf(), 0);
+        let mut left = combined;
+        let right = left.split_off(mid);
+        if left.is_empty() || right.is_empty() {
+            return Ok(false);
+        }
+        if !self.fits(left_page, self.kind.leaf(), &left)
+            || !self.fits(right_page, self.kind.leaf(), &right)
+        {
+            return Ok(false);
+        }
+
+        let separator = self.separator_from_leaf(left.last().expect("non-empty"), left_page)?;
+        let mut new_parent = parent_cells.to_vec();
+        new_parent[separator_index] = separator;
+        if !self.fits(parent, self.kind.interior(), &new_parent) {
+            return Ok(false);
+        }
+
+        self.write_cells(left_page, self.kind.leaf(), &left, None)?;
+        self.write_cells(right_page, self.kind.leaf(), &right, None)?;
+        self.write_cells(
+            parent,
+            self.kind.interior(),
+            &new_parent,
+            Some(parent_rightmost),
         )?;
         Ok(true)
     }

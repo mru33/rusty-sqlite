@@ -24,7 +24,102 @@ pub enum Value {
     Blob(Vec<u8>),
 }
 
+/// Text comparison rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Collation {
+    /// Raw byte comparison.
+    #[default]
+    Binary,
+    /// ASCII case-insensitive comparison.
+    NoCase,
+    /// Like BINARY but ignoring trailing spaces.
+    RTrim,
+}
+
+impl Collation {
+    /// Resolves a collation name (case-insensitive).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_uppercase().as_str() {
+            "BINARY" => Some(Self::Binary),
+            "NOCASE" => Some(Self::NoCase),
+            "RTRIM" => Some(Self::RTrim),
+            _ => None,
+        }
+    }
+
+    /// Compares two text values as bytes.
+    #[must_use]
+    pub fn compare(self, left: &[u8], right: &[u8]) -> Ordering {
+        match self {
+            Self::Binary => left.cmp(right),
+            Self::RTrim => trim_end_spaces(left).cmp(trim_end_spaces(right)),
+            Self::NoCase => nocase_compare(left, right),
+        }
+    }
+}
+
+fn trim_end_spaces(mut bytes: &[u8]) -> &[u8] {
+    while bytes.last() == Some(&b' ') {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+fn ascii_lower(byte: u8) -> u8 {
+    byte.to_ascii_lowercase()
+}
+
+/// SQLite's NOCASE: ASCII folding that stops at a NUL in the left operand.
+fn nocase_compare(left: &[u8], right: &[u8]) -> Ordering {
+    let n = left.len().min(right.len());
+    let mut index = 0;
+    while index < n {
+        if left[index] == 0 || ascii_lower(left[index]) != ascii_lower(right[index]) {
+            break;
+        }
+        index += 1;
+    }
+    if index < n {
+        let difference = i32::from(ascii_lower(left[index])) - i32::from(ascii_lower(right[index]));
+        if difference != 0 {
+            return difference.cmp(&0);
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
 impl Value {
+    /// Compares two values using `collation` for text.
+    ///
+    /// Follows SQLite's storage class ordering (NULL < numbers < text < blob).
+    /// Returns `None` when either value is NULL.
+    #[must_use]
+    pub fn compare_with(&self, other: &Self, collation: Collation) -> Option<Ordering> {
+        match (self, other) {
+            (Self::Null, _) | (_, Self::Null) => None,
+            _ if self.class() != other.class() => Some(self.class().cmp(&other.class())),
+            (Self::Text(left), Self::Text(right)) => {
+                Some(collation.compare(left.as_bytes(), right.as_bytes()))
+            }
+            (Self::Blob(left), Self::Blob(right)) => Some(left.cmp(right)),
+            _ => Some(compare_numbers(self, other)),
+        }
+    }
+
+    /// Total order for sorting with `collation`: NULL sorts first.
+    #[must_use]
+    pub fn sort_cmp_with(&self, other: &Self, collation: Collation) -> Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Null, _) => Ordering::Less,
+            (_, Self::Null) => Ordering::Greater,
+            _ => self
+                .compare_with(other, collation)
+                .unwrap_or(Ordering::Equal),
+        }
+    }
+
     /// Whether this value is SQL NULL.
     #[must_use]
     pub fn is_null(&self) -> bool {
@@ -47,24 +142,13 @@ impl Value {
     /// (NULL < numbers < text < blob). Returns `None` when either is NULL.
     #[must_use]
     pub fn compare(&self, other: &Self) -> Option<Ordering> {
-        match (self, other) {
-            (Self::Null, _) | (_, Self::Null) => None,
-            _ if self.class() != other.class() => Some(self.class().cmp(&other.class())),
-            (Self::Text(left), Self::Text(right)) => Some(left.as_bytes().cmp(right.as_bytes())),
-            (Self::Blob(left), Self::Blob(right)) => Some(left.cmp(right)),
-            _ => Some(compare_numbers(self, other)),
-        }
+        self.compare_with(other, Collation::Binary)
     }
 
     /// Total order for sorting: NULL sorts before every other value.
     #[must_use]
     pub fn sort_cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Null, Self::Null) => Ordering::Equal,
-            (Self::Null, _) => Ordering::Less,
-            (_, Self::Null) => Ordering::Greater,
-            _ => self.compare(other).unwrap_or(Ordering::Equal),
-        }
+        self.sort_cmp_with(other, Collation::Binary)
     }
 
     /// Storage class rank: NULL < numbers < text < blob.

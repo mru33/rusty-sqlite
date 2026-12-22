@@ -4,9 +4,9 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropTable,
-            Expr, Insert, JoinKind, Literal, OrderTerm, Select, SelectItem, Statement, TableDef,
-            TableRef, UnaryOp, Update,
+            BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropIndex,
+            DropTable, Expr, Insert, JoinKind, Literal, OrderTerm, Select, SelectItem, Statement,
+            TableDef, TableRef, UnaryOp, Update,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -40,6 +40,14 @@ struct PendingColumn {
     name: String,
     integer_type: bool,
     column_pk: bool,
+    collation: Option<String>,
+}
+
+/// What follows `IN`: a value list or a subquery.
+#[allow(clippy::large_enum_variant)]
+enum InTarget {
+    List(Vec<Expr>),
+    Subquery(Select),
 }
 
 impl<'a> Parser<'a> {
@@ -145,7 +153,11 @@ impl<'a> Parser<'a> {
                 Statement::CreateTable(CreateTable { name, def, sql })
             }
         } else if self.eat_keyword(Keyword::Drop) {
-            Statement::DropTable(self.parse_drop_table()?)
+            if self.eat_keyword(Keyword::Index) {
+                Statement::DropIndex(self.parse_drop_index()?)
+            } else {
+                Statement::DropTable(self.parse_drop_table()?)
+            }
         } else if self.eat_keyword(Keyword::Update) {
             Statement::Update(self.parse_update()?)
         } else if self.eat_keyword(Keyword::Delete) {
@@ -158,7 +170,17 @@ impl<'a> Parser<'a> {
             Statement::Commit
         } else if self.eat_keyword(Keyword::Rollback) {
             self.eat_keyword(Keyword::Transaction);
-            Statement::Rollback
+            if self.eat_keyword(Keyword::To) {
+                self.eat_keyword(Keyword::Savepoint);
+                Statement::RollbackTo(self.ident()?)
+            } else {
+                Statement::Rollback
+            }
+        } else if self.eat_keyword(Keyword::Savepoint) {
+            Statement::Savepoint(self.ident()?)
+        } else if self.eat_keyword(Keyword::Release) {
+            self.eat_keyword(Keyword::Savepoint);
+            Statement::Release(self.ident()?)
         } else {
             return self.syntax(format!("expected a statement, found {:?}", self.peek()));
         };
@@ -453,6 +475,20 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_drop_index(&mut self) -> Result<DropIndex> {
+        let if_exists = if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let mut name = self.ident()?;
+        while self.eat_punct(Punct::Dot) {
+            name = self.ident()?;
+        }
+        Ok(DropIndex { name, if_exists })
+    }
+
     fn parse_drop_table(&mut self) -> Result<DropTable> {
         self.expect_keyword(Keyword::Table)?;
         let if_exists = if self.eat_keyword(Keyword::If) {
@@ -542,12 +578,7 @@ impl<'a> Parser<'a> {
                     not: false,
                 };
             } else if self.eat_keyword(Keyword::In) {
-                let list = self.parse_expr_list()?;
-                left = Expr::InList {
-                    expr: Box::new(left),
-                    list,
-                    not: false,
-                };
+                left = self.finish_in(left, false)?;
             } else if self.peek_is_keyword(Keyword::Not)
                 && self.peek_at_is_keyword(1, Keyword::Between)
             {
@@ -566,12 +597,7 @@ impl<'a> Parser<'a> {
             {
                 self.advance();
                 self.advance();
-                let list = self.parse_expr_list()?;
-                left = Expr::InList {
-                    expr: Box::new(left),
-                    list,
-                    not: true,
-                };
+                left = self.finish_in(left, true)?;
             } else if self.peek_is_keyword(Keyword::Not)
                 && self.peek_at_is_keyword(1, Keyword::Like)
             {
@@ -661,12 +687,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_concat(&mut self) -> Result<Expr> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_collate()?;
         while self.eat_punct(Punct::Concat) {
-            let right = self.parse_unary()?;
+            let right = self.parse_collate()?;
             left = binary(left, BinaryOp::Concat, right);
         }
         Ok(left)
+    }
+
+    fn parse_collate(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_unary()?;
+        while self.eat_keyword(Keyword::Collate) {
+            let collation = self.ident()?;
+            expr = Expr::Collate {
+                expr: Box::new(expr),
+                collation,
+            };
+        }
+        Ok(expr)
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
@@ -696,6 +734,16 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Null) => Ok(Expr::Literal(Literal::Null)),
             TokenKind::Keyword(Keyword::True) => Ok(Expr::Literal(Literal::Integer(1))),
             TokenKind::Keyword(Keyword::False) => Ok(Expr::Literal(Literal::Integer(0))),
+            TokenKind::Keyword(Keyword::Exists) => {
+                self.expect_punct(Punct::LParen)?;
+                self.expect_keyword(Keyword::Select)?;
+                let select = self.parse_subquery_body()?;
+                self.expect_punct(Punct::RParen)?;
+                Ok(Expr::Exists {
+                    subquery: Box::new(select),
+                    not: false,
+                })
+            }
             TokenKind::Keyword(keyword) => match keyword.identifier_text() {
                 Some(name) => Ok(Expr::Column {
                     table: None,
@@ -732,16 +780,51 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Punct(Punct::LParen) => {
-                let expr = self.parse_expr()?;
-                self.expect_punct(Punct::RParen)?;
-                Ok(Expr::Parenthesized(Box::new(expr)))
+                if self.peek_is_keyword(Keyword::Select) {
+                    self.advance();
+                    let select = self.parse_subquery_body()?;
+                    self.expect_punct(Punct::RParen)?;
+                    Ok(Expr::Subquery(Box::new(select)))
+                } else {
+                    let expr = self.parse_expr()?;
+                    self.expect_punct(Punct::RParen)?;
+                    Ok(Expr::Parenthesized(Box::new(expr)))
+                }
             }
             other => self.syntax(format!("unexpected token in expression: {other:?}")),
         }
     }
 
-    fn parse_expr_list(&mut self) -> Result<Vec<Expr>> {
+    fn parse_subquery_body(&mut self) -> Result<Select> {
+        match self.parse_select_statement()? {
+            Statement::Select(select) => Ok(select),
+            _ => self.syntax("compound subqueries are not supported"),
+        }
+    }
+
+    fn finish_in(&mut self, left: Expr, not: bool) -> Result<Expr> {
+        match self.parse_in_target()? {
+            InTarget::List(list) => Ok(Expr::InList {
+                expr: Box::new(left),
+                list,
+                not,
+            }),
+            InTarget::Subquery(select) => Ok(Expr::InSubquery {
+                expr: Box::new(left),
+                subquery: Box::new(select),
+                not,
+            }),
+        }
+    }
+
+    fn parse_in_target(&mut self) -> Result<InTarget> {
         self.expect_punct(Punct::LParen)?;
+        if self.peek_is_keyword(Keyword::Select) {
+            self.advance();
+            let select = self.parse_subquery_body()?;
+            self.expect_punct(Punct::RParen)?;
+            return Ok(InTarget::Subquery(select));
+        }
         let mut list = Vec::new();
         if !self.eat_punct(Punct::RParen) {
             list.push(self.parse_expr()?);
@@ -750,7 +833,7 @@ impl<'a> Parser<'a> {
             }
             self.expect_punct(Punct::RParen)?;
         }
-        Ok(list)
+        Ok(InTarget::List(list))
     }
 
     #[allow(clippy::too_many_lines, clippy::match_same_arms)]
@@ -858,10 +941,18 @@ impl<'a> Parser<'a> {
                         matches!(window[0], TokenKind::Keyword(Keyword::Primary))
                             && matches!(window[1], TokenKind::Keyword(Keyword::Key))
                     });
+                    let mut collation = None;
+                    for window in segment[index..].windows(2) {
+                        if matches!(window[0], TokenKind::Keyword(Keyword::Collate)) {
+                            collation = token_identifier(&window[1]);
+                            break;
+                        }
+                    }
                     pending.push(PendingColumn {
                         name,
                         integer_type,
                         column_pk,
+                        collation,
                     });
                 }
             }
@@ -882,6 +973,7 @@ impl<'a> Parser<'a> {
                 ColumnDef {
                     name: column.name,
                     rowid_alias,
+                    collation: column.collation,
                 }
             })
             .collect();
@@ -1048,15 +1140,18 @@ mod tests {
             vec![
                 ColumnDef {
                     name: "id".into(),
-                    rowid_alias: true
+                    rowid_alias: true,
+                    collation: None,
                 },
                 ColumnDef {
                     name: "name".into(),
-                    rowid_alias: false
+                    rowid_alias: false,
+                    collation: None,
                 },
                 ColumnDef {
                     name: "x".into(),
-                    rowid_alias: false
+                    rowid_alias: false,
+                    collation: None,
                 },
             ]
         );

@@ -54,6 +54,8 @@ fn run_query(path: &str, sql: &str) -> rusty_sqlite::Result<()> {
                     | "BEGIN"
                     | "COMMIT"
                     | "ROLLBACK"
+                    | "SAVEPOINT"
+                    | "RELEASE"
             )
         });
     let mut pager = if writes {

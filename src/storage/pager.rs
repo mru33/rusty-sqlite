@@ -199,6 +199,19 @@ pub struct Pager {
     started_writing: bool,
     /// Whether an explicit transaction is open.
     in_transaction: bool,
+    /// Snapshots for `SAVEPOINT`, outermost first.
+    savepoints: Vec<Savepoint>,
+}
+
+/// A `SAVEPOINT` snapshot of the uncommitted state.
+struct Savepoint {
+    name: String,
+    /// Whether this savepoint opened the transaction.
+    started_transaction: bool,
+    cache: HashMap<u32, Vec<u8>>,
+    dirty: BTreeSet<u32>,
+    db_size_pages: u32,
+    header: Header,
 }
 
 impl Pager {
@@ -220,6 +233,7 @@ impl Pager {
             writable: false,
             started_writing: false,
             in_transaction: false,
+            savepoints: Vec::new(),
         })
     }
 
@@ -246,6 +260,7 @@ impl Pager {
             writable: true,
             started_writing: false,
             in_transaction: false,
+            savepoints: Vec::new(),
         })
     }
 
@@ -420,11 +435,72 @@ impl Pager {
         Ok(())
     }
 
+    /// Opens a savepoint, snapshotting the uncommitted state.
+    ///
+    /// A savepoint outside an explicit transaction starts one.
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        let started_transaction = !self.in_transaction;
+        if started_transaction {
+            self.begin()?;
+        }
+        self.savepoints.push(Savepoint {
+            name: name.to_owned(),
+            started_transaction,
+            cache: self.cache.clone(),
+            dirty: self.dirty.clone(),
+            db_size_pages: self.db_size_pages,
+            header: self.header.clone(),
+        });
+        Ok(())
+    }
+
+    /// Releases a savepoint and every savepoint nested inside it.
+    ///
+    /// Releasing the savepoint that started the transaction commits it.
+    pub fn release(&mut self, name: &str) -> Result<()> {
+        let position = self.find_savepoint(name)?;
+        let started_transaction = self.savepoints[position].started_transaction;
+        self.savepoints.truncate(position);
+        if self.savepoints.is_empty() && started_transaction {
+            self.commit()?;
+            self.in_transaction = false;
+        }
+        Ok(())
+    }
+
+    /// Rolls back to a savepoint, keeping it usable.
+    pub fn rollback_to(&mut self, name: &str) -> Result<()> {
+        let position = self.find_savepoint(name)?;
+        let (cache, dirty, db_size_pages, header) = {
+            let snapshot = &self.savepoints[position];
+            (
+                snapshot.cache.clone(),
+                snapshot.dirty.clone(),
+                snapshot.db_size_pages,
+                snapshot.header.clone(),
+            )
+        };
+        self.cache = cache;
+        self.dirty = dirty;
+        self.db_size_pages = db_size_pages;
+        self.header = header;
+        self.savepoints.truncate(position + 1);
+        Ok(())
+    }
+
+    fn find_savepoint(&self, name: &str) -> Result<usize> {
+        self.savepoints
+            .iter()
+            .rposition(|savepoint| savepoint.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| Error::Constraint(format!("no such savepoint: {name}")))
+    }
+
     /// Throws away staged pages and any journal that has not reached the
     /// database file.
     fn discard(&mut self) {
         self.cache.clear();
         self.dirty.clear();
+        self.savepoints.clear();
         if !self.started_writing {
             let _ = self.delete_journal();
         }
@@ -469,6 +545,7 @@ impl Pager {
 
         self.delete_journal()?;
         self.dirty.clear();
+        self.savepoints.clear();
         self.started_writing = false;
         self.original_pages = self.db_size_pages;
         Ok(())

@@ -71,6 +71,21 @@ range, group by, order by, and a join. Both engines run as separate
 processes with the same release settings, so startup cost is included for
 both.
 
+## Measured results
+
+100,000-row benchmark table, 4 KiB pages, release builds, same machine:
+
+- Primary-key range: was ~9x slower than SQLite, now at parity or faster
+  (rowid range pushdown into the b-tree seek).
+- Join on rowid: never finished (nested loop over 100k x 100k), then
+  1181 ms after index probing, then 112 ms after pushing WHERE into the
+  first join table.
+- Group by: hashed grouping replaced the linear group search.
+- Order by with LIMIT: linear-time partition instead of a full sort.
+- Remaining: aggregate, full scan, filter and order by are roughly 2-5x
+  slower than SQLite; join is ~7x. The remaining items in the hotspot
+  audit (Rc page handles, projected decoding, cursor reuse) target these.
+
 ## Rust practice notes
 
 From a Rust course transcript reviewed for this project, the ideas that

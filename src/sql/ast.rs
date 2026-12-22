@@ -124,8 +124,33 @@ pub enum Expr {
         /// Arguments.
         args: Vec<Expr>,
     },
+    /// A scalar subquery: `(SELECT ...)`.
+    Subquery(Box<Select>),
+    /// `[NOT] EXISTS (SELECT ...)`.
+    Exists {
+        /// The subquery.
+        subquery: Box<Select>,
+        /// Whether this is `NOT EXISTS`.
+        not: bool,
+    },
+    /// `expr [NOT] IN (SELECT ...)`.
+    InSubquery {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// The subquery.
+        subquery: Box<Select>,
+        /// Whether this is `NOT IN`.
+        not: bool,
+    },
     /// A parenthesized expression.
     Parenthesized(Box<Expr>),
+    /// `expr COLLATE name`.
+    Collate {
+        /// The expression.
+        expr: Box<Expr>,
+        /// Collation name.
+        collation: String,
+    },
 }
 
 impl fmt::Display for Expr {
@@ -171,7 +196,19 @@ impl fmt::Display for Expr {
                     .join(", ");
                 write!(f, "{name}({args})")
             }
+            Self::Subquery(_) => write!(f, "(SELECT ...)"),
+            Self::Exists { not, .. } => {
+                write!(f, "{}EXISTS (SELECT ...)", if *not { "NOT " } else { "" })
+            }
+            Self::InSubquery { expr, not, .. } => {
+                write!(
+                    f,
+                    "{expr} {}IN (SELECT ...)",
+                    if *not { "NOT " } else { "" }
+                )
+            }
             Self::Parenthesized(expr) => write!(f, "({expr})"),
+            Self::Collate { expr, collation } => write!(f, "{expr} COLLATE {collation}"),
         }
     }
 }
@@ -386,6 +423,15 @@ pub struct Compound {
     pub offset: Option<Expr>,
 }
 
+/// A DROP INDEX statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropIndex {
+    /// Index name.
+    pub name: String,
+    /// Whether `IF EXISTS` was given.
+    pub if_exists: bool,
+}
+
 /// A parsed statement.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
@@ -402,6 +448,8 @@ pub enum Statement {
     CreateIndex(CreateIndex),
     /// A DROP TABLE statement.
     DropTable(DropTable),
+    /// A DROP INDEX statement.
+    DropIndex(DropIndex),
     /// An UPDATE statement.
     Update(Update),
     /// A DELETE statement.
@@ -412,6 +460,12 @@ pub enum Statement {
     Commit,
     /// `ROLLBACK [TRANSACTION]`
     Rollback,
+    /// `SAVEPOINT name`
+    Savepoint(String),
+    /// `RELEASE [SAVEPOINT] name`
+    Release(String),
+    /// `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`
+    RollbackTo(String),
 }
 
 /// A column declaration from `CREATE TABLE`.
@@ -421,6 +475,8 @@ pub struct ColumnDef {
     pub name: String,
     /// Whether the column is an alias for the rowid (`INTEGER PRIMARY KEY`).
     pub rowid_alias: bool,
+    /// Declared collation name, if any.
+    pub collation: Option<String>,
 }
 
 /// The parts of a `CREATE TABLE` we need to interpret rows.
