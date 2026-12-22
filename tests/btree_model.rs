@@ -345,10 +345,38 @@ fn table_btree_matches_btreemap_small_pages() {
 }
 
 #[test]
-#[ignore = "known bug: a leaf that needs to split into more than two pages \
-            fails with InvalidDatabase(\"b-tree page overflow\")"]
 fn table_btree_matches_btreemap_wild_payloads() {
     // Reproduces with seed 0x9e3779b97f4a7c15, step 113 on 4096-byte pages.
     let dir = TempDir::new("wild");
     run_model(&dir.0, 4096, BASE_SEED, 400, 40, 250, true);
+}
+
+/// A leaf holding a few large cells may have no valid two-way split at all.
+///
+/// The cells below total more than a page yet no prefix of them leaves both
+/// halves under the 4096-byte limit, so the insert must spread the leaf over
+/// three pages.
+#[test]
+fn table_btree_splits_a_leaf_into_three_pages() {
+    let dir = TempDir::new("three-way");
+    let db = dir.0.join("three-way.db");
+    let mut pager = Pager::open_or_create_with(&db, 4096, 0).unwrap();
+    let root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+    {
+        let mut writer = BtreeWriter::table(&mut pager, root);
+        // Rowid order ends up 1..=6; the 3 KiB row is inserted last.
+        for (rowid, len) in [(1, 94), (2, 915), (4, 1642), (5, 4), (6, 43), (3, 3167)] {
+            writer.insert_row(rowid, &vec![0_u8; len]).unwrap();
+        }
+    }
+    let mut cursor = TableCursor::new(&mut pager, root).unwrap();
+    let mut seen = Vec::new();
+    while let Some(row) = cursor.next_row() {
+        let (rowid, payload) = row.unwrap();
+        seen.push((rowid, payload.len()));
+    }
+    assert_eq!(
+        seen,
+        vec![(1, 94), (2, 915), (3, 3167), (4, 1642), (5, 4), (6, 43)]
+    );
 }

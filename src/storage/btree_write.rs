@@ -274,11 +274,21 @@ struct LeafPath {
     interior: Vec<(u32, usize)>,
 }
 
-/// A page that was split, waiting for a separator in its parent.
+/// A page that was split, waiting for separators in its parent.
+///
+/// A split may produce more than two pages when a few large cells leave no
+/// room for a balanced two-way split. Each entry is a new page to the right of
+/// the previous one, paired with the interior separator that must precede it.
 struct Split {
-    right_page: u32,
-    /// Interior cell whose child pointer is the left page.
-    separator: Vec<u8>,
+    rights: Vec<(u32, Vec<u8>)>,
+}
+
+/// How the cells of a full page are distributed over the pages of a split.
+struct SplitPlan {
+    /// Cell range of each page, in order.
+    groups: Vec<(usize, usize)>,
+    /// Index of the cell promoted into the parent between consecutive groups.
+    promoted: Vec<usize>,
 }
 
 /// Reads and writes rows in a table or index b-tree.
@@ -410,7 +420,7 @@ impl<'p> BtreeWriter<'p> {
             ));
         }
         cells.insert(low, cell);
-        self.finish_insert(&path, cells)
+        self.finish_insert(&path, &cells)
     }
 
     /// Grows the tree by appending a cell to its rightmost leaf.
@@ -421,19 +431,17 @@ impl<'p> BtreeWriter<'p> {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
         cells.push(cell);
-        self.finish_insert(&path, cells)
+        self.finish_insert(&path, &cells)
     }
 
     /// Writes the modified leaf and propagates any split up the tree.
-    fn finish_insert(&mut self, path: &LeafPath, cells: Vec<Vec<u8>>) -> Result<()> {
-        if !self.fits(path.leaf, self.kind.leaf(), &cells)
-            && self.try_rebalance_leaf(path, &cells)?
-        {
+    fn finish_insert(&mut self, path: &LeafPath, cells: &[Vec<u8>]) -> Result<()> {
+        if !self.fits(path.leaf, self.kind.leaf(), cells) && self.try_rebalance_leaf(path, cells)? {
             return Ok(());
         }
 
-        let mut pending = if self.fits(path.leaf, self.kind.leaf(), &cells) {
-            self.write_cells(path.leaf, self.kind.leaf(), &cells, None)?;
+        let mut pending = if self.fits(path.leaf, self.kind.leaf(), cells) {
+            self.write_cells(path.leaf, self.kind.leaf(), cells, None)?;
             None
         } else {
             self.split_page(path.leaf, self.kind.leaf(), cells, None)?
@@ -445,22 +453,32 @@ impl<'p> BtreeWriter<'p> {
             };
             let (_, mut cells, mut rightmost) = self.read_cells(parent)?;
 
+            let count = split.rights.len();
             if child_index < cells.len() {
                 let old_tail = cells[child_index][4..].to_vec();
-                cells[child_index] = split.separator;
-                let mut new_cell = split.right_page.to_be_bytes().to_vec();
+                // The first separator replaces the old cell for this child.
+                cells[child_index].clone_from(&split.rights[0].1);
+                // Later separators each introduce the next new page.
+                for (offset, (_, separator)) in split.rights.iter().enumerate().skip(1) {
+                    cells.insert(child_index + offset, separator.clone());
+                }
+                // The final cell keeps the old key for the last new page.
+                let last_page = split.rights[count - 1].0;
+                let mut new_cell = last_page.to_be_bytes().to_vec();
                 new_cell.extend_from_slice(&old_tail);
-                cells.insert(child_index + 1, new_cell);
+                cells.insert(child_index + count, new_cell);
             } else {
-                cells.push(split.separator);
-                rightmost = Some(split.right_page);
+                for (_, separator) in &split.rights {
+                    cells.push(separator.clone());
+                }
+                rightmost = Some(split.rights[count - 1].0);
             }
 
             pending = if self.fits(parent, self.kind.interior(), &cells) {
                 self.write_cells(parent, self.kind.interior(), &cells, rightmost)?;
                 None
             } else {
-                self.split_page(parent, self.kind.interior(), cells, rightmost)?
+                self.split_page(parent, self.kind.interior(), &cells, rightmost)?
             };
         }
         Ok(())
@@ -1029,6 +1047,10 @@ impl<'p> BtreeWriter<'p> {
 
     fn fits(&self, pgno: u32, kind: u8, cells: &[Vec<u8>]) -> bool {
         let header_offset = if pgno == 1 { 100 } else { 0 };
+        self.fits_cells(header_offset, kind, cells)
+    }
+
+    fn fits_cells(&self, header_offset: usize, kind: u8, cells: &[Vec<u8>]) -> bool {
         let header_size = if matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX) {
             12
         } else {
@@ -1170,12 +1192,84 @@ impl<'p> BtreeWriter<'p> {
         Ok(separator)
     }
 
+    /// Chooses how the cells of a full page are distributed over pages.
+    ///
+    /// Returns the cell range of each page and, for pages that promote a cell
+    /// into their parent (index leaves and interior pages), the index of each
+    /// promoted cell. A balanced two-way split is preferred; when the cells
+    /// are too large for that, greedy packing uses as many pages as needed.
+    fn plan_split(&self, cells: &[Vec<u8>], kind: u8, header_offset: usize) -> Result<SplitPlan> {
+        let promoting = kind != PAGE_LEAF_TABLE;
+        let len = cells.len();
+        let mid = split_point(cells, kind, header_offset);
+        if promoting {
+            if mid >= 2 && mid < len {
+                let promoted = mid - 1;
+                if self.fits_cells(header_offset, kind, &cells[..promoted])
+                    && self.fits_cells(header_offset, kind, &cells[mid..])
+                {
+                    return Ok(SplitPlan {
+                        groups: vec![(0, promoted), (mid, len)],
+                        promoted: vec![promoted],
+                    });
+                }
+            }
+        } else if mid > 0
+            && mid < len
+            && self.fits_cells(header_offset, kind, &cells[..mid])
+            && self.fits_cells(header_offset, kind, &cells[mid..])
+        {
+            return Ok(SplitPlan {
+                groups: vec![(0, mid), (mid, len)],
+                promoted: Vec::new(),
+            });
+        }
+
+        // Greedy packing: fill each page as far as it goes.
+        let mut groups = Vec::new();
+        let mut promoted = Vec::new();
+        let mut start = 0;
+        loop {
+            if start >= len {
+                // The last cell was promoted, so the final page is empty.
+                groups.push((start, start));
+                break;
+            }
+            let mut end = start;
+            while end < len && self.fits_cells(header_offset, kind, &cells[start..=end]) {
+                end += 1;
+            }
+            if end == start {
+                return Err(Error::InvalidDatabase("a cell does not fit in a page"));
+            }
+            if end == len {
+                groups.push((start, end));
+                break;
+            }
+            if !promoting {
+                groups.push((start, end));
+                start = end;
+                continue;
+            }
+            // Promote the first cell that does not fit, keeping the final
+            // page non-empty when there is a choice.
+            let mut promote = end;
+            if promote + 1 == len && promote > start + 1 {
+                promote -= 1;
+            }
+            groups.push((start, promote));
+            promoted.push(promote);
+            start = promote + 1;
+        }
+        Ok(SplitPlan { groups, promoted })
+    }
+
     /// Splits a full page. A root split finishes the operation in place.
     fn split_page(
         &mut self,
         pgno: u32,
         kind: u8,
-        cells: Vec<Vec<u8>>,
+        cells: &[Vec<u8>],
         rightmost: Option<u32>,
     ) -> Result<Option<Split>> {
         if pgno == self.root {
@@ -1183,96 +1277,98 @@ impl<'p> BtreeWriter<'p> {
             return Ok(None);
         }
 
-        let mid = split_point(&cells, kind, 0);
-        let mut left = cells;
-        let right = left.split_off(mid);
-        if left.is_empty() {
-            return Err(Error::InvalidDatabase("split produced an empty page"));
+        let SplitPlan { groups, promoted } = self.plan_split(cells, kind, 0)?;
+        let interior = matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
+        let promoting = kind != PAGE_LEAF_TABLE;
+
+        let mut pages = Vec::with_capacity(groups.len());
+        pages.push(pgno);
+        for _ in 1..groups.len() {
+            pages.push(self.pager.allocate_page()?);
         }
 
-        let (separator, left_rightmost) = if kind == self.kind.leaf() {
-            if self.kind == TreeKind::Index {
-                // Index interior cells are real entries: promote the median
-                // instead of copying a separator from the left leaf.
-                let promoted = left.pop().expect("left is not empty");
-                if left.is_empty() {
-                    return Err(Error::InvalidDatabase("index split promoted too much"));
-                }
-                let mut separator = pgno.to_be_bytes().to_vec();
-                separator.extend_from_slice(&promoted);
-                (separator, None)
+        let mut rights = Vec::with_capacity(groups.len() - 1);
+        let mut group_rightmost = vec![None; groups.len()];
+        for index in 1..groups.len() {
+            let separator = if interior {
+                let cell = &cells[promoted[index - 1]];
+                group_rightmost[index - 1] = Some(interior_child(cell)?);
+                let mut separator = cell.clone();
+                separator[0..4].copy_from_slice(&pages[index - 1].to_be_bytes());
+                separator
+            } else if promoting {
+                // Index leaf: the promoted entry leaves the leaf for the parent.
+                let mut separator = pages[index - 1].to_be_bytes().to_vec();
+                separator.extend_from_slice(&cells[promoted[index - 1]]);
+                separator
             } else {
-                (
-                    self.separator_from_leaf(left.last().expect("left is not empty"), pgno)?,
-                    None,
-                )
-            }
-        } else {
-            let promoted = left.pop().expect("left is not empty");
-            if left.is_empty() {
-                return Err(Error::InvalidDatabase("split left an empty interior page"));
-            }
-            let child = interior_child(&promoted)?;
-            let mut separator = promoted;
-            separator[0..4].copy_from_slice(&pgno.to_be_bytes());
-            (separator, Some(child))
-        };
-
-        let right_page = self.pager.allocate_page()?;
-        self.write_cells(pgno, kind, &left, left_rightmost)?;
-        self.write_cells(right_page, kind, &right, rightmost)?;
-        Ok(Some(Split {
-            right_page,
-            separator,
-        }))
+                let last = groups[index - 1].1 - 1;
+                self.separator_from_leaf(&cells[last], pages[index - 1])?
+            };
+            rights.push((pages[index], separator));
+        }
+        if interior {
+            group_rightmost[groups.len() - 1] = rightmost;
+        }
+        for (index, &(start, end)) in groups.iter().enumerate() {
+            self.write_cells(
+                pages[index],
+                kind,
+                &cells[start..end],
+                group_rightmost[index],
+            )?;
+        }
+        Ok(Some(Split { rights }))
     }
 
     fn split_root(
         &mut self,
         root: u32,
         kind: u8,
-        cells: Vec<Vec<u8>>,
+        cells: &[Vec<u8>],
         rightmost: Option<u32>,
     ) -> Result<()> {
-        let header_offset = if root == 1 { 100 } else { 0 };
-        let mid = split_point(&cells, kind, header_offset);
-        let mut left = cells;
-        let right = left.split_off(mid);
-        if left.is_empty() {
-            return Err(Error::InvalidDatabase("root split produced an empty page"));
+        let SplitPlan { groups, promoted } = self.plan_split(cells, kind, 0)?;
+        let interior = matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
+        let promoting = kind != PAGE_LEAF_TABLE;
+
+        let mut pages = Vec::with_capacity(groups.len());
+        for _ in &groups {
+            pages.push(self.pager.allocate_page()?);
         }
 
-        let left_page = self.pager.allocate_page()?;
-        let right_page = self.pager.allocate_page()?;
-        let (separator, left_rightmost) = if kind == self.kind.leaf() {
-            if self.kind == TreeKind::Index {
-                let promoted = left.pop().expect("left is not empty");
-                if left.is_empty() {
-                    return Err(Error::InvalidDatabase("index split promoted too much"));
-                }
-                let mut separator = left_page.to_be_bytes().to_vec();
-                separator.extend_from_slice(&promoted);
-                (separator, None)
+        let mut separators = Vec::with_capacity(groups.len() - 1);
+        let mut group_rightmost = vec![None; groups.len()];
+        for index in 1..groups.len() {
+            let separator = if interior {
+                let cell = &cells[promoted[index - 1]];
+                group_rightmost[index - 1] = Some(interior_child(cell)?);
+                let mut separator = cell.clone();
+                separator[0..4].copy_from_slice(&pages[index - 1].to_be_bytes());
+                separator
+            } else if promoting {
+                let mut separator = pages[index - 1].to_be_bytes().to_vec();
+                separator.extend_from_slice(&cells[promoted[index - 1]]);
+                separator
             } else {
-                (
-                    self.separator_from_leaf(left.last().expect("left is not empty"), left_page)?,
-                    None,
-                )
-            }
-        } else {
-            let promoted = left.pop().expect("left is not empty");
-            if left.is_empty() {
-                return Err(Error::InvalidDatabase("split left an empty interior page"));
-            }
-            let child = interior_child(&promoted)?;
-            let mut separator = promoted;
-            separator[0..4].copy_from_slice(&left_page.to_be_bytes());
-            (separator, Some(child))
-        };
-
-        self.write_cells(left_page, kind, &left, left_rightmost)?;
-        self.write_cells(right_page, kind, &right, rightmost)?;
-        self.write_cells(root, self.kind.interior(), &[separator], Some(right_page))
+                let last = groups[index - 1].1 - 1;
+                self.separator_from_leaf(&cells[last], pages[index - 1])?
+            };
+            separators.push(separator);
+        }
+        if interior {
+            group_rightmost[groups.len() - 1] = rightmost;
+        }
+        for (index, &(start, end)) in groups.iter().enumerate() {
+            self.write_cells(
+                pages[index],
+                kind,
+                &cells[start..end],
+                group_rightmost[index],
+            )?;
+        }
+        let last = *pages.last().expect("a split has at least one page");
+        self.write_cells(root, self.kind.interior(), &separators, Some(last))
     }
 }
 
