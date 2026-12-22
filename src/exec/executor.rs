@@ -1058,9 +1058,9 @@ impl WindowRun<'_> {
             1
         };
         let target = if self.kind == WindowKind::Lag {
-            position as i64 - offset
+            (position as i64).saturating_sub(offset)
         } else {
-            position as i64 + offset
+            (position as i64).saturating_add(offset)
         };
         if let Ok(target) = usize::try_from(target)
             && target < sorted.len()
@@ -1193,7 +1193,9 @@ impl WindowRun<'_> {
                 let start = rows_bound(&frame.start, position).clamp(0, n_i64) as usize;
                 let end = match &frame.end {
                     CompiledBound::UnboundedFollowing => n,
-                    bound => (rows_bound(bound, position) + 1).clamp(0, n_i64) as usize,
+                    bound => rows_bound(bound, position)
+                        .saturating_add(1)
+                        .clamp(0, n_i64) as usize,
                 };
                 (start, end)
             }
@@ -1349,9 +1351,13 @@ impl WindowRun<'_> {
 fn rows_bound(bound: &CompiledBound, position: usize) -> i64 {
     match bound {
         CompiledBound::UnboundedPreceding => 0,
-        CompiledBound::Preceding(offset) => position as i64 - frame_offset(offset) as i64,
+        CompiledBound::Preceding(offset) => {
+            (position as i64).saturating_sub_unsigned(frame_offset(offset) as u64)
+        }
         CompiledBound::CurrentRow => position as i64,
-        CompiledBound::Following(offset) => position as i64 + frame_offset(offset) as i64,
+        CompiledBound::Following(offset) => {
+            (position as i64).saturating_add_unsigned(frame_offset(offset) as u64)
+        }
         CompiledBound::UnboundedFollowing => i64::MAX,
     }
 }
@@ -1359,9 +1365,13 @@ fn rows_bound(bound: &CompiledBound, position: usize) -> i64 {
 fn groups_bound(bound: &CompiledBound, group: usize) -> i64 {
     match bound {
         CompiledBound::UnboundedPreceding => 0,
-        CompiledBound::Preceding(offset) => group as i64 - frame_offset(offset) as i64,
+        CompiledBound::Preceding(offset) => {
+            (group as i64).saturating_sub_unsigned(frame_offset(offset) as u64)
+        }
         CompiledBound::CurrentRow => group as i64,
-        CompiledBound::Following(offset) => group as i64 + frame_offset(offset) as i64,
+        CompiledBound::Following(offset) => {
+            (group as i64).saturating_add_unsigned(frame_offset(offset) as u64)
+        }
         CompiledBound::UnboundedFollowing => i64::MAX,
     }
 }
