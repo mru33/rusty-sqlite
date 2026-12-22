@@ -7000,11 +7000,8 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
                 ConflictAction::Ignore => continue,
                 ConflictAction::Replace => return Err(err),
                 other => {
-                    if other == ConflictAction::Fail {
-                        // FAIL keeps the rows already written, and their
-                        // sequence updates, before stopping.
-                        allocator.finish(pager)?;
-                    }
+                    // FAIL keeps the rows already written, but SQLite does
+                    // not write sqlite_sequence for it.
                     return Err(as_conflict(err, other));
                 }
             }
@@ -7079,9 +7076,6 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
                 }
                 other => {
                     let message = source.message(&table_name, &def, &indexes, alias_index);
-                    if other == ConflictAction::Fail {
-                        allocator.finish(pager)?;
-                    }
                     return Err(Error::Conflict {
                         action: other,
                         message,
