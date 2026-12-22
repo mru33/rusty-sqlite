@@ -417,6 +417,12 @@ impl<'p> BtreeWriter<'p> {
     /// Tries to make room by sharing cells with a sibling page instead of
     /// splitting. Returns whether the pages were rewritten.
     fn try_rebalance_leaf(&mut self, path: &LeafPath, cells: &[Vec<u8>]) -> Result<bool> {
+        // An index interior separator is itself a data entry, so sharing
+        // cells with a sibling would have to move that entry too. Skip
+        // redistribution for index trees and split instead.
+        if self.kind == TreeKind::Index {
+            return Ok(false);
+        }
         let Some(&(parent, child_index)) = path.interior.last() else {
             return Ok(false);
         };
@@ -749,10 +755,22 @@ impl<'p> BtreeWriter<'p> {
         }
 
         let (separator, left_rightmost) = if kind == self.kind.leaf() {
-            (
-                self.separator_from_leaf(left.last().expect("left is not empty"), pgno)?,
-                None,
-            )
+            if self.kind == TreeKind::Index {
+                // Index interior cells are real entries: promote the median
+                // instead of copying a separator from the left leaf.
+                let promoted = left.pop().expect("left is not empty");
+                if left.is_empty() {
+                    return Err(Error::InvalidDatabase("index split promoted too much"));
+                }
+                let mut separator = pgno.to_be_bytes().to_vec();
+                separator.extend_from_slice(&promoted);
+                (separator, None)
+            } else {
+                (
+                    self.separator_from_leaf(left.last().expect("left is not empty"), pgno)?,
+                    None,
+                )
+            }
         } else {
             let promoted = left.pop().expect("left is not empty");
             let child = interior_child(&promoted)?;
@@ -788,10 +806,20 @@ impl<'p> BtreeWriter<'p> {
         let left_page = self.pager.allocate_page()?;
         let right_page = self.pager.allocate_page()?;
         let (separator, left_rightmost) = if kind == self.kind.leaf() {
-            (
-                self.separator_from_leaf(left.last().expect("left is not empty"), left_page)?,
-                None,
-            )
+            if self.kind == TreeKind::Index {
+                let promoted = left.pop().expect("left is not empty");
+                if left.is_empty() {
+                    return Err(Error::InvalidDatabase("index split promoted too much"));
+                }
+                let mut separator = left_page.to_be_bytes().to_vec();
+                separator.extend_from_slice(&promoted);
+                (separator, None)
+            } else {
+                (
+                    self.separator_from_leaf(left.last().expect("left is not empty"), left_page)?,
+                    None,
+                )
+            }
         } else {
             let promoted = left.pop().expect("left is not empty");
             let child = interior_child(&promoted)?;

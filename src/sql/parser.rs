@@ -1413,6 +1413,7 @@ impl<'a> Parser<'a> {
 
         let mut pending: Vec<PendingColumn> = Vec::new();
         let mut table_pk: Vec<String> = Vec::new();
+        let mut primary_key: Vec<IndexedColumn> = Vec::new();
         let mut table_constraints: Vec<PendingConstraint> = Vec::new();
         let mut not_null: Vec<usize> = Vec::new();
         let mut defaults: Vec<(usize, Expr)> = Vec::new();
@@ -1538,6 +1539,13 @@ impl<'a> Parser<'a> {
                     if autoincrement {
                         column_autoincrement = Some(column_index);
                     }
+                    if column_pk {
+                        primary_key.push(IndexedColumn {
+                            column: column_index,
+                            collation: collation.clone(),
+                            descending: pk_descending,
+                        });
+                    }
                     if segment[index..].windows(2).any(|window| {
                         matches!(window[0], TokenKind::Keyword(Keyword::Not))
                             && matches!(window[1], TokenKind::Keyword(Keyword::Null))
@@ -1639,6 +1647,9 @@ impl<'a> Parser<'a> {
             {
                 continue;
             }
+            if constraint.origin == IndexOrigin::PrimaryKey {
+                primary_key.clone_from(&indexed);
+            }
             add_auto_index(
                 &mut auto_indexes,
                 AutoIndex {
@@ -1660,6 +1671,20 @@ impl<'a> Parser<'a> {
         if without_rowid {
             for column in &mut columns {
                 column.rowid_alias = false;
+            }
+            // An INTEGER PRIMARY KEY is not a rowid alias here, but the
+            // parser skipped its automatic index while rowid_alias was still
+            // set. Keep an entry for metadata (table_info's pk column)
+            // without disturbing the numbering of UNIQUE autoindexes.
+            if !primary_key.is_empty()
+                && !auto_indexes
+                    .iter()
+                    .any(|auto| auto.origin == IndexOrigin::PrimaryKey)
+            {
+                auto_indexes.push(AutoIndex {
+                    columns: primary_key.clone(),
+                    origin: IndexOrigin::PrimaryKey,
+                });
             }
         }
 
@@ -1694,6 +1719,7 @@ impl<'a> Parser<'a> {
             TableDef {
                 columns,
                 without_rowid,
+                primary_key,
                 not_null,
                 defaults,
                 checks,

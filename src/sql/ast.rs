@@ -850,6 +850,8 @@ pub struct TableDef {
     pub columns: Vec<ColumnDef>,
     /// Whether the table is `WITHOUT ROWID` (stored as an index b-tree).
     pub without_rowid: bool,
+    /// Primary key columns in PK-clause order.
+    pub primary_key: Vec<IndexedColumn>,
     /// Indexes of columns declared `NOT NULL`.
     pub not_null: Vec<usize>,
     /// Column defaults, as (column index, expression).

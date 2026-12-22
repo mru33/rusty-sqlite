@@ -9,9 +9,9 @@ use crate::{
     sql::{
         ast::{
             AutoIndex, BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, CreateTrigger,
-            CreateView, Delete, DropIndex, DropTable, DropTrigger, DropView, Expr, Insert,
-            InsertSource, JoinKind, Literal, RaiseAction, Select, SelectItem, Statement, TableDef,
-            TableRef, TableSource, TriggerTiming, Update, With,
+            CreateView, Delete, DropIndex, DropTable, DropTrigger, DropView, Expr, IndexOrigin,
+            IndexedColumn, Insert, InsertSource, JoinKind, Literal, RaiseAction, Select,
+            SelectItem, Statement, TableDef, TableRef, TableSource, TriggerTiming, Update, With,
         },
         parser,
     },
@@ -930,6 +930,10 @@ struct TableInfo {
     affinities: Vec<Affinity>,
     alias_indices: Vec<usize>,
     indexes: Vec<IndexInfo>,
+    without_rowid: bool,
+    pk_columns: Vec<IndexedColumn>,
+    /// Record field position -> declared column index, for WITHOUT ROWID tables.
+    record_layout: Vec<usize>,
 }
 
 fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
@@ -958,6 +962,9 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
             ],
             alias_indices: Vec::new(),
             indexes: Vec::new(),
+            without_rowid: false,
+            pk_columns: Vec::new(),
+            record_layout: Vec::new(),
         });
     }
 
@@ -972,9 +979,6 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
         .as_deref()
         .ok_or(Error::Unsupported("virtual tables"))?;
     let def = parser::parse_table_def(sql)?;
-    if def.without_rowid {
-        return Err(Error::Unsupported("WITHOUT ROWID tables"));
-    }
 
     let columns: Vec<String> = def
         .columns
@@ -990,7 +994,18 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
         .filter(|(_, column)| column.rowid_alias)
         .map(|(index, _)| index)
         .collect();
-    let indexes = readable_indexes(&entries, table_name, &def);
+    let indexes = if def.without_rowid {
+        // Secondary indexes on WITHOUT ROWID tables end with primary key
+        // columns instead of a rowid, which the read path does not model yet.
+        Vec::new()
+    } else {
+        readable_indexes(&entries, table_name, &def)
+    };
+    let record_layout = if def.without_rowid {
+        without_rowid_layout(&def)
+    } else {
+        Vec::new()
+    };
 
     Ok(TableInfo {
         name: table_ref
@@ -1003,7 +1018,40 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
         affinities,
         alias_indices,
         indexes,
+        without_rowid: def.without_rowid,
+        pk_columns: def.primary_key.clone(),
+        record_layout,
     })
+}
+
+/// Maps each record field of a WITHOUT ROWID table to its declared column.
+///
+/// Fields are the primary key columns (deduplicated by column and collation)
+/// followed by the remaining columns in declared order.
+fn without_rowid_layout(def: &TableDef) -> Vec<usize> {
+    let mut layout: Vec<usize> = Vec::new();
+    let mut seen: Vec<(usize, Option<String>)> = Vec::new();
+    for pk in &def.primary_key {
+        let collation = pk.collation.clone().or_else(|| {
+            def.columns
+                .get(pk.column)
+                .and_then(|column| column.collation.clone())
+        });
+        if seen
+            .iter()
+            .any(|(column, existing)| *column == pk.column && *existing == collation)
+        {
+            continue;
+        }
+        seen.push((pk.column, collation));
+        layout.push(pk.column);
+    }
+    for index in 0..def.columns.len() {
+        if !layout.contains(&index) {
+            layout.push(index);
+        }
+    }
+    layout
 }
 
 /// Resolves each column's declared collation, defaulting to BINARY.
@@ -1040,7 +1088,12 @@ fn default_values(def: &TableDef) -> Result<Vec<Value>> {
 
 /// Enforces NOT NULL and CHECK constraints for one row.
 #[allow(clippy::float_cmp)]
-fn check_constraints(table: &str, def: &TableDef, values: &[Value], rowid: i64) -> Result<()> {
+fn check_constraints(
+    table: &str,
+    def: &TableDef,
+    values: &[Value],
+    rowid: Option<i64>,
+) -> Result<()> {
     for &index in &def.not_null {
         let column = &def.columns[index];
         if !column.rowid_alias && values.get(index).is_none_or(Value::is_null) {
@@ -1067,7 +1120,7 @@ fn check_constraints(table: &str, def: &TableDef, values: &[Value], rowid: i64) 
         values,
         collations: &collations,
         affinities: &affinities,
-        rowid: Some(rowid),
+        rowid,
     }];
     let context = RowContext { tables: &scope };
     for check in &def.checks {
@@ -1084,6 +1137,44 @@ fn check_constraints(table: &str, def: &TableDef, values: &[Value], rowid: i64) 
 }
 
 fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Result<Source> {
+    let mut rows = Vec::new();
+
+    if info.without_rowid {
+        // A WITHOUT ROWID table is an index b-tree whose records hold the
+        // primary key columns first, then the remaining columns.
+        let mut cursor = IndexCursor::seek(pager, info.root, &[])?;
+        while let Some(entry) = cursor.next_row() {
+            let fields = record::parse(&entry?)?;
+            let mut values = vec![Value::Null; info.columns.len()];
+            let mut seen = vec![false; info.columns.len()];
+            let pk_fields = info.pk_columns.len();
+            for (position, (field, &column)) in fields.iter().zip(&info.record_layout).enumerate() {
+                // A repeated primary key column keeps its first occurrence.
+                if position < pk_fields && seen[column] {
+                    continue;
+                }
+                if let Some(slot) = values.get_mut(column) {
+                    *slot = field.clone();
+                    seen[column] = true;
+                }
+            }
+            restore_real_affinity(info, &mut values);
+            rows.push(SourceRow {
+                values,
+                rowids: vec![None],
+            });
+        }
+        return Ok(Source {
+            tables: vec![SourceTable {
+                name: info.name.clone(),
+                columns: info.columns.clone(),
+                collations: info.collations.clone(),
+                affinities: info.affinities.clone(),
+            }],
+            rows,
+        });
+    }
+
     let scanned = if let Some((start, end)) = filter.and_then(|filter| rowid_bounds(filter, info)) {
         table::scan_range(pager, info.root, start, end)?
     } else if let Some((index, probe)) =
@@ -1102,21 +1193,12 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
         table::scan(pager, info.root)?
     };
 
-    let mut rows = Vec::with_capacity(scanned.len());
     for (rowid, mut values) in scanned {
         values.resize(info.columns.len(), Value::Null);
         for &index in &info.alias_indices {
             values[index] = Value::Integer(rowid);
         }
-        // SQLite stores integral reals as integers and restores them for
-        // REAL-affinity columns on read.
-        for (index, affinity) in info.affinities.iter().enumerate() {
-            if *affinity == Affinity::Real
-                && let Some(Value::Integer(integer)) = values.get(index)
-            {
-                values[index] = Value::Real(*integer as f64);
-            }
-        }
+        restore_real_affinity(info, &mut values);
         rows.push(SourceRow {
             values,
             rowids: vec![Some(rowid)],
@@ -1132,6 +1214,18 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
         }],
         rows,
     })
+}
+
+/// SQLite stores integral reals as integers and restores them for
+/// REAL-affinity columns on read.
+fn restore_real_affinity(info: &TableInfo, values: &mut [Value]) {
+    for (index, affinity) in info.affinities.iter().enumerate() {
+        if *affinity == Affinity::Real
+            && let Some(Value::Integer(integer)) = values.get(index)
+        {
+            values[index] = Value::Real(*integer as f64);
+        }
+    }
 }
 
 fn load_table(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) -> Result<Source> {
@@ -1618,6 +1712,13 @@ impl CteResolver {
 /// Replaces views in the FROM clause with their definitions.
 fn resolve_views(pager: &mut Pager, select: &mut Select) -> Result<()> {
     for table_ref in &mut select.from {
+        if let TableSource::Subquery(inner) = &mut table_ref.source {
+            // Resolve views inside a derived table while the enclosing
+            // view is still on the stack, so cycles through subqueries are
+            // caught instead of recursing forever at execution time.
+            resolve_views(pager, inner)?;
+            continue;
+        }
         let TableSource::Table(name) = &table_ref.source else {
             continue;
         };
@@ -1888,6 +1989,7 @@ fn readable_indexes(
                 column_indices,
                 collations,
                 unique: false,
+                pk_suffix: Vec::new(),
             });
         }
     }
@@ -1979,6 +2081,9 @@ fn rowid_bounds(expr: &Expr, info: &TableInfo) -> Option<(Option<i64>, Option<i6
 }
 
 fn is_rowid_column(expr: &Expr, info: &TableInfo) -> bool {
+    if info.without_rowid {
+        return false;
+    }
     let Expr::Column { name, .. } = expr else {
         return false;
     };
@@ -2690,9 +2795,6 @@ fn load_table_for_write(pager: &mut Pager, name: &str) -> Result<(u32, TableDef,
         .as_deref()
         .ok_or(Error::Unsupported("virtual tables"))?;
     let def = parser::parse_table_def(sql)?;
-    if def.without_rowid {
-        return Err(Error::Unsupported("WITHOUT ROWID tables"));
-    }
     Ok((entry.root_page, def, entry.name.clone()))
 }
 
@@ -2718,12 +2820,161 @@ fn load_rows_with_alias(pager: &mut Pager, root: u32, def: &TableDef) -> Result<
     Ok((columns, rows))
 }
 
+/// Encodes one row of a WITHOUT ROWID table: primary key fields first, then
+/// the remaining columns in declared order.
+fn without_rowid_payload(def: &TableDef, values: &[Value]) -> Vec<u8> {
+    let record: Vec<Value> = without_rowid_layout(def)
+        .iter()
+        .map(|&column| values.get(column).cloned().unwrap_or(Value::Null))
+        .collect();
+    record::encode(&record)
+}
+
+/// Loads every row of a WITHOUT ROWID table in declared column order.
+fn load_without_rowid_rows(
+    pager: &mut Pager,
+    root: u32,
+    def: &TableDef,
+) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let layout = without_rowid_layout(def);
+    let mut rows = Vec::new();
+    let mut cursor = IndexCursor::seek(pager, root, &[])?;
+    while let Some(entry) = cursor.next_row() {
+        let fields = record::parse(&entry?)?;
+        let mut values = vec![Value::Null; columns.len()];
+        let mut seen = vec![false; columns.len()];
+        for (field, &column) in fields.iter().zip(&layout) {
+            if let Some(slot) = values.get_mut(column)
+                && !seen[column]
+            {
+                *slot = field.clone();
+                seen[column] = true;
+            }
+        }
+        rows.push(values);
+    }
+    Ok((columns, rows))
+}
+
+/// Collations of the primary key columns, in PK order.
+fn without_rowid_key_collations(def: &TableDef) -> Vec<Collation> {
+    def.primary_key
+        .iter()
+        .map(|pk| {
+            pk.collation
+                .as_deref()
+                .and_then(Collation::from_name)
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Enforces the implicit NOT NULL and uniqueness of a WITHOUT ROWID
+/// primary key.
+fn check_without_rowid_pk(
+    pager: &mut Pager,
+    root: u32,
+    def: &TableDef,
+    values: &[Value],
+    table: &str,
+) -> Result<()> {
+    let mut key = Vec::with_capacity(def.primary_key.len());
+    for pk in &def.primary_key {
+        let value = values.get(pk.column).cloned().unwrap_or(Value::Null);
+        if value.is_null() {
+            let column = def
+                .columns
+                .get(pk.column)
+                .map_or("", |column| column.name.as_str());
+            return Err(Error::Constraint(format!(
+                "NOT NULL constraint failed: {table}.{column}"
+            )));
+        }
+        key.push(value);
+    }
+    if key.iter().any(Value::is_nan) {
+        return Ok(());
+    }
+    if key_exists(pager, root, &key, &without_rowid_key_collations(def))? {
+        let columns: Vec<String> = def
+            .primary_key
+            .iter()
+            .map(|pk| def.columns[pk.column].name.clone())
+            .collect();
+        return Err(unique_constraint_error(table, &columns));
+    }
+    Ok(())
+}
+
+/// Rebuilds a WITHOUT ROWID table and its secondary indexes from `rows`.
+///
+/// Index interior pages hold real entries, which the incremental delete path
+/// cannot remove, so UPDATE and DELETE rewrite the trees instead.
+fn rebuild_without_rowid(
+    pager: &mut Pager,
+    root: u32,
+    def: &TableDef,
+    indexes: &[IndexInfo],
+    table: &str,
+    rows: &[Vec<Value>],
+) -> Result<()> {
+    free::free_children(pager, root)?;
+    BtreeWriter::index(pager, root).reset()?;
+    for index in indexes {
+        free::free_children(pager, index.root)?;
+        BtreeWriter::index(pager, index.root).reset()?;
+    }
+    for values in rows {
+        check_without_rowid_pk(pager, root, def, values, table)?;
+        check_index_conflicts(pager, indexes, values, table, def)?;
+        let payload = without_rowid_payload(def, values);
+        BtreeWriter::index(pager, root).insert_entry(&payload)?;
+        insert_index_entries(pager, indexes, values, None)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct IndexInfo {
     root: u32,
     column_indices: Vec<usize>,
     collations: Vec<Collation>,
     unique: bool,
+    /// Primary key columns appended after the key on WITHOUT ROWID tables.
+    pk_suffix: Vec<usize>,
+}
+
+/// Resolves a column's effective collation for index ordering.
+fn column_collation(def: &TableDef, indexed: &IndexedColumn) -> Option<String> {
+    indexed.collation.clone().or_else(|| {
+        def.columns
+            .get(indexed.column)
+            .and_then(|c| c.collation.clone())
+    })
+}
+
+/// Primary key columns not already present in an index key, in PK order.
+fn primary_key_suffix(def: &TableDef, key: &[(usize, Option<String>)]) -> Vec<usize> {
+    if !def.without_rowid {
+        return Vec::new();
+    }
+    let mut suffix = Vec::new();
+    for pk in &def.primary_key {
+        let collation = column_collation(def, pk);
+        if key
+            .iter()
+            .any(|(column, existing)| *column == pk.column && *existing == collation)
+        {
+            continue;
+        }
+        suffix.push(pk.column);
+    }
+    suffix
 }
 
 fn load_indexes(pager: &mut Pager, table_name: &str, def: &TableDef) -> Result<Vec<IndexInfo>> {
@@ -2773,6 +3024,14 @@ fn load_indexes(pager: &mut Pager, table_name: &str, def: &TableDef) -> Result<V
                 column_indices,
                 collations,
                 unique: true,
+                pk_suffix: {
+                    let key: Vec<(usize, Option<String>)> = constraint
+                        .columns
+                        .iter()
+                        .map(|column| (column.column, column_collation(def, column)))
+                        .collect();
+                    primary_key_suffix(def, &key)
+                },
             });
             continue;
         };
@@ -2803,11 +3062,16 @@ fn load_indexes(pager: &mut Pager, table_name: &str, def: &TableDef) -> Result<V
                     .unwrap_or_default()
             })
             .collect();
+        let key: Vec<(usize, Option<String>)> = column_indices
+            .iter()
+            .map(|&index| (index, def.columns[index].collation.clone()))
+            .collect();
         indexes.push(IndexInfo {
             root: entry.root_page,
             column_indices,
             collations,
             unique: false,
+            pk_suffix: primary_key_suffix(def, &key),
         });
     }
     Ok(indexes)
@@ -2836,14 +3100,29 @@ fn index_record(column_indices: &[usize], values: &[Value], rowid: i64) -> Vec<V
     record
 }
 
+/// Encodes one secondary index entry. WITHOUT ROWID indexes end with the
+/// primary key columns instead of a rowid.
+fn index_record_for(index: &IndexInfo, values: &[Value], rowid: Option<i64>) -> Vec<Value> {
+    let mut record: Vec<Value> = index
+        .column_indices
+        .iter()
+        .map(|&column| values[column].clone())
+        .collect();
+    match rowid {
+        Some(rowid) => record.push(Value::Integer(rowid)),
+        None => record.extend(index.pk_suffix.iter().map(|&column| values[column].clone())),
+    }
+    record
+}
+
 fn insert_index_entries(
     pager: &mut Pager,
     indexes: &[IndexInfo],
     values: &[Value],
-    rowid: i64,
+    rowid: Option<i64>,
 ) -> Result<()> {
     for index in indexes {
-        let payload = record::encode(&index_record(&index.column_indices, values, rowid));
+        let payload = record::encode(&index_record_for(index, values, rowid));
         BtreeWriter::index(pager, index.root).insert_entry(&payload)?;
     }
     Ok(())
@@ -2853,10 +3132,10 @@ fn delete_index_entries(
     pager: &mut Pager,
     indexes: &[IndexInfo],
     values: &[Value],
-    rowid: i64,
+    rowid: Option<i64>,
 ) -> Result<()> {
     for index in indexes {
-        let payload = record::encode(&index_record(&index.column_indices, values, rowid));
+        let payload = record::encode(&index_record_for(index, values, rowid));
         if !BtreeWriter::index(pager, index.root).delete_entry(&payload)? {
             return Err(Error::InvalidDatabase("index entry not found"));
         }
@@ -2892,17 +3171,26 @@ fn compare_key_columns(values: &[Value], key: &[Value], collations: &[Collation]
     Ordering::Equal
 }
 
-fn index_key_exists(pager: &mut Pager, index: &IndexInfo, key: &[Value]) -> Result<bool> {
-    let mut cursor = IndexCursor::seek(pager, index.root, key)?;
+fn key_exists(
+    pager: &mut Pager,
+    root: u32,
+    key: &[Value],
+    collations: &[Collation],
+) -> Result<bool> {
+    let mut cursor = IndexCursor::seek(pager, root, key)?;
     while let Some(entry) = cursor.next_row() {
         let values = record::parse(&entry?)?;
-        match compare_key_columns(&values, key, &index.collations) {
+        match compare_key_columns(&values, key, collations) {
             Ordering::Less => {}
             Ordering::Equal => return Ok(true),
             Ordering::Greater => return Ok(false),
         }
     }
     Ok(false)
+}
+
+fn index_key_exists(pager: &mut Pager, index: &IndexInfo, key: &[Value]) -> Result<bool> {
+    key_exists(pager, index.root, key, &index.collations)
 }
 
 fn unique_constraint_error(table: &str, columns: &[String]) -> Error {
@@ -2990,9 +3278,25 @@ fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
     }
 
     let index_root = btree_write::create_empty_tree(pager, btree_write::TreeKind::Index)?;
-    for (rowid, values) in load_rows_with_alias(pager, table_root, &def)?.1 {
-        let payload = record::encode(&index_record(&column_indices, &values, rowid));
-        BtreeWriter::index(pager, index_root).insert_entry(&payload)?;
+    if def.without_rowid {
+        let key: Vec<(usize, Option<String>)> = column_indices
+            .iter()
+            .map(|&index| (index, def.columns[index].collation.clone()))
+            .collect();
+        let pk_suffix = primary_key_suffix(&def, &key);
+        for values in load_without_rowid_rows(pager, table_root, &def)?.1 {
+            let mut entry: Vec<Value> = column_indices
+                .iter()
+                .map(|&index| values[index].clone())
+                .collect();
+            entry.extend(pk_suffix.iter().map(|&index| values[index].clone()));
+            BtreeWriter::index(pager, index_root).insert_entry(&record::encode(&entry))?;
+        }
+    } else {
+        for (rowid, values) in load_rows_with_alias(pager, table_root, &def)?.1 {
+            let payload = record::encode(&index_record(&column_indices, &values, rowid));
+            BtreeWriter::index(pager, index_root).insert_entry(&payload)?;
+        }
     }
 
     let schema_rowid = max_rowid(pager, 1)?
@@ -3015,6 +3319,9 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
         return execute_delete_view(pager, delete);
     }
     let (root, def, _) = load_table_for_write(pager, &delete.table)?;
+    if def.without_rowid {
+        return execute_delete_without_rowid(pager, delete, root, &def);
+    }
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
     let filter = match &delete.filter {
         Some(filter) => Some(resolve_subqueries(filter, pager)?),
@@ -3070,9 +3377,100 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
         {
             continue;
         }
-        delete_index_entries(pager, &indexes, &values, rowid)?;
+        delete_index_entries(pager, &indexes, &values, Some(rowid))?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         if after {
+            trigger::fire(
+                pager,
+                &delete.table,
+                TriggerTiming::After,
+                &event,
+                Some(&old_image),
+                None,
+            )?;
+        }
+    }
+    finish(pager)
+}
+
+#[allow(clippy::too_many_lines)]
+fn execute_delete_without_rowid(
+    pager: &mut Pager,
+    delete: &Delete,
+    root: u32,
+    def: &TableDef,
+) -> Result<()> {
+    let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
+    let filter = match &delete.filter {
+        Some(filter) => Some(resolve_subqueries(filter, pager)?),
+        None => None,
+    };
+    let collations = column_collations(def)?;
+    let affinities = column_affinities(def);
+    let mut kept = Vec::new();
+    let mut doomed = Vec::new();
+    for values in rows {
+        let matches = match &filter {
+            Some(filter) => {
+                let scope = [TableRow {
+                    name: &delete.table,
+                    columns: &columns,
+                    values: &values,
+                    collations: &collations,
+                    affinities: &affinities,
+                    rowid: None,
+                }];
+                let context = RowContext { tables: &scope };
+                eval::is_truthy(&eval::eval(filter, &context)?)
+            }
+            None => true,
+        };
+        if matches {
+            doomed.push(values);
+        } else {
+            kept.push(values);
+        }
+    }
+
+    let indexes = load_indexes(pager, &delete.table, def)?;
+    let event = TriggerEvent::Delete;
+    let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
+    let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
+    let mut deleted = Vec::new();
+    for values in doomed {
+        let old_image = RowImage {
+            columns: columns.clone(),
+            values: values.clone(),
+            rowid: None,
+        };
+        if before
+            && matches!(
+                trigger::fire(
+                    pager,
+                    &delete.table,
+                    TriggerTiming::Before,
+                    &event,
+                    Some(&old_image),
+                    None,
+                )?,
+                TriggerOutcome::Ignore
+            )
+        {
+            kept.push(values);
+            continue;
+        }
+        deleted.push(values);
+    }
+
+    rebuild_without_rowid(pager, root, def, &indexes, &delete.table, &kept)?;
+
+    if after {
+        for values in deleted {
+            let old_image = RowImage {
+                columns: columns.clone(),
+                values,
+                rowid: None,
+            };
             trigger::fire(
                 pager,
                 &delete.table,
@@ -3092,6 +3490,9 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
         return execute_update_view(pager, update);
     }
     let (root, def, _) = load_table_for_write(pager, &update.table)?;
+    if def.without_rowid {
+        return execute_update_without_rowid(pager, update, root, &def);
+    }
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let filter = match &update.filter {
@@ -3151,7 +3552,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
         if let Some(index) = alias_index {
             check_values[index] = Value::Integer(new_rowid);
         }
-        check_constraints(&update.table, &def, &check_values, new_rowid)?;
+        check_constraints(&update.table, &def, &check_values, Some(new_rowid))?;
         if let Some(index) = alias_index {
             // The alias column is stored as NULL; its value is the rowid.
             new_values[index] = Value::Null;
@@ -3187,13 +3588,115 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
         if new_rowid != rowid {
             check_rowid_conflict(pager, root, new_rowid, &update.table, alias_index, &def)?;
         }
-        delete_index_entries(pager, &indexes, &values, rowid)?;
+        delete_index_entries(pager, &indexes, &values, Some(rowid))?;
         check_index_conflicts(pager, &indexes, &resolved, &update.table, &def)?;
-        insert_index_entries(pager, &indexes, &resolved, new_rowid)?;
+        insert_index_entries(pager, &indexes, &resolved, Some(new_rowid))?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         BtreeWriter::table(pager, root).insert_row(new_rowid, &record::encode(&new_values))?;
 
         if after {
+            trigger::fire(
+                pager,
+                &update.table,
+                TriggerTiming::After,
+                &event,
+                Some(&old_image),
+                Some(&new_image),
+            )?;
+        }
+    }
+    finish(pager)
+}
+
+fn execute_update_without_rowid(
+    pager: &mut Pager,
+    update: &Update,
+    root: u32,
+    def: &TableDef,
+) -> Result<()> {
+    let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
+    let filter = match &update.filter {
+        Some(filter) => Some(resolve_subqueries(filter, pager)?),
+        None => None,
+    };
+    let collations = column_collations(def)?;
+    let affinities = column_affinities(def);
+    let indexes = load_indexes(pager, &update.table, def)?;
+    let assigned: Vec<String> = update
+        .assignments
+        .iter()
+        .map(|(column, _)| column.clone())
+        .collect();
+    let event = TriggerEvent::Update(&assigned);
+    let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
+    let after = trigger::has(pager, &update.table, TriggerTiming::After, &event)?;
+
+    let mut final_rows = Vec::with_capacity(rows.len());
+    let mut changed = Vec::new();
+    for values in rows {
+        let scope = [TableRow {
+            name: &update.table,
+            columns: &columns,
+            values: &values,
+            collations: &collations,
+            affinities: &affinities,
+            rowid: None,
+        }];
+        let context = RowContext { tables: &scope };
+        let matches = match &filter {
+            Some(filter) => eval::is_truthy(&eval::eval(filter, &context)?),
+            None => true,
+        };
+        if !matches {
+            final_rows.push(values);
+            continue;
+        }
+
+        let mut new_values = values.clone();
+        for (column, expr) in &update.assignments {
+            let index = def
+                .columns
+                .iter()
+                .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+                .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
+            new_values[index] = eval::eval(expr, &context)?.apply_affinity(affinities[index]);
+        }
+        check_constraints(&update.table, def, &new_values, None)?;
+        let old_image = RowImage {
+            columns: columns.clone(),
+            values: values.clone(),
+            rowid: None,
+        };
+        let new_image = RowImage {
+            columns: columns.clone(),
+            values: new_values.clone(),
+            rowid: None,
+        };
+        if before
+            && matches!(
+                trigger::fire(
+                    pager,
+                    &update.table,
+                    TriggerTiming::Before,
+                    &event,
+                    Some(&old_image),
+                    Some(&new_image),
+                )?,
+                TriggerOutcome::Ignore
+            )
+        {
+            final_rows.push(values);
+            continue;
+        }
+
+        changed.push((old_image, new_image));
+        final_rows.push(new_values);
+    }
+
+    rebuild_without_rowid(pager, root, def, &indexes, &update.table, &final_rows)?;
+
+    if after {
+        for (old_image, new_image) in changed {
             trigger::fire(
                 pager,
                 &update.table,
@@ -3313,9 +3816,46 @@ fn finish(pager: &mut Pager) -> Result<()> {
     }
 }
 
+/// Rejects WITHOUT ROWID primary keys the current key comparison cannot
+/// represent faithfully.
+fn validate_without_rowid_primary_key(table: &str, def: &TableDef) -> Result<()> {
+    if def.primary_key.is_empty() {
+        return Err(Error::Constraint(format!(
+            "PRIMARY KEY missing on table {table}"
+        )));
+    }
+    let mut seen: Vec<usize> = Vec::new();
+    for pk in &def.primary_key {
+        if pk.descending {
+            return Err(Error::Unsupported(
+                "DESC primary key columns on WITHOUT ROWID tables",
+            ));
+        }
+        if seen.contains(&pk.column) {
+            return Err(Error::Unsupported(
+                "repeated primary key columns on WITHOUT ROWID tables",
+            ));
+        }
+        seen.push(pk.column);
+        let collation = pk.collation.as_deref().or_else(|| {
+            def.columns
+                .get(pk.column)
+                .and_then(|c| c.collation.as_deref())
+        });
+        if let Some(name) = collation
+            && !name.eq_ignore_ascii_case("BINARY")
+        {
+            return Err(Error::Unsupported(
+                "non-BINARY primary key collations on WITHOUT ROWID tables",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
     if create.def.without_rowid {
-        return Err(Error::Unsupported("WITHOUT ROWID tables"));
+        validate_without_rowid_primary_key(&create.name, &create.def)?;
     }
     if create.name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err(Error::Constraint(format!(
@@ -3338,7 +3878,12 @@ fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
         }));
     }
 
-    let root = btree_write::create_empty_tree(pager, btree_write::TreeKind::Table)?;
+    let root_kind = if create.def.without_rowid {
+        btree_write::TreeKind::Index
+    } else {
+        btree_write::TreeKind::Table
+    };
+    let root = btree_write::create_empty_tree(pager, root_kind)?;
     let schema_rowid = max_rowid(pager, 1)?
         .checked_add(1)
         .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
@@ -3353,7 +3898,14 @@ fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
         let mut writer = BtreeWriter::table(pager, 1);
         writer.insert_row(schema_rowid, &payload)?;
     }
-    for number in 0..create.def.auto_indexes.len() {
+    for (number, auto) in create.def.auto_indexes.iter().enumerate() {
+        // The primary key of a WITHOUT ROWID table is the table b-tree
+        // itself, so it gets no separate automatic index. UNIQUE
+        // constraints keep their SQLite numbering, which counts the
+        // primary key position.
+        if create.def.without_rowid && auto.origin == IndexOrigin::PrimaryKey {
+            continue;
+        }
         let index_root = btree_write::create_empty_tree(pager, btree_write::TreeKind::Index)?;
         let index_rowid = max_rowid(pager, 1)?
             .checked_add(1)
@@ -3737,6 +4289,9 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
         return execute_insert_view(pager, insert);
     }
     let (root, def, table_name) = load_table_for_write(pager, &insert.table)?;
+    if def.without_rowid {
+        return execute_insert_without_rowid(pager, insert, root, &def, &table_name);
+    }
 
     let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
         Vec::new()
@@ -3848,12 +4403,12 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
             allocator.allocate()?
         };
         let resolved = image_values(&values, alias_index, rowid);
-        check_constraints(&table_name, &def, &values, rowid)?;
+        check_constraints(&table_name, &def, &values, Some(rowid))?;
         check_rowid_conflict(pager, root, rowid, &table_name, alias_index, &def)?;
         check_index_conflicts(pager, &indexes, &resolved, &table_name, &def)?;
 
         BtreeWriter::table(pager, root).insert_row(rowid, &record::encode(&values))?;
-        insert_index_entries(pager, &indexes, &resolved, rowid)?;
+        insert_index_entries(pager, &indexes, &resolved, Some(rowid))?;
 
         if after {
             let new_image = RowImage {
@@ -3875,6 +4430,125 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
         }
     }
     allocator.finish(pager)?;
+    finish(pager)
+}
+
+/// INSERT into a WITHOUT ROWID table: the table itself is the primary key
+/// index, so there is no rowid allocator and no separate PK index.
+#[allow(clippy::too_many_lines)]
+fn execute_insert_without_rowid(
+    pager: &mut Pager,
+    insert: &Insert,
+    root: u32,
+    def: &TableDef,
+    table_name: &str,
+) -> Result<()> {
+    let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
+        Vec::new()
+    } else if insert.columns.is_empty() {
+        (0..def.columns.len()).collect()
+    } else {
+        insert
+            .columns
+            .iter()
+            .map(|name| {
+                def.columns
+                    .iter()
+                    .position(|column| column.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| Error::NoSuchColumn(name.clone()))
+            })
+            .collect::<Result<_>>()?
+    };
+    let affinities = column_affinities(def);
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let indexes = load_indexes(pager, table_name, def)?;
+
+    let input_rows: Vec<Vec<Value>> = match &insert.source {
+        InsertSource::Values(rows) => {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut values = Vec::with_capacity(row.len());
+                for expr in row {
+                    let expr = resolve_subqueries(expr, pager)?;
+                    values.push(eval_constant(&expr)?);
+                }
+                out.push(values);
+            }
+            out
+        }
+        InsertSource::Select(select) => execute_select(pager, select)?.rows,
+        InsertSource::DefaultValues => vec![Vec::new()],
+    };
+
+    let event = TriggerEvent::Insert;
+    let before = trigger::has(pager, table_name, TriggerTiming::Before, &event)?;
+    let after = trigger::has(pager, table_name, TriggerTiming::After, &event)?;
+
+    for row in &input_rows {
+        if row.len() != target_indices.len() {
+            return Err(Error::Constraint(format!(
+                "{} values for {} columns",
+                row.len(),
+                target_indices.len()
+            )));
+        }
+
+        let mut values = default_values(def)?;
+        for (value, &index) in row.iter().zip(&target_indices) {
+            values[index] = value.clone();
+        }
+        for (index, value) in values.iter_mut().enumerate() {
+            *value = value.apply_affinity(affinities[index]);
+        }
+
+        if before {
+            let new_image = RowImage {
+                columns: columns.clone(),
+                values: values.clone(),
+                rowid: None,
+            };
+            if matches!(
+                trigger::fire(
+                    pager,
+                    table_name,
+                    TriggerTiming::Before,
+                    &event,
+                    None,
+                    Some(&new_image),
+                )?,
+                TriggerOutcome::Ignore
+            ) {
+                continue;
+            }
+        }
+
+        check_constraints(table_name, def, &values, None)?;
+        check_without_rowid_pk(pager, root, def, &values, table_name)?;
+        check_index_conflicts(pager, &indexes, &values, table_name, def)?;
+        let payload = without_rowid_payload(def, &values);
+        BtreeWriter::index(pager, root).insert_entry(&payload)?;
+        insert_index_entries(pager, &indexes, &values, None)?;
+
+        if after {
+            let new_image = RowImage {
+                columns: columns.clone(),
+                values,
+                rowid: None,
+            };
+            trigger::fire(
+                pager,
+                table_name,
+                TriggerTiming::After,
+                &event,
+                None,
+                Some(&new_image),
+            )?;
+        }
+    }
     finish(pager)
 }
 
