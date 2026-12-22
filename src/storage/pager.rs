@@ -320,15 +320,42 @@ impl Pager {
     /// missing or empty.
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let empty = std::fs::metadata(&path).map_or(true, |metadata| metadata.len() == 0);
-        if empty {
-            // A WAL can hold the whole database, including page 1.
-            if std::fs::metadata(wal::wal_path(&path)).is_ok_and(|metadata| metadata.len() > 0) {
-                return Self::open_rw(path);
+        // A WAL can hold the whole database, including page 1.
+        let wal_has_data =
+            std::fs::metadata(wal::wal_path(&path)).is_ok_and(|metadata| metadata.len() > 0);
+
+        match OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                // We created the file: initialize it under the lock so a
+                // second connection cannot race us.
+                file.lock()?;
+                if !wal_has_data {
+                    initialize_database(&mut file)?;
+                }
+                file.unlock()?;
+                drop(file);
+                Self::open_rw(path)
             }
-            create_database(&path)?;
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // An existing empty file (created by another tool) is
+                // initialized too, under the lock.
+                if !wal_has_data && std::fs::metadata(&path)?.len() == 0 {
+                    let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+                    file.lock()?;
+                    if file.metadata()?.len() == 0 {
+                        initialize_database(&mut file)?;
+                    }
+                    file.unlock()?;
+                }
+                Self::open_rw(path)
+            }
+            Err(err) => Err(err.into()),
         }
-        Self::open_rw(path)
     }
 
     /// Opens a database file for reading and writing.
@@ -1211,16 +1238,13 @@ impl Drop for Pager {
     }
 }
 
-/// Writes a fresh database: header plus an empty schema b-tree on page 1.
-fn create_database(path: &Path) -> Result<()> {
+/// Writes a fresh database into an empty file: header plus an empty schema
+/// b-tree on page 1. The caller must hold the file lock.
+fn initialize_database(file: &mut File) -> Result<()> {
     const PAGE_SIZE: usize = 4096;
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .open(path)?;
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
 
     let mut page = vec![0u8; PAGE_SIZE];
     page[0..16].copy_from_slice(MAGIC);
