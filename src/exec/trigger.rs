@@ -9,7 +9,11 @@ use crate::{
         },
         parser,
     },
-    storage::{pager::Pager, record::Value, schema},
+    storage::{
+        pager::Pager,
+        record::{Collation, Value},
+        schema,
+    },
 };
 
 use super::{
@@ -25,6 +29,36 @@ pub(super) struct RowImage {
     pub columns: Vec<String>,
     pub values: Vec<Value>,
     pub rowid: Option<i64>,
+    /// Declared collations, parallel to `columns`.
+    pub collations: Vec<Collation>,
+}
+
+impl RowImage {
+    /// An image whose columns all use `BINARY`.
+    pub(super) fn new(columns: Vec<String>, values: Vec<Value>, rowid: Option<i64>) -> Self {
+        let collations = vec![Collation::Binary; columns.len()];
+        Self {
+            columns,
+            values,
+            rowid,
+            collations,
+        }
+    }
+
+    /// An image carrying each column's declared collation.
+    pub(super) fn collated(
+        columns: Vec<String>,
+        values: Vec<Value>,
+        rowid: Option<i64>,
+        collations: Vec<Collation>,
+    ) -> Self {
+        Self {
+            columns,
+            values,
+            rowid,
+            collations,
+        }
+    }
 }
 
 /// The row change that is firing triggers.
@@ -105,11 +139,20 @@ pub(super) fn fire(
         }
 
         if let Some(when) = &trigger.when {
-            let when = substitute_expr(when, old, new)?;
+            let when = substitute_expr(when, old, new, &[])?;
             let when = executor::resolve_subqueries(&when, pager)?;
             let context = RowContext { tables: &[] };
-            if !eval::is_truthy(&eval::eval(&when, &context)?) {
-                continue;
+            match eval::eval(&when, &context) {
+                Ok(value) => {
+                    if !eval::is_truthy(&value) {
+                        continue;
+                    }
+                }
+                Err(Error::Raise {
+                    action: RaiseAction::Ignore,
+                    ..
+                }) => return Ok(Outcome::Ignore),
+                Err(err) => return Err(err),
             }
         }
 
@@ -135,7 +178,7 @@ fn run_body(
     new: Option<&RowImage>,
 ) -> Result<()> {
     for statement in body {
-        let statement = substitute_statement(statement, old, new)?;
+        let statement = substitute_statement(statement, old, new, &[])?;
         executor::execute_statement(pager, &statement)?;
     }
     Ok(())
@@ -157,13 +200,47 @@ fn is_rowid_name(name: &str) -> bool {
         .any(|alias| name.eq_ignore_ascii_case(alias))
 }
 
+fn collation_name(collation: Collation) -> &'static str {
+    match collation {
+        Collation::Binary => "BINARY",
+        Collation::NoCase => "NOCASE",
+        Collation::RTrim => "RTRIM",
+    }
+}
+
+/// A substituted pseudo-column value, keeping its declared collation.
+fn pseudo_value(value: Value, collation: Collation) -> Expr {
+    let literal = value_to_literal(value);
+    if collation == Collation::Binary {
+        Expr::Literal(literal)
+    } else {
+        Expr::TriggerValue {
+            literal,
+            collation: Some(collation_name(collation).to_owned()),
+        }
+    }
+}
+
 /// Resolves a qualified `OLD.x` / `NEW.x` reference to a literal.
+///
+/// A relation of the same name in `scope` (a FROM alias, table or CTE)
+/// shadows the pseudo-table, in which case the reference is left alone.
 fn resolve_pseudo(
     qualifier: &str,
     name: &str,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
+    scope: &[String],
 ) -> Result<Expr> {
+    if scope
+        .iter()
+        .any(|relation| relation.eq_ignore_ascii_case(qualifier))
+    {
+        return Ok(Expr::Column {
+            table: Some(qualifier.to_owned()),
+            name: name.to_owned(),
+        });
+    }
     let (side, image) = if qualifier.eq_ignore_ascii_case("old") {
         ("OLD", old)
     } else {
@@ -178,7 +255,8 @@ fn resolve_pseudo(
         .position(|column| column.eq_ignore_ascii_case(name))
     {
         let value = image.values.get(index).cloned().unwrap_or(Value::Null);
-        return Ok(Expr::Literal(value_to_literal(value)));
+        let collation = image.collations.get(index).copied().unwrap_or_default();
+        return Ok(pseudo_value(value, collation));
     }
     if is_rowid_name(name)
         && let Some(rowid) = image.rowid
@@ -189,27 +267,36 @@ fn resolve_pseudo(
 }
 
 #[allow(clippy::too_many_lines)]
-fn substitute_expr(expr: &Expr, old: Option<&RowImage>, new: Option<&RowImage>) -> Result<Expr> {
+fn substitute_expr(
+    expr: &Expr,
+    old: Option<&RowImage>,
+    new: Option<&RowImage>,
+    scope: &[String],
+) -> Result<Expr> {
     Ok(match expr {
         Expr::Column {
             table: Some(qualifier),
             name,
         } if qualifier.eq_ignore_ascii_case("old") || qualifier.eq_ignore_ascii_case("new") => {
-            resolve_pseudo(qualifier, name, old, new)?
+            resolve_pseudo(qualifier, name, old, new, scope)?
         }
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::TriggerValue { literal, collation } => Expr::TriggerValue {
+            literal: literal.clone(),
+            collation: collation.clone(),
+        },
         Expr::Column { table, name } => Expr::Column {
             table: table.clone(),
             name: name.clone(),
         },
         Expr::Unary { op, expr } => Expr::Unary {
             op: *op,
-            expr: Box::new(substitute_expr(expr, old, new)?),
+            expr: Box::new(substitute_expr(expr, old, new, scope)?),
         },
         Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(substitute_expr(left, old, new)?),
+            left: Box::new(substitute_expr(left, old, new, scope)?),
             op: *op,
-            right: Box::new(substitute_expr(right, old, new)?),
+            right: Box::new(substitute_expr(right, old, new, scope)?),
         },
         Expr::Between {
             expr,
@@ -217,16 +304,16 @@ fn substitute_expr(expr: &Expr, old: Option<&RowImage>, new: Option<&RowImage>) 
             high,
             not,
         } => Expr::Between {
-            expr: Box::new(substitute_expr(expr, old, new)?),
-            low: Box::new(substitute_expr(low, old, new)?),
-            high: Box::new(substitute_expr(high, old, new)?),
+            expr: Box::new(substitute_expr(expr, old, new, scope)?),
+            low: Box::new(substitute_expr(low, old, new, scope)?),
+            high: Box::new(substitute_expr(high, old, new, scope)?),
             not: *not,
         },
         Expr::InList { expr, list, not } => Expr::InList {
-            expr: Box::new(substitute_expr(expr, old, new)?),
+            expr: Box::new(substitute_expr(expr, old, new, scope)?),
             list: list
                 .iter()
-                .map(|item| substitute_expr(item, old, new))
+                .map(|item| substitute_expr(item, old, new, scope))
                 .collect::<Result<_>>()?,
             not: *not,
         },
@@ -238,7 +325,7 @@ fn substitute_expr(expr: &Expr, old: Option<&RowImage>, new: Option<&RowImage>) 
             name: name.clone(),
             args: args
                 .iter()
-                .map(|arg| substitute_expr(arg, old, new))
+                .map(|arg| substitute_expr(arg, old, new, scope))
                 .collect::<Result<_>>()?,
             distinct: *distinct,
         },
@@ -247,16 +334,18 @@ fn substitute_expr(expr: &Expr, old: Option<&RowImage>, new: Option<&RowImage>) 
             pattern,
             escape,
         } => Expr::Like {
-            expr: Box::new(substitute_expr(expr, old, new)?),
-            pattern: Box::new(substitute_expr(pattern, old, new)?),
+            expr: Box::new(substitute_expr(expr, old, new, scope)?),
+            pattern: Box::new(substitute_expr(pattern, old, new, scope)?),
             escape: escape
                 .as_ref()
-                .map(|escape| substitute_expr(escape, old, new).map(Box::new))
+                .map(|escape| substitute_expr(escape, old, new, scope).map(Box::new))
                 .transpose()?,
         },
-        Expr::Subquery(select) => Expr::Subquery(Box::new(substitute_select(select, old, new)?)),
+        Expr::Subquery(select) => {
+            Expr::Subquery(Box::new(substitute_select(select, old, new, scope)?))
+        }
         Expr::Exists { subquery, not } => Expr::Exists {
-            subquery: Box::new(substitute_select(subquery, old, new)?),
+            subquery: Box::new(substitute_select(subquery, old, new, scope)?),
             not: *not,
         },
         Expr::InSubquery {
@@ -264,19 +353,19 @@ fn substitute_expr(expr: &Expr, old: Option<&RowImage>, new: Option<&RowImage>) 
             subquery,
             not,
         } => Expr::InSubquery {
-            expr: Box::new(substitute_expr(expr, old, new)?),
-            subquery: Box::new(substitute_select(subquery, old, new)?),
+            expr: Box::new(substitute_expr(expr, old, new, scope)?),
+            subquery: Box::new(substitute_select(subquery, old, new, scope)?),
             not: *not,
         },
         Expr::Parenthesized(expr) => {
-            Expr::Parenthesized(Box::new(substitute_expr(expr, old, new)?))
+            Expr::Parenthesized(Box::new(substitute_expr(expr, old, new, scope)?))
         }
         Expr::Collate { expr, collation } => Expr::Collate {
-            expr: Box::new(substitute_expr(expr, old, new)?),
+            expr: Box::new(substitute_expr(expr, old, new, scope)?),
             collation: collation.clone(),
         },
         Expr::Cast { expr, type_name } => Expr::Cast {
-            expr: Box::new(substitute_expr(expr, old, new)?),
+            expr: Box::new(substitute_expr(expr, old, new, scope)?),
             type_name: type_name.clone(),
         },
         Expr::Case {
@@ -286,27 +375,27 @@ fn substitute_expr(expr: &Expr, old: Option<&RowImage>, new: Option<&RowImage>) 
         } => Expr::Case {
             base: base
                 .as_ref()
-                .map(|base| substitute_expr(base, old, new).map(Box::new))
+                .map(|base| substitute_expr(base, old, new, scope).map(Box::new))
                 .transpose()?,
             whens: whens
                 .iter()
                 .map(|(when, then)| {
                     Ok((
-                        substitute_expr(when, old, new)?,
-                        substitute_expr(then, old, new)?,
+                        substitute_expr(when, old, new, scope)?,
+                        substitute_expr(then, old, new, scope)?,
                     ))
                 })
                 .collect::<Result<_>>()?,
             else_expr: else_expr
                 .as_ref()
-                .map(|expr| substitute_expr(expr, old, new).map(Box::new))
+                .map(|expr| substitute_expr(expr, old, new, scope).map(Box::new))
                 .transpose()?,
         },
         Expr::Raise { action, message } => Expr::Raise {
             action: *action,
             message: message
                 .as_ref()
-                .map(|message| substitute_expr(message, old, new).map(Box::new))
+                .map(|message| substitute_expr(message, old, new, scope).map(Box::new))
                 .transpose()?,
         },
         Expr::Window {
@@ -314,10 +403,10 @@ fn substitute_expr(expr: &Expr, old: Option<&RowImage>, new: Option<&RowImage>) 
             filter,
             window,
         } => Expr::Window {
-            function: Box::new(substitute_expr(function, old, new)?),
+            function: Box::new(substitute_expr(function, old, new, scope)?),
             filter: filter
                 .as_ref()
-                .map(|filter| substitute_expr(filter, old, new).map(Box::new))
+                .map(|filter| substitute_expr(filter, old, new, scope).map(Box::new))
                 .transpose()?,
             window: window.clone(),
         },
@@ -329,43 +418,58 @@ fn substitute_select(
     select: &Select,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
+    scope: &[String],
 ) -> Result<Select> {
     let mut select = select.clone();
+    let mut cte_scope = scope.to_vec();
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            cte_scope.push(cte.name.clone());
+        }
+    }
     if let Some(with) = &mut select.with {
         for cte in &mut with.ctes {
-            *cte.body = substitute_select(&cte.body, old, new)?;
+            *cte.body = substitute_select(&cte.body, old, new, &cte_scope)?;
+        }
+    }
+    let mut local = cte_scope;
+    for table in &select.from {
+        if let Some(alias) = &table.alias {
+            local.push(alias.clone());
+        } else if let Some(name) = table.table_name() {
+            local.push(name.to_owned());
         }
     }
     for item in &mut select.items {
         if let SelectItem::Expr { expr, .. } = item {
-            *expr = substitute_expr(expr, old, new)?;
+            *expr = substitute_expr(expr, old, new, &local)?;
         }
     }
     for table in &mut select.from {
         if let Some(on) = &mut table.on {
-            *on = substitute_expr(on, old, new)?;
+            *on = substitute_expr(on, old, new, &local)?;
         }
         if let TableSource::Subquery(subquery) = &mut table.source {
-            **subquery = substitute_select(subquery, old, new)?;
+            **subquery = substitute_select(subquery, old, new, &local)?;
         }
     }
     if let Some(filter) = &mut select.filter {
-        *filter = substitute_expr(filter, old, new)?;
+        *filter = substitute_expr(filter, old, new, &local)?;
     }
     for group in &mut select.group_by {
-        *group = substitute_expr(group, old, new)?;
+        *group = substitute_expr(group, old, new, &local)?;
     }
     if let Some(having) = &mut select.having {
-        *having = substitute_expr(having, old, new)?;
+        *having = substitute_expr(having, old, new, &local)?;
     }
     for term in &mut select.order_by {
-        term.expr = substitute_expr(&term.expr, old, new)?;
+        term.expr = substitute_expr(&term.expr, old, new, &local)?;
     }
     if let Some(limit) = &mut select.limit {
-        *limit = substitute_expr(limit, old, new)?;
+        *limit = substitute_expr(limit, old, new, &local)?;
     }
     if let Some(offset) = &mut select.offset {
-        *offset = substitute_expr(offset, old, new)?;
+        *offset = substitute_expr(offset, old, new, &local)?;
     }
     Ok(select)
 }
@@ -374,26 +478,33 @@ fn substitute_compound(
     compound: &Compound,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
+    scope: &[String],
 ) -> Result<Compound> {
     let mut compound = compound.clone();
+    let mut cte_scope = scope.to_vec();
+    if let Some(with) = &compound.with {
+        for cte in &with.ctes {
+            cte_scope.push(cte.name.clone());
+        }
+    }
     if let Some(with) = &mut compound.with {
         for cte in &mut with.ctes {
-            *cte.body = substitute_select(&cte.body, old, new)?;
+            *cte.body = substitute_select(&cte.body, old, new, &cte_scope)?;
         }
     }
     compound.parts = compound
         .parts
         .iter()
-        .map(|part| substitute_select(part, old, new))
+        .map(|part| substitute_select(part, old, new, &cte_scope))
         .collect::<Result<_>>()?;
     for term in &mut compound.order_by {
-        term.expr = substitute_expr(&term.expr, old, new)?;
+        term.expr = substitute_expr(&term.expr, old, new, &cte_scope)?;
     }
     if let Some(limit) = &mut compound.limit {
-        *limit = substitute_expr(limit, old, new)?;
+        *limit = substitute_expr(limit, old, new, &cte_scope)?;
     }
     if let Some(offset) = &mut compound.offset {
-        *offset = substitute_expr(offset, old, new)?;
+        *offset = substitute_expr(offset, old, new, &cte_scope)?;
     }
     Ok(compound)
 }
@@ -402,11 +513,12 @@ fn substitute_statement(
     statement: &Statement,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
+    scope: &[String],
 ) -> Result<Statement> {
     Ok(match statement {
-        Statement::Select(select) => Statement::Select(substitute_select(select, old, new)?),
+        Statement::Select(select) => Statement::Select(substitute_select(select, old, new, scope)?),
         Statement::Compound(compound) => {
-            Statement::Compound(substitute_compound(compound, old, new)?)
+            Statement::Compound(substitute_compound(compound, old, new, scope)?)
         }
         Statement::Insert(insert) => {
             let mut insert = insert.clone();
@@ -414,12 +526,12 @@ fn substitute_statement(
                 crate::sql::ast::InsertSource::Values(rows) => {
                     for row in rows {
                         for expr in row {
-                            *expr = substitute_expr(expr, old, new)?;
+                            *expr = substitute_expr(expr, old, new, scope)?;
                         }
                     }
                 }
                 crate::sql::ast::InsertSource::Select(select) => {
-                    **select = substitute_select(select, old, new)?;
+                    **select = substitute_select(select, old, new, scope)?;
                 }
                 crate::sql::ast::InsertSource::DefaultValues => {}
             }
@@ -427,18 +539,22 @@ fn substitute_statement(
         }
         Statement::Update(update) => {
             let mut update = update.clone();
+            let mut local = scope.to_vec();
+            local.push(update.table.clone());
             for (_, expr) in &mut update.assignments {
-                *expr = substitute_expr(expr, old, new)?;
+                *expr = substitute_expr(expr, old, new, &local)?;
             }
             if let Some(filter) = &mut update.filter {
-                *filter = substitute_expr(filter, old, new)?;
+                *filter = substitute_expr(filter, old, new, &local)?;
             }
             Statement::Update(update)
         }
         Statement::Delete(delete) => {
             let mut delete = delete.clone();
+            let mut local = scope.to_vec();
+            local.push(delete.table.clone());
             if let Some(filter) = &mut delete.filter {
-                *filter = substitute_expr(filter, old, new)?;
+                *filter = substitute_expr(filter, old, new, &local)?;
             }
             Statement::Delete(delete)
         }

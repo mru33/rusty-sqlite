@@ -42,7 +42,7 @@ pub struct RowContext<'a> {
 #[allow(clippy::too_many_lines)]
 pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
     Ok(match expr {
-        Expr::Literal(literal) => literal_value(literal),
+        Expr::Literal(literal) | Expr::TriggerValue { literal, .. } => literal_value(literal),
         Expr::Parenthesized(inner) => eval(inner, context)?,
         Expr::Column { table, name } => resolve_column(table.as_deref(), name, context)?,
         Expr::Unary { op, expr } => {
@@ -412,6 +412,9 @@ fn explicit_collation(expr: &Expr) -> Option<Collation> {
 
 /// A column's declared collation.
 fn declared_collation(expr: &Expr, context: &RowContext<'_>) -> Option<Collation> {
+    if let Expr::TriggerValue { collation, .. } = expr {
+        return collation.as_deref().and_then(Collation::from_name);
+    }
     let Expr::Column { table, name } = expr else {
         return None;
     };

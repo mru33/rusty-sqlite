@@ -72,6 +72,16 @@ pub enum BinaryOp {
 pub enum Expr {
     /// A literal.
     Literal(Literal),
+    /// A value substituted for `OLD.column` / `NEW.column` in a trigger body.
+    ///
+    /// Carries the column's declared collation but no affinity, so an
+    /// explicit `COLLATE` on either operand still takes precedence.
+    TriggerValue {
+        /// The substituted value.
+        literal: Literal,
+        /// The column's declared collation, when it is not `BINARY`.
+        collation: Option<String>,
+    },
     /// A column reference, optionally qualified by a table name.
     Column {
         /// Table or alias qualifier.
@@ -313,7 +323,7 @@ impl fmt::Display for Expr {
     #[allow(clippy::too_many_lines)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Literal(literal) => write!(f, "{literal}"),
+            Self::Literal(literal) | Self::TriggerValue { literal, .. } => write!(f, "{literal}"),
             Self::Column {
                 table: Some(table),
                 name,

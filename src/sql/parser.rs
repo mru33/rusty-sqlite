@@ -926,7 +926,10 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let name = self.ident()?;
+        let mut name = self.ident()?;
+        while self.eat_punct(Punct::Dot) {
+            name = self.ident()?;
+        }
 
         let timing = if self.eat_word("before") {
             TriggerTiming::Before
@@ -960,13 +963,20 @@ impl<'a> Parser<'a> {
         };
 
         self.expect_keyword(Keyword::On)?;
-        let table = self.ident()?;
+        let mut table = self.ident()?;
+        while self.eat_punct(Punct::Dot) {
+            table = self.ident()?;
+        }
         if self.eat_word("for") {
             self.expect_word("each")?;
             self.expect_word("row")?;
         }
         let when = if self.eat_keyword(Keyword::When) {
-            Some(self.parse_expr()?)
+            let was_in_trigger = self.in_trigger;
+            self.in_trigger = true;
+            let when = self.parse_expr();
+            self.in_trigger = was_in_trigger;
+            Some(when?)
         } else {
             None
         };

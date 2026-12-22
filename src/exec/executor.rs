@@ -1654,7 +1654,11 @@ fn find_window(expr: &Expr) -> Option<&Expr> {
             })
             .or_else(|| else_expr.as_deref().and_then(find_window)),
         Expr::Raise { message, .. } => message.as_deref().and_then(find_window),
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists { .. } => None,
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => None,
     }
 }
 
@@ -1820,7 +1824,11 @@ fn check_window_placement(expr: &Expr, inside_aggregate: bool) -> Result<()> {
             Some(message) => check_window_placement(message, inside_aggregate),
             None => Ok(()),
         },
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists { .. } => Ok(()),
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => Ok(()),
     }
 }
 
@@ -1887,7 +1895,11 @@ fn collect_windows<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
                 collect_windows(message, out);
             }
         }
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists { .. } => {}
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => {}
     }
 }
 
@@ -1996,9 +2008,11 @@ fn substitute_window_values(
                 .as_ref()
                 .map(|message| Box::new(substitute(message, counter))),
         },
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists { .. } => {
-            expr.clone()
-        }
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => expr.clone(),
     }
 }
 
@@ -2077,6 +2091,10 @@ pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr>
             }
         }
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::TriggerValue { literal, collation } => Expr::TriggerValue {
+            literal: literal.clone(),
+            collation: collation.clone(),
+        },
         Expr::Column { table, name } => Expr::Column {
             table: table.clone(),
             name: name.clone(),
@@ -2336,6 +2354,7 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
         | Expr::Subquery(_)
         | Expr::Exists { .. }
         | Expr::Window { .. }
+        | Expr::TriggerValue { .. }
         | Expr::Literal(_) => expr.clone(),
     })
 }
@@ -2955,7 +2974,7 @@ fn only_references(expr: &Expr, table: &str) -> bool {
             table: Some(qualifier),
             ..
         } => qualifier.eq_ignore_ascii_case(table),
-        Expr::Literal(_) => true,
+        Expr::Literal(_) | Expr::TriggerValue { .. } => true,
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::Collate { expr, .. }
@@ -3303,7 +3322,7 @@ impl CteResolver {
                 }
                 self.resolve_window_spec(window)?;
             }
-            Expr::Literal(_) | Expr::Column { .. } => {}
+            Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Column { .. } => {}
         }
         Ok(())
     }
@@ -4245,7 +4264,11 @@ fn contains_aggregate_inner(expr: &Expr, through_windows: bool) -> bool {
         } => recurse(expr) || recurse(low) || recurse(high),
         Expr::InList { expr, list, .. } => recurse(expr) || list.iter().any(recurse),
         Expr::Raise { message, .. } => message.as_deref().is_some_and(recurse),
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::Literal(_) | Expr::Column { .. } => false,
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::TriggerValue { .. }
+        | Expr::Literal(_)
+        | Expr::Column { .. } => false,
     }
 }
 
@@ -4366,6 +4389,10 @@ fn eval_group(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Value
 fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Expr> {
     Ok(match expr {
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::TriggerValue { literal, collation } => Expr::TriggerValue {
+            literal: literal.clone(),
+            collation: collation.clone(),
+        },
         Expr::Column { table, name } => Expr::Column {
             table: table.clone(),
             name: name.clone(),
@@ -4800,6 +4827,25 @@ fn load_rows_with_alias(pager: &mut Pager, root: u32, def: &TableDef) -> Result<
         rows.push((rowid, values));
     }
     Ok((columns, rows))
+}
+
+/// Fetches one row by rowid, filling in the rowid alias column like
+/// [`load_rows_with_alias`]. Returns `None` when the row is gone.
+fn lookup_aliased(
+    pager: &mut Pager,
+    root: u32,
+    columns: &[String],
+    alias_index: Option<usize>,
+    rowid: i64,
+) -> Result<Option<Vec<Value>>> {
+    let Some(mut values) = table::lookup(pager, root, rowid)? else {
+        return Ok(None);
+    };
+    values.resize(columns.len(), Value::Null);
+    if let Some(index) = alias_index {
+        values[index] = Value::Integer(rowid);
+    }
+    Ok(Some(values))
 }
 
 /// Encodes one row of a WITHOUT ROWID table: primary key fields first, then
@@ -5295,6 +5341,7 @@ fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
     finish(pager)
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
     if is_view(pager, &delete.table)? {
         execute_delete_view(pager, delete)?;
@@ -5311,10 +5358,20 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
         None => None,
     };
 
-    let mut doomed = Vec::new();
+    let indexes = load_indexes(pager, &delete.table, &def)?;
     let collations = column_collations(&def)?;
     let affinities = column_affinities(&def);
-    for (rowid, values) in rows {
+    let alias_index = def.columns.iter().position(|column| column.rowid_alias);
+    let event = TriggerEvent::Delete;
+    let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
+    let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
+    let mut returned = Vec::new();
+    for (rowid, _) in rows {
+        // Triggers fired for earlier rows may have deleted or rewritten this
+        // one, so re-read it instead of trusting the initial snapshot.
+        let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid)? else {
+            continue;
+        };
         let matches = match &filter {
             Some(filter) => {
                 let scope = [TableRow {
@@ -5332,22 +5389,15 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
             }
             None => true,
         };
-        if matches {
-            doomed.push((rowid, values));
+        if !matches {
+            continue;
         }
-    }
-
-    let indexes = load_indexes(pager, &delete.table, &def)?;
-    let event = TriggerEvent::Delete;
-    let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
-    let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
-    let mut returned = Vec::new();
-    for (rowid, values) in doomed {
-        let old_image = RowImage {
-            columns: columns.clone(),
-            values: values.clone(),
-            rowid: Some(rowid),
-        };
+        let old_image = RowImage::collated(
+            columns.clone(),
+            values.clone(),
+            Some(rowid),
+            collations.clone(),
+        );
         if before
             && matches!(
                 trigger::fire(
@@ -5363,26 +5413,33 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
         {
             continue;
         }
-        delete_index_entries(pager, &indexes, &values, Some(rowid))?;
+        // A BEFORE trigger may have deleted the row or changed columns that
+        // indexes cover; delete what is actually there now.
+        let Some(current) = lookup_aliased(pager, root, &columns, alias_index, rowid)? else {
+            continue;
+        };
+        delete_index_entries(pager, &indexes, &current, Some(rowid))?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         if !delete.returning.is_empty() {
             returned.push(eval_returning(
                 &delete.returning,
                 &delete.table,
                 &columns,
-                &values,
+                &current,
                 Some(rowid),
                 &collations,
                 &affinities,
             )?);
         }
         if after {
+            let after_image =
+                RowImage::collated(columns.clone(), current, Some(rowid), collations.clone());
             trigger::fire(
                 pager,
                 &delete.table,
                 TriggerTiming::After,
                 &event,
-                Some(&old_image),
+                Some(&after_image),
                 None,
             )?;
         }
@@ -5441,11 +5498,8 @@ fn execute_delete_without_rowid(
     let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
     let mut deleted = Vec::new();
     for values in doomed {
-        let old_image = RowImage {
-            columns: columns.clone(),
-            values: values.clone(),
-            rowid: None,
-        };
+        let old_image =
+            RowImage::collated(columns.clone(), values.clone(), None, collations.clone());
         if before
             && matches!(
                 trigger::fire(
@@ -5469,11 +5523,7 @@ fn execute_delete_without_rowid(
 
     if after {
         for values in deleted {
-            let old_image = RowImage {
-                columns: columns.clone(),
-                values,
-                rowid: None,
-            };
+            let old_image = RowImage::collated(columns.clone(), values, None, collations.clone());
             trigger::fire(
                 pager,
                 &delete.table,
@@ -5519,7 +5569,11 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
     let action = update.conflict.unwrap_or(ConflictAction::Abort);
     let mut returned = Vec::new();
 
-    for (rowid, values) in rows {
+    for (rowid, _) in rows {
+        // Re-read: an earlier row's trigger may have rewritten or deleted it.
+        let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid)? else {
+            continue;
+        };
         let scope = [TableRow {
             name: &update.table,
             columns: &columns,
@@ -5541,6 +5595,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
 
         let mut new_values = values.clone();
         let mut new_rowid = rowid;
+        let mut assigned_indices = Vec::new();
         for (column, expr) in &update.assignments {
             let index = def
                 .columns
@@ -5556,22 +5611,25 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
             } else {
                 new_values[index] = value.apply_affinity(affinities[index]);
             }
+            assigned_indices.push(index);
         }
         if let Some(index) = alias_index {
             // The alias column is stored as NULL; its value is the rowid.
             new_values[index] = Value::Null;
         }
         let resolved = image_values(&new_values, alias_index, new_rowid);
-        let old_image = RowImage {
-            columns: columns.clone(),
-            values: values.clone(),
-            rowid: Some(rowid),
-        };
-        let new_image = RowImage {
-            columns: columns.clone(),
-            values: resolved.clone(),
-            rowid: Some(new_rowid),
-        };
+        let old_image = RowImage::collated(
+            columns.clone(),
+            values.clone(),
+            Some(rowid),
+            collations.clone(),
+        );
+        let new_image = RowImage::collated(
+            columns.clone(),
+            resolved.clone(),
+            Some(new_rowid),
+            collations.clone(),
+        );
 
         if before
             && matches!(
@@ -5588,6 +5646,27 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
         {
             continue;
         }
+
+        // A BEFORE trigger may have deleted the row or changed columns this
+        // statement did not assign; skip it or reload those columns.
+        let Some(current) = lookup_aliased(pager, root, &columns, alias_index, rowid)? else {
+            continue;
+        };
+        for (index, value) in current.iter().enumerate() {
+            if Some(index) != alias_index && !assigned_indices.contains(&index) {
+                new_values[index] = value.clone();
+            }
+        }
+        if let Some(index) = alias_index {
+            new_values[index] = Value::Null;
+        }
+        let resolved = image_values(&new_values, alias_index, new_rowid);
+        let new_image = RowImage::collated(
+            columns.clone(),
+            resolved.clone(),
+            Some(new_rowid),
+            collations.clone(),
+        );
 
         // SQLite checks constraints after BEFORE triggers, so RAISE(IGNORE)
         // can suppress a violation.
@@ -5640,7 +5719,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
             }
         }
 
-        delete_index_entries(pager, &indexes, &values, Some(rowid))?;
+        delete_index_entries(pager, &indexes, &current, Some(rowid))?;
         let mut conflicted = false;
         loop {
             let mut hit = None;
@@ -5661,7 +5740,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
             };
             match action {
                 ConflictAction::Ignore => {
-                    insert_index_entries(pager, &indexes, &values, Some(rowid))?;
+                    insert_index_entries(pager, &indexes, &current, Some(rowid))?;
                     conflicted = true;
                     break;
                 }
@@ -5785,16 +5864,14 @@ fn execute_update_without_rowid(
                 .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
             new_values[index] = eval::eval(expr, &context)?.apply_affinity(affinities[index]);
         }
-        let old_image = RowImage {
-            columns: columns.clone(),
-            values: values.clone(),
-            rowid: None,
-        };
-        let new_image = RowImage {
-            columns: columns.clone(),
-            values: new_values.clone(),
-            rowid: None,
-        };
+        let old_image =
+            RowImage::collated(columns.clone(), values.clone(), None, collations.clone());
+        let new_image = RowImage::collated(
+            columns.clone(),
+            new_values.clone(),
+            None,
+            collations.clone(),
+        );
         if before
             && matches!(
                 trigger::fire(
@@ -5846,11 +5923,7 @@ fn execute_delete_view(pager: &mut Pager, delete: &Delete) -> Result<()> {
     )?
     .rows;
     for row in rows {
-        let old_image = RowImage {
-            columns: columns.clone(),
-            values: row,
-            rowid: None,
-        };
+        let old_image = RowImage::new(columns.clone(), row, None);
         trigger::fire(
             pager,
             &delete.table,
@@ -5890,11 +5963,7 @@ fn execute_update_view(pager: &mut Pager, update: &Update) -> Result<()> {
     )?
     .rows;
     for row in rows {
-        let old_image = RowImage {
-            columns: columns.clone(),
-            values: row.clone(),
-            rowid: None,
-        };
+        let old_image = RowImage::new(columns.clone(), row.clone(), None);
         let mut new_values = row.clone();
         {
             let scope = [TableRow {
@@ -5916,11 +5985,7 @@ fn execute_update_view(pager: &mut Pager, update: &Update) -> Result<()> {
                 new_values[index] = eval::eval(expr, &context)?;
             }
         }
-        let new_image = RowImage {
-            columns: columns.clone(),
-            values: new_values,
-            rowid: None,
-        };
+        let new_image = RowImage::new(columns.clone(), new_values, None);
         trigger::fire(
             pager,
             &update.table,
@@ -6605,11 +6670,7 @@ fn replace_delete_row(
 ) -> Result<()> {
     // Rows read straight from the table store the rowid alias as NULL.
     let resolved = image_values(values, alias_index, rowid);
-    let old_image = RowImage {
-        columns: columns.to_vec(),
-        values: resolved.clone(),
-        rowid: Some(rowid),
-    };
+    let old_image = RowImage::new(columns.to_vec(), resolved.clone(), Some(rowid));
     let event = TriggerEvent::Delete;
     if fire {
         trigger::fire(
@@ -6715,16 +6776,18 @@ fn upsert_update(
     }
     let resolved = image_values(&new_values, alias_index, new_rowid);
 
-    let old_image = RowImage {
-        columns: columns.clone(),
-        values: existing_resolved.clone(),
-        rowid: Some(existing_rowid),
-    };
-    let new_image = RowImage {
-        columns: columns.clone(),
-        values: resolved.clone(),
-        rowid: Some(new_rowid),
-    };
+    let old_image = RowImage::collated(
+        columns.clone(),
+        existing_resolved.clone(),
+        Some(existing_rowid),
+        collations.clone(),
+    );
+    let new_image = RowImage::collated(
+        columns.clone(),
+        resolved.clone(),
+        Some(new_rowid),
+        collations.clone(),
+    );
     let assigned: Vec<String> = assignments
         .iter()
         .map(|(column, _)| column.clone())
@@ -6894,11 +6957,12 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
         // A BEFORE trigger sees -1 when the rowid is not known yet.
         let provisional = explicit_rowid.unwrap_or(-1);
         if before {
-            let new_image = RowImage {
-                columns: columns.clone(),
-                values: image_values(&values, alias_index, provisional),
-                rowid: Some(provisional),
-            };
+            let new_image = RowImage::collated(
+                columns.clone(),
+                image_values(&values, alias_index, provisional),
+                Some(provisional),
+                collations.clone(),
+            );
             if matches!(
                 trigger::fire(
                     pager,
@@ -7039,11 +7103,8 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
                 )?);
             }
             if after {
-                let new_image = RowImage {
-                    columns: columns.clone(),
-                    values: resolved,
-                    rowid: Some(rowid),
-                };
+                let new_image =
+                    RowImage::collated(columns.clone(), resolved, Some(rowid), collations.clone());
                 trigger::fire(
                     pager,
                     &table_name,
@@ -7155,6 +7216,7 @@ fn execute_insert_without_rowid(
             .collect::<Result<_>>()?
     };
     let affinities = column_affinities(def);
+    let collations = column_collations(def)?;
     let columns: Vec<String> = def
         .columns
         .iter()
@@ -7201,11 +7263,8 @@ fn execute_insert_without_rowid(
         }
 
         if before {
-            let new_image = RowImage {
-                columns: columns.clone(),
-                values: values.clone(),
-                rowid: None,
-            };
+            let new_image =
+                RowImage::collated(columns.clone(), values.clone(), None, collations.clone());
             if matches!(
                 trigger::fire(
                     pager,
@@ -7229,11 +7288,7 @@ fn execute_insert_without_rowid(
         insert_index_entries(pager, &indexes, &values, None)?;
 
         if after {
-            let new_image = RowImage {
-                columns: columns.clone(),
-                values,
-                rowid: None,
-            };
+            let new_image = RowImage::collated(columns.clone(), values, None, collations.clone());
             trigger::fire(
                 pager,
                 table_name,
@@ -7299,11 +7354,7 @@ fn execute_insert_view(pager: &mut Pager, insert: &Insert) -> Result<()> {
         for (value, &index) in row.iter().zip(&target_indices) {
             values[index] = value.clone();
         }
-        let new_image = RowImage {
-            columns: columns.clone(),
-            values,
-            rowid: None,
-        };
+        let new_image = RowImage::new(columns.clone(), values, None);
         trigger::fire(
             pager,
             &insert.table,

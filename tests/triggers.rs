@@ -581,6 +581,146 @@ fn rollback_inside_a_transaction_discards_everything() {
 }
 
 #[test]
+fn update_re_reads_rows_rewritten_by_triggers() {
+    // The AFTER trigger rewrites a later row before the outer loop reaches
+    // it; the SET expression must see the rewritten value, not the snapshot.
+    assert_script(
+        "update_reread",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a);\
+         CREATE TRIGGER tr AFTER UPDATE ON t WHEN NEW.id = 1 BEGIN \
+             UPDATE t SET a = 100 WHERE id = 2;\
+         END;\
+         INSERT INTO t VALUES(1, 10), (2, 20);\
+         UPDATE t SET a = a + 1;\
+         SELECT id, a FROM t ORDER BY id;",
+    );
+}
+
+#[test]
+fn update_skips_rows_deleted_by_triggers() {
+    // The BEFORE trigger deletes a later row; the outer loop must not
+    // resurrect it by writing it back from the snapshot.
+    assert_script(
+        "update_deleted",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a);\
+         CREATE TRIGGER tr BEFORE UPDATE ON t WHEN OLD.id = 1 BEGIN \
+             DELETE FROM t WHERE id = 2;\
+         END;\
+         INSERT INTO t VALUES(1, 10), (2, 20);\
+         UPDATE t SET a = a + 1;\
+         SELECT id, a FROM t ORDER BY id;",
+    );
+}
+
+#[test]
+fn delete_skips_rows_deleted_by_triggers() {
+    // Without re-reading, the second doomed row would try to remove index
+    // entries that the trigger already removed ("index entry not found").
+    assert_script(
+        "delete_deleted",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a);\
+         CREATE INDEX ia ON t(a);\
+         CREATE TRIGGER tr BEFORE DELETE ON t WHEN OLD.id = 1 BEGIN \
+             DELETE FROM t WHERE id = 2;\
+         END;\
+         INSERT INTO t VALUES(1, 10), (2, 20), (3, 30);\
+         DELETE FROM t WHERE id IN (1, 2);\
+         SELECT id, a FROM t ORDER BY id;",
+    );
+}
+
+#[test]
+fn new_carries_the_declared_collation() {
+    assert_script(
+        "new_collation",
+        "CREATE TABLE t(a TEXT COLLATE NOCASE);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER tr AFTER INSERT ON t WHEN NEW.a = 'ABC' BEGIN \
+             INSERT INTO log VALUES(NEW.a);\
+         END;\
+         INSERT INTO t VALUES('abc'), ('xyz');\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn explicit_collate_beats_the_declared_collation() {
+    assert_script(
+        "new_collation_explicit",
+        "CREATE TABLE t(a TEXT COLLATE NOCASE);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER tr AFTER INSERT ON t WHEN NEW.a = 'ABC' COLLATE BINARY BEGIN \
+             INSERT INTO log VALUES(NEW.a);\
+         END;\
+         INSERT INTO t VALUES('abc'), ('ABC');\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn from_alias_shadows_the_pseudo_tables() {
+    assert_script(
+        "alias_shadow",
+        "CREATE TABLE t(a);\
+         CREATE TABLE u(b);\
+         CREATE TABLE log(x);\
+         INSERT INTO u VALUES('u');\
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT new.b FROM u AS new;\
+             INSERT INTO log VALUES(NEW.a);\
+         END;\
+         INSERT INTO t VALUES('t');\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn raise_ignore_in_a_when_clause() {
+    assert_script(
+        "when_raise_ignore",
+        "CREATE TABLE t(a);\
+         CREATE TRIGGER tr BEFORE INSERT ON t WHEN NEW.a = 1 BEGIN \
+             SELECT RAISE(IGNORE);\
+         END;\
+         INSERT INTO t VALUES(1), (2);\
+         SELECT * FROM t ORDER BY a;",
+    );
+}
+
+#[test]
+fn schema_qualified_trigger_and_table_names() {
+    assert_script(
+        "schema_qualified",
+        "CREATE TABLE t(a);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER main.tr AFTER INSERT ON main.t BEGIN \
+             INSERT INTO log VALUES(NEW.a);\
+         END;\
+         INSERT INTO t VALUES(5);\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn after_update_sees_columns_reloaded_after_before_triggers() {
+    assert_script(
+        "after_reload",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER bu BEFORE UPDATE ON t WHEN OLD.id = 1 BEGIN \
+             UPDATE t SET b = 'b2' WHERE id = 1;\
+         END;\
+         CREATE TRIGGER au AFTER UPDATE ON t BEGIN \
+             INSERT INTO log VALUES(OLD.b || '>' || NEW.b);\
+         END;\
+         INSERT INTO t VALUES(1, 'a', 'b1');\
+         UPDATE t SET a = 'a2';\
+         SELECT id, a, b FROM t;\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
 fn fail_inside_a_transaction_keeps_changes() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
