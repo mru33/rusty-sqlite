@@ -55,6 +55,11 @@ pub fn free_index_leaf_overflow(pager: &mut Pager, cell: &[u8]) -> Result<()> {
 }
 
 fn collect(pager: &mut Pager, pgno: u32, out: &mut Vec<u32>) -> Result<()> {
+    if out.contains(&pgno) {
+        return Err(Error::InvalidDatabase(
+            "page is referenced twice while freeing",
+        ));
+    }
     out.push(pgno);
     let page = pager.read_page(pgno)?;
     let header = PageHeader::parse(&page, pgno)?;

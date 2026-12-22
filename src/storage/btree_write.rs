@@ -277,6 +277,8 @@ impl<'p> BtreeWriter<'p> {
             && let Some(existing) = cells.get(low)
             && compare_keys(cell_key(self.kind, existing, false)?, probe) == Ordering::Equal
         {
+            // The cell's overflow chain was already written; do not leak it.
+            self.free_cell_overflow(&cell)?;
             return Err(Error::Constraint(
                 "UNIQUE constraint failed: rowid".to_owned(),
             ));
