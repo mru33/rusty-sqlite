@@ -1,0 +1,371 @@
+//! Write-path tests: our engine writes, the reference SQLite verifies.
+
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use rusty_sqlite::{
+    exec::executor,
+    storage::{btree_write::BtreeWriter, pager::Pager, record, record::Value, schema},
+};
+
+const SQLITE3: &str = "no rust/sqlite3";
+
+fn oracle_available() -> bool {
+    Path::new(SQLITE3).exists()
+}
+
+fn sqlite3(db: &Path, sql: &str) -> String {
+    let output = Command::new(SQLITE3)
+        .arg(db)
+        .arg(sql)
+        .output()
+        .expect("failed to run the reference sqlite3");
+    assert!(
+        output.status.success(),
+        "sqlite3 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("sqlite3 output is not UTF-8")
+}
+
+fn temp_db(name: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("rusty-sqlite-write-{}-{name}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir.join(format!("{name}.db"))
+}
+
+fn journal_path(db: &Path) -> PathBuf {
+    let mut name = OsString::from(db.as_os_str());
+    name.push("-journal");
+    PathBuf::from(name)
+}
+
+#[test]
+fn inserts_are_visible_to_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("insert");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, score REAL);",
+    );
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+
+    // 300 rows force leaf and interior page splits.
+    let values: Vec<String> = (0..300).map(|i| format!("('name {i}', {i}.5)")).collect();
+    executor::execute(
+        &mut pager,
+        &format!("INSERT INTO t(name, score) VALUES {}", values.join(", ")),
+    )
+    .unwrap();
+    executor::execute(
+        &mut pager,
+        "INSERT INTO t(id, name) VALUES (1000, 'explicit')",
+    )
+    .unwrap();
+    executor::execute(
+        &mut pager,
+        &format!("INSERT INTO t(name) VALUES ('{}')", "y".repeat(8000)),
+    )
+    .unwrap();
+    drop(pager);
+
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "302");
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(
+        sqlite3(&db, "SELECT id, name, score FROM t WHERE id = 1;").trim(),
+        "1|name 0|0.5"
+    );
+    assert_eq!(
+        sqlite3(&db, "SELECT id, name FROM t WHERE id = 1000;").trim(),
+        "1000|explicit"
+    );
+    // The 8000-byte value spans overflow pages.
+    assert_eq!(
+        sqlite3(&db, "SELECT length(name) FROM t WHERE id = 1001;").trim(),
+        "8000"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn create_table_is_visible_to_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("create");
+    let _ = fs::remove_file(&db);
+    // Create an empty database file with the reference implementation.
+    sqlite3(&db, "PRAGMA user_version = 1;");
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    executor::execute(
+        &mut pager,
+        "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, age INTEGER)",
+    )
+    .unwrap();
+    executor::execute(
+        &mut pager,
+        "INSERT INTO people(name, age) VALUES ('Ada', 36), ('Grace', 45)",
+    )
+    .unwrap();
+    assert!(executor::execute(&mut pager, "CREATE TABLE people(x)").is_err());
+    drop(pager);
+
+    assert_eq!(
+        sqlite3(&db, "SELECT * FROM people ORDER BY id;").trim(),
+        "1|Ada|36\n2|Grace|45"
+    );
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert!(
+        sqlite3(&db, "SELECT sql FROM sqlite_schema WHERE name = 'people';")
+            .contains("CREATE TABLE people")
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn drop_table_frees_pages_and_is_visible_to_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("drop");
+    let _ = fs::remove_file(&db);
+    let values: Vec<String> = (0..200).map(|i| format!("('row {i}')")).collect();
+    sqlite3(
+        &db,
+        &format!(
+            "CREATE TABLE keep(a INTEGER);\
+             INSERT INTO keep VALUES (1), (2);\
+             CREATE TABLE gone(id INTEGER PRIMARY KEY, v TEXT);\
+             CREATE INDEX gone_v ON gone(v);\
+             INSERT INTO gone(v) VALUES {};",
+            values.join(", ")
+        ),
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "DROP TABLE gone").unwrap();
+        assert!(executor::execute(&mut pager, "DROP TABLE gone").is_err());
+        executor::execute(&mut pager, "DROP TABLE IF EXISTS gone").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    let freelist_after_drop = sqlite3(&db, "PRAGMA freelist_count;")
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    assert!(freelist_after_drop > 0);
+    let dropped = Command::new(SQLITE3)
+        .arg(&db)
+        .arg("SELECT count(*) FROM gone;")
+        .output()
+        .unwrap();
+    assert!(!dropped.status.success(), "gone should be dropped");
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        let rows: Vec<String> = (0..2000).map(|i| format!("({i})")).collect();
+        executor::execute(
+            &mut pager,
+            &format!("INSERT INTO keep(a) VALUES {}", rows.join(", ")),
+        )
+        .unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM keep;").trim(), "2002");
+    let freelist_after_insert = sqlite3(&db, "PRAGMA freelist_count;")
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    assert!(
+        freelist_after_insert < freelist_after_drop,
+        "freelist should shrink: {freelist_after_drop} -> {freelist_after_insert}"
+    );
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn update_and_delete_are_visible_to_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("mutate");
+    let _ = fs::remove_file(&db);
+    let values: Vec<String> = (0..300).map(|i| format!("({i}, 'value {i}')")).collect();
+    sqlite3(
+        &db,
+        &format!(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);\
+             INSERT INTO t(id, v) VALUES {};",
+            values.join(", ")
+        ),
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "DELETE FROM t WHERE id % 3 = 0").unwrap();
+        executor::execute(
+            &mut pager,
+            "UPDATE t SET v = 'updated ' || id WHERE id < 10",
+        )
+        .unwrap();
+        executor::execute(&mut pager, "UPDATE t SET id = 1000 WHERE id = 1").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "200");
+    assert_eq!(
+        sqlite3(&db, "SELECT v FROM t WHERE id = 1000;").trim(),
+        "updated 1"
+    );
+    assert_eq!(
+        sqlite3(&db, "SELECT v FROM t WHERE id = 2;").trim(),
+        "updated 2"
+    );
+    assert_eq!(
+        sqlite3(&db, "SELECT v FROM t WHERE id = 11;").trim(),
+        "value 11"
+    );
+    assert_eq!(
+        sqlite3(&db, "SELECT count(*) FROM t WHERE id % 3 = 0;").trim(),
+        "0"
+    );
+
+    // Empty the table completely, then reuse the emptied root.
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "DELETE FROM t").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (1, 'fresh')").unwrap();
+    }
+    assert_eq!(sqlite3(&db, "SELECT * FROM t;").trim(), "1|fresh");
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn create_index_is_visible_to_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("create_index");
+    let _ = fs::remove_file(&db);
+    let values: Vec<String> = (0..200).map(|i| format!("({i}, 'name {i}')")).collect();
+    sqlite3(
+        &db,
+        &format!(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);\
+             INSERT INTO t(id, name) VALUES {};",
+            values.join(", ")
+        ),
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "CREATE INDEX i_name ON t(name)").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(
+        sqlite3(&db, "SELECT id FROM t WHERE name = 'name 42';").trim(),
+        "42"
+    );
+    assert!(
+        sqlite3(&db, "SELECT sql FROM sqlite_schema WHERE name = 'i_name';")
+            .contains("CREATE INDEX")
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn index_maintenance_is_visible_to_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("index_maintenance");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);\
+         CREATE INDEX i_name ON t(name);\
+         INSERT INTO t(name) VALUES ('a'), ('b'), ('c');",
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "INSERT INTO t(name) VALUES ('d')").unwrap();
+        executor::execute(&mut pager, "UPDATE t SET name = 'bb' WHERE id = 2").unwrap();
+        executor::execute(&mut pager, "DELETE FROM t WHERE id = 3").unwrap();
+        executor::execute(&mut pager, "UPDATE t SET id = 10 WHERE id = 1").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(
+        sqlite3(&db, "SELECT * FROM t ORDER BY id;").trim(),
+        "2|bb\n4|d\n10|a"
+    );
+    assert_eq!(
+        sqlite3(&db, "SELECT id FROM t WHERE name = 'bb';").trim(),
+        "2"
+    );
+    assert_eq!(
+        sqlite3(&db, "SELECT id FROM t WHERE name = 'a';").trim(),
+        "10"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn uncommitted_changes_are_discarded() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("rollback");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "CREATE TABLE t(id INTEGER, v TEXT); INSERT INTO t VALUES (1, 'a');",
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        let entries = schema::load(&mut pager).unwrap();
+        let root = entries
+            .iter()
+            .find(|entry| entry.name == "t")
+            .unwrap()
+            .root_page;
+        let mut writer = BtreeWriter::table(&mut pager, root);
+        let payload = record::encode(&[Value::Integer(2), Value::Text("b".into())]);
+        writer.insert_row(2, &payload).unwrap();
+        // Dropped without commit.
+    }
+
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "1");
+    assert!(!journal_path(&db).exists(), "journal should be deleted");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}

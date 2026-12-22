@@ -1,0 +1,12 @@
+# Build artifacts
+/target/
+
+# Downloaded reference SQLite (see scripts/fetch-sqlite.sh)
+/no rust/
+
+# Generated databases and fixtures
+/fixtures/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm

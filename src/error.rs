@@ -1,0 +1,61 @@
+//! Error types shared by the engine.
+
+use std::{fmt, io};
+
+/// Errors returned by the engine.
+#[derive(Debug)]
+pub enum Error {
+    /// An I/O error while reading or writing the database.
+    Io(io::Error),
+    /// The file is not a valid SQLite database.
+    InvalidDatabase(&'static str),
+    /// A SQL syntax error.
+    Syntax {
+        /// Human readable description.
+        message: String,
+        /// Byte offset of the error in the input.
+        offset: usize,
+    },
+    /// A feature that is not implemented yet.
+    Unsupported(&'static str),
+    /// A table was not found in the schema.
+    TableNotFound(String),
+    /// A column could not be resolved.
+    NoSuchColumn(String),
+    /// A constraint was violated.
+    Constraint(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::InvalidDatabase(reason) => write!(f, "invalid database: {reason}"),
+            Self::Syntax { message, offset } => {
+                write!(f, "syntax error at byte {offset}: {message}")
+            }
+            Self::Unsupported(what) => write!(f, "not implemented: {what}"),
+            Self::TableNotFound(name) => write!(f, "no such table: {name}"),
+            Self::NoSuchColumn(name) => write!(f, "no such column: {name}"),
+            Self::Constraint(message) => write!(f, "constraint failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+/// Convenience alias for engine results.
+pub type Result<T> = std::result::Result<T, Error>;

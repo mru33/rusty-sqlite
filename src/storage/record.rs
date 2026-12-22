@@ -1,0 +1,361 @@
+//! Record encoding: SQLite's row format.
+//!
+//! A record is a header of serial types followed by the values' bodies.
+//! See <https://sqlite.org/fileformat2.html#record_format>.
+
+use std::cmp::Ordering;
+
+use crate::error::{Error, Result};
+
+use super::varint;
+
+/// A SQLite value (one of the five storage classes).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// SQL NULL.
+    Null,
+    /// A signed 64-bit integer.
+    Integer(i64),
+    /// An IEEE 754 double.
+    Real(f64),
+    /// UTF-8 text.
+    Text(String),
+    /// Arbitrary bytes.
+    Blob(Vec<u8>),
+}
+
+impl Value {
+    /// Whether this value is SQL NULL.
+    #[must_use]
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    /// Renders the value the way the `sqlite3` shell does in list mode.
+    #[must_use]
+    pub fn to_cli_string(&self) -> String {
+        match self {
+            Self::Null => String::new(),
+            Self::Integer(value) => value.to_string(),
+            Self::Real(value) => format_real(*value),
+            Self::Text(value) => value.clone(),
+            Self::Blob(value) => String::from_utf8_lossy(value).into_owned(),
+        }
+    }
+
+    /// Compares two values with SQLite's storage class ordering
+    /// (NULL < numbers < text < blob). Returns `None` when either is NULL.
+    #[must_use]
+    pub fn compare(&self, other: &Self) -> Option<Ordering> {
+        match (self, other) {
+            (Self::Null, _) | (_, Self::Null) => None,
+            _ if self.class() != other.class() => Some(self.class().cmp(&other.class())),
+            (Self::Text(left), Self::Text(right)) => Some(left.as_bytes().cmp(right.as_bytes())),
+            (Self::Blob(left), Self::Blob(right)) => Some(left.cmp(right)),
+            _ => Some(compare_numbers(self, other)),
+        }
+    }
+
+    /// Total order for sorting: NULL sorts before every other value.
+    #[must_use]
+    pub fn sort_cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Null, _) => Ordering::Less,
+            (_, Self::Null) => Ordering::Greater,
+            _ => self.compare(other).unwrap_or(Ordering::Equal),
+        }
+    }
+
+    /// Storage class rank: NULL < numbers < text < blob.
+    fn class(&self) -> u8 {
+        match self {
+            Self::Null => 0,
+            Self::Integer(_) | Self::Real(_) => 1,
+            Self::Text(_) => 2,
+            Self::Blob(_) => 3,
+        }
+    }
+}
+
+fn compare_numbers(left: &Value, right: &Value) -> Ordering {
+    match (left, right) {
+        (Value::Integer(left), Value::Integer(right)) => left.cmp(right),
+        (Value::Real(left), Value::Real(right)) => {
+            left.partial_cmp(right).unwrap_or(Ordering::Equal)
+        }
+        (Value::Integer(left), Value::Real(right)) => {
+            (*left as f64).partial_cmp(right).unwrap_or(Ordering::Equal)
+        }
+        (Value::Real(left), Value::Integer(right)) => left
+            .partial_cmp(&(*right as f64))
+            .unwrap_or(Ordering::Equal),
+        _ => Ordering::Equal,
+    }
+}
+
+/// Formats a float the way SQLite's shell prints it (`%!.15g`), matching
+/// the common cases.
+fn format_real(value: f64) -> String {
+    let rendered = format!("{value}");
+    if value.is_finite() && !rendered.contains(['.', 'e', 'E']) {
+        format!("{rendered}.0")
+    } else {
+        rendered
+    }
+}
+
+/// Parses a record payload into its values.
+pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
+    let (header_size, varint_len) = varint::read(payload)?;
+    let header_size = usize::try_from(header_size)
+        .map_err(|_| Error::InvalidDatabase("record header too large"))?;
+    if header_size < varint_len || header_size > payload.len() {
+        return Err(Error::InvalidDatabase("record header size out of range"));
+    }
+
+    let mut serial_types = Vec::new();
+    let mut offset = varint_len;
+    while offset < header_size {
+        let (serial_type, len) = varint::read(&payload[offset..])?;
+        serial_types.push(serial_type);
+        offset += len;
+    }
+
+    let mut body = header_size;
+    let mut values = Vec::with_capacity(serial_types.len());
+    for serial_type in serial_types {
+        let end = body
+            .checked_add(serial_size(serial_type))
+            .ok_or(Error::InvalidDatabase("record body size overflow"))?;
+        let value = payload
+            .get(body..end)
+            .ok_or(Error::InvalidDatabase("record body truncated"))?;
+        values.push(decode(serial_type, value)?);
+        body = end;
+    }
+    Ok(values)
+}
+
+/// Encodes values into a record payload.
+pub fn encode(values: &[Value]) -> Vec<u8> {
+    let mut serial_types = Vec::with_capacity(values.len());
+    let mut body = Vec::new();
+    for value in values {
+        serial_types.push(serial_type(value));
+        encode_body(value, &mut body);
+    }
+
+    // The header size includes its own varint, so solve for it.
+    let serial_bytes: usize = serial_types.iter().map(|s| varint::encode(*s).len()).sum();
+    let mut header_size = serial_bytes + 1;
+    loop {
+        let size_len = varint::encode(header_size as u64).len();
+        if serial_bytes + size_len == header_size {
+            break;
+        }
+        header_size = serial_bytes + size_len;
+    }
+
+    let mut out = varint::encode(header_size as u64);
+    for serial_type in serial_types {
+        out.extend(varint::encode(serial_type));
+    }
+    out.extend(body);
+    out
+}
+
+fn integer_serial(value: i64) -> u64 {
+    match value {
+        0 => 8,
+        1 => 9,
+        v if (-128..=127).contains(&v) => 1,
+        v if (-32_768..=32_767).contains(&v) => 2,
+        v if (-8_388_608..=8_388_607).contains(&v) => 3,
+        v if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v) => 4,
+        v if (-(1 << 47)..(1 << 47)).contains(&v) => 5,
+        _ => 6,
+    }
+}
+
+fn integer_width(serial_type: u64) -> usize {
+    match serial_type {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 6,
+        6 | 7 => 8,
+        _ => 0,
+    }
+}
+
+fn serial_type(value: &Value) -> u64 {
+    match value {
+        Value::Null => 0,
+        Value::Integer(value) => integer_serial(*value),
+        Value::Real(_) => 7,
+        Value::Text(text) => 13 + 2 * text.len() as u64,
+        Value::Blob(blob) => 12 + 2 * blob.len() as u64,
+    }
+}
+
+fn encode_body(value: &Value, body: &mut Vec<u8>) {
+    match value {
+        Value::Null => {}
+        Value::Integer(value) => {
+            let width = integer_width(integer_serial(*value));
+            let bytes = value.to_be_bytes();
+            body.extend_from_slice(&bytes[8 - width..]);
+        }
+        Value::Real(value) => body.extend_from_slice(&value.to_be_bytes()),
+        Value::Text(text) => body.extend_from_slice(text.as_bytes()),
+        Value::Blob(blob) => body.extend_from_slice(blob),
+    }
+}
+
+/// Compares two encoded records field by field, like SQLite's index order.
+#[must_use]
+pub fn compare_records(left: &[u8], right: &[u8]) -> Ordering {
+    match (parse(left), parse(right)) {
+        (Ok(left), Ok(right)) => {
+            for (a, b) in left.iter().zip(&right) {
+                let ordering = a.sort_cmp(b);
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            left.len().cmp(&right.len())
+        }
+        // Truncated (overflow) records fall back to a byte comparison.
+        _ => left.cmp(right),
+    }
+}
+
+fn serial_size(serial_type: u64) -> usize {
+    match serial_type {
+        0 | 8 | 9 | 10 | 11 => 0, // empty, integer 0/1, reserved
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 6,
+        6 | 7 => 8,
+        n => usize::try_from((n - 12) / 2).unwrap_or(usize::MAX),
+    }
+}
+
+fn decode(serial_type: u64, body: &[u8]) -> Result<Value> {
+    Ok(match serial_type {
+        0 => Value::Null,
+        1..=6 => Value::Integer(read_signed_be(body)),
+        7 => Value::Real(f64::from_be_bytes(
+            body.try_into()
+                .map_err(|_| Error::InvalidDatabase("bad real value"))?,
+        )),
+        8 => Value::Integer(0),
+        9 => Value::Integer(1),
+        10 | 11 => return Err(Error::InvalidDatabase("reserved serial type")),
+        n if n % 2 == 0 => Value::Blob(body.to_vec()),
+        _ => Value::Text(
+            std::str::from_utf8(body)
+                .map_err(|_| Error::Unsupported("non-UTF-8 text"))?
+                .to_owned(),
+        ),
+    })
+}
+
+/// Reads a big-endian two's-complement integer of 1 to 8 bytes.
+fn read_signed_be(bytes: &[u8]) -> i64 {
+    let mut value: i64 = 0;
+    for &byte in bytes {
+        value = (value << 8) | i64::from(byte);
+    }
+    let bits = bytes.len() * 8;
+    if bits < 64 && bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
+        value -= 1 << bits;
+    }
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a record assuming every serial type fits in one header byte.
+    fn record(serial_types: &[u64], body: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; serial_types.len() + 1];
+        for (index, serial_type) in serial_types.iter().enumerate() {
+            assert!(*serial_type < 128);
+            out[index + 1] = u8::try_from(*serial_type).unwrap();
+        }
+        out[0] = u8::try_from(serial_types.len() + 1).unwrap();
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn parses_nulls_and_small_integers() {
+        let values = parse(&record(&[0, 8, 9], &[])).unwrap();
+        assert_eq!(
+            values,
+            vec![Value::Null, Value::Integer(0), Value::Integer(1)]
+        );
+    }
+
+    #[test]
+    fn parses_signed_integers() {
+        let mut body = vec![0xff, 0x80, 0x00];
+        body.extend_from_slice(&[0xff; 8]);
+        let values = parse(&record(&[1, 2, 6], &body)).unwrap();
+        assert_eq!(values[0], Value::Integer(-1));
+        assert_eq!(values[1], Value::Integer(-32_768));
+        assert_eq!(values[2], Value::Integer(-1));
+    }
+
+    #[test]
+    fn parses_real_text_and_blob() {
+        let text = b"hello";
+        let blob = [1u8, 2, 3];
+        let mut body = 1.5f64.to_be_bytes().to_vec();
+        body.extend_from_slice(text);
+        body.extend_from_slice(&blob);
+
+        let values = parse(&record(&[7, 13 + 2 * 5, 12 + 2 * 3], &body)).unwrap();
+        assert_eq!(values[0], Value::Real(1.5));
+        assert_eq!(values[1], Value::Text("hello".to_owned()));
+        assert_eq!(values[2], Value::Blob(blob.to_vec()));
+    }
+
+    #[test]
+    fn renders_reals_like_the_shell() {
+        assert_eq!(Value::Real(1.5).to_cli_string(), "1.5");
+        assert_eq!(Value::Real(2.0).to_cli_string(), "2.0");
+        assert_eq!(Value::Real(-2.25).to_cli_string(), "-2.25");
+    }
+
+    #[test]
+    fn rejects_truncated_body() {
+        assert!(matches!(
+            parse(&record(&[4], &[0x00, 0x01])),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn encode_round_trips() {
+        let values = vec![
+            Value::Null,
+            Value::Integer(0),
+            Value::Integer(1),
+            Value::Integer(-1),
+            Value::Integer(300),
+            Value::Integer(-100_000),
+            Value::Integer(i64::MIN),
+            Value::Real(1.5),
+            Value::Text("hello".into()),
+            Value::Blob(vec![0, 1, 2]),
+        ];
+        assert_eq!(parse(&encode(&values)).unwrap(), values);
+    }
+}

@@ -1,0 +1,981 @@
+//! Recursive-descent SQL parser.
+
+use crate::{
+    error::{Error, Result},
+    sql::{
+        ast::{
+            BinaryOp, ColumnDef, CreateIndex, CreateTable, Delete, DropTable, Expr, Insert,
+            Literal, OrderTerm, Select, SelectItem, Statement, TableDef, TableRef, UnaryOp, Update,
+        },
+        lexer::{self, Keyword, Punct, Token, TokenKind},
+    },
+};
+
+/// Parses a single SQL statement.
+pub fn parse_statement(sql: &str) -> Result<Statement> {
+    Parser::new(lexer::tokenize(sql)?, sql).parse_statement()
+}
+
+/// Parses the column list of a `CREATE TABLE` statement.
+pub fn parse_table_def(sql: &str) -> Result<TableDef> {
+    Parser::new(lexer::tokenize(sql)?, sql)
+        .parse_create_table()
+        .map(|(_, def)| def)
+}
+
+/// Parses a `CREATE INDEX` statement from stored schema SQL.
+pub fn parse_index_def(sql: &str) -> Result<CreateIndex> {
+    Parser::new(lexer::tokenize(sql)?, sql).parse_create_index()
+}
+
+struct Parser<'a> {
+    tokens: Vec<Token>,
+    pos: usize,
+    input: &'a str,
+}
+
+/// A column declaration while the column list is being classified.
+struct PendingColumn {
+    name: String,
+    integer_type: bool,
+    column_pk: bool,
+}
+
+impl<'a> Parser<'a> {
+    fn new(tokens: Vec<Token>, input: &'a str) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            input,
+        }
+    }
+
+    fn peek(&self) -> &TokenKind {
+        &self.tokens[self.pos].kind
+    }
+
+    fn peek_at(&self, offset: usize) -> &TokenKind {
+        let index = (self.pos + offset).min(self.tokens.len() - 1);
+        &self.tokens[index].kind
+    }
+
+    fn start(&self) -> usize {
+        self.tokens[self.pos].start
+    }
+
+    fn advance(&mut self) -> TokenKind {
+        let kind = self.tokens[self.pos].kind.clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        kind
+    }
+
+    fn eat_punct(&mut self, punct: Punct) -> bool {
+        if matches!(self.peek(), TokenKind::Punct(p) if *p == punct) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_keyword(&mut self, keyword: Keyword) -> bool {
+        if self.peek_is_keyword(keyword) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn peek_is_keyword(&self, keyword: Keyword) -> bool {
+        matches!(self.peek(), TokenKind::Keyword(k) if *k == keyword)
+    }
+
+    fn peek_at_is_keyword(&self, offset: usize, keyword: Keyword) -> bool {
+        matches!(self.peek_at(offset), TokenKind::Keyword(k) if *k == keyword)
+    }
+
+    fn expect_keyword(&mut self, keyword: Keyword) -> Result<()> {
+        if self.eat_keyword(keyword) {
+            Ok(())
+        } else {
+            self.syntax(format!("expected {keyword:?}, found {:?}", self.peek()))
+        }
+    }
+
+    fn expect_punct(&mut self, punct: Punct) -> Result<()> {
+        if self.eat_punct(punct) {
+            Ok(())
+        } else {
+            self.syntax(format!("expected {punct:?}, found {:?}", self.peek()))
+        }
+    }
+
+    fn ident(&mut self) -> Result<String> {
+        match self.advance() {
+            TokenKind::Ident(name) => Ok(name),
+            other => self.syntax(format!("expected an identifier, found {other:?}")),
+        }
+    }
+
+    fn syntax<T>(&self, message: impl Into<String>) -> Result<T> {
+        Err(Error::Syntax {
+            message: message.into(),
+            offset: self.start(),
+        })
+    }
+
+    fn parse_statement(&mut self) -> Result<Statement> {
+        let statement = if self.eat_keyword(Keyword::Select) {
+            Statement::Select(self.parse_select()?)
+        } else if self.eat_keyword(Keyword::Insert) {
+            Statement::Insert(self.parse_insert()?)
+        } else if self.peek_is_keyword(Keyword::Create) {
+            let index = self.peek_at_is_keyword(1, Keyword::Index)
+                || (self.peek_at_is_keyword(1, Keyword::Unique)
+                    && self.peek_at_is_keyword(2, Keyword::Index));
+            if index {
+                Statement::CreateIndex(self.parse_create_index()?)
+            } else {
+                let (name, def) = self.parse_create_table()?;
+                let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
+                Statement::CreateTable(CreateTable { name, def, sql })
+            }
+        } else if self.eat_keyword(Keyword::Drop) {
+            Statement::DropTable(self.parse_drop_table()?)
+        } else if self.eat_keyword(Keyword::Update) {
+            Statement::Update(self.parse_update()?)
+        } else if self.eat_keyword(Keyword::Delete) {
+            Statement::Delete(self.parse_delete()?)
+        } else {
+            return self.syntax(format!("expected a statement, found {:?}", self.peek()));
+        };
+        self.eat_punct(Punct::Semicolon);
+        if !matches!(self.peek(), TokenKind::Eof) {
+            return self.syntax("unexpected trailing input");
+        }
+        Ok(statement)
+    }
+
+    fn parse_select(&mut self) -> Result<Select> {
+        let distinct = if self.eat_keyword(Keyword::Distinct) {
+            true
+        } else {
+            self.eat_keyword(Keyword::All);
+            false
+        };
+
+        let mut items = vec![self.parse_select_item()?];
+        while self.eat_punct(Punct::Comma) {
+            items.push(self.parse_select_item()?);
+        }
+
+        let from = if self.eat_keyword(Keyword::From) {
+            Some(self.parse_table_ref()?)
+        } else {
+            None
+        };
+
+        let filter = if self.eat_keyword(Keyword::Where) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let mut order_by = Vec::new();
+        if self.eat_keyword(Keyword::Order) {
+            self.expect_keyword(Keyword::By)?;
+            order_by.push(self.parse_order_term()?);
+            while self.eat_punct(Punct::Comma) {
+                order_by.push(self.parse_order_term()?);
+            }
+        }
+
+        let mut limit = None;
+        let mut offset = None;
+        if self.eat_keyword(Keyword::Limit) {
+            let first = self.parse_expr()?;
+            if self.eat_punct(Punct::Comma) {
+                offset = Some(first);
+                limit = Some(self.parse_expr()?);
+            } else {
+                limit = Some(first);
+                if self.eat_keyword(Keyword::Offset) {
+                    offset = Some(self.parse_expr()?);
+                }
+            }
+        }
+
+        Ok(Select {
+            distinct,
+            items,
+            from,
+            filter,
+            order_by,
+            limit,
+            offset,
+        })
+    }
+
+    fn parse_select_item(&mut self) -> Result<SelectItem> {
+        if self.eat_punct(Punct::Star) {
+            return Ok(SelectItem::Wildcard);
+        }
+        let expr = self.parse_expr()?;
+        let alias = if self.eat_keyword(Keyword::As) || matches!(self.peek(), TokenKind::Ident(_)) {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        Ok(SelectItem::Expr { expr, alias })
+    }
+
+    fn parse_table_ref(&mut self) -> Result<TableRef> {
+        let name = self.ident()?;
+        let alias = if self.eat_keyword(Keyword::As) || matches!(self.peek(), TokenKind::Ident(_)) {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        Ok(TableRef { name, alias })
+    }
+
+    fn parse_insert(&mut self) -> Result<Insert> {
+        self.expect_keyword(Keyword::Into)?;
+        let table = self.ident()?;
+
+        let mut columns = Vec::new();
+        if self.eat_punct(Punct::LParen) {
+            columns.push(self.ident()?);
+            while self.eat_punct(Punct::Comma) {
+                columns.push(self.ident()?);
+            }
+            self.expect_punct(Punct::RParen)?;
+        }
+
+        self.expect_keyword(Keyword::Values)?;
+        let mut rows = Vec::new();
+        loop {
+            self.expect_punct(Punct::LParen)?;
+            let mut row = vec![self.parse_expr()?];
+            while self.eat_punct(Punct::Comma) {
+                row.push(self.parse_expr()?);
+            }
+            self.expect_punct(Punct::RParen)?;
+            rows.push(row);
+            if !self.eat_punct(Punct::Comma) {
+                break;
+            }
+        }
+
+        Ok(Insert {
+            table,
+            columns,
+            rows,
+        })
+    }
+
+    fn parse_update(&mut self) -> Result<Update> {
+        let table = self.ident()?;
+        self.expect_keyword(Keyword::Set)?;
+        let mut assignments = Vec::new();
+        loop {
+            let column = self.ident()?;
+            self.expect_punct(Punct::Eq)?;
+            let value = self.parse_expr()?;
+            assignments.push((column, value));
+            if !self.eat_punct(Punct::Comma) {
+                break;
+            }
+        }
+        let filter = if self.eat_keyword(Keyword::Where) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Update {
+            table,
+            assignments,
+            filter,
+        })
+    }
+
+    fn parse_delete(&mut self) -> Result<Delete> {
+        self.expect_keyword(Keyword::From)?;
+        let table = self.ident()?;
+        let filter = if self.eat_keyword(Keyword::Where) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Delete { table, filter })
+    }
+
+    fn parse_create_index(&mut self) -> Result<CreateIndex> {
+        self.expect_keyword(Keyword::Create)?;
+        let unique = self.eat_keyword(Keyword::Unique);
+        self.expect_keyword(Keyword::Index)?;
+        if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+        }
+        let mut name = self.ident()?;
+        while self.eat_punct(Punct::Dot) {
+            name = self.ident()?;
+        }
+        self.expect_keyword(Keyword::On)?;
+        let table = self.ident()?;
+        self.expect_punct(Punct::LParen)?;
+        let mut columns = Vec::new();
+        loop {
+            columns.push(self.ident()?);
+            if !self.eat_keyword(Keyword::Asc) {
+                self.eat_keyword(Keyword::Desc);
+            }
+            if !self.eat_punct(Punct::Comma) {
+                break;
+            }
+        }
+        self.expect_punct(Punct::RParen)?;
+        let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
+        Ok(CreateIndex {
+            name,
+            table,
+            columns,
+            unique,
+            sql,
+        })
+    }
+
+    fn parse_drop_table(&mut self) -> Result<DropTable> {
+        self.expect_keyword(Keyword::Table)?;
+        let if_exists = if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let mut name = self.ident()?;
+        while self.eat_punct(Punct::Dot) {
+            name = self.ident()?;
+        }
+        Ok(DropTable { name, if_exists })
+    }
+
+    fn parse_order_term(&mut self) -> Result<OrderTerm> {
+        let expr = self.parse_expr()?;
+        let descending = if self.eat_keyword(Keyword::Desc) {
+            true
+        } else {
+            self.eat_keyword(Keyword::Asc);
+            false
+        };
+        Ok(OrderTerm { expr, descending })
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr> {
+        let mut left = self.parse_and()?;
+        while self.eat_keyword(Keyword::Or) {
+            let right = self.parse_and()?;
+            left = binary(left, BinaryOp::Or, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr> {
+        let mut left = self.parse_not()?;
+        while self.eat_keyword(Keyword::And) {
+            let right = self.parse_not()?;
+            left = binary(left, BinaryOp::And, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<Expr> {
+        if self.eat_keyword(Keyword::Not) {
+            let expr = self.parse_not()?;
+            Ok(Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(expr),
+            })
+        } else {
+            self.parse_comparison()
+        }
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr> {
+        let mut left = self.parse_relational()?;
+        loop {
+            if self.eat_punct(Punct::Eq) {
+                left = self.binary_right(left, BinaryOp::Eq)?;
+            } else if self.eat_punct(Punct::NotEq) {
+                left = self.binary_right(left, BinaryOp::NotEq)?;
+            } else if self.eat_keyword(Keyword::Is) {
+                let op = if self.eat_keyword(Keyword::Not) {
+                    BinaryOp::IsNot
+                } else {
+                    BinaryOp::Is
+                };
+                left = self.binary_right(left, op)?;
+            } else if self.eat_keyword(Keyword::Like) {
+                left = self.binary_right(left, BinaryOp::Like)?;
+            } else if self.eat_keyword(Keyword::Glob) {
+                left = self.binary_right(left, BinaryOp::Glob)?;
+            } else if self.eat_keyword(Keyword::Between) {
+                let low = self.parse_relational()?;
+                self.expect_keyword(Keyword::And)?;
+                let high = self.parse_relational()?;
+                left = Expr::Between {
+                    expr: Box::new(left),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    not: false,
+                };
+            } else if self.eat_keyword(Keyword::In) {
+                let list = self.parse_expr_list()?;
+                left = Expr::InList {
+                    expr: Box::new(left),
+                    list,
+                    not: false,
+                };
+            } else if self.peek_is_keyword(Keyword::Not)
+                && self.peek_at_is_keyword(1, Keyword::Between)
+            {
+                self.advance();
+                self.advance();
+                let low = self.parse_relational()?;
+                self.expect_keyword(Keyword::And)?;
+                let high = self.parse_relational()?;
+                left = Expr::Between {
+                    expr: Box::new(left),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    not: true,
+                };
+            } else if self.peek_is_keyword(Keyword::Not) && self.peek_at_is_keyword(1, Keyword::In)
+            {
+                self.advance();
+                self.advance();
+                let list = self.parse_expr_list()?;
+                left = Expr::InList {
+                    expr: Box::new(left),
+                    list,
+                    not: true,
+                };
+            } else if self.peek_is_keyword(Keyword::Not)
+                && self.peek_at_is_keyword(1, Keyword::Like)
+            {
+                self.advance();
+                self.advance();
+                let right = self.parse_relational()?;
+                let like = binary(left, BinaryOp::Like, right);
+                left = Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(like),
+                };
+            } else if self.peek_is_keyword(Keyword::Not)
+                && self.peek_at_is_keyword(1, Keyword::Glob)
+            {
+                self.advance();
+                self.advance();
+                let right = self.parse_relational()?;
+                let glob = binary(left, BinaryOp::Glob, right);
+                left = Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(glob),
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn binary_right(&mut self, left: Expr, op: BinaryOp) -> Result<Expr> {
+        let right = self.parse_relational()?;
+        Ok(binary(left, op, right))
+    }
+
+    fn parse_relational(&mut self) -> Result<Expr> {
+        let mut left = self.parse_additive()?;
+        loop {
+            let op = if self.eat_punct(Punct::Lt) {
+                BinaryOp::Lt
+            } else if self.eat_punct(Punct::LtEq) {
+                BinaryOp::LtEq
+            } else if self.eat_punct(Punct::Gt) {
+                BinaryOp::Gt
+            } else if self.eat_punct(Punct::GtEq) {
+                BinaryOp::GtEq
+            } else {
+                break;
+            };
+            let right = self.parse_additive()?;
+            left = binary(left, op, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_additive(&mut self) -> Result<Expr> {
+        let mut left = self.parse_multiplicative()?;
+        loop {
+            let op = if self.eat_punct(Punct::Plus) {
+                BinaryOp::Add
+            } else if self.eat_punct(Punct::Minus) {
+                BinaryOp::Sub
+            } else {
+                break;
+            };
+            let right = self.parse_multiplicative()?;
+            left = binary(left, op, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr> {
+        let mut left = self.parse_concat()?;
+        loop {
+            let op = if self.eat_punct(Punct::Star) {
+                BinaryOp::Mul
+            } else if self.eat_punct(Punct::Slash) {
+                BinaryOp::Div
+            } else if self.eat_punct(Punct::Percent) {
+                BinaryOp::Rem
+            } else {
+                break;
+            };
+            let right = self.parse_concat()?;
+            left = binary(left, op, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_concat(&mut self) -> Result<Expr> {
+        let mut left = self.parse_unary()?;
+        while self.eat_punct(Punct::Concat) {
+            let right = self.parse_unary()?;
+            left = binary(left, BinaryOp::Concat, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr> {
+        if self.eat_punct(Punct::Plus) {
+            let expr = self.parse_unary()?;
+            Ok(Expr::Unary {
+                op: UnaryOp::Plus,
+                expr: Box::new(expr),
+            })
+        } else if self.eat_punct(Punct::Minus) {
+            let expr = self.parse_unary()?;
+            Ok(Expr::Unary {
+                op: UnaryOp::Minus,
+                expr: Box::new(expr),
+            })
+        } else {
+            self.parse_primary()
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr> {
+        match self.advance() {
+            TokenKind::Integer(value) => Ok(Expr::Literal(Literal::Integer(value))),
+            TokenKind::Real(value) => Ok(Expr::Literal(Literal::Real(value))),
+            TokenKind::String(value) => Ok(Expr::Literal(Literal::Text(value))),
+            TokenKind::Blob(value) => Ok(Expr::Literal(Literal::Blob(value))),
+            TokenKind::Keyword(Keyword::Null) => Ok(Expr::Literal(Literal::Null)),
+            TokenKind::Keyword(Keyword::True) => Ok(Expr::Literal(Literal::Integer(1))),
+            TokenKind::Keyword(Keyword::False) => Ok(Expr::Literal(Literal::Integer(0))),
+            TokenKind::Ident(name) => {
+                if self.eat_punct(Punct::LParen) {
+                    let mut args = Vec::new();
+                    if !self.eat_punct(Punct::RParen) {
+                        args.push(self.parse_expr()?);
+                        while self.eat_punct(Punct::Comma) {
+                            args.push(self.parse_expr()?);
+                        }
+                        self.expect_punct(Punct::RParen)?;
+                    }
+                    Ok(Expr::Function { name, args })
+                } else if self.eat_punct(Punct::Dot) {
+                    let column = self.ident()?;
+                    Ok(Expr::Column {
+                        table: Some(name),
+                        name: column,
+                    })
+                } else {
+                    Ok(Expr::Column { table: None, name })
+                }
+            }
+            TokenKind::Punct(Punct::LParen) => {
+                let expr = self.parse_expr()?;
+                self.expect_punct(Punct::RParen)?;
+                Ok(Expr::Parenthesized(Box::new(expr)))
+            }
+            other => self.syntax(format!("unexpected token in expression: {other:?}")),
+        }
+    }
+
+    fn parse_expr_list(&mut self) -> Result<Vec<Expr>> {
+        self.expect_punct(Punct::LParen)?;
+        let mut list = Vec::new();
+        if !self.eat_punct(Punct::RParen) {
+            list.push(self.parse_expr()?);
+            while self.eat_punct(Punct::Comma) {
+                list.push(self.parse_expr()?);
+            }
+            self.expect_punct(Punct::RParen)?;
+        }
+        Ok(list)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::match_same_arms)]
+    fn parse_create_table(&mut self) -> Result<(String, TableDef)> {
+        self.expect_keyword(Keyword::Create)?;
+        self.expect_keyword(Keyword::Table)?;
+        if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+        }
+        let mut name = self.ident()?;
+        while self.eat_punct(Punct::Dot) {
+            name = self.ident()?;
+        }
+        self.expect_punct(Punct::LParen)?;
+
+        // Split the column list on top-level commas.
+        let mut segments: Vec<Vec<TokenKind>> = vec![Vec::new()];
+        let mut depth = 1usize;
+        loop {
+            match self.advance() {
+                TokenKind::Eof => return self.syntax("unterminated CREATE TABLE statement"),
+                TokenKind::Punct(Punct::LParen) => {
+                    depth += 1;
+                    segments
+                        .last_mut()
+                        .expect("segments is never empty")
+                        .push(TokenKind::Punct(Punct::LParen));
+                }
+                TokenKind::Punct(Punct::RParen) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    segments
+                        .last_mut()
+                        .expect("segments is never empty")
+                        .push(TokenKind::Punct(Punct::RParen));
+                }
+                TokenKind::Punct(Punct::Comma) if depth == 1 => segments.push(Vec::new()),
+                other => segments
+                    .last_mut()
+                    .expect("segments is never empty")
+                    .push(other),
+            }
+        }
+
+        let mut pending: Vec<PendingColumn> = Vec::new();
+        let mut table_pk: Vec<String> = Vec::new();
+
+        for segment in segments {
+            let Some(first) = segment.first() else {
+                continue;
+            };
+            match first {
+                TokenKind::Keyword(Keyword::Constraint) => {}
+                TokenKind::Keyword(Keyword::Primary) => {
+                    let mut inside = false;
+                    for token in &segment {
+                        match token {
+                            TokenKind::Punct(Punct::LParen) => inside = true,
+                            TokenKind::Punct(Punct::RParen) => inside = false,
+                            TokenKind::Ident(name) if inside => table_pk.push(name.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+                TokenKind::Keyword(Keyword::Unique | Keyword::Check | Keyword::Foreign) => {}
+                TokenKind::Ident(name) => {
+                    let mut index = 1;
+                    let mut type_tokens = Vec::new();
+                    while index < segment.len() {
+                        match &segment[index] {
+                            TokenKind::Keyword(
+                                Keyword::Primary
+                                | Keyword::Not
+                                | Keyword::Unique
+                                | Keyword::Check
+                                | Keyword::Default
+                                | Keyword::Collate
+                                | Keyword::References
+                                | Keyword::Generated,
+                            ) => break,
+                            token => {
+                                type_tokens.push(token.clone());
+                                index += 1;
+                            }
+                        }
+                    }
+                    // SQLite only makes a column a rowid alias when its type
+                    // is exactly INTEGER.
+                    let integer_type = type_tokens.len() == 1
+                        && matches!(
+                            type_tokens.first(),
+                            Some(TokenKind::Keyword(Keyword::Integer))
+                        );
+                    let column_pk = segment[index..].windows(2).any(|window| {
+                        matches!(window[0], TokenKind::Keyword(Keyword::Primary))
+                            && matches!(window[1], TokenKind::Keyword(Keyword::Key))
+                    });
+                    pending.push(PendingColumn {
+                        name: name.clone(),
+                        integer_type,
+                        column_pk,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let single_table_pk = if table_pk.len() == 1 {
+            table_pk.first()
+        } else {
+            None
+        };
+        let mut columns: Vec<ColumnDef> = pending
+            .into_iter()
+            .map(|column| {
+                let rowid_alias = column.integer_type
+                    && (column.column_pk
+                        || single_table_pk
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&column.name)));
+                ColumnDef {
+                    name: column.name,
+                    rowid_alias,
+                }
+            })
+            .collect();
+
+        let mut without_rowid = false;
+        if self.eat_keyword(Keyword::Without) {
+            match self.advance() {
+                TokenKind::Ident(name) if name.eq_ignore_ascii_case("rowid") => {
+                    without_rowid = true;
+                }
+                _ => return self.syntax("expected ROWID after WITHOUT"),
+            }
+        }
+        if without_rowid {
+            for column in &mut columns {
+                column.rowid_alias = false;
+            }
+        }
+
+        self.eat_keyword(Keyword::Strict);
+
+        Ok((
+            name,
+            TableDef {
+                columns,
+                without_rowid,
+            },
+        ))
+    }
+}
+
+fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
+    Expr::Binary {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn select(sql: &str) -> Select {
+        match parse_statement(sql).unwrap() {
+            Statement::Select(select) => select,
+            other => panic!("expected a SELECT statement, got {other:?}"),
+        }
+    }
+
+    fn first_item(select: &Select) -> &Expr {
+        match &select.items[0] {
+            SelectItem::Expr { expr, .. } => expr,
+            SelectItem::Wildcard => panic!("expected an expression"),
+        }
+    }
+
+    #[test]
+    fn multiplication_binds_tighter_than_addition() {
+        let select = select("SELECT 1 + 2 * 3");
+        let Expr::Binary { op, right, .. } = first_item(&select) else {
+            panic!("expected a binary expression");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert!(matches!(
+            **right,
+            Expr::Binary {
+                op: BinaryOp::Mul,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn concat_binds_tighter_than_multiplication() {
+        let select = select("SELECT a || b * c");
+        let Expr::Binary { op, left, .. } = first_item(&select) else {
+            panic!("expected a binary expression");
+        };
+        assert_eq!(*op, BinaryOp::Mul);
+        assert!(matches!(
+            **left,
+            Expr::Binary {
+                op: BinaryOp::Concat,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn not_binds_looser_than_comparison() {
+        let select = select("SELECT NOT a = 1");
+        let Expr::Unary { op, expr } = first_item(&select) else {
+            panic!("expected a unary expression");
+        };
+        assert_eq!(*op, UnaryOp::Not);
+        assert!(matches!(
+            **expr,
+            Expr::Binary {
+                op: BinaryOp::Eq,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_where_order_limit() {
+        let select = select(
+            "SELECT a, b AS x FROM t WHERE a = 1 AND b IS NOT NULL ORDER BY x DESC LIMIT 2 OFFSET 1",
+        );
+        assert_eq!(select.items.len(), 2);
+        assert_eq!(select.from.unwrap().name, "t");
+        assert!(select.filter.is_some());
+        assert_eq!(select.order_by.len(), 1);
+        assert!(select.order_by[0].descending);
+        assert!(select.limit.is_some());
+        assert!(select.offset.is_some());
+    }
+
+    #[test]
+    fn parses_limit_comma_offset() {
+        let select = select("SELECT a FROM t LIMIT 5, 10");
+        assert!(select.limit.is_some());
+        assert!(select.offset.is_some());
+    }
+
+    #[test]
+    fn parses_between_in_like() {
+        for sql in [
+            "SELECT * FROM t WHERE a BETWEEN 1 AND 2",
+            "SELECT * FROM t WHERE a NOT BETWEEN 1 AND 2",
+            "SELECT * FROM t WHERE a IN (1, 2, 3)",
+            "SELECT * FROM t WHERE a NOT IN (1, 2)",
+            "SELECT * FROM t WHERE a LIKE 'x%'",
+            "SELECT * FROM t WHERE a NOT LIKE 'x%'",
+            "SELECT * FROM t WHERE a IS NULL",
+            "SELECT * FROM t WHERE a IS NOT NULL",
+        ] {
+            select(sql);
+        }
+    }
+
+    #[test]
+    fn rejects_trailing_input() {
+        assert!(parse_statement("SELECT 1 garbage garbage").is_err());
+    }
+
+    #[test]
+    fn parses_column_definitions() {
+        let def =
+            parse_table_def("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL, x REAL)")
+                .unwrap();
+        assert_eq!(
+            def.columns,
+            vec![
+                ColumnDef {
+                    name: "id".into(),
+                    rowid_alias: true
+                },
+                ColumnDef {
+                    name: "name".into(),
+                    rowid_alias: false
+                },
+                ColumnDef {
+                    name: "x".into(),
+                    rowid_alias: false
+                },
+            ]
+        );
+        assert!(!def.without_rowid);
+    }
+
+    #[test]
+    fn integer_type_must_be_exact_for_the_rowid_alias() {
+        let def = parse_table_def("CREATE TABLE t(a INT PRIMARY KEY, b INTEGER)").unwrap();
+        assert!(def.columns.iter().all(|column| !column.rowid_alias));
+    }
+
+    #[test]
+    fn table_level_primary_key_is_a_rowid_alias() {
+        let def = parse_table_def("CREATE TABLE t(a INTEGER, b TEXT, PRIMARY KEY(a))").unwrap();
+        assert!(def.columns[0].rowid_alias);
+        assert!(!def.columns[1].rowid_alias);
+    }
+
+    #[test]
+    fn multi_column_primary_key_is_not_a_rowid_alias() {
+        let def =
+            parse_table_def("CREATE TABLE t(a INTEGER, b INTEGER, PRIMARY KEY(a, b))").unwrap();
+        assert!(def.columns.iter().all(|column| !column.rowid_alias));
+    }
+
+    #[test]
+    fn detects_without_rowid() {
+        let def =
+            parse_table_def("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT) WITHOUT ROWID").unwrap();
+        assert!(def.without_rowid);
+        assert!(!def.columns[0].rowid_alias);
+    }
+
+    #[test]
+    fn parses_a_create_table_statement() {
+        let statement =
+            parse_statement("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);").unwrap();
+        let Statement::CreateTable(create) = statement else {
+            panic!("expected a CREATE TABLE statement");
+        };
+        assert_eq!(create.name, "t");
+        assert_eq!(create.def.columns.len(), 2);
+        assert!(create.def.columns[0].rowid_alias);
+        assert!(create.sql.starts_with("CREATE TABLE t("));
+    }
+
+    #[test]
+    fn handles_commas_inside_constraints() {
+        let def =
+            parse_table_def("CREATE TABLE t(a INTEGER, b TEXT CHECK (b IN ('x', 'y')))").unwrap();
+        assert_eq!(def.columns.len(), 2);
+        assert_eq!(def.columns[1].name, "b");
+    }
+}

@@ -1,0 +1,37 @@
+[package]
+name = "rusty-sqlite"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A SQLite-compatible embedded database engine written in Rust"
+license = "MIT"
+
+[lib]
+name = "rusty_sqlite"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rusty-sqlite"
+path = "src/main.rs"
+
+[dependencies]
+
+[dev-dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"

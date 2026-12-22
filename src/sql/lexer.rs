@@ -1,0 +1,635 @@
+//! SQL tokenizer.
+//!
+//! Produces a flat token stream with byte offsets. The rules follow
+//! SQLite's tokenizer: quoted identifiers (`".."`, `[..]`, `` `..` ``),
+//! doubled-quote escapes, blob literals (`X'..'`) and both comment styles.
+
+use crate::error::{Error, Result};
+
+/// A SQL keyword recognised by the lexer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keyword {
+    All,
+    And,
+    As,
+    Asc,
+    Between,
+    Blob,
+    By,
+    Check,
+    Collate,
+    Constraint,
+    Create,
+    Default,
+    Delete,
+    Desc,
+    Distinct,
+    Drop,
+    Exists,
+    False,
+    Foreign,
+    From,
+    Generated,
+    Glob,
+    If,
+    In,
+    Index,
+    Insert,
+    Integer,
+    Into,
+    Is,
+    Key,
+    Like,
+    Limit,
+    Not,
+    Null,
+    Numeric,
+    Offset,
+    On,
+    Or,
+    Order,
+    Primary,
+    Real,
+    References,
+    Select,
+    Set,
+    Strict,
+    Table,
+    Text,
+    True,
+    Unique,
+    Update,
+    Values,
+    Where,
+    Without,
+}
+
+impl Keyword {
+    fn from_ident(ident: &str) -> Option<Self> {
+        Some(match ident.to_ascii_uppercase().as_str() {
+            "ALL" => Self::All,
+            "AND" => Self::And,
+            "AS" => Self::As,
+            "ASC" => Self::Asc,
+            "BETWEEN" => Self::Between,
+            "BLOB" => Self::Blob,
+            "BY" => Self::By,
+            "CHECK" => Self::Check,
+            "COLLATE" => Self::Collate,
+            "CONSTRAINT" => Self::Constraint,
+            "CREATE" => Self::Create,
+            "DEFAULT" => Self::Default,
+            "DELETE" => Self::Delete,
+            "DESC" => Self::Desc,
+            "DISTINCT" => Self::Distinct,
+            "DROP" => Self::Drop,
+            "EXISTS" => Self::Exists,
+            "FALSE" => Self::False,
+            "FOREIGN" => Self::Foreign,
+            "FROM" => Self::From,
+            "GENERATED" => Self::Generated,
+            "GLOB" => Self::Glob,
+            "IF" => Self::If,
+            "IN" => Self::In,
+            "INDEX" => Self::Index,
+            "INSERT" => Self::Insert,
+            "INTEGER" => Self::Integer,
+            "INTO" => Self::Into,
+            "IS" => Self::Is,
+            "KEY" => Self::Key,
+            "LIKE" => Self::Like,
+            "LIMIT" => Self::Limit,
+            "NOT" => Self::Not,
+            "NULL" => Self::Null,
+            "NUMERIC" => Self::Numeric,
+            "OFFSET" => Self::Offset,
+            "ON" => Self::On,
+            "OR" => Self::Or,
+            "ORDER" => Self::Order,
+            "PRIMARY" => Self::Primary,
+            "REAL" => Self::Real,
+            "REFERENCES" => Self::References,
+            "SELECT" => Self::Select,
+            "SET" => Self::Set,
+            "STRICT" => Self::Strict,
+            "TABLE" => Self::Table,
+            "TEXT" => Self::Text,
+            "TRUE" => Self::True,
+            "UNIQUE" => Self::Unique,
+            "UPDATE" => Self::Update,
+            "VALUES" => Self::Values,
+            "WHERE" => Self::Where,
+            "WITHOUT" => Self::Without,
+            _ => return None,
+        })
+    }
+}
+
+/// Punctuation and operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Punct {
+    LParen,
+    RParen,
+    Comma,
+    Semicolon,
+    Dot,
+    Star,
+    Plus,
+    Minus,
+    Slash,
+    Percent,
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Concat,
+}
+
+/// The kind of a token.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    /// Bare or quoted identifier.
+    Ident(String),
+    /// String literal (already unescaped).
+    String(String),
+    /// Blob literal `X'..'`.
+    Blob(Vec<u8>),
+    /// Integer literal.
+    Integer(i64),
+    /// Floating point literal.
+    Real(f64),
+    /// Reserved word.
+    Keyword(Keyword),
+    /// Punctuation or operator.
+    Punct(Punct),
+    /// End of input.
+    Eof,
+}
+
+/// A token with its byte offset in the input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    /// Token kind.
+    pub kind: TokenKind,
+    /// Byte offset of the token's first character.
+    pub start: usize,
+}
+
+/// Tokenizes SQL input.
+pub fn tokenize(input: &str) -> Result<Vec<Token>> {
+    Lexer { input, pos: 0 }.run()
+}
+
+struct Lexer<'a> {
+    input: &'a str,
+    pos: usize,
+}
+
+impl Lexer<'_> {
+    fn run(mut self) -> Result<Vec<Token>> {
+        let mut tokens = Vec::new();
+        loop {
+            self.skip_trivia()?;
+            let start = self.pos;
+            let Some(c) = self.peek() else {
+                tokens.push(Token {
+                    kind: TokenKind::Eof,
+                    start,
+                });
+                return Ok(tokens);
+            };
+            let kind = self.next_token(c)?;
+            tokens.push(Token { kind, start });
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.input[self.pos..].chars().next()
+    }
+
+    fn peek_second(&self) -> Option<char> {
+        let mut chars = self.input[self.pos..].chars();
+        chars.next();
+        chars.next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    fn skip_trivia(&mut self) -> Result<()> {
+        loop {
+            match self.peek() {
+                Some(c) if c.is_whitespace() => {
+                    self.bump();
+                }
+                Some('-') if self.peek_second() == Some('-') => {
+                    while let Some(c) = self.bump() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                Some('/') if self.peek_second() == Some('*') => {
+                    let start = self.pos;
+                    self.bump();
+                    self.bump();
+                    loop {
+                        match self.bump() {
+                            Some('*') if self.peek() == Some('/') => {
+                                self.bump();
+                                break;
+                            }
+                            Some(_) => {}
+                            None => {
+                                return Err(Error::Syntax {
+                                    message: "unterminated block comment".to_owned(),
+                                    offset: start,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn next_token(&mut self, c: char) -> Result<TokenKind> {
+        match c {
+            '\'' => self.string(),
+            '"' => self.quoted_ident('"'),
+            '`' => self.quoted_ident('`'),
+            '[' => self.bracket_ident(),
+            'x' | 'X' if self.peek_second() == Some('\'') => self.blob(),
+            c if c.is_ascii_digit() => self.number(),
+            '.' if self.peek_second().is_some_and(|c| c.is_ascii_digit()) => self.number(),
+            c if is_ident_start(c) => Ok(self.ident()),
+            _ => self.punct(c),
+        }
+    }
+
+    fn ident(&mut self) -> TokenKind {
+        let start = self.pos;
+        while self.peek().is_some_and(is_ident_continue) {
+            self.bump();
+        }
+        let text = &self.input[start..self.pos];
+        Keyword::from_ident(text)
+            .map_or_else(|| TokenKind::Ident(text.to_owned()), TokenKind::Keyword)
+    }
+
+    fn string(&mut self) -> Result<TokenKind> {
+        let start = self.pos;
+        self.bump();
+        let mut value = String::new();
+        loop {
+            match self.bump() {
+                Some('\'') => {
+                    if self.peek() == Some('\'') {
+                        self.bump();
+                        value.push('\'');
+                    } else {
+                        return Ok(TokenKind::String(value));
+                    }
+                }
+                Some(c) => value.push(c),
+                None => {
+                    return Err(Error::Syntax {
+                        message: "unterminated string literal".to_owned(),
+                        offset: start,
+                    });
+                }
+            }
+        }
+    }
+
+    fn quoted_ident(&mut self, quote: char) -> Result<TokenKind> {
+        let start = self.pos;
+        self.bump();
+        let mut value = String::new();
+        loop {
+            match self.bump() {
+                Some(c) if c == quote => {
+                    if self.peek() == Some(quote) {
+                        self.bump();
+                        value.push(quote);
+                    } else {
+                        return Ok(TokenKind::Ident(value));
+                    }
+                }
+                Some(c) => value.push(c),
+                None => {
+                    return Err(Error::Syntax {
+                        message: "unterminated quoted identifier".to_owned(),
+                        offset: start,
+                    });
+                }
+            }
+        }
+    }
+
+    fn bracket_ident(&mut self) -> Result<TokenKind> {
+        let start = self.pos;
+        self.bump();
+        let mut value = String::new();
+        loop {
+            match self.bump() {
+                Some(']') => return Ok(TokenKind::Ident(value)),
+                Some(c) => value.push(c),
+                None => {
+                    return Err(Error::Syntax {
+                        message: "unterminated bracket identifier".to_owned(),
+                        offset: start,
+                    });
+                }
+            }
+        }
+    }
+
+    fn blob(&mut self) -> Result<TokenKind> {
+        let start = self.pos;
+        self.bump(); // X
+        self.bump(); // '
+        let mut digits = String::new();
+        loop {
+            match self.bump() {
+                Some('\'') => break,
+                Some(c) if c.is_ascii_hexdigit() => digits.push(c),
+                Some(_) => {
+                    return Err(Error::Syntax {
+                        message: "non-hex character in blob literal".to_owned(),
+                        offset: start,
+                    });
+                }
+                None => {
+                    return Err(Error::Syntax {
+                        message: "unterminated blob literal".to_owned(),
+                        offset: start,
+                    });
+                }
+            }
+        }
+        if !digits.len().is_multiple_of(2) {
+            return Err(Error::Syntax {
+                message: "blob literal has an odd number of hex digits".to_owned(),
+                offset: start,
+            });
+        }
+        let bytes = (0..digits.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap_or(0))
+            .collect();
+        Ok(TokenKind::Blob(bytes))
+    }
+
+    fn number(&mut self) -> Result<TokenKind> {
+        let start = self.pos;
+        if self.peek() == Some('0') && matches!(self.peek_second(), Some('x' | 'X')) {
+            self.bump();
+            self.bump();
+            let digits_start = self.pos;
+            while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                self.bump();
+            }
+            let digits = &self.input[digits_start..self.pos];
+            return i64::from_str_radix(digits, 16)
+                .map(TokenKind::Integer)
+                .map_err(|_| Error::Syntax {
+                    message: "invalid hexadecimal literal".to_owned(),
+                    offset: start,
+                });
+        }
+
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.bump();
+        }
+        if self.peek() == Some('.') {
+            self.bump();
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.bump();
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            self.bump();
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.bump();
+            }
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.bump();
+            }
+        }
+
+        let text = &self.input[start..self.pos];
+        if text.contains(['.', 'e', 'E']) {
+            text.parse::<f64>()
+                .map(TokenKind::Real)
+                .map_err(|_| Error::Syntax {
+                    message: "invalid floating point literal".to_owned(),
+                    offset: start,
+                })
+        } else if let Ok(value) = text.parse::<i64>() {
+            Ok(TokenKind::Integer(value))
+        } else {
+            // Integer literals that do not fit in i64 become reals.
+            text.parse::<f64>()
+                .map(TokenKind::Real)
+                .map_err(|_| Error::Syntax {
+                    message: "invalid numeric literal".to_owned(),
+                    offset: start,
+                })
+        }
+    }
+
+    fn punct(&mut self, c: char) -> Result<TokenKind> {
+        let start = self.pos;
+        self.bump();
+        let punct = match c {
+            '(' => Punct::LParen,
+            ')' => Punct::RParen,
+            ',' => Punct::Comma,
+            ';' => Punct::Semicolon,
+            '.' => Punct::Dot,
+            '*' => Punct::Star,
+            '+' => Punct::Plus,
+            '-' => Punct::Minus,
+            '/' => Punct::Slash,
+            '%' => Punct::Percent,
+            '=' => {
+                self.bump_if('=');
+                Punct::Eq
+            }
+            '<' => {
+                if self.bump_if('=') {
+                    Punct::LtEq
+                } else if self.bump_if('>') {
+                    Punct::NotEq
+                } else {
+                    Punct::Lt
+                }
+            }
+            '>' => {
+                if self.bump_if('=') {
+                    Punct::GtEq
+                } else {
+                    Punct::Gt
+                }
+            }
+            '!' => {
+                if self.bump_if('=') {
+                    Punct::NotEq
+                } else {
+                    return Err(Error::Syntax {
+                        message: "unexpected '!'".to_owned(),
+                        offset: start,
+                    });
+                }
+            }
+            '|' => {
+                if self.bump_if('|') {
+                    Punct::Concat
+                } else {
+                    return Err(Error::Syntax {
+                        message: "unexpected '|'".to_owned(),
+                        offset: start,
+                    });
+                }
+            }
+            other => {
+                return Err(Error::Syntax {
+                    message: format!("unexpected character {other:?}"),
+                    offset: start,
+                });
+            }
+        };
+        Ok(TokenKind::Punct(punct))
+    }
+
+    fn bump_if(&mut self, expected: char) -> bool {
+        if self.peek() == Some(expected) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '$') || !c.is_ascii()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(sql: &str) -> Vec<TokenKind> {
+        tokenize(sql).unwrap().into_iter().map(|t| t.kind).collect()
+    }
+
+    #[test]
+    fn tokenizes_a_select() {
+        assert_eq!(
+            kinds("SELECT a, 1 FROM t WHERE b = 'x'"),
+            vec![
+                TokenKind::Keyword(Keyword::Select),
+                TokenKind::Ident("a".into()),
+                TokenKind::Punct(Punct::Comma),
+                TokenKind::Integer(1),
+                TokenKind::Keyword(Keyword::From),
+                TokenKind::Ident("t".into()),
+                TokenKind::Keyword(Keyword::Where),
+                TokenKind::Ident("b".into()),
+                TokenKind::Punct(Punct::Eq),
+                TokenKind::String("x".into()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn keywords_are_case_insensitive() {
+        assert_eq!(
+            kinds("sElEcT"),
+            vec![TokenKind::Keyword(Keyword::Select), TokenKind::Eof]
+        );
+    }
+
+    #[test]
+    fn tokenizes_literals() {
+        assert_eq!(
+            kinds("1 1.5 .5 1e3 0x1f X'00ff' 'it''s'"),
+            vec![
+                TokenKind::Integer(1),
+                TokenKind::Real(1.5),
+                TokenKind::Real(0.5),
+                TokenKind::Real(1000.0),
+                TokenKind::Integer(31),
+                TokenKind::Blob(vec![0, 0xff]),
+                TokenKind::String("it's".into()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn tokenizes_quoted_identifiers() {
+        assert_eq!(
+            kinds(r#""a""b" [c d] `e`"#),
+            vec![
+                TokenKind::Ident(r#"a"b"#.into()),
+                TokenKind::Ident("c d".into()),
+                TokenKind::Ident("e".into()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn tokenizes_operators() {
+        assert_eq!(
+            kinds("<= >= <> != == ||"),
+            vec![
+                TokenKind::Punct(Punct::LtEq),
+                TokenKind::Punct(Punct::GtEq),
+                TokenKind::Punct(Punct::NotEq),
+                TokenKind::Punct(Punct::NotEq),
+                TokenKind::Punct(Punct::Eq),
+                TokenKind::Punct(Punct::Concat),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_comments() {
+        assert_eq!(
+            kinds("1 -- comment\n /* block */ 2"),
+            vec![TokenKind::Integer(1), TokenKind::Integer(2), TokenKind::Eof]
+        );
+    }
+
+    #[test]
+    fn reports_offsets() {
+        let tokens = tokenize("  SELECT").unwrap();
+        assert_eq!(tokens[0].start, 2);
+    }
+
+    #[test]
+    fn rejects_unterminated_string() {
+        assert!(matches!(tokenize("'abc"), Err(Error::Syntax { .. })));
+    }
+
+    #[test]
+    fn rejects_unterminated_comment() {
+        assert!(matches!(tokenize("/* abc"), Err(Error::Syntax { .. })));
+    }
+}

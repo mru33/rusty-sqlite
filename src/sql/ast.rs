@@ -1,0 +1,375 @@
+//! SQL abstract syntax tree.
+
+use std::fmt;
+
+/// A literal value in an expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    /// NULL.
+    Null,
+    /// Integer literal.
+    Integer(i64),
+    /// Floating point literal.
+    Real(f64),
+    /// String literal.
+    Text(String),
+    /// Blob literal.
+    Blob(Vec<u8>),
+}
+
+/// Prefix operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    /// Unary plus.
+    Plus,
+    /// Unary minus.
+    Minus,
+    /// Logical NOT.
+    Not,
+}
+
+/// Infix and comparison operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+    /// `%`
+    Rem,
+    /// `||`
+    Concat,
+    /// `=`, `==`
+    Eq,
+    /// `!=`, `<>`
+    NotEq,
+    /// `<`
+    Lt,
+    /// `<=`
+    LtEq,
+    /// `>`
+    Gt,
+    /// `>=`
+    GtEq,
+    /// `IS`
+    Is,
+    /// `IS NOT`
+    IsNot,
+    /// `AND`
+    And,
+    /// `OR`
+    Or,
+    /// `LIKE`
+    Like,
+    /// `GLOB`
+    Glob,
+}
+
+/// An expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// A literal.
+    Literal(Literal),
+    /// A column reference, optionally qualified by a table name.
+    Column {
+        /// Table or alias qualifier.
+        table: Option<String>,
+        /// Column name.
+        name: String,
+    },
+    /// A prefix operation.
+    Unary {
+        /// Operator.
+        op: UnaryOp,
+        /// Operand.
+        expr: Box<Expr>,
+    },
+    /// An infix operation.
+    Binary {
+        /// Left operand.
+        left: Box<Expr>,
+        /// Operator.
+        op: BinaryOp,
+        /// Right operand.
+        right: Box<Expr>,
+    },
+    /// `expr [NOT] BETWEEN low AND high`
+    Between {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// Lower bound.
+        low: Box<Expr>,
+        /// Upper bound.
+        high: Box<Expr>,
+        /// Whether this is `NOT BETWEEN`.
+        not: bool,
+    },
+    /// `expr [NOT] IN (list)`
+    InList {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// Candidate values.
+        list: Vec<Expr>,
+        /// Whether this is `NOT IN`.
+        not: bool,
+    },
+    /// A function call.
+    Function {
+        /// Function name.
+        name: String,
+        /// Arguments.
+        args: Vec<Expr>,
+    },
+    /// A parenthesized expression.
+    Parenthesized(Box<Expr>),
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Literal(literal) => write!(f, "{literal}"),
+            Self::Column {
+                table: Some(table),
+                name,
+            } => write!(f, "{table}.{name}"),
+            Self::Column { table: None, name } => write!(f, "{name}"),
+            Self::Unary { op, expr } => match op {
+                UnaryOp::Plus => write!(f, "+{expr}"),
+                UnaryOp::Minus => write!(f, "-{expr}"),
+                UnaryOp::Not => write!(f, "NOT {expr}"),
+            },
+            Self::Binary { left, op, right } => write!(f, "{left} {op} {right}"),
+            Self::Between {
+                expr,
+                low,
+                high,
+                not,
+            } => {
+                write!(
+                    f,
+                    "{expr} {}BETWEEN {low} AND {high}",
+                    if *not { "NOT " } else { "" }
+                )
+            }
+            Self::InList { expr, list, not } => {
+                let list = list
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "{expr} {}IN ({list})", if *not { "NOT " } else { "" })
+            }
+            Self::Function { name, args } => {
+                let args = args
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "{name}({args})")
+            }
+            Self::Parenthesized(expr) => write!(f, "({expr})"),
+        }
+    }
+}
+
+impl fmt::Display for Literal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => write!(f, "NULL"),
+            Self::Integer(value) => write!(f, "{value}"),
+            Self::Real(value) => write!(f, "{value}"),
+            Self::Text(value) => write!(f, "'{}'", value.replace('\'', "''")),
+            Self::Blob(value) => {
+                write!(f, "X'")?;
+                for byte in value {
+                    write!(f, "{byte:02x}")?;
+                }
+                write!(f, "'")
+            }
+        }
+    }
+}
+
+impl fmt::Display for BinaryOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Rem => "%",
+            Self::Concat => "||",
+            Self::Eq => "=",
+            Self::NotEq => "!=",
+            Self::Lt => "<",
+            Self::LtEq => "<=",
+            Self::Gt => ">",
+            Self::GtEq => ">=",
+            Self::Is => "IS",
+            Self::IsNot => "IS NOT",
+            Self::And => "AND",
+            Self::Or => "OR",
+            Self::Like => "LIKE",
+            Self::Glob => "GLOB",
+        };
+        f.write_str(text)
+    }
+}
+
+/// One item in a SELECT list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectItem {
+    /// `*`
+    Wildcard,
+    /// An expression with an optional alias.
+    Expr {
+        /// The expression.
+        expr: Expr,
+        /// Output name override.
+        alias: Option<String>,
+    },
+}
+
+/// A table in the FROM clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableRef {
+    /// Table name.
+    pub name: String,
+    /// Optional alias.
+    pub alias: Option<String>,
+}
+
+/// One ORDER BY term.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderTerm {
+    /// Sort key expression.
+    pub expr: Expr,
+    /// Whether the order is descending.
+    pub descending: bool,
+}
+
+/// A SELECT statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Select {
+    /// Whether duplicates are removed.
+    pub distinct: bool,
+    /// Output columns.
+    pub items: Vec<SelectItem>,
+    /// Source table.
+    pub from: Option<TableRef>,
+    /// WHERE clause.
+    pub filter: Option<Expr>,
+    /// ORDER BY terms.
+    pub order_by: Vec<OrderTerm>,
+    /// LIMIT expression.
+    pub limit: Option<Expr>,
+    /// OFFSET expression.
+    pub offset: Option<Expr>,
+}
+
+/// An INSERT statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Insert {
+    /// Target table.
+    pub table: String,
+    /// Column list; empty when omitted.
+    pub columns: Vec<String>,
+    /// Rows of values.
+    pub rows: Vec<Vec<Expr>>,
+}
+
+/// A CREATE TABLE statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTable {
+    /// Table name.
+    pub name: String,
+    /// Parsed columns and rowid alias information.
+    pub def: TableDef,
+    /// The original statement text, stored in `sqlite_schema`.
+    pub sql: String,
+}
+
+/// A DROP TABLE statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropTable {
+    /// Table name.
+    pub name: String,
+    /// Whether `IF EXISTS` was given.
+    pub if_exists: bool,
+}
+
+/// An UPDATE statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Update {
+    /// Target table.
+    pub table: String,
+    /// Column assignments.
+    pub assignments: Vec<(String, Expr)>,
+    /// Optional WHERE clause.
+    pub filter: Option<Expr>,
+}
+
+/// A DELETE statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delete {
+    /// Target table.
+    pub table: String,
+    /// Optional WHERE clause.
+    pub filter: Option<Expr>,
+}
+
+/// A CREATE INDEX statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateIndex {
+    /// Index name.
+    pub name: String,
+    /// Indexed table.
+    pub table: String,
+    /// Indexed columns, in index order.
+    pub columns: Vec<String>,
+    /// Whether the index is UNIQUE.
+    pub unique: bool,
+    /// The original statement text, stored in `sqlite_schema`.
+    pub sql: String,
+}
+
+/// A parsed statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Statement {
+    /// A SELECT query.
+    Select(Select),
+    /// An INSERT statement.
+    Insert(Insert),
+    /// A CREATE TABLE statement.
+    CreateTable(CreateTable),
+    /// A CREATE INDEX statement.
+    CreateIndex(CreateIndex),
+    /// A DROP TABLE statement.
+    DropTable(DropTable),
+    /// An UPDATE statement.
+    Update(Update),
+    /// A DELETE statement.
+    Delete(Delete),
+}
+
+/// A column declaration from `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnDef {
+    /// Column name.
+    pub name: String,
+    /// Whether the column is an alias for the rowid (`INTEGER PRIMARY KEY`).
+    pub rowid_alias: bool,
+}
+
+/// The parts of a `CREATE TABLE` we need to interpret rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableDef {
+    /// Declared columns, in order.
+    pub columns: Vec<ColumnDef>,
+    /// Whether the table is `WITHOUT ROWID` (stored as an index b-tree).
+    pub without_rowid: bool,
+}

@@ -1,0 +1,678 @@
+//! The pager: reads and writes fixed-size pages of a database file.
+//!
+//! The first 100 bytes of page 1 form the database header, documented in
+//! <https://sqlite.org/fileformat2.html#the_database_header>.
+//!
+//! Writes follow SQLite's rollback-journal protocol: the original content
+//! of every modified page is saved to `<db>-journal` first, pages are
+//! written to the database at commit, and the journal is deleted only after
+//! the database file has been synced. A crash at any point leaves either the
+//! old database or a hot journal that the next open rolls back.
+
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use crate::error::{Error, Result};
+
+/// Magic string at the start of every SQLite 3 database file.
+pub const MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+const JOURNAL_HEADER_SIZE: usize = 28;
+const JOURNAL_SECTOR_SIZE: u32 = 512;
+
+/// Text encoding of the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    /// UTF-8.
+    Utf8,
+    /// UTF-16 little endian.
+    Utf16Le,
+    /// UTF-16 big endian.
+    Utf16Be,
+}
+
+/// The 100-byte database header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    /// Page size in bytes, a power of two between 512 and 65536.
+    pub page_size: u32,
+    /// File format write version (1 = rollback journal, 2 = WAL).
+    pub write_version: u8,
+    /// File format read version (1 = rollback journal, 2 = WAL).
+    pub read_version: u8,
+    /// Bytes reserved at the end of every page.
+    pub reserved_space: u8,
+    /// Maximum embedded payload fraction (always 64).
+    pub max_payload_fraction: u8,
+    /// Minimum embedded payload fraction (always 32).
+    pub min_payload_fraction: u8,
+    /// Leaf payload fraction (always 32).
+    pub leaf_payload_fraction: u8,
+    /// File change counter.
+    pub change_counter: u32,
+    /// Size of the database in pages.
+    pub database_size_pages: u32,
+    /// First freelist trunk page, or 0.
+    pub freelist_trunk: u32,
+    /// Number of freelist pages.
+    pub freelist_pages: u32,
+    /// Schema cookie, bumped whenever the schema changes.
+    pub schema_cookie: u32,
+    /// Schema format number.
+    pub schema_format: u32,
+    /// Suggested page cache size.
+    pub default_cache_size: u32,
+    /// Largest root B-tree page when auto-vacuum is enabled.
+    pub largest_root_btree: u32,
+    /// Text encoding.
+    pub text_encoding: TextEncoding,
+    /// User version (`PRAGMA user_version`).
+    pub user_version: u32,
+    /// Non-zero for incremental vacuum mode.
+    pub incremental_vacuum: u32,
+    /// Application id.
+    pub application_id: u32,
+    /// Version-valid-for number.
+    pub version_valid_for: u32,
+    /// SQLite version that last wrote the file, as `X.Y.Z`.
+    pub sqlite_version: u32,
+}
+
+fn be_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn be_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+impl Header {
+    /// Parses and validates the 100-byte header.
+    pub fn parse(buf: &[u8]) -> Result<Self> {
+        if buf.len() < 100 {
+            return Err(Error::InvalidDatabase("header is shorter than 100 bytes"));
+        }
+        if &buf[0..16] != MAGIC {
+            return Err(Error::InvalidDatabase("bad magic string"));
+        }
+
+        // A page size of 1 encodes 65536.
+        let page_size = match be_u16(buf, 16) {
+            1 => 65536,
+            size => u32::from(size),
+        };
+        if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+            return Err(Error::InvalidDatabase("page size is not a power of two"));
+        }
+
+        let text_encoding = match be_u32(buf, 56) {
+            // 0 means unset (empty database); SQLite treats it as UTF-8.
+            0 | 1 => TextEncoding::Utf8,
+            2 => TextEncoding::Utf16Le,
+            3 => TextEncoding::Utf16Be,
+            _ => return Err(Error::InvalidDatabase("unknown text encoding")),
+        };
+
+        Ok(Self {
+            page_size,
+            write_version: buf[18],
+            read_version: buf[19],
+            reserved_space: buf[20],
+            max_payload_fraction: buf[21],
+            min_payload_fraction: buf[22],
+            leaf_payload_fraction: buf[23],
+            change_counter: be_u32(buf, 24),
+            database_size_pages: be_u32(buf, 28),
+            freelist_trunk: be_u32(buf, 32),
+            freelist_pages: be_u32(buf, 36),
+            schema_cookie: be_u32(buf, 40),
+            schema_format: be_u32(buf, 44),
+            default_cache_size: be_u32(buf, 48),
+            largest_root_btree: be_u32(buf, 52),
+            text_encoding,
+            user_version: be_u32(buf, 60),
+            incremental_vacuum: be_u32(buf, 64),
+            application_id: be_u32(buf, 68),
+            version_valid_for: be_u32(buf, 92),
+            sqlite_version: be_u32(buf, 96),
+        })
+    }
+
+    /// Usable bytes per page (page size minus reserved space).
+    #[must_use]
+    pub fn usable_size(&self) -> u32 {
+        self.page_size - u32::from(self.reserved_space)
+    }
+}
+
+/// SQLite's journal checksum: the nonce plus selected page bytes.
+fn checksum(nonce: u32, page: &[u8]) -> u32 {
+    let mut sum = nonce;
+    let mut offset = page.len();
+    while offset > 200 {
+        offset -= 200;
+        sum = sum.wrapping_add(u32::from(page[offset]));
+    }
+    sum
+}
+
+fn journal_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push("-journal");
+    PathBuf::from(name)
+}
+
+struct Journal {
+    file: File,
+    path: PathBuf,
+    nonce: u32,
+    count: u32,
+    pages: HashSet<u32>,
+}
+
+/// Reads and writes pages of a database file.
+pub struct Pager {
+    file: File,
+    path: Option<PathBuf>,
+    header: Header,
+    cache: HashMap<u32, Vec<u8>>,
+    dirty: BTreeSet<u32>,
+    journal: Option<Journal>,
+    /// Database size when the pager was opened, in pages.
+    original_pages: u32,
+    /// Current database size, in pages.
+    db_size_pages: u32,
+    writable: bool,
+    /// Set once commit starts writing the database file, so a failed commit
+    /// keeps its journal for recovery.
+    started_writing: bool,
+}
+
+impl Pager {
+    /// Opens a database file read-only.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let mut file = File::open(&path)?;
+        let header = read_header(&mut file)?;
+        let db_size_pages = header.database_size_pages;
+        Ok(Self {
+            file,
+            path: Some(path),
+            header,
+            cache: HashMap::new(),
+            dirty: BTreeSet::new(),
+            journal: None,
+            original_pages: db_size_pages,
+            db_size_pages,
+            writable: false,
+            started_writing: false,
+        })
+    }
+
+    /// Opens a database file for reading and writing.
+    ///
+    /// Takes an exclusive file lock and rolls back a hot journal left by a
+    /// previous crash before reading the header.
+    pub fn open_rw(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+        file.lock()?;
+        recover_hot_journal(&mut file, &path)?;
+        let header = read_header(&mut file)?;
+        let db_size_pages = header.database_size_pages;
+        Ok(Self {
+            file,
+            path: Some(path),
+            header,
+            cache: HashMap::new(),
+            dirty: BTreeSet::new(),
+            journal: None,
+            original_pages: db_size_pages,
+            db_size_pages,
+            writable: true,
+            started_writing: false,
+        })
+    }
+
+    /// The parsed database header.
+    #[must_use]
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// The current database size in pages, including uncommitted growth.
+    #[must_use]
+    pub fn db_size_pages(&self) -> u32 {
+        self.db_size_pages
+    }
+
+    /// Reads a single page by number (1-based).
+    pub fn read_page(&mut self, page_number: u32) -> Result<Vec<u8>> {
+        if page_number == 0 {
+            return Err(Error::InvalidDatabase("page numbers are 1-based"));
+        }
+        if let Some(page) = self.cache.get(&page_number) {
+            return Ok(page.clone());
+        }
+        let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut page = vec![0u8; self.header.page_size as usize];
+        match self.file.read_exact(&mut page) {
+            Ok(()) => {}
+            // Pages allocated but not written yet read as zeros.
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => page.fill(0),
+            Err(err) => return Err(err.into()),
+        }
+        self.cache.insert(page_number, page.clone());
+        Ok(page)
+    }
+
+    /// Stages a page write. The page reaches the file at commit.
+    pub fn write_page(&mut self, page_number: u32, data: &[u8]) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Unsupported("writing to a read-only database"));
+        }
+        if page_number == 0 {
+            return Err(Error::InvalidDatabase("page numbers are 1-based"));
+        }
+        if data.len() != self.header.page_size as usize {
+            return Err(Error::InvalidDatabase("page has the wrong size"));
+        }
+        self.journal_page(page_number)?;
+        self.cache.insert(page_number, data.to_vec());
+        self.dirty.insert(page_number);
+        Ok(())
+    }
+
+    /// Appends a new page or reuses one from the freelist.
+    pub fn allocate_page(&mut self) -> Result<u32> {
+        if !self.writable {
+            return Err(Error::Unsupported(
+                "allocating pages in a read-only database",
+            ));
+        }
+        if self.header.freelist_pages > 0
+            && let Some(page) = self.allocate_from_freelist()?
+        {
+            return Ok(page);
+        }
+        self.db_size_pages = self
+            .db_size_pages
+            .checked_add(1)
+            .ok_or(Error::InvalidDatabase("database is full"))?;
+        let page_number = self.db_size_pages;
+        self.write_page(page_number, &vec![0u8; self.header.page_size as usize])?;
+        Ok(page_number)
+    }
+
+    fn allocate_from_freelist(&mut self) -> Result<Option<u32>> {
+        let trunk_number = self.header.freelist_trunk;
+        if trunk_number == 0 || trunk_number > self.db_size_pages {
+            return Ok(None);
+        }
+        let mut trunk = self.read_page(trunk_number)?;
+        let next_trunk = be_u32(&trunk, 0);
+        let count = be_u32(&trunk, 4) as usize;
+        let max_entries = self.header.usable_size() as usize / 4 - 2;
+        if count > max_entries {
+            return Err(Error::InvalidDatabase("freelist count out of range"));
+        }
+
+        if count > 0 {
+            let leaf = be_u32(&trunk, 8 + (count - 1) * 4);
+            trunk[4..8].copy_from_slice(&(count as u32 - 1).to_be_bytes());
+            self.write_page(trunk_number, &trunk)?;
+            self.header.freelist_pages -= 1;
+            Ok(Some(leaf))
+        } else {
+            self.header.freelist_trunk = next_trunk;
+            self.header.freelist_pages -= 1;
+            Ok(Some(trunk_number))
+        }
+    }
+
+    /// Adds a page to the freelist so a later allocation can reuse it.
+    pub fn free_page(&mut self, page_number: u32) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Unsupported("freeing pages in a read-only database"));
+        }
+        if page_number == 0 || page_number > self.db_size_pages {
+            return Err(Error::InvalidDatabase("cannot free an out-of-range page"));
+        }
+        let max_entries = self.header.usable_size() as usize / 4 - 2;
+
+        if self.header.freelist_trunk != 0 {
+            let trunk_number = self.header.freelist_trunk;
+            let mut trunk = self.read_page(trunk_number)?;
+            let count = be_u32(&trunk, 4) as usize;
+            if count < max_entries {
+                let offset = 8 + count * 4;
+                trunk[offset..offset + 4].copy_from_slice(&page_number.to_be_bytes());
+                trunk[4..8].copy_from_slice(&(count as u32 + 1).to_be_bytes());
+                self.write_page(trunk_number, &trunk)?;
+                self.header.freelist_pages += 1;
+                return Ok(());
+            }
+        }
+
+        // The page becomes a new trunk (or the only freelist page).
+        let mut page = vec![0u8; self.header.page_size as usize];
+        page[0..4].copy_from_slice(&self.header.freelist_trunk.to_be_bytes());
+        page[4..8].copy_from_slice(&0u32.to_be_bytes());
+        self.write_page(page_number, &page)?;
+        self.header.freelist_trunk = page_number;
+        self.header.freelist_pages += 1;
+        Ok(())
+    }
+
+    /// Increments the schema cookie, signalling a schema change.
+    pub fn bump_schema_cookie(&mut self) {
+        self.header.schema_cookie = self.header.schema_cookie.wrapping_add(1);
+    }
+
+    /// Commits all staged pages, updating the database header.
+    pub fn commit(&mut self) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Unsupported("committing a read-only database"));
+        }
+        if self.dirty.is_empty() && self.journal.is_none() {
+            return Ok(());
+        }
+
+        self.update_header_page()?;
+
+        if let Some(journal) = &mut self.journal {
+            journal.file.seek(SeekFrom::Start(8))?;
+            journal.file.write_all(&journal.count.to_be_bytes())?;
+            journal.file.sync_all()?;
+        }
+
+        let order: Vec<u32> = self.dirty.iter().copied().collect();
+        self.started_writing = true;
+        for page_number in order {
+            let data = self
+                .cache
+                .get(&page_number)
+                .cloned()
+                .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
+            let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.write_all(&data)?;
+        }
+        self.file.sync_all()?;
+
+        self.delete_journal()?;
+        self.dirty.clear();
+        self.started_writing = false;
+        self.original_pages = self.db_size_pages;
+        Ok(())
+    }
+
+    /// Bytes reserved at the end of every page.
+    fn journal_page(&mut self, page_number: u32) -> Result<()> {
+        // Pages past the original end of file are recreated by truncation
+        // during recovery, so they do not need a journal record.
+        if page_number > self.original_pages {
+            return Ok(());
+        }
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|journal| journal.pages.contains(&page_number))
+        {
+            return Ok(());
+        }
+
+        let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
+        let file_len = self.file.metadata()?.len();
+        if offset + u64::from(self.header.page_size) > file_len {
+            return Ok(());
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut original = vec![0u8; self.header.page_size as usize];
+        self.file.read_exact(&mut original)?;
+
+        let journal = self.ensure_journal()?;
+        if !journal.pages.insert(page_number) {
+            return Ok(());
+        }
+        journal.file.seek(SeekFrom::End(0))?;
+        journal.file.write_all(&page_number.to_be_bytes())?;
+        journal.file.write_all(&original)?;
+        journal
+            .file
+            .write_all(&checksum(journal.nonce, &original).to_be_bytes())?;
+        journal.count += 1;
+        Ok(())
+    }
+
+    fn ensure_journal(&mut self) -> Result<&mut Journal> {
+        if self.journal.is_none() {
+            let path = journal_path(
+                self.path
+                    .as_ref()
+                    .ok_or(Error::Unsupported("journal for an unnamed database"))?,
+            );
+            let mut file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)?;
+
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| {
+                    elapsed.subsec_nanos() ^ (elapsed.as_secs() as u32)
+                });
+
+            let mut header = Vec::with_capacity(JOURNAL_SECTOR_SIZE as usize);
+            header.extend_from_slice(&JOURNAL_MAGIC);
+            header.extend_from_slice(&u32::MAX.to_be_bytes()); // nRec unknown
+            header.extend_from_slice(&nonce.to_be_bytes());
+            header.extend_from_slice(&self.original_pages.to_be_bytes());
+            header.extend_from_slice(&JOURNAL_SECTOR_SIZE.to_be_bytes());
+            header.extend_from_slice(&self.header.page_size.to_be_bytes());
+            header.resize(JOURNAL_SECTOR_SIZE as usize, 0);
+            file.write_all(&header)?;
+
+            self.journal = Some(Journal {
+                file,
+                path,
+                nonce,
+                count: 0,
+                pages: HashSet::new(),
+            });
+        }
+        self.journal
+            .as_mut()
+            .ok_or(Error::Unsupported("journal unavailable"))
+    }
+
+    fn delete_journal(&mut self) -> Result<()> {
+        if let Some(journal) = self.journal.take() {
+            drop(journal.file);
+            std::fs::remove_file(&journal.path)?;
+        }
+        Ok(())
+    }
+
+    /// Patches the header page with the current header state.
+    fn update_header_page(&mut self) -> Result<()> {
+        let mut page = self.read_page(1)?;
+        if page.len() < 100 {
+            return Err(Error::InvalidDatabase("page 1 is too small"));
+        }
+        let change_counter = self.header.change_counter.wrapping_add(1);
+        self.header.change_counter = change_counter;
+        self.header.database_size_pages = self.db_size_pages;
+        self.header.version_valid_for = change_counter;
+        page[24..28].copy_from_slice(&change_counter.to_be_bytes());
+        page[28..32].copy_from_slice(&self.db_size_pages.to_be_bytes());
+        page[32..36].copy_from_slice(&self.header.freelist_trunk.to_be_bytes());
+        page[36..40].copy_from_slice(&self.header.freelist_pages.to_be_bytes());
+        page[40..44].copy_from_slice(&self.header.schema_cookie.to_be_bytes());
+        page[92..96].copy_from_slice(&change_counter.to_be_bytes());
+        self.write_page(1, &page)
+    }
+}
+
+impl Drop for Pager {
+    fn drop(&mut self) {
+        if !self.writable {
+            return;
+        }
+        // Discard uncommitted work. If a commit was interrupted, keep the
+        // journal so the next open rolls the database back.
+        if !self.started_writing {
+            let _ = self.delete_journal();
+        }
+        let _ = self.file.unlock();
+    }
+}
+
+fn read_header(file: &mut File) -> Result<Header> {
+    let mut header_bytes = [0u8; 100];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut header_bytes)?;
+    Header::parse(&header_bytes)
+}
+
+/// Rolls back a journal left behind by a crashed writer, on open.
+fn recover_hot_journal(file: &mut File, path: &Path) -> Result<()> {
+    let journal_path = journal_path(path);
+    let Ok(metadata) = std::fs::metadata(&journal_path) else {
+        return Ok(());
+    };
+    if metadata.len() <= u64::from(JOURNAL_SECTOR_SIZE) {
+        let _ = std::fs::remove_file(&journal_path);
+        return Ok(());
+    }
+
+    let mut journal = File::open(&journal_path)?;
+    let mut header = [0u8; JOURNAL_HEADER_SIZE];
+    if journal.read_exact(&mut header).is_err() || header[0..8] != JOURNAL_MAGIC {
+        let _ = std::fs::remove_file(&journal_path);
+        return Ok(());
+    }
+
+    let n_rec = be_u32(&header, 8);
+    let nonce = be_u32(&header, 12);
+    let original_pages = be_u32(&header, 16);
+    let sector_size = be_u32(&header, 20) as usize;
+    let page_size = be_u32(&header, 24) as usize;
+    if n_rec == 0 {
+        let _ = std::fs::remove_file(&journal_path);
+        return Ok(());
+    }
+    if !page_size.is_power_of_two()
+        || !(512..=65536).contains(&page_size)
+        || sector_size < JOURNAL_HEADER_SIZE
+    {
+        return Ok(());
+    }
+
+    journal.seek(SeekFrom::Start(sector_size as u64))?;
+    let mut restored: u32 = 0;
+    while n_rec == u32::MAX || restored < n_rec {
+        let mut page_number_bytes = [0u8; 4];
+        if journal.read_exact(&mut page_number_bytes).is_err() {
+            break;
+        }
+        let page_number = u32::from_be_bytes(page_number_bytes);
+        let mut page = vec![0u8; page_size];
+        if journal.read_exact(&mut page).is_err() {
+            break;
+        }
+        let mut checksum_bytes = [0u8; 4];
+        if journal.read_exact(&mut checksum_bytes).is_err() {
+            break;
+        }
+        if page_number == 0 || u32::from_be_bytes(checksum_bytes) != checksum(nonce, &page) {
+            break;
+        }
+        file.seek(SeekFrom::Start(
+            u64::from(page_number - 1) * page_size as u64,
+        ))?;
+        file.write_all(&page)?;
+        restored += 1;
+    }
+
+    file.set_len(u64::from(original_pages) * page_size as u64)?;
+    file.sync_all()?;
+    std::fs::remove_file(&journal_path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_header(page_size: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 100];
+        buf[0..16].copy_from_slice(MAGIC);
+        buf[16..18].copy_from_slice(&page_size.to_be_bytes());
+        buf[18] = 1;
+        buf[19] = 1;
+        buf[21] = 64;
+        buf[22] = 32;
+        buf[23] = 32;
+        buf[44..48].copy_from_slice(&4u32.to_be_bytes());
+        buf[56..60].copy_from_slice(&1u32.to_be_bytes());
+        buf[96..100].copy_from_slice(&3_055_000u32.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn parses_a_minimal_header() {
+        let header = Header::parse(&valid_header(4096)).unwrap();
+        assert_eq!(header.page_size, 4096);
+        assert_eq!(header.usable_size(), 4096);
+        assert_eq!(header.text_encoding, TextEncoding::Utf8);
+        assert_eq!(header.schema_format, 4);
+        assert_eq!(header.sqlite_version, 3_055_000);
+    }
+
+    #[test]
+    fn page_size_one_means_65536() {
+        let header = Header::parse(&valid_header(1)).unwrap();
+        assert_eq!(header.page_size, 65536);
+    }
+
+    #[test]
+    fn rejects_bad_magic() {
+        let mut buf = valid_header(4096);
+        buf[0] = b'X';
+        assert!(matches!(
+            Header::parse(&buf),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_page_size() {
+        assert!(matches!(
+            Header::parse(&valid_header(1000)),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_short_input() {
+        assert!(matches!(
+            Header::parse(&[0u8; 10]),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+}

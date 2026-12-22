@@ -1,0 +1,700 @@
+//! B-tree insertion and deletion for table and index pages.
+//!
+//! Pages are rebuilt from their raw cells on every modification, so there
+//! is no freeblock bookkeeping: a modified page is simply defragmented.
+//! Splits propagate up the search path and a root split keeps the root page
+//! number stable by copying its content into two new children.
+
+use std::cmp::Ordering;
+
+use crate::{
+    error::{Error, Result},
+    storage::{
+        btree::{
+            PAGE_INTERIOR_INDEX, PAGE_INTERIOR_TABLE, PAGE_LEAF_INDEX, PAGE_LEAF_TABLE, PageHeader,
+            index_local_payload_size, local_payload_size, read_be_u32,
+        },
+        free,
+        pager::Pager,
+        record, varint,
+    },
+};
+
+/// Which b-tree a writer operates on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeKind {
+    /// A table b-tree: leaf cells carry a rowid and a record.
+    Table,
+    /// An index b-tree: leaf cells carry only a record.
+    Index,
+}
+
+impl TreeKind {
+    fn leaf(self) -> u8 {
+        match self {
+            Self::Table => PAGE_LEAF_TABLE,
+            Self::Index => PAGE_LEAF_INDEX,
+        }
+    }
+
+    fn interior(self) -> u8 {
+        match self {
+            Self::Table => PAGE_INTERIOR_TABLE,
+            Self::Index => PAGE_INTERIOR_INDEX,
+        }
+    }
+}
+
+/// A cell's ordering key.
+#[derive(Clone, Copy)]
+enum CellKey<'a> {
+    Rowid(i64),
+    Record(&'a [u8]),
+}
+
+/// Extracts the ordering key of a cell.
+///
+/// For index cells the record is the *local* payload; a record that spilled
+/// to overflow pages is compared by its local prefix.
+fn cell_key(kind: TreeKind, cell: &[u8], interior: bool) -> Result<CellKey<'_>> {
+    match kind {
+        TreeKind::Table => {
+            let offset = if interior { 4 } else { varint::read(cell)?.1 };
+            let (rowid, _) = varint::read(
+                cell.get(offset..)
+                    .ok_or(Error::InvalidDatabase("truncated table cell"))?,
+            )?;
+            Ok(CellKey::Rowid(rowid.cast_signed()))
+        }
+        TreeKind::Index => {
+            let offset = if interior { 4 } else { 0 };
+            let (_, len) = varint::read(
+                cell.get(offset..)
+                    .ok_or(Error::InvalidDatabase("truncated index cell"))?,
+            )?;
+            let payload = cell
+                .get(offset + len..)
+                .ok_or(Error::InvalidDatabase("truncated index cell"))?;
+            Ok(CellKey::Record(payload))
+        }
+    }
+}
+
+fn compare_keys(left: CellKey<'_>, right: CellKey<'_>) -> Ordering {
+    match (left, right) {
+        (CellKey::Rowid(left), CellKey::Rowid(right)) => left.cmp(&right),
+        (CellKey::Record(left), CellKey::Record(right)) => record::compare_records(left, right),
+        _ => Ordering::Equal,
+    }
+}
+
+fn interior_child(cell: &[u8]) -> Result<u32> {
+    let bytes = cell
+        .get(0..4)
+        .ok_or(Error::InvalidDatabase("truncated interior cell"))?;
+    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Length of a cell in bytes.
+fn cell_len(kind: TreeKind, cell: &[u8], interior: bool, usable: u32) -> Result<usize> {
+    match (kind, interior) {
+        (TreeKind::Table, false) => {
+            let (payload_len, payload_len_len) = varint::read(cell)?;
+            let (_rowid, rowid_len) = varint::read(
+                cell.get(payload_len_len..)
+                    .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+            )?;
+            let payload_len = usize::try_from(payload_len)
+                .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+            let local = local_payload_size(usable, payload_len);
+            let overflow = usize::from(local < payload_len) * 4;
+            Ok(payload_len_len + rowid_len + local + overflow)
+        }
+        (TreeKind::Table, true) => {
+            let (_key, key_len) = varint::read(
+                cell.get(4..)
+                    .ok_or(Error::InvalidDatabase("truncated interior cell"))?,
+            )?;
+            Ok(4 + key_len)
+        }
+        (TreeKind::Index, _) => {
+            let offset = if interior { 4 } else { 0 };
+            let (payload_len, payload_len_len) = varint::read(
+                cell.get(offset..)
+                    .ok_or(Error::InvalidDatabase("truncated index cell"))?,
+            )?;
+            let payload_len = usize::try_from(payload_len)
+                .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+            let local = index_local_payload_size(usable, payload_len);
+            let overflow = usize::from(local < payload_len) * 4;
+            Ok(offset + payload_len_len + local + overflow)
+        }
+    }
+}
+
+/// Picks the split index that balances the two halves by bytes.
+///
+/// For interior pages the cell at `index - 1` is promoted to the parent,
+/// so it counts toward neither half.
+fn split_point(cells: &[Vec<u8>], kind: u8, header_offset: usize) -> usize {
+    let header = if matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX) {
+        12
+    } else {
+        8
+    };
+    let total: usize = cells.iter().map(Vec::len).sum();
+    let mut best = 1;
+    let mut best_cost = usize::MAX;
+    let mut prefix = 0;
+    for index in 1..cells.len() {
+        prefix += cells[index - 1].len();
+        let (left_count, left_bytes, right_count, right_bytes) =
+            if matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX) {
+                (
+                    index - 1,
+                    prefix - cells[index - 1].len(),
+                    cells.len() - index,
+                    total - prefix,
+                )
+            } else {
+                (index, prefix, cells.len() - index, total - prefix)
+            };
+        let left = header_offset + header + left_count * 2 + left_bytes;
+        let right = header_offset + header + right_count * 2 + right_bytes;
+        let cost = left.max(right);
+        if cost < best_cost {
+            best_cost = cost;
+            best = index;
+        }
+    }
+    best
+}
+
+/// Where a leaf was found: the leaf page plus the child index taken at each
+/// interior level, from the root down.
+struct LeafPath {
+    leaf: u32,
+    interior: Vec<(u32, usize)>,
+}
+
+/// A page that was split, waiting for a separator in its parent.
+struct Split {
+    right_page: u32,
+    /// Interior cell whose child pointer is the left page.
+    separator: Vec<u8>,
+}
+
+/// Reads and writes rows in a table or index b-tree.
+pub struct BtreeWriter<'p> {
+    pager: &'p mut Pager,
+    root: u32,
+    kind: TreeKind,
+}
+
+impl<'p> BtreeWriter<'p> {
+    /// Creates a writer for a table b-tree.
+    pub fn table(pager: &'p mut Pager, root: u32) -> Self {
+        Self {
+            pager,
+            root,
+            kind: TreeKind::Table,
+        }
+    }
+
+    /// Creates a writer for an index b-tree.
+    pub fn index(pager: &'p mut Pager, root: u32) -> Self {
+        Self {
+            pager,
+            root,
+            kind: TreeKind::Index,
+        }
+    }
+
+    /// Inserts a table row. Fails on a duplicate rowid.
+    pub fn insert_row(&mut self, rowid: i64, payload: &[u8]) -> Result<()> {
+        if self.kind != TreeKind::Table {
+            return Err(Error::Unsupported("rowid insert into an index b-tree"));
+        }
+        let cell = self.build_leaf_cell(Some(rowid), payload)?;
+        self.insert_cell(cell)
+    }
+
+    /// Inserts an index entry.
+    pub fn insert_entry(&mut self, payload: &[u8]) -> Result<()> {
+        if self.kind != TreeKind::Index {
+            return Err(Error::Unsupported("index entry insert into a table b-tree"));
+        }
+        let cell = self.build_leaf_cell(None, payload)?;
+        self.insert_cell(cell)
+    }
+
+    /// Deletes the row with `rowid`, returning whether it existed.
+    pub fn delete_row(&mut self, rowid: i64) -> Result<bool> {
+        if self.kind != TreeKind::Table {
+            return Err(Error::Unsupported("rowid delete from an index b-tree"));
+        }
+        self.delete_key(CellKey::Rowid(rowid))
+    }
+
+    /// Deletes the index entry equal to `payload`.
+    pub fn delete_entry(&mut self, payload: &[u8]) -> Result<bool> {
+        if self.kind != TreeKind::Index {
+            return Err(Error::Unsupported("index entry delete from a table b-tree"));
+        }
+        self.delete_key(CellKey::Record(payload))
+    }
+
+    /// Replaces the page with an empty page of the writer's kind.
+    pub fn reset(&mut self) -> Result<()> {
+        self.write_cells(self.root, self.kind.leaf(), &[], None)
+    }
+
+    fn insert_cell(&mut self, cell: Vec<u8>) -> Result<()> {
+        let path = self.find_leaf_for(cell_key(self.kind, &cell, false)?)?;
+
+        let (kind, mut cells, _) = self.read_cells(path.leaf)?;
+        if kind != self.kind.leaf() {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
+        }
+
+        let probe = cell_key(self.kind, &cell, false)?;
+        let mut low = 0;
+        let mut high = cells.len();
+        while low < high {
+            let mid = low.midpoint(high);
+            let key = cell_key(self.kind, &cells[mid], false)?;
+            if compare_keys(key, probe) == Ordering::Less {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        if self.kind == TreeKind::Table
+            && let Some(existing) = cells.get(low)
+            && compare_keys(cell_key(self.kind, existing, false)?, probe) == Ordering::Equal
+        {
+            return Err(Error::Constraint(
+                "UNIQUE constraint failed: rowid".to_owned(),
+            ));
+        }
+        cells.insert(low, cell);
+
+        let mut pending = if self.fits(path.leaf, self.kind.leaf(), &cells) {
+            self.write_cells(path.leaf, self.kind.leaf(), &cells, None)?;
+            None
+        } else {
+            self.split_page(path.leaf, self.kind.leaf(), cells, None)?
+        };
+
+        for &(parent, child_index) in path.interior.iter().rev() {
+            let Some(split) = pending.take() else {
+                break;
+            };
+            let (_, mut cells, mut rightmost) = self.read_cells(parent)?;
+
+            if child_index < cells.len() {
+                let old_tail = cells[child_index][4..].to_vec();
+                cells[child_index] = split.separator;
+                let mut new_cell = split.right_page.to_be_bytes().to_vec();
+                new_cell.extend_from_slice(&old_tail);
+                cells.insert(child_index + 1, new_cell);
+            } else {
+                cells.push(split.separator);
+                rightmost = Some(split.right_page);
+            }
+
+            pending = if self.fits(parent, self.kind.interior(), &cells) {
+                self.write_cells(parent, self.kind.interior(), &cells, rightmost)?;
+                None
+            } else {
+                self.split_page(parent, self.kind.interior(), cells, rightmost)?
+            };
+        }
+        Ok(())
+    }
+
+    fn delete_key(&mut self, key: CellKey<'_>) -> Result<bool> {
+        let path = self.find_leaf_for(key)?;
+        let (kind, mut cells, _) = self.read_cells(path.leaf)?;
+        if kind != self.kind.leaf() {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
+        }
+
+        let mut low = 0;
+        let mut high = cells.len();
+        while low < high {
+            let mid = low.midpoint(high);
+            if compare_keys(cell_key(self.kind, &cells[mid], false)?, key) == Ordering::Less {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let Some(found) = cells.get(low) else {
+            return Ok(false);
+        };
+        if compare_keys(cell_key(self.kind, found, false)?, key) != Ordering::Equal {
+            return Ok(false);
+        }
+
+        let removed = cells.remove(low);
+        self.free_cell_overflow(&removed)?;
+
+        if !cells.is_empty() || path.leaf == self.root {
+            self.write_cells(path.leaf, self.kind.leaf(), &cells, None)?;
+            return Ok(true);
+        }
+
+        // The leaf is empty: free it and unlink it from its parent.
+        self.pager.free_page(path.leaf)?;
+        let levels = &path.interior;
+        let (parent, child_index) = *levels
+            .last()
+            .ok_or(Error::InvalidDatabase("empty leaf without a parent"))?;
+        let (kind, mut cells, mut rightmost) = self.read_cells(parent)?;
+        if kind != self.kind.interior() {
+            return Err(Error::InvalidDatabase("expected an interior page"));
+        }
+
+        if child_index < cells.len() {
+            cells.remove(child_index);
+        } else if !cells.is_empty() {
+            let last = cells.pop().expect("cells is not empty");
+            rightmost = Some(interior_child(&last)?);
+        } else {
+            return Err(Error::InvalidDatabase("interior page lost all children"));
+        }
+
+        if !cells.is_empty() {
+            self.write_cells(parent, self.kind.interior(), &cells, rightmost)?;
+            return Ok(true);
+        }
+
+        let survivor = rightmost.ok_or(Error::InvalidDatabase("interior page has no children"))?;
+        if parent == self.root {
+            if parent == 1 {
+                return Err(Error::Unsupported("modifying the schema b-tree"));
+            }
+            let child_page = self.pager.read_page(survivor)?;
+            self.pager.write_page(parent, &child_page)?;
+            self.pager.free_page(survivor)?;
+            return Ok(true);
+        }
+
+        // Replace the parent by its surviving child in the grandparent.
+        self.pager.free_page(parent)?;
+        let (grandparent, parent_index) = levels[levels.len() - 2];
+        let (_, mut grandparent_cells, mut grandparent_rightmost) = self.read_cells(grandparent)?;
+        if parent_index < grandparent_cells.len() {
+            let child = interior_child(&grandparent_cells[parent_index])?;
+            let tail = grandparent_cells[parent_index][4..].to_vec();
+            let mut replacement = survivor.to_be_bytes().to_vec();
+            replacement.extend_from_slice(&tail);
+            let _ = child;
+            grandparent_cells[parent_index] = replacement;
+        } else {
+            grandparent_rightmost = Some(survivor);
+        }
+        self.write_cells(
+            grandparent,
+            self.kind.interior(),
+            &grandparent_cells,
+            grandparent_rightmost,
+        )?;
+        Ok(true)
+    }
+
+    fn find_leaf_for(&mut self, key: CellKey<'_>) -> Result<LeafPath> {
+        let mut pgno = self.root;
+        let mut interior = Vec::new();
+        loop {
+            let page = self.pager.read_page(pgno)?;
+            let header = PageHeader::parse(&page, pgno)?;
+            if header.kind == self.kind.leaf() {
+                return Ok(LeafPath {
+                    leaf: pgno,
+                    interior,
+                });
+            }
+            if header.kind != self.kind.interior() {
+                return Err(Error::InvalidDatabase("mismatched b-tree page kind"));
+            }
+            let mut child = read_be_u32(&page, header.header_offset + 8)?;
+            let mut chosen = header.n_cells;
+            for index in 0..header.n_cells {
+                let pointer = header.cell_pointer(&page, index)?;
+                let cell = page
+                    .get(pointer..)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?;
+                if compare_keys(key, cell_key(self.kind, cell, true)?) != Ordering::Greater {
+                    child = read_be_u32(&page, pointer)?;
+                    chosen = index;
+                    break;
+                }
+            }
+            interior.push((pgno, chosen));
+            pgno = child;
+        }
+    }
+
+    fn read_cells(&mut self, pgno: u32) -> Result<(u8, Vec<Vec<u8>>, Option<u32>)> {
+        let page = self.pager.read_page(pgno)?;
+        let header = PageHeader::parse(&page, pgno)?;
+        let usable = self.pager.header().usable_size();
+        let interior = matches!(header.kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
+        let mut cells = Vec::with_capacity(header.n_cells);
+        for index in 0..header.n_cells {
+            let pointer = header.cell_pointer(&page, index)?;
+            let len = cell_len(
+                self.kind,
+                page.get(pointer..)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?,
+                interior,
+                usable,
+            )?;
+            let end = pointer
+                .checked_add(len)
+                .ok_or(Error::InvalidDatabase("cell too large"))?;
+            let cell = page
+                .get(pointer..end)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            cells.push(cell.to_vec());
+        }
+        let rightmost = if interior {
+            Some(read_be_u32(&page, header.header_offset + 8)?)
+        } else {
+            None
+        };
+        Ok((header.kind, cells, rightmost))
+    }
+
+    fn fits(&self, pgno: u32, kind: u8, cells: &[Vec<u8>]) -> bool {
+        let header_offset = if pgno == 1 { 100 } else { 0 };
+        let header_size = if matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX) {
+            12
+        } else {
+            8
+        };
+        let content: usize = cells.iter().map(Vec::len).sum();
+        header_offset + header_size + cells.len() * 2 + content
+            <= self.pager.header().usable_size() as usize
+    }
+
+    fn write_cells(
+        &mut self,
+        pgno: u32,
+        kind: u8,
+        cells: &[Vec<u8>],
+        rightmost: Option<u32>,
+    ) -> Result<()> {
+        let page_size = self.pager.header().page_size as usize;
+        let usable = self.pager.header().usable_size() as usize;
+        let header_offset = if pgno == 1 { 100 } else { 0 };
+        let interior = matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
+        let header_size = if interior { 12 } else { 8 };
+        let content: usize = cells.iter().map(Vec::len).sum();
+        if header_offset + header_size + cells.len() * 2 + content > usable {
+            return Err(Error::InvalidDatabase("b-tree page overflow"));
+        }
+
+        let mut page = if header_offset == 0 {
+            vec![0u8; page_size]
+        } else {
+            // Page 1 starts with the database header, which the b-tree
+            // rebuild must preserve.
+            let existing = self.pager.read_page(pgno)?;
+            let mut page = vec![0u8; page_size];
+            page[..header_offset].copy_from_slice(&existing[..header_offset]);
+            page
+        };
+        page[header_offset] = kind;
+        page[header_offset + 3..header_offset + 5]
+            .copy_from_slice(&(cells.len() as u16).to_be_bytes());
+        let content_start = page_size - content;
+        let encoded_start = if content_start == 65536 {
+            0
+        } else {
+            content_start as u16
+        };
+        page[header_offset + 5..header_offset + 7].copy_from_slice(&encoded_start.to_be_bytes());
+        if interior {
+            page[header_offset + 8..header_offset + 12]
+                .copy_from_slice(&rightmost.unwrap_or(0).to_be_bytes());
+        }
+
+        let mut offset = page_size;
+        for (index, cell) in cells.iter().enumerate() {
+            offset -= cell.len();
+            page[offset..offset + cell.len()].copy_from_slice(cell);
+            let pointer = u16::try_from(offset)
+                .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
+            let pointer_offset = header_offset + header_size + index * 2;
+            page[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
+        }
+
+        self.pager.write_page(pgno, &page)
+    }
+
+    fn build_leaf_cell(&mut self, rowid: Option<i64>, payload: &[u8]) -> Result<Vec<u8>> {
+        let usable = self.pager.header().usable_size();
+        let local = match self.kind {
+            TreeKind::Table => local_payload_size(usable, payload.len()),
+            TreeKind::Index => index_local_payload_size(usable, payload.len()),
+        };
+        let mut cell = Vec::with_capacity(local + 20);
+        cell.extend(varint::encode(payload.len() as u64));
+        if let Some(rowid) = rowid {
+            cell.extend(varint::encode(rowid.cast_unsigned()));
+        }
+        cell.extend_from_slice(&payload[..local]);
+        if local < payload.len() {
+            let first_overflow = self.write_overflow(&payload[local..])?;
+            cell.extend_from_slice(&first_overflow.to_be_bytes());
+        }
+        Ok(cell)
+    }
+
+    /// Writes a chain of overflow pages and returns the first page number.
+    fn write_overflow(&mut self, rest: &[u8]) -> Result<u32> {
+        let page_size = self.pager.header().page_size as usize;
+        let per_page = self.pager.header().usable_size() as usize - 4;
+        let chunks = rest.chunks(per_page).collect::<Vec<_>>();
+
+        let mut pages = Vec::with_capacity(chunks.len());
+        for _ in &chunks {
+            pages.push(self.pager.allocate_page()?);
+        }
+
+        for (index, chunk) in chunks.iter().enumerate() {
+            let next = pages.get(index + 1).copied().unwrap_or(0);
+            let mut page = vec![0u8; page_size];
+            page[0..4].copy_from_slice(&next.to_be_bytes());
+            page[4..4 + chunk.len()].copy_from_slice(chunk);
+            self.pager.write_page(pages[index], &page)?;
+        }
+
+        pages
+            .first()
+            .copied()
+            .ok_or(Error::InvalidDatabase("empty overflow chain"))
+    }
+
+    fn free_cell_overflow(&mut self, cell: &[u8]) -> Result<()> {
+        match self.kind {
+            TreeKind::Table => free::free_table_leaf_overflow(self.pager, cell),
+            TreeKind::Index => free::free_index_leaf_overflow(self.pager, cell),
+        }
+    }
+
+    /// Builds the interior separator for a split leaf.
+    fn separator_from_leaf(&self, cell: &[u8], left_page: u32) -> Result<Vec<u8>> {
+        let mut separator = left_page.to_be_bytes().to_vec();
+        match self.kind {
+            TreeKind::Table => {
+                let (_, offset) = varint::read(cell)?;
+                let (rowid, _) = varint::read(
+                    cell.get(offset..)
+                        .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+                )?;
+                separator.extend(varint::encode(rowid));
+            }
+            TreeKind::Index => {
+                let (_, len) = varint::read(cell)?;
+                separator.extend_from_slice(
+                    cell.get(len..)
+                        .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+                );
+            }
+        }
+        Ok(separator)
+    }
+
+    /// Splits a full page. A root split finishes the operation in place.
+    fn split_page(
+        &mut self,
+        pgno: u32,
+        kind: u8,
+        cells: Vec<Vec<u8>>,
+        rightmost: Option<u32>,
+    ) -> Result<Option<Split>> {
+        if pgno == self.root {
+            self.split_root(pgno, kind, cells, rightmost)?;
+            return Ok(None);
+        }
+
+        let mid = split_point(&cells, kind, 0);
+        let mut left = cells;
+        let right = left.split_off(mid);
+        if left.is_empty() {
+            return Err(Error::InvalidDatabase("split produced an empty page"));
+        }
+
+        let (separator, left_rightmost) = if kind == self.kind.leaf() {
+            (
+                self.separator_from_leaf(left.last().expect("left is not empty"), pgno)?,
+                None,
+            )
+        } else {
+            let promoted = left.pop().expect("left is not empty");
+            let child = interior_child(&promoted)?;
+            let mut separator = promoted;
+            separator[0..4].copy_from_slice(&pgno.to_be_bytes());
+            (separator, Some(child))
+        };
+
+        let right_page = self.pager.allocate_page()?;
+        self.write_cells(pgno, kind, &left, left_rightmost)?;
+        self.write_cells(right_page, kind, &right, rightmost)?;
+        Ok(Some(Split {
+            right_page,
+            separator,
+        }))
+    }
+
+    fn split_root(
+        &mut self,
+        root: u32,
+        kind: u8,
+        cells: Vec<Vec<u8>>,
+        rightmost: Option<u32>,
+    ) -> Result<()> {
+        let header_offset = if root == 1 { 100 } else { 0 };
+        let mid = split_point(&cells, kind, header_offset);
+        let mut left = cells;
+        let right = left.split_off(mid);
+        if left.is_empty() {
+            return Err(Error::InvalidDatabase("root split produced an empty page"));
+        }
+
+        let left_page = self.pager.allocate_page()?;
+        let right_page = self.pager.allocate_page()?;
+        let (separator, left_rightmost) = if kind == self.kind.leaf() {
+            (
+                self.separator_from_leaf(left.last().expect("left is not empty"), left_page)?,
+                None,
+            )
+        } else {
+            let promoted = left.pop().expect("left is not empty");
+            let child = interior_child(&promoted)?;
+            let mut separator = promoted;
+            separator[0..4].copy_from_slice(&left_page.to_be_bytes());
+            (separator, Some(child))
+        };
+
+        self.write_cells(left_page, kind, &left, left_rightmost)?;
+        self.write_cells(right_page, kind, &right, rightmost)?;
+        self.write_cells(root, self.kind.interior(), &[separator], Some(right_page))
+    }
+}
+
+/// Allocates a page and initializes it as an empty b-tree of `kind`.
+pub fn create_empty_tree(pager: &mut Pager, kind: TreeKind) -> Result<u32> {
+    let pgno = pager.allocate_page()?;
+    let mut writer = BtreeWriter {
+        pager,
+        root: pgno,
+        kind,
+    };
+    writer.write_cells(pgno, kind.leaf(), &[], None)?;
+    Ok(pgno)
+}
