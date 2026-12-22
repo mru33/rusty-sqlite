@@ -398,9 +398,31 @@ pub struct OrderTerm {
     pub descending: bool,
 }
 
+/// One common table expression: `name [(cols)] AS (SELECT ...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    /// CTE name.
+    pub name: String,
+    /// Explicit column names; empty when none were written.
+    pub columns: Vec<String>,
+    /// The CTE's query.
+    pub body: Box<Select>,
+}
+
+/// A `WITH` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct With {
+    /// Whether `RECURSIVE` was written (recursion is not implemented).
+    pub recursive: bool,
+    /// The CTEs, in declaration order.
+    pub ctes: Vec<Cte>,
+}
+
 /// A SELECT statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
+    /// Optional `WITH` clause.
+    pub with: Option<With>,
     /// Whether duplicates are removed.
     pub distinct: bool,
     /// Output columns.
@@ -518,6 +540,8 @@ pub enum CompoundOp {
 /// A compound SELECT (`UNION`, `INTERSECT`, `EXCEPT`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Compound {
+    /// Optional `WITH` clause.
+    pub with: Option<With>,
     /// The SELECT parts; `ops[i]` combines `parts[i]` with `parts[i + 1]`.
     pub parts: Vec<Select>,
     /// Operators between consecutive parts.

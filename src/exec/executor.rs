@@ -10,7 +10,7 @@ use crate::{
         ast::{
             AutoIndex, BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, CreateView,
             Delete, DropIndex, DropTable, DropView, Expr, Insert, InsertSource, JoinKind, Literal,
-            Select, SelectItem, Statement, TableDef, TableRef, TableSource, Update,
+            Select, SelectItem, Statement, TableDef, TableRef, TableSource, Update, With,
         },
         parser,
     },
@@ -246,7 +246,7 @@ fn row_scope<'a>(tables: &'a [SourceTable], row: &'a SourceRow) -> Vec<TableRow<
 fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
     let mut select = select.clone();
     let mut view_stack = Vec::new();
-    normalize_views(pager, &mut select, &mut view_stack)?;
+    normalize_select(pager, &mut select, &mut view_stack)?;
     resolve_select_subqueries(&mut select, pager)?;
     let select = &select;
 
@@ -665,6 +665,11 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
 }
 
 fn execute_compound(pager: &mut Pager, compound: &Compound) -> Result<QueryResult> {
+    let mut compound = compound.clone();
+    let mut view_stack = Vec::new();
+    normalize_compound(pager, &mut compound, &mut view_stack)?;
+    let compound = &compound;
+
     let mut result = execute_select(pager, &compound.parts[0])?;
     for (op, part) in compound.ops.iter().zip(&compound.parts[1..]) {
         let next = execute_select(pager, part)?;
@@ -1228,8 +1233,267 @@ fn combine_conjuncts(conjuncts: &[&Expr]) -> Option<Expr> {
     }))
 }
 
+/// Expands CTEs and views in a query before it runs.
+fn normalize_select(pager: &mut Pager, select: &mut Select, stack: &mut Vec<String>) -> Result<()> {
+    let mut resolver = CteResolver::default();
+    resolver.resolve_select(select)?;
+    resolve_views(pager, select, stack)
+}
+
+fn normalize_compound(
+    pager: &mut Pager,
+    compound: &mut Compound,
+    stack: &mut Vec<String>,
+) -> Result<()> {
+    let mut resolver = CteResolver::default();
+    let pushed = match compound.with.take() {
+        Some(with) => {
+            resolver.push(&with)?;
+            true
+        }
+        None => false,
+    };
+    for part in &mut compound.parts {
+        resolver.resolve_select(part)?;
+    }
+    if pushed {
+        resolver.pop();
+    }
+    for part in &mut compound.parts {
+        resolve_views(pager, part, stack)?;
+    }
+    Ok(())
+}
+
+/// One `WITH` scope during expansion.
+struct CteScope {
+    recursive: bool,
+    defs: Vec<CteDef>,
+}
+
+struct CteDef {
+    name: String,
+    columns: Vec<String>,
+    body: Option<Select>,
+    expanded: Option<Select>,
+    expanding: bool,
+}
+
+/// Expands common table expressions, respecting scoping and shadowing.
+#[derive(Default)]
+struct CteResolver {
+    scopes: Vec<CteScope>,
+}
+
+impl CteResolver {
+    fn push(&mut self, with: &With) -> Result<()> {
+        let mut defs: Vec<CteDef> = Vec::with_capacity(with.ctes.len());
+        for cte in &with.ctes {
+            if defs
+                .iter()
+                .any(|def| def.name.eq_ignore_ascii_case(&cte.name))
+            {
+                return Err(Error::Message(format!(
+                    "duplicate WITH table name: {}",
+                    cte.name
+                )));
+            }
+            defs.push(CteDef {
+                name: cte.name.clone(),
+                columns: cte.columns.clone(),
+                body: Some((*cte.body).clone()),
+                expanded: None,
+                expanding: false,
+            });
+        }
+        self.scopes.push(CteScope {
+            recursive: with.recursive,
+            defs,
+        });
+        Ok(())
+    }
+
+    fn pop(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn resolve_select(&mut self, select: &mut Select) -> Result<()> {
+        let pushed = match select.with.take() {
+            Some(with) => {
+                self.push(&with)?;
+                true
+            }
+            None => false,
+        };
+        self.resolve_from(&mut select.from)?;
+        for item in &mut select.items {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.resolve_expr(expr)?;
+            }
+        }
+        if let Some(filter) = &mut select.filter {
+            self.resolve_expr(filter)?;
+        }
+        for group in &mut select.group_by {
+            self.resolve_expr(group)?;
+        }
+        if let Some(having) = &mut select.having {
+            self.resolve_expr(having)?;
+        }
+        for term in &mut select.order_by {
+            self.resolve_expr(&mut term.expr)?;
+        }
+        if pushed {
+            self.pop();
+        }
+        Ok(())
+    }
+
+    fn resolve_from(&mut self, from: &mut [TableRef]) -> Result<()> {
+        for table_ref in from {
+            if let Some(on) = &mut table_ref.on {
+                self.resolve_expr(on)?;
+            }
+            match &mut table_ref.source {
+                TableSource::Table(name) => {
+                    if let Some((scope, index)) = self.lookup(name) {
+                        let expanded = self.expand(scope, index)?;
+                        let def = &self.scopes[scope].defs[index];
+                        table_ref.column_aliases = def.columns.clone();
+                        if table_ref.alias.is_none() {
+                            table_ref.alias = Some(def.name.clone());
+                        }
+                        table_ref.source = TableSource::Subquery(Box::new(expanded));
+                    }
+                }
+                TableSource::Subquery(select) => self.resolve_select(select)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, name: &str) -> Option<(usize, usize)> {
+        for (scope_index, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(index) = scope
+                .defs
+                .iter()
+                .position(|def| def.name.eq_ignore_ascii_case(name))
+            {
+                return Some((scope_index, index));
+            }
+        }
+        None
+    }
+
+    fn expand(&mut self, scope: usize, index: usize) -> Result<Select> {
+        let recursive = self.scopes[scope].recursive;
+        {
+            let def = &mut self.scopes[scope].defs[index];
+            if def.expanding {
+                return if recursive {
+                    Err(Error::Unsupported("recursive common table expressions"))
+                } else {
+                    Err(Error::Message(format!("circular reference: {}", def.name)))
+                };
+            }
+            if let Some(expanded) = &def.expanded {
+                return Ok(expanded.clone());
+            }
+            def.expanding = true;
+        }
+
+        // The body only sees its own scope and the outer ones.
+        let inner = self.scopes.split_off(scope + 1);
+        let mut body = self.scopes[scope].defs[index]
+            .body
+            .take()
+            .ok_or_else(|| Error::Message("CTE body is missing".to_owned()))?;
+        let result = self.resolve_select(&mut body);
+        self.scopes.extend(inner);
+
+        let def = &mut self.scopes[scope].defs[index];
+        def.expanding = false;
+        match result {
+            Ok(()) => {
+                def.expanded = Some(body.clone());
+                Ok(body)
+            }
+            Err(err) => {
+                def.body = Some(body);
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_expr(&mut self, expr: &mut Expr) -> Result<()> {
+        match expr {
+            Expr::Subquery(select) => self.resolve_select(select)?,
+            Expr::Exists { subquery, .. } => self.resolve_select(subquery)?,
+            Expr::InSubquery { expr, subquery, .. } => {
+                self.resolve_expr(expr)?;
+                self.resolve_select(subquery)?;
+            }
+            Expr::Unary { expr, .. }
+            | Expr::Parenthesized(expr)
+            | Expr::Collate { expr, .. }
+            | Expr::Cast { expr, .. } => self.resolve_expr(expr)?,
+            Expr::Binary { left, right, .. } => {
+                self.resolve_expr(left)?;
+                self.resolve_expr(right)?;
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                self.resolve_expr(expr)?;
+                self.resolve_expr(low)?;
+                self.resolve_expr(high)?;
+            }
+            Expr::InList { expr, list, .. } => {
+                self.resolve_expr(expr)?;
+                for item in list {
+                    self.resolve_expr(item)?;
+                }
+            }
+            Expr::Function { args, .. } => {
+                for arg in args {
+                    self.resolve_expr(arg)?;
+                }
+            }
+            Expr::Case {
+                base,
+                whens,
+                else_expr,
+            } => {
+                if let Some(base) = base {
+                    self.resolve_expr(base)?;
+                }
+                for (when, then) in whens {
+                    self.resolve_expr(when)?;
+                    self.resolve_expr(then)?;
+                }
+                if let Some(else_expr) = else_expr {
+                    self.resolve_expr(else_expr)?;
+                }
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                escape,
+            } => {
+                self.resolve_expr(expr)?;
+                self.resolve_expr(pattern)?;
+                if let Some(escape) = escape {
+                    self.resolve_expr(escape)?;
+                }
+            }
+            Expr::Literal(_) | Expr::Column { .. } => {}
+        }
+        Ok(())
+    }
+}
+
 /// Replaces views in the FROM clause with their definitions.
-fn normalize_views(pager: &mut Pager, select: &mut Select, stack: &mut Vec<String>) -> Result<()> {
+fn resolve_views(pager: &mut Pager, select: &mut Select, stack: &mut Vec<String>) -> Result<()> {
     for table_ref in &mut select.from {
         let TableSource::Table(name) = &table_ref.source else {
             continue;
@@ -1258,7 +1522,7 @@ fn normalize_views(pager: &mut Pager, select: &mut Select, stack: &mut Vec<Strin
 
         let mut body = *view.select;
         stack.push(entry.name.clone());
-        normalize_views(pager, &mut body, stack)?;
+        normalize_select(pager, &mut body, stack)?;
         stack.pop();
 
         if table_ref.alias.is_none() {

@@ -309,6 +309,21 @@ const QUERIES: &[&str] = &[
     "SELECT count(*) FROM v_u",
     "SELECT * FROM (SELECT * FROM v_t WHERE a < 3) AS q ORDER BY 1",
     "SELECT * FROM v_t WHERE a IN (SELECT id FROM u) ORDER BY 1",
+    "WITH c AS (SELECT a FROM t) SELECT * FROM c ORDER BY 1",
+    "WITH c(p, q) AS (SELECT a, b FROM t) SELECT p, q FROM c ORDER BY 1",
+    "WITH c AS (SELECT 1 AS n), d AS (SELECT n + 1 AS m FROM c) SELECT * FROM d",
+    "WITH d AS (SELECT n + 1 AS m FROM c), c AS (SELECT 1 AS n) SELECT * FROM d",
+    "WITH c AS (SELECT 5) SELECT (SELECT * FROM c)",
+    "WITH c AS (SELECT a FROM t LIMIT 2) SELECT * FROM c ORDER BY 1",
+    "WITH c AS (SELECT a FROM t) SELECT * FROM c AS q WHERE q.a > 1 ORDER BY 1",
+    "WITH outer1 AS (SELECT 42) SELECT * FROM (WITH inner1 AS (SELECT * FROM outer1) SELECT * FROM inner1)",
+    "WITH c AS (SELECT 1) SELECT * FROM (WITH c AS (SELECT 2) SELECT * FROM c)",
+    "WITH c AS (SELECT a FROM t) SELECT * FROM c UNION ALL SELECT * FROM c ORDER BY 1",
+    "WITH c AS (SELECT a FROM t) SELECT count(*) FROM c",
+    "WITH c AS (SELECT a FROM t) SELECT * FROM c JOIN c AS c2 ON c.a = c2.a ORDER BY 1",
+    "WITH x AS (SELECT * FROM x) SELECT 1",
+    "SELECT * FROM (WITH c AS (SELECT 1) SELECT * FROM c) AS q",
+    "SELECT (WITH c AS (SELECT 2) SELECT * FROM c)",
 ];
 
 #[test]

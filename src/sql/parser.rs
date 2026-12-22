@@ -5,9 +5,9 @@ use crate::{
     sql::{
         ast::{
             AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable,
-            CreateView, Delete, DropIndex, DropTable, DropView, Expr, IndexOrigin, IndexedColumn,
-            Insert, InsertSource, JoinKind, Literal, OrderTerm, Pragma, PragmaValue, Select,
-            SelectItem, Statement, TableDef, TableRef, TableSource, UnaryOp, Update,
+            CreateView, Cte, Delete, DropIndex, DropTable, DropView, Expr, IndexOrigin,
+            IndexedColumn, Insert, InsertSource, JoinKind, Literal, OrderTerm, Pragma, PragmaValue,
+            Select, SelectItem, Statement, TableDef, TableRef, TableSource, UnaryOp, Update, With,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -161,67 +161,68 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Result<Statement> {
-        let statement = if self.eat_keyword(Keyword::Select) {
-            self.parse_select_statement()?
-        } else if self.eat_keyword(Keyword::Insert) {
-            Statement::Insert(self.parse_insert()?)
-        } else if self.peek_is_keyword(Keyword::Create) {
-            let index = self.peek_at_is_keyword(1, Keyword::Index)
-                || (self.peek_at_is_keyword(1, Keyword::Unique)
-                    && self.peek_at_is_keyword(2, Keyword::Index));
-            let view = self.peek_at_is_keyword(1, Keyword::View)
-                || self.peek_at_is_keyword(1, Keyword::Temp)
-                || self.peek_at_is_keyword(1, Keyword::Temporary);
-            if view {
-                Statement::CreateView(self.parse_create_view()?)
-            } else if index {
-                Statement::CreateIndex(self.parse_create_index()?)
-            } else {
-                let (name, def, if_not_exists) = self.parse_create_table()?;
-                let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
-                Statement::CreateTable(CreateTable {
-                    name,
-                    def,
-                    sql,
-                    if_not_exists,
-                })
-            }
-        } else if self.eat_keyword(Keyword::Drop) {
-            if self.eat_keyword(Keyword::Index) {
-                Statement::DropIndex(self.parse_drop_index()?)
-            } else if self.eat_keyword(Keyword::View) {
-                Statement::DropView(self.parse_drop_view()?)
-            } else {
-                Statement::DropTable(self.parse_drop_table()?)
-            }
-        } else if self.eat_keyword(Keyword::Update) {
-            Statement::Update(self.parse_update()?)
-        } else if self.eat_keyword(Keyword::Delete) {
-            Statement::Delete(self.parse_delete()?)
-        } else if self.eat_keyword(Keyword::Begin) {
-            self.eat_keyword(Keyword::Transaction);
-            Statement::Begin
-        } else if self.eat_keyword(Keyword::Commit) {
-            self.eat_keyword(Keyword::Transaction);
-            Statement::Commit
-        } else if self.eat_keyword(Keyword::Rollback) {
-            self.eat_keyword(Keyword::Transaction);
-            if self.eat_keyword(Keyword::To) {
+        let statement =
+            if self.peek_is_keyword(Keyword::Select) || self.peek_is_keyword(Keyword::With) {
+                self.parse_select_statement()?
+            } else if self.eat_keyword(Keyword::Insert) {
+                Statement::Insert(self.parse_insert()?)
+            } else if self.peek_is_keyword(Keyword::Create) {
+                let index = self.peek_at_is_keyword(1, Keyword::Index)
+                    || (self.peek_at_is_keyword(1, Keyword::Unique)
+                        && self.peek_at_is_keyword(2, Keyword::Index));
+                let view = self.peek_at_is_keyword(1, Keyword::View)
+                    || self.peek_at_is_keyword(1, Keyword::Temp)
+                    || self.peek_at_is_keyword(1, Keyword::Temporary);
+                if view {
+                    Statement::CreateView(self.parse_create_view()?)
+                } else if index {
+                    Statement::CreateIndex(self.parse_create_index()?)
+                } else {
+                    let (name, def, if_not_exists) = self.parse_create_table()?;
+                    let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
+                    Statement::CreateTable(CreateTable {
+                        name,
+                        def,
+                        sql,
+                        if_not_exists,
+                    })
+                }
+            } else if self.eat_keyword(Keyword::Drop) {
+                if self.eat_keyword(Keyword::Index) {
+                    Statement::DropIndex(self.parse_drop_index()?)
+                } else if self.eat_keyword(Keyword::View) {
+                    Statement::DropView(self.parse_drop_view()?)
+                } else {
+                    Statement::DropTable(self.parse_drop_table()?)
+                }
+            } else if self.eat_keyword(Keyword::Update) {
+                Statement::Update(self.parse_update()?)
+            } else if self.eat_keyword(Keyword::Delete) {
+                Statement::Delete(self.parse_delete()?)
+            } else if self.eat_keyword(Keyword::Begin) {
+                self.eat_keyword(Keyword::Transaction);
+                Statement::Begin
+            } else if self.eat_keyword(Keyword::Commit) {
+                self.eat_keyword(Keyword::Transaction);
+                Statement::Commit
+            } else if self.eat_keyword(Keyword::Rollback) {
+                self.eat_keyword(Keyword::Transaction);
+                if self.eat_keyword(Keyword::To) {
+                    self.eat_keyword(Keyword::Savepoint);
+                    Statement::RollbackTo(self.ident()?)
+                } else {
+                    Statement::Rollback
+                }
+            } else if self.eat_keyword(Keyword::Savepoint) {
+                Statement::Savepoint(self.ident()?)
+            } else if self.eat_keyword(Keyword::Release) {
                 self.eat_keyword(Keyword::Savepoint);
-                Statement::RollbackTo(self.ident()?)
+                Statement::Release(self.ident()?)
+            } else if self.eat_keyword(Keyword::Pragma) {
+                Statement::Pragma(self.parse_pragma()?)
             } else {
-                Statement::Rollback
-            }
-        } else if self.eat_keyword(Keyword::Savepoint) {
-            Statement::Savepoint(self.ident()?)
-        } else if self.eat_keyword(Keyword::Release) {
-            self.eat_keyword(Keyword::Savepoint);
-            Statement::Release(self.ident()?)
-        } else if self.eat_keyword(Keyword::Pragma) {
-            Statement::Pragma(self.parse_pragma()?)
-        } else {
-            return self.syntax(format!("expected a statement, found {:?}", self.peek()));
-        };
+                return self.syntax(format!("expected a statement, found {:?}", self.peek()));
+            };
         self.eat_punct(Punct::Semicolon);
         if !matches!(self.peek(), TokenKind::Eof) {
             return self.syntax("unexpected trailing input");
@@ -230,6 +231,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_statement(&mut self) -> Result<Statement> {
+        let with = if self.eat_keyword(Keyword::With) {
+            Some(self.parse_with()?)
+        } else {
+            None
+        };
+        self.expect_keyword(Keyword::Select)?;
         let mut parts = vec![self.parse_select_core()?];
         let mut ops = Vec::new();
         loop {
@@ -254,12 +261,14 @@ impl<'a> Parser<'a> {
         let (order_by, limit, offset) = self.parse_select_tail()?;
         if ops.is_empty() {
             let mut select = parts.pop().expect("there is always one part");
+            select.with = with;
             select.order_by = order_by;
             select.limit = limit;
             select.offset = offset;
             Ok(Statement::Select(select))
         } else {
             Ok(Statement::Compound(Compound {
+                with,
                 parts,
                 ops,
                 order_by,
@@ -267,6 +276,35 @@ impl<'a> Parser<'a> {
                 offset,
             }))
         }
+    }
+
+    fn parse_with(&mut self) -> Result<With> {
+        let recursive = self.eat_keyword(Keyword::Recursive);
+        let mut ctes = Vec::new();
+        loop {
+            let name = self.ident()?;
+            let mut columns = Vec::new();
+            if self.eat_punct(Punct::LParen) {
+                columns.push(self.ident()?);
+                while self.eat_punct(Punct::Comma) {
+                    columns.push(self.ident()?);
+                }
+                self.expect_punct(Punct::RParen)?;
+            }
+            self.expect_keyword(Keyword::As)?;
+            self.expect_punct(Punct::LParen)?;
+            let body = Box::new(self.parse_subquery_body()?);
+            self.expect_punct(Punct::RParen)?;
+            ctes.push(Cte {
+                name,
+                columns,
+                body,
+            });
+            if !self.eat_punct(Punct::Comma) {
+                break;
+            }
+        }
+        Ok(With { recursive, ctes })
     }
 
     fn parse_select_core(&mut self) -> Result<Select> {
@@ -309,6 +347,7 @@ impl<'a> Parser<'a> {
         };
 
         Ok(Select {
+            with: None,
             distinct,
             items,
             from,
@@ -388,10 +427,10 @@ impl<'a> Parser<'a> {
 
     fn parse_table_ref(&mut self, join: JoinKind) -> Result<TableRef> {
         let source = if matches!(self.peek(), TokenKind::Punct(Punct::LParen))
-            && self.peek_at_is_keyword(1, Keyword::Select)
+            && (self.peek_at_is_keyword(1, Keyword::Select)
+                || self.peek_at_is_keyword(1, Keyword::With))
         {
             self.expect_punct(Punct::LParen)?;
-            self.expect_keyword(Keyword::Select)?;
             let select = self.parse_subquery_body()?;
             self.expect_punct(Punct::RParen)?;
             TableSource::Subquery(Box::new(select))
@@ -430,8 +469,8 @@ impl<'a> Parser<'a> {
             self.expect_punct(Punct::RParen)?;
         }
 
-        let source = if self.peek_is_keyword(Keyword::Select) {
-            self.advance();
+        let source = if self.peek_is_keyword(Keyword::Select) || self.peek_is_keyword(Keyword::With)
+        {
             InsertSource::Select(Box::new(self.parse_subquery_body()?))
         } else if self.eat_keyword(Keyword::Default) {
             self.expect_keyword(Keyword::Values)?;
@@ -580,7 +619,6 @@ impl<'a> Parser<'a> {
             self.expect_punct(Punct::RParen)?;
         }
         self.expect_keyword(Keyword::As)?;
-        self.expect_keyword(Keyword::Select)?;
         let select = match self.parse_select_statement()? {
             Statement::Select(select) => Box::new(select),
             _ => return Err(Error::Unsupported("compound SELECT in a view")),
@@ -962,7 +1000,6 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword(Keyword::Exists) => {
                 self.expect_punct(Punct::LParen)?;
-                self.expect_keyword(Keyword::Select)?;
                 let select = self.parse_subquery_body()?;
                 self.expect_punct(Punct::RParen)?;
                 Ok(Expr::Exists {
@@ -1014,8 +1051,7 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Punct(Punct::LParen) => {
-                if self.peek_is_keyword(Keyword::Select) {
-                    self.advance();
+                if self.peek_is_keyword(Keyword::Select) || self.peek_is_keyword(Keyword::With) {
                     let select = self.parse_subquery_body()?;
                     self.expect_punct(Punct::RParen)?;
                     Ok(Expr::Subquery(Box::new(select)))
@@ -1066,8 +1102,7 @@ impl<'a> Parser<'a> {
 
     fn parse_in_target(&mut self) -> Result<InTarget> {
         self.expect_punct(Punct::LParen)?;
-        if self.peek_is_keyword(Keyword::Select) {
-            self.advance();
+        if self.peek_is_keyword(Keyword::Select) || self.peek_is_keyword(Keyword::With) {
             let select = self.parse_subquery_body()?;
             self.expect_punct(Punct::RParen)?;
             return Ok(InTarget::Subquery(select));

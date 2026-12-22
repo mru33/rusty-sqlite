@@ -68,6 +68,7 @@ pub enum Keyword {
     Pragma,
     Primary,
     Real,
+    Recursive,
     References,
     Release,
     Rollback,
@@ -90,6 +91,7 @@ pub enum Keyword {
     View,
     When,
     Where,
+    With,
     Without,
 }
 
@@ -167,6 +169,7 @@ impl Keyword {
             "PRAGMA" => Self::Pragma,
             "PRIMARY" => Self::Primary,
             "REAL" => Self::Real,
+            "RECURSIVE" => Self::Recursive,
             "REFERENCES" => Self::References,
             "RELEASE" => Self::Release,
             "ROLLBACK" => Self::Rollback,
@@ -189,6 +192,7 @@ impl Keyword {
             "VIEW" => Self::View,
             "WHEN" => Self::When,
             "WHERE" => Self::Where,
+            "WITH" => Self::With,
             "WITHOUT" => Self::Without,
             _ => return None,
         })
