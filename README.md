@@ -7,20 +7,23 @@ differential testing against the official `sqlite3` (kept in `no rust/`).
 
 ## Status
 
-Early development. See [COMPAT.md](COMPAT.md) for the feature matrix.
+Under active development, with SQLite as the executable specification:
+features are accepted only when a differential test against the reference
+`sqlite3` passes. See [COMPAT.md](COMPAT.md) for the feature matrix and
+[ROADMAP.md](ROADMAP.md) for what is left.
 
 ## Layout
 
 ```
 src/
-  storage/   pager, b-tree, records, schema
+  storage/   pager (rollback journal + WAL), b-tree, records, schema
   sql/       lexer, parser, AST
-  exec/      query execution
+  exec/      query execution, pragmas, triggers, sequences
   error.rs
   lib.rs
   main.rs    CLI
 no rust/     reference SQLite (oracle)
-tests/       integration and differential tests
+tests/       integration, differential and sqllogictest suites
 ```
 
 ## Build
@@ -37,9 +40,14 @@ cargo test
 ## Usage
 
 ```sh
-rusty-sqlite <database.db>          # list tables
-rusty-sqlite <database.db> <table>  # dump rows as pipe-separated values
+rusty-sqlite <database.db>        # REPL (or run piped input)
+rusty-sqlite <database.db> "SQL"  # run one or more statements
 ```
+
+The REPL accepts SQL and dot-commands: `.tables`, `.schema [name]`,
+`.indexes [pattern]`, `.mode list|csv|column|tabs|quote`, `.headers on|off`,
+`.read FILE`, `.dump [table]`, `.help`, `.quit`. The database file is
+created when it does not exist.
 
 ## Development setup
 
@@ -50,7 +58,9 @@ scripts/setup-rust.sh     # rustup toolchain
 scripts/setup-linker.sh   # zig cc as linker (no sudo needed)
 scripts/fetch-sqlite.sh   # reference SQLite into "no rust/"
 scripts/make-fixture.sh   # fixtures/sample.db for manual testing
+scripts/bench.sh          # benchmark against the reference SQLite
+scripts/fetch-slt.sh      # optional sqllogictest corpus
 ```
 
-The integration tests in `tests/reference_db.rs` use the reference SQLite
-as an oracle and are skipped when it is not present.
+The integration tests use the reference SQLite as an oracle and are
+skipped when it is not present.

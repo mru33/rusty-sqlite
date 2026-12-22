@@ -36,10 +36,10 @@ sqllogictest test.
 | Multi-statement input | done | tests/cli.rs |
 | `PRAGMA` | done: introspection, header settings, integrity checks | tests/sql_differential.rs |
 | Triggers | done: row triggers, `WHEN`, `UPDATE OF`, `RAISE`, `INSTEAD OF` views, `recursive_triggers`; `TEMP` rejected | tests/triggers.rs |
-| Window functions | planned | |
+| Window functions | in progress | |
 | `ALTER TABLE` | planned | |
 | Bound parameters | planned | |
-| `WITHOUT ROWID` | planned (rejected) | |
+| `WITHOUT ROWID` | done: read and write; DESC/non-BINARY PKs readable, CREATE rejected | tests/without_rowid.rs |
 | `VACUUM` | planned | |
 | `JOIN` forms beyond LEFT/INNER/CROSS | planned: RIGHT/FULL/NATURAL | |
 
