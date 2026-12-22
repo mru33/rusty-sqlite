@@ -6589,11 +6589,15 @@ fn resolve_upsert_target(
         .map(|column| column.to_ascii_lowercase())
         .collect();
     wanted.sort();
-    wanted.dedup();
+    // Duplicate columns never match a constraint.
+    if wanted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::Message(
+            "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".to_owned(),
+        ));
+    }
     if let Some(alias) = alias_index {
-        let mut alias_columns = vec![def.columns[alias].name.to_ascii_lowercase()];
-        alias_columns.sort();
-        if wanted == alias_columns {
+        let alias_name = def.columns[alias].name.to_ascii_lowercase();
+        if wanted.len() == 1 && (wanted[0] == alias_name || wanted[0] == "rowid") {
             return Ok(ConflictSource::Rowid);
         }
     }
