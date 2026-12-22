@@ -421,10 +421,9 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
     else {
         return Ok(result(&columns, Vec::new()));
     };
-    let Some(sql) = entry.sql.as_deref() else {
+    let Some(def) = pager.table_def(&entry.name)? else {
         return Ok(result(&columns, Vec::new()));
     };
-    let def = parser::parse_table_def(sql)?;
 
     // 1-based primary key positions, like SQLite.
     let mut pk = vec![0i64; def.columns.len()];
@@ -807,7 +806,7 @@ pub(super) fn integrity_check(
     }
 
     let entries = schema::load(pager)?;
-    for entry in &entries {
+    for entry in entries.iter() {
         if entry.root_page == 0 {
             continue;
         }

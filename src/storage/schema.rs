@@ -1,5 +1,7 @@
 //! The database schema, stored in the `sqlite_schema` table (page 1).
 
+use std::rc::Rc;
+
 use crate::{
     error::{Error, Result},
     storage::{pager::Pager, record::Value, table},
@@ -20,8 +22,16 @@ pub struct SchemaEntry {
     pub sql: Option<String>,
 }
 
-/// Loads the schema by scanning the `sqlite_schema` table on page 1.
-pub fn load(pager: &mut Pager) -> Result<Vec<SchemaEntry>> {
+/// Loads the schema, reusing the pager's cached copy when it is still valid.
+pub fn load(pager: &mut Pager) -> Result<Rc<Vec<SchemaEntry>>> {
+    pager.schema_entries()
+}
+
+/// Reads the schema by scanning the `sqlite_schema` table on page 1.
+///
+/// Prefer [`load`], which caches the result in the pager; this is the
+/// uncached reader behind it.
+pub fn load_uncached(pager: &mut Pager) -> Result<Vec<SchemaEntry>> {
     let mut entries = Vec::new();
     for (_rowid, values) in table::scan(pager, 1)? {
         if values.len() < 5 {

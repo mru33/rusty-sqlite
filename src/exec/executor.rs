@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::{
     error::{Error, Result},
@@ -2594,11 +2595,9 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
         .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(table_name))
         .ok_or_else(|| Error::TableNotFound(table_name.to_owned()))?;
 
-    let sql = entry
-        .sql
-        .as_deref()
+    let def = pager
+        .table_def(&entry.name)?
         .ok_or(Error::Unsupported("virtual tables"))?;
-    let def = parser::parse_table_def(sql)?;
 
     let columns: Vec<String> = def
         .columns
@@ -3375,6 +3374,8 @@ impl CteResolver {
 
 /// Replaces views in the FROM clause with their definitions.
 fn resolve_views(pager: &mut Pager, select: &mut Select) -> Result<()> {
+    // One schema read per invocation, shared by every FROM item.
+    let entries = schema::load(pager)?;
     for table_ref in &mut select.from {
         if let TableSource::Subquery(inner) = &mut table_ref.source {
             // Resolve views inside a derived table while the enclosing
@@ -3387,7 +3388,6 @@ fn resolve_views(pager: &mut Pager, select: &mut Select) -> Result<()> {
             continue;
         };
         let name = name.clone();
-        let entries = schema::load(pager)?;
         let Some(entry) = entries
             .iter()
             .find(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(&name))
@@ -4945,7 +4945,7 @@ fn max_rowid(pager: &mut Pager, root: u32) -> Result<i64> {
     Ok(btree::max_rowid(pager, root)?.unwrap_or(0))
 }
 
-fn load_table_for_write(pager: &mut Pager, name: &str) -> Result<(u32, TableDef, String)> {
+fn load_table_for_write(pager: &mut Pager, name: &str) -> Result<(u32, Rc<TableDef>, String)> {
     // `sqlite_sequence` is a normal table for user statements; internal
     // maintenance bypasses this path.
     if name.to_ascii_lowercase().starts_with("sqlite_")
@@ -4966,11 +4966,9 @@ fn load_table_for_write(pager: &mut Pager, name: &str) -> Result<(u32, TableDef,
         .iter()
         .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| Error::TableNotFound(name.to_owned()))?;
-    let sql = entry
-        .sql
-        .as_deref()
+    let def = pager
+        .table_def(&entry.name)?
         .ok_or(Error::Unsupported("virtual tables"))?;
-    let def = parser::parse_table_def(sql)?;
     if def.without_rowid {
         // The b-tree orders by the primary key, so DESC or non-BINARY key
         // columns would be written in the wrong order.

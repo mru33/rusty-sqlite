@@ -768,17 +768,17 @@ fn dot_command(
         "tables" => {
             let pattern = argument.unwrap_or("%");
             let names: Vec<String> = schema::load(pager)?
-                .into_iter()
+                .iter()
                 .filter(|entry| matches!(entry.kind.as_str(), "table" | "view"))
                 .filter(|entry| !entry.name.starts_with("sqlite_"))
-                .map(|entry| entry.name)
+                .map(|entry| entry.name.clone())
                 .filter(|name| like_match(name, pattern, None))
                 .collect();
             print_columnized(&names);
         }
         "indexes" => {
             let pattern = argument.unwrap_or("%");
-            for entry in schema::load(pager)? {
+            for entry in schema::load(pager)?.iter() {
                 if entry.kind == "index"
                     && !entry.name.starts_with("sqlite_")
                     && like_match(&entry.name, pattern, None)
@@ -789,10 +789,10 @@ fn dot_command(
         }
         "schema" => {
             let pattern = argument.unwrap_or("%");
-            for entry in schema::load(pager)? {
+            for entry in schema::load(pager)?.iter() {
                 let matches = like_match(&entry.name, pattern, None)
                     || like_match(&entry.table_name, pattern, None);
-                if matches && let Some(sql) = entry.sql {
+                if matches && let Some(sql) = &entry.sql {
                     println!("{sql};");
                 }
             }
@@ -978,7 +978,7 @@ fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
     let mut errors = 0usize;
     let mut writable_schema = false;
 
-    for entry in &entries {
+    for entry in entries.iter() {
         if entry.kind == "table"
             && !entry.name.starts_with("sqlite_")
             && matches(&entry.name)
@@ -1005,7 +1005,7 @@ fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
     }
 
     for kind in ["view", "trigger", "index"] {
-        for entry in &entries {
+        for entry in entries.iter() {
             if entry.kind == kind
                 && matches(&entry.name)
                 && let Some(sql) = &entry.sql

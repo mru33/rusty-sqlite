@@ -14,12 +14,19 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    sql::ast::TableDef,
+};
 
-use super::wal::{self, Wal};
+use super::{
+    schema::{self, SchemaEntry},
+    wal::{self, Wal},
+};
 
 /// Magic string at the start of every SQLite 3 database file.
 pub const MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -241,6 +248,10 @@ pub struct Pager {
     journal_mode: Option<String>,
     /// Page size requested by `PRAGMA page_size`, applied by `VACUUM`.
     pending_page_size: Option<u32>,
+    /// `sqlite_schema` rows, keyed by the schema cookie they were read at.
+    schema_cache: Option<(u32, Rc<Vec<SchemaEntry>>)>,
+    /// Parsed `CREATE TABLE` definitions, keyed by lowercased table name.
+    table_def_cache: HashMap<String, Rc<TableDef>>,
 }
 
 /// A `SAVEPOINT` snapshot of the uncommitted state.
@@ -316,6 +327,8 @@ impl Pager {
             cache_size: None,
             journal_mode: None,
             pending_page_size: None,
+            schema_cache: None,
+            table_def_cache: HashMap::new(),
         })
     }
 
@@ -446,6 +459,8 @@ impl Pager {
             cache_size: None,
             journal_mode: None,
             pending_page_size: None,
+            schema_cache: None,
+            table_def_cache: HashMap::new(),
         })
     }
 
@@ -610,6 +625,52 @@ impl Pager {
     /// Increments the schema cookie, signalling a schema change.
     pub fn bump_schema_cookie(&mut self) {
         self.header.schema_cookie = self.header.schema_cookie.wrapping_add(1);
+        self.invalidate_schema_cache();
+    }
+
+    /// Drops every cached schema entry and parsed table definition.
+    ///
+    /// Called from every path that can change the schema: the cookie
+    /// setters, rollback/discard, savepoint rollback, VACUUM and checkpoint.
+    fn invalidate_schema_cache(&mut self) {
+        self.schema_cache = None;
+        self.table_def_cache.clear();
+    }
+
+    /// The `sqlite_schema` rows, reusing the cached copy while the schema
+    /// cookie is unchanged.
+    pub fn schema_entries(&mut self) -> Result<Rc<Vec<SchemaEntry>>> {
+        let cookie = self.header.schema_cookie;
+        if let Some((cached, entries)) = &self.schema_cache
+            && *cached == cookie
+        {
+            return Ok(Rc::clone(entries));
+        }
+        let entries = Rc::new(schema::load_uncached(self)?);
+        self.schema_cache = Some((cookie, Rc::clone(&entries)));
+        self.table_def_cache.clear();
+        Ok(entries)
+    }
+
+    /// Parses and caches one table's `CREATE TABLE` definition.
+    pub fn table_def(&mut self, name: &str) -> Result<Option<Rc<TableDef>>> {
+        let key = name.to_ascii_lowercase();
+        if let Some(def) = self.table_def_cache.get(&key) {
+            return Ok(Some(Rc::clone(def)));
+        }
+        let entries = self.schema_entries()?;
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(name))
+        else {
+            return Ok(None);
+        };
+        let Some(sql) = entry.sql.as_deref() else {
+            return Ok(None);
+        };
+        let def = Rc::new(crate::sql::parser::parse_table_def(sql)?);
+        self.table_def_cache.insert(key, Rc::clone(&def));
+        Ok(Some(def))
     }
 
     /// Whether a write-ahead log is active for this database.
@@ -648,6 +709,7 @@ impl Pager {
     pub fn set_schema_version(&mut self, value: u32) -> Result<()> {
         self.ensure_writable()?;
         self.header.schema_cookie = value;
+        self.invalidate_schema_cache();
         self.write_header_u32(40, value)
     }
 
@@ -765,6 +827,7 @@ impl Pager {
         self.started_writing = false;
         self.poisoned = false;
         self.pending_page_size = None;
+        self.invalidate_schema_cache();
         Ok(())
     }
 
@@ -974,6 +1037,7 @@ impl Pager {
         self.dirty = dirty;
         self.db_size_pages = db_size_pages;
         self.header = header;
+        self.invalidate_schema_cache();
         self.savepoints.truncate(position + 1);
         Ok(())
     }
@@ -1015,6 +1079,7 @@ impl Pager {
             self.db_size_pages = self.header.database_size_pages;
             self.original_pages = self.db_size_pages;
         }
+        self.invalidate_schema_cache();
     }
 
     /// Commits all staged pages, updating the database header.
@@ -1176,6 +1241,9 @@ impl Pager {
         if self.in_transaction || !self.savepoints.is_empty() {
             return Err(Error::Unsupported("checkpointing with an open transaction"));
         }
+        // A checkpoint replaces page 1 and the page cache, so schema-derived
+        // state must not survive it.
+        self.invalidate_schema_cache();
         let Some(wal) = &self.wal else {
             return Ok(());
         };
@@ -1581,5 +1649,77 @@ mod tests {
             Header::parse(&[0u8; 10]),
             Err(Error::InvalidDatabase(_))
         ));
+    }
+
+    fn temp_database(tag: &str) -> (Pager, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rusty-sqlite-{tag}-{}-{nanos}.db",
+            std::process::id()
+        ));
+        let pager = Pager::open_or_create(&path).unwrap();
+        (pager, path)
+    }
+
+    #[test]
+    fn schema_cache_sees_ddl() {
+        use crate::exec::executor;
+
+        let (mut pager, path) = temp_database("schema-cache");
+        let before = pager.schema_entries().unwrap();
+        assert!(!before.iter().any(|entry| entry.name == "t"));
+
+        executor::execute(&mut pager, "CREATE TABLE t(a INTEGER, b TEXT)").unwrap();
+
+        let after = pager.schema_entries().unwrap();
+        assert!(
+            after
+                .iter()
+                .any(|entry| entry.kind == "table" && entry.name == "t")
+        );
+        let def = pager.table_def("T").unwrap().unwrap();
+        assert_eq!(def.columns.len(), 2);
+
+        // A second load is served from the same cached allocation.
+        let again = pager.schema_entries().unwrap();
+        assert!(Rc::ptr_eq(&after, &again));
+
+        drop(pager);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn savepoint_rollback_invalidates_schema_cache() {
+        use crate::exec::executor;
+
+        let (mut pager, path) = temp_database("schema-savepoint");
+        executor::execute(&mut pager, "CREATE TABLE base(a INTEGER)").unwrap();
+        let _ = pager.schema_entries().unwrap();
+
+        executor::execute(&mut pager, "SAVEPOINT s").unwrap();
+        executor::execute(&mut pager, "CREATE TABLE extra(a INTEGER)").unwrap();
+        assert!(
+            pager
+                .schema_entries()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name == "extra")
+        );
+
+        executor::execute(&mut pager, "ROLLBACK TO s").unwrap();
+        assert!(
+            !pager
+                .schema_entries()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name == "extra")
+        );
+        assert!(pager.table_def("extra").unwrap().is_none());
+
+        drop(pager);
+        let _ = std::fs::remove_file(path);
     }
 }

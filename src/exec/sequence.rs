@@ -17,8 +17,9 @@ const TABLE_SQL: &str = "CREATE TABLE sqlite_sequence(name,seq)";
 
 fn find_table(pager: &mut Pager) -> Result<Option<schema::SchemaEntry>> {
     Ok(schema::load(pager)?
-        .into_iter()
-        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(TABLE)))
+        .iter()
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(TABLE))
+        .cloned())
 }
 
 /// Creates `sqlite_sequence` if it does not exist yet.

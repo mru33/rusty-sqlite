@@ -1446,7 +1446,7 @@ fn shuffled(n: usize, seed: u64) -> Vec<usize> {
 fn index_root(pager: &mut Pager, name: &str) -> u32 {
     schema::load(pager)
         .unwrap()
-        .into_iter()
+        .iter()
         .find(|entry| entry.name == name)
         .unwrap_or_else(|| panic!("index {name} not found"))
         .root_page
