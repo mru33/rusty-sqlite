@@ -559,15 +559,45 @@ fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
         rows.push(row);
     }
     if extended {
-        // The rowid column SQLite appends to index keys.
-        rows.push(vec![
-            Value::Integer(keys.len() as i64),
-            Value::Integer(-1),
-            Value::Null,
-            Value::Integer(0),
-            Value::Text("BINARY".to_owned()),
-            Value::Integer(0),
-        ]);
+        if let Some(def) = &def
+            && def.without_rowid
+        {
+            // WITHOUT ROWID indexes end with the primary key columns.
+            for pk in &def.primary_key {
+                if keys.iter().any(|key| key.column == Some(pk.column)) {
+                    continue;
+                }
+                let seqno = rows.len() as i64;
+                rows.push(vec![
+                    Value::Integer(seqno),
+                    Value::Integer(pk.column as i64),
+                    def.columns
+                        .get(pk.column)
+                        .map_or(Value::Null, |column| Value::Text(column.name.clone())),
+                    Value::Integer(0),
+                    Value::Text(
+                        collation_name(
+                            pk.collation
+                                .as_deref()
+                                .and_then(Collation::from_name)
+                                .unwrap_or_default(),
+                        )
+                        .to_owned(),
+                    ),
+                    Value::Integer(0),
+                ]);
+            }
+        } else {
+            // The rowid column SQLite appends to index keys.
+            rows.push(vec![
+                Value::Integer(keys.len() as i64),
+                Value::Integer(-1),
+                Value::Null,
+                Value::Integer(0),
+                Value::Text("BINARY".to_owned()),
+                Value::Integer(0),
+            ]);
+        }
     }
     Ok(result(columns, rows))
 }
