@@ -10,7 +10,7 @@ use crate::{
             IndexTerm, IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind, Literal,
             OrderTerm, Pragma, PragmaValue, RaiseAction, Select, SelectItem, Statement, TableDef,
             TableRef, TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert,
-            UpsertAction, UpsertTarget, WindowDef, WindowSpec, With,
+            UpsertAction, UpsertTarget, Vacuum, WindowDef, WindowSpec, With,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -331,6 +331,8 @@ impl<'a> Parser<'a> {
                 Statement::Release(self.ident()?)
             } else if self.eat_keyword(Keyword::Pragma) {
                 Statement::Pragma(self.parse_pragma()?)
+            } else if self.eat_keyword(Keyword::Vacuum) {
+                Statement::Vacuum(self.parse_vacuum()?)
             } else {
                 return self.syntax(format!("expected a statement, found {:?}", self.peek()));
             };
@@ -1082,6 +1084,21 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(Pragma { name, value })
+    }
+
+    fn parse_vacuum(&mut self) -> Result<Vacuum> {
+        let schema =
+            if matches!(self.peek(), TokenKind::Ident(_)) && !self.peek_is_keyword(Keyword::Into) {
+                Some(self.ident()?)
+            } else {
+                None
+            };
+        let into = if self.eat_keyword(Keyword::Into) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Vacuum { schema, into })
     }
 
     fn pragma_name(&mut self) -> Result<String> {

@@ -33,6 +33,7 @@ use super::eval::{self, RowContext, TableRow};
 use super::pragma;
 use super::sequence;
 use super::trigger::{self, Event as TriggerEvent, Outcome as TriggerOutcome, RowImage};
+use super::vacuum;
 
 /// The result of a query.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,7 +70,7 @@ pub fn execute_all(pager: &mut Pager, sql: &str) -> Result<Vec<QueryResult>> {
 const STATEMENT_SAVEPOINT: &str = "__rusty_statement__";
 
 fn execute_parsed(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
-    if is_transaction_control(statement) {
+    if is_transaction_control(statement) || matches!(statement, Statement::Vacuum(_)) {
         return execute_statement(pager, statement);
     }
     if !pager.is_writable() {
@@ -285,6 +286,13 @@ pub(super) fn execute_statement(pager: &mut Pager, statement: &Statement) -> Res
             })
         }
         Statement::Pragma(pragma) => pragma::execute(pager, pragma),
+        Statement::Vacuum(vacuum_statement) => {
+            vacuum::execute(pager, vacuum_statement)?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
     }
 }
 

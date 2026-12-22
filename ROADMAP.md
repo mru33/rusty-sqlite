@@ -20,11 +20,6 @@ Nothing queued here: see the sections below.
   query, or resolving the subquery per row in the executor. Also:
   multi-column `IN`, compound subqueries (`Query` enum), `EXISTS`
   short-circuit with an injected `LIMIT 1`.
-- **VACUUM.** Rebuild into a temp file, then atomically swap. Physical
-  b-tree copy preserves arbitrary indexes and WITHOUT ROWID tables.
-  Rowids renumber for tables without INTEGER PRIMARY KEY. Header
-  settings (user_version, application id, page size pending) are carried
-  over. Auto-vacuum databases are refused until pointer maps exist.
 - **ALTER TABLE.** `RENAME TO`, `ADD COLUMN`, `DROP COLUMN`,
   `RENAME COLUMN`. Schema text edits need token spans; ADD COLUMN is a
   text-only change (old rows pad with the default on read); DROP COLUMN

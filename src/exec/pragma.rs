@@ -67,13 +67,7 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             |pager| pager.header().schema_cookie,
             Some(Pager::set_schema_version),
         ),
-        "page_size" => integer_pragma(
-            pager,
-            pragma,
-            "page_size",
-            |pager| pager.header().page_size,
-            None,
-        ),
+        "page_size" => Ok(page_size(pager, pragma)),
         "page_count" => integer_pragma(pager, pragma, "page_count", Pager::db_size_pages, None),
         "freelist_count" => integer_pragma(
             pager,
@@ -232,6 +226,23 @@ fn integer_pragma(
         }
         (Some(_), None) => Ok(empty()),
     }
+}
+
+/// `PRAGMA page_size`: reading reports the current page size; writing
+/// records a pending size that the next VACUUM applies.
+fn page_size(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
+    if let Some(value) = &pragma.value {
+        if let Ok(size) = value.integer()
+            && let Ok(size) = u32::try_from(size)
+        {
+            pager.set_pending_page_size(size);
+        }
+        return empty();
+    }
+    result(
+        &["page_size"],
+        vec![vec![Value::Integer(i64::from(pager.header().page_size))]],
+    )
 }
 
 fn encoding(pager: &Pager, pragma: &Pragma) -> QueryResult {
@@ -768,7 +779,11 @@ fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
     Ok(result(columns, rows))
 }
 
-fn integrity_check(pager: &mut Pager, pragma: &Pragma, column: &str) -> Result<QueryResult> {
+pub(super) fn integrity_check(
+    pager: &mut Pager,
+    pragma: &Pragma,
+    column: &str,
+) -> Result<QueryResult> {
     let mut problems = Vec::new();
     let limit = pragma
         .value

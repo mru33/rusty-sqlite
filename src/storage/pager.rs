@@ -239,6 +239,8 @@ pub struct Pager {
     cache_size: Option<i64>,
     /// `PRAGMA journal_mode` override for this connection.
     journal_mode: Option<String>,
+    /// Page size requested by `PRAGMA page_size`, applied by `VACUUM`.
+    pending_page_size: Option<u32>,
 }
 
 /// A `SAVEPOINT` snapshot of the uncommitted state.
@@ -313,12 +315,23 @@ impl Pager {
             synchronous: 2,
             cache_size: None,
             journal_mode: None,
+            pending_page_size: None,
         })
     }
 
     /// Opens a database for reading and writing, creating it if it is
     /// missing or empty.
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_or_create_with(path, 4096, 0)
+    }
+
+    /// Opens a database for reading and writing, creating it with the given
+    /// page size and reserved space if it is missing or empty.
+    pub fn open_or_create_with(
+        path: impl AsRef<Path>,
+        page_size: u32,
+        reserved_space: u8,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         // A WAL can hold the whole database, including page 1.
         let wal_has_data =
@@ -335,7 +348,7 @@ impl Pager {
                 // second connection cannot race us.
                 file.lock()?;
                 if !wal_has_data {
-                    initialize_database(&mut file)?;
+                    initialize_database(&mut file, page_size, reserved_space)?;
                 }
                 file.unlock()?;
                 drop(file);
@@ -348,7 +361,7 @@ impl Pager {
                     let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
                     file.lock()?;
                     if file.metadata()?.len() == 0 {
-                        initialize_database(&mut file)?;
+                        initialize_database(&mut file, page_size, reserved_space)?;
                     }
                     file.unlock()?;
                 }
@@ -432,6 +445,7 @@ impl Pager {
             synchronous: 2,
             cache_size: None,
             journal_mode: None,
+            pending_page_size: None,
         })
     }
 
@@ -635,6 +649,123 @@ impl Pager {
         self.ensure_writable()?;
         self.header.schema_cookie = value;
         self.write_header_u32(40, value)
+    }
+
+    /// Sets the text encoding stored in the header.
+    pub fn set_text_encoding(&mut self, encoding: TextEncoding) -> Result<()> {
+        self.ensure_writable()?;
+        self.header.text_encoding = encoding;
+        let code = match encoding {
+            TextEncoding::Utf8 => 1,
+            TextEncoding::Utf16Le => 2,
+            TextEncoding::Utf16Be => 3,
+        };
+        self.write_header_u32(56, code)
+    }
+
+    /// Sets the suggested page cache size stored in the header.
+    pub fn set_default_cache_size(&mut self, value: u32) -> Result<()> {
+        self.ensure_writable()?;
+        self.header.default_cache_size = value;
+        self.write_header_u32(48, value)
+    }
+
+    /// The page size requested by `PRAGMA page_size`, waiting for a VACUUM.
+    #[must_use]
+    pub fn pending_page_size(&self) -> Option<u32> {
+        self.pending_page_size
+    }
+
+    /// Requests a page size for the next VACUUM.
+    ///
+    /// SQLite ignores values that are not a power of two between 512 and
+    /// 65536, so the same filter is applied here.
+    pub fn set_pending_page_size(&mut self, value: u32) {
+        if (512..=65536).contains(&value) && value.is_power_of_two() {
+            self.pending_page_size = Some(value);
+        }
+    }
+
+    /// Clears a pending `PRAGMA page_size`.
+    pub fn clear_pending_page_size(&mut self) {
+        self.pending_page_size = None;
+    }
+
+    /// Whether the database uses auto-vacuum (full or incremental).
+    ///
+    /// Pointer-map pages are not maintained by this engine, so operations
+    /// that move pages must refuse such databases.
+    #[must_use]
+    pub fn is_auto_vacuum(&self) -> bool {
+        self.header.largest_root_btree != 0 || self.header.incremental_vacuum != 0
+    }
+
+    /// Leaves WAL mode for a full file replacement: checkpoints committed
+    /// frames and removes the log.
+    pub fn leave_wal_mode(&mut self) -> Result<()> {
+        if self.wal.is_some() {
+            self.checkpoint()?;
+        }
+        if let Some(path) = &self.path {
+            for file in [wal::wal_path(path), wal::shm_path(path)] {
+                match std::fs::remove_file(&file) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        self.wal = None;
+        Ok(())
+    }
+
+    /// Replaces the database file with a rebuilt one and reopens it.
+    ///
+    /// The rebuilt file must already be closed (its pager dropped). On Unix
+    /// the rename is atomic: either the old or the new file is in place.
+    pub fn install_vacuum(&mut self, rebuilt: &Path) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Message(
+                "attempt to write a readonly database".to_owned(),
+            ));
+        }
+        if self.in_transaction || !self.savepoints.is_empty() {
+            return Err(Error::Message(
+                "cannot VACUUM from within a transaction".to_owned(),
+            ));
+        }
+        let path = self
+            .path
+            .clone()
+            .ok_or(Error::Unsupported("VACUUM of an unnamed database"))?;
+        std::fs::rename(rebuilt, &path)?;
+        self.reopen_after_vacuum()
+    }
+
+    /// Reopens the database file after its contents were replaced.
+    fn reopen_after_vacuum(&mut self) -> Result<()> {
+        let path = self
+            .path
+            .clone()
+            .ok_or(Error::Unsupported("VACUUM of an unnamed database"))?;
+        let new_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        new_file.lock()?;
+        // Dropping the old handle after the lock is taken releases the old
+        // file's lock without leaving a window on the new one.
+        self.file = new_file;
+        self.journal = None;
+        self.cache.clear();
+        self.dirty.clear();
+        self.savepoints.clear();
+        self.wal = None;
+        self.header = read_header(&mut self.file)?;
+        clamp_database_size(&mut self.header, &self.file)?;
+        self.db_size_pages = self.header.database_size_pages;
+        self.original_pages = self.db_size_pages;
+        self.started_writing = false;
+        self.poisoned = false;
+        self.pending_page_size = None;
+        Ok(())
     }
 
     /// Fails when the pager cannot write.
@@ -1242,17 +1373,31 @@ impl Drop for Pager {
 
 /// Writes a fresh database into an empty file: header plus an empty schema
 /// b-tree on page 1. The caller must hold the file lock.
-fn initialize_database(file: &mut File) -> Result<()> {
-    const PAGE_SIZE: usize = 4096;
+fn initialize_database(file: &mut File, page_size: u32, reserved_space: u8) -> Result<()> {
+    let page_size = usize::try_from(page_size)
+        .map_err(|_| Error::InvalidDatabase("page size does not fit in memory"))?;
+    let usable =
+        page_size
+            .checked_sub(usize::from(reserved_space))
+            .ok_or(Error::InvalidDatabase(
+                "reserved space exceeds the page size",
+            ))?;
 
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
 
-    let mut page = vec![0u8; PAGE_SIZE];
+    let mut page = vec![0u8; page_size];
     page[0..16].copy_from_slice(MAGIC);
-    page[16..18].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+    // A page size of 65536 is stored as 1.
+    let encoded_page_size = if page_size == 65536 {
+        1u16
+    } else {
+        page_size as u16
+    };
+    page[16..18].copy_from_slice(&encoded_page_size.to_be_bytes());
     page[18] = 1; // write version: rollback journal
     page[19] = 1; // read version
+    page[20] = reserved_space;
     page[21] = 64;
     page[22] = 32;
     page[23] = 32;
@@ -1266,7 +1411,8 @@ fn initialize_database(file: &mut File) -> Result<()> {
 
     // Page 1 is an empty table leaf after the 100-byte database header.
     page[100] = 0x0d;
-    page[105..107].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+    let encoded_start = if usable == 65536 { 0 } else { usable as u16 };
+    page[105..107].copy_from_slice(&encoded_start.to_be_bytes());
 
     file.write_all(&page)?;
     file.sync_all()?;

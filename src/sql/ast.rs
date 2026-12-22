@@ -963,6 +963,15 @@ pub struct Pragma {
     pub value: Option<PragmaValue>,
 }
 
+/// A `VACUUM [schema] [INTO expr]` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vacuum {
+    /// Optional database name; only `main` is valid.
+    pub schema: Option<String>,
+    /// Optional expression naming the output file (`VACUUM INTO`).
+    pub into: Option<Expr>,
+}
+
 /// A CREATE VIEW statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateView {
@@ -1107,6 +1116,8 @@ pub enum Statement {
     RollbackTo(String),
     /// A `PRAGMA` statement.
     Pragma(Pragma),
+    /// A `VACUUM` statement.
+    Vacuum(Vacuum),
 }
 
 /// A column declaration from `CREATE TABLE`.

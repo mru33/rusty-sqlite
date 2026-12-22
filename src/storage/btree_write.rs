@@ -337,6 +337,20 @@ impl<'p> BtreeWriter<'p> {
         self.insert_cell(cell)
     }
 
+    /// Appends an index entry that is already greater than every entry in
+    /// the tree.
+    ///
+    /// This avoids comparing keys, so it works for indexes with descending
+    /// columns or non-BINARY collations while copying entries in their
+    /// existing order.
+    pub fn append_entry(&mut self, payload: &[u8]) -> Result<()> {
+        if self.kind != TreeKind::Index {
+            return Err(Error::Unsupported("index entry insert into a table b-tree"));
+        }
+        let cell = self.build_leaf_cell(None, payload)?;
+        self.append_cell(cell)
+    }
+
     /// Deletes the row with `rowid`, returning whether it existed.
     pub fn delete_row(&mut self, rowid: i64) -> Result<bool> {
         if self.kind != TreeKind::Table {
@@ -396,9 +410,24 @@ impl<'p> BtreeWriter<'p> {
             ));
         }
         cells.insert(low, cell);
+        self.finish_insert(&path, cells)
+    }
 
+    /// Grows the tree by appending a cell to its rightmost leaf.
+    fn append_cell(&mut self, cell: Vec<u8>) -> Result<()> {
+        let path = self.find_rightmost_leaf()?;
+        let (kind, mut cells, _) = self.read_cells(path.leaf)?;
+        if kind != self.kind.leaf() {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
+        }
+        cells.push(cell);
+        self.finish_insert(&path, cells)
+    }
+
+    /// Writes the modified leaf and propagates any split up the tree.
+    fn finish_insert(&mut self, path: &LeafPath, cells: Vec<Vec<u8>>) -> Result<()> {
         if !self.fits(path.leaf, self.kind.leaf(), &cells)
-            && self.try_rebalance_leaf(&path, &cells)?
+            && self.try_rebalance_leaf(path, &cells)?
         {
             return Ok(());
         }
@@ -941,6 +970,29 @@ impl<'p> BtreeWriter<'p> {
             }
             interior.push((pgno, chosen));
             pgno = child;
+        }
+    }
+
+    /// Descends to the rightmost leaf, recording each parent and the index
+    /// of the child taken (`n_cells` for the rightmost child).
+    fn find_rightmost_leaf(&mut self) -> Result<LeafPath> {
+        let mut pgno = self.root;
+        let mut interior = Vec::new();
+        loop {
+            let page = self.pager.read_page(pgno)?;
+            let header = PageHeader::parse(&page, pgno)?;
+            if header.kind == self.kind.leaf() {
+                return Ok(LeafPath {
+                    leaf: pgno,
+                    interior,
+                });
+            }
+            if header.kind != self.kind.interior() {
+                return Err(Error::InvalidDatabase("mismatched b-tree page kind"));
+            }
+            let rightmost = read_be_u32(&page, header.header_offset + 8)?;
+            interior.push((pgno, header.n_cells));
+            pgno = rightmost;
         }
     }
 

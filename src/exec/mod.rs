@@ -7,3 +7,4 @@ pub mod executor;
 pub mod pragma;
 mod sequence;
 mod trigger;
+pub mod vacuum;
