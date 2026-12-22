@@ -444,7 +444,11 @@ fn visible_column_collation_of(source: &TableRow<'_>, name: &str) -> Option<Coll
 
 /// Collation for a binary comparison: explicit left, explicit right,
 /// declared left, declared right, then BINARY.
-fn comparison_collation(left: &Expr, right: &Expr, context: &RowContext<'_>) -> Collation {
+pub(crate) fn comparison_collation(
+    left: &Expr,
+    right: &Expr,
+    context: &RowContext<'_>,
+) -> Collation {
     explicit_collation(left)
         .or_else(|| explicit_collation(right))
         .or_else(|| declared_collation(left, context))
@@ -461,14 +465,14 @@ pub fn sort_collation(expr: &Expr, context: &RowContext<'_>) -> Collation {
 }
 
 /// Collation of the left operand, as used by `IN`.
-fn lhs_collation(expr: &Expr, context: &RowContext<'_>) -> Collation {
+pub(crate) fn lhs_collation(expr: &Expr, context: &RowContext<'_>) -> Collation {
     explicit_collation(expr)
         .or_else(|| declared_collation(expr, context))
         .unwrap_or_default()
 }
 
 /// Column affinity of an expression, if it has one.
-fn expression_affinity(expr: &Expr, context: &RowContext<'_>) -> Option<Affinity> {
+pub(crate) fn expression_affinity(expr: &Expr, context: &RowContext<'_>) -> Option<Affinity> {
     match expr {
         Expr::Column { table, name } => {
             if let Some(qualifier) = table {
@@ -495,7 +499,7 @@ fn expression_affinity(expr: &Expr, context: &RowContext<'_>) -> Option<Affinity
 }
 
 /// Affinity conversions SQLite applies to each side of a comparison.
-fn comparison_affinities(
+pub(crate) fn comparison_affinities(
     left: &Expr,
     right: &Expr,
     context: &RowContext<'_>,
@@ -517,7 +521,7 @@ fn comparison_affinities(
     }
 }
 
-fn apply_optional_affinity(value: Value, affinity: Option<Affinity>) -> Value {
+pub(crate) fn apply_optional_affinity(value: Value, affinity: Option<Affinity>) -> Value {
     match affinity {
         Some(affinity) => value.apply_affinity(affinity),
         None => value,
@@ -585,7 +589,7 @@ fn to_text(value: &Value) -> Option<String> {
     }
 }
 
-fn like(value: &Value, pattern: &Value, escape: Option<&Value>) -> Result<Value> {
+pub(crate) fn like(value: &Value, pattern: &Value, escape: Option<&Value>) -> Result<Value> {
     let escape = match escape {
         None => None,
         Some(escape) => {

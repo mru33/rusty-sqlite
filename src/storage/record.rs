@@ -511,6 +511,61 @@ pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
     Ok(values)
 }
 
+/// One requested field of a projected decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldTarget {
+    /// Field position in the record.
+    pub field: usize,
+    /// Destination slot in the output slice.
+    pub out: usize,
+}
+
+/// Decodes only the requested fields of a record payload.
+///
+/// The header and body are walked in lockstep; skipped fields only advance
+/// the body offset, so their values are never copied. Requested values are
+/// written to `out[target.out]`; the caller should pre-fill `out` with NULL
+/// for fields that may be absent from the record.
+pub fn decode_projected(payload: &[u8], targets: &[FieldTarget], out: &mut [Value]) -> Result<()> {
+    let (header_size, varint_len) = varint::read(payload)?;
+    let header_size = usize::try_from(header_size)
+        .map_err(|_| Error::InvalidDatabase("record header too large"))?;
+    if header_size < varint_len || header_size > payload.len() {
+        return Err(Error::InvalidDatabase("record header size out of range"));
+    }
+
+    let mut header = varint_len;
+    let mut body = header_size;
+    let mut field = 0;
+    while header < header_size {
+        let (serial_type, len) = varint::read(&payload[header..])?;
+        header += len;
+        let size = serial_size(serial_type);
+        let end = body
+            .checked_add(size)
+            .ok_or(Error::InvalidDatabase("record body size overflow"))?;
+        let bytes = payload
+            .get(body..end)
+            .ok_or(Error::InvalidDatabase("record body truncated"))?;
+        let mut decoded: Option<Value> = None;
+        for target in targets.iter().filter(|target| target.field == field) {
+            let slot = out.get_mut(target.out).ok_or(Error::InvalidDatabase(
+                "projected decode output slot out of range",
+            ))?;
+            *slot = if let Some(value) = &decoded {
+                value.clone()
+            } else {
+                let value = decode(serial_type, bytes)?;
+                decoded = Some(value.clone());
+                value
+            };
+        }
+        body = end;
+        field += 1;
+    }
+    Ok(())
+}
+
 /// Encodes values into a record payload.
 pub fn encode(values: &[Value]) -> Vec<u8> {
     let mut serial_types = Vec::with_capacity(values.len());
@@ -714,6 +769,58 @@ mod tests {
             parse(&record(&[4], &[0x00, 0x01])),
             Err(Error::InvalidDatabase(_))
         ));
+    }
+
+    #[test]
+    fn projected_decode_matches_parse_for_every_serial_type() {
+        // Values chosen so `encode` emits every integer width (serial types
+        // 1..=6), the 0/1 shortcuts (8, 9), REAL (7), TEXT and BLOB.
+        let values = vec![
+            Value::Null,
+            Value::Integer(0),
+            Value::Integer(1),
+            Value::Integer(-1),
+            Value::Integer(300),
+            Value::Integer(-70_000),
+            Value::Integer(1_000_000),
+            Value::Integer(1 << 40),
+            Value::Integer(i64::MIN),
+            Value::Real(1.5),
+            Value::Text("hello".into()),
+            Value::Blob(vec![0, 1, 2]),
+        ];
+        let payload = encode(&values);
+        let parsed = parse(&payload).unwrap();
+        assert_eq!(parsed, values);
+
+        // Every field, in one shot.
+        let targets: Vec<FieldTarget> = (0..values.len())
+            .map(|field| FieldTarget { field, out: field })
+            .collect();
+        let mut out = vec![Value::Null; values.len()];
+        decode_projected(&payload, &targets, &mut out).unwrap();
+        assert_eq!(out, parsed);
+
+        // One field at a time, including the last one.
+        for (field, expected) in parsed.iter().enumerate() {
+            let targets = [FieldTarget { field, out: 0 }];
+            let mut out = [Value::Null];
+            decode_projected(&payload, &targets, &mut out).unwrap();
+            assert_eq!(out[0], *expected);
+        }
+    }
+
+    #[test]
+    fn projected_decode_skips_fields() {
+        let payload = encode(&[
+            Value::Text("skip me".into()),
+            Value::Blob(vec![9; 4]),
+            Value::Integer(42),
+        ]);
+        let targets = [FieldTarget { field: 2, out: 0 }];
+        let mut out = [Value::Null];
+        decode_projected(&payload, &targets, &mut out).unwrap();
+        assert_eq!(out[0], Value::Integer(42));
     }
 
     #[test]

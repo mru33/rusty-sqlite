@@ -1,20 +1,33 @@
 //! Column batches: the data unit of vectorized execution.
 //!
-//! Rows are decoded once into columns so operators can work on one column
-//! at a time. Values still use the general [`Value`] type; typed, SIMD-friendly
-//! columns come later, once the operators exist.
+//! A batch keeps its rows column by column in dense physical storage and
+//! addresses the rows that are still alive through a selection vector. A
+//! filter therefore only intersects the selection; it never copies column
+//! data. [`Batch::compact`] materializes the selected rows when an operator
+//! needs dense input again.
+
+use std::rc::Rc;
 
 use crate::storage::record::Value;
 
-/// A block of rows stored column by column.
+/// A block of rows stored column by column, with a selection vector.
+///
+/// The selection is always strictly increasing and every entry is a valid
+/// index into the physical columns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Batch {
-    columns: Vec<Vec<Value>>,
-    len: usize,
+    /// Physical columns, one value per stored row.
+    ///
+    /// Shared so that selection-only operations (filter, take) never copy
+    /// column data.
+    columns: Rc<Vec<Vec<Value>>>,
+    /// Logical row `i` is physical row `selection[i]`.
+    selection: Vec<u32>,
 }
 
 impl Batch {
-    /// Builds a batch from rows, padding short rows with NULL.
+    /// Builds an identity-selected batch from rows, padding short rows with
+    /// NULL.
     #[must_use]
     pub fn from_rows(rows: &[Vec<Value>]) -> Self {
         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
@@ -25,21 +38,38 @@ impl Batch {
             }
         }
         Self {
-            columns,
-            len: rows.len(),
+            columns: Rc::new(columns),
+            selection: (0..rows.len() as u32).collect(),
         }
     }
 
-    /// Number of rows.
+    /// Builds an identity-selected batch from dense columns.
+    ///
+    /// Every column must have the same length; a mismatch is a programming
+    /// error and panics.
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.len
+    pub fn from_columns(columns: Vec<Vec<Value>>) -> Self {
+        let len = columns.first().map_or(0, Vec::len);
+        assert!(
+            columns.iter().all(|column| column.len() == len),
+            "batch columns must have equal length"
+        );
+        Self {
+            columns: Rc::new(columns),
+            selection: (0..len as u32).collect(),
+        }
     }
 
-    /// Whether the batch has no rows.
+    /// Number of logical rows.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.selection.len()
+    }
+
+    /// Whether the batch has no logical rows.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.selection.is_empty()
     }
 
     /// Number of columns.
@@ -48,44 +78,122 @@ impl Batch {
         self.columns.len()
     }
 
-    /// One column, top to bottom.
+    /// Number of physically stored rows, including filtered-out ones.
     #[must_use]
-    pub fn column(&self, index: usize) -> Option<&[Value]> {
+    pub fn physical_len(&self) -> usize {
+        self.columns.first().map_or(0, Vec::len)
+    }
+
+    /// The selection vector: logical row -> physical row.
+    #[must_use]
+    pub fn selection(&self) -> &[u32] {
+        &self.selection
+    }
+
+    /// One physical column, ignoring the selection.
+    #[must_use]
+    pub fn physical_column(&self, index: usize) -> Option<&[Value]> {
         self.columns.get(index).map(Vec::as_slice)
     }
 
-    /// One row, left to right.
+    /// One value: logical row `logical` of column `column`.
     #[must_use]
-    pub fn row(&self, index: usize) -> Option<Vec<Value>> {
-        (index < self.len).then(|| {
+    pub fn value(&self, column: usize, logical: usize) -> Option<&Value> {
+        let physical = *self.selection.get(logical)? as usize;
+        self.columns.get(column)?.get(physical)
+    }
+
+    /// One logical row, left to right.
+    #[must_use]
+    pub fn row(&self, logical: usize) -> Option<Vec<Value>> {
+        let physical = *self.selection.get(logical)? as usize;
+        Some(
             self.columns
                 .iter()
-                .map(|column| column[index].clone())
-                .collect()
-        })
+                .map(|column| column[physical].clone())
+                .collect(),
+        )
     }
 
-    /// Every row, left to right.
+    /// Every logical row, left to right.
     #[must_use]
     pub fn rows(&self) -> Vec<Vec<Value>> {
-        (0..self.len).filter_map(|index| self.row(index)).collect()
+        (0..self.len())
+            .filter_map(|index| self.row(index))
+            .collect()
     }
 
-    /// Keeps the rows selected by `keep` (a predicate's result).
+    /// Keeps the logical rows selected by `keep`, intersecting the selection.
+    ///
+    /// Entries of `keep` past the logical length are ignored; missing entries
+    /// count as `false`.
     #[must_use]
     pub fn filter(&self, keep: &[bool]) -> Self {
-        let mut columns = vec![Vec::new(); self.columns.len()];
-        let mut len = 0;
-        for (index, selected) in keep.iter().enumerate() {
-            if !selected || index >= self.len {
-                continue;
-            }
-            for (column, values) in columns.iter_mut().zip(&self.columns) {
-                column.push(values[index].clone());
-            }
-            len += 1;
+        let selection = self
+            .selection
+            .iter()
+            .enumerate()
+            .filter(|(logical, _)| keep.get(*logical).copied().unwrap_or(false))
+            .map(|(_, physical)| *physical)
+            .collect();
+        Self {
+            columns: Rc::clone(&self.columns),
+            selection,
         }
-        Self { columns, len }
+    }
+
+    /// Gathers logical rows by index, in the given order.
+    ///
+    /// The indexes must be strictly increasing (so the selection invariant
+    /// holds) and in range.
+    #[must_use]
+    pub fn take(&self, indexes: &[u32]) -> Self {
+        let mut previous = None;
+        let selection = indexes
+            .iter()
+            .map(|&index| {
+                let physical = *self
+                    .selection
+                    .get(index as usize)
+                    .expect("take index out of range");
+                assert!(
+                    previous.is_none_or(|previous| index > previous),
+                    "take indexes must be strictly increasing"
+                );
+                previous = Some(index);
+                physical
+            })
+            .collect();
+        Self {
+            columns: Rc::clone(&self.columns),
+            selection,
+        }
+    }
+
+    /// Materializes the selected rows into dense columns with an identity
+    /// selection.
+    #[must_use]
+    pub fn compact(&self) -> Self {
+        if self.selection.len() == self.physical_len()
+            && self
+                .selection
+                .iter()
+                .enumerate()
+                .all(|(logical, &physical)| logical as u32 == physical)
+        {
+            return self.clone();
+        }
+        let mut columns = vec![Vec::with_capacity(self.selection.len()); self.columns.len()];
+        for &physical in &self.selection {
+            let physical = physical as usize;
+            for (column, values) in columns.iter_mut().zip(self.columns.iter()) {
+                column.push(values[physical].clone());
+            }
+        }
+        Self {
+            columns: Rc::new(columns),
+            selection: (0..self.selection.len() as u32).collect(),
+        }
     }
 }
 
@@ -110,12 +218,11 @@ mod tests {
     }
 
     #[test]
-    fn reads_one_column() {
+    fn reads_one_value() {
         let batch = Batch::from_rows(&rows());
-        assert_eq!(
-            batch.column(0).unwrap(),
-            &[Value::Integer(1), Value::Integer(2), Value::Integer(3)]
-        );
+        assert_eq!(batch.value(0, 1), Some(&Value::Integer(2)));
+        assert_eq!(batch.value(1, 0), Some(&Value::Text("a".into())));
+        assert_eq!(batch.value(0, 3), None);
     }
 
     #[test]
@@ -124,6 +231,39 @@ mod tests {
         let filtered = batch.filter(&[true, false, true]);
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered.rows(), vec![rows()[0].clone(), rows()[2].clone()]);
+    }
+
+    #[test]
+    fn filter_composes_without_copying_columns() {
+        let batch = Batch::from_rows(&rows());
+        let filtered = batch.filter(&[true, false, true]);
+        // The physical columns are untouched: only the selection shrank.
+        assert_eq!(filtered.physical_len(), batch.physical_len());
+        assert_eq!(filtered.selection(), &[0, 2]);
+        assert_eq!(filtered.physical_column(0), batch.physical_column(0));
+
+        // A second filter intersects with the first selection.
+        let twice = filtered.filter(&[false, true]);
+        assert_eq!(twice.selection(), &[2]);
+        assert_eq!(twice.rows(), vec![rows()[2].clone()]);
+        assert_eq!(twice.physical_len(), 3);
+    }
+
+    #[test]
+    fn take_follows_the_selection() {
+        let batch = Batch::from_rows(&rows());
+        let filtered = batch.filter(&[false, true, true]);
+        let taken = filtered.take(&[0, 1]);
+        assert_eq!(taken.rows(), vec![rows()[1].clone(), rows()[2].clone()]);
+    }
+
+    #[test]
+    fn compact_materializes_the_selection() {
+        let batch = Batch::from_rows(&rows());
+        let compacted = batch.filter(&[false, true, true]).compact();
+        assert_eq!(compacted.physical_len(), 2);
+        assert_eq!(compacted.selection(), &[0, 1]);
+        assert_eq!(compacted.rows(), vec![rows()[1].clone(), rows()[2].clone()]);
     }
 
     #[test]
@@ -140,5 +280,19 @@ mod tests {
         let batch = Batch::from_rows(&[]);
         assert!(batch.is_empty());
         assert_eq!(batch.width(), 0);
+    }
+
+    #[test]
+    fn builds_from_columns() {
+        let batch = Batch::from_columns(vec![
+            vec![Value::Integer(1), Value::Integer(2)],
+            vec![Value::Null, Value::Text("b".into())],
+        ]);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch.selection(), &[0, 1]);
+        assert_eq!(
+            batch.rows()[1],
+            vec![Value::Integer(2), Value::Text("b".into())]
+        );
     }
 }

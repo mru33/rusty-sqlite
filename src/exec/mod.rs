@@ -1,5 +1,6 @@
 //! Query execution engine.
 
+mod accumulator;
 pub mod batch;
 pub mod datetime;
 pub mod eval;
@@ -8,3 +9,5 @@ pub mod pragma;
 mod sequence;
 mod trigger;
 pub mod vacuum;
+mod values;
+pub mod vector;

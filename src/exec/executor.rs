@@ -30,11 +30,20 @@ use crate::{
     },
 };
 
+use super::accumulator::Accumulator;
 use super::eval::{self, RowContext, TableRow};
 use super::pragma;
 use super::sequence;
 use super::trigger::{self, Event as TriggerEvent, Outcome as TriggerOutcome, RowImage};
 use super::vacuum;
+use super::values::{hash_values, values_equal};
+use super::vector::{
+    BatchSource, ColumnLayout, DEFAULT_BATCH_ROWS,
+    aggregate::{AggregateSpec, HashAggregate, aggregate_column_name, group_column_name},
+    filter::Filter,
+    project::Project,
+    scan::{ScanSpec, TableScan},
+};
 
 /// The result of a query.
 #[derive(Debug, Clone, PartialEq)]
@@ -469,8 +478,27 @@ fn eval_eval_row(expr: &Expr, eval_row: &EvalRow, source: &Source) -> Result<Val
     eval::eval(expr, &RowContext { tables: &scope })
 }
 
-#[allow(clippy::too_many_lines)]
 fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
+    if vector_enabled()
+        && let Some(result) = try_vector_select(pager, select)?
+    {
+        return Ok(result);
+    }
+    execute_select_scalar(pager, select)
+}
+
+/// Whether the vectorized path is allowed (the `RUSTY_VECTOR` environment
+/// variable can turn it off with `RUSTY_VECTOR=off`).
+fn vector_enabled() -> bool {
+    vector_switch(std::env::var("RUSTY_VECTOR").ok().as_deref())
+}
+
+fn vector_switch(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| value.eq_ignore_ascii_case("off"))
+}
+
+#[allow(clippy::too_many_lines)]
+fn execute_select_scalar(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
     let mut select = select.clone();
     normalize_select(pager, &mut select)?;
     resolve_select_subqueries(&mut select, pager)?;
@@ -631,6 +659,612 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
         .map(|(_, row)| row)
         .collect();
     Ok(QueryResult { columns, rows })
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized execution
+// ---------------------------------------------------------------------------
+
+/// Runs a SELECT through the vectorized pipeline when it is supported.
+///
+/// Returns `None` whenever anything is outside the fast path, so the caller
+/// falls back to [`execute_select_scalar`].
+#[allow(clippy::too_many_lines)]
+fn try_vector_select(pager: &mut Pager, select: &Select) -> Result<Option<QueryResult>> {
+    if select.with.is_some()
+        || select.distinct
+        || !select.order_by.is_empty()
+        || !select.window_defs.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || select.from.len() != 1
+    {
+        return Ok(None);
+    }
+    let table_ref = &select.from[0];
+    if !matches!(table_ref.source, TableSource::Table(_))
+        || table_ref.join != JoinKind::Plain
+        || !matches!(table_ref.constraint, JoinConstraint::None)
+        || !table_ref.column_aliases.is_empty()
+    {
+        return Ok(None);
+    }
+    let Ok(info) = table_info(pager, table_ref) else {
+        // Views (and unknown names) have no table definition: use the old path.
+        return Ok(None);
+    };
+    if info.without_rowid {
+        return Ok(None);
+    }
+
+    if !select.items.iter().all(|item| match item {
+        SelectItem::Wildcard => true,
+        SelectItem::Expr { expr, .. } => vector_expr_supported(expr, &info),
+    }) || select
+        .filter
+        .as_ref()
+        .is_some_and(|expr| !vector_expr_supported(expr, &info))
+        || select
+            .group_by
+            .iter()
+            .any(|expr| !vector_expr_supported(expr, &info))
+        || select
+            .having
+            .as_ref()
+            .is_some_and(|expr| !vector_expr_supported(expr, &info))
+    {
+        return Ok(None);
+    }
+
+    let layout = ColumnLayout {
+        table: info.name.clone(),
+        columns: info.columns.clone(),
+        collations: info.collations.clone(),
+        affinities: info.affinities.clone(),
+    };
+    let bounds = select
+        .filter
+        .as_ref()
+        .and_then(|filter| rowid_bounds(filter, &info));
+    if bounds.is_none()
+        && select.filter.as_ref().is_some_and(|filter| {
+            equality_probe(filter, &info.columns, &info.collations, &info.indexes).is_some()
+        })
+    {
+        // The indexed probe returns rows in index order, which the scan
+        // cannot reproduce: keep the old path.
+        return Ok(None);
+    }
+
+    let aggregate_query = is_aggregate_query(select, &[]);
+    if aggregate_query {
+        return vector_aggregate(pager, select, &info, &layout, bounds);
+    }
+    vector_project(pager, select, &info, &layout, bounds)
+}
+
+/// A scan plus its optional filter, shared by both pipeline shapes.
+struct VectorInput {
+    scan: TableScan,
+    filter: Option<Filter>,
+    layout: ColumnLayout,
+}
+
+fn vector_input(
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    filter: Option<&Expr>,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+) -> VectorInput {
+    let mut spec = ScanSpec::new(info.root, info.columns.len());
+    spec.alias_indices.clone_from(&info.alias_indices);
+    spec.affinities.clone_from(&info.affinities);
+    spec.start = bounds.and_then(|bounds| bounds.0);
+    spec.end = bounds.and_then(|bounds| bounds.1);
+    spec.batch_rows = DEFAULT_BATCH_ROWS;
+    VectorInput {
+        scan: TableScan::new(spec),
+        filter: filter.map(|expr| Filter::compile(expr, layout)),
+        layout: layout.clone(),
+    }
+}
+
+fn vector_project(
+    pager: &mut Pager,
+    select: &Select,
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+) -> Result<Option<QueryResult>> {
+    let Some(expressions) = vector_item_expressions(select, info, false) else {
+        return Ok(None);
+    };
+    let columns = output_columns(&vector_source(info), select)?;
+    let project = Project::new(expressions);
+    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds);
+
+    let mut rows = Vec::new();
+    while let Some(batch) = input.scan.next_batch(pager)? {
+        let batch = match &input.filter {
+            Some(filter) => filter.apply(&batch, &input.layout)?,
+            None => batch,
+        };
+        rows.extend(project.apply(&batch, &input.layout)?.rows());
+    }
+    Ok(Some(QueryResult { columns, rows }))
+}
+
+#[allow(clippy::too_many_lines)]
+fn vector_aggregate(
+    pager: &mut Pager,
+    select: &Select,
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+) -> Result<Option<QueryResult>> {
+    if select.filter.as_ref().is_some_and(contains_aggregate) {
+        return Ok(None);
+    }
+    let group_by = select
+        .group_by
+        .iter()
+        .map(|expr| resolve_order_expr(expr, select))
+        .collect::<Result<Vec<_>>>()?;
+    if group_by.iter().any(contains_aggregate) {
+        return Ok(None);
+    }
+    let having = select
+        .having
+        .as_ref()
+        .map(|having| resolve_aliases(having, select))
+        .transpose()?;
+    let Some(item_expressions) = vector_item_expressions(select, info, true) else {
+        return Ok(None);
+    };
+    let columns = output_columns(&vector_source(info), select)?;
+
+    let mut aggregates: Vec<AggregateSpec> = Vec::new();
+    for expression in &item_expressions {
+        if collect_aggregates(expression, &mut aggregates).is_err() {
+            return Ok(None);
+        }
+    }
+    if let Some(having) = &having
+        && collect_aggregates(having, &mut aggregates).is_err()
+    {
+        return Ok(None);
+    }
+    if aggregates.iter().any(|spec| spec.check_arity().is_err()) {
+        return Ok(None);
+    }
+
+    let table = layout.table_row(&[]);
+    let context = RowContext {
+        tables: std::slice::from_ref(&table),
+    };
+    let mut synthetic = ColumnLayout {
+        table: info.name.clone(),
+        columns: Vec::new(),
+        collations: Vec::new(),
+        affinities: Vec::new(),
+    };
+    for (index, expression) in group_by.iter().enumerate() {
+        synthetic.columns.push(group_column_name(index));
+        synthetic
+            .collations
+            .push(eval::sort_collation(expression, &context));
+        synthetic
+            .affinities
+            .push(eval::expression_affinity(expression, &context).unwrap_or(Affinity::Blob));
+    }
+    for index in 0..aggregates.len() {
+        synthetic.columns.push(aggregate_column_name(index));
+        synthetic.collations.push(Collation::Binary);
+        synthetic.affinities.push(Affinity::Blob);
+    }
+
+    let mut projected = Vec::with_capacity(item_expressions.len());
+    for expression in &item_expressions {
+        match substitute_vector_expr(expression, &group_by, &aggregates) {
+            Ok(expression) => projected.push(expression),
+            Err(_) => return Ok(None),
+        }
+    }
+    let having = match &having {
+        Some(having) => match substitute_vector_expr(having, &group_by, &aggregates) {
+            Ok(having) => Some(having),
+            Err(_) => return Ok(None),
+        },
+        None => None,
+    };
+
+    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds);
+    let mut aggregate = HashAggregate::new(group_by, aggregates, layout.clone());
+    while let Some(batch) = input.scan.next_batch(pager)? {
+        let batch = match &input.filter {
+            Some(filter) => filter.apply(&batch, &input.layout)?,
+            None => batch,
+        };
+        aggregate.push(&batch)?;
+    }
+    let grouped = aggregate.finish()?;
+    let grouped = match &having {
+        Some(having) => Filter::general(having).apply(&grouped, &synthetic)?,
+        None => grouped,
+    };
+    let rows = Project::new(projected).apply(&grouped, &synthetic)?.rows();
+    Ok(Some(QueryResult { columns, rows }))
+}
+
+/// The select list as expressions, expanding `*`.
+fn vector_item_expressions(
+    select: &Select,
+    info: &TableInfo,
+    aggregate: bool,
+) -> Option<Vec<Expr>> {
+    let mut expressions = Vec::new();
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard => {
+                if aggregate {
+                    // A grouped wildcard reads bare columns from an
+                    // arbitrary row: keep the old path.
+                    return None;
+                }
+                for column in &info.columns {
+                    expressions.push(Expr::Column {
+                        table: None,
+                        name: column.clone(),
+                    });
+                }
+            }
+            SelectItem::Expr { expr, .. } => expressions.push(expr.clone()),
+        }
+    }
+    Some(expressions)
+}
+
+/// Table metadata for `output_columns`, without any rows.
+fn vector_source(info: &TableInfo) -> Source {
+    Source {
+        tables: vec![SourceTable::new(
+            info.name.clone(),
+            info.columns.clone(),
+            info.collations.clone(),
+            info.affinities.clone(),
+        )],
+        rows: Vec::new(),
+    }
+}
+
+/// Whether an expression can run on the vectorized path.
+///
+/// Rejects windows, subqueries and any column the base table does not have
+/// (rowid pseudo-columns included), so the fast path never changes meaning.
+fn vector_expr_supported(expr: &Expr, info: &TableInfo) -> bool {
+    match expr {
+        Expr::Column { table, name } => {
+            if name == "*" {
+                return true;
+            }
+            table
+                .as_deref()
+                .is_none_or(|qualifier| qualifier.eq_ignore_ascii_case(&info.name))
+                && info
+                    .columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(name))
+        }
+        Expr::Literal(_) | Expr::TriggerValue { .. } => true,
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => vector_expr_supported(expr, info),
+        Expr::Binary { left, right, .. } => {
+            vector_expr_supported(left, info) && vector_expr_supported(right, info)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            vector_expr_supported(expr, info)
+                && vector_expr_supported(low, info)
+                && vector_expr_supported(high, info)
+        }
+        Expr::InList { expr, list, .. } => {
+            vector_expr_supported(expr, info)
+                && list.iter().all(|item| vector_expr_supported(item, info))
+        }
+        Expr::Function { name, args, .. } => {
+            // A window-only function without OVER is an error the old path
+            // reports precisely; do not turn it into "no such function".
+            !is_window_only_function(name)
+                && args.iter().all(|arg| vector_expr_supported(arg, info))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            vector_expr_supported(expr, info)
+                && vector_expr_supported(pattern, info)
+                && escape
+                    .as_deref()
+                    .is_none_or(|escape| vector_expr_supported(escape, info))
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref()
+                .is_none_or(|base| vector_expr_supported(base, info))
+                && whens.iter().all(|(when, then)| {
+                    vector_expr_supported(when, info) && vector_expr_supported(then, info)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|expr| vector_expr_supported(expr, info))
+        }
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_none_or(|message| vector_expr_supported(message, info)),
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::Window { .. } => {
+            false
+        }
+    }
+}
+
+/// Collects the aggregate calls of an expression into `specs`.
+fn collect_aggregates(expr: &Expr, specs: &mut Vec<AggregateSpec>) -> Result<()> {
+    match expr {
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } if eval::is_aggregate(name, args.len()) => {
+            if *distinct {
+                return Err(Error::Unsupported("DISTINCT aggregate"));
+            }
+            if args.iter().any(contains_aggregate) {
+                return Err(Error::Unsupported("nested aggregate"));
+            }
+            let (arg, separator) = match args.as_slice() {
+                [arg] => (arg.clone(), None),
+                [arg, separator] if name.eq_ignore_ascii_case("group_concat") => {
+                    (arg.clone(), Some(separator.clone()))
+                }
+                _ => return Err(Error::Function(name.clone())),
+            };
+            let spec = AggregateSpec {
+                name: name.clone(),
+                arg,
+                separator,
+            };
+            if !specs.iter().any(|existing| existing.same_as(&spec)) {
+                specs.push(spec);
+            }
+            Ok(())
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_aggregates(arg, specs)?;
+            }
+            Ok(())
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => collect_aggregates(expr, specs),
+        Expr::Binary { left, right, .. } => {
+            collect_aggregates(left, specs)?;
+            collect_aggregates(right, specs)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_aggregates(expr, specs)?;
+            collect_aggregates(low, specs)?;
+            collect_aggregates(high, specs)
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_aggregates(expr, specs)?;
+            for item in list {
+                collect_aggregates(item, specs)?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            collect_aggregates(expr, specs)?;
+            collect_aggregates(pattern, specs)?;
+            match escape {
+                Some(escape) => collect_aggregates(escape, specs),
+                None => Ok(()),
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                collect_aggregates(base, specs)?;
+            }
+            for (when, then) in whens {
+                collect_aggregates(when, specs)?;
+                collect_aggregates(then, specs)?;
+            }
+            match else_expr {
+                Some(else_expr) => collect_aggregates(else_expr, specs),
+                None => Ok(()),
+            }
+        }
+        Expr::Raise { message, .. } => match message {
+            Some(message) => collect_aggregates(message, specs),
+            None => Ok(()),
+        },
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Window { .. } => Ok(()),
+    }
+}
+
+/// Rewrites aggregate calls and GROUP BY expressions to synthetic columns.
+///
+/// Any remaining base-table column is a bare, non-grouped column, which the
+/// caller turns into a fallback.
+#[allow(clippy::too_many_lines)]
+fn substitute_vector_expr(
+    expr: &Expr,
+    group_by: &[Expr],
+    aggregates: &[AggregateSpec],
+) -> Result<Expr> {
+    if let Some(index) = group_by.iter().position(|group| group == expr) {
+        return Ok(Expr::Column {
+            table: None,
+            name: group_column_name(index),
+        });
+    }
+    if let Expr::Function {
+        name,
+        args,
+        distinct,
+    } = expr
+        && eval::is_aggregate(name, args.len())
+    {
+        let (arg, separator) = match args.as_slice() {
+            [arg] => (arg.clone(), None),
+            [arg, separator] if name.eq_ignore_ascii_case("group_concat") => {
+                (arg.clone(), Some(separator.clone()))
+            }
+            _ => return Err(Error::Function(name.clone())),
+        };
+        let spec = AggregateSpec {
+            name: name.clone(),
+            arg,
+            separator,
+        };
+        let _ = distinct;
+        let index = aggregates
+            .iter()
+            .position(|existing| existing.same_as(&spec))
+            .ok_or(Error::Unsupported("aggregate not collected"))?;
+        return Ok(Expr::Column {
+            table: None,
+            name: aggregate_column_name(index),
+        });
+    }
+    Ok(match expr {
+        Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::TriggerValue { literal, collation } => Expr::TriggerValue {
+            literal: literal.clone(),
+            collation: collation.clone(),
+        },
+        Expr::Column { .. } => return Err(Error::Unsupported("bare column")),
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(substitute_vector_expr(expr, group_by, aggregates)?),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(substitute_vector_expr(left, group_by, aggregates)?),
+            op: *op,
+            right: Box::new(substitute_vector_expr(right, group_by, aggregates)?),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => Expr::Between {
+            expr: Box::new(substitute_vector_expr(expr, group_by, aggregates)?),
+            low: Box::new(substitute_vector_expr(low, group_by, aggregates)?),
+            high: Box::new(substitute_vector_expr(high, group_by, aggregates)?),
+            not: *not,
+        },
+        Expr::InList { expr, list, not } => Expr::InList {
+            expr: Box::new(substitute_vector_expr(expr, group_by, aggregates)?),
+            list: list
+                .iter()
+                .map(|item| substitute_vector_expr(item, group_by, aggregates))
+                .collect::<Result<_>>()?,
+            not: *not,
+        },
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| substitute_vector_expr(arg, group_by, aggregates))
+                .collect::<Result<_>>()?,
+            distinct: *distinct,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => Expr::Like {
+            expr: Box::new(substitute_vector_expr(expr, group_by, aggregates)?),
+            pattern: Box::new(substitute_vector_expr(pattern, group_by, aggregates)?),
+            escape: escape
+                .as_ref()
+                .map(|escape| substitute_vector_expr(escape, group_by, aggregates).map(Box::new))
+                .transpose()?,
+        },
+        Expr::Parenthesized(expr) => Expr::Parenthesized(Box::new(substitute_vector_expr(
+            expr, group_by, aggregates,
+        )?)),
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(substitute_vector_expr(expr, group_by, aggregates)?),
+            collation: collation.clone(),
+        },
+        Expr::Cast { expr, type_name } => Expr::Cast {
+            expr: Box::new(substitute_vector_expr(expr, group_by, aggregates)?),
+            type_name: type_name.clone(),
+        },
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => Expr::Case {
+            base: base
+                .as_ref()
+                .map(|base| substitute_vector_expr(base, group_by, aggregates).map(Box::new))
+                .transpose()?,
+            whens: whens
+                .iter()
+                .map(|(when, then)| {
+                    Ok((
+                        substitute_vector_expr(when, group_by, aggregates)?,
+                        substitute_vector_expr(then, group_by, aggregates)?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+            else_expr: else_expr
+                .as_ref()
+                .map(|expr| substitute_vector_expr(expr, group_by, aggregates).map(Box::new))
+                .transpose()?,
+        },
+        Expr::Raise { action, message } => Expr::Raise {
+            action: *action,
+            message: message
+                .as_ref()
+                .map(|message| substitute_vector_expr(message, group_by, aggregates).map(Box::new))
+                .transpose()?,
+        },
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::Window { .. } => {
+            return Err(Error::Unsupported("expression in vectorized aggregate"));
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4489,46 +5123,6 @@ fn group_indices(source: &Source, group_by: &[Expr]) -> Result<Vec<Vec<usize>>> 
     Ok(groups.into_iter().map(|(_, indices)| indices).collect())
 }
 
-/// Hashes a grouping key so that values SQLite considers equal collide.
-fn hash_values(values: &[Value]) -> u64 {
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for value in values {
-        match value {
-            Value::Null => 0u8.hash(&mut hasher),
-            Value::Integer(integer) => {
-                1u8.hash(&mut hasher);
-                (*integer as f64).to_bits().hash(&mut hasher);
-            }
-            Value::Real(real) if real.is_nan() => 0u8.hash(&mut hasher),
-            Value::Real(real) => {
-                1u8.hash(&mut hasher);
-                // Normalize -0.0 so it hashes like 0.
-                let real = if *real == 0.0 { 0.0 } else { *real };
-                real.to_bits().hash(&mut hasher);
-            }
-            Value::Text(text) => {
-                3u8.hash(&mut hasher);
-                text.hash(&mut hasher);
-            }
-            Value::Blob(blob) => {
-                4u8.hash(&mut hasher);
-                blob.hash(&mut hasher);
-            }
-        }
-    }
-    hasher.finish()
-}
-
-fn values_equal(left: &[Value], right: &[Value]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(a, b)| a.sort_cmp(b) == Ordering::Equal)
-}
-
 /// Evaluates an expression that may contain aggregate functions over a
 /// group of rows. Bare columns come from the group's first row.
 fn eval_group(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Value> {
@@ -4790,102 +5384,12 @@ fn aggregate(
 }
 
 /// Folds already-evaluated argument values into an aggregate result.
-#[allow(clippy::too_many_lines)]
 fn aggregate_values(name: &str, values: &[Value], separator: Option<String>) -> Result<Value> {
-    let lower = name.to_ascii_lowercase();
-    Ok(match lower.as_str() {
-        "count" => Value::Integer(values.iter().filter(|value| !value.is_null()).count() as i64),
-        "sum" | "total" => {
-            let mut integer_sum: i64 = 0;
-            let mut real_sum: f64 = 0.0;
-            let mut is_real = false;
-            let mut overflow = false;
-            let mut any = false;
-            for value in values {
-                if value.is_null() {
-                    continue;
-                }
-                any = true;
-                match value.apply_affinity(Affinity::Numeric) {
-                    Value::Integer(integer) => {
-                        if let Some(result) = integer_sum.checked_add(integer) {
-                            integer_sum = result;
-                        } else {
-                            overflow = true;
-                            integer_sum = integer_sum.wrapping_add(integer);
-                        }
-                        real_sum += integer as f64;
-                    }
-                    other => {
-                        is_real = true;
-                        real_sum += eval::numeric(&other).map_or(0.0, |number| number.to_f64());
-                    }
-                }
-            }
-            if lower == "total" {
-                Value::Real(real_sum)
-            } else if !any {
-                Value::Null
-            } else if overflow {
-                return Err(Error::Message("integer overflow".to_owned()));
-            } else if is_real {
-                Value::Real(real_sum)
-            } else {
-                Value::Integer(integer_sum)
-            }
-        }
-        "avg" => {
-            let mut sum = 0.0;
-            let mut count = 0u32;
-            for value in values {
-                if value.is_null() {
-                    continue;
-                }
-                sum += eval::numeric(value).map_or(0.0, |number| number.to_f64());
-                count += 1;
-            }
-            if count == 0 {
-                Value::Null
-            } else {
-                Value::Real(sum / f64::from(count))
-            }
-        }
-        "min" | "max" => {
-            let mut best: Option<&Value> = None;
-            for value in values {
-                if value.is_null() {
-                    continue;
-                }
-                best = Some(match best {
-                    None => value,
-                    Some(current) => {
-                        let ordering = value.sort_cmp(current);
-                        let replace = if lower == "min" {
-                            ordering == Ordering::Less
-                        } else {
-                            ordering == Ordering::Greater
-                        };
-                        if replace { value } else { current }
-                    }
-                });
-            }
-            best.cloned().unwrap_or(Value::Null)
-        }
-        "group_concat" => {
-            let separator = separator.unwrap_or_else(|| ",".to_owned());
-            let parts: Vec<String> = values
-                .iter()
-                .filter(|value| !value.is_null())
-                .map(Value::to_cli_string)
-                .collect();
-            if parts.is_empty() {
-                Value::Null
-            } else {
-                Value::Text(parts.join(&separator))
-            }
-        }
-        _ => return Err(Error::Function(name.to_owned())),
-    })
+    let mut accumulator = Accumulator::new(name, separator)?;
+    for value in values {
+        accumulator.step(value);
+    }
+    accumulator.finish()
 }
 
 fn dedupe(rows: Vec<KeyedRow>) -> Vec<KeyedRow> {
@@ -7551,6 +8055,121 @@ impl RowidAllocator {
         match self.sequence {
             Some(sequence) => sequence.finish(pager),
             None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::sql::{ast::Statement, parser};
+
+    fn temp_db(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-sqlite-vector-diff-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("diff.db");
+        let _ = std::fs::remove_file(&db);
+        db
+    }
+
+    fn sort_rows(rows: &mut [Vec<Value>]) {
+        rows.sort_by(|left, right| {
+            for (a, b) in left.iter().zip(right) {
+                let ordering = a.sort_cmp(b);
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            left.len().cmp(&right.len())
+        });
+    }
+
+    #[test]
+    fn vector_switch_reads_the_environment_value() {
+        assert!(vector_switch(None));
+        assert!(vector_switch(Some("on")));
+        assert!(!vector_switch(Some("off")));
+        assert!(!vector_switch(Some("OFF")));
+    }
+
+    #[test]
+    fn vector_path_matches_the_scalar_path() {
+        let db = temp_db("corpus");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        execute_all(
+            &mut pager,
+            r"CREATE TABLE t(a INTEGER, b TEXT COLLATE NOCASE, c REAL, d);
+              INSERT INTO t VALUES
+                  (1, 'Hello', 1.5, NULL),
+                  (2, 'world', -2.25, 'x'),
+                  (3, NULL, NULL, 'tail'),
+                  (4, 'hello', 3.75, ''),
+                  (5, 'a', 0, 'z'),
+                  (NULL, 'b', NULL, 'n'),
+                  (1, 'dup', 2.0, 'y');",
+        )
+        .unwrap();
+
+        let corpus = [
+            "SELECT * FROM t",
+            "SELECT a, b FROM t WHERE a > 1",
+            "SELECT a + 1 FROM t WHERE a BETWEEN 1 AND 3",
+            "SELECT b FROM t WHERE b LIKE 'h%'",
+            "SELECT a FROM t WHERE a IN (1, 3)",
+            "SELECT a FROM t WHERE a IS NULL",
+            "SELECT a FROM t WHERE a IS NOT NULL AND b IS NOT NULL",
+            "SELECT count(*) FROM t",
+            "SELECT count(*), sum(a), avg(a), min(b), max(b) FROM t",
+            "SELECT a % 2, count(*), sum(a) FROM t GROUP BY a % 2",
+            "SELECT b, count(*) FROM t GROUP BY b",
+            "SELECT a, count(*) FROM t GROUP BY a HAVING count(*) > 1",
+            "SELECT sum(a) FROM t HAVING sum(a) > 5",
+            "SELECT a FROM t GROUP BY a",
+            "SELECT count(*) FROM t WHERE a > 100",
+            "SELECT a, count(*) FROM t WHERE a > 100 GROUP BY a",
+            "SELECT a, b FROM t WHERE d = 'x' OR c > 1",
+            "SELECT lower(b) FROM t WHERE a = 1",
+            "SELECT a FROM t WHERE b = 2",
+            "SELECT count(*) FROM t WHERE b LIKE '%o%'",
+        ];
+
+        for sql in corpus {
+            let statement = parser::parse_statement(sql).unwrap();
+            let Statement::Select(select) = statement else {
+                panic!("expected a select: {sql}");
+            };
+            let fast = try_vector_select(&mut pager, &select).unwrap();
+            let Some(fast) = fast else {
+                panic!("{sql} did not take the vector path");
+            };
+            let slow = execute_select_scalar(&mut pager, &select).unwrap();
+            assert_eq!(fast.columns, slow.columns, "columns for {sql}");
+            let mut fast_rows = fast.rows;
+            let mut slow_rows = slow.rows;
+            sort_rows(&mut fast_rows);
+            sort_rows(&mut slow_rows);
+            assert_eq!(fast_rows, slow_rows, "rows for {sql}");
+        }
+
+        for sql in [
+            "SELECT DISTINCT a FROM t",
+            "SELECT a FROM t ORDER BY a",
+            "SELECT a FROM t LIMIT 1",
+            "SELECT rowid FROM t",
+        ] {
+            let statement = parser::parse_statement(sql).unwrap();
+            let Statement::Select(select) = statement else {
+                panic!("expected a select: {sql}");
+            };
+            assert!(
+                try_vector_select(&mut pager, &select).unwrap().is_none(),
+                "{sql} should fall back"
+            );
         }
     }
 }
