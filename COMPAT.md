@@ -15,33 +15,33 @@ sqllogictest test.
 | Scalar functions | done: common built-ins | tests/sql_differential.rs |
 | `CASE` expressions | done | tests/sql_differential.rs |
 | Type affinity, `CAST` | done | tests/sql_differential.rs |
-| `COLLATE` (BINARY/NOCASE/RTRIM) | partial: comparisons and ORDER BY | tests/sql_differential.rs |
+| `COLLATE` (BINARY/NOCASE/RTRIM) | partial: comparisons, `ORDER BY` and DESC/NOCASE index keys; `GROUP BY`, `DISTINCT` and compound selects still compare as BINARY | tests/sql_differential.rs, tests/keyinfo.rs |
 | `NOT NULL`, `CHECK`, `DEFAULT` | done | tests/write_path.rs |
 | `CREATE TABLE` | done | tests/write_path.rs |
 | `INSERT` (incl. `SELECT` and `DEFAULT VALUES`) | done | tests/write_path.rs |
 | `UPDATE`, `DELETE` | done | tests/write_path.rs |
-| Indexes | done: create, maintain, equality lookup | tests/write_path.rs |
-| `UNIQUE` / `PRIMARY KEY` constraints | done for rowid tables; DESC/NOCASE autoindexes refuse writes | tests/write_path.rs |
+| Indexes | done: create, maintain, equality lookup; DESC/NOCASE keys | tests/write_path.rs, tests/keyinfo.rs |
+| `UNIQUE` / `PRIMARY KEY` constraints | done for rowid tables; DESC/NOCASE autoindexes accept writes | tests/write_path.rs, tests/keyinfo.rs |
 | `AUTOINCREMENT` + `sqlite_sequence` | done | tests/autoincrement.rs |
-| Joins | done: comma, INNER, LEFT, CROSS | tests/sql_differential.rs |
+| Joins | done: comma, INNER, LEFT, CROSS, RIGHT, FULL, NATURAL, USING | tests/sql_differential.rs, tests/joins.rs |
 | Aggregates, `GROUP BY`, `HAVING` | done; aggregates support `DISTINCT` | tests/sql_differential.rs |
 | Compound selects | done: UNION, UNION ALL, INTERSECT, EXCEPT | tests/sql_differential.rs |
 | Transactions | done: BEGIN/COMMIT/ROLLBACK | tests/write_path.rs |
 | Savepoints | done: SAVEPOINT/RELEASE/ROLLBACK TO | tests/write_path.rs |
-| Subqueries | done: uncorrelated scalar, IN, EXISTS; correlated planned | tests/sql_differential.rs |
-| Views | done: CREATE/DROP VIEW, column lists | tests/sql_differential.rs |
+| Subqueries | done: uncorrelated and correlated scalar/IN/EXISTS in `SELECT`; DML subqueries are still eager (see gaps) | tests/sql_differential.rs |
+| Views | done: CREATE/DROP VIEW, column lists; `TEMP` views rejected | tests/sql_differential.rs |
 | CTEs | done: non-recursive `WITH`; `RECURSIVE` rejected | tests/sql_differential.rs |
 | Derived tables | done: `FROM (SELECT ...)` | tests/sql_differential.rs |
 | `LIKE ... ESCAPE` | done | tests/sql_differential.rs |
 | Multi-statement input | done | tests/cli.rs |
-| `PRAGMA` | done: introspection, header settings, integrity checks | tests/sql_differential.rs |
+| `PRAGMA` | done: introspection, header settings, integrity checks; `foreign_keys=ON` refused | tests/sql_differential.rs |
 | Triggers | done: row triggers, `WHEN`, `UPDATE OF`, `RAISE`, `INSTEAD OF` views, `recursive_triggers`; `TEMP` rejected | tests/triggers.rs |
 | Window functions | done: ranking, value, lag/lead, aggregate windows, frames, `FILTER`, named windows | tests/window.rs |
 | `ALTER TABLE` | done: `RENAME TO`/`COLUMN`, `ADD`/`DROP COLUMN` (rowid tables) | tests/alter.rs |
-| Bound parameters | planned | |
-| `WITHOUT ROWID` | done: read and write; DESC/non-BINARY PKs readable, CREATE rejected | tests/without_rowid.rs |
+| Bound parameters | done: `?`, `?NNN`, `:name`, `@name`, `$name` via the library API | tests/params.rs |
+| `WITHOUT ROWID` | done: read and write; DESC/non-BINARY PKs readable; CREATE rejects only repeated PK columns | tests/without_rowid.rs, tests/keyinfo.rs |
 | `VACUUM` | done: rebuild + atomic swap, `VACUUM INTO`, page-size change; auto-vacuum DBs refused | tests/vacuum.rs |
-| `JOIN` forms beyond LEFT/INNER/CROSS | planned: RIGHT/FULL/NATURAL | |
+| Conflict resolution, `UPSERT`, `RETURNING` | done for rowid tables: `OR IGNORE`/`REPLACE`/`FAIL`/`ABORT`/`ROLLBACK`, `ON CONFLICT DO NOTHING`/`DO UPDATE`, `RETURNING` on INSERT/UPDATE/DELETE; WITHOUT ROWID ignores them | tests/conflict.rs |
 
 ## File format
 
@@ -65,18 +65,24 @@ sqllogictest test.
   we never maintain the WAL-index.
 - Index lookups cover equality probes on the first index column; range
   scans and index-ordered results are not planned yet.
-- Collations apply to comparisons and ORDER BY, not yet to GROUP BY,
-  DISTINCT, compound set operations or index ordering. Indexes on
-  non-BINARY collations are refused for writes and ignored for reads.
-- Correlated subqueries are not supported; they fail (or, when names
-  shadow, can resolve differently).
+- Collations apply to comparisons, `ORDER BY` and DESC/NOCASE index keys,
+  not yet to `GROUP BY`, `DISTINCT` or compound set operations.
+- Correlated subqueries work in `SELECT`. DML subqueries are still resolved
+  eagerly: `UPDATE`/`DELETE`/`INSERT`/`RETURNING`/upsert lose result affinity
+  and collation, reject matching multi-column `IN` and cannot correlate.
+  Select aliases are not visible inside subqueries, and multi-column `IN`
+  is only rejected once a row is returned.
 - Real-to-text output can differ from SQLite in the last digit for values
   that need all 17 significant digits: we round correctly, SQLite's own
   conversion is approximate.
-- Bound parameters are not implemented yet.
-- `TEMP`/`TEMPORARY` triggers are rejected. The CLI's line buffering does
-  not track `BEGIN ... END` trigger bodies, so a multi-line trigger is best
-  sent as one SQL argument (a single-line trigger works in the REPL).
+- `TEMP` triggers and views are rejected.
+- Foreign keys are parsed and stored, but not enforced: `PRAGMA
+  foreign_keys=ON` is refused and no constraint checks or actions run.
+- Not implemented: `ATTACH`/`DETACH`, recursive CTEs, `TEMP` tables, and
+  partial or expression indexes (rejected at parse time).
+- `GENERATED` columns and `STRICT` tables are accepted, but the generated
+  value is not computed and strict type enforcement is not applied; the
+  flags are only recorded.
 - Auto-vacuum databases are not supported: pointer-map pages are not
   maintained.
 
@@ -87,3 +93,4 @@ sqllogictest test.
 | Execute SQL argument | done: multiple statements |
 | REPL, dot-commands | done: `.tables`, `.schema`, `.indexes`, `.headers`, `.mode`, `.read`, `.dump`, `.help`, `.quit` |
 | Output modes | done: list, tabs, csv, column, quote |
+| Multi-line input | partial: statement boundaries are tested; `CREATE TRIGGER ... BEGIN ... END` buffering is in `sql_complete` with no dedicated test |
