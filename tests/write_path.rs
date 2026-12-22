@@ -289,6 +289,37 @@ fn update_and_delete_are_visible_to_reference_sqlite() {
 }
 
 #[test]
+fn deleting_from_an_indexed_table_keeps_the_index_intact() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("index_delete");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "CREATE TABLE t(a INTEGER);\
+         CREATE INDEX i ON t(a);\
+         WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 2000)\
+         INSERT INTO t SELECT x FROM c;",
+    );
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "DELETE FROM t WHERE a <= 383").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "1617");
+    assert_eq!(
+        sqlite3(&db, "SELECT count(*) FROM t WHERE a = 400;").trim(),
+        "1"
+    );
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
 fn create_index_is_visible_to_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

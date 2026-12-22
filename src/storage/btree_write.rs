@@ -357,8 +357,7 @@ impl<'p> BtreeWriter<'p> {
             return Ok(true);
         }
 
-        // The leaf is empty: free it and unlink it from its parent.
-        self.pager.free_page(path.leaf)?;
+        // The leaf is empty: unlink it from its parent.
         let levels = &path.interior;
         let (parent, child_index) = *levels
             .last()
@@ -368,7 +367,27 @@ impl<'p> BtreeWriter<'p> {
             return Err(Error::InvalidDatabase("expected an interior page"));
         }
 
-        if child_index < cells.len() {
+        if self.kind == TreeKind::Index {
+            // An index separator is a real entry: move it into a sibling
+            // instead of dropping it.
+            if child_index < cells.len() {
+                let separator = cells[child_index].clone();
+                let right = if child_index + 1 < cells.len() {
+                    interior_child(&cells[child_index + 1])?
+                } else {
+                    rightmost.ok_or(Error::InvalidDatabase("missing rightmost child"))?
+                };
+                self.merge_separator_into_leaf(right, &separator, true)?;
+                cells.remove(child_index);
+            } else if !cells.is_empty() {
+                let separator = cells.pop().expect("cells is not empty");
+                let left = interior_child(&separator)?;
+                self.merge_separator_into_leaf(left, &separator, false)?;
+                rightmost = Some(left);
+            } else {
+                return Err(Error::InvalidDatabase("interior page lost all children"));
+            }
+        } else if child_index < cells.len() {
             cells.remove(child_index);
         } else if !cells.is_empty() {
             let last = cells.pop().expect("cells is not empty");
@@ -379,6 +398,7 @@ impl<'p> BtreeWriter<'p> {
 
         if !cells.is_empty() {
             self.write_cells(parent, self.kind.interior(), &cells, rightmost)?;
+            self.pager.free_page(path.leaf)?;
             return Ok(true);
         }
 
@@ -390,19 +410,17 @@ impl<'p> BtreeWriter<'p> {
             let child_page = self.pager.read_page(survivor)?;
             self.pager.write_page(parent, &child_page)?;
             self.pager.free_page(survivor)?;
+            self.pager.free_page(path.leaf)?;
             return Ok(true);
         }
 
         // Replace the parent by its surviving child in the grandparent.
-        self.pager.free_page(parent)?;
         let (grandparent, parent_index) = levels[levels.len() - 2];
         let (_, mut grandparent_cells, mut grandparent_rightmost) = self.read_cells(grandparent)?;
         if parent_index < grandparent_cells.len() {
-            let child = interior_child(&grandparent_cells[parent_index])?;
             let tail = grandparent_cells[parent_index][4..].to_vec();
             let mut replacement = survivor.to_be_bytes().to_vec();
             replacement.extend_from_slice(&tail);
-            let _ = child;
             grandparent_cells[parent_index] = replacement;
         } else {
             grandparent_rightmost = Some(survivor);
@@ -413,7 +431,37 @@ impl<'p> BtreeWriter<'p> {
             &grandparent_cells,
             grandparent_rightmost,
         )?;
+        self.pager.free_page(parent)?;
+        self.pager.free_page(path.leaf)?;
         Ok(true)
+    }
+
+    /// Moves an index interior separator entry into a sibling leaf.
+    fn merge_separator_into_leaf(
+        &mut self,
+        leaf: u32,
+        separator: &[u8],
+        at_front: bool,
+    ) -> Result<()> {
+        let (kind, mut cells, _) = self.read_cells(leaf)?;
+        if kind != self.kind.leaf() {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
+        }
+        // Index interior and leaf cells share the same payload layout, so
+        // the payload (with its overflow pointer) moves verbatim.
+        let cell = separator
+            .get(4..)
+            .ok_or(Error::InvalidDatabase("truncated interior cell"))?
+            .to_vec();
+        if at_front {
+            cells.insert(0, cell);
+        } else {
+            cells.push(cell);
+        }
+        if !self.fits(leaf, self.kind.leaf(), &cells) {
+            return Err(Error::Unsupported("index page is full while merging"));
+        }
+        self.write_cells(leaf, self.kind.leaf(), &cells, None)
     }
 
     /// Tries to make room by sharing cells with a sibling page instead of
@@ -775,6 +823,9 @@ impl<'p> BtreeWriter<'p> {
             }
         } else {
             let promoted = left.pop().expect("left is not empty");
+            if left.is_empty() {
+                return Err(Error::InvalidDatabase("split left an empty interior page"));
+            }
             let child = interior_child(&promoted)?;
             let mut separator = promoted;
             separator[0..4].copy_from_slice(&pgno.to_be_bytes());
@@ -824,6 +875,9 @@ impl<'p> BtreeWriter<'p> {
             }
         } else {
             let promoted = left.pop().expect("left is not empty");
+            if left.is_empty() {
+                return Err(Error::InvalidDatabase("split left an empty interior page"));
+            }
             let child = interior_child(&promoted)?;
             let mut separator = promoted;
             separator[0..4].copy_from_slice(&left_page.to_be_bytes());
