@@ -820,6 +820,9 @@ impl<'a> Parser<'a> {
         let mut body = Vec::new();
         loop {
             if self.eat_keyword(Keyword::End) {
+                if body.is_empty() {
+                    return self.syntax("near \"END\": syntax error");
+                }
                 break;
             }
             let statement = self.parse_one_statement()?;
