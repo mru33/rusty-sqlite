@@ -78,7 +78,9 @@ fn setup_select() -> PathBuf {
                                ('abc', 'abc', 'abc', 'abc', 'abc'),\
                                (1, 1, 1, 1, 1);\
          CREATE TABLE cmp(x INTEGER, y TEXT);\
-         INSERT INTO cmp VALUES ('1', 1);",
+         INSERT INTO cmp VALUES ('1', 1);\
+         CREATE TABLE d(x);\
+         INSERT INTO d VALUES (1), (1.0), ('1'), (NULL), (2), (2.0), (2), (NULL), ('a'), ('A'), (0), (0.0);",
     );
     db
 }
@@ -240,6 +242,37 @@ const QUERIES: &[&str] = &[
     "SELECT * FROM (SELECT a FROM t) AS s, u WHERE s.a = u.id ORDER BY 1",
     "SELECT count(*) FROM (SELECT * FROM t)",
     "SELECT * FROM (SELECT a AS x FROM t) WHERE x BETWEEN 2 AND 3 ORDER BY x",
+    "SELECT count(DISTINCT x) FROM d",
+    "SELECT sum(DISTINCT x) FROM d",
+    "SELECT total(DISTINCT x) FROM d",
+    "SELECT group_concat(DISTINCT x) FROM d",
+    "SELECT min(DISTINCT x), max(DISTINCT x) FROM d",
+    "SELECT count(DISTINCT x % 2) FROM d",
+    "SELECT count(DISTINCT x) FROM d WHERE 0",
+    "SELECT sum(DISTINCT x) FROM d WHERE 0",
+    "SELECT avg(DISTINCT x) FROM d",
+    "SELECT 'abc' LIKE 'a%' ESCAPE '!'",
+    "SELECT 'a%c' LIKE 'a!%c' ESCAPE '!'",
+    "SELECT 'a!c' LIKE 'a!!c' ESCAPE '!'",
+    "SELECT 'a_c' LIKE 'a!_c' ESCAPE '!'",
+    "SELECT 'abc' LIKE 'a_c' ESCAPE '!'",
+    "SELECT 'a1c' LIKE 'a!1c' ESCAPE '!'",
+    "SELECT 'abc' LIKE 'a!' ESCAPE '!'",
+    "SELECT '' LIKE '!' ESCAPE '!'",
+    "SELECT 'a%b' LIKE 'a%!%' ESCAPE '!'",
+    "SELECT 'ab' LIKE 'a%!' ESCAPE '!'",
+    "SELECT 'a' LIKE 'a' ESCAPE NULL",
+    "SELECT 'a1' LIKE 'a_' ESCAPE 1",
+    "SELECT '%' LIKE '%%' ESCAPE '%'",
+    "SELECT '_' LIKE '__' ESCAPE '_'",
+    "SELECT 'A' LIKE 'a' ESCAPE '!'",
+    "SELECT 'a' NOT LIKE 'b' ESCAPE '!'",
+    "SELECT 'ä!' LIKE 'ä!!' ESCAPE '!'",
+    "SELECT 'a§b' LIKE 'a!§b' ESCAPE '!'",
+    "SELECT x'61' LIKE 'a' ESCAPE '!'",
+    "SELECT 'a.b' LIKE 'a.b' ESCAPE '.'",
+    "SELECT 'a' LIKE 'a' ESCAPE '!' = '!'",
+    "SELECT 'a' LIKE 'a' ESCAPE '!' AND 0",
 ];
 
 #[test]

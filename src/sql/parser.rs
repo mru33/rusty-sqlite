@@ -593,7 +593,8 @@ impl<'a> Parser<'a> {
                 };
                 left = self.binary_right(left, op)?;
             } else if self.eat_keyword(Keyword::Like) {
-                left = self.binary_right(left, BinaryOp::Like)?;
+                let pattern = self.parse_relational()?;
+                left = self.finish_like(left, pattern)?;
             } else if self.eat_keyword(Keyword::Glob) {
                 left = self.binary_right(left, BinaryOp::Glob)?;
             } else if self.eat_keyword(Keyword::Between) {
@@ -632,8 +633,8 @@ impl<'a> Parser<'a> {
             {
                 self.advance();
                 self.advance();
-                let right = self.parse_relational()?;
-                let like = binary(left, BinaryOp::Like, right);
+                let pattern = self.parse_relational()?;
+                let like = self.finish_like(left, pattern)?;
                 left = Expr::Unary {
                     op: UnaryOp::Not,
                     expr: Box::new(like),
@@ -842,9 +843,13 @@ impl<'a> Parser<'a> {
             },
             TokenKind::Ident(name) => {
                 if self.eat_punct(Punct::LParen) {
+                    let distinct = self.eat_keyword(Keyword::Distinct);
                     let mut args = Vec::new();
                     if !self.eat_punct(Punct::RParen) {
                         if self.eat_punct(Punct::Star) {
+                            if distinct {
+                                return self.syntax("DISTINCT is not allowed with *");
+                            }
                             args.push(Expr::Column {
                                 table: None,
                                 name: "*".to_owned(),
@@ -857,7 +862,11 @@ impl<'a> Parser<'a> {
                         }
                         self.expect_punct(Punct::RParen)?;
                     }
-                    Ok(Expr::Function { name, args })
+                    Ok(Expr::Function {
+                        name,
+                        args,
+                        distinct,
+                    })
                 } else if self.eat_punct(Punct::Dot) {
                     let column = self.ident()?;
                     Ok(Expr::Column {
@@ -889,6 +898,19 @@ impl<'a> Parser<'a> {
             Statement::Select(select) => Ok(select),
             _ => self.syntax("compound subqueries are not supported"),
         }
+    }
+
+    fn finish_like(&mut self, expr: Expr, pattern: Expr) -> Result<Expr> {
+        let escape = if self.eat_keyword(Keyword::Escape) {
+            Some(Box::new(self.parse_relational()?))
+        } else {
+            None
+        };
+        Ok(Expr::Like {
+            expr: Box::new(expr),
+            pattern: Box::new(pattern),
+            escape,
+        })
     }
 
     fn finish_in(&mut self, left: Expr, not: bool) -> Result<Expr> {

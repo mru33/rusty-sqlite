@@ -78,13 +78,8 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
                 let equal = if *op == BinaryOp::Is { equal } else { !equal };
                 Value::Integer(i64::from(equal))
             }
-            BinaryOp::Like | BinaryOp::Glob => {
-                let left = eval(left, context)?;
-                let right = eval(right, context)?;
-                if *op == BinaryOp::Glob {
-                    return Err(Error::Unsupported("GLOB"));
-                }
-                like(&left, &right)
+            BinaryOp::Glob => {
+                return Err(Error::Unsupported("GLOB"));
             }
             _ => {
                 let (left_affinity, right_affinity) = if is_comparison(*op) {
@@ -153,12 +148,25 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
             };
             if *not { logical_not(&result) } else { result }
         }
-        Expr::Function { name, args } => {
+        Expr::Function { name, args, .. } => {
             let values = args
                 .iter()
                 .map(|arg| eval(arg, context))
                 .collect::<Result<Vec<_>>>()?;
             scalar_function(name, &values)?
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            let value = eval(expr, context)?;
+            let pattern = eval(pattern, context)?;
+            let escape = match escape {
+                Some(escape) => Some(eval(escape, context)?),
+                None => None,
+            };
+            like(&value, &pattern, escape.as_ref())?
         }
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
             return Err(Error::Unsupported("correlated subqueries"));
@@ -325,12 +333,9 @@ fn apply_binary(op: BinaryOp, left: &Value, right: &Value, collation: Collation)
         BinaryOp::GtEq => comparison(left, right, collation, |ordering| {
             ordering != Ordering::Less
         }),
-        BinaryOp::Is
-        | BinaryOp::IsNot
-        | BinaryOp::And
-        | BinaryOp::Or
-        | BinaryOp::Like
-        | BinaryOp::Glob => Value::Null,
+        BinaryOp::Is | BinaryOp::IsNot | BinaryOp::And | BinaryOp::Or | BinaryOp::Glob => {
+            Value::Null
+        }
     }
 }
 
@@ -521,30 +526,59 @@ fn to_text(value: &Value) -> Option<String> {
     }
 }
 
-fn like(value: &Value, pattern: &Value) -> Value {
+fn like(value: &Value, pattern: &Value, escape: Option<&Value>) -> Result<Value> {
+    let escape = match escape {
+        None => None,
+        Some(escape) => {
+            if escape.is_null() {
+                return Ok(Value::Null);
+            }
+            let text = escape.to_cli_string();
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(character), None) => Some(character),
+                _ => {
+                    return Err(Error::Message(
+                        "ESCAPE expression must be a single character".to_owned(),
+                    ));
+                }
+            }
+        }
+    };
     let (Some(text), Some(pattern)) = (to_text(value), to_text(pattern)) else {
-        return Value::Null;
+        return Ok(Value::Null);
     };
     let text: Vec<char> = text.chars().collect();
     let pattern: Vec<char> = pattern.chars().collect();
-    Value::Integer(i64::from(like_match(&pattern, &text)))
+    Ok(Value::Integer(i64::from(like_match(
+        &pattern, &text, escape,
+    ))))
 }
 
-fn like_match(pattern: &[char], text: &[char]) -> bool {
+fn like_match(pattern: &[char], text: &[char], escape: Option<char>) -> bool {
     match pattern.split_first() {
         None => text.is_empty(),
+        Some((character, rest)) if Some(*character) == escape => match rest.split_first() {
+            // A trailing escape character never matches.
+            None => false,
+            Some((escaped, rest)) => {
+                text.first()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(escaped))
+                    && like_match(rest, &text[1..], escape)
+            }
+        },
         Some(('%', rest)) => {
             let mut rest = rest;
             while rest.first() == Some(&'%') {
                 rest = &rest[1..];
             }
-            (0..=text.len()).any(|skip| like_match(rest, &text[skip..]))
+            (0..=text.len()).any(|skip| like_match(rest, &text[skip..], escape))
         }
-        Some(('_', rest)) => !text.is_empty() && like_match(rest, &text[1..]),
+        Some(('_', rest)) => !text.is_empty() && like_match(rest, &text[1..], escape),
         Some((expected, rest)) => {
             text.first()
                 .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-                && like_match(rest, &text[1..])
+                && like_match(rest, &text[1..], escape)
         }
     }
 }

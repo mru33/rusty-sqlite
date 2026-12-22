@@ -464,12 +464,29 @@ fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
                 .collect::<Result<_>>()?,
             not: *not,
         },
-        Expr::Function { name, args } => Expr::Function {
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } => Expr::Function {
             name: name.clone(),
             args: args
                 .iter()
                 .map(|arg| resolve_subqueries(arg, pager))
                 .collect::<Result<_>>()?,
+            distinct: *distinct,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => Expr::Like {
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+            pattern: Box::new(resolve_subqueries(pattern, pager)?),
+            escape: escape
+                .as_ref()
+                .map(|escape| resolve_subqueries(escape, pager).map(Box::new))
+                .transpose()?,
         },
         Expr::Parenthesized(expr) => {
             Expr::Parenthesized(Box::new(resolve_subqueries(expr, pager)?))
@@ -509,6 +526,7 @@ fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
 }
 
 /// Replaces references to select-list aliases with their expressions.
+#[allow(clippy::too_many_lines)]
 fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
     Ok(match expr {
         Expr::Column { table: None, name } => {
@@ -554,12 +572,29 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
                 .collect::<Result<_>>()?,
             not: *not,
         },
-        Expr::Function { name, args } => Expr::Function {
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } => Expr::Function {
             name: name.clone(),
             args: args
                 .iter()
                 .map(|arg| resolve_aliases(arg, select))
                 .collect::<Result<_>>()?,
+            distinct: *distinct,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => Expr::Like {
+            expr: Box::new(resolve_aliases(expr, select)?),
+            pattern: Box::new(resolve_aliases(pattern, select)?),
+            escape: escape
+                .as_ref()
+                .map(|escape| resolve_aliases(escape, select).map(Box::new))
+                .transpose()?,
         },
         Expr::Parenthesized(expr) => Expr::Parenthesized(Box::new(resolve_aliases(expr, select)?)),
         Expr::Cast { expr, type_name } => Expr::Cast {
@@ -1145,6 +1180,17 @@ fn only_references(expr: &Expr, table: &str) -> bool {
             only_references(expr, table) && list.iter().all(|item| only_references(item, table))
         }
         Expr::Function { args, .. } => args.iter().all(|arg| only_references(arg, table)),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            only_references(expr, table)
+                && only_references(pattern, table)
+                && escape
+                    .as_deref()
+                    .is_none_or(|escape| only_references(escape, table))
+        }
         Expr::Column { table: None, .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. }
@@ -1656,8 +1702,17 @@ fn is_aggregate_query(select: &Select, order_terms: &[(Expr, bool)]) -> bool {
 
 fn contains_aggregate(expr: &Expr) -> bool {
     match expr {
-        Expr::Function { name, args } => {
+        Expr::Function { name, args, .. } => {
             eval::is_aggregate(name, args.len()) || args.iter().any(contains_aggregate)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            contains_aggregate(expr)
+                || contains_aggregate(pattern)
+                || escape.as_deref().is_some_and(contains_aggregate)
         }
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
@@ -1784,6 +1839,7 @@ fn eval_group(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Value
 }
 
 /// Replaces aggregate calls with their computed values.
+#[allow(clippy::too_many_lines)]
 fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Expr> {
     Ok(match expr {
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
@@ -1791,15 +1847,36 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
             table: table.clone(),
             name: name.clone(),
         },
-        Expr::Function { name, args } if eval::is_aggregate(name, args.len()) => {
-            Expr::Literal(value_to_literal(aggregate(name, args, rows, source)?))
-        }
-        Expr::Function { name, args } => Expr::Function {
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } if eval::is_aggregate(name, args.len()) => Expr::Literal(value_to_literal(aggregate(
+            name, args, *distinct, rows, source,
+        )?)),
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } => Expr::Function {
             name: name.clone(),
             args: args
                 .iter()
                 .map(|arg| substitute_aggregates(arg, rows, source))
                 .collect::<Result<_>>()?,
+            distinct: *distinct,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => Expr::Like {
+            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+            pattern: Box::new(substitute_aggregates(pattern, rows, source)?),
+            escape: escape
+                .as_ref()
+                .map(|escape| substitute_aggregates(escape, rows, source).map(Box::new))
+                .transpose()?,
         },
         Expr::Unary { op, expr } => Expr::Unary {
             op: *op,
@@ -1891,7 +1968,13 @@ fn value_to_literal(value: Value) -> Literal {
 }
 
 #[allow(clippy::too_many_lines)]
-fn aggregate(name: &str, args: &[Expr], rows: &[&SourceRow], source: &Source) -> Result<Value> {
+fn aggregate(
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+    rows: &[&SourceRow],
+    source: &Source,
+) -> Result<Value> {
     let lower = name.to_ascii_lowercase();
 
     if lower == "count"
@@ -1899,6 +1982,11 @@ fn aggregate(name: &str, args: &[Expr], rows: &[&SourceRow], source: &Source) ->
         && matches!(&args[0], Expr::Column { table: None, name } if name == "*")
     {
         return Ok(Value::Integer(rows.len() as i64));
+    }
+    if distinct && args.len() != 1 {
+        return Err(Error::Message(
+            "DISTINCT aggregates must have exactly one argument".to_owned(),
+        ));
     }
     if args.len() != 1 && !(lower == "group_concat" && args.len() == 2) {
         return Err(Error::Function(name.to_owned()));
@@ -1911,45 +1999,69 @@ fn aggregate(name: &str, args: &[Expr], rows: &[&SourceRow], source: &Source) ->
         values.push(eval::eval(&args[0], &context)?);
     }
 
+    if distinct {
+        let mut unique: Vec<Value> = Vec::with_capacity(values.len());
+        for value in values {
+            if !unique
+                .iter()
+                .any(|seen| seen.sort_cmp(&value) == Ordering::Equal)
+            {
+                unique.push(value);
+            }
+        }
+        values = unique;
+    }
+
     Ok(match lower.as_str() {
         "count" => Value::Integer(values.iter().filter(|value| !value.is_null()).count() as i64),
         "sum" | "total" => {
-            let mut sum: Option<Value> = None;
+            let mut integer_sum: i64 = 0;
+            let mut real_sum: f64 = 0.0;
+            let mut is_real = false;
+            let mut overflow = false;
+            let mut any = false;
             for value in &values {
-                let Some(number) = eval::numeric(value) else {
+                if value.is_null() {
                     continue;
-                };
-                sum = Some(match (sum, number) {
-                    (None, eval::Num::Int(value)) => Value::Integer(value),
-                    (None, eval::Num::Real(value)) => Value::Real(value),
-                    (Some(Value::Integer(acc)), eval::Num::Int(value)) => acc
-                        .checked_add(value)
-                        .map_or(Value::Real(acc as f64 + value as f64), Value::Integer),
-                    (Some(Value::Integer(acc)), eval::Num::Real(value)) => {
-                        Value::Real(acc as f64 + value)
+                }
+                any = true;
+                match value.apply_affinity(Affinity::Numeric) {
+                    Value::Integer(integer) => {
+                        if let Some(result) = integer_sum.checked_add(integer) {
+                            integer_sum = result;
+                        } else {
+                            overflow = true;
+                            integer_sum = integer_sum.wrapping_add(integer);
+                        }
+                        real_sum += integer as f64;
                     }
-                    (Some(Value::Real(acc)), number) => Value::Real(acc + number.to_f64()),
-                    (Some(other), _) => other,
-                });
+                    other => {
+                        is_real = true;
+                        real_sum += eval::numeric(&other).map_or(0.0, |number| number.to_f64());
+                    }
+                }
             }
             if lower == "total" {
-                match sum {
-                    Some(Value::Integer(value)) => Value::Real(value as f64),
-                    Some(Value::Real(value)) => Value::Real(value),
-                    _ => Value::Real(0.0),
-                }
+                Value::Real(real_sum)
+            } else if !any {
+                Value::Null
+            } else if overflow {
+                return Err(Error::Message("integer overflow".to_owned()));
+            } else if is_real {
+                Value::Real(real_sum)
             } else {
-                sum.unwrap_or(Value::Null)
+                Value::Integer(integer_sum)
             }
         }
         "avg" => {
             let mut sum = 0.0;
             let mut count = 0u32;
             for value in &values {
-                if let Some(number) = eval::numeric(value) {
-                    sum += number.to_f64();
-                    count += 1;
+                if value.is_null() {
+                    continue;
                 }
+                sum += eval::numeric(value).map_or(0.0, |number| number.to_f64());
+                count += 1;
             }
             if count == 0 {
                 Value::Null

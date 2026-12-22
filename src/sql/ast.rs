@@ -63,8 +63,6 @@ pub enum BinaryOp {
     And,
     /// `OR`
     Or,
-    /// `LIKE`
-    Like,
     /// `GLOB`
     Glob,
 }
@@ -123,6 +121,17 @@ pub enum Expr {
         name: String,
         /// Arguments.
         args: Vec<Expr>,
+        /// Whether the aggregate was written with DISTINCT.
+        distinct: bool,
+    },
+    /// `expr LIKE pattern [ESCAPE escape]`.
+    Like {
+        /// The text to match.
+        expr: Box<Expr>,
+        /// The pattern.
+        pattern: Box<Expr>,
+        /// Optional escape character expression.
+        escape: Option<Box<Expr>>,
     },
     /// A scalar subquery: `(SELECT ...)`.
     Subquery(Box<Select>),
@@ -204,13 +213,32 @@ impl fmt::Display for Expr {
                     .join(", ");
                 write!(f, "{expr} {}IN ({list})", if *not { "NOT " } else { "" })
             }
-            Self::Function { name, args } => {
+            Self::Function {
+                name,
+                args,
+                distinct,
+            } => {
                 let args = args
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
-                write!(f, "{name}({args})")
+                write!(
+                    f,
+                    "{name}({}{args})",
+                    if *distinct { "DISTINCT " } else { "" }
+                )
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+            } => {
+                write!(f, "{expr} LIKE {pattern}")?;
+                if let Some(escape) = escape {
+                    write!(f, " ESCAPE {escape}")?;
+                }
+                Ok(())
             }
             Self::Subquery(_) => write!(f, "(SELECT ...)"),
             Self::Exists { not, .. } => {
@@ -284,7 +312,6 @@ impl fmt::Display for BinaryOp {
             Self::IsNot => "IS NOT",
             Self::And => "AND",
             Self::Or => "OR",
-            Self::Like => "LIKE",
             Self::Glob => "GLOB",
         };
         f.write_str(text)
