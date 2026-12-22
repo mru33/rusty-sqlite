@@ -37,7 +37,7 @@ sqllogictest test.
 | `PRAGMA` | done: introspection, header settings, integrity checks | tests/sql_differential.rs |
 | Triggers | done: row triggers, `WHEN`, `UPDATE OF`, `RAISE`, `INSTEAD OF` views, `recursive_triggers`; `TEMP` rejected | tests/triggers.rs |
 | Window functions | done: ranking, value, lag/lead, aggregate windows, frames, `FILTER`, named windows | tests/window.rs |
-| `ALTER TABLE` | planned | |
+| `ALTER TABLE` | done: `RENAME TO`/`COLUMN`, `ADD`/`DROP COLUMN` (rowid tables) | tests/alter.rs |
 | Bound parameters | planned | |
 | `WITHOUT ROWID` | done: read and write; DESC/non-BINARY PKs readable, CREATE rejected | tests/without_rowid.rs |
 | `VACUUM` | done: rebuild + atomic swap, `VACUUM INTO`, page-size change; auto-vacuum DBs refused | tests/vacuum.rs |
@@ -73,8 +73,7 @@ sqllogictest test.
 - Real-to-text output can differ from SQLite in the last digit for values
   that need all 17 significant digits: we round correctly, SQLite's own
   conversion is approximate.
-- `WITHOUT ROWID` tables, window functions, `ALTER TABLE` and bound
-  parameters are not implemented yet.
+- Bound parameters are not implemented yet.
 - `TEMP`/`TEMPORARY` triggers are rejected. The CLI's line buffering does
   not track `BEGIN ... END` trigger bodies, so a multi-line trigger is best
   sent as one SQL argument (a single-line trigger works in the REPL).
