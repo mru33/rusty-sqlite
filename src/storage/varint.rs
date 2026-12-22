@@ -34,35 +34,50 @@ pub fn read(buf: &[u8]) -> Result<(u64, usize)> {
     unreachable!("the loop always returns at index 8")
 }
 
-/// Encodes a value as a varint.
-pub fn encode(mut value: u64) -> Vec<u8> {
+/// Number of bytes `value` occupies when encoded as a varint.
+pub(crate) fn encoded_len(value: u64) -> usize {
     if value <= 0x7f {
-        return vec![value as u8];
+        1
+    } else if value > 0x00ff_ffff_ffff_ffff {
+        9
+    } else {
+        // Bits needed, rounded up to whole 7-bit groups.
+        let bits = 64 - value.leading_zeros() as usize;
+        bits.div_ceil(7)
+    }
+}
+
+/// Encodes a value as a varint, appending to `out`.
+pub fn encode_into(mut value: u64, out: &mut Vec<u8>) {
+    if value <= 0x7f {
+        out.push(value as u8);
+        return;
     }
     // Values needing more than 56 bits use the full 8 bits of the 9th byte.
     if value > 0x00ff_ffff_ffff_ffff {
         let low = (value & 0xff) as u8;
         value >>= 8;
-        let mut out = Vec::with_capacity(9);
         for shift in (0..8).rev() {
             out.push((((value >> (shift * 7)) & 0x7f) as u8) | 0x80);
         }
         out.push(low);
-        return out;
+        return;
     }
-    let mut groups = Vec::new();
-    while value > 0 {
-        groups.push((value & 0x7f) as u8);
-        value >>= 7;
-    }
-    groups.reverse();
-    let last = groups.len() - 1;
-    for (index, byte) in groups.iter_mut().enumerate() {
-        if index != last {
-            *byte |= 0x80;
+    // Most significant group first; every group but the last continues.
+    for index in (0..encoded_len(value)).rev() {
+        let mut byte = ((value >> (index * 7)) & 0x7f) as u8;
+        if index != 0 {
+            byte |= 0x80;
         }
+        out.push(byte);
     }
-    groups
+}
+
+/// Encodes a value as a varint.
+pub fn encode(value: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(encoded_len(value));
+    encode_into(value, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -100,5 +115,37 @@ mod tests {
             let encoded = encode(value);
             assert_eq!(read(&encoded).unwrap(), (value, encoded.len()), "{value}");
         }
+    }
+
+    #[test]
+    fn encode_into_matches_encode_and_round_trips() {
+        let values = [
+            0,
+            1,
+            127,
+            128,
+            255,
+            16_383,
+            16_384,
+            1 << 32,
+            (1 << 56) - 1,
+            1 << 56,
+            u64::MAX,
+        ];
+        for value in values {
+            let mut out = Vec::new();
+            encode_into(value, &mut out);
+            assert_eq!(out, encode(value), "{value}");
+            assert_eq!(out.len(), encoded_len(value), "{value}");
+            assert_eq!(read(&out).unwrap(), (value, out.len()), "{value}");
+        }
+    }
+
+    #[test]
+    fn encode_into_appends_to_existing_bytes() {
+        let mut out = b"prefix".to_vec();
+        encode_into(300, &mut out);
+        assert_eq!(&out[..6], b"prefix");
+        assert_eq!(read(&out[6..]).unwrap(), (300, 2));
     }
 }

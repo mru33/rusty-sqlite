@@ -78,15 +78,16 @@ impl PageHeader {
     }
 }
 
-/// Child page numbers of an interior page, left to right.
-fn interior_children(page: &[u8], header: PageHeader) -> Result<Vec<u32>> {
-    let mut children = Vec::with_capacity(header.n_cells + 1);
-    for index in 0..header.n_cells {
-        let cell = header.cell_pointer(page, index)?;
-        children.push(read_be_u32(page, cell)?);
+/// Child page number at `index` (0 through `n_cells`) of an interior page.
+fn child_at(page: &[u8], header: PageHeader, index: usize) -> Result<u32> {
+    match index.cmp(&header.n_cells) {
+        Ordering::Less => {
+            let cell = header.cell_pointer(page, index)?;
+            read_be_u32(page, cell)
+        }
+        Ordering::Equal => read_be_u32(page, header.header_offset + 8),
+        Ordering::Greater => Err(Error::InvalidDatabase("child index out of range")),
     }
-    children.push(read_be_u32(page, header.header_offset + 8)?);
-    Ok(children)
 }
 
 /// Number of payload bytes stored directly in the cell (the rest spills
@@ -146,15 +147,17 @@ pub(crate) fn assemble_overflow(
             ));
         }
     }
-    let mut payload = local.to_vec();
-    let mut visited = HashSet::new();
+    let mut payload = Vec::with_capacity(payload_len);
+    payload.extend_from_slice(local);
+    // Only allocate the cycle-detection set when there is overflow to walk.
+    let mut visited: Option<HashSet<u32>> = None;
     while payload.len() < payload_len {
         if next == 0 {
             return Err(Error::InvalidDatabase(
                 "overflow chain shorter than payload",
             ));
         }
-        if !visited.insert(next) {
+        if !visited.get_or_insert_with(HashSet::new).insert(next) {
             return Err(Error::InvalidDatabase("overflow chain contains a cycle"));
         }
         let page = pager.read_page(next)?;
@@ -260,7 +263,6 @@ enum Frame {
     Interior {
         page: Vec<u8>,
         header: PageHeader,
-        children: Vec<u32>,
         next: usize,
     },
     Leaf {
@@ -320,40 +322,39 @@ impl<'p> Cursor<'p> {
             if self.kind == CursorKind::Index {
                 // Index interior pages hold real entries between their
                 // children, so walk them as child0, cell0, child1, ...
-                let step = if let Some(Frame::Interior {
-                    page,
-                    header,
-                    children,
-                    next,
-                }) = self.stack.last_mut()
-                {
-                    if *next % 2 == 0 {
-                        let child_index = *next / 2;
-                        if child_index < children.len() {
-                            let child = children[child_index];
-                            *next += 1;
-                            Step::Descend(child)
-                        } else {
-                            Step::Pop
-                        }
-                    } else {
-                        let cell_index = *next / 2;
-                        if cell_index < header.n_cells {
-                            match header.cell_pointer(page, cell_index) {
-                                Ok(pointer) => {
-                                    let cell = page[pointer..].to_vec();
-                                    *next += 1;
-                                    Step::Emit(cell)
+                let step =
+                    if let Some(Frame::Interior { page, header, next }) = self.stack.last_mut() {
+                        if *next % 2 == 0 {
+                            let child_index = *next / 2;
+                            if child_index <= header.n_cells {
+                                match child_at(page, *header, child_index) {
+                                    Ok(child) => {
+                                        *next += 1;
+                                        Step::Descend(child)
+                                    }
+                                    Err(err) => return Some(Err(err)),
                                 }
-                                Err(err) => return Some(Err(err)),
+                            } else {
+                                Step::Pop
                             }
                         } else {
-                            Step::Pop
+                            let cell_index = *next / 2;
+                            if cell_index < header.n_cells {
+                                match header.cell_pointer(page, cell_index) {
+                                    Ok(pointer) => {
+                                        let cell = page[pointer..].to_vec();
+                                        *next += 1;
+                                        Step::Emit(cell)
+                                    }
+                                    Err(err) => return Some(Err(err)),
+                                }
+                            } else {
+                                Step::Pop
+                            }
                         }
-                    }
-                } else {
-                    Step::None
-                };
+                    } else {
+                        Step::None
+                    };
                 match step {
                     Step::Descend(child) => {
                         if let Err(err) = self.descend(child) {
@@ -377,9 +378,12 @@ impl<'p> Cursor<'p> {
             }
 
             match self.stack.last_mut()? {
-                Frame::Interior { children, next, .. } => {
-                    if *next < children.len() {
-                        let child = children[*next];
+                Frame::Interior { page, header, next } => {
+                    if *next <= header.n_cells {
+                        let child = match child_at(page, *header, *next) {
+                            Ok(child) => child,
+                            Err(err) => return Some(Err(err)),
+                        };
                         *next += 1;
                         if let Err(err) = self.descend(child) {
                             return Some(Err(err));
@@ -422,11 +426,9 @@ impl<'p> Cursor<'p> {
                 cell: 0,
             });
         } else if header.kind == self.kind.interior() {
-            let children = interior_children(&page, header)?;
             self.stack.push(Frame::Interior {
                 page,
                 header,
-                children,
                 next: 0,
             });
         } else {
@@ -462,7 +464,6 @@ impl<'p> Cursor<'p> {
                 return Err(Error::InvalidDatabase("mismatched b-tree page kind"));
             }
 
-            let rightmost = read_be_u32(&page, header.header_offset + 8)?;
             let chosen = find_cell(
                 &mut *self.pager,
                 usable,
@@ -473,23 +474,13 @@ impl<'p> Cursor<'p> {
                 true,
                 key_info,
             )?;
-            let child = if chosen < header.n_cells {
-                read_be_u32(&page, header.cell_pointer(&page, chosen)?)?
-            } else {
-                rightmost
-            };
-            let children = interior_children(&page, header)?;
+            let child = child_at(&page, header, chosen)?;
             let next = if self.kind == CursorKind::Index {
                 chosen * 2 + 1
             } else {
                 chosen + 1
             };
-            self.stack.push(Frame::Interior {
-                page,
-                header,
-                children,
-                next,
-            });
+            self.stack.push(Frame::Interior { page, header, next });
             pgno = child;
         }
     }

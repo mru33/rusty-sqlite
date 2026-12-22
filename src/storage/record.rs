@@ -616,29 +616,35 @@ fn assign_targets<'a>(
 
 /// Encodes values into a record payload.
 pub fn encode(values: &[Value]) -> Vec<u8> {
-    let mut serial_types = Vec::with_capacity(values.len());
-    let mut body = Vec::new();
+    // Size the header and body first so the output is allocated once. The
+    // serial type of a value is cheap to recompute when writing, so no
+    // intermediate vectors are needed.
+    let mut serial_bytes = 0usize;
+    let mut body_len = 0usize;
     for value in values {
-        serial_types.push(serial_type(value));
-        encode_body(value, &mut body);
+        let serial_type = serial_type(value);
+        serial_bytes += varint::encoded_len(serial_type);
+        body_len += serial_size(serial_type);
     }
 
     // The header size includes its own varint, so solve for it.
-    let serial_bytes: usize = serial_types.iter().map(|s| varint::encode(*s).len()).sum();
     let mut header_size = serial_bytes + 1;
     loop {
-        let size_len = varint::encode(header_size as u64).len();
+        let size_len = varint::encoded_len(header_size as u64);
         if serial_bytes + size_len == header_size {
             break;
         }
         header_size = serial_bytes + size_len;
     }
 
-    let mut out = varint::encode(header_size as u64);
-    for serial_type in serial_types {
-        out.extend(varint::encode(serial_type));
+    let mut out = Vec::with_capacity(header_size + body_len);
+    varint::encode_into(header_size as u64, &mut out);
+    for value in values {
+        varint::encode_into(serial_type(value), &mut out);
     }
-    out.extend(body);
+    for value in values {
+        encode_body(value, &mut out);
+    }
     out
 }
 
