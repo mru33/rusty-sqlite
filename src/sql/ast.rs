@@ -578,8 +578,23 @@ pub enum JoinKind {
     Inner,
     /// `LEFT [OUTER] JOIN`.
     Left,
+    /// `RIGHT [OUTER] JOIN`.
+    Right,
+    /// `FULL [OUTER] JOIN`.
+    Full,
     /// `CROSS JOIN`.
     Cross,
+}
+
+/// How the rows of a join are matched.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JoinConstraint {
+    /// No `ON` or `USING` clause.
+    None,
+    /// `ON <expr>`.
+    On(Expr),
+    /// `USING (col, ...)`, in the order written.
+    Using(Vec<String>),
 }
 
 /// What a FROM item reads from.
@@ -600,7 +615,12 @@ pub struct TableRef {
     pub alias: Option<String>,
     /// How the table is joined to the previous ones.
     pub join: JoinKind,
-    /// Optional `ON` condition.
+    /// Whether this is a `NATURAL` join.
+    pub natural: bool,
+    /// How the rows are matched: `ON`, `USING` or nothing.
+    pub constraint: JoinConstraint,
+    /// The `ON` expression, mirrored for code that rewrites it in place.
+    /// Kept in sync with [`JoinConstraint::On`] by the parser.
     pub on: Option<Expr>,
     /// Column names given by a view or CTE definition.
     pub column_aliases: Vec<String>,
@@ -613,6 +633,15 @@ impl TableRef {
         match &self.source {
             TableSource::Table(name) => Some(name),
             TableSource::Subquery(_) => None,
+        }
+    }
+
+    /// The `ON` expression, if this join has one.
+    #[must_use]
+    pub fn join_on(&self) -> Option<&Expr> {
+        match &self.constraint {
+            JoinConstraint::On(expr) => Some(expr),
+            JoinConstraint::None | JoinConstraint::Using(_) => None,
         }
     }
 

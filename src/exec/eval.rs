@@ -26,6 +26,10 @@ pub struct TableRow<'a> {
     pub affinities: &'a [Affinity],
     /// Rowid of the row in this table (`None` for derived tables).
     pub rowid: Option<i64>,
+    /// Columns hidden from unqualified lookup by `USING`/`NATURAL`.
+    pub hidden: &'a [bool],
+    /// Merged values for join columns, parallel to `columns`.
+    pub merged: Vec<Option<Value>>,
 }
 
 /// The row (or joined rows) an expression is evaluated against.
@@ -261,14 +265,14 @@ fn resolve_column(table: Option<&str>, name: &str, context: &RowContext<'_>) -> 
             .iter()
             .find(|source| source.name.eq_ignore_ascii_case(qualifier))
             .ok_or_else(|| Error::NoSuchColumn(format!("{qualifier}.{name}")))?;
-        return column_from(source, name)
+        return raw_column_from(source, name)
             .or_else(|| rowid_from(source, name))
             .ok_or_else(|| Error::NoSuchColumn(format!("{qualifier}.{name}")));
     }
 
     let mut found = None;
     for source in context.tables {
-        if let Some(value) = column_from(source, name) {
+        if let Some(value) = visible_column_from(source, name) {
             if found.is_some() {
                 return Err(Error::AmbiguousColumn(name.to_owned()));
             }
@@ -291,8 +295,19 @@ fn resolve_column(table: Option<&str>, name: &str, context: &RowContext<'_>) -> 
     Err(Error::NoSuchColumn(name.to_owned()))
 }
 
-fn column_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
+/// A column looked up by its qualified name: hidden columns still resolve.
+fn raw_column_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
     column_index(source, name).map(|index| source.values.get(index).cloned().unwrap_or(Value::Null))
+}
+
+/// A column looked up without a qualifier: hidden columns are skipped and
+/// merged join columns use their merged value.
+fn visible_column_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
+    let index = visible_column_index(source, name)?;
+    Some(match source.merged.get(index).and_then(Option::as_ref) {
+        Some(value) => value.clone(),
+        None => source.values.get(index).cloned().unwrap_or(Value::Null),
+    })
 }
 
 fn column_index(source: &TableRow<'_>, name: &str) -> Option<usize> {
@@ -300,6 +315,16 @@ fn column_index(source: &TableRow<'_>, name: &str) -> Option<usize> {
         .columns
         .iter()
         .position(|column| column.eq_ignore_ascii_case(name))
+}
+
+fn visible_column_index(source: &TableRow<'_>, name: &str) -> Option<usize> {
+    source
+        .columns
+        .iter()
+        .enumerate()
+        .position(|(index, column)| {
+            !source.hidden.get(index).copied().unwrap_or(false) && column.eq_ignore_ascii_case(name)
+        })
 }
 
 fn column_collation_of(source: &TableRow<'_>, name: &str) -> Option<Collation> {
@@ -400,7 +425,12 @@ fn declared_collation(expr: &Expr, context: &RowContext<'_>) -> Option<Collation
     context
         .tables
         .iter()
-        .find_map(|source| column_collation_of(source, name))
+        .find_map(|source| visible_column_collation_of(source, name))
+}
+
+fn visible_column_collation_of(source: &TableRow<'_>, name: &str) -> Option<Collation> {
+    let index = visible_column_index(source, name)?;
+    source.collations.get(index).copied()
 }
 
 /// Collation for a binary comparison: explicit left, explicit right,
@@ -439,10 +469,10 @@ fn expression_affinity(expr: &Expr, context: &RowContext<'_>) -> Option<Affinity
                     .find(|source| source.name.eq_ignore_ascii_case(qualifier))
                     .and_then(|source| column_affinity_of(source, name))
             } else {
-                context
-                    .tables
-                    .iter()
-                    .find_map(|source| column_affinity_of(source, name))
+                context.tables.iter().find_map(|source| {
+                    let index = visible_column_index(source, name)?;
+                    source.affinities.get(index).copied()
+                })
             }
         }
         Expr::Parenthesized(inner) => expression_affinity(inner, context),

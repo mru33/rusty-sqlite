@@ -957,6 +957,14 @@ impl Pager {
             })
             .collect::<Result<_>>()?;
 
+        // SQLite may have created a shared-memory index since we opened;
+        // appending frames behind its back would corrupt its state.
+        if std::fs::metadata(wal::shm_path(&path)).is_ok() {
+            return Err(Error::Unsupported(
+                "writing to a WAL database with a shared-memory index",
+            ));
+        }
+
         let appended = self
             .wal
             .as_mut()
@@ -995,6 +1003,9 @@ impl Pager {
     pub fn checkpoint(&mut self) -> Result<()> {
         if !self.writable {
             return Err(Error::Unsupported("checkpointing a read-only database"));
+        }
+        if self.in_transaction || !self.savepoints.is_empty() {
+            return Err(Error::Unsupported("checkpointing with an open transaction"));
         }
         let Some(wal) = &self.wal else {
             return Ok(());
@@ -1048,9 +1059,20 @@ impl Pager {
                 .as_mut()
                 .ok_or(Error::Unsupported("write-ahead log unavailable"))?
                 .reset_after_checkpoint();
-            let wal_file = OpenOptions::new().write(true).open(wal::wal_path(&path))?;
-            wal_file.set_len(0)?;
-            wal_file.sync_all()?;
+            // The in-memory generation has already advanced. If the file
+            // cannot follow (truncate or sync fails), memory and file would
+            // disagree: poison the pager instead of continuing silently.
+            let truncated = OpenOptions::new()
+                .write(true)
+                .open(wal::wal_path(&path))
+                .and_then(|wal_file| {
+                    wal_file.set_len(0)?;
+                    wal_file.sync_all()
+                });
+            if let Err(err) = truncated {
+                self.poisoned = true;
+                return Err(err.into());
+            }
         }
         Ok(())
     }

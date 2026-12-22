@@ -9,6 +9,7 @@ use std::{
 };
 
 use rusty_sqlite::{
+    error::Error,
     exec::executor,
     storage::{pager::Pager, schema, table},
 };
@@ -93,6 +94,34 @@ fn all_values(database: &Path) -> String {
     )
     .trim()
     .to_owned()
+}
+
+/// Creates a WAL-mode database with `t` holding 1, 2 and 3, then copies both
+/// the database and its WAL to `dir`, returning the copy's path.
+fn oracle_wal_copy(dir: &Path, name: &str) -> PathBuf {
+    let database = dir.join(format!("{name}.db"));
+    let copy = dir.join(format!("{name}-copy.db"));
+    let _ = fs::remove_file(&database);
+    let _ = fs::remove_file(&copy);
+    let _ = fs::remove_file(wal_path(&copy));
+    let _ = fs::remove_file(shm_path(&copy));
+
+    let script = format!(
+        "PRAGMA journal_mode=wal;\n\
+         CREATE TABLE t(x);\n\
+         INSERT INTO t VALUES (1),(2),(3);\n\
+         .shell cp {database} {copy}\n\
+         .shell cp {database}-wal {copy}-wal\n",
+        database = database.display(),
+        copy = copy.display(),
+    );
+    sqlite3_stdin(&database, &script);
+    copy
+}
+
+fn checkpoint_sequence(database: &Path) -> u32 {
+    let image = fs::read(wal_path(database)).unwrap();
+    u32::from_be_bytes(image[12..16].try_into().unwrap())
 }
 
 #[test]
@@ -295,6 +324,110 @@ fn recovers_a_wal_with_uncommitted_frames() {
     // The rolled-back row 4 must not reappear, and the new row must commit.
     assert_eq!(sqlite3(&copy, "PRAGMA integrity_check;").trim(), "ok");
     assert_eq!(all_values(&copy), "1,2,3,5");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_is_refused_while_a_transaction_is_open() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("checkpoint-begin");
+    let copy = oracle_wal_copy(&dir, "begin");
+
+    let mut pager = Pager::open_rw(&copy).unwrap();
+    executor::execute(&mut pager, "BEGIN").unwrap();
+    let refused = pager.checkpoint();
+    assert!(
+        matches!(refused, Err(Error::Unsupported(_))),
+        "checkpoint must be refused inside a transaction, got {refused:?}"
+    );
+    executor::execute(&mut pager, "ROLLBACK").unwrap();
+    drop(pager);
+
+    assert_eq!(sqlite3(&copy, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(all_values(&copy), "1,2,3");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_is_refused_while_a_savepoint_is_open() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("checkpoint-savepoint");
+    let copy = oracle_wal_copy(&dir, "savepoint");
+
+    let mut pager = Pager::open_rw(&copy).unwrap();
+    executor::execute(&mut pager, "SAVEPOINT s").unwrap();
+    let refused = pager.checkpoint();
+    assert!(
+        matches!(refused, Err(Error::Unsupported(_))),
+        "checkpoint must be refused with an open savepoint, got {refused:?}"
+    );
+    executor::execute(&mut pager, "ROLLBACK").unwrap();
+    drop(pager);
+
+    assert_eq!(sqlite3(&copy, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(all_values(&copy), "1,2,3");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_write_after_checkpoint_restarts_the_wal_header() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("header-restart");
+    let copy = oracle_wal_copy(&dir, "header");
+
+    let before = checkpoint_sequence(&copy);
+    let mut pager = Pager::open_rw(&copy).unwrap();
+    pager.checkpoint().unwrap();
+    assert_eq!(
+        fs::metadata(wal_path(&copy)).unwrap().len(),
+        0,
+        "checkpoint truncates the WAL"
+    );
+
+    // The next commit must write a fresh header with an advanced sequence.
+    executor::execute(&mut pager, "INSERT INTO t VALUES (4)").unwrap();
+    drop(pager);
+
+    assert_eq!(checkpoint_sequence(&copy), before.wrapping_add(1));
+    assert_eq!(sqlite3(&copy, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(all_values(&copy), "1,2,3,4");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn padded_commits_are_read_back_by_the_oracle() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("padding");
+    let copy = oracle_wal_copy(&dir, "padding");
+
+    let mut pager = Pager::open_rw(&copy).unwrap();
+    executor::execute(&mut pager, "INSERT INTO t VALUES (4),(5)").unwrap();
+    drop(pager);
+
+    let length = fs::metadata(wal_path(&copy)).unwrap().len();
+    assert_eq!(
+        length % 512,
+        0,
+        "the commit tail should end on a sector boundary (got {length} bytes)"
+    );
+    assert_eq!(sqlite3(&copy, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(all_values(&copy), "1,2,3,4,5");
 
     let _ = fs::remove_dir_all(&dir);
 }

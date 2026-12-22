@@ -7,9 +7,9 @@ use crate::{
             AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable,
             CreateTrigger, CreateView, Cte, Delete, DropIndex, DropTable, DropTrigger, DropView,
             Expr, FrameBound, FrameExclude, FrameSpec, FrameUnits, IndexOrigin, IndexedColumn,
-            Insert, InsertSource, JoinKind, Literal, OrderTerm, Pragma, PragmaValue, RaiseAction,
-            Select, SelectItem, Statement, TableDef, TableRef, TableSource, TriggerEvent,
-            TriggerTiming, UnaryOp, Update, WindowDef, WindowSpec, With,
+            Insert, InsertSource, JoinConstraint, JoinKind, Literal, OrderTerm, Pragma,
+            PragmaValue, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
+            TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, WindowDef, WindowSpec, With,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -522,9 +522,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_from(&mut self) -> Result<Vec<TableRef>> {
-        let mut tables = vec![self.parse_table_ref(JoinKind::Plain)?];
+        let mut tables = vec![self.parse_table_ref(JoinKind::Plain, false)?];
         loop {
+            let natural = self.eat_keyword(Keyword::Natural);
             let join = if self.eat_punct(Punct::Comma) {
+                if natural {
+                    return self.syntax("a comma join may not be NATURAL");
+                }
                 JoinKind::Plain
             } else if self.eat_keyword(Keyword::Join) {
                 JoinKind::Inner
@@ -538,15 +542,25 @@ impl<'a> Parser<'a> {
                 self.eat_keyword(Keyword::Outer);
                 self.expect_keyword(Keyword::Join)?;
                 JoinKind::Left
+            } else if self.eat_keyword(Keyword::Right) {
+                self.eat_keyword(Keyword::Outer);
+                self.expect_keyword(Keyword::Join)?;
+                JoinKind::Right
+            } else if self.eat_keyword(Keyword::Full) {
+                self.eat_keyword(Keyword::Outer);
+                self.expect_keyword(Keyword::Join)?;
+                JoinKind::Full
+            } else if natural {
+                return self.syntax("expected JOIN after NATURAL");
             } else {
                 break;
             };
-            tables.push(self.parse_table_ref(join)?);
+            tables.push(self.parse_table_ref(join, natural)?);
         }
         Ok(tables)
     }
 
-    fn parse_table_ref(&mut self, join: JoinKind) -> Result<TableRef> {
+    fn parse_table_ref(&mut self, join: JoinKind, natural: bool) -> Result<TableRef> {
         let source = if matches!(self.peek(), TokenKind::Punct(Punct::LParen))
             && (self.peek_at_is_keyword(1, Keyword::Select)
                 || self.peek_at_is_keyword(1, Keyword::With))
@@ -565,15 +579,40 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let on = if self.eat_keyword(Keyword::On) {
-            Some(self.parse_expr()?)
+        let constraint = if natural {
+            if self.peek_is_keyword(Keyword::On) || self.peek_is_keyword(Keyword::Using) {
+                return Err(Error::Syntax {
+                    message: "a NATURAL join may not have an ON or USING clause".to_owned(),
+                    offset: self.start(),
+                });
+            }
+            JoinConstraint::None
+        } else if self.eat_keyword(Keyword::On) {
+            JoinConstraint::On(self.parse_expr()?)
+        } else if self.eat_keyword(Keyword::Using) {
+            self.expect_punct(Punct::LParen)?;
+            if self.eat_punct(Punct::RParen) {
+                return self.syntax("expected a column name in USING");
+            }
+            let mut columns = vec![self.ident()?];
+            while self.eat_punct(Punct::Comma) {
+                columns.push(self.ident()?);
+            }
+            self.expect_punct(Punct::RParen)?;
+            JoinConstraint::Using(columns)
         } else {
-            None
+            JoinConstraint::None
+        };
+        let on = match &constraint {
+            JoinConstraint::On(expr) => Some(expr.clone()),
+            JoinConstraint::None | JoinConstraint::Using(_) => None,
         };
         Ok(TableRef {
             source,
             alias,
             join,
+            natural,
+            constraint,
             on,
             column_aliases: Vec::new(),
         })

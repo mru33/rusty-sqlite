@@ -11,8 +11,9 @@ use crate::{
             AutoIndex, BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, CreateTrigger,
             CreateView, Delete, DropIndex, DropTable, DropTrigger, DropView, Expr, FrameBound,
             FrameExclude, FrameSpec, FrameUnits, IndexOrigin, IndexedColumn, Insert, InsertSource,
-            JoinKind, Literal, OrderTerm, RaiseAction, Select, SelectItem, Statement, TableDef,
-            TableRef, TableSource, TriggerTiming, Update, WindowDef, WindowSpec, With,
+            JoinConstraint, JoinKind, Literal, OrderTerm, RaiseAction, Select, SelectItem,
+            Statement, TableDef, TableRef, TableSource, TriggerTiming, Update, WindowDef,
+            WindowSpec, With,
         },
         parser,
     },
@@ -302,6 +303,55 @@ struct SourceTable {
     columns: Vec<String>,
     collations: Vec<Collation>,
     affinities: Vec<Affinity>,
+    /// Columns hidden from `*` and unqualified lookup by `USING`/`NATURAL`.
+    hidden: Vec<bool>,
+    /// Per-column value override for merged join columns.
+    merged: Vec<Option<MergeExpr>>,
+}
+
+impl SourceTable {
+    fn new(
+        name: String,
+        columns: Vec<String>,
+        collations: Vec<Collation>,
+        affinities: Vec<Affinity>,
+    ) -> Self {
+        let width = columns.len();
+        Self {
+            name,
+            columns,
+            collations,
+            affinities,
+            hidden: vec![false; width],
+            merged: vec![None; width],
+        }
+    }
+
+    /// Whether column `index` is part of `*` and unqualified lookup.
+    fn is_visible(&self, index: usize) -> bool {
+        !self.hidden.get(index).copied().unwrap_or(false)
+    }
+}
+
+/// How a merged `USING` column gets its value.
+#[derive(Clone)]
+enum MergeExpr {
+    /// The raw value at a global column index.
+    Column(usize),
+    /// The first non-NULL of two expressions.
+    Coalesce(Box<MergeExpr>, Box<MergeExpr>),
+}
+
+impl MergeExpr {
+    fn eval(&self, values: &[Value]) -> Value {
+        match self {
+            Self::Column(index) => values.get(*index).cloned().unwrap_or(Value::Null),
+            Self::Coalesce(left, right) => match left.eval(values) {
+                Value::Null => right.eval(values),
+                value => value,
+            },
+        }
+    }
 }
 
 struct SourceRow {
@@ -322,6 +372,11 @@ fn row_scope<'a>(tables: &'a [SourceTable], row: &'a SourceRow) -> Vec<TableRow<
     let mut offset = 0;
     for (index, table) in tables.iter().enumerate() {
         let width = table.columns.len();
+        let merged = table
+            .merged
+            .iter()
+            .map(|merge| merge.as_ref().map(|merge| merge.eval(&row.values)))
+            .collect();
         scope.push(TableRow {
             name: &table.name,
             columns: &table.columns,
@@ -329,10 +384,47 @@ fn row_scope<'a>(tables: &'a [SourceTable], row: &'a SourceRow) -> Vec<TableRow<
             collations: &table.collations,
             affinities: &table.affinities,
             rowid: row.rowids.get(index).copied().flatten(),
+            hidden: &table.hidden,
+            merged,
         });
         offset += width;
     }
     scope
+}
+
+/// Number of columns visible to `*`.
+fn visible_column_count(tables: &[SourceTable]) -> usize {
+    tables
+        .iter()
+        .map(|table| {
+            table
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| table.is_visible(*index))
+                .count()
+        })
+        .sum()
+}
+
+/// Values of the columns `*` expands to, with merged join columns applied.
+fn visible_row_values(source: &Source, row: &SourceRow) -> Vec<Value> {
+    let mut values = Vec::with_capacity(visible_column_count(&source.tables));
+    let mut offset = 0;
+    for table in &source.tables {
+        for index in 0..table.columns.len() {
+            if !table.is_visible(index) {
+                continue;
+            }
+            let global = offset + index;
+            values.push(match table.merged.get(index).and_then(Option::as_ref) {
+                Some(merge) => merge.eval(&row.values),
+                None => row.values.get(global).cloned().unwrap_or(Value::Null),
+            });
+        }
+        offset += table.columns.len();
+    }
+    values
 }
 
 /// One row of the relation window functions run over: a source row, or a
@@ -482,16 +574,16 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
                 SelectItem::Wildcard => {
                     if let Some(group) = &eval_row.group {
                         if let Some(&index) = group.first() {
-                            projected.extend(source.rows[index].values.iter().cloned());
+                            projected.extend(visible_row_values(&source, &source.rows[index]));
                         } else {
                             projected.extend(std::iter::repeat_n(
                                 Value::Null,
-                                column_count(&source.tables),
+                                visible_column_count(&source.tables),
                             ));
                         }
                     } else {
                         let index = eval_row.row.expect("plain rows have a source row");
-                        projected.extend(source.rows[index].values.iter().cloned());
+                        projected.extend(visible_row_values(&source, &source.rows[index]));
                     }
                 }
                 SelectItem::Expr { expr, .. } => {
@@ -2391,7 +2483,14 @@ fn output_columns(source: &Source, select: &Select) -> Result<Vec<String>> {
                     });
                 }
                 for table in &source.tables {
-                    columns.extend(table.columns.iter().cloned());
+                    columns.extend(
+                        table
+                            .columns
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| table.is_visible(*index))
+                            .map(|(_, column)| column.clone()),
+                    );
                 }
             }
             SelectItem::Expr { expr, alias } => {
@@ -2606,6 +2705,8 @@ fn check_constraints(
         collations: &collations,
         affinities: &affinities,
         rowid,
+        hidden: &[],
+        merged: Vec::new(),
     }];
     let context = RowContext { tables: &scope };
     for check in &def.checks {
@@ -2650,12 +2751,12 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
             });
         }
         return Ok(Source {
-            tables: vec![SourceTable {
-                name: info.name.clone(),
-                columns: info.columns.clone(),
-                collations: info.collations.clone(),
-                affinities: info.affinities.clone(),
-            }],
+            tables: vec![SourceTable::new(
+                info.name.clone(),
+                info.columns.clone(),
+                info.collations.clone(),
+                info.affinities.clone(),
+            )],
             rows,
         });
     }
@@ -2691,12 +2792,12 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
     }
 
     Ok(Source {
-        tables: vec![SourceTable {
-            name: info.name.clone(),
-            columns: info.columns.clone(),
-            collations: info.collations.clone(),
-            affinities: info.affinities.clone(),
-        }],
+        tables: vec![SourceTable::new(
+            info.name.clone(),
+            info.columns.clone(),
+            info.collations.clone(),
+            info.affinities.clone(),
+        )],
         rows,
     })
 }
@@ -2822,12 +2923,12 @@ fn join_with_lookup(
         }
     }
 
-    left.tables.push(SourceTable {
-        name: info.name.clone(),
-        columns: info.columns.clone(),
-        collations: info.collations.clone(),
-        affinities: info.affinities.clone(),
-    });
+    left.tables.push(SourceTable::new(
+        info.name.clone(),
+        info.columns.clone(),
+        info.collations.clone(),
+        info.affinities.clone(),
+    ));
     left.rows = rows;
     Ok(left)
 }
@@ -3324,13 +3425,13 @@ fn load_derived(
         })
         .collect();
     Ok(Source {
-        tables: vec![SourceTable {
+        tables: vec![SourceTable::new(
             // An unaliased derived table cannot be qualified.
-            name: alias.unwrap_or("").to_owned(),
+            alias.unwrap_or("").to_owned(),
             columns,
-            collations: vec![Collation::Binary; width],
-            affinities: vec![Affinity::Blob; width],
-        }],
+            vec![Collation::Binary; width],
+            vec![Affinity::Blob; width],
+        )],
         rows,
     })
 }
@@ -3351,7 +3452,13 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
     }
 
     // Push WHERE conjuncts that only touch the first table into its scan.
-    let first_filter = if from[0].table_name().is_some() {
+    // RIGHT and FULL joins can keep first-table rows that the WHERE clause
+    // later rejects, so the pushdown would change which rows are NULL-extended.
+    let has_right_or_full = from
+        .iter()
+        .skip(1)
+        .any(|table| matches!(table.join, JoinKind::Right | JoinKind::Full));
+    let first_filter = if !has_right_or_full && from[0].table_name().is_some() {
         let first_name = from[0].display_name();
         let pushed: Vec<&Expr> = filter
             .map(split_conjuncts)
@@ -3378,7 +3485,24 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
         }
         if table_ref.table_name().is_some() {
             let info = table_info(pager, table_ref)?;
-            if let Some((left_expr, column_index)) = join_equality(table_ref.on.as_ref(), &info)
+            let probe_safe = matches!(
+                table_ref.join,
+                JoinKind::Plain | JoinKind::Inner | JoinKind::Left | JoinKind::Cross
+            );
+            let left_width = column_count(&source.tables);
+            let right_meta = SourceTable::new(
+                info.name.clone(),
+                info.columns.clone(),
+                info.collations.clone(),
+                info.affinities.clone(),
+            );
+            let pairs = using_pairs(table_ref, &source.tables, &right_meta, left_width)?;
+            let probe = if probe_safe {
+                probe_for_join(table_ref, &info, &source.tables, &pairs, left_width)
+            } else {
+                None
+            };
+            if let Some((left_expr, column_index)) = probe
                 && let Some(lookup) = lookup_kind(&info, column_index)
             {
                 source = join_with_lookup(
@@ -3386,9 +3510,10 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
                     source,
                     &info,
                     &lookup,
-                    left_expr,
+                    &left_expr,
                     table_ref.join == JoinKind::Left,
                 )?;
+                apply_merges(&mut source.tables, &pairs, table_ref.join);
                 continue;
             }
             let right = scan_table(pager, &info, None)?;
@@ -3401,6 +3526,198 @@ fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Res
     Ok(source)
 }
 
+/// One `USING`/`NATURAL` column pair: global left index, global right index
+/// and the collation used to compare them.
+struct UsingPair {
+    left: usize,
+    right: usize,
+    collation: Collation,
+}
+
+/// The (table, local column) holding a global column index.
+fn locate_column(tables: &[SourceTable], mut global: usize) -> (usize, usize) {
+    for (index, table) in tables.iter().enumerate() {
+        if global < table.columns.len() {
+            return (index, global);
+        }
+        global -= table.columns.len();
+    }
+    (tables.len().saturating_sub(1), 0)
+}
+
+/// The value an expression sees for a global column: the merged value when
+/// the column was merged by a previous `USING`/`NATURAL` join.
+fn visible_value(tables: &[SourceTable], values: &[Value], global: usize) -> Value {
+    let (table, column) = locate_column(tables, global);
+    match tables
+        .get(table)
+        .and_then(|table| table.merged.get(column))
+        .and_then(Option::as_ref)
+    {
+        Some(merge) => merge.eval(values),
+        None => values.get(global).cloned().unwrap_or(Value::Null),
+    }
+}
+
+/// First visible column named `name`, as a global index.
+fn visible_column(tables: &[SourceTable], name: &str) -> Option<usize> {
+    let mut offset = 0;
+    for table in tables {
+        for (index, column) in table.columns.iter().enumerate() {
+            if table.is_visible(index) && column.eq_ignore_ascii_case(name) {
+                return Some(offset + index);
+            }
+        }
+        offset += table.columns.len();
+    }
+    None
+}
+
+/// Builds the `USING` column pairs for a join, verifying both sides.
+fn using_pairs(
+    table_ref: &TableRef,
+    left_tables: &[SourceTable],
+    right_table: &SourceTable,
+    right_offset: usize,
+) -> Result<Vec<UsingPair>> {
+    let mut pairs = Vec::new();
+    let mut push = |left: usize, right: usize| {
+        let (table, column) = locate_column(left_tables, left);
+        let collation = left_tables[table]
+            .collations
+            .get(column)
+            .copied()
+            .unwrap_or_default();
+        pairs.push(UsingPair {
+            left,
+            right: right_offset + right,
+            collation,
+        });
+    };
+
+    match (&table_ref.constraint, table_ref.natural) {
+        (_, true) => {
+            let mut used_right = vec![false; right_table.columns.len()];
+            let mut offset = 0;
+            for table in left_tables {
+                for (index, column) in table.columns.iter().enumerate() {
+                    if !table.is_visible(index) {
+                        continue;
+                    }
+                    if let Some(right) =
+                        right_table
+                            .columns
+                            .iter()
+                            .enumerate()
+                            .position(|(right, other)| {
+                                !used_right[right] && other.eq_ignore_ascii_case(column)
+                            })
+                    {
+                        used_right[right] = true;
+                        push(offset + index, right);
+                    }
+                }
+                offset += table.columns.len();
+            }
+        }
+        (JoinConstraint::Using(names), false) => {
+            for name in names {
+                let left = visible_column(left_tables, name).ok_or_else(|| {
+                    Error::Message(format!(
+                        "cannot join using column {name} - column not present in both tables"
+                    ))
+                })?;
+                let right = right_table
+                    .columns
+                    .iter()
+                    .position(|column| column.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        Error::Message(format!(
+                            "cannot join using column {name} - column not present in both tables"
+                        ))
+                    })?;
+                push(left, right);
+            }
+        }
+        (JoinConstraint::None | JoinConstraint::On(_), false) => {}
+    }
+    Ok(pairs)
+}
+
+/// Updates the merged/hidden metadata after a `USING`/`NATURAL` join.
+fn apply_merges(tables: &mut [SourceTable], pairs: &[UsingPair], kind: JoinKind) {
+    for pair in pairs {
+        let (left_table, left_column) = locate_column(tables, pair.left);
+        let (right_table, right_column) = locate_column(tables, pair.right);
+        tables[right_table].hidden[right_column] = true;
+        let existing = tables[left_table].merged[left_column].clone();
+        let merged = match kind {
+            JoinKind::Right => {
+                // The merged value comes from the right column, so its
+                // comparison rules do too.
+                let collation = tables[right_table].collations[right_column];
+                let affinity = tables[right_table].affinities[right_column];
+                tables[left_table].collations[left_column] = collation;
+                tables[left_table].affinities[left_column] = affinity;
+                Some(MergeExpr::Column(pair.right))
+            }
+            JoinKind::Full => Some(MergeExpr::Coalesce(
+                Box::new(existing.unwrap_or(MergeExpr::Column(pair.left))),
+                Box::new(MergeExpr::Column(pair.right)),
+            )),
+            JoinKind::Plain | JoinKind::Inner | JoinKind::Left | JoinKind::Cross => existing,
+        };
+        tables[left_table].merged[left_column] = merged;
+    }
+}
+
+/// Whether a candidate row satisfies the join's `USING` pairs.
+fn pairs_match(pairs: &[UsingPair], tables: &[SourceTable], values: &[Value]) -> bool {
+    pairs.iter().all(|pair| {
+        let left = visible_value(tables, values, pair.left);
+        let right = values.get(pair.right).cloned().unwrap_or(Value::Null);
+        left.compare_with(&right, pair.collation) == Some(Ordering::Equal)
+    })
+}
+
+/// The `ON` expression of a join, preferring the mirrored field so trigger
+/// substitution stays effective.
+fn join_on(table_ref: &TableRef) -> Option<&Expr> {
+    table_ref.on.as_ref().or_else(|| table_ref.join_on())
+}
+
+/// The column and expression a join can probe an index with, if any. Besides
+/// `ON left = right.col`, a single BINARY, unmerged `USING` column qualifies.
+fn probe_for_join(
+    table_ref: &TableRef,
+    info: &TableInfo,
+    tables: &[SourceTable],
+    pairs: &[UsingPair],
+    left_width: usize,
+) -> Option<(Expr, usize)> {
+    if let Some((left_expr, column_index)) = join_equality(join_on(table_ref), info) {
+        return Some((left_expr.clone(), column_index));
+    }
+    let [pair] = pairs else {
+        return None;
+    };
+    let (table, column) = locate_column(tables, pair.left);
+    let source = &tables[table];
+    let usable = source.is_visible(column)
+        && source.merged[column].is_none()
+        && !source.name.is_empty()
+        && pair.collation == Collation::Binary;
+    usable.then(|| {
+        (
+            Expr::Column {
+                table: Some(source.name.clone()),
+                name: source.columns[column].clone(),
+            },
+            pair.right - left_width,
+        )
+    })
+}
+
 /// Nested-loop join of `right` into `left`.
 fn join(mut left: Source, right: Source, table_ref: &TableRef) -> Result<Source> {
     let right_table = right
@@ -3409,30 +3726,40 @@ fn join(mut left: Source, right: Source, table_ref: &TableRef) -> Result<Source>
         .next()
         .ok_or(Error::InvalidDatabase("join without a table"))?;
     let right_width = right_table.columns.len();
+    let left_table_count = left.tables.len();
+    let left_width = column_count(&left.tables);
+    let pairs = using_pairs(table_ref, &left.tables, &right_table, left_width)?;
+    let on = join_on(table_ref).cloned();
+
     let mut tables = left.tables;
     tables.push(right_table);
 
     let mut rows = Vec::new();
+    let mut right_matched = vec![false; right.rows.len()];
     for left_row in &left.rows {
         let mut matched = false;
-        for right_row in &right.rows {
+        for (right_index, right_row) in right.rows.iter().enumerate() {
             let mut values = left_row.values.clone();
             values.extend(right_row.values.iter().cloned());
             let mut rowids = left_row.rowids.clone();
             rowids.extend(right_row.rowids.iter().copied());
             let candidate = SourceRow { values, rowids };
 
-            if let Some(on) = &table_ref.on {
+            let keep = if let Some(on) = &on {
                 let scope = row_scope(&tables, &candidate);
                 let context = RowContext { tables: &scope };
-                if !eval::is_truthy(&eval::eval(on, &context)?) {
-                    continue;
-                }
+                eval::is_truthy(&eval::eval(on, &context)?)
+            } else {
+                pairs_match(&pairs, &tables, &candidate.values)
+            };
+            if !keep {
+                continue;
             }
             matched = true;
+            right_matched[right_index] = true;
             rows.push(candidate);
         }
-        if !matched && table_ref.join == JoinKind::Left {
+        if !matched && matches!(table_ref.join, JoinKind::Left | JoinKind::Full) {
             let mut values = left_row.values.clone();
             values.extend(std::iter::repeat_n(Value::Null, right_width));
             let mut rowids = left_row.rowids.clone();
@@ -3440,7 +3767,20 @@ fn join(mut left: Source, right: Source, table_ref: &TableRef) -> Result<Source>
             rows.push(SourceRow { values, rowids });
         }
     }
+    if matches!(table_ref.join, JoinKind::Right | JoinKind::Full) {
+        for (right_index, right_row) in right.rows.iter().enumerate() {
+            if right_matched[right_index] {
+                continue;
+            }
+            let mut values = vec![Value::Null; left_width];
+            values.extend(right_row.values.iter().cloned());
+            let mut rowids = vec![None; left_table_count];
+            rowids.extend(right_row.rowids.iter().copied());
+            rows.push(SourceRow { values, rowids });
+        }
+    }
 
+    apply_merges(&mut tables, &pairs, table_ref.join);
     left.tables = tables;
     left.rows = rows;
     Ok(left)
@@ -3713,6 +4053,8 @@ fn scope_collation(expr: &Expr, tables: &[SourceTable]) -> Collation {
             collations: &table.collations,
             affinities: &table.affinities,
             rowid: None,
+            hidden: &table.hidden,
+            merged: Vec::new(),
         })
         .collect();
     eval::sort_collation(expr, &RowContext { tables: &scope })
@@ -3728,14 +4070,10 @@ fn resolve_order_term(expr: &Expr, select: &Select, source: &Source) -> Result<E
         for item in &select.items {
             match item {
                 SelectItem::Wildcard => {
-                    let width = column_count(&source.tables);
+                    let width = visible_column_count(&source.tables);
                     if index > position && index <= position + width {
                         let target = index - 1 - position;
-                        let (table, column) = column_reference(&source.tables, target)?;
-                        return Ok(Expr::Column {
-                            table: Some(table.to_owned()),
-                            name: column.to_owned(),
-                        });
+                        return order_column_expr(&source.tables, target);
                     }
                     position += width;
                 }
@@ -3754,14 +4092,45 @@ fn resolve_order_term(expr: &Expr, select: &Select, source: &Source) -> Result<E
     resolve_order_expr(expr, select)
 }
 
-fn column_reference(tables: &[SourceTable], mut offset: usize) -> Result<(&str, &str)> {
+/// Expression reading the `target`-th column visible to `*`. Merged columns
+/// are read through their merge so the ordinal sees the merged value.
+fn order_column_expr(tables: &[SourceTable], mut target: usize) -> Result<Expr> {
     for table in tables {
-        if offset < table.columns.len() {
-            return Ok((&table.name, &table.columns[offset]));
+        for index in 0..table.columns.len() {
+            if !table.is_visible(index) {
+                continue;
+            }
+            if target == 0 {
+                return match table.merged.get(index).and_then(Option::as_ref) {
+                    Some(merge) => Ok(merge_to_expr(tables, merge)),
+                    None => Ok(Expr::Column {
+                        table: Some(table.name.clone()),
+                        name: table.columns[index].clone(),
+                    }),
+                };
+            }
+            target -= 1;
         }
-        offset -= table.columns.len();
     }
     Err(Error::Constraint("ORDER BY term out of range".to_owned()))
+}
+
+/// Turns a merge back into an expression that computes the same value.
+fn merge_to_expr(tables: &[SourceTable], merge: &MergeExpr) -> Expr {
+    match merge {
+        MergeExpr::Column(global) => {
+            let (table, column) = locate_column(tables, *global);
+            Expr::Column {
+                table: Some(tables[table].name.clone()),
+                name: tables[table].columns[column].clone(),
+            }
+        }
+        MergeExpr::Coalesce(left, right) => Expr::Function {
+            name: "coalesce".to_owned(),
+            args: vec![merge_to_expr(tables, left), merge_to_expr(tables, right)],
+            distinct: false,
+        },
+    }
 }
 
 /// Resolves ORDER BY aliases and ordinals to the underlying expressions.
@@ -3981,6 +4350,8 @@ fn eval_group(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Value
             collations: &table.collations,
             affinities: &table.affinities,
             rowid: None,
+            hidden: &table.hidden,
+            merged: Vec::new(),
         })
         .collect();
     let scope = match rows.first() {
@@ -4952,6 +5323,8 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
                     collations: &collations,
                     affinities: &affinities,
                     rowid: Some(rowid),
+                    hidden: &[],
+                    merged: Vec::new(),
                 }];
                 let context = RowContext { tables: &scope };
                 eval::is_truthy(&eval::eval(filter, &context)?)
@@ -5030,6 +5403,8 @@ fn execute_delete_without_rowid(
                     collations: &collations,
                     affinities: &affinities,
                     rowid: None,
+                    hidden: &[],
+                    merged: Vec::new(),
                 }];
                 let context = RowContext { tables: &scope };
                 eval::is_truthy(&eval::eval(filter, &context)?)
@@ -5131,6 +5506,8 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
             collations: &collations,
             affinities: &affinities,
             rowid: Some(rowid),
+            hidden: &[],
+            merged: Vec::new(),
         }];
         let context = RowContext { tables: &scope };
         let matches = match &filter {
@@ -5255,6 +5632,8 @@ fn execute_update_without_rowid(
             collations: &collations,
             affinities: &affinities,
             rowid: None,
+            hidden: &[],
+            merged: Vec::new(),
         }];
         let context = RowContext { tables: &scope };
         let matches = match &filter {
@@ -5394,6 +5773,8 @@ fn execute_update_view(pager: &mut Pager, update: &Update) -> Result<()> {
                 collations: &collations,
                 affinities: &affinities,
                 rowid: None,
+                hidden: &[],
+                merged: Vec::new(),
             }];
             let context = RowContext { tables: &scope };
             for (column, expr) in &update.assignments {
@@ -5886,6 +6267,8 @@ fn view_select(view: &str, filter: Option<&Expr>, no_rows: bool) -> Select {
             source: TableSource::Table(view.to_owned()),
             alias: None,
             join: JoinKind::Plain,
+            natural: false,
+            constraint: JoinConstraint::None,
             on: None,
             column_aliases: Vec::new(),
         }],

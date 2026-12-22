@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -23,6 +23,8 @@ pub const FRAME_HEADER_SIZE: usize = 24;
 pub const WAL_VERSION: u32 = 3_007_000;
 /// WAL magic number; the low bit selects the checksum word order.
 pub const WAL_MAGIC: u32 = 0x377f_0682;
+/// Sector size used to align the tail of a committed WAL.
+const WAL_SECTOR_SIZE: usize = 512;
 
 /// Path of the write-ahead log for a database.
 #[must_use]
@@ -38,6 +40,22 @@ pub fn shm_path(database: &Path) -> PathBuf {
     let mut name = database.as_os_str().to_owned();
     name.push("-shm");
     PathBuf::from(name)
+}
+
+/// Makes directory entry changes (WAL create/delete) durable.
+fn sync_parent_directory(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent()
+            && let Ok(directory) = File::open(parent)
+        {
+            let _ = directory.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 fn be_u32(bytes: &[u8], offset: usize) -> u32 {
@@ -316,6 +334,13 @@ impl Wal {
         }
 
         let end_offset = start_offset + buffer.len();
+        // Pad the tail to a sector boundary, as SQLite does for a durable
+        // commit: readers ignore bytes past the commit frame, and the
+        // padding is shorter than a frame, so it is never mistaken for one
+        // and the checksum chain is unaffected.
+        let padded_end = end_offset.div_ceil(WAL_SECTOR_SIZE) * WAL_SECTOR_SIZE;
+        buffer.resize(padded_end - start_offset, 0);
+        let end_offset = padded_end;
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -373,16 +398,20 @@ impl Wal {
         put_u32(&mut header, 24, header_checksum[0]);
         put_u32(&mut header, 28, header_checksum[1]);
 
+        let path = wal_path(database);
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(wal_path(database))?;
+            .open(&path)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
         file.set_len(WAL_HEADER_SIZE as u64)?;
         file.sync_all()?;
+        // The new WAL's directory entry must be durable before any frame
+        // that relies on it.
+        sync_parent_directory(&path);
 
         self.header_checksum = header_checksum;
         self.commit_checksum = header_checksum;
