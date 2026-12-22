@@ -1,7 +1,7 @@
 //! CLI integration tests: statements and dot-commands from standard input.
 
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -700,6 +700,142 @@ fn cli_indented_dot_command_is_sql() {
     assert!(!success, "an indented dot-command must be parsed as SQL");
     assert!(stdout.is_empty(), "stdout: {stdout}");
     assert!(!stderr.is_empty(), "expected a SQL error");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_help_and_version_exit_zero_without_creating_a_file() {
+    let dir = temp_dir("help");
+
+    for flag in ["-h", "--help"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
+            .arg(flag)
+            .current_dir(&dir)
+            .output()
+            .expect("failed to run the CLI");
+        assert!(output.status.success(), "{flag} must exit 0");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("usage:"), "{flag}: {stdout}");
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "{flag} must not create a database file"
+        );
+    }
+
+    for flag in ["-V", "--version"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
+            .arg(flag)
+            .current_dir(&dir)
+            .output()
+            .expect("failed to run the CLI");
+        assert!(output.status.success(), "{flag} must exit 0");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("rusty-sqlite {}", env!("CARGO_PKG_VERSION")),
+            "{flag}"
+        );
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "{flag} must not create a database file"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_double_dash_allows_a_database_named_like_an_option() {
+    let dir = temp_dir("dashdash");
+    let db = dir.join("--help");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
+        .arg("--")
+        .arg("--help")
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run the CLI");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The option text was treated as a database path, not as an option.
+    assert!(
+        output.stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(db.exists(), "the database named --help should be created");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_memory_database_is_refused_without_creating_a_file() {
+    let dir = temp_dir("memory");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
+        .arg(":memory:")
+        .arg("SELECT 1;")
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run the CLI");
+    assert!(!output.status.success(), ":memory: is not supported yet");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(":memory:"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "no file named :memory: may be created"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_ignores_a_closed_stdout_pipe() {
+    let dir = temp_dir("broken-pipe");
+    let db = dir.join("pipe.db");
+    let _ = std::fs::remove_file(&db);
+
+    // Enough rows that the dump is larger than a pipe buffer, so the child
+    // really hits the closed pipe instead of finishing in one buffered write.
+    let mut input = String::from("CREATE TABLE t(a TEXT);\nINSERT INTO t VALUES");
+    for row in 0..2000 {
+        if row > 0 {
+            input.push(',');
+        }
+        input.push_str("('a row of text long enough to fill the pipe')");
+    }
+    input.push_str(";\n");
+    let (success, _, stderr) = run_cli(&db, &input);
+    assert!(success, "stderr: {stderr}");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
+        .arg(&db)
+        .arg(".dump")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to start the CLI");
+    {
+        let mut stdout = child.stdout.take().expect("stdout is piped");
+        let mut head = [0u8; 8];
+        stdout
+            .read_exact(&mut head)
+            .expect("failed to read the start of the output");
+        // Dropping the reader closes the pipe, like `... | head`.
+    }
+    let output = child
+        .wait_with_output()
+        .expect("failed to wait for the CLI");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

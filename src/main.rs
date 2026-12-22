@@ -1,7 +1,8 @@
 use std::{
+    cell::RefCell,
     fmt::Write as _,
     fs::File,
-    io::{BufRead, BufReader, IsTerminal, Write},
+    io::{BufRead, BufReader, BufWriter, IsTerminal, Write},
     process::ExitCode,
 };
 
@@ -11,17 +12,89 @@ use rusty_sqlite::{
     storage::{pager::Pager, record::Value, schema},
 };
 
+const USAGE: &str = "usage: rusty-sqlite [options] <database.db> [SQL or .command]...";
+
+thread_local! {
+    /// Buffered standard output, shared by query results and dot-commands.
+    static STDOUT: RefCell<BufWriter<std::io::Stdout>> =
+        RefCell::new(BufWriter::new(std::io::stdout()));
+}
+
+/// Writes to buffered stdout, ignoring a closed pipe (`... | head`).
+fn write_stdout(bytes: &[u8]) {
+    STDOUT.with(|out| {
+        let result = out.borrow_mut().write_all(bytes);
+        if let Err(err) = result
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            eprintln!("error writing output: {err}");
+        }
+    });
+}
+
+/// Flushes buffered stdout, ignoring a closed pipe.
+fn flush_stdout() {
+    STDOUT.with(|out| {
+        let result = out.borrow_mut().flush();
+        if let Err(err) = result
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            eprintln!("error writing output: {err}");
+        }
+    });
+}
+
+/// Writes a formatted line to buffered stdout, like `println!`.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        write_stdout(line.as_bytes());
+    }};
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut options_done = false;
+    let mut args = Vec::new();
+    for arg in std::env::args().skip(1) {
+        if !options_done {
+            match arg.as_str() {
+                "--" => {
+                    options_done = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_usage();
+                    flush_stdout();
+                    return ExitCode::SUCCESS;
+                }
+                "-V" | "--version" => {
+                    outln!("rusty-sqlite {}", env!("CARGO_PKG_VERSION"));
+                    flush_stdout();
+                    return ExitCode::SUCCESS;
+                }
+                _ => {}
+            }
+        }
+        args.push(arg);
+    }
+
     let Some((path, commands)) = args.split_first() else {
-        eprintln!("usage: rusty-sqlite <database.db> [SQL or .command]...");
+        eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
+    // The pager is file-backed, so an in-memory database would silently
+    // become a file named ":memory:"; refuse it instead.
+    if path == ":memory:" {
+        eprintln!("error: in-memory databases (:memory:) are not supported yet");
+        return ExitCode::FAILURE;
+    }
     let result = if commands.is_empty() {
         repl(path)
     } else {
         run_commands(path, commands)
     };
+    flush_stdout();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -29,6 +102,16 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Prints the command-line help.
+fn print_usage() {
+    outln!("{USAGE}");
+    outln!("");
+    outln!("options:");
+    outln!("  -h, --help      show this help and exit");
+    outln!("  -V, --version   show the version and exit");
+    outln!("  --              end option parsing (the next argument is the database)");
 }
 
 /// Opens read-write when possible, creating the database if it is missing,
@@ -132,11 +215,6 @@ impl Mode {
             Self::Quote => "quote",
         }
     }
-}
-
-fn write_stdout(bytes: &[u8]) {
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(bytes);
 }
 
 fn print_result(result: &executor::QueryResult, settings: &Settings) {
@@ -548,13 +626,13 @@ fn print_columns(result: &executor::QueryResult, headers: bool) {
                     line.push_str(&" ".repeat(padding));
                 }
             }
-            println!("{}", line.trim_end());
+            outln!("{}", line.trim_end());
         }
         if is_header {
             let dashes: Vec<String> = widths.iter().map(|width| "-".repeat(*width)).collect();
-            println!("{}", dashes.join("  "));
+            outln!("{}", dashes.join("  "));
         } else if multiline && row_index + 1 < table.len() {
-            println!();
+            outln!("");
         }
     }
 }
@@ -642,8 +720,8 @@ fn run_input<R: BufRead>(
             } else {
                 "   ...> "
             };
-            print!("{prompt}");
-            let _ = std::io::stdout().flush();
+            write_stdout(prompt.as_bytes());
+            flush_stdout();
         }
 
         let mut line = String::new();
@@ -756,14 +834,14 @@ fn dot_command(
     match command {
         "quit" | "exit" => return Ok(DotResult::Quit),
         "help" => {
-            println!(".dump [table]     render the database as SQL");
-            println!(".headers on|off   show column names");
-            println!(".indexes [table]  list indexes");
-            println!(".mode MODE        output format: list, csv, column, tabs, quote");
-            println!(".read FILE        execute SQL and dot-commands from FILE");
-            println!(".schema [name]    show the schema SQL");
-            println!(".tables           list tables");
-            println!(".quit             exit");
+            outln!(".dump [table]     render the database as SQL");
+            outln!(".headers on|off   show column names");
+            outln!(".indexes [table]  list indexes");
+            outln!(".mode MODE        output format: list, csv, column, tabs, quote");
+            outln!(".read FILE        execute SQL and dot-commands from FILE");
+            outln!(".schema [name]    show the schema SQL");
+            outln!(".tables           list tables");
+            outln!(".quit             exit");
         }
         "tables" => {
             let pattern = argument.unwrap_or("%");
@@ -783,7 +861,7 @@ fn dot_command(
                     && !entry.name.starts_with("sqlite_")
                     && like_match(&entry.name, pattern, None)
                 {
-                    println!("{}", entry.name);
+                    outln!("{}", entry.name);
                 }
             }
         }
@@ -793,7 +871,7 @@ fn dot_command(
                 let matches = like_match(&entry.name, pattern, None)
                     || like_match(&entry.table_name, pattern, None);
                 if matches && let Some(sql) = &entry.sql {
-                    println!("{sql};");
+                    outln!("{sql};");
                 }
             }
         }
@@ -811,7 +889,7 @@ fn dot_command(
                 } else {
                     ""
                 };
-                println!(".mode {}{titles}", settings.mode.name());
+                outln!(".mode {}{titles}", settings.mode.name());
             }
         }
         "headers" => match argument.map(str::to_ascii_lowercase).as_deref() {
@@ -978,8 +1056,8 @@ fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
     let entries = schema::load(pager)?;
     let matches = |name: &str| pattern.is_none_or(|pattern| like_match(name, pattern, Some(b'\\')));
 
-    println!("PRAGMA foreign_keys=OFF;");
-    println!("BEGIN TRANSACTION;");
+    outln!("PRAGMA foreign_keys=OFF;");
+    outln!("BEGIN TRANSACTION;");
 
     let mut errors = 0usize;
     let mut writable_schema = false;
@@ -1000,18 +1078,18 @@ fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
             // not-yet-recreated table are not clobbered.
             if table_has_rows(pager, name) {
                 if !writable_schema {
-                    println!("PRAGMA writable_schema=ON;");
+                    outln!("PRAGMA writable_schema=ON;");
                     writable_schema = true;
                 }
-                println!("CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);");
-                println!("DELETE FROM sqlite_sequence;");
+                outln!("CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);");
+                outln!("DELETE FROM sqlite_sequence;");
             }
         } else if is_stat_table(name) {
-            println!("ANALYZE sqlite_schema;");
+            outln!("ANALYZE sqlite_schema;");
         } else if name.starts_with("sqlite_") {
             continue;
         } else if let Some(sql) = &entry.sql {
-            println!("{};", rewrite_create_table(sql));
+            outln!("{};", rewrite_create_table(sql));
         }
 
         // The shell dumps the rows of every selected table, including
@@ -1028,19 +1106,19 @@ fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
                 && matches(&entry.name)
                 && let Some(sql) = &entry.sql
             {
-                println!("{sql};");
+                outln!("{sql};");
             }
         }
     }
 
     if writable_schema {
-        println!("PRAGMA writable_schema=OFF;");
+        outln!("PRAGMA writable_schema=OFF;");
     }
     if errors > 0 {
-        println!(";");
-        println!("ROLLBACK; -- due to errors");
+        outln!(";");
+        outln!("ROLLBACK; -- due to errors");
     } else {
-        println!("COMMIT;");
+        outln!("COMMIT;");
     }
     Ok(())
 }
@@ -1066,7 +1144,7 @@ fn dump_table_rows(pager: &mut Pager, name: &str) -> rusty_sqlite::Result<()> {
     let result = executor::execute(pager, &format!("SELECT * FROM {name}"))?;
     for row in result.rows {
         let values: Vec<String> = row.iter().map(quote_value).collect();
-        println!("INSERT INTO {name} VALUES({});", values.join(","));
+        outln!("INSERT INTO {name} VALUES({});", values.join(","));
     }
     Ok(())
 }
@@ -1144,6 +1222,6 @@ fn print_columnized(names: &[String]) {
         for name in chunk {
             let _ = write!(line, "{name:<width$}");
         }
-        println!("{}", line.trim_end());
+        outln!("{}", line.trim_end());
     }
 }
