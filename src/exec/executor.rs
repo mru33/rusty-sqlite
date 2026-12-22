@@ -2508,6 +2508,12 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
 ///
 /// Fields are the primary key columns (deduplicated by column and collation)
 /// followed by the remaining columns in declared order.
+/// Whether two collation names mean the same collation.
+fn same_collation(left: Option<&str>, right: Option<&str>) -> bool {
+    left.unwrap_or("BINARY")
+        .eq_ignore_ascii_case(right.unwrap_or("BINARY"))
+}
+
 fn without_rowid_layout(def: &TableDef) -> Vec<usize> {
     let mut layout: Vec<usize> = Vec::new();
     let mut seen: Vec<(usize, Option<String>)> = Vec::new();
@@ -2517,10 +2523,9 @@ fn without_rowid_layout(def: &TableDef) -> Vec<usize> {
                 .get(pk.column)
                 .and_then(|column| column.collation.clone())
         });
-        if seen
-            .iter()
-            .any(|(column, existing)| *column == pk.column && *existing == collation)
-        {
+        if seen.iter().any(|(column, existing)| {
+            *column == pk.column && same_collation(existing.as_deref(), collation.as_deref())
+        }) {
             continue;
         }
         seen.push((pk.column, collation));
@@ -4397,6 +4402,11 @@ fn load_table_for_write(pager: &mut Pager, name: &str) -> Result<(u32, TableDef,
         .as_deref()
         .ok_or(Error::Unsupported("virtual tables"))?;
     let def = parser::parse_table_def(sql)?;
+    if def.without_rowid {
+        // The b-tree orders by the primary key, so DESC or non-BINARY key
+        // columns would be written in the wrong order.
+        validate_without_rowid_primary_key(&entry.name, &def)?;
+    }
     Ok((entry.root_page, def, entry.name.clone()))
 }
 
@@ -4568,10 +4578,9 @@ fn primary_key_suffix(def: &TableDef, key: &[(usize, Option<String>)]) -> Vec<us
     let mut suffix = Vec::new();
     for pk in &def.primary_key {
         let collation = column_collation(def, pk);
-        if key
-            .iter()
-            .any(|(column, existing)| *column == pk.column && *existing == collation)
-        {
+        if key.iter().any(|(column, existing)| {
+            *column == pk.column && same_collation(existing.as_deref(), collation.as_deref())
+        }) {
             continue;
         }
         suffix.push(pk.column);
