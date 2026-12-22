@@ -197,6 +197,8 @@ pub struct Pager {
     /// Set once commit starts writing the database file, so a failed commit
     /// keeps its journal for recovery.
     started_writing: bool,
+    /// Whether an explicit transaction is open.
+    in_transaction: bool,
 }
 
 impl Pager {
@@ -217,6 +219,7 @@ impl Pager {
             db_size_pages,
             writable: false,
             started_writing: false,
+            in_transaction: false,
         })
     }
 
@@ -242,6 +245,7 @@ impl Pager {
             db_size_pages,
             writable: true,
             started_writing: false,
+            in_transaction: false,
         })
     }
 
@@ -379,6 +383,57 @@ impl Pager {
     /// Increments the schema cookie, signalling a schema change.
     pub fn bump_schema_cookie(&mut self) {
         self.header.schema_cookie = self.header.schema_cookie.wrapping_add(1);
+    }
+
+    /// Whether an explicit transaction is open.
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
+    /// Opens an explicit transaction.
+    pub fn begin(&mut self) -> Result<()> {
+        if self.in_transaction {
+            return Err(Error::Unsupported("nested transactions"));
+        }
+        self.in_transaction = true;
+        Ok(())
+    }
+
+    /// Commits an explicit transaction.
+    pub fn commit_transaction(&mut self) -> Result<()> {
+        if !self.in_transaction {
+            return Err(Error::Unsupported("no transaction is active"));
+        }
+        self.commit()?;
+        self.in_transaction = false;
+        Ok(())
+    }
+
+    /// Discards all changes of the current transaction.
+    pub fn rollback(&mut self) -> Result<()> {
+        if !self.in_transaction {
+            return Err(Error::Unsupported("no transaction is active"));
+        }
+        self.discard();
+        self.in_transaction = false;
+        Ok(())
+    }
+
+    /// Throws away staged pages and any journal that has not reached the
+    /// database file.
+    fn discard(&mut self) {
+        self.cache.clear();
+        self.dirty.clear();
+        if !self.started_writing {
+            let _ = self.delete_journal();
+        }
+        // Reload the header: in-memory values may include discarded changes.
+        if let Ok(header) = read_header(&mut self.file) {
+            self.header = header;
+            self.db_size_pages = self.header.database_size_pages;
+            self.original_pages = self.db_size_pages;
+        }
     }
 
     /// Commits all staged pages, updating the database header.

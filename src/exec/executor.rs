@@ -7,8 +7,8 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            BinaryOp, CreateIndex, CreateTable, Delete, DropTable, Expr, Insert, Literal, Select,
-            SelectItem, Statement, TableDef, TableRef, Update,
+            BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropTable, Expr,
+            Insert, JoinKind, Literal, Select, SelectItem, Statement, TableDef, TableRef, Update,
         },
         parser,
     },
@@ -24,7 +24,7 @@ use crate::{
     },
 };
 
-use super::eval::{self, RowContext};
+use super::eval::{self, RowContext, TableRow};
 
 /// The result of a query.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +39,7 @@ pub struct QueryResult {
 pub fn execute(pager: &mut Pager, sql: &str) -> Result<QueryResult> {
     match parser::parse_statement(sql)? {
         Statement::Select(select) => execute_select(pager, &select),
+        Statement::Compound(compound) => execute_compound(pager, &compound),
         Statement::Insert(insert) => {
             execute_insert(pager, &insert)?;
             Ok(QueryResult {
@@ -81,47 +82,76 @@ pub fn execute(pager: &mut Pager, sql: &str) -> Result<QueryResult> {
                 rows: Vec::new(),
             })
         }
+        Statement::Begin => {
+            pager.begin()?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        Statement::Commit => {
+            pager.commit_transaction()?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        Statement::Rollback => {
+            pager.rollback()?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
     }
 }
 
 struct Source {
-    table: Option<String>,
-    columns: Vec<String>,
+    tables: Vec<SourceTable>,
     rows: Vec<SourceRow>,
+}
+
+struct SourceTable {
+    name: String,
+    columns: Vec<String>,
 }
 
 struct SourceRow {
     values: Vec<Value>,
-    rowid: i64,
+    rowids: Vec<i64>,
+}
+
+/// Combined column count across all source tables.
+fn column_count(tables: &[SourceTable]) -> usize {
+    tables.iter().map(|table| table.columns.len()).sum()
+}
+
+/// Builds the per-table slices an expression is evaluated against.
+fn row_scope<'a>(tables: &'a [SourceTable], row: &'a SourceRow) -> Vec<TableRow<'a>> {
+    let mut scope = Vec::with_capacity(tables.len());
+    let mut offset = 0;
+    for (index, table) in tables.iter().enumerate() {
+        let width = table.columns.len();
+        scope.push(TableRow {
+            name: &table.name,
+            columns: &table.columns,
+            values: row.values.get(offset..offset + width).unwrap_or(&[]),
+            rowid: row.rowids.get(index).copied().unwrap_or(0),
+        });
+        offset += width;
+    }
+    scope
 }
 
 fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
-    if select.distinct {
-        return Err(Error::Unsupported("DISTINCT"));
-    }
-
-    let mut source = match &select.from {
-        Some(table_ref) => load_table(pager, table_ref, select.filter.as_ref())?,
-        None => Source {
-            table: None,
-            columns: Vec::new(),
-            rows: vec![SourceRow {
-                values: Vec::new(),
-                rowid: 0,
-            }],
-        },
-    };
+    let mut source = load_from(pager, &select.from, select.filter.as_ref())?;
 
     if let Some(filter) = &select.filter {
         let mut kept = Vec::with_capacity(source.rows.len());
-        for row in source.rows {
+        for row in source.rows.drain(..) {
             let keep = {
-                let context = RowContext {
-                    table: source.table.as_deref(),
-                    columns: &source.columns,
-                    values: &row.values,
-                    rowid: row.rowid,
-                };
+                let scope = row_scope(&source.tables, &row);
+                let context = RowContext { tables: &scope };
                 eval::is_truthy(&eval::eval(filter, &context)?)
             };
             if keep {
@@ -131,11 +161,227 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
         source.rows = kept;
     }
 
-    if !select.order_by.is_empty() {
-        sort_rows(&mut source, select)?;
+    let order_terms = select
+        .order_by
+        .iter()
+        .map(|term| Ok((resolve_order_expr(&term.expr, select)?, term.descending)))
+        .collect::<Result<Vec<_>>>()?;
+    let columns = output_columns(&source, select)?;
+
+    let mut rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    if is_aggregate_query(select, &order_terms) {
+        for group in group_indices(&source, &select.group_by)? {
+            let group_rows: Vec<&SourceRow> =
+                group.iter().map(|&index| &source.rows[index]).collect();
+            if let Some(having) = &select.having
+                && !eval::is_truthy(&eval_group(having, &group_rows, &source)?)
+            {
+                continue;
+            }
+            let order_keys = order_terms
+                .iter()
+                .map(|(expr, _)| eval_group(expr, &group_rows, &source))
+                .collect::<Result<Vec<_>>>()?;
+            let mut projected = Vec::new();
+            for item in &select.items {
+                match item {
+                    SelectItem::Wildcard => match group_rows.first() {
+                        Some(row) => projected.extend(row.values.iter().cloned()),
+                        None => {
+                            projected.extend(std::iter::repeat_n(
+                                Value::Null,
+                                column_count(&source.tables),
+                            ));
+                        }
+                    },
+                    SelectItem::Expr { expr, .. } => {
+                        projected.push(eval_group(expr, &group_rows, &source)?);
+                    }
+                }
+            }
+            rows.push((order_keys, projected));
+        }
+    } else {
+        for row in &source.rows {
+            let scope = row_scope(&source.tables, row);
+            let context = RowContext { tables: &scope };
+            let order_keys = order_terms
+                .iter()
+                .map(|(expr, _)| eval::eval(expr, &context))
+                .collect::<Result<Vec<_>>>()?;
+            let mut projected = Vec::new();
+            for item in &select.items {
+                match item {
+                    SelectItem::Wildcard => projected.extend(row.values.iter().cloned()),
+                    SelectItem::Expr { expr, .. } => projected.push(eval::eval(expr, &context)?),
+                }
+            }
+            rows.push((order_keys, projected));
+        }
     }
 
-    project(&source, select)
+    sort_rows_by_keys(&mut rows, &order_terms);
+    if select.distinct {
+        rows = dedupe(rows);
+    }
+
+    let (limit, offset) = row_limits(select)?;
+    let rows = rows
+        .into_iter()
+        .skip(offset)
+        .take(limit.unwrap_or(usize::MAX))
+        .map(|(_, row)| row)
+        .collect();
+    Ok(QueryResult { columns, rows })
+}
+
+fn execute_compound(pager: &mut Pager, compound: &Compound) -> Result<QueryResult> {
+    let mut result = execute_select(pager, &compound.parts[0])?;
+    for (op, part) in compound.ops.iter().zip(&compound.parts[1..]) {
+        let next = execute_select(pager, part)?;
+        if next.columns.len() != result.columns.len() {
+            return Err(Error::Constraint(format!(
+                "SELECTs to the left and right of {} do not have the same number of result columns",
+                compound_op_name(*op)
+            )));
+        }
+        result.rows = match op {
+            CompoundOp::UnionAll => result.rows.into_iter().chain(next.rows).collect(),
+            CompoundOp::Union => dedupe_values(result.rows.into_iter().chain(next.rows).collect()),
+            CompoundOp::Intersect => {
+                let right = dedupe_values(next.rows);
+                dedupe_values(result.rows)
+                    .into_iter()
+                    .filter(|row| right.iter().any(|other| rows_equal(other, row)))
+                    .collect()
+            }
+            CompoundOp::Except => {
+                let right = dedupe_values(next.rows);
+                dedupe_values(result.rows)
+                    .into_iter()
+                    .filter(|row| !right.iter().any(|other| rows_equal(other, row)))
+                    .collect()
+            }
+        };
+    }
+
+    if !compound.order_by.is_empty() {
+        let mut terms = Vec::with_capacity(compound.order_by.len());
+        for term in &compound.order_by {
+            terms.push((
+                order_column_index(&term.expr, &result.columns)?,
+                term.descending,
+            ));
+        }
+        result.rows.sort_by(|left, right| {
+            for (index, descending) in &terms {
+                let ordering = left[*index].sort_cmp(&right[*index]);
+                let ordering = if *descending {
+                    ordering.reverse()
+                } else {
+                    ordering
+                };
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            Ordering::Equal
+        });
+    }
+
+    let (limit, offset) = compound_limits(compound)?;
+    result.rows = result
+        .rows
+        .into_iter()
+        .skip(offset)
+        .take(limit.unwrap_or(usize::MAX))
+        .collect();
+    Ok(result)
+}
+
+fn compound_op_name(op: CompoundOp) -> &'static str {
+    match op {
+        CompoundOp::Union => "UNION",
+        CompoundOp::UnionAll => "UNION ALL",
+        CompoundOp::Intersect => "INTERSECT",
+        CompoundOp::Except => "EXCEPT",
+    }
+}
+
+fn order_column_index(expr: &Expr, columns: &[String]) -> Result<usize> {
+    if let Expr::Column { table: None, name } = expr
+        && let Some(index) = columns
+            .iter()
+            .position(|column| column.eq_ignore_ascii_case(name))
+    {
+        return Ok(index);
+    }
+    if let Expr::Literal(Literal::Integer(ordinal)) = expr
+        && let Ok(index) = usize::try_from(*ordinal)
+        && (1..=columns.len()).contains(&index)
+    {
+        return Ok(index - 1);
+    }
+    Err(Error::Unsupported(
+        "ORDER BY expression in a compound select",
+    ))
+}
+
+fn compound_limits(compound: &Compound) -> Result<(Option<usize>, usize)> {
+    let limit = match &compound.limit {
+        Some(expr) => limit_value(&eval_constant(expr)?),
+        None => None,
+    };
+    let offset = match &compound.offset {
+        Some(expr) => offset_value(&eval_constant(expr)?).unwrap_or(0),
+        None => 0,
+    };
+    Ok((limit, offset))
+}
+
+fn rows_equal(left: &[Value], right: &[Value]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| a.sort_cmp(b) == Ordering::Equal)
+}
+
+fn dedupe_values(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    'row: for row in rows {
+        for existing in &out {
+            if rows_equal(existing, &row) {
+                continue 'row;
+            }
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// Output column names, expanding wildcards.
+fn output_columns(source: &Source, select: &Select) -> Result<Vec<String>> {
+    let mut columns = Vec::new();
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard => {
+                if source.tables.is_empty() {
+                    return Err(Error::Syntax {
+                        message: "no tables specified".to_owned(),
+                        offset: 0,
+                    });
+                }
+                for table in &source.tables {
+                    columns.extend(table.columns.iter().cloned());
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                columns.push(alias.clone().unwrap_or_else(|| expr.to_string()));
+            }
+        }
+    }
+    Ok(columns)
 }
 
 fn load_table(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) -> Result<Source> {
@@ -178,19 +424,96 @@ fn load_table(pager: &mut Pager, table_ref: &TableRef, filter: Option<&Expr>) ->
         for &index in &alias_indices {
             values[index] = Value::Integer(rowid);
         }
-        rows.push(SourceRow { values, rowid });
+        rows.push(SourceRow {
+            values,
+            rowids: vec![rowid],
+        });
     }
 
     Ok(Source {
-        table: Some(
-            table_ref
+        tables: vec![SourceTable {
+            name: table_ref
                 .alias
                 .clone()
                 .unwrap_or_else(|| table_ref.name.clone()),
-        ),
-        columns,
+            columns,
+        }],
         rows,
     })
+}
+
+/// Loads the FROM clause, joining tables left to right.
+fn load_from(pager: &mut Pager, from: &[TableRef], filter: Option<&Expr>) -> Result<Source> {
+    if from.is_empty() {
+        return Ok(Source {
+            tables: Vec::new(),
+            rows: vec![SourceRow {
+                values: Vec::new(),
+                rowids: Vec::new(),
+            }],
+        });
+    }
+    if from.len() == 1 {
+        return load_table(pager, &from[0], filter);
+    }
+
+    let mut source = Source {
+        tables: Vec::new(),
+        rows: vec![SourceRow {
+            values: Vec::new(),
+            rowids: Vec::new(),
+        }],
+    };
+    for table_ref in from {
+        let right = load_table(pager, table_ref, None)?;
+        source = join(source, right, table_ref)?;
+    }
+    Ok(source)
+}
+
+/// Nested-loop join of `right` into `left`.
+fn join(mut left: Source, right: Source, table_ref: &TableRef) -> Result<Source> {
+    let right_table = right
+        .tables
+        .into_iter()
+        .next()
+        .ok_or(Error::InvalidDatabase("join without a table"))?;
+    let right_width = right_table.columns.len();
+    let mut tables = left.tables;
+    tables.push(right_table);
+
+    let mut rows = Vec::new();
+    for left_row in &left.rows {
+        let mut matched = false;
+        for right_row in &right.rows {
+            let mut values = left_row.values.clone();
+            values.extend(right_row.values.iter().cloned());
+            let mut rowids = left_row.rowids.clone();
+            rowids.extend(right_row.rowids.iter().copied());
+            let candidate = SourceRow { values, rowids };
+
+            if let Some(on) = &table_ref.on {
+                let scope = row_scope(&tables, &candidate);
+                let context = RowContext { tables: &scope };
+                if !eval::is_truthy(&eval::eval(on, &context)?) {
+                    continue;
+                }
+            }
+            matched = true;
+            rows.push(candidate);
+        }
+        if !matched && table_ref.join == JoinKind::Left {
+            let mut values = left_row.values.clone();
+            values.extend(std::iter::repeat_n(Value::Null, right_width));
+            let mut rowids = left_row.rowids.clone();
+            rowids.push(0);
+            rows.push(SourceRow { values, rowids });
+        }
+    }
+
+    left.tables = tables;
+    left.rows = rows;
+    Ok(left)
 }
 
 /// Builds index metadata for indexes we can parse and safely use.
@@ -303,30 +626,8 @@ fn index_lookup(
     Ok(rows)
 }
 
-fn sort_rows(source: &mut Source, select: &Select) -> Result<()> {
-    let mut terms = Vec::with_capacity(select.order_by.len());
-    for term in &select.order_by {
-        terms.push((resolve_order_expr(&term.expr, select)?, term.descending));
-    }
-
-    let mut keyed: Vec<(SourceRow, Vec<Value>)> = Vec::with_capacity(source.rows.len());
-    for row in source.rows.drain(..) {
-        let mut keys = Vec::with_capacity(terms.len());
-        {
-            let context = RowContext {
-                table: source.table.as_deref(),
-                columns: &source.columns,
-                values: &row.values,
-                rowid: row.rowid,
-            };
-            for (expr, _) in &terms {
-                keys.push(eval::eval(expr, &context)?);
-            }
-        }
-        keyed.push((row, keys));
-    }
-
-    keyed.sort_by(|(_, left), (_, right)| {
+fn sort_rows_by_keys(rows: &mut [(Vec<Value>, Vec<Value>)], terms: &[(Expr, bool)]) {
+    rows.sort_by(|(left, _), (right, _)| {
         for (index, (_, descending)) in terms.iter().enumerate() {
             let ordering = left[index].sort_cmp(&right[index]);
             let ordering = if *descending {
@@ -340,9 +641,6 @@ fn sort_rows(source: &mut Source, select: &Select) -> Result<()> {
         }
         Ordering::Equal
     });
-
-    source.rows = keyed.into_iter().map(|(row, _)| row).collect();
-    Ok(())
 }
 
 /// Resolves ORDER BY aliases and ordinals to the underlying expressions.
@@ -371,46 +669,273 @@ fn resolve_order_expr(expr: &Expr, select: &Select) -> Result<Expr> {
     Ok(expr.clone())
 }
 
-fn project(source: &Source, select: &Select) -> Result<QueryResult> {
-    let mut columns = Vec::new();
-    let mut rows: Vec<Vec<Value>> = vec![Vec::new(); source.rows.len()];
+fn is_aggregate_query(select: &Select, order_terms: &[(Expr, bool)]) -> bool {
+    !select.group_by.is_empty()
+        || select.having.is_some()
+        || select
+            .items
+            .iter()
+            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate(expr)))
+        || order_terms.iter().any(|(expr, _)| contains_aggregate(expr))
+}
 
-    for item in &select.items {
-        match item {
-            SelectItem::Wildcard => {
-                if source.table.is_none() {
-                    return Err(Error::Syntax {
-                        message: "no tables specified".to_owned(),
-                        offset: 0,
-                    });
-                }
-                columns.extend(source.columns.iter().cloned());
-                for (index, row) in source.rows.iter().enumerate() {
-                    rows[index].extend(row.values.iter().cloned());
-                }
-            }
-            SelectItem::Expr { expr, alias } => {
-                columns.push(alias.clone().unwrap_or_else(|| expr.to_string()));
-                for (index, row) in source.rows.iter().enumerate() {
-                    let context = RowContext {
-                        table: source.table.as_deref(),
-                        columns: &source.columns,
-                        values: &row.values,
-                        rowid: row.rowid,
-                    };
-                    rows[index].push(eval::eval(expr, &context)?);
-                }
-            }
+fn contains_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function { name, args } => {
+            eval::is_aggregate(name, args.len()) || args.iter().any(contains_aggregate)
+        }
+        Expr::Unary { expr, .. } | Expr::Parenthesized(expr) => contains_aggregate(expr),
+        Expr::Binary { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
+        Expr::InList { expr, list, .. } => {
+            contains_aggregate(expr) || list.iter().any(contains_aggregate)
+        }
+        Expr::Literal(_) | Expr::Column { .. } => false,
+    }
+}
+
+/// Row indexes grouped by the GROUP BY keys, in first-seen order.
+/// Without GROUP BY there is a single group, even when it is empty.
+fn group_indices(source: &Source, group_by: &[Expr]) -> Result<Vec<Vec<usize>>> {
+    if group_by.is_empty() {
+        return Ok(vec![(0..source.rows.len()).collect()]);
+    }
+    let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
+    for (index, row) in source.rows.iter().enumerate() {
+        let scope = row_scope(&source.tables, row);
+        let context = RowContext { tables: &scope };
+        let key = group_by
+            .iter()
+            .map(|expr| eval::eval(expr, &context))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some((_, indices)) = groups
+            .iter_mut()
+            .find(|(existing, _)| values_equal(existing, &key))
+        {
+            indices.push(index);
+        } else {
+            groups.push((key, vec![index]));
         }
     }
+    Ok(groups.into_iter().map(|(_, indices)| indices).collect())
+}
 
-    let (limit, offset) = row_limits(select)?;
-    let rows = rows
-        .into_iter()
-        .skip(offset)
-        .take(limit.unwrap_or(usize::MAX))
+fn values_equal(left: &[Value], right: &[Value]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| a.sort_cmp(b) == Ordering::Equal)
+}
+
+/// Evaluates an expression that may contain aggregate functions over a
+/// group of rows. Bare columns come from the group's first row.
+fn eval_group(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Value> {
+    let substituted = substitute_aggregates(expr, rows, source)?;
+    let empty_values: Vec<Value> = Vec::new();
+    let empty_scope: Vec<TableRow<'_>> = source
+        .tables
+        .iter()
+        .map(|table| TableRow {
+            name: &table.name,
+            columns: &table.columns,
+            values: &empty_values,
+            rowid: 0,
+        })
         .collect();
-    Ok(QueryResult { columns, rows })
+    let scope = match rows.first() {
+        Some(row) => row_scope(&source.tables, row),
+        None => empty_scope,
+    };
+    let context = RowContext { tables: &scope };
+    eval::eval(&substituted, &context)
+}
+
+/// Replaces aggregate calls with their computed values.
+fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> Result<Expr> {
+    Ok(match expr {
+        Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::Column { table, name } => Expr::Column {
+            table: table.clone(),
+            name: name.clone(),
+        },
+        Expr::Function { name, args } if eval::is_aggregate(name, args.len()) => {
+            Expr::Literal(value_to_literal(aggregate(name, args, rows, source)?))
+        }
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| substitute_aggregates(arg, rows, source))
+                .collect::<Result<_>>()?,
+        },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(substitute_aggregates(left, rows, source)?),
+            op: *op,
+            right: Box::new(substitute_aggregates(right, rows, source)?),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => Expr::Between {
+            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+            low: Box::new(substitute_aggregates(low, rows, source)?),
+            high: Box::new(substitute_aggregates(high, rows, source)?),
+            not: *not,
+        },
+        Expr::InList { expr, list, not } => Expr::InList {
+            expr: Box::new(substitute_aggregates(expr, rows, source)?),
+            list: list
+                .iter()
+                .map(|item| substitute_aggregates(item, rows, source))
+                .collect::<Result<_>>()?,
+            not: *not,
+        },
+        Expr::Parenthesized(expr) => {
+            Expr::Parenthesized(Box::new(substitute_aggregates(expr, rows, source)?))
+        }
+    })
+}
+
+fn value_to_literal(value: Value) -> Literal {
+    match value {
+        Value::Null => Literal::Null,
+        Value::Integer(value) => Literal::Integer(value),
+        Value::Real(value) => Literal::Real(value),
+        Value::Text(value) => Literal::Text(value),
+        Value::Blob(value) => Literal::Blob(value),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn aggregate(name: &str, args: &[Expr], rows: &[&SourceRow], source: &Source) -> Result<Value> {
+    let lower = name.to_ascii_lowercase();
+
+    if lower == "count"
+        && args.len() == 1
+        && matches!(&args[0], Expr::Column { table: None, name } if name == "*")
+    {
+        return Ok(Value::Integer(rows.len() as i64));
+    }
+    if args.len() != 1 {
+        return Err(Error::Function(name.to_owned()));
+    }
+
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        let scope = row_scope(&source.tables, row);
+        let context = RowContext { tables: &scope };
+        values.push(eval::eval(&args[0], &context)?);
+    }
+
+    Ok(match lower.as_str() {
+        "count" => Value::Integer(values.iter().filter(|value| !value.is_null()).count() as i64),
+        "sum" | "total" => {
+            let mut sum: Option<Value> = None;
+            for value in &values {
+                let Some(number) = eval::numeric(value) else {
+                    continue;
+                };
+                sum = Some(match (sum, number) {
+                    (None, eval::Num::Int(value)) => Value::Integer(value),
+                    (None, eval::Num::Real(value)) => Value::Real(value),
+                    (Some(Value::Integer(acc)), eval::Num::Int(value)) => acc
+                        .checked_add(value)
+                        .map_or(Value::Real(acc as f64 + value as f64), Value::Integer),
+                    (Some(Value::Integer(acc)), eval::Num::Real(value)) => {
+                        Value::Real(acc as f64 + value)
+                    }
+                    (Some(Value::Real(acc)), number) => Value::Real(acc + number.to_f64()),
+                    (Some(other), _) => other,
+                });
+            }
+            if lower == "total" {
+                match sum {
+                    Some(Value::Integer(value)) => Value::Real(value as f64),
+                    Some(Value::Real(value)) => Value::Real(value),
+                    _ => Value::Real(0.0),
+                }
+            } else {
+                sum.unwrap_or(Value::Null)
+            }
+        }
+        "avg" => {
+            let mut sum = 0.0;
+            let mut count = 0u32;
+            for value in &values {
+                if let Some(number) = eval::numeric(value) {
+                    sum += number.to_f64();
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                Value::Null
+            } else {
+                Value::Real(sum / f64::from(count))
+            }
+        }
+        "min" | "max" => {
+            let mut best: Option<Value> = None;
+            for value in values {
+                if value.is_null() {
+                    continue;
+                }
+                best = Some(match best {
+                    None => value,
+                    Some(current) => {
+                        let ordering = value.sort_cmp(&current);
+                        let replace = if lower == "min" {
+                            ordering == Ordering::Less
+                        } else {
+                            ordering == Ordering::Greater
+                        };
+                        if replace { value } else { current }
+                    }
+                });
+            }
+            best.unwrap_or(Value::Null)
+        }
+        "group_concat" => {
+            let parts: Vec<String> = values
+                .iter()
+                .filter(|value| !value.is_null())
+                .map(Value::to_cli_string)
+                .collect();
+            if parts.is_empty() {
+                Value::Null
+            } else {
+                Value::Text(parts.join(","))
+            }
+        }
+        _ => return Err(Error::Function(name.to_owned())),
+    })
+}
+
+fn dedupe(rows: Vec<(Vec<Value>, Vec<Value>)>) -> Vec<(Vec<Value>, Vec<Value>)> {
+    let mut out: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    'row: for entry in rows {
+        for existing in &out {
+            if existing.1.len() == entry.1.len()
+                && existing
+                    .1
+                    .iter()
+                    .zip(&entry.1)
+                    .all(|(a, b)| a.sort_cmp(b) == Ordering::Equal)
+            {
+                continue 'row;
+            }
+        }
+        out.push(entry);
+    }
+    out
 }
 
 fn row_limits(select: &Select) -> Result<(Option<usize>, usize)> {
@@ -426,12 +951,7 @@ fn row_limits(select: &Select) -> Result<(Option<usize>, usize)> {
 }
 
 fn eval_constant(expr: &Expr) -> Result<Value> {
-    let context = RowContext {
-        table: None,
-        columns: &[],
-        values: &[],
-        rowid: 0,
-    };
+    let context = RowContext { tables: &[] };
     eval::eval(expr, &context)
 }
 
@@ -615,7 +1135,7 @@ fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
     ]);
     BtreeWriter::table(pager, 1).insert_row(schema_rowid, &payload)?;
     pager.bump_schema_cookie();
-    pager.commit()
+    finish(pager)
 }
 
 fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
@@ -626,12 +1146,13 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
     for (rowid, values) in rows {
         let matches = match &delete.filter {
             Some(filter) => {
-                let context = RowContext {
-                    table: Some(&delete.table),
+                let scope = [TableRow {
+                    name: &delete.table,
                     columns: &columns,
                     values: &values,
                     rowid,
-                };
+                }];
+                let context = RowContext { tables: &scope };
                 eval::is_truthy(&eval::eval(filter, &context)?)
             }
             None => true,
@@ -646,7 +1167,7 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<()> {
         delete_index_entries(pager, &indexes, &values, rowid)?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
     }
-    pager.commit()
+    finish(pager)
 }
 
 fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
@@ -656,12 +1177,13 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
 
     let mut changes = Vec::new();
     for (rowid, values) in rows {
-        let context = RowContext {
-            table: Some(&update.table),
+        let scope = [TableRow {
+            name: &update.table,
             columns: &columns,
             values: &values,
             rowid,
-        };
+        }];
+        let context = RowContext { tables: &scope };
         let matches = match &update.filter {
             Some(filter) => eval::is_truthy(&eval::eval(filter, &context)?),
             None => true,
@@ -711,7 +1233,16 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
         BtreeWriter::table(pager, root).delete_row(old_rowid)?;
         BtreeWriter::table(pager, root).insert_row(new_rowid, &record::encode(&new_values))?;
     }
-    pager.commit()
+    finish(pager)
+}
+
+/// Commits unless an explicit transaction is open.
+fn finish(pager: &mut Pager) -> Result<()> {
+    if pager.in_transaction() {
+        Ok(())
+    } else {
+        pager.commit()
+    }
 }
 
 fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
@@ -751,7 +1282,7 @@ fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
         writer.insert_row(schema_rowid, &payload)?;
     }
     pager.bump_schema_cookie();
-    pager.commit()
+    finish(pager)
 }
 
 fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
@@ -804,7 +1335,7 @@ fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
         writer.insert_row(rowid, &record::encode(&values))?;
     }
     pager.bump_schema_cookie();
-    pager.commit()
+    finish(pager)
 }
 
 fn schema_text(values: &[Value], index: usize) -> Result<String> {
@@ -886,5 +1417,5 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
         }
         insert_index_entries(pager, &indexes, &resolved, rowid)?;
     }
-    pager.commit()
+    finish(pager)
 }

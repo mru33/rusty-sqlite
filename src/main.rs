@@ -44,7 +44,16 @@ fn run_query(path: &str, sql: &str) -> rusty_sqlite::Result<()> {
         .is_some_and(|word| {
             matches!(
                 word.to_ascii_uppercase().as_str(),
-                "INSERT" | "UPDATE" | "DELETE" | "CREATE" | "DROP" | "ALTER" | "REPLACE"
+                "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "CREATE"
+                    | "DROP"
+                    | "ALTER"
+                    | "REPLACE"
+                    | "BEGIN"
+                    | "COMMIT"
+                    | "ROLLBACK"
             )
         });
     let mut pager = if writes {

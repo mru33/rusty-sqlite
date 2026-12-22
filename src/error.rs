@@ -22,8 +22,12 @@ pub enum Error {
     TableNotFound(String),
     /// A column could not be resolved.
     NoSuchColumn(String),
+    /// A column name matched more than one table.
+    AmbiguousColumn(String),
     /// A constraint was violated.
     Constraint(String),
+    /// A SQL function does not exist.
+    Function(String),
 }
 
 impl fmt::Display for Error {
@@ -37,7 +41,9 @@ impl fmt::Display for Error {
             Self::Unsupported(what) => write!(f, "not implemented: {what}"),
             Self::TableNotFound(name) => write!(f, "no such table: {name}"),
             Self::NoSuchColumn(name) => write!(f, "no such column: {name}"),
+            Self::AmbiguousColumn(name) => write!(f, "ambiguous column name: {name}"),
             Self::Constraint(message) => write!(f, "constraint failed: {message}"),
+            Self::Function(name) => write!(f, "no such function: {name}"),
         }
     }
 }

@@ -4,8 +4,9 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            BinaryOp, ColumnDef, CreateIndex, CreateTable, Delete, DropTable, Expr, Insert,
-            Literal, OrderTerm, Select, SelectItem, Statement, TableDef, TableRef, UnaryOp, Update,
+            BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable, Delete, DropTable,
+            Expr, Insert, JoinKind, Literal, OrderTerm, Select, SelectItem, Statement, TableDef,
+            TableRef, UnaryOp, Update,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -129,7 +130,7 @@ impl<'a> Parser<'a> {
 
     fn parse_statement(&mut self) -> Result<Statement> {
         let statement = if self.eat_keyword(Keyword::Select) {
-            Statement::Select(self.parse_select()?)
+            self.parse_select_statement()?
         } else if self.eat_keyword(Keyword::Insert) {
             Statement::Insert(self.parse_insert()?)
         } else if self.peek_is_keyword(Keyword::Create) {
@@ -149,6 +150,15 @@ impl<'a> Parser<'a> {
             Statement::Update(self.parse_update()?)
         } else if self.eat_keyword(Keyword::Delete) {
             Statement::Delete(self.parse_delete()?)
+        } else if self.eat_keyword(Keyword::Begin) {
+            self.eat_keyword(Keyword::Transaction);
+            Statement::Begin
+        } else if self.eat_keyword(Keyword::Commit) {
+            self.eat_keyword(Keyword::Transaction);
+            Statement::Commit
+        } else if self.eat_keyword(Keyword::Rollback) {
+            self.eat_keyword(Keyword::Transaction);
+            Statement::Rollback
         } else {
             return self.syntax(format!("expected a statement, found {:?}", self.peek()));
         };
@@ -159,7 +169,47 @@ impl<'a> Parser<'a> {
         Ok(statement)
     }
 
-    fn parse_select(&mut self) -> Result<Select> {
+    fn parse_select_statement(&mut self) -> Result<Statement> {
+        let mut parts = vec![self.parse_select_core()?];
+        let mut ops = Vec::new();
+        loop {
+            let op = if self.eat_keyword(Keyword::Union) {
+                if self.eat_keyword(Keyword::All) {
+                    CompoundOp::UnionAll
+                } else {
+                    CompoundOp::Union
+                }
+            } else if self.eat_keyword(Keyword::Intersect) {
+                CompoundOp::Intersect
+            } else if self.eat_keyword(Keyword::Except) {
+                CompoundOp::Except
+            } else {
+                break;
+            };
+            ops.push(op);
+            self.expect_keyword(Keyword::Select)?;
+            parts.push(self.parse_select_core()?);
+        }
+
+        let (order_by, limit, offset) = self.parse_select_tail()?;
+        if ops.is_empty() {
+            let mut select = parts.pop().expect("there is always one part");
+            select.order_by = order_by;
+            select.limit = limit;
+            select.offset = offset;
+            Ok(Statement::Select(select))
+        } else {
+            Ok(Statement::Compound(Compound {
+                parts,
+                ops,
+                order_by,
+                limit,
+                offset,
+            }))
+        }
+    }
+
+    fn parse_select_core(&mut self) -> Result<Select> {
         let distinct = if self.eat_keyword(Keyword::Distinct) {
             true
         } else {
@@ -173,9 +223,9 @@ impl<'a> Parser<'a> {
         }
 
         let from = if self.eat_keyword(Keyword::From) {
-            Some(self.parse_table_ref()?)
+            self.parse_from()?
         } else {
-            None
+            Vec::new()
         };
 
         let filter = if self.eat_keyword(Keyword::Where) {
@@ -184,6 +234,34 @@ impl<'a> Parser<'a> {
             None
         };
 
+        let mut group_by = Vec::new();
+        if self.eat_keyword(Keyword::Group) {
+            self.expect_keyword(Keyword::By)?;
+            group_by.push(self.parse_expr()?);
+            while self.eat_punct(Punct::Comma) {
+                group_by.push(self.parse_expr()?);
+            }
+        }
+        let having = if self.eat_keyword(Keyword::Having) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        Ok(Select {
+            distinct,
+            items,
+            from,
+            filter,
+            group_by,
+            having,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        })
+    }
+
+    fn parse_select_tail(&mut self) -> Result<(Vec<OrderTerm>, Option<Expr>, Option<Expr>)> {
         let mut order_by = Vec::new();
         if self.eat_keyword(Keyword::Order) {
             self.expect_keyword(Keyword::By)?;
@@ -207,16 +285,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-
-        Ok(Select {
-            distinct,
-            items,
-            from,
-            filter,
-            order_by,
-            limit,
-            offset,
-        })
+        Ok((order_by, limit, offset))
     }
 
     fn parse_select_item(&mut self) -> Result<SelectItem> {
@@ -232,14 +301,49 @@ impl<'a> Parser<'a> {
         Ok(SelectItem::Expr { expr, alias })
     }
 
-    fn parse_table_ref(&mut self) -> Result<TableRef> {
+    fn parse_from(&mut self) -> Result<Vec<TableRef>> {
+        let mut tables = vec![self.parse_table_ref(JoinKind::Plain)?];
+        loop {
+            let join = if self.eat_punct(Punct::Comma) {
+                JoinKind::Plain
+            } else if self.eat_keyword(Keyword::Join) {
+                JoinKind::Inner
+            } else if self.eat_keyword(Keyword::Inner) {
+                self.expect_keyword(Keyword::Join)?;
+                JoinKind::Inner
+            } else if self.eat_keyword(Keyword::Cross) {
+                self.expect_keyword(Keyword::Join)?;
+                JoinKind::Cross
+            } else if self.eat_keyword(Keyword::Left) {
+                self.eat_keyword(Keyword::Outer);
+                self.expect_keyword(Keyword::Join)?;
+                JoinKind::Left
+            } else {
+                break;
+            };
+            tables.push(self.parse_table_ref(join)?);
+        }
+        Ok(tables)
+    }
+
+    fn parse_table_ref(&mut self, join: JoinKind) -> Result<TableRef> {
         let name = self.ident()?;
         let alias = if self.eat_keyword(Keyword::As) || matches!(self.peek(), TokenKind::Ident(_)) {
             Some(self.ident()?)
         } else {
             None
         };
-        Ok(TableRef { name, alias })
+        let on = if self.eat_keyword(Keyword::On) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(TableRef {
+            name,
+            alias,
+            join,
+            on,
+        })
     }
 
     fn parse_insert(&mut self) -> Result<Insert> {
@@ -596,9 +700,16 @@ impl<'a> Parser<'a> {
                 if self.eat_punct(Punct::LParen) {
                     let mut args = Vec::new();
                     if !self.eat_punct(Punct::RParen) {
-                        args.push(self.parse_expr()?);
-                        while self.eat_punct(Punct::Comma) {
+                        if self.eat_punct(Punct::Star) {
+                            args.push(Expr::Column {
+                                table: None,
+                                name: "*".to_owned(),
+                            });
+                        } else {
                             args.push(self.parse_expr()?);
+                            while self.eat_punct(Punct::Comma) {
+                                args.push(self.parse_expr()?);
+                            }
                         }
                         self.expect_punct(Punct::RParen)?;
                     }
@@ -869,7 +980,7 @@ mod tests {
             "SELECT a, b AS x FROM t WHERE a = 1 AND b IS NOT NULL ORDER BY x DESC LIMIT 2 OFFSET 1",
         );
         assert_eq!(select.items.len(), 2);
-        assert_eq!(select.from.unwrap().name, "t");
+        assert_eq!(select.from[0].name, "t");
         assert!(select.filter.is_some());
         assert_eq!(select.order_by.len(), 1);
         assert!(select.order_by[0].descending);

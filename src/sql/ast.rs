@@ -234,6 +234,19 @@ pub enum SelectItem {
     },
 }
 
+/// Join type of a table in the FROM clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    /// The first table, or one joined by a comma.
+    Plain,
+    /// `INNER JOIN` or bare `JOIN`.
+    Inner,
+    /// `LEFT [OUTER] JOIN`.
+    Left,
+    /// `CROSS JOIN`.
+    Cross,
+}
+
 /// A table in the FROM clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableRef {
@@ -241,6 +254,10 @@ pub struct TableRef {
     pub name: String,
     /// Optional alias.
     pub alias: Option<String>,
+    /// How the table is joined to the previous ones.
+    pub join: JoinKind,
+    /// Optional `ON` condition.
+    pub on: Option<Expr>,
 }
 
 /// One ORDER BY term.
@@ -259,10 +276,14 @@ pub struct Select {
     pub distinct: bool,
     /// Output columns.
     pub items: Vec<SelectItem>,
-    /// Source table.
-    pub from: Option<TableRef>,
+    /// Source tables.
+    pub from: Vec<TableRef>,
     /// WHERE clause.
     pub filter: Option<Expr>,
+    /// GROUP BY expressions.
+    pub group_by: Vec<Expr>,
+    /// HAVING clause.
+    pub having: Option<Expr>,
     /// ORDER BY terms.
     pub order_by: Vec<OrderTerm>,
     /// LIMIT expression.
@@ -337,11 +358,42 @@ pub struct CreateIndex {
     pub sql: String,
 }
 
+/// How two SELECT results are combined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompoundOp {
+    /// `UNION`
+    Union,
+    /// `UNION ALL`
+    UnionAll,
+    /// `INTERSECT`
+    Intersect,
+    /// `EXCEPT`
+    Except,
+}
+
+/// A compound SELECT (`UNION`, `INTERSECT`, `EXCEPT`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Compound {
+    /// The SELECT parts; `ops[i]` combines `parts[i]` with `parts[i + 1]`.
+    pub parts: Vec<Select>,
+    /// Operators between consecutive parts.
+    pub ops: Vec<CompoundOp>,
+    /// ORDER BY applied to the combined result.
+    pub order_by: Vec<OrderTerm>,
+    /// LIMIT applied to the combined result.
+    pub limit: Option<Expr>,
+    /// OFFSET applied to the combined result.
+    pub offset: Option<Expr>,
+}
+
 /// A parsed statement.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Statement {
     /// A SELECT query.
     Select(Select),
+    /// A compound SELECT.
+    Compound(Compound),
     /// An INSERT statement.
     Insert(Insert),
     /// A CREATE TABLE statement.
@@ -354,6 +406,12 @@ pub enum Statement {
     Update(Update),
     /// A DELETE statement.
     Delete(Delete),
+    /// `BEGIN [TRANSACTION]`
+    Begin,
+    /// `COMMIT [TRANSACTION]`
+    Commit,
+    /// `ROLLBACK [TRANSACTION]`
+    Rollback,
 }
 
 /// A column declaration from `CREATE TABLE`.

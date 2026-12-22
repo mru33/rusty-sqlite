@@ -338,6 +338,34 @@ fn index_maintenance_is_visible_to_reference_sqlite() {
 }
 
 #[test]
+fn transactions_roll_back_and_commit() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("transaction");
+    let _ = fs::remove_file(&db);
+    sqlite3(&db, "CREATE TABLE t(x INTEGER);");
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "BEGIN").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (1)").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (2)").unwrap();
+        executor::execute(&mut pager, "ROLLBACK").unwrap();
+        executor::execute(&mut pager, "BEGIN TRANSACTION").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (3)").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (4)").unwrap();
+        executor::execute(&mut pager, "COMMIT").unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "SELECT * FROM t ORDER BY x;").trim(), "3\n4");
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
 fn uncommitted_changes_are_discarded() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

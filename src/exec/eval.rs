@@ -11,16 +11,22 @@ use crate::{
     storage::record::Value,
 };
 
-/// The row an expression is evaluated against.
-pub struct RowContext<'a> {
-    /// Table name or alias, for qualified column references.
-    pub table: Option<&'a str>,
-    /// Column names, in record order.
+/// One table's slice of the current row.
+pub struct TableRow<'a> {
+    /// Table name or alias.
+    pub name: &'a str,
+    /// Column names.
     pub columns: &'a [String],
-    /// Column values, in record order.
+    /// Column values, parallel to `columns`.
     pub values: &'a [Value],
-    /// The rowid of the current row.
+    /// Rowid of the row in this table.
     pub rowid: i64,
+}
+
+/// The row (or joined rows) an expression is evaluated against.
+pub struct RowContext<'a> {
+    /// One entry per table in the FROM clause.
+    pub tables: &'a [TableRow<'a>],
 }
 
 /// Evaluates an expression against a row.
@@ -29,14 +35,7 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
     Ok(match expr {
         Expr::Literal(literal) => literal_value(literal),
         Expr::Parenthesized(inner) => eval(inner, context)?,
-        Expr::Column { table, name } => {
-            if let (Some(qualifier), Some(actual)) = (table, context.table)
-                && !qualifier.eq_ignore_ascii_case(actual)
-            {
-                return Err(Error::NoSuchColumn(format!("{qualifier}.{name}")));
-            }
-            resolve_column(name, context)?
-        }
+        Expr::Column { table, name } => resolve_column(table.as_deref(), name, context)?,
         Expr::Unary { op, expr } => {
             let value = eval(expr, context)?;
             match op {
@@ -128,8 +127,24 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
             };
             if *not { logical_not(&result) } else { result }
         }
-        Expr::Function { .. } => return Err(Error::Unsupported("SQL functions")),
+        Expr::Function { name, args } => {
+            let values = args
+                .iter()
+                .map(|arg| eval(arg, context))
+                .collect::<Result<Vec<_>>>()?;
+            scalar_function(name, &values)?
+        }
     })
+}
+
+/// Whether a function call is an aggregate.
+#[must_use]
+pub fn is_aggregate(name: &str, arg_count: usize) -> bool {
+    match name.to_ascii_lowercase().as_str() {
+        "count" | "sum" | "total" | "avg" | "group_concat" => true,
+        "min" | "max" => arg_count <= 1,
+        _ => false,
+    }
 }
 
 /// Whether a value is true in a boolean context (WHERE, AND, ...).
@@ -147,21 +162,56 @@ fn literal_value(literal: &Literal) -> Value {
     }
 }
 
-fn resolve_column(name: &str, context: &RowContext<'_>) -> Result<Value> {
-    if let Some(index) = context
+fn resolve_column(table: Option<&str>, name: &str, context: &RowContext<'_>) -> Result<Value> {
+    if let Some(qualifier) = table {
+        let source = context
+            .tables
+            .iter()
+            .find(|source| source.name.eq_ignore_ascii_case(qualifier))
+            .ok_or_else(|| Error::NoSuchColumn(format!("{qualifier}.{name}")))?;
+        return column_from(source, name)
+            .or_else(|| rowid_from(source, name))
+            .ok_or_else(|| Error::NoSuchColumn(format!("{qualifier}.{name}")));
+    }
+
+    let mut found = None;
+    for source in context.tables {
+        if let Some(value) = column_from(source, name) {
+            if found.is_some() {
+                return Err(Error::AmbiguousColumn(name.to_owned()));
+            }
+            found = Some(value);
+        }
+    }
+    if let Some(value) = found {
+        return Ok(value);
+    }
+    if is_rowid_name(name) {
+        return match context.tables {
+            [] => Err(Error::NoSuchColumn(name.to_owned())),
+            [single] => Ok(Value::Integer(single.rowid)),
+            _ => Err(Error::AmbiguousColumn(name.to_owned())),
+        };
+    }
+    Err(Error::NoSuchColumn(name.to_owned()))
+}
+
+fn column_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
+    source
         .columns
         .iter()
         .position(|column| column.eq_ignore_ascii_case(name))
-    {
-        return Ok(context.values.get(index).cloned().unwrap_or(Value::Null));
-    }
-    if ["rowid", "_rowid_", "oid"]
+        .map(|index| source.values.get(index).cloned().unwrap_or(Value::Null))
+}
+
+fn rowid_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
+    is_rowid_name(name).then_some(Value::Integer(source.rowid))
+}
+
+fn is_rowid_name(name: &str) -> bool {
+    ["rowid", "_rowid_", "oid"]
         .iter()
         .any(|alias| name.eq_ignore_ascii_case(alias))
-    {
-        return Ok(Value::Integer(context.rowid));
-    }
-    Err(Error::NoSuchColumn(name.to_owned()))
 }
 
 fn apply_binary(op: BinaryOp, left: &Value, right: &Value) -> Value {
@@ -271,11 +321,13 @@ fn like_match(pattern: &[char], text: &[char]) -> bool {
     }
 }
 
-enum Num {
+/// A numeric view of a value, as SQLite uses in arithmetic.
+pub enum Num {
+    /// An integer.
     Int(i64),
+    /// A float.
     Real(f64),
 }
-
 impl Num {
     fn into_value(self) -> Value {
         match self {
@@ -284,14 +336,18 @@ impl Num {
         }
     }
 
-    fn to_f64(&self) -> f64 {
+    /// The value as a float.
+    #[must_use]
+    pub fn to_f64(&self) -> f64 {
         match self {
             Self::Int(value) => *value as f64,
             Self::Real(value) => *value,
         }
     }
 
-    fn to_i64(&self) -> i64 {
+    /// The value as an integer (truncating reals).
+    #[must_use]
+    pub fn to_i64(&self) -> i64 {
         match self {
             Self::Int(value) => *value,
             Self::Real(value) => *value as i64,
@@ -299,7 +355,9 @@ impl Num {
     }
 }
 
-fn numeric(value: &Value) -> Option<Num> {
+/// SQLite's numeric conversion of a value, if it has one.
+#[must_use]
+pub fn numeric(value: &Value) -> Option<Num> {
     match value {
         Value::Null => None,
         Value::Integer(value) => Some(Num::Int(*value)),
@@ -389,6 +447,212 @@ fn apply_f64(op: BinaryOp, left: f64, right: f64) -> f64 {
     }
 }
 
+/// Applies a scalar SQL function to already-evaluated arguments.
+#[allow(clippy::too_many_lines)]
+fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
+    let lower = name.to_ascii_lowercase();
+    Ok(match lower.as_str() {
+        "abs" => match args {
+            [value] => match numeric(value) {
+                Some(Num::Int(value)) => value
+                    .checked_abs()
+                    .map_or(Value::Real((value as f64).abs()), Value::Integer),
+                Some(Num::Real(value)) => Value::Real(value.abs()),
+                None => Value::Null,
+            },
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "length" => match args {
+            [Value::Null] => Value::Null,
+            [Value::Blob(blob)] => Value::Integer(blob.len() as i64),
+            [Value::Text(text)] => Value::Integer(text.chars().count() as i64),
+            [value] => Value::Integer(value.to_cli_string().chars().count() as i64),
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "lower" | "upper" => match args {
+            [Value::Null] => Value::Null,
+            [value] => {
+                let text = value.to_cli_string();
+                Value::Text(if lower == "lower" {
+                    text.to_lowercase()
+                } else {
+                    text.to_uppercase()
+                })
+            }
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "substr" | "substring" => {
+            let (value, start, value_len) = match args {
+                [value, start] => (value, start, None),
+                [value, start, value_len] => (value, start, Some(value_len)),
+                _ => return Err(Error::Function(name.to_owned())),
+            };
+            let Some(start) = numeric(start) else {
+                return Ok(Value::Null);
+            };
+            let length = match value_len {
+                Some(value_len) => {
+                    let Some(length) = numeric(value_len) else {
+                        return Ok(Value::Null);
+                    };
+                    Some(length.to_i64())
+                }
+                None => None,
+            };
+            substr(&value.to_cli_string(), start.to_i64(), length)
+        }
+        "coalesce" | "ifnull" => args
+            .iter()
+            .find(|value| !value.is_null())
+            .cloned()
+            .unwrap_or(Value::Null),
+        "nullif" => match args {
+            [left, right] => {
+                if left.compare(right) == Some(Ordering::Equal) {
+                    Value::Null
+                } else {
+                    left.clone()
+                }
+            }
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "typeof" => match args {
+            [value] => Value::Text(
+                match value {
+                    Value::Null => "null",
+                    Value::Integer(_) => "integer",
+                    Value::Real(_) => "real",
+                    Value::Text(_) => "text",
+                    Value::Blob(_) => "blob",
+                }
+                .to_owned(),
+            ),
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "round" => match args {
+            [value] => match numeric(value) {
+                Some(number) => Value::Real(number.to_f64().round()),
+                None => Value::Null,
+            },
+            [value, digits] => match (numeric(value), numeric(digits)) {
+                (Some(number), Some(digits)) => {
+                    let factor =
+                        10f64.powi(i32::try_from(digits.to_i64()).unwrap_or(0).clamp(0, 30));
+                    Value::Real((number.to_f64() * factor).round() / factor)
+                }
+                _ => Value::Null,
+            },
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "trim" | "ltrim" | "rtrim" => match args {
+            [Value::Null] | [Value::Null, _] => Value::Null,
+            [value] => {
+                let text = value.to_cli_string();
+                Value::Text(match lower.as_str() {
+                    "trim" => text.trim().to_owned(),
+                    "ltrim" => text.trim_start().to_owned(),
+                    _ => text.trim_end().to_owned(),
+                })
+            }
+            [value, chars] => {
+                let text = value.to_cli_string();
+                let chars = chars.to_cli_string();
+                let set: Vec<char> = chars.chars().collect();
+                let trimmed = match lower.as_str() {
+                    "trim" => text.trim_matches(|c| set.contains(&c)),
+                    "ltrim" => text.trim_start_matches(|c| set.contains(&c)),
+                    _ => text.trim_end_matches(|c| set.contains(&c)),
+                };
+                Value::Text(trimmed.to_owned())
+            }
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "replace" => match args {
+            [value, from, to] => {
+                if from.is_null() || to.is_null() {
+                    Value::Null
+                } else {
+                    let text = value.to_cli_string();
+                    let from = from.to_cli_string();
+                    if from.is_empty() {
+                        Value::Text(text)
+                    } else {
+                        Value::Text(text.replace(&from, &to.to_cli_string()))
+                    }
+                }
+            }
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "instr" => match args {
+            [haystack, needle] => {
+                if haystack.is_null() || needle.is_null() {
+                    Value::Null
+                } else {
+                    let haystack = haystack.to_cli_string();
+                    let needle = needle.to_cli_string();
+                    // Character position, 1-based, 0 when absent.
+                    let position = if needle.is_empty() {
+                        1
+                    } else if let Some(byte) = haystack.find(&needle) {
+                        haystack[..byte].chars().count() + 1
+                    } else {
+                        0
+                    };
+                    Value::Integer(position as i64)
+                }
+            }
+            _ => return Err(Error::Function(name.to_owned())),
+        },
+        "min" | "max" => {
+            if args.len() < 2 {
+                return Err(Error::Function(name.to_owned()));
+            }
+            let mut best = args[0].clone();
+            for value in &args[1..] {
+                if value.is_null() {
+                    return Ok(Value::Null);
+                }
+                let ordering = value.sort_cmp(&best);
+                let replace = if lower == "min" {
+                    ordering == Ordering::Less
+                } else {
+                    ordering == Ordering::Greater
+                };
+                if replace {
+                    best = value.clone();
+                }
+            }
+            if best.is_null() { Value::Null } else { best }
+        }
+        _ => return Err(Error::Function(name.to_owned())),
+    })
+}
+
+/// SQLite's `substr`: 1-based, negative starts count from the end.
+fn substr(text: &str, start: i64, length: Option<i64>) -> Value {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len() as i64;
+
+    let (begin, length) = match start.cmp(&0) {
+        Ordering::Greater => (start - 1, length),
+        Ordering::Equal => (0, length.map(|length| length - 1)),
+        Ordering::Less => ((n + start).max(0), length),
+    };
+    let begin = usize::try_from(begin.clamp(0, n)).unwrap_or(0);
+    let end = match length {
+        None => chars.len(),
+        Some(length) if length >= 0 => usize::try_from(begin as i64 + length)
+            .unwrap_or(usize::MAX)
+            .min(chars.len()),
+        Some(length) => usize::try_from((begin as i64 + length).max(0)).unwrap_or(0),
+    };
+    if end <= begin {
+        Value::Text(String::new())
+    } else {
+        Value::Text(chars[begin..end].iter().collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,12 +667,7 @@ mod tests {
         let SelectItem::Expr { expr, .. } = &select.items[0] else {
             panic!("expected an expression");
         };
-        let context = RowContext {
-            table: None,
-            columns: &[],
-            values: &[],
-            rowid: 0,
-        };
+        let context = RowContext { tables: &[] };
         eval(expr, &context).unwrap()
     }
 

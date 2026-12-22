@@ -11,15 +11,20 @@ sqllogictest test.
 | `SELECT` from table | done | tests/sql_differential.rs |
 | Expressions, `WHERE` | done | tests/sql_differential.rs |
 | `ORDER BY`, `LIMIT`/`OFFSET` | done | tests/sql_differential.rs |
-| `DISTINCT` | planned | |
-| Scalar functions | planned | |
+| `DISTINCT` | done | tests/sql_differential.rs |
+| Scalar functions | done | tests/sql_differential.rs |
 | `CREATE TABLE` | done | tests/write_path.rs |
 | `INSERT` | done | tests/write_path.rs |
 | `UPDATE`, `DELETE` | done | tests/write_path.rs |
 | Indexes | done: create, maintain, equality lookup | tests/write_path.rs |
-| Joins | planned | |
-| Aggregates, `GROUP BY` | planned | |
-| Transactions | planned | |
+| Joins | done: comma, INNER, LEFT, CROSS | tests/sql_differential.rs |
+| Aggregates, `GROUP BY` | done: aggregates, GROUP BY, HAVING, DISTINCT | tests/sql_differential.rs |
+| Scalar functions | done: common built-ins | tests/sql_differential.rs |
+| Compound selects | done: UNION, UNION ALL, INTERSECT, EXCEPT | tests/sql_differential.rs |
+| Transactions | done: BEGIN/COMMIT/ROLLBACK | tests/write_path.rs |
+| Savepoints | planned | |
+| Subqueries | planned | |
+| Collations | planned | |
 | WAL | planned | |
 
 ## File format
@@ -48,6 +53,8 @@ sqllogictest test.
 - Index lookups cover only equality probes on the first index column;
   range scans and index-ordered results are not planned yet.
 - `DROP INDEX` is not implemented; `DROP TABLE` frees its indexes.
+- Subqueries, `COLLATE` (NOCASE/RTRIM), savepoints and WITHOUT ROWID
+  tables are not implemented yet.
 - The freelist is not reused; pages freed by future DELETE/DROP will need it.
 
 ## CLI
