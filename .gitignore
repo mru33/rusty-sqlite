@@ -1,6 +1,9 @@
 # Build artifacts
 /target/
 
+# Scratch / working notes
+/tmp/
+
 # Downloaded reference SQLite (see scripts/fetch-sqlite.sh)
 /no rust/
 
