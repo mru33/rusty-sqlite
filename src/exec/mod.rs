@@ -1,6 +1,7 @@
 //! Query execution engine.
 
 mod accumulator;
+mod alter;
 pub mod batch;
 pub mod datetime;
 pub mod eval;

@@ -24,6 +24,8 @@ pub struct ScanSpec {
     pub alias_indices: Vec<usize>,
     /// Declared column affinities.
     pub affinities: Vec<Affinity>,
+    /// Defaults for columns missing from older records, with affinity applied.
+    pub defaults: Vec<(usize, Value)>,
     /// Inclusive lower rowid bound.
     pub start: Option<i64>,
     /// Inclusive upper rowid bound.
@@ -41,6 +43,7 @@ impl ScanSpec {
             columns,
             alias_indices: Vec::new(),
             affinities: Vec::new(),
+            defaults: Vec::new(),
             start: None,
             end: None,
             batch_rows: DEFAULT_BATCH_ROWS,
@@ -100,7 +103,15 @@ impl BatchSource for TableScan {
                 break;
             }
             let mut values = vec![Value::Null; self.spec.columns];
+            let stored = record::field_count(&payload)?;
             record::decode_projected(&payload, &self.targets, &mut values)?;
+            for (index, default) in &self.spec.defaults {
+                if *index >= stored
+                    && let Some(slot) = values.get_mut(*index)
+                {
+                    *slot = default.clone();
+                }
+            }
             for &index in &self.spec.alias_indices {
                 if let Some(slot) = values.get_mut(index) {
                     *slot = Value::Integer(rowid);

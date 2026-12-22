@@ -4,13 +4,14 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, ConflictAction, CreateIndex,
-            CreateTable, CreateTrigger, CreateView, Cte, Delete, DropIndex, DropTable, DropTrigger,
-            DropView, Expr, FrameBound, FrameExclude, FrameSpec, FrameUnits, IndexOrigin,
-            IndexTerm, IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind, Literal,
-            OrderTerm, Pragma, PragmaValue, RaiseAction, Select, SelectItem, Statement, TableDef,
-            TableRef, TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert,
-            UpsertAction, UpsertTarget, Vacuum, WindowDef, WindowSpec, With,
+            AlterTable, AlterTableAction, AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp,
+            ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Cte, Delete,
+            DropIndex, DropTable, DropTrigger, DropView, Expr, FrameBound, FrameExclude, FrameSpec,
+            FrameUnits, IndexOrigin, IndexTerm, IndexedColumn, Insert, InsertSource,
+            JoinConstraint, JoinKind, Literal, OrderTerm, Pragma, PragmaValue, RaiseAction, Select,
+            SelectItem, Statement, TableDef, TableRef, TableSource, TriggerEvent, TriggerTiming,
+            UnaryOp, Update, Upsert, UpsertAction, UpsertTarget, Vacuum, WindowDef, WindowSpec,
+            With,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -296,6 +297,8 @@ impl<'a> Parser<'a> {
                         if_not_exists,
                     })
                 }
+            } else if self.peek_is_word("alter") {
+                Statement::AlterTable(self.parse_alter_table()?)
             } else if self.eat_keyword(Keyword::Drop) {
                 if self.eat_word("trigger") {
                     Statement::DropTrigger(self.parse_drop_trigger()?)
@@ -1142,6 +1145,65 @@ impl<'a> Parser<'a> {
             name = self.ident()?;
         }
         Ok(DropTable { name, if_exists })
+    }
+
+    fn parse_alter_table(&mut self) -> Result<AlterTable> {
+        self.expect_word("alter")?;
+        self.expect_keyword(Keyword::Table)?;
+        let mut table = self.ident()?;
+        while self.eat_punct(Punct::Dot) {
+            table = self.ident()?;
+        }
+        let action = if self.eat_word("rename") {
+            if self.eat_keyword(Keyword::To) {
+                AlterTableAction::RenameTo(self.ident()?)
+            } else {
+                self.eat_word("column");
+                let old = self.ident()?;
+                self.expect_keyword(Keyword::To)?;
+                let start = self.start();
+                let new = self.ident()?;
+                let new_quoted = self
+                    .input
+                    .as_bytes()
+                    .get(start)
+                    .is_some_and(|byte| matches!(*byte, b'"' | b'\'' | b'[' | b'`'));
+                AlterTableAction::RenameColumn {
+                    old,
+                    new,
+                    new_quoted,
+                }
+            }
+        } else if self.eat_word("add") {
+            self.eat_word("column");
+            let start = self.start();
+            let mut last_end = start;
+            let mut depth = 0i32;
+            loop {
+                match self.peek() {
+                    TokenKind::Eof => break,
+                    TokenKind::Punct(Punct::Semicolon) if depth == 0 => break,
+                    TokenKind::Punct(Punct::LParen) => depth += 1,
+                    TokenKind::Punct(Punct::RParen) => depth -= 1,
+                    _ => {}
+                }
+                last_end = self.tokens[self.pos].end;
+                self.advance();
+            }
+            if last_end <= start {
+                return self.syntax("expected a column definition");
+            }
+            AlterTableAction::AddColumn(self.input[start..last_end].to_owned())
+        } else if self.eat_keyword(Keyword::Drop) {
+            self.eat_word("column");
+            AlterTableAction::DropColumn(self.ident()?)
+        } else {
+            return self.syntax(format!(
+                "expected ALTER TABLE action, found {:?}",
+                self.peek()
+            ));
+        };
+        Ok(AlterTable { table, action })
     }
 
     fn parse_order_term(&mut self) -> Result<OrderTerm> {
@@ -2299,11 +2361,16 @@ fn token_identifier(kind: &TokenKind) -> Option<String> {
 fn expression_from_tokens(tokens: Vec<TokenKind>) -> Option<Expr> {
     let mut tokens: Vec<Token> = tokens
         .into_iter()
-        .map(|kind| Token { kind, start: 0 })
+        .map(|kind| Token {
+            kind,
+            start: 0,
+            end: 0,
+        })
         .collect();
     tokens.push(Token {
         kind: TokenKind::Eof,
         start: 0,
+        end: 0,
     });
     Parser::new(tokens, "").parse_expr().ok()
 }

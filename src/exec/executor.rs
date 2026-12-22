@@ -9,12 +9,13 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            AutoIndex, BinaryOp, Compound, CompoundOp, ConflictAction, CreateIndex, CreateTable,
-            CreateTrigger, CreateView, Delete, DropIndex, DropTable, DropTrigger, DropView, Expr,
-            FrameBound, FrameExclude, FrameSpec, FrameUnits, IndexOrigin, IndexedColumn, Insert,
-            InsertSource, JoinConstraint, JoinKind, Literal, OrderTerm, RaiseAction, Select,
-            SelectItem, Statement, TableDef, TableRef, TableSource, TriggerTiming, Update, Upsert,
-            UpsertAction, UpsertTarget, WindowDef, WindowSpec, With,
+            AlterTable, AlterTableAction, AutoIndex, BinaryOp, Compound, CompoundOp,
+            ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Delete, DropIndex,
+            DropTable, DropTrigger, DropView, Expr, FrameBound, FrameExclude, FrameSpec,
+            FrameUnits, IndexOrigin, IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind,
+            Literal, OrderTerm, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
+            TableSource, TriggerTiming, Update, Upsert, UpsertAction, UpsertTarget, WindowDef,
+            WindowSpec, With,
         },
         parser,
     },
@@ -31,6 +32,7 @@ use crate::{
 };
 
 use super::accumulator::Accumulator;
+use super::alter;
 use super::eval::{self, RowContext, TableRow};
 use super::pragma;
 use super::sequence;
@@ -173,6 +175,7 @@ fn may_write(statement: &Statement) -> bool {
             | Statement::DropIndex(_)
             | Statement::DropView(_)
             | Statement::DropTrigger(_)
+            | Statement::AlterTable(_)
             | Statement::Pragma(_)
     )
 }
@@ -211,6 +214,13 @@ pub(super) fn execute_statement(pager: &mut Pager, statement: &Statement) -> Res
         }
         Statement::DropTable(drop_table) => {
             execute_drop_table(pager, drop_table)?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        Statement::AlterTable(alter) => {
+            execute_alter_table(pager, alter)?;
             Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -781,18 +791,25 @@ fn vector_input(
     layout: &ColumnLayout,
     filter: Option<&Expr>,
     bounds: Option<(Option<i64>, Option<i64>)>,
-) -> VectorInput {
+) -> Result<VectorInput> {
     let mut spec = ScanSpec::new(info.root, info.columns.len());
     spec.alias_indices.clone_from(&info.alias_indices);
     spec.affinities.clone_from(&info.affinities);
+    for (index, expr) in &info.defaults {
+        spec.defaults.push((
+            *index,
+            eval_constant(expr)?
+                .apply_affinity(info.affinities.get(*index).copied().unwrap_or_default()),
+        ));
+    }
     spec.start = bounds.and_then(|bounds| bounds.0);
     spec.end = bounds.and_then(|bounds| bounds.1);
     spec.batch_rows = DEFAULT_BATCH_ROWS;
-    VectorInput {
+    Ok(VectorInput {
         scan: TableScan::new(spec),
         filter: filter.map(|expr| Filter::compile(expr, layout)),
         layout: layout.clone(),
-    }
+    })
 }
 
 fn vector_project(
@@ -807,7 +824,7 @@ fn vector_project(
     };
     let columns = output_columns(&vector_source(info), select)?;
     let project = Project::new(expressions);
-    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds);
+    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds)?;
 
     let mut rows = Vec::new();
     while let Some(batch) = input.scan.next_batch(pager)? {
@@ -904,7 +921,7 @@ fn vector_aggregate(
         None => None,
     };
 
-    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds);
+    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds)?;
     let mut aggregate = HashAggregate::new(group_by, aggregates, layout.clone());
     while let Some(batch) = input.scan.next_batch(pager)? {
         let batch = match &input.filter {
@@ -3360,6 +3377,8 @@ struct TableInfo {
     pk_columns: Vec<IndexedColumn>,
     /// Record field position -> declared column index, for WITHOUT ROWID tables.
     record_layout: Vec<usize>,
+    /// Declared defaults, used to pad records written before ADD COLUMN.
+    defaults: Vec<(usize, Expr)>,
 }
 
 fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
@@ -3391,6 +3410,7 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
             without_rowid: false,
             pk_columns: Vec::new(),
             record_layout: Vec::new(),
+            defaults: Vec::new(),
         });
     }
 
@@ -3445,6 +3465,7 @@ fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
         without_rowid: def.without_rowid,
         pk_columns: def.primary_key.clone(),
         record_layout,
+        defaults: def.defaults.clone(),
     })
 }
 
@@ -3518,6 +3539,25 @@ fn default_values(def: &TableDef) -> Result<Vec<Value>> {
         }
     }
     Ok(values)
+}
+
+/// Fills record fields missing from rows written before an `ADD COLUMN`
+/// with the added column's default, after applying its affinity.
+fn pad_missing_columns(
+    values: &mut Vec<Value>,
+    columns: usize,
+    defaults: &[(usize, Expr)],
+    affinities: &[Affinity],
+) -> Result<()> {
+    let stored = values.len();
+    values.resize(columns, Value::Null);
+    for (index, expr) in defaults {
+        if *index >= stored && *index < columns {
+            values[*index] = eval_constant(expr)?
+                .apply_affinity(affinities.get(*index).copied().unwrap_or_default());
+        }
+    }
+    Ok(())
 }
 
 /// Enforces NOT NULL and CHECK constraints for one row.
@@ -3630,7 +3670,12 @@ fn scan_table(pager: &mut Pager, info: &TableInfo, filter: Option<&Expr>) -> Res
     };
 
     for (rowid, mut values) in scanned {
-        values.resize(info.columns.len(), Value::Null);
+        pad_missing_columns(
+            &mut values,
+            info.columns.len(),
+            &info.defaults,
+            &info.affinities,
+        )?;
         for &index in &info.alias_indices {
             values[index] = Value::Integer(rowid);
         }
@@ -5718,9 +5763,10 @@ fn load_rows_with_alias(pager: &mut Pager, root: u32, def: &TableDef) -> Result<
         .map(|column| column.name.clone())
         .collect();
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
+    let affinities = column_affinities(def);
     let mut rows = Vec::new();
     for (rowid, mut values) in table::scan(pager, root)? {
-        values.resize(columns.len(), Value::Null);
+        pad_missing_columns(&mut values, columns.len(), &def.defaults, &affinities)?;
         if let Some(index) = alias_index {
             values[index] = Value::Integer(rowid);
         }
@@ -5737,11 +5783,13 @@ fn lookup_aliased(
     columns: &[String],
     alias_index: Option<usize>,
     rowid: i64,
+    def: &TableDef,
 ) -> Result<Option<Vec<Value>>> {
     let Some(mut values) = table::lookup(pager, root, rowid)? else {
         return Ok(None);
     };
-    values.resize(columns.len(), Value::Null);
+    let affinities = column_affinities(def);
+    pad_missing_columns(&mut values, columns.len(), &def.defaults, &affinities)?;
     if let Some(index) = alias_index {
         values[index] = Value::Integer(rowid);
     }
@@ -6274,7 +6322,7 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
     let mut returned = Vec::new();
     for rowid in doomed {
         // Triggers fired for earlier rows may have deleted this one.
-        let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid)? else {
+        let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
             continue;
         };
         // OLD is loaded before the BEFORE triggers and never reloaded: the
@@ -6303,7 +6351,7 @@ fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
         }
         // A BEFORE trigger may have deleted the row or changed columns that
         // indexes cover; delete what is actually there now.
-        let Some(current) = lookup_aliased(pager, root, &columns, alias_index, rowid)? else {
+        let Some(current) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
             continue;
         };
         delete_index_entries(pager, &indexes, &current, Some(rowid))?;
@@ -6488,7 +6536,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
 
     for rowid in doomed {
         // Re-read: an earlier row's trigger may have rewritten or deleted it.
-        let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid)? else {
+        let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
             continue;
         };
         let scope = [TableRow {
@@ -6561,7 +6609,7 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
 
         // A BEFORE trigger may have deleted the row or changed columns this
         // statement did not assign; skip it or reload those columns.
-        let Some(current) = lookup_aliased(pager, root, &columns, alias_index, rowid)? else {
+        let Some(current) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
             continue;
         };
         for (index, value) in current.iter().enumerate() {
@@ -7179,6 +7227,575 @@ fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
     for (rowid, values) in kept {
         writer.insert_row(rowid, &record::encode(&values))?;
     }
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
+fn execute_alter_table(pager: &mut Pager, alter_table: &AlterTable) -> Result<()> {
+    let entries = schema::load(pager)?;
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&alter_table.table))
+        .cloned()
+    else {
+        if entries.iter().any(|entry| {
+            entry.kind == "view" && entry.name.eq_ignore_ascii_case(&alter_table.table)
+        }) {
+            return Err(match &alter_table.action {
+                AlterTableAction::RenameTo(_) => {
+                    Error::Message(format!("view {} may not be altered", alter_table.table))
+                }
+                AlterTableAction::AddColumn(_) => {
+                    Error::Message("Cannot add a column to a view".to_owned())
+                }
+                AlterTableAction::DropColumn(_) => Error::Message(format!(
+                    "cannot drop column from view \"{}\"",
+                    alter_table.table
+                )),
+                AlterTableAction::RenameColumn { .. } => Error::Message(format!(
+                    "cannot rename columns of view \"{}\"",
+                    alter_table.table
+                )),
+            });
+        }
+        return Err(Error::TableNotFound(alter_table.table.clone()));
+    };
+    if entry.name.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err(Error::Message(format!(
+            "table {} may not be altered",
+            entry.name
+        )));
+    }
+    let def = pager
+        .table_def(&entry.name)?
+        .ok_or(Error::Unsupported("virtual tables"))?;
+    match &alter_table.action {
+        AlterTableAction::RenameTo(new) => alter_rename_table(pager, &entry, new),
+        AlterTableAction::AddColumn(definition) => {
+            alter_add_column(pager, &entry, &def, definition)
+        }
+        AlterTableAction::DropColumn(column) => alter_drop_column(pager, &entry, &def, column),
+        AlterTableAction::RenameColumn {
+            old,
+            new,
+            new_quoted,
+        } => alter_rename_column(pager, &entry, &def, old, new, *new_quoted),
+    }
+}
+
+/// Rebuilds `sqlite_schema` after transforming its rows.
+fn rewrite_schema_rows<F>(pager: &mut Pager, mut transform: F) -> Result<()>
+where
+    F: FnMut(&mut Vec<Value>) -> Result<()>,
+{
+    let mut rows = table::scan(pager, 1)?;
+    for (_, values) in &mut rows {
+        transform(values)?;
+    }
+    free::free_children(pager, 1)?;
+    let mut writer = BtreeWriter::table(pager, 1);
+    writer.reset()?;
+    for (rowid, values) in rows {
+        writer.insert_row(rowid, &record::encode(&values))?;
+    }
+    Ok(())
+}
+
+fn set_schema_text(values: &mut [Value], index: usize, text: String) {
+    if let Some(slot) = values.get_mut(index) {
+        *slot = Value::Text(text);
+    }
+}
+
+fn schema_sql(values: &[Value]) -> Option<String> {
+    match values.get(4) {
+        Some(Value::Text(sql)) => Some(sql.clone()),
+        _ => None,
+    }
+}
+
+fn rename_autoindex(name: &str, old: &str, new: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let prefix = "sqlite_autoindex_";
+    if !lower.starts_with(prefix) {
+        return name.to_owned();
+    }
+    let rest = &name[prefix.len()..];
+    if let Some((table, suffix)) = rest.rsplit_once('_')
+        && table.eq_ignore_ascii_case(old)
+    {
+        return format!("sqlite_autoindex_{new}_{suffix}");
+    }
+    name.to_owned()
+}
+
+fn alter_rename_table(pager: &mut Pager, entry: &schema::SchemaEntry, new: &str) -> Result<()> {
+    let entries = schema::load(pager)?;
+    if new.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err(Error::Constraint(format!(
+            "object name reserved for internal use: {new}"
+        )));
+    }
+    if entries
+        .iter()
+        .any(|existing| existing.name.eq_ignore_ascii_case(new))
+    {
+        return Err(Error::Message(format!(
+            "there is already another table or index with this name: {new}"
+        )));
+    }
+    let old = entry.name.clone();
+    rewrite_schema_rows(pager, |values| {
+        let kind = schema_text(values, 0)?;
+        let name = schema_text(values, 1)?;
+        let table_name = schema_text(values, 2)?;
+        let sql = schema_sql(values);
+        let mut new_name = name.clone();
+        let mut new_table_name = table_name.clone();
+        let mut new_sql = sql.clone();
+        if kind == "table" && name.eq_ignore_ascii_case(&old) {
+            new.clone_into(&mut new_name);
+            new.clone_into(&mut new_table_name);
+            if let Some(sql) = &sql {
+                new_sql = Some(alter::rename_table_in_table(sql, new)?);
+            }
+        } else if kind == "index" && table_name.eq_ignore_ascii_case(&old) {
+            new.clone_into(&mut new_table_name);
+            new_name = rename_autoindex(&name, &old, new);
+            if let Some(sql) = &sql {
+                new_sql = Some(alter::rename_table_in_index(sql, &old, new)?);
+            }
+        } else if kind == "trigger" {
+            if table_name.eq_ignore_ascii_case(&old) {
+                new.clone_into(&mut new_table_name);
+            }
+            if let Some(sql) = &sql {
+                new_sql = Some(alter::rename_table_in_view_trigger(sql, &old, new, &name)?);
+            }
+        } else if kind == "view"
+            && let Some(sql) = &sql
+        {
+            new_sql = Some(alter::rename_table_in_view_trigger(sql, &old, new, &name)?);
+        } else if kind == "table"
+            && let Some(sql) = &sql
+        {
+            new_sql = Some(alter::rename_table_references(sql, &old, new)?);
+        }
+        set_schema_text(values, 1, new_name);
+        set_schema_text(values, 2, new_table_name);
+        if let Some(sql) = new_sql {
+            set_schema_text(values, 4, sql);
+        }
+        Ok(())
+    })?;
+    sequence::rename_rows_for(pager, &old, new)?;
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
+/// Whether an expression is a constant SQLite can evaluate for a default.
+fn is_constant_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::TriggerValue { .. } => true,
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => is_constant_expr(expr),
+        Expr::Binary { left, right, .. } => is_constant_expr(left) && is_constant_expr(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => is_constant_expr(expr) && is_constant_expr(low) && is_constant_expr(high),
+        Expr::InList { expr, list, .. } => {
+            is_constant_expr(expr) && list.iter().all(is_constant_expr)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            is_constant_expr(expr)
+                && is_constant_expr(pattern)
+                && escape.as_deref().is_none_or(is_constant_expr)
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref().is_none_or(is_constant_expr)
+                && whens
+                    .iter()
+                    .all(|(when, then)| is_constant_expr(when) && is_constant_expr(then))
+                && else_expr.as_deref().is_none_or(is_constant_expr)
+        }
+        _ => false,
+    }
+}
+
+fn alter_add_column(
+    pager: &mut Pager,
+    entry: &schema::SchemaEntry,
+    def: &TableDef,
+    definition: &str,
+) -> Result<()> {
+    if def.without_rowid {
+        return Err(Error::Unsupported(
+            "ALTER TABLE ADD COLUMN on WITHOUT ROWID",
+        ));
+    }
+    let sql = entry
+        .sql
+        .as_deref()
+        .ok_or(Error::Unsupported("ALTER TABLE without stored SQL"))?;
+    let synthetic = format!("CREATE TABLE x({definition})");
+    let added = parser::parse_table_def(&synthetic)?;
+    if added.columns.len() != 1 {
+        return Err(Error::Message("near \",\": syntax error".to_owned()));
+    }
+    let Some(new_column) = added.columns.first() else {
+        return Err(Error::Message("expected a column definition".to_owned()));
+    };
+    if def
+        .columns
+        .iter()
+        .any(|column| column.name.eq_ignore_ascii_case(&new_column.name))
+    {
+        return Err(Error::Message(format!(
+            "duplicate column name: {}",
+            new_column.name
+        )));
+    }
+    let index = def.columns.len();
+    if !added.primary_key.is_empty()
+        || new_column.rowid_alias
+        || added
+            .auto_indexes
+            .iter()
+            .any(|auto| auto.origin == IndexOrigin::PrimaryKey)
+    {
+        return Err(Error::Message("Cannot add a PRIMARY KEY column".to_owned()));
+    }
+    if added
+        .auto_indexes
+        .iter()
+        .any(|auto| auto.origin == IndexOrigin::Unique)
+    {
+        return Err(Error::Message("Cannot add a UNIQUE column".to_owned()));
+    }
+
+    let has_rows = !table::scan(pager, entry.root_page)?.is_empty();
+    let default_expr = added
+        .defaults
+        .iter()
+        .find(|(column, _)| *column == 0)
+        .map(|(_, expr)| expr);
+    if has_rows
+        && let Some(expr) = default_expr
+        && !is_constant_expr(expr)
+    {
+        return Err(Error::Message(
+            "Cannot add a column with non-constant default".to_owned(),
+        ));
+    }
+    let default_value = default_expr.map(eval_constant).transpose()?;
+    let affinities = column_affinities(def);
+    if has_rows && added.not_null.contains(&0) && default_value.as_ref().is_none_or(Value::is_null)
+    {
+        return Err(Error::Message(
+            "Cannot add a NOT NULL column with default value NULL".to_owned(),
+        ));
+    }
+
+    if !added.checks.is_empty() {
+        let mut combined = def.clone();
+        combined.columns.push(new_column.clone());
+        for (column, expr) in &added.defaults {
+            combined.defaults.push((column + index, expr.clone()));
+        }
+        for column in &added.not_null {
+            combined.not_null.push(column + index);
+        }
+        combined.checks.extend(added.checks.iter().cloned());
+        let combined_affinities = column_affinities(&combined);
+        let new_value = default_value
+            .clone()
+            .unwrap_or(Value::Null)
+            .apply_affinity(combined_affinities[index]);
+        for (rowid, mut values) in table::scan(pager, entry.root_page)? {
+            pad_missing_columns(&mut values, index, &def.defaults, &affinities)?;
+            values.push(new_value.clone());
+            check_constraints(&entry.name, &combined, &values, Some(rowid))?;
+        }
+    }
+
+    let new_sql = alter::add_column(sql, definition)?;
+    rewrite_schema_rows(pager, |values| {
+        if schema_text(values, 0)? == "table"
+            && schema_text(values, 1)?.eq_ignore_ascii_case(&entry.name)
+        {
+            set_schema_text(values, 4, new_sql.clone());
+        }
+        Ok(())
+    })?;
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
+fn rowid_shadow_name(name: &str) -> bool {
+    ["rowid", "_rowid_", "oid"]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+fn alter_rename_column(
+    pager: &mut Pager,
+    entry: &schema::SchemaEntry,
+    def: &TableDef,
+    old: &str,
+    new: &str,
+    new_quoted: bool,
+) -> Result<()> {
+    let Some(index) = def
+        .columns
+        .iter()
+        .position(|column| column.name.eq_ignore_ascii_case(old))
+    else {
+        return Err(Error::Message(format!("no such column: \"{old}\"")));
+    };
+    if def.columns[index].rowid_alias {
+        return Err(Error::Message(format!(
+            "cannot rename from rowid alias: {old}"
+        )));
+    }
+    if rowid_shadow_name(new) {
+        return Err(Error::Message(format!(
+            "cannot rename to rowid alias: {new}"
+        )));
+    }
+    if def
+        .columns
+        .iter()
+        .enumerate()
+        .any(|(other, column)| other != index && column.name.eq_ignore_ascii_case(new))
+    {
+        return Err(Error::Message(format!("duplicate column name: {new}")));
+    }
+    let sql = entry
+        .sql
+        .as_deref()
+        .ok_or(Error::Unsupported("ALTER TABLE without stored SQL"))?;
+    let table_sql = alter::rename_column_in_table(sql, old, new, new_quoted)?;
+    rewrite_schema_rows(pager, |values| {
+        let kind = schema_text(values, 0)?;
+        let name = schema_text(values, 1)?;
+        let table_name = schema_text(values, 2)?;
+        if kind == "table" && name.eq_ignore_ascii_case(&entry.name) {
+            set_schema_text(values, 4, table_sql.clone());
+        } else if kind == "index" && table_name.eq_ignore_ascii_case(&entry.name) {
+            if let Some(sql) = schema_sql(values) {
+                set_schema_text(
+                    values,
+                    4,
+                    alter::rename_column_in_index(&sql, old, new, new_quoted)?,
+                );
+            }
+        } else if matches!(kind.as_str(), "view" | "trigger")
+            && let Some(sql) = schema_sql(values)
+        {
+            set_schema_text(
+                values,
+                4,
+                alter::rename_column_in_view_trigger(&sql, old, new, new_quoted, &name)?,
+            );
+        }
+        Ok(())
+    })?;
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
+fn expr_mentions_column(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Column { name: column, .. } => column.eq_ignore_ascii_case(name),
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => expr_mentions_column(expr, name),
+        Expr::Binary { left, right, .. } => {
+            expr_mentions_column(left, name) || expr_mentions_column(right, name)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_mentions_column(expr, name)
+                || expr_mentions_column(low, name)
+                || expr_mentions_column(high, name)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_mentions_column(expr, name)
+                || list.iter().any(|item| expr_mentions_column(item, name))
+        }
+        Expr::Function { args, .. } => args.iter().any(|arg| expr_mentions_column(arg, name)),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            expr_mentions_column(expr, name)
+                || expr_mentions_column(pattern, name)
+                || escape
+                    .as_deref()
+                    .is_some_and(|escape| expr_mentions_column(escape, name))
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref()
+                .is_some_and(|base| expr_mentions_column(base, name))
+                || whens.iter().any(|(when, then)| {
+                    expr_mentions_column(when, name) || expr_mentions_column(then, name)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|else_expr| expr_mentions_column(else_expr, name))
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn alter_drop_column(
+    pager: &mut Pager,
+    entry: &schema::SchemaEntry,
+    def: &TableDef,
+    column: &str,
+) -> Result<()> {
+    let Some(index) = def
+        .columns
+        .iter()
+        .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+    else {
+        return Err(Error::Message(format!("no such column: \"{column}\"")));
+    };
+    if def.columns[index].rowid_alias {
+        return Err(Error::Message(format!("cannot drop rowid alias: {column}")));
+    }
+    let is_primary_key = def.primary_key.iter().any(|pk| pk.column == index)
+        || def.auto_indexes.iter().any(|auto| {
+            auto.origin == IndexOrigin::PrimaryKey
+                && auto.columns.iter().any(|pk| pk.column == index)
+        });
+    if is_primary_key {
+        return Err(Error::Message(format!(
+            "cannot drop PRIMARY KEY column: \"{column}\""
+        )));
+    }
+    if def.columns.len() <= 1 {
+        return Err(Error::Message(format!(
+            "cannot drop column \"{column}\": no other columns exist"
+        )));
+    }
+    if def.without_rowid {
+        return Err(Error::Unsupported(
+            "ALTER TABLE DROP COLUMN on WITHOUT ROWID",
+        ));
+    }
+    let sql = entry
+        .sql
+        .as_deref()
+        .ok_or(Error::Unsupported("ALTER TABLE without stored SQL"))?;
+    if alter::column_has_unique(sql, column)? {
+        return Err(Error::Message(format!(
+            "cannot drop UNIQUE column: \"{column}\""
+        )));
+    }
+    let new_sql = alter::drop_column(sql, column)?;
+
+    match parser::parse_table_def(&new_sql) {
+        Err(Error::NoSuchColumn(missing)) => {
+            return Err(Error::Message(format!(
+                "error in table {} after drop column: no such column: {missing}",
+                entry.name
+            )));
+        }
+        Err(_) => {
+            return Err(Error::Message(format!(
+                "error in table {} after drop column",
+                entry.name
+            )));
+        }
+        Ok(rewritten) => {
+            if rewritten
+                .checks
+                .iter()
+                .any(|check| expr_mentions_column(check, column))
+            {
+                return Err(Error::Message(format!(
+                    "error in table {} after drop column: no such column: {column}",
+                    entry.name
+                )));
+            }
+        }
+    }
+
+    let entries = schema::load(pager)?;
+    for existing in entries.iter() {
+        if existing.kind == "index"
+            && existing.table_name.eq_ignore_ascii_case(&entry.name)
+            && let Some(index_sql) = &existing.sql
+            && let Ok(create) = parser::parse_index_def(index_sql)
+            && create
+                .columns
+                .iter()
+                .any(|term| term.name.eq_ignore_ascii_case(column))
+        {
+            return Err(Error::Message(format!(
+                "error in index {} after drop column: no such column: {column}",
+                existing.name
+            )));
+        }
+    }
+    for existing in entries.iter() {
+        if matches!(existing.kind.as_str(), "view" | "trigger")
+            && let Some(object_sql) = &existing.sql
+            && alter::references_identifier(object_sql, column, &existing.name)
+        {
+            return Err(Error::Message(format!(
+                "error in {} {} after drop column: no such column: {column}",
+                existing.kind, existing.name
+            )));
+        }
+    }
+
+    let affinities = column_affinities(def);
+    let mut rows = table::scan(pager, entry.root_page)?;
+    let mut rewritten_rows = Vec::with_capacity(rows.len());
+    for (rowid, mut values) in rows.drain(..) {
+        pad_missing_columns(&mut values, def.columns.len(), &def.defaults, &affinities)?;
+        if index < values.len() {
+            values.remove(index);
+        }
+        rewritten_rows.push((rowid, values));
+    }
+    free::free_children(pager, entry.root_page)?;
+    {
+        let mut writer = BtreeWriter::table(pager, entry.root_page);
+        writer.reset()?;
+        for (rowid, values) in rewritten_rows {
+            writer.insert_row(rowid, &record::encode(&values))?;
+        }
+    }
+
+    rewrite_schema_rows(pager, |values| {
+        if schema_text(values, 0)? == "table"
+            && schema_text(values, 1)?.eq_ignore_ascii_case(&entry.name)
+        {
+            set_schema_text(values, 4, new_sql.clone());
+        }
+        Ok(())
+    })?;
     pager.bump_schema_cookie();
     finish(pager)
 }

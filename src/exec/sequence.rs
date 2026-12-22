@@ -63,6 +63,26 @@ pub(crate) fn delete_rows_for(pager: &mut Pager, table: &str) -> Result<()> {
     Ok(())
 }
 
+/// Renames the sequence row of `old` to `new`, keeping its value.
+pub(crate) fn rename_rows_for(pager: &mut Pager, old: &str, new: &str) -> Result<()> {
+    let Some(entry) = find_table(pager)? else {
+        return Ok(());
+    };
+    let rows = table::scan(pager, entry.root_page)?;
+    for (rowid, values) in rows {
+        if matches!(values.first(), Some(Value::Text(name)) if name == old) {
+            let payload = record::encode(&[
+                Value::Text(new.to_owned()),
+                values.get(1).cloned().unwrap_or(Value::Null),
+            ]);
+            let mut writer = BtreeWriter::table(pager, entry.root_page);
+            writer.delete_row(rowid)?;
+            writer.insert_row(rowid, &payload)?;
+        }
+    }
+    Ok(())
+}
+
 /// One table's sequence row while an INSERT runs.
 pub(crate) struct Sequence {
     root: Option<u32>,

@@ -259,6 +259,8 @@ pub struct Token {
     pub kind: TokenKind,
     /// Byte offset of the token's first character.
     pub start: usize,
+    /// Byte offset just past the token's last character.
+    pub end: usize,
 }
 
 /// Tokenizes SQL input.
@@ -281,11 +283,16 @@ impl Lexer<'_> {
                 tokens.push(Token {
                     kind: TokenKind::Eof,
                     start,
+                    end: start,
                 });
                 return Ok(tokens);
             };
             let kind = self.next_token(c)?;
-            tokens.push(Token { kind, start });
+            tokens.push(Token {
+                kind,
+                start,
+                end: self.pos,
+            });
         }
     }
 

@@ -836,6 +836,35 @@ pub struct DropTable {
     pub if_exists: bool,
 }
 
+/// An `ALTER TABLE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterTable {
+    /// Table being altered.
+    pub table: String,
+    /// What to do to it.
+    pub action: AlterTableAction,
+}
+
+/// The action of an `ALTER TABLE`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterTableAction {
+    /// `RENAME TO new`.
+    RenameTo(String),
+    /// `ADD [COLUMN] <column-def>`, keeping the definition text verbatim.
+    AddColumn(String),
+    /// `DROP [COLUMN] name`.
+    DropColumn(String),
+    /// `RENAME [COLUMN] old TO new`.
+    RenameColumn {
+        /// Current column name.
+        old: String,
+        /// New column name.
+        new: String,
+        /// Whether the new name was written quoted.
+        new_quoted: bool,
+    },
+}
+
 /// An UPDATE statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Update {
@@ -1106,6 +1135,8 @@ pub enum Statement {
     CreateIndex(CreateIndex),
     /// A DROP TABLE statement.
     DropTable(DropTable),
+    /// An ALTER TABLE statement.
+    AlterTable(AlterTable),
     /// A DROP INDEX statement.
     DropIndex(DropIndex),
     /// A CREATE VIEW statement.
