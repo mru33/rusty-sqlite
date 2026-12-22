@@ -405,15 +405,7 @@ impl<'p> Cursor<'p> {
             let header = PageHeader::parse(&page, pgno)?;
 
             if header.kind == self.kind.leaf() {
-                let mut cell = header.n_cells;
-                for index in 0..header.n_cells {
-                    let pointer = header.cell_pointer(&page, index)?;
-                    let ordering = compare_probe(self.kind, probe, &page[pointer..], false)?;
-                    if ordering != Ordering::Greater {
-                        cell = index;
-                        break;
-                    }
-                }
+                let cell = find_cell(self.kind, probe, &page, header, false)?;
                 self.stack.push(Frame::Leaf { page, header, cell });
                 return Ok(());
             }
@@ -422,16 +414,12 @@ impl<'p> Cursor<'p> {
             }
 
             let rightmost = read_be_u32(&page, header.header_offset + 8)?;
-            let mut child = rightmost;
-            let mut chosen = header.n_cells;
-            for index in 0..header.n_cells {
-                let pointer = header.cell_pointer(&page, index)?;
-                if compare_probe(self.kind, probe, &page[pointer..], true)? != Ordering::Greater {
-                    child = read_be_u32(&page, pointer)?;
-                    chosen = index;
-                    break;
-                }
-            }
+            let chosen = find_cell(self.kind, probe, &page, header, true)?;
+            let child = if chosen < header.n_cells {
+                read_be_u32(&page, header.cell_pointer(&page, chosen)?)?
+            } else {
+                rightmost
+            };
             let children = interior_children(&page, header)?;
             let next = if self.kind == CursorKind::Index {
                 chosen * 2 + 1
@@ -447,6 +435,40 @@ impl<'p> Cursor<'p> {
             pgno = child;
         }
     }
+}
+
+/// Position of the first cell whose key is not less than the probe.
+fn find_cell(
+    kind: CursorKind,
+    probe: &Probe<'_>,
+    page: &[u8],
+    header: PageHeader,
+    interior: bool,
+) -> Result<usize> {
+    // Index records can be truncated by overflow, and compare_probe treats
+    // those conservatively (not a strict order), so only table keys -
+    // integers - are binary searched.
+    if kind == CursorKind::Table {
+        let mut low = 0;
+        let mut high = header.n_cells;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let pointer = header.cell_pointer(page, mid)?;
+            if compare_probe(kind, probe, &page[pointer..], interior)? == Ordering::Greater {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return Ok(low);
+    }
+    for index in 0..header.n_cells {
+        let pointer = header.cell_pointer(page, index)?;
+        if compare_probe(kind, probe, &page[pointer..], interior)? != Ordering::Greater {
+            return Ok(index);
+        }
+    }
+    Ok(header.n_cells)
 }
 
 /// Compares a probe with a cell's key.
