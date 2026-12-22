@@ -183,6 +183,104 @@ pub enum Expr {
         /// Optional message expression.
         message: Option<Box<Expr>>,
     },
+    /// A window function call:
+    /// `func(args) [FILTER (WHERE expr)] OVER ( ... )`.
+    Window {
+        /// The function call, normally [`Expr::Function`].
+        function: Box<Expr>,
+        /// Optional `FILTER (WHERE ...)` clause.
+        filter: Option<Box<Expr>>,
+        /// The window specification after `OVER`.
+        window: WindowSpec,
+    },
+}
+
+/// How a window frame is measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameUnits {
+    /// `ROWS`: positions in the partition.
+    Rows,
+    /// `RANGE`: values of the ORDER BY expression.
+    Range,
+    /// `GROUPS`: peer groups.
+    Groups,
+}
+
+/// One end of a window frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameBound {
+    /// `UNBOUNDED PRECEDING`.
+    UnboundedPreceding,
+    /// `expr PRECEDING`.
+    Preceding(Box<Expr>),
+    /// `CURRENT ROW`.
+    CurrentRow,
+    /// `expr FOLLOWING`.
+    Following(Box<Expr>),
+    /// `UNBOUNDED FOLLOWING`.
+    UnboundedFollowing,
+}
+
+/// Rows removed from a window frame after it is computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameExclude {
+    /// `EXCLUDE NO OTHERS` (the default).
+    NoOthers,
+    /// `EXCLUDE CURRENT ROW`.
+    CurrentRow,
+    /// `EXCLUDE GROUP`.
+    Group,
+    /// `EXCLUDE TIES`.
+    Ties,
+}
+
+/// A window frame: `ROWS|RANGE|GROUPS BETWEEN start AND end [EXCLUDE ...]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameSpec {
+    /// What the offsets count.
+    pub units: FrameUnits,
+    /// First row of the frame.
+    pub start: FrameBound,
+    /// Last row of the frame.
+    pub end: FrameBound,
+    /// Rows removed afterwards.
+    pub exclude: FrameExclude,
+}
+
+impl FrameBound {
+    /// A rank ordering the bounds, used to reject impossible frames.
+    #[must_use]
+    pub fn rank(&self) -> u8 {
+        match self {
+            Self::UnboundedPreceding => 0,
+            Self::Preceding(_) => 1,
+            Self::CurrentRow => 2,
+            Self::Following(_) => 3,
+            Self::UnboundedFollowing => 4,
+        }
+    }
+}
+
+/// The specification after `OVER`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WindowSpec {
+    /// Optional base window name.
+    pub base: Option<String>,
+    /// `PARTITION BY` expressions.
+    pub partition_by: Vec<Expr>,
+    /// `ORDER BY` terms.
+    pub order_by: Vec<OrderTerm>,
+    /// Optional frame.
+    pub frame: Option<FrameSpec>,
+}
+
+/// A named window from a `WINDOW` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowDef {
+    /// Window name.
+    pub name: String,
+    /// Its specification.
+    pub spec: WindowSpec,
 }
 
 /// The action of a `RAISE(...)` expression.
@@ -212,6 +310,7 @@ impl RaiseAction {
 }
 
 impl fmt::Display for Expr {
+    #[allow(clippy::too_many_lines)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Literal(literal) => write!(f, "{literal}"),
@@ -311,7 +410,105 @@ impl fmt::Display for Expr {
                 }
                 write!(f, ")")
             }
+            Self::Window {
+                function,
+                filter,
+                window,
+            } => {
+                write!(f, "{function}")?;
+                if let Some(filter) = filter {
+                    write!(f, " FILTER (WHERE {filter})")?;
+                }
+                write!(f, " OVER {window}")
+            }
         }
+    }
+}
+
+impl fmt::Display for WindowSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(base) = &self.base
+            && self.partition_by.is_empty()
+            && self.order_by.is_empty()
+            && self.frame.is_none()
+        {
+            return write!(f, "{base}");
+        }
+        write!(f, "(")?;
+        let mut written = false;
+        if let Some(base) = &self.base {
+            write!(f, "{base}")?;
+            written = true;
+        }
+        if !self.partition_by.is_empty() {
+            if written {
+                write!(f, " ")?;
+            }
+            let list = self
+                .partition_by
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(f, "PARTITION BY {list}")?;
+            written = true;
+        }
+        if !self.order_by.is_empty() {
+            if written {
+                write!(f, " ")?;
+            }
+            let list = self
+                .order_by
+                .iter()
+                .map(|term| {
+                    if term.descending {
+                        format!("{} DESC", term.expr)
+                    } else {
+                        term.expr.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(f, "ORDER BY {list}")?;
+            written = true;
+        }
+        if let Some(frame) = &self.frame {
+            if written {
+                write!(f, " ")?;
+            }
+            write!(f, "{frame}")?;
+        }
+        write!(f, ")")
+    }
+}
+
+impl fmt::Display for FrameSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let units = match self.units {
+            FrameUnits::Rows => "ROWS",
+            FrameUnits::Range => "RANGE",
+            FrameUnits::Groups => "GROUPS",
+        };
+        write!(f, "{units} BETWEEN ")?;
+        display_bound(f, &self.start)?;
+        write!(f, " AND ")?;
+        display_bound(f, &self.end)?;
+        match self.exclude {
+            FrameExclude::NoOthers => Ok(()),
+            FrameExclude::CurrentRow => write!(f, " EXCLUDE CURRENT ROW"),
+            FrameExclude::Group => write!(f, " EXCLUDE GROUP"),
+            FrameExclude::Ties => write!(f, " EXCLUDE TIES"),
+        }
+    }
+}
+
+fn display_bound(f: &mut fmt::Formatter<'_>, bound: &FrameBound) -> fmt::Result {
+    match bound {
+        FrameBound::UnboundedPreceding => write!(f, "UNBOUNDED PRECEDING"),
+        FrameBound::Preceding(expr) => write!(f, "{expr} PRECEDING"),
+        FrameBound::CurrentRow => write!(f, "CURRENT ROW"),
+        FrameBound::Following(expr) => write!(f, "{expr} FOLLOWING"),
+        FrameBound::UnboundedFollowing => write!(f, "UNBOUNDED FOLLOWING"),
     }
 }
 
@@ -475,6 +672,8 @@ pub struct Select {
     pub group_by: Vec<Expr>,
     /// HAVING clause.
     pub having: Option<Expr>,
+    /// Named windows from a `WINDOW` clause.
+    pub window_defs: Vec<WindowDef>,
     /// ORDER BY terms.
     pub order_by: Vec<OrderTerm>,
     /// LIMIT expression.

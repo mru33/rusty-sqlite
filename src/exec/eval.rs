@@ -216,6 +216,15 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
                 None => Value::Null,
             }
         }
+        Expr::Window { function, .. } => {
+            let name = match &**function {
+                Expr::Function { name, .. } => name.as_str(),
+                _ => "window",
+            };
+            return Err(Error::Message(format!(
+                "misuse of window function {name}()"
+            )));
+        }
     })
 }
 

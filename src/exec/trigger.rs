@@ -309,6 +309,18 @@ fn substitute_expr(expr: &Expr, old: Option<&RowImage>, new: Option<&RowImage>) 
                 .map(|message| substitute_expr(message, old, new).map(Box::new))
                 .transpose()?,
         },
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => Expr::Window {
+            function: Box::new(substitute_expr(function, old, new)?),
+            filter: filter
+                .as_ref()
+                .map(|filter| substitute_expr(filter, old, new).map(Box::new))
+                .transpose()?,
+            window: window.clone(),
+        },
     })
 }
 

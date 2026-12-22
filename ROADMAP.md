@@ -6,11 +6,11 @@ worth keeping.
 
 ## In progress
 
-- **Window functions.** `Expr::Window { function, filter, window }`,
-  `WindowSpec { base, partition_by, order_by, frame }`, frame units
-  ROWS/RANGE/GROUPS with EXCLUDE, `WINDOW` clause. Computed after
-  grouping/HAVING and before ORDER BY/LIMIT over an intermediate
-  `EvalRow` list. Ranking/value/lag-lead functions plus aggregate windows.
+Nothing queued here: see the sections below.
+
+## Completed recently
+
+- **Window functions.**
 
 ## Queued
 

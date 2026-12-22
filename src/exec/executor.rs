@@ -9,9 +9,10 @@ use crate::{
     sql::{
         ast::{
             AutoIndex, BinaryOp, Compound, CompoundOp, CreateIndex, CreateTable, CreateTrigger,
-            CreateView, Delete, DropIndex, DropTable, DropTrigger, DropView, Expr, IndexOrigin,
-            IndexedColumn, Insert, InsertSource, JoinKind, Literal, RaiseAction, Select,
-            SelectItem, Statement, TableDef, TableRef, TableSource, TriggerTiming, Update, With,
+            CreateView, Delete, DropIndex, DropTable, DropTrigger, DropView, Expr, FrameBound,
+            FrameExclude, FrameSpec, FrameUnits, IndexOrigin, IndexedColumn, Insert, InsertSource,
+            JoinKind, Literal, OrderTerm, RaiseAction, Select, SelectItem, Statement, TableDef,
+            TableRef, TableSource, TriggerTiming, Update, WindowDef, WindowSpec, With,
         },
         parser,
     },
@@ -334,12 +335,47 @@ fn row_scope<'a>(tables: &'a [SourceTable], row: &'a SourceRow) -> Vec<TableRow<
     scope
 }
 
+/// One row of the relation window functions run over: a source row, or a
+/// group of source rows for a grouped query.
+struct EvalRow {
+    /// Source row index for a plain row.
+    row: Option<usize>,
+    /// Source row indexes for a grouped row.
+    group: Option<Vec<usize>>,
+}
+
+impl EvalRow {
+    fn source_rows<'a>(&self, source: &'a Source) -> Vec<&'a SourceRow> {
+        match &self.group {
+            Some(group) => group.iter().map(|&index| &source.rows[index]).collect(),
+            None => self
+                .row
+                .map(|index| vec![&source.rows[index]])
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Evaluates an expression for one post-grouping row.
+fn eval_eval_row(expr: &Expr, eval_row: &EvalRow, source: &Source) -> Result<Value> {
+    let rows = eval_row.source_rows(source);
+    if eval_row.group.is_some() {
+        return eval_group(expr, &rows, source);
+    }
+    let scope = rows
+        .first()
+        .map_or_else(Vec::new, |row| row_scope(&source.tables, row));
+    eval::eval(expr, &RowContext { tables: &scope })
+}
+
 #[allow(clippy::too_many_lines)]
 fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
     let mut select = select.clone();
     normalize_select(pager, &mut select)?;
     resolve_select_subqueries(&mut select, pager)?;
     let select = &select;
+
+    validate_select_windows(select)?;
 
     let mut source = load_from(pager, &select.from, select.filter.as_ref())?;
 
@@ -384,60 +420,88 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
         .map(|(expr, _)| scope_collation(expr, &source.tables))
         .collect();
 
-    let mut rows: Vec<KeyedRow> = Vec::new();
-    if is_aggregate_query(select, &order_terms) {
+    // The rows windows run over: one per group for an aggregate query, one
+    // per source row otherwise.
+    let aggregate_query = is_aggregate_query(select, &order_terms);
+    let mut eval_rows: Vec<EvalRow> = Vec::new();
+    if aggregate_query {
         for group in group_indices(&source, &group_by)? {
-            let group_rows: Vec<&SourceRow> =
-                group.iter().map(|&index| &source.rows[index]).collect();
-            if let Some(having) = &having
-                && !eval::is_truthy(&eval_group(having, &group_rows, &source)?)
-            {
-                continue;
+            if let Some(having) = &having {
+                let group_rows: Vec<&SourceRow> =
+                    group.iter().map(|&index| &source.rows[index]).collect();
+                if !eval::is_truthy(&eval_group(having, &group_rows, &source)?) {
+                    continue;
+                }
             }
-            let order_keys = order_terms
-                .iter()
-                .zip(&order_collations)
-                .map(|((expr, _), collation)| {
-                    Ok((eval_group(expr, &group_rows, &source)?, *collation))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mut projected = Vec::new();
-            for item in &select.items {
-                match item {
-                    SelectItem::Wildcard => match group_rows.first() {
-                        Some(row) => projected.extend(row.values.iter().cloned()),
-                        None => {
+            eval_rows.push(EvalRow {
+                row: None,
+                group: Some(group),
+            });
+        }
+    } else {
+        for index in 0..source.rows.len() {
+            eval_rows.push(EvalRow {
+                row: Some(index),
+                group: None,
+            });
+        }
+    }
+
+    // Window values are computed after grouping and HAVING, before ORDER BY
+    // and LIMIT, once per occurrence in each select-list item and order term.
+    let item_windows = select
+        .items
+        .iter()
+        .map(|item| match item {
+            SelectItem::Expr { expr, .. } => {
+                compute_expr_windows(expr, select, &eval_rows, &source)
+            }
+            SelectItem::Wildcard => Ok(Vec::new()),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let order_windows = order_terms
+        .iter()
+        .map(|(expr, _)| compute_expr_windows(expr, select, &eval_rows, &source))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut rows: Vec<KeyedRow> = Vec::new();
+    for (row_index, eval_row) in eval_rows.iter().enumerate() {
+        let order_keys = order_terms
+            .iter()
+            .zip(&order_collations)
+            .zip(&order_windows)
+            .map(|(((expr, _), collation), windows)| {
+                let mut counter = 0;
+                let expr = substitute_window_values(expr, windows, &mut counter, row_index);
+                Ok((eval_eval_row(&expr, eval_row, &source)?, *collation))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut projected = Vec::new();
+        for (item, windows) in select.items.iter().zip(&item_windows) {
+            match item {
+                SelectItem::Wildcard => {
+                    if let Some(group) = &eval_row.group {
+                        if let Some(&index) = group.first() {
+                            projected.extend(source.rows[index].values.iter().cloned());
+                        } else {
                             projected.extend(std::iter::repeat_n(
                                 Value::Null,
                                 column_count(&source.tables),
                             ));
                         }
-                    },
-                    SelectItem::Expr { expr, .. } => {
-                        projected.push(eval_group(expr, &group_rows, &source)?);
+                    } else {
+                        let index = eval_row.row.expect("plain rows have a source row");
+                        projected.extend(source.rows[index].values.iter().cloned());
                     }
                 }
-            }
-            rows.push((order_keys, projected));
-        }
-    } else {
-        for row in &source.rows {
-            let scope = row_scope(&source.tables, row);
-            let context = RowContext { tables: &scope };
-            let order_keys = order_terms
-                .iter()
-                .zip(&order_collations)
-                .map(|((expr, _), collation)| Ok((eval::eval(expr, &context)?, *collation)))
-                .collect::<Result<Vec<_>>>()?;
-            let mut projected = Vec::new();
-            for item in &select.items {
-                match item {
-                    SelectItem::Wildcard => projected.extend(row.values.iter().cloned()),
-                    SelectItem::Expr { expr, .. } => projected.push(eval::eval(expr, &context)?),
+                SelectItem::Expr { expr, .. } => {
+                    let mut counter = 0;
+                    let expr = substitute_window_values(expr, windows, &mut counter, row_index);
+                    projected.push(eval_eval_row(&expr, eval_row, &source)?);
                 }
             }
-            rows.push((order_keys, projected));
         }
+        rows.push((order_keys, projected));
     }
 
     let (limit, offset) = row_limits(select)?;
@@ -466,6 +530,1385 @@ fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
         .map(|(_, row)| row)
         .collect();
     Ok(QueryResult { columns, rows })
+}
+
+// ---------------------------------------------------------------------------
+// Window functions
+// ---------------------------------------------------------------------------
+
+/// The family a window function belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+    PercentRank,
+    CumeDist,
+    Ntile,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    NthValue,
+    Aggregate,
+}
+
+/// Window function names that only exist with an `OVER` clause.
+const WINDOW_ONLY_FUNCTIONS: &[&str] = &[
+    "row_number",
+    "rank",
+    "dense_rank",
+    "percent_rank",
+    "cume_dist",
+    "ntile",
+    "lag",
+    "lead",
+    "first_value",
+    "last_value",
+    "nth_value",
+];
+
+fn is_window_only_function(name: &str) -> bool {
+    WINDOW_ONLY_FUNCTIONS
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Names of scalar functions in `eval`, used to tell "may not be used as a
+/// window function" from "no such function".
+fn is_scalar_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "abs"
+            | "length"
+            | "lower"
+            | "upper"
+            | "substr"
+            | "substring"
+            | "coalesce"
+            | "ifnull"
+            | "nullif"
+            | "typeof"
+            | "round"
+            | "trim"
+            | "ltrim"
+            | "rtrim"
+            | "replace"
+            | "instr"
+            | "min"
+            | "max"
+            | "quote"
+            | "hex"
+            | "iif"
+            | "concat"
+    )
+}
+
+/// Classifies a window function call, checking its arity and options.
+#[allow(clippy::too_many_lines)]
+fn window_kind(
+    name: &str,
+    arg_count: usize,
+    distinct: bool,
+    has_filter: bool,
+) -> Result<WindowKind> {
+    if distinct {
+        return Err(Error::Message(
+            "DISTINCT is not supported for window functions".to_owned(),
+        ));
+    }
+    let lower = name.to_ascii_lowercase();
+    let wrong = || {
+        Err(Error::Message(format!(
+            "wrong number of arguments to function {lower}()"
+        )))
+    };
+    let kind = match lower.as_str() {
+        "row_number" => {
+            if arg_count != 0 {
+                return wrong();
+            }
+            WindowKind::RowNumber
+        }
+        "rank" => {
+            if arg_count != 0 {
+                return wrong();
+            }
+            WindowKind::Rank
+        }
+        "dense_rank" => {
+            if arg_count != 0 {
+                return wrong();
+            }
+            WindowKind::DenseRank
+        }
+        "percent_rank" => {
+            if arg_count != 0 {
+                return wrong();
+            }
+            WindowKind::PercentRank
+        }
+        "cume_dist" => {
+            if arg_count != 0 {
+                return wrong();
+            }
+            WindowKind::CumeDist
+        }
+        "ntile" => {
+            if arg_count != 1 {
+                return wrong();
+            }
+            WindowKind::Ntile
+        }
+        "lag" => {
+            if !(1..=3).contains(&arg_count) {
+                return wrong();
+            }
+            WindowKind::Lag
+        }
+        "lead" => {
+            if !(1..=3).contains(&arg_count) {
+                return wrong();
+            }
+            WindowKind::Lead
+        }
+        "first_value" => {
+            if arg_count != 1 {
+                return wrong();
+            }
+            WindowKind::FirstValue
+        }
+        "last_value" => {
+            if arg_count != 1 {
+                return wrong();
+            }
+            WindowKind::LastValue
+        }
+        "nth_value" => {
+            if arg_count != 2 {
+                return wrong();
+            }
+            WindowKind::NthValue
+        }
+        _ => {
+            if eval::is_aggregate(name, arg_count) {
+                let valid = match lower.as_str() {
+                    "count" => arg_count <= 1,
+                    "group_concat" => (1..=2).contains(&arg_count),
+                    _ => arg_count == 1,
+                };
+                if !valid {
+                    return wrong();
+                }
+                WindowKind::Aggregate
+            } else if is_scalar_function(name) {
+                return Err(Error::Message(format!(
+                    "{lower}() may not be used as a window function"
+                )));
+            } else {
+                return Err(Error::Function(name.to_owned()));
+            }
+        }
+    };
+    if has_filter && kind != WindowKind::Aggregate {
+        return Err(Error::Message(
+            "FILTER clause may only be used with aggregate window functions".to_owned(),
+        ));
+    }
+    Ok(kind)
+}
+
+/// Resolves a window specification against a `WINDOW` clause.
+///
+/// When `over` is set (`OVER name` or `OVER (name ...)`), a missing base name
+/// is an error; inside a definition it is silently ignored, matching SQLite
+/// where only earlier definitions are visible.
+fn resolve_window_spec(spec: &WindowSpec, defs: &[WindowDef], over: bool) -> Result<WindowSpec> {
+    let mut resolved = spec.clone();
+    let Some(base) = spec.base.clone() else {
+        return Ok(resolved);
+    };
+    resolved.base = None;
+    let Some(index) = defs
+        .iter()
+        .rposition(|def| def.name.eq_ignore_ascii_case(&base))
+    else {
+        if over {
+            return Err(Error::Message(format!("no such window: {base}")));
+        }
+        return Ok(resolved);
+    };
+    let base_spec = resolve_window_def(index, defs)?;
+    merge_windows(&base_spec, &mut resolved, &base)?;
+    Ok(resolved)
+}
+
+/// Resolves one named definition, which only sees earlier definitions.
+fn resolve_window_def(index: usize, defs: &[WindowDef]) -> Result<WindowSpec> {
+    let mut spec = defs[index].spec.clone();
+    let Some(base) = spec.base.clone() else {
+        return Ok(spec);
+    };
+    spec.base = None;
+    let Some(base_index) = defs[..index]
+        .iter()
+        .rposition(|other| other.name.eq_ignore_ascii_case(&base))
+    else {
+        return Ok(spec);
+    };
+    let base_spec = resolve_window_def(base_index, defs)?;
+    merge_windows(&base_spec, &mut spec, &base)?;
+    Ok(spec)
+}
+
+/// Applies a base window's partition and ordering to a derived window.
+fn merge_windows(base: &WindowSpec, derived: &mut WindowSpec, name: &str) -> Result<()> {
+    if !derived.partition_by.is_empty() {
+        return Err(Error::Message(format!(
+            "cannot override PARTITION clause of window: {name}"
+        )));
+    }
+    if !base.order_by.is_empty() && !derived.order_by.is_empty() {
+        return Err(Error::Message(format!(
+            "cannot override ORDER BY clause of window: {name}"
+        )));
+    }
+    if base.frame.is_some() {
+        return Err(Error::Message(format!(
+            "cannot override frame specification of window: {name}"
+        )));
+    }
+    derived.partition_by.clone_from(&base.partition_by);
+    if derived.order_by.is_empty() {
+        derived.order_by.clone_from(&base.order_by);
+    }
+    Ok(())
+}
+
+/// A frame bound with its offset already evaluated and checked.
+#[derive(Clone)]
+enum CompiledBound {
+    UnboundedPreceding,
+    Preceding(Value),
+    CurrentRow,
+    Following(Value),
+    UnboundedFollowing,
+}
+
+/// A frame ready to be applied to a sorted partition.
+struct CompiledFrame {
+    units: FrameUnits,
+    start: CompiledBound,
+    end: CompiledBound,
+    exclude: FrameExclude,
+}
+
+fn compile_frame(frame: &FrameSpec, order_count: usize) -> Result<CompiledFrame> {
+    let uses_range_offset = frame.units == FrameUnits::Range
+        && (matches!(
+            frame.start,
+            FrameBound::Preceding(_) | FrameBound::Following(_)
+        ) || matches!(
+            frame.end,
+            FrameBound::Preceding(_) | FrameBound::Following(_)
+        ));
+    if uses_range_offset && order_count != 1 {
+        return Err(Error::Message(
+            "RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression".to_owned(),
+        ));
+    }
+    Ok(CompiledFrame {
+        units: frame.units,
+        start: compile_bound(&frame.start, "frame starting offset", frame.units)?,
+        end: compile_bound(&frame.end, "frame ending offset", frame.units)?,
+        exclude: frame.exclude,
+    })
+}
+
+fn compile_bound(bound: &FrameBound, what: &str, units: FrameUnits) -> Result<CompiledBound> {
+    match bound {
+        FrameBound::UnboundedPreceding => Ok(CompiledBound::UnboundedPreceding),
+        FrameBound::CurrentRow => Ok(CompiledBound::CurrentRow),
+        FrameBound::UnboundedFollowing => Ok(CompiledBound::UnboundedFollowing),
+        FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+            let following = matches!(bound, FrameBound::Following(_));
+            let value = eval_constant(expr).map_err(|_| offset_error(what, units))?;
+            let value = value.apply_affinity(Affinity::Numeric);
+            let valid = match (&value, units) {
+                (Value::Integer(value), _) => *value >= 0,
+                (Value::Real(value), FrameUnits::Range) => *value >= 0.0,
+                _ => false,
+            };
+            if !valid {
+                return Err(offset_error(what, units));
+            }
+            Ok(if following {
+                CompiledBound::Following(value)
+            } else {
+                CompiledBound::Preceding(value)
+            })
+        }
+    }
+}
+
+fn offset_error(what: &str, units: FrameUnits) -> Error {
+    Error::Message(match units {
+        FrameUnits::Range => format!("{what} must be a non-negative number"),
+        FrameUnits::Rows | FrameUnits::Groups => {
+            format!("{what} must be a non-negative integer")
+        }
+    })
+}
+
+/// The per-window state used while filling in values for each partition.
+struct WindowRun<'a> {
+    kind: WindowKind,
+    name: &'a str,
+    args: &'a [Expr],
+    filter: Option<&'a Expr>,
+    spec: &'a WindowSpec,
+    frame: Option<CompiledFrame>,
+    order_keys: &'a [Vec<Value>],
+    order_collations: &'a [Collation],
+    eval_rows: &'a [EvalRow],
+    source: &'a Source,
+}
+
+impl WindowRun<'_> {
+    fn compute_partition(&self, partition: &[usize], values: &mut [Value]) -> Result<()> {
+        let mut sorted: Vec<usize> = partition.to_vec();
+        if !self.spec.order_by.is_empty() {
+            sorted.sort_by(|&left, &right| {
+                compare_window_keys(
+                    &self.order_keys[left],
+                    &self.order_keys[right],
+                    self.order_collations,
+                    &self.spec.order_by,
+                )
+            });
+        }
+        let n = sorted.len();
+        let (groups, group_of) = peer_groups(
+            &sorted,
+            self.order_keys,
+            self.order_collations,
+            self.spec.order_by.is_empty(),
+        );
+        for position in 0..n {
+            let row_index = sorted[position];
+            let (group_start, group_end) = groups[group_of[position]];
+            let value = match self.kind {
+                WindowKind::RowNumber => Value::Integer(position as i64 + 1),
+                WindowKind::Rank => Value::Integer(group_start as i64 + 1),
+                WindowKind::DenseRank => Value::Integer(group_of[position] as i64 + 1),
+                WindowKind::PercentRank => {
+                    if n == 1 {
+                        Value::Real(0.0)
+                    } else {
+                        Value::Real(group_start as f64 / (n - 1) as f64)
+                    }
+                }
+                WindowKind::CumeDist => Value::Real(group_end as f64 / n as f64),
+                WindowKind::Ntile => self.ntile(position, n, &sorted)?,
+                WindowKind::Lag | WindowKind::Lead => self.lag_lead(position, &sorted)?,
+                WindowKind::FirstValue
+                | WindowKind::LastValue
+                | WindowKind::NthValue
+                | WindowKind::Aggregate => {
+                    let frame = self.frame_positions(position, &sorted, &groups, &group_of);
+                    self.frame_value(&frame, &sorted, position)?
+                }
+            };
+            values[row_index] = value;
+        }
+        Ok(())
+    }
+
+    fn ntile(&self, position: usize, n: usize, sorted: &[usize]) -> Result<Value> {
+        // SQLite reads N once, from the first row of the partition.
+        let value = eval_eval_row(&self.args[0], &self.eval_rows[sorted[0]], self.source)?;
+        let buckets = eval::numeric(&value).map_or(0, |number| number.to_i64());
+        if buckets <= 0 {
+            return Err(Error::Message(
+                "argument of ntile must be a positive integer".to_owned(),
+            ));
+        }
+        let n = n as i64;
+        let index = position as i64;
+        let base = n / buckets;
+        let remainder = n % buckets;
+        let bucket = if index < remainder * (base + 1) {
+            index / (base + 1)
+        } else if base > 0 {
+            remainder + (index - remainder * (base + 1)) / base
+        } else {
+            index
+        };
+        Ok(Value::Integer(bucket + 1))
+    }
+
+    fn lag_lead(&self, position: usize, sorted: &[usize]) -> Result<Value> {
+        let current = &self.eval_rows[sorted[position]];
+        let offset = if self.args.len() >= 2 {
+            let value = eval_eval_row(&self.args[1], current, self.source)?;
+            match eval::numeric(&value) {
+                Some(number) => {
+                    let truncated = number.to_i64();
+                    if (number.to_f64() - truncated as f64).abs() < f64::EPSILON {
+                        truncated
+                    } else {
+                        return self.default_value(current);
+                    }
+                }
+                None => return self.default_value(current),
+            }
+        } else {
+            1
+        };
+        let target = if self.kind == WindowKind::Lag {
+            position as i64 - offset
+        } else {
+            position as i64 + offset
+        };
+        if let Ok(target) = usize::try_from(target)
+            && target < sorted.len()
+        {
+            return eval_eval_row(&self.args[0], &self.eval_rows[sorted[target]], self.source);
+        }
+        self.default_value(current)
+    }
+
+    fn default_value(&self, current: &EvalRow) -> Result<Value> {
+        match self.args.get(2) {
+            Some(default) => eval_eval_row(default, current, self.source),
+            None => Ok(Value::Null),
+        }
+    }
+
+    fn frame_value(&self, frame: &[usize], sorted: &[usize], position: usize) -> Result<Value> {
+        match self.kind {
+            WindowKind::FirstValue => match frame.first() {
+                Some(&first) => {
+                    eval_eval_row(&self.args[0], &self.eval_rows[sorted[first]], self.source)
+                }
+                None => Ok(Value::Null),
+            },
+            WindowKind::LastValue => match frame.last() {
+                Some(&last) => {
+                    eval_eval_row(&self.args[0], &self.eval_rows[sorted[last]], self.source)
+                }
+                None => Ok(Value::Null),
+            },
+            WindowKind::NthValue => {
+                let value = eval_eval_row(
+                    &self.args[1],
+                    &self.eval_rows[sorted[position]],
+                    self.source,
+                )?;
+                let nth = match eval::numeric(&value) {
+                    Some(number) => {
+                        let truncated = number.to_i64();
+                        if truncated <= 0
+                            || (number.to_f64() - truncated as f64).abs() >= f64::EPSILON
+                        {
+                            return Err(Error::Message(
+                                "second argument to nth_value must be a positive integer"
+                                    .to_owned(),
+                            ));
+                        }
+                        usize::try_from(truncated).unwrap_or(usize::MAX)
+                    }
+                    None => {
+                        return Err(Error::Message(
+                            "second argument to nth_value must be a positive integer".to_owned(),
+                        ));
+                    }
+                };
+                match frame.get(nth - 1) {
+                    Some(&row) => {
+                        eval_eval_row(&self.args[0], &self.eval_rows[sorted[row]], self.source)
+                    }
+                    None => Ok(Value::Null),
+                }
+            }
+            WindowKind::Aggregate => self.aggregate_window(frame, sorted),
+            _ => Err(Error::Message(
+                "window function has no frame value".to_owned(),
+            )),
+        }
+    }
+
+    fn aggregate_window(&self, frame: &[usize], sorted: &[usize]) -> Result<Value> {
+        let lower = self.name.to_ascii_lowercase();
+        let count_star = lower == "count"
+            && (self.args.is_empty()
+                || matches!(&self.args[0], Expr::Column { table: None, name } if name == "*"));
+        let mut values = Vec::with_capacity(frame.len());
+        for &position in frame {
+            let eval_row = &self.eval_rows[sorted[position]];
+            if let Some(filter) = self.filter
+                && !eval::is_truthy(&eval_eval_row(filter, eval_row, self.source)?)
+            {
+                continue;
+            }
+            if count_star {
+                values.push(Value::Integer(1));
+            } else {
+                values.push(eval_eval_row(&self.args[0], eval_row, self.source)?);
+            }
+        }
+        let separator = if self.args.len() == 2 {
+            match frame.first() {
+                Some(&position) => Some(
+                    eval_eval_row(
+                        &self.args[1],
+                        &self.eval_rows[sorted[position]],
+                        self.source,
+                    )?
+                    .to_cli_string(),
+                ),
+                None => Some(",".to_owned()),
+            }
+        } else {
+            None
+        };
+        aggregate_values(self.name, &values, separator)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn frame_positions(
+        &self,
+        position: usize,
+        sorted: &[usize],
+        groups: &[(usize, usize)],
+        group_of: &[usize],
+    ) -> Vec<usize> {
+        let n = sorted.len();
+        let (group_start, group_end) = groups[group_of[position]];
+        let Some(frame) = &self.frame else {
+            // Implicit frame: RANGE UNBOUNDED PRECEDING AND CURRENT ROW with
+            // ORDER BY, the whole partition without.
+            let end = if self.spec.order_by.is_empty() {
+                n
+            } else {
+                group_end
+            };
+            return (0..end).collect();
+        };
+        let (start, end) = match frame.units {
+            FrameUnits::Rows => {
+                let n_i64 = n as i64;
+                let start = rows_bound(&frame.start, position).clamp(0, n_i64) as usize;
+                let end = match &frame.end {
+                    CompiledBound::UnboundedFollowing => n,
+                    bound => (rows_bound(bound, position) + 1).clamp(0, n_i64) as usize,
+                };
+                (start, end)
+            }
+            FrameUnits::Groups => {
+                let group_count = groups.len();
+                let current = group_of[position];
+                let start_group = groups_bound(&frame.start, current);
+                let start = if start_group < 0 {
+                    0
+                } else if start_group as usize >= group_count {
+                    n
+                } else {
+                    groups[start_group as usize].0
+                };
+                let end_group = groups_bound(&frame.end, current);
+                let end = if end_group < 0 {
+                    0
+                } else if end_group as usize >= group_count {
+                    n
+                } else {
+                    groups[end_group as usize].1
+                };
+                (start, end)
+            }
+            FrameUnits::Range => {
+                let start = match &frame.start {
+                    CompiledBound::UnboundedPreceding => 0,
+                    CompiledBound::CurrentRow => group_start,
+                    CompiledBound::UnboundedFollowing => n,
+                    CompiledBound::Preceding(offset) => self.range_position(
+                        position,
+                        sorted,
+                        offset,
+                        false,
+                        true,
+                        group_start,
+                        group_end,
+                    ),
+                    CompiledBound::Following(offset) => self.range_position(
+                        position,
+                        sorted,
+                        offset,
+                        true,
+                        true,
+                        group_start,
+                        group_end,
+                    ),
+                };
+                let end = match &frame.end {
+                    CompiledBound::UnboundedFollowing => n,
+                    CompiledBound::CurrentRow => group_end,
+                    CompiledBound::UnboundedPreceding => 0,
+                    CompiledBound::Preceding(offset) => self.range_position(
+                        position,
+                        sorted,
+                        offset,
+                        false,
+                        false,
+                        group_start,
+                        group_end,
+                    ),
+                    CompiledBound::Following(offset) => self.range_position(
+                        position,
+                        sorted,
+                        offset,
+                        true,
+                        false,
+                        group_start,
+                        group_end,
+                    ),
+                };
+                (start, end)
+            }
+        };
+        if start >= end {
+            return Vec::new();
+        }
+        let mut positions: Vec<usize> = (start..end).collect();
+        match frame.exclude {
+            FrameExclude::NoOthers => {}
+            FrameExclude::CurrentRow => positions.retain(|&row| row != position),
+            FrameExclude::Group => {
+                positions.retain(|&row| !(group_start..group_end).contains(&row));
+            }
+            FrameExclude::Ties => {
+                positions
+                    .retain(|&row| row == position || !(group_start..group_end).contains(&row));
+            }
+        }
+        positions
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn range_position(
+        &self,
+        position: usize,
+        sorted: &[usize],
+        offset: &Value,
+        following: bool,
+        is_start: bool,
+        group_start: usize,
+        group_end: usize,
+    ) -> usize {
+        let collation = self.order_collations.first().copied().unwrap_or_default();
+        let descending = self
+            .spec
+            .order_by
+            .first()
+            .is_some_and(|term| term.descending);
+        let Some(current) = self.order_keys[sorted[position]].first() else {
+            return if is_start { group_start } else { group_end };
+        };
+        if !matches!(current, Value::Integer(_) | Value::Real(_)) {
+            return if is_start { group_start } else { group_end };
+        }
+        let boundary = range_boundary(current, offset, following, descending);
+        if is_start {
+            let mut position = 0;
+            while position < sorted.len() {
+                let value = &self.order_keys[sorted[position]][0];
+                let ordering = value.sort_cmp_with(&boundary, collation);
+                let ordering = if descending {
+                    ordering.reverse()
+                } else {
+                    ordering
+                };
+                if ordering != Ordering::Less {
+                    break;
+                }
+                position += 1;
+            }
+            position
+        } else {
+            let mut position = sorted.len();
+            while position > 0 {
+                let value = &self.order_keys[sorted[position - 1]][0];
+                let ordering = value.sort_cmp_with(&boundary, collation);
+                let ordering = if descending {
+                    ordering.reverse()
+                } else {
+                    ordering
+                };
+                if ordering != Ordering::Greater {
+                    break;
+                }
+                position -= 1;
+            }
+            position
+        }
+    }
+}
+
+fn rows_bound(bound: &CompiledBound, position: usize) -> i64 {
+    match bound {
+        CompiledBound::UnboundedPreceding => 0,
+        CompiledBound::Preceding(offset) => position as i64 - frame_offset(offset) as i64,
+        CompiledBound::CurrentRow => position as i64,
+        CompiledBound::Following(offset) => position as i64 + frame_offset(offset) as i64,
+        CompiledBound::UnboundedFollowing => i64::MAX,
+    }
+}
+
+fn groups_bound(bound: &CompiledBound, group: usize) -> i64 {
+    match bound {
+        CompiledBound::UnboundedPreceding => 0,
+        CompiledBound::Preceding(offset) => group as i64 - frame_offset(offset) as i64,
+        CompiledBound::CurrentRow => group as i64,
+        CompiledBound::Following(offset) => group as i64 + frame_offset(offset) as i64,
+        CompiledBound::UnboundedFollowing => i64::MAX,
+    }
+}
+
+fn frame_offset(value: &Value) -> usize {
+    match value {
+        Value::Integer(value) => usize::try_from(*value).unwrap_or(usize::MAX),
+        _ => 0,
+    }
+}
+
+/// The ORDER BY value a RANGE bound compares against.
+fn range_boundary(current: &Value, offset: &Value, following: bool, descending: bool) -> Value {
+    let add = following != descending;
+    if let (Value::Integer(current), Value::Integer(offset)) = (current, offset) {
+        let result = if add {
+            current.checked_add(*offset)
+        } else {
+            current.checked_sub(*offset)
+        };
+        if let Some(result) = result {
+            return Value::Integer(result);
+        }
+    }
+    let current = eval::numeric(current).map_or(0.0, |number| number.to_f64());
+    let offset = eval::numeric(offset).map_or(0.0, |number| number.to_f64());
+    Value::Real(if add {
+        current + offset
+    } else {
+        current - offset
+    })
+}
+
+/// Peer groups of a sorted partition: half-open position ranges and the
+/// group index of each position.
+fn peer_groups(
+    sorted: &[usize],
+    order_keys: &[Vec<Value>],
+    collations: &[Collation],
+    no_order: bool,
+) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let n = sorted.len();
+    if no_order {
+        return (vec![(0, n)], vec![0; n]);
+    }
+    let mut groups = Vec::new();
+    let mut group_of = vec![0; n];
+    let mut start = 0;
+    for position in 1..=n {
+        let boundary = position == n
+            || !keys_equal_with(
+                &order_keys[sorted[position - 1]],
+                &order_keys[sorted[position]],
+                collations,
+            );
+        if boundary {
+            groups.push((start, position));
+            let group = groups.len() - 1;
+            for slot in &mut group_of[start..position] {
+                *slot = group;
+            }
+            start = position;
+        }
+    }
+    (groups, group_of)
+}
+
+fn keys_equal_with(left: &[Value], right: &[Value], collations: &[Collation]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .enumerate()
+            .all(|(index, (left, right))| {
+                left.sort_cmp_with(right, collations.get(index).copied().unwrap_or_default())
+                    == Ordering::Equal
+            })
+}
+
+fn compare_window_keys(
+    left: &[Value],
+    right: &[Value],
+    collations: &[Collation],
+    terms: &[OrderTerm],
+) -> Ordering {
+    for (index, term) in terms.iter().enumerate() {
+        let collation = collations.get(index).copied().unwrap_or_default();
+        let ordering = left[index].sort_cmp_with(&right[index], collation);
+        let ordering = if term.descending {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Computes the values of every window in `expr`, one vector per occurrence.
+fn compute_expr_windows(
+    expr: &Expr,
+    select: &Select,
+    eval_rows: &[EvalRow],
+    source: &Source,
+) -> Result<Vec<Vec<Value>>> {
+    let mut windows = Vec::new();
+    collect_windows(expr, &mut windows);
+    windows
+        .into_iter()
+        .map(|window| compute_window(window, select, eval_rows, source))
+        .collect()
+}
+
+fn compute_window(
+    expr: &Expr,
+    select: &Select,
+    eval_rows: &[EvalRow],
+    source: &Source,
+) -> Result<Vec<Value>> {
+    let Expr::Window {
+        function,
+        filter,
+        window,
+    } = expr
+    else {
+        return Err(Error::Message("expected a window function".to_owned()));
+    };
+    let spec = resolve_window_spec(window, &select.window_defs, true)?;
+    let Expr::Function {
+        name,
+        args,
+        distinct,
+    } = &**function
+    else {
+        return Err(Error::Message(
+            "expected a function call in a window".to_owned(),
+        ));
+    };
+    let kind = window_kind(name, args.len(), *distinct, filter.is_some())?;
+    check_no_nested_windows(function, filter.as_deref(), &spec)?;
+    let frame = spec
+        .frame
+        .as_ref()
+        .map(|frame| compile_frame(frame, spec.order_by.len()))
+        .transpose()?;
+
+    let mut values = vec![Value::Null; eval_rows.len()];
+    if eval_rows.is_empty() {
+        return Ok(values);
+    }
+
+    let partition_collations: Vec<Collation> = spec
+        .partition_by
+        .iter()
+        .map(|expr| scope_collation(expr, &source.tables))
+        .collect();
+    let order_collations: Vec<Collation> = spec
+        .order_by
+        .iter()
+        .map(|term| scope_collation(&term.expr, &source.tables))
+        .collect();
+
+    let mut partition_keys: Vec<Vec<Value>> = Vec::with_capacity(eval_rows.len());
+    let mut order_keys: Vec<Vec<Value>> = Vec::with_capacity(eval_rows.len());
+    for eval_row in eval_rows {
+        partition_keys.push(
+            spec.partition_by
+                .iter()
+                .map(|expr| eval_eval_row(expr, eval_row, source))
+                .collect::<Result<_>>()?,
+        );
+        order_keys.push(
+            spec.order_by
+                .iter()
+                .map(|term| eval_eval_row(&term.expr, eval_row, source))
+                .collect::<Result<_>>()?,
+        );
+    }
+
+    let mut partitions: Vec<Vec<usize>> = Vec::new();
+    let mut partition_reprs: Vec<Vec<Value>> = Vec::new();
+    for (index, key) in partition_keys.iter().enumerate() {
+        if let Some(position) = partition_reprs
+            .iter()
+            .position(|repr| keys_equal_with(repr, key, &partition_collations))
+        {
+            partitions[position].push(index);
+        } else {
+            partition_reprs.push(key.clone());
+            partitions.push(vec![index]);
+        }
+    }
+
+    let run = WindowRun {
+        kind,
+        name,
+        args,
+        filter: filter.as_deref(),
+        spec: &spec,
+        frame,
+        order_keys: &order_keys,
+        order_collations: &order_collations,
+        eval_rows,
+        source,
+    };
+    for partition in &partitions {
+        run.compute_partition(partition, &mut values)?;
+    }
+    Ok(values)
+}
+
+fn check_no_nested_windows(
+    function: &Expr,
+    filter: Option<&Expr>,
+    spec: &WindowSpec,
+) -> Result<()> {
+    let mut candidates: Vec<&Expr> = vec![function];
+    if let Some(filter) = filter {
+        candidates.push(filter);
+    }
+    candidates.extend(spec.partition_by.iter());
+    candidates.extend(spec.order_by.iter().map(|term| &term.expr));
+    if let Some(frame) = &spec.frame {
+        for bound in [&frame.start, &frame.end] {
+            match bound {
+                FrameBound::Preceding(expr) | FrameBound::Following(expr) => candidates.push(expr),
+                FrameBound::UnboundedPreceding
+                | FrameBound::CurrentRow
+                | FrameBound::UnboundedFollowing => {}
+            }
+        }
+    }
+    for candidate in candidates {
+        if let Some(inner) = find_window(candidate) {
+            return Err(misuse_window(inner));
+        }
+    }
+    Ok(())
+}
+
+fn misuse_window(window: &Expr) -> Error {
+    let name = match window {
+        Expr::Window { function, .. } => match &**function {
+            Expr::Function { name, .. } => name.as_str(),
+            _ => "window",
+        },
+        _ => "window",
+    };
+    Error::Message(format!("misuse of window function {name}()"))
+}
+
+/// Finds the first window in an expression, not looking into subqueries.
+fn find_window(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Window { .. } => Some(expr),
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::InSubquery { expr, .. }
+        | Expr::Cast { expr, .. } => find_window(expr),
+        Expr::Binary { left, right, .. } => find_window(left).or_else(|| find_window(right)),
+        Expr::Between {
+            expr, low, high, ..
+        } => find_window(expr)
+            .or_else(|| find_window(low))
+            .or_else(|| find_window(high)),
+        Expr::InList { expr, list, .. } => {
+            find_window(expr).or_else(|| list.iter().find_map(find_window))
+        }
+        Expr::Function { args, .. } => args.iter().find_map(find_window),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => find_window(expr)
+            .or_else(|| find_window(pattern))
+            .or_else(|| escape.as_deref().and_then(find_window)),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => base
+            .as_deref()
+            .and_then(find_window)
+            .or_else(|| {
+                whens
+                    .iter()
+                    .find_map(|(when, then)| find_window(when).or_else(|| find_window(then)))
+            })
+            .or_else(|| else_expr.as_deref().and_then(find_window)),
+        Expr::Raise { message, .. } => message.as_deref().and_then(find_window),
+        Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists { .. } => None,
+    }
+}
+
+/// Rejects windows where SQLite does not allow them, and window-only
+/// functions used without `OVER`.
+fn validate_select_windows(select: &Select) -> Result<()> {
+    if let Some(filter) = &select.filter {
+        reject_windows(filter)?;
+    }
+    for group in &select.group_by {
+        reject_windows(group)?;
+    }
+    if let Some(having) = &select.having {
+        reject_windows(having)?;
+    }
+    if let Some(limit) = &select.limit {
+        reject_windows(limit)?;
+    }
+    if let Some(offset) = &select.offset {
+        reject_windows(offset)?;
+    }
+    for table in &select.from {
+        if let Some(on) = &table.on {
+            reject_windows(on)?;
+        }
+    }
+    for item in &select.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            check_bare_window_functions(expr)?;
+        }
+    }
+    for term in &select.order_by {
+        check_bare_window_functions(&term.expr)?;
+    }
+    // Definitions are resolved eagerly so errors in unused named windows are
+    // still reported.
+    for index in 0..select.window_defs.len() {
+        resolve_window_def(index, &select.window_defs)?;
+    }
+    Ok(())
+}
+
+fn reject_windows(expr: &Expr) -> Result<()> {
+    if let Some(window) = find_window(expr) {
+        return Err(misuse_window(window));
+    }
+    check_bare_window_functions(expr)
+}
+
+/// Rejects window-only functions that are not attached to an `OVER`, and
+/// windows nested inside aggregate arguments.
+fn check_bare_window_functions(expr: &Expr) -> Result<()> {
+    check_window_placement(expr, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn check_window_placement(expr: &Expr, inside_aggregate: bool) -> Result<()> {
+    match expr {
+        Expr::Function { name, args, .. } => {
+            if is_window_only_function(name) {
+                return Err(Error::Message(format!(
+                    "misuse of window function {name}()"
+                )));
+            }
+            let nested = inside_aggregate || eval::is_aggregate(name, args.len());
+            for arg in args {
+                check_window_placement(arg, nested)?;
+            }
+            Ok(())
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            if inside_aggregate {
+                return Err(misuse_window(expr));
+            }
+            match &**function {
+                Expr::Function { args, .. } => {
+                    for arg in args {
+                        check_window_placement(arg, false)?;
+                    }
+                }
+                other => check_window_placement(other, false)?,
+            }
+            if let Some(filter) = filter {
+                check_window_placement(filter, false)?;
+            }
+            for expr in &window.partition_by {
+                check_window_placement(expr, false)?;
+            }
+            for term in &window.order_by {
+                check_window_placement(&term.expr, false)?;
+            }
+            if let Some(frame) = &window.frame {
+                for bound in [&frame.start, &frame.end] {
+                    match bound {
+                        FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                            check_window_placement(expr, false)?;
+                        }
+                        FrameBound::UnboundedPreceding
+                        | FrameBound::CurrentRow
+                        | FrameBound::UnboundedFollowing => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::InSubquery { expr, .. }
+        | Expr::Cast { expr, .. } => check_window_placement(expr, inside_aggregate),
+        Expr::Binary { left, right, .. } => {
+            check_window_placement(left, inside_aggregate)?;
+            check_window_placement(right, inside_aggregate)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            check_window_placement(expr, inside_aggregate)?;
+            check_window_placement(low, inside_aggregate)?;
+            check_window_placement(high, inside_aggregate)
+        }
+        Expr::InList { expr, list, .. } => {
+            check_window_placement(expr, inside_aggregate)?;
+            for item in list {
+                check_window_placement(item, inside_aggregate)?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            check_window_placement(expr, inside_aggregate)?;
+            check_window_placement(pattern, inside_aggregate)?;
+            if let Some(escape) = escape {
+                check_window_placement(escape, inside_aggregate)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                check_window_placement(base, inside_aggregate)?;
+            }
+            for (when, then) in whens {
+                check_window_placement(when, inside_aggregate)?;
+                check_window_placement(then, inside_aggregate)?;
+            }
+            if let Some(else_expr) = else_expr {
+                check_window_placement(else_expr, inside_aggregate)?;
+            }
+            Ok(())
+        }
+        Expr::Raise { message, .. } => match message {
+            Some(message) => check_window_placement(message, inside_aggregate),
+            None => Ok(()),
+        },
+        Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists { .. } => Ok(()),
+    }
+}
+
+/// Collects windows in evaluation order (outermost first).
+fn collect_windows<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Window { .. } => out.push(expr),
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::InSubquery { expr, .. }
+        | Expr::Cast { expr, .. } => collect_windows(expr, out),
+        Expr::Binary { left, right, .. } => {
+            collect_windows(left, out);
+            collect_windows(right, out);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_windows(expr, out);
+            collect_windows(low, out);
+            collect_windows(high, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_windows(expr, out);
+            for item in list {
+                collect_windows(item, out);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_windows(arg, out);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            collect_windows(expr, out);
+            collect_windows(pattern, out);
+            if let Some(escape) = escape {
+                collect_windows(escape, out);
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                collect_windows(base, out);
+            }
+            for (when, then) in whens {
+                collect_windows(when, out);
+                collect_windows(then, out);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_windows(else_expr, out);
+            }
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                collect_windows(message, out);
+            }
+        }
+        Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists { .. } => {}
+    }
+}
+
+/// Replaces each window in `expr` with its precomputed value for `row`.
+#[allow(clippy::too_many_lines)]
+fn substitute_window_values(
+    expr: &Expr,
+    values: &[Vec<Value>],
+    counter: &mut usize,
+    row: usize,
+) -> Expr {
+    let substitute =
+        |expr: &Expr, counter: &mut usize| substitute_window_values(expr, values, counter, row);
+    match expr {
+        Expr::Window { .. } => {
+            let value = values
+                .get(*counter)
+                .and_then(|window| window.get(row))
+                .cloned()
+                .unwrap_or(Value::Null);
+            *counter += 1;
+            Expr::Literal(value_to_literal(value))
+        }
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(substitute(expr, counter)),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(substitute(left, counter)),
+            op: *op,
+            right: Box::new(substitute(right, counter)),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => Expr::Between {
+            expr: Box::new(substitute(expr, counter)),
+            low: Box::new(substitute(low, counter)),
+            high: Box::new(substitute(high, counter)),
+            not: *not,
+        },
+        Expr::InList { expr, list, not } => Expr::InList {
+            expr: Box::new(substitute(expr, counter)),
+            list: list.iter().map(|item| substitute(item, counter)).collect(),
+            not: *not,
+        },
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } => Expr::Function {
+            name: name.clone(),
+            args: args.iter().map(|arg| substitute(arg, counter)).collect(),
+            distinct: *distinct,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => Expr::Like {
+            expr: Box::new(substitute(expr, counter)),
+            pattern: Box::new(substitute(pattern, counter)),
+            escape: escape
+                .as_ref()
+                .map(|escape| Box::new(substitute(escape, counter))),
+        },
+        Expr::Parenthesized(expr) => Expr::Parenthesized(Box::new(substitute(expr, counter))),
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(substitute(expr, counter)),
+            collation: collation.clone(),
+        },
+        Expr::Cast { expr, type_name } => Expr::Cast {
+            expr: Box::new(substitute(expr, counter)),
+            type_name: type_name.clone(),
+        },
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => Expr::Case {
+            base: base
+                .as_ref()
+                .map(|base| Box::new(substitute(base, counter))),
+            whens: whens
+                .iter()
+                .map(|(when, then)| (substitute(when, counter), substitute(then, counter)))
+                .collect(),
+            else_expr: else_expr
+                .as_ref()
+                .map(|expr| Box::new(substitute(expr, counter))),
+        },
+        Expr::InSubquery {
+            expr,
+            subquery,
+            not,
+        } => Expr::InSubquery {
+            expr: Box::new(substitute(expr, counter)),
+            subquery: subquery.clone(),
+            not: *not,
+        },
+        Expr::Raise { action, message } => Expr::Raise {
+            action: *action,
+            message: message
+                .as_ref()
+                .map(|message| Box::new(substitute(message, counter))),
+        },
+        Expr::Literal(_) | Expr::Column { .. } | Expr::Subquery(_) | Expr::Exists { .. } => {
+            expr.clone()
+        }
+    }
 }
 
 /// Executes uncorrelated subqueries and substitutes their results.
@@ -640,7 +2083,43 @@ pub(super) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr>
                 .map(|message| resolve_subqueries(message, pager).map(Box::new))
                 .transpose()?,
         },
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => Expr::Window {
+            function: Box::new(resolve_subqueries(function, pager)?),
+            filter: filter
+                .as_ref()
+                .map(|filter| resolve_subqueries(filter, pager).map(Box::new))
+                .transpose()?,
+            window: resolve_window_subqueries(window, pager)?,
+        },
     })
+}
+
+/// Runs uncorrelated subqueries inside a window specification.
+fn resolve_window_subqueries(window: &WindowSpec, pager: &mut Pager) -> Result<WindowSpec> {
+    let mut window = window.clone();
+    for expr in &mut window.partition_by {
+        *expr = resolve_subqueries(expr, pager)?;
+    }
+    for term in &mut window.order_by {
+        term.expr = resolve_subqueries(&term.expr, pager)?;
+    }
+    if let Some(frame) = &mut window.frame {
+        for bound in [&mut frame.start, &mut frame.end] {
+            match bound {
+                FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                    **expr = resolve_subqueries(expr, pager)?;
+                }
+                FrameBound::UnboundedPreceding
+                | FrameBound::CurrentRow
+                | FrameBound::UnboundedFollowing => {}
+            }
+        }
+    }
+    Ok(window)
 }
 
 /// Replaces references to select-list aliases with their expressions.
@@ -765,6 +2244,7 @@ fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
         Expr::Column { table: Some(_), .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. }
+        | Expr::Window { .. }
         | Expr::Literal(_) => expr.clone(),
     })
 }
@@ -1420,6 +2900,7 @@ fn only_references(expr: &Expr, table: &str) -> bool {
         Expr::Column { table: None, .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. }
+        | Expr::Window { .. }
         | Expr::InSubquery { .. } => false,
     }
 }
@@ -1545,6 +3026,9 @@ impl CteResolver {
         }
         if let Some(having) = &mut select.having {
             self.resolve_expr(having)?;
+        }
+        for def in &mut select.window_defs {
+            self.resolve_window_spec(&mut def.spec)?;
         }
         for term in &mut select.order_by {
             self.resolve_expr(&mut term.expr)?;
@@ -1703,7 +3187,40 @@ impl CteResolver {
                     self.resolve_expr(message)?;
                 }
             }
+            Expr::Window {
+                function,
+                filter,
+                window,
+            } => {
+                self.resolve_expr(function)?;
+                if let Some(filter) = filter {
+                    self.resolve_expr(filter)?;
+                }
+                self.resolve_window_spec(window)?;
+            }
             Expr::Literal(_) | Expr::Column { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn resolve_window_spec(&mut self, window: &mut WindowSpec) -> Result<()> {
+        for expr in &mut window.partition_by {
+            self.resolve_expr(expr)?;
+        }
+        for term in &mut window.order_by {
+            self.resolve_expr(&mut term.expr)?;
+        }
+        if let Some(frame) = &mut window.frame {
+            for bound in [&mut frame.start, &mut frame.end] {
+                match bound {
+                    FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                        self.resolve_expr(expr)?;
+                    }
+                    FrameBound::UnboundedPreceding
+                    | FrameBound::CurrentRow
+                    | FrameBound::UnboundedFollowing => {}
+                }
+            }
         }
         Ok(())
     }
@@ -2279,53 +3796,97 @@ fn output_name(expr: &Expr) -> String {
 fn is_aggregate_query(select: &Select, order_terms: &[(Expr, bool)]) -> bool {
     !select.group_by.is_empty()
         || select.having.is_some()
-        || select
-            .items
-            .iter()
-            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate(expr)))
+        || select.items.iter().any(|item| {
+            matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate_through_windows(expr))
+        })
         || order_terms.iter().any(|(expr, _)| contains_aggregate(expr))
 }
 
+/// Whether an expression contains an aggregate outside any window.
 fn contains_aggregate(expr: &Expr) -> bool {
+    contains_aggregate_inner(expr, false)
+}
+
+/// Whether an expression contains an aggregate, including inside the
+/// arguments of a window function (which are evaluated after grouping).
+fn contains_aggregate_through_windows(expr: &Expr) -> bool {
+    contains_aggregate_inner(expr, true)
+}
+
+fn contains_aggregate_inner(expr: &Expr, through_windows: bool) -> bool {
+    let recurse = |expr: &Expr| contains_aggregate_inner(expr, through_windows);
     match expr {
         Expr::Function { name, args, .. } => {
-            eval::is_aggregate(name, args.len()) || args.iter().any(contains_aggregate)
+            eval::is_aggregate(name, args.len()) || args.iter().any(recurse)
+        }
+        // A window function is not itself an aggregate, but aggregates in
+        // its arguments count when the caller looks through windows.
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            through_windows
+                && (match &**function {
+                    Expr::Function { args, .. } => {
+                        args.iter().any(|arg| contains_aggregate_inner(arg, true))
+                    }
+                    other => contains_aggregate_inner(other, true),
+                } || filter
+                    .as_deref()
+                    .is_some_and(|filter| contains_aggregate_inner(filter, true))
+                    || window
+                        .partition_by
+                        .iter()
+                        .any(|expr| contains_aggregate_inner(expr, true))
+                    || window
+                        .order_by
+                        .iter()
+                        .any(|term| contains_aggregate_inner(&term.expr, true))
+                    || window.frame.as_ref().is_some_and(frame_contains_aggregate))
         }
         Expr::Like {
             expr,
             pattern,
             escape,
-        } => {
-            contains_aggregate(expr)
-                || contains_aggregate(pattern)
-                || escape.as_deref().is_some_and(contains_aggregate)
-        }
+        } => recurse(expr) || recurse(pattern) || escape.as_deref().is_some_and(recurse),
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::InSubquery { expr, .. }
         | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. } => contains_aggregate(expr),
+        | Expr::Cast { expr, .. } => recurse(expr),
         Expr::Case {
             base,
             whens,
             else_expr,
         } => {
-            base.as_deref().is_some_and(contains_aggregate)
+            base.as_deref().is_some_and(recurse)
                 || whens
                     .iter()
-                    .any(|(when, then)| contains_aggregate(when) || contains_aggregate(then))
-                || else_expr.as_deref().is_some_and(contains_aggregate)
+                    .any(|(when, then)| recurse(when) || recurse(then))
+                || else_expr.as_deref().is_some_and(recurse)
         }
-        Expr::Binary { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
+        Expr::Binary { left, right, .. } => recurse(left) || recurse(right),
         Expr::Between {
             expr, low, high, ..
-        } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
-        Expr::InList { expr, list, .. } => {
-            contains_aggregate(expr) || list.iter().any(contains_aggregate)
-        }
-        Expr::Raise { message, .. } => message.as_deref().is_some_and(contains_aggregate),
+        } => recurse(expr) || recurse(low) || recurse(high),
+        Expr::InList { expr, list, .. } => recurse(expr) || list.iter().any(recurse),
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(recurse),
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::Literal(_) | Expr::Column { .. } => false,
     }
+}
+
+fn frame_contains_aggregate(frame: &FrameSpec) -> bool {
+    [&frame.start, &frame.end]
+        .into_iter()
+        .any(|bound| match bound {
+            FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                contains_aggregate_through_windows(expr)
+            }
+            FrameBound::UnboundedPreceding
+            | FrameBound::CurrentRow
+            | FrameBound::UnboundedFollowing => false,
+        })
 }
 
 /// Row indexes grouped by the GROUP BY keys, in first-seen order.
@@ -2548,6 +4109,39 @@ fn substitute_aggregates(expr: &Expr, rows: &[&SourceRow], source: &Source) -> R
                 .map(|message| substitute_aggregates(message, rows, source).map(Box::new))
                 .transpose()?,
         },
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            let mut window = window.clone();
+            for expr in &mut window.partition_by {
+                *expr = substitute_aggregates(expr, rows, source)?;
+            }
+            for term in &mut window.order_by {
+                term.expr = substitute_aggregates(&term.expr, rows, source)?;
+            }
+            if let Some(frame) = &mut window.frame {
+                for bound in [&mut frame.start, &mut frame.end] {
+                    match bound {
+                        FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                            **expr = substitute_aggregates(expr, rows, source)?;
+                        }
+                        FrameBound::UnboundedPreceding
+                        | FrameBound::CurrentRow
+                        | FrameBound::UnboundedFollowing => {}
+                    }
+                }
+            }
+            Expr::Window {
+                function: Box::new(substitute_aggregates(function, rows, source)?),
+                filter: filter
+                    .as_ref()
+                    .map(|filter| substitute_aggregates(filter, rows, source).map(Box::new))
+                    .transpose()?,
+                window,
+            }
+        }
     })
 }
 
@@ -2606,6 +4200,25 @@ fn aggregate(
         values = unique;
     }
 
+    let separator = if args.len() == 2 {
+        match rows.first() {
+            Some(row) => {
+                let scope = row_scope(&source.tables, row);
+                let context = RowContext { tables: &scope };
+                Some(eval::eval(&args[1], &context)?.to_cli_string())
+            }
+            None => Some(",".to_owned()),
+        }
+    } else {
+        None
+    };
+    aggregate_values(name, &values, separator)
+}
+
+/// Folds already-evaluated argument values into an aggregate result.
+#[allow(clippy::too_many_lines)]
+fn aggregate_values(name: &str, values: &[Value], separator: Option<String>) -> Result<Value> {
+    let lower = name.to_ascii_lowercase();
     Ok(match lower.as_str() {
         "count" => Value::Integer(values.iter().filter(|value| !value.is_null()).count() as i64),
         "sum" | "total" => {
@@ -2614,7 +4227,7 @@ fn aggregate(
             let mut is_real = false;
             let mut overflow = false;
             let mut any = false;
-            for value in &values {
+            for value in values {
                 if value.is_null() {
                     continue;
                 }
@@ -2650,7 +4263,7 @@ fn aggregate(
         "avg" => {
             let mut sum = 0.0;
             let mut count = 0u32;
-            for value in &values {
+            for value in values {
                 if value.is_null() {
                     continue;
                 }
@@ -2664,7 +4277,7 @@ fn aggregate(
             }
         }
         "min" | "max" => {
-            let mut best: Option<Value> = None;
+            let mut best: Option<&Value> = None;
             for value in values {
                 if value.is_null() {
                     continue;
@@ -2672,7 +4285,7 @@ fn aggregate(
                 best = Some(match best {
                     None => value,
                     Some(current) => {
-                        let ordering = value.sort_cmp(&current);
+                        let ordering = value.sort_cmp(current);
                         let replace = if lower == "min" {
                             ordering == Ordering::Less
                         } else {
@@ -2682,21 +4295,10 @@ fn aggregate(
                     }
                 });
             }
-            best.unwrap_or(Value::Null)
+            best.cloned().unwrap_or(Value::Null)
         }
         "group_concat" => {
-            let separator = if args.len() == 2 {
-                match rows.first() {
-                    Some(row) => {
-                        let scope = row_scope(&source.tables, row);
-                        let context = RowContext { tables: &scope };
-                        eval::eval(&args[1], &context)?.to_cli_string()
-                    }
-                    None => ",".to_owned(),
-                }
-            } else {
-                ",".to_owned()
-            };
+            let separator = separator.unwrap_or_else(|| ",".to_owned());
             let parts: Vec<String> = values
                 .iter()
                 .filter(|value| !value.is_null())
@@ -4281,6 +5883,7 @@ fn view_select(view: &str, filter: Option<&Expr>, no_rows: bool) -> Select {
         filter: filter.cloned(),
         group_by: Vec::new(),
         having: None,
+        window_defs: Vec::new(),
         order_by: Vec::new(),
         limit: no_rows.then_some(Expr::Literal(Literal::Integer(0))),
         offset: None,

@@ -36,7 +36,7 @@ sqllogictest test.
 | Multi-statement input | done | tests/cli.rs |
 | `PRAGMA` | done: introspection, header settings, integrity checks | tests/sql_differential.rs |
 | Triggers | done: row triggers, `WHEN`, `UPDATE OF`, `RAISE`, `INSTEAD OF` views, `recursive_triggers`; `TEMP` rejected | tests/triggers.rs |
-| Window functions | in progress | |
+| Window functions | done: ranking, value, lag/lead, aggregate windows, frames, `FILTER`, named windows | tests/window.rs |
 | `ALTER TABLE` | planned | |
 | Bound parameters | planned | |
 | `WITHOUT ROWID` | done: read and write; DESC/non-BINARY PKs readable, CREATE rejected | tests/without_rowid.rs |

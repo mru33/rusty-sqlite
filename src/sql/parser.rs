@@ -6,9 +6,10 @@ use crate::{
         ast::{
             AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable,
             CreateTrigger, CreateView, Cte, Delete, DropIndex, DropTable, DropTrigger, DropView,
-            Expr, IndexOrigin, IndexedColumn, Insert, InsertSource, JoinKind, Literal, OrderTerm,
-            Pragma, PragmaValue, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
-            TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, With,
+            Expr, FrameBound, FrameExclude, FrameSpec, FrameUnits, IndexOrigin, IndexedColumn,
+            Insert, InsertSource, JoinKind, Literal, OrderTerm, Pragma, PragmaValue, RaiseAction,
+            Select, SelectItem, Statement, TableDef, TableRef, TableSource, TriggerEvent,
+            TriggerTiming, UnaryOp, Update, WindowDef, WindowSpec, With,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -192,6 +193,14 @@ impl<'a> Parser<'a> {
     /// Whether the next token is the bare word `word`, case-insensitively.
     fn peek_is_word(&self, word: &str) -> bool {
         matches!(self.peek(), TokenKind::Ident(name) if name.eq_ignore_ascii_case(word))
+    }
+
+    /// Whether the cursor starts a `WINDOW name AS (...)` clause, which must
+    /// not be mistaken for an alias named `window`.
+    fn peek_is_window_clause(&self) -> bool {
+        self.peek_is_word("window")
+            && matches!(self.peek_at(1), TokenKind::Ident(_))
+            && self.peek_at_is_keyword(2, Keyword::As)
     }
 
     fn peek_at_is_word(&self, offset: usize, word: &str) -> bool {
@@ -448,6 +457,13 @@ impl<'a> Parser<'a> {
             None
         };
 
+        let window_defs = if self.peek_is_window_clause() {
+            self.advance();
+            self.parse_window_defs()?
+        } else {
+            Vec::new()
+        };
+
         Ok(Select {
             with: None,
             distinct,
@@ -456,6 +472,7 @@ impl<'a> Parser<'a> {
             filter,
             group_by,
             having,
+            window_defs,
             order_by: Vec::new(),
             limit: None,
             offset: None,
@@ -494,7 +511,9 @@ impl<'a> Parser<'a> {
             return Ok(SelectItem::Wildcard);
         }
         let expr = self.parse_expr()?;
-        let alias = if self.eat_keyword(Keyword::As) || matches!(self.peek(), TokenKind::Ident(_)) {
+        let alias = if !self.peek_is_window_clause()
+            && (self.eat_keyword(Keyword::As) || matches!(self.peek(), TokenKind::Ident(_)))
+        {
             Some(self.ident()?)
         } else {
             None
@@ -539,7 +558,9 @@ impl<'a> Parser<'a> {
         } else {
             TableSource::Table(self.ident()?)
         };
-        let alias = if self.eat_keyword(Keyword::As) || matches!(self.peek(), TokenKind::Ident(_)) {
+        let alias = if !self.peek_is_window_clause()
+            && (self.eat_keyword(Keyword::As) || matches!(self.peek(), TokenKind::Ident(_)))
+        {
             Some(self.ident()?)
         } else {
             None
@@ -1280,11 +1301,12 @@ impl<'a> Parser<'a> {
                         }
                         self.expect_punct(Punct::RParen)?;
                     }
-                    Ok(Expr::Function {
+                    let function = Expr::Function {
                         name,
                         args,
                         distinct,
-                    })
+                    };
+                    self.parse_function_suffix(function)
                 } else if self.eat_punct(Punct::Dot) {
                     let column = self.ident()?;
                     Ok(Expr::Column {
@@ -1314,6 +1336,179 @@ impl<'a> Parser<'a> {
         match self.parse_select_statement()? {
             Statement::Select(select) => Ok(select),
             _ => self.syntax("compound subqueries are not supported"),
+        }
+    }
+
+    /// Parses `[FILTER (WHERE ...)] [OVER ...]` after a function call.
+    fn parse_function_suffix(&mut self, function: Expr) -> Result<Expr> {
+        let filter = if self.peek_is_word("filter")
+            && matches!(self.peek_at(1), TokenKind::Punct(Punct::LParen))
+            && self.peek_at_is_keyword(2, Keyword::Where)
+        {
+            self.advance(); // FILTER
+            self.advance(); // (
+            self.expect_keyword(Keyword::Where)?;
+            let expr = self.parse_expr()?;
+            self.expect_punct(Punct::RParen)?;
+            Some(Box::new(expr))
+        } else {
+            None
+        };
+        if self.eat_word("over") {
+            let window = self.parse_window_spec()?;
+            return Ok(Expr::Window {
+                function: Box::new(function),
+                filter,
+                window,
+            });
+        }
+        if filter.is_some() {
+            return Err(Error::Unsupported("FILTER on non-window aggregates"));
+        }
+        Ok(function)
+    }
+
+    /// Parses what follows `OVER`: a window name or a parenthesized spec.
+    fn parse_window_spec(&mut self) -> Result<WindowSpec> {
+        if self.eat_punct(Punct::LParen) {
+            let spec = self.parse_window_body()?;
+            self.expect_punct(Punct::RParen)?;
+            Ok(spec)
+        } else {
+            Ok(WindowSpec {
+                base: Some(self.ident()?),
+                ..WindowSpec::default()
+            })
+        }
+    }
+
+    /// Parses the definitions of a `WINDOW name AS (...), ...` clause.
+    fn parse_window_defs(&mut self) -> Result<Vec<WindowDef>> {
+        let mut defs = Vec::new();
+        loop {
+            let name = self.ident()?;
+            self.expect_keyword(Keyword::As)?;
+            self.expect_punct(Punct::LParen)?;
+            let spec = self.parse_window_body()?;
+            self.expect_punct(Punct::RParen)?;
+            defs.push(WindowDef { name, spec });
+            if !self.eat_punct(Punct::Comma) {
+                break;
+            }
+        }
+        Ok(defs)
+    }
+
+    /// Parses the inside of a parenthesized window specification.
+    fn parse_window_body(&mut self) -> Result<WindowSpec> {
+        let mut spec = WindowSpec::default();
+        if matches!(self.peek(), TokenKind::Ident(_))
+            && !["partition", "order", "rows", "range", "groups"]
+                .iter()
+                .any(|word| self.peek_is_word(word))
+        {
+            spec.base = Some(self.ident()?);
+        }
+        if self.eat_word("partition") {
+            self.expect_keyword(Keyword::By)?;
+            spec.partition_by.push(self.parse_expr()?);
+            while self.eat_punct(Punct::Comma) {
+                spec.partition_by.push(self.parse_expr()?);
+            }
+        }
+        if self.eat_keyword(Keyword::Order) {
+            self.expect_keyword(Keyword::By)?;
+            spec.order_by.push(self.parse_order_term()?);
+            while self.eat_punct(Punct::Comma) {
+                spec.order_by.push(self.parse_order_term()?);
+            }
+        }
+        if self.peek_is_word("rows") || self.peek_is_word("range") || self.peek_is_word("groups") {
+            spec.frame = Some(self.parse_frame_spec()?);
+        } else if self.peek_is_word("exclude") {
+            return self.syntax("EXCLUDE requires a frame specification");
+        }
+        Ok(spec)
+    }
+
+    /// Parses `ROWS|RANGE|GROUPS ... [EXCLUDE ...]`.
+    fn parse_frame_spec(&mut self) -> Result<FrameSpec> {
+        let units = if self.eat_word("rows") {
+            FrameUnits::Rows
+        } else if self.eat_word("range") {
+            FrameUnits::Range
+        } else {
+            self.expect_word("groups")?;
+            FrameUnits::Groups
+        };
+        let (start, end) = if self.eat_keyword(Keyword::Between) {
+            let start = self.parse_frame_bound()?;
+            self.expect_keyword(Keyword::And)?;
+            let end = self.parse_frame_bound()?;
+            (start, end)
+        } else {
+            let start = self.parse_frame_bound()?;
+            (start, FrameBound::CurrentRow)
+        };
+        if matches!(start, FrameBound::UnboundedFollowing) {
+            return self.syntax("near \"FOLLOWING\": syntax error");
+        }
+        if matches!(end, FrameBound::UnboundedPreceding) {
+            return self.syntax("near \"PRECEDING\": syntax error");
+        }
+        if start.rank() > end.rank() {
+            return Err(Error::Message("unsupported frame specification".to_owned()));
+        }
+        let exclude = if self.eat_word("exclude") {
+            if self.eat_word("no") {
+                self.expect_word("others")?;
+                FrameExclude::NoOthers
+            } else if self.eat_word("current") {
+                self.expect_word("row")?;
+                FrameExclude::CurrentRow
+            } else if self.eat_word("group") || self.eat_keyword(Keyword::Group) {
+                FrameExclude::Group
+            } else if self.eat_word("ties") {
+                FrameExclude::Ties
+            } else {
+                return self.syntax("expected NO OTHERS, CURRENT ROW, GROUP or TIES after EXCLUDE");
+            }
+        } else {
+            FrameExclude::NoOthers
+        };
+        Ok(FrameSpec {
+            units,
+            start,
+            end,
+            exclude,
+        })
+    }
+
+    /// Parses one end of a frame: `UNBOUNDED ...`, `CURRENT ROW` or
+    /// `expr PRECEDING|FOLLOWING`.
+    fn parse_frame_bound(&mut self) -> Result<FrameBound> {
+        if self.eat_word("unbounded") {
+            if self.eat_word("preceding") {
+                Ok(FrameBound::UnboundedPreceding)
+            } else if self.eat_word("following") {
+                Ok(FrameBound::UnboundedFollowing)
+            } else {
+                self.syntax("expected PRECEDING or FOLLOWING after UNBOUNDED")
+            }
+        } else if self.eat_word("current") {
+            self.expect_word("row")?;
+            Ok(FrameBound::CurrentRow)
+        } else {
+            // Offset expressions stop before `AND` so BETWEEN separates the
+            // two bounds.
+            let expr = self.parse_additive()?;
+            if self.eat_word("preceding") {
+                Ok(FrameBound::Preceding(Box::new(expr)))
+            } else if self.eat_word("following") {
+                Ok(FrameBound::Following(Box::new(expr)))
+            } else {
+                self.syntax("expected PRECEDING or FOLLOWING")
+            }
         }
     }
 

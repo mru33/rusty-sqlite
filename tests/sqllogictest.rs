@@ -102,6 +102,11 @@ fn md5_matches_known_vectors() {
             "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
             "57edf4a22be3c955ac49da2e2107b67a",
         ),
+        // Padding boundary: 56 bytes, one short of the length field's slot.
+        (
+            "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            "8215ef0796a20bcaaae116d3876c664a",
+        ),
     ];
     for (input, expected) in cases {
         assert_eq!(
@@ -285,7 +290,8 @@ fn run_record(
 ) -> Result<(), String> {
     match &record.kind {
         Kind::Statement { expect_error } => {
-            let result = executor::execute(pager, &record.sql);
+            // A record may hold several statements, like sqlite3_exec.
+            let result = executor::execute_all(pager, &record.sql);
             match (expect_error, result) {
                 (false, Ok(_)) | (true, Err(_)) => Ok(()),
                 (false, Err(error)) => Err(format!(
@@ -299,9 +305,14 @@ fn run_record(
             }
         }
         Kind::Query { types, sort, label } => {
-            let result = executor::execute(pager, &record.sql).map_err(|error| {
+            // Take the last result, so records may contain setup SQL.
+            let mut results = executor::execute_all(pager, &record.sql).map_err(|error| {
                 format!("query failed: {error}\n  SQL: {}", one_line(&record.sql))
             })?;
+            let result = results.pop().unwrap_or(executor::QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            });
             if !types.is_empty() && types.len() != result.columns.len() {
                 return Err(format!(
                     "type string {types:?} has {} columns but the query returned {}",
@@ -534,7 +545,7 @@ impl Conditions {
             || self
                 .onlyif
                 .iter()
-                .any(|engine| engine.eq_ignore_ascii_case(ENGINE))
+                .all(|engine| engine.eq_ignore_ascii_case(ENGINE))
     }
 
     fn clear(&mut self) {
