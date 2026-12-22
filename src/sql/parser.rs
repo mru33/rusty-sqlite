@@ -1836,14 +1836,13 @@ impl<'a> Parser<'a> {
             }
             // A single-column table-level PRIMARY KEY on an INTEGER column is
             // the rowid alias, so it gets no automatic index.
-            if constraint.origin == IndexOrigin::PrimaryKey
-                && indexed.len() == 1
-                && columns[indexed[0].column].rowid_alias
-            {
-                continue;
-            }
             if constraint.origin == IndexOrigin::PrimaryKey {
+                // Recorded even for the alias: WITHOUT ROWID uses it as its
+                // storage key.
                 primary_key.clone_from(&indexed);
+                if indexed.len() == 1 && columns[indexed[0].column].rowid_alias {
+                    continue;
+                }
             }
             add_auto_index(
                 &mut auto_indexes,

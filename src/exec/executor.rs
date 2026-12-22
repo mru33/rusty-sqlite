@@ -6014,7 +6014,8 @@ fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<()> {
             allocator.allocate()?
         };
         let resolved = image_values(&values, alias_index, rowid);
-        check_constraints(&table_name, &def, &values, Some(rowid))?;
+        // CHECK constraints see the rowid alias's real value.
+        check_constraints(&table_name, &def, &resolved, Some(rowid))?;
         check_rowid_conflict(pager, root, rowid, &table_name, alias_index, &def)?;
         check_index_conflicts(pager, &indexes, &resolved, &table_name, &def)?;
 
