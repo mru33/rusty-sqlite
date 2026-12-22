@@ -4,12 +4,13 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, CreateIndex, CreateTable,
-            CreateTrigger, CreateView, Cte, Delete, DropIndex, DropTable, DropTrigger, DropView,
-            Expr, FrameBound, FrameExclude, FrameSpec, FrameUnits, IndexOrigin, IndexedColumn,
-            Insert, InsertSource, JoinConstraint, JoinKind, Literal, OrderTerm, Pragma,
-            PragmaValue, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
-            TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, WindowDef, WindowSpec, With,
+            AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp, ConflictAction, CreateIndex,
+            CreateTable, CreateTrigger, CreateView, Cte, Delete, DropIndex, DropTable, DropTrigger,
+            DropView, Expr, FrameBound, FrameExclude, FrameSpec, FrameUnits, IndexOrigin,
+            IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind, Literal, OrderTerm,
+            Pragma, PragmaValue, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
+            TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert, UpsertAction,
+            UpsertTarget, WindowDef, WindowSpec, With,
         },
         lexer::{self, Keyword, Punct, Token, TokenKind},
     },
@@ -102,6 +103,9 @@ struct Parser<'a> {
     /// Whether the statement being parsed is a trigger body, where `RAISE`
     /// is legal.
     in_trigger: bool,
+    /// Whether an INSERT is being parsed, where `RETURNING` must not be
+    /// mistaken for a SELECT item alias.
+    in_insert: bool,
 }
 
 /// A column declaration while the column list is being classified.
@@ -144,6 +148,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             input,
             in_trigger: false,
+            in_insert: false,
         }
     }
 
@@ -511,7 +516,9 @@ impl<'a> Parser<'a> {
             return Ok(SelectItem::Wildcard);
         }
         let expr = self.parse_expr()?;
-        let alias = if !self.peek_is_window_clause()
+        let returning_boundary = self.in_insert && self.peek_is_word("returning");
+        let alias = if !returning_boundary
+            && !self.peek_is_window_clause()
             && (self.eat_keyword(Keyword::As) || matches!(self.peek(), TokenKind::Ident(_)))
         {
             Some(self.ident()?)
@@ -618,7 +625,103 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_conflict_action(&mut self) -> Result<Option<ConflictAction>> {
+        if !self.eat_keyword(Keyword::Or) {
+            return Ok(None);
+        }
+        let action = if self.eat_keyword(Keyword::Rollback) {
+            ConflictAction::Rollback
+        } else if self.eat_word("abort") {
+            ConflictAction::Abort
+        } else if self.eat_word("fail") {
+            ConflictAction::Fail
+        } else if self.eat_word("ignore") {
+            ConflictAction::Ignore
+        } else if self.eat_word("replace") {
+            ConflictAction::Replace
+        } else {
+            return self.syntax(format!("unknown conflict action, found {:?}", self.peek()));
+        };
+        Ok(Some(action))
+    }
+
+    fn parse_upserts(&mut self) -> Result<Vec<Upsert>> {
+        let mut upserts = Vec::new();
+        while self.peek_is_keyword(Keyword::On) && self.peek_at_is_word(1, "conflict") {
+            self.advance();
+            self.advance();
+            let target = if self.eat_punct(Punct::LParen) {
+                let mut columns = vec![self.ident()?];
+                while self.eat_punct(Punct::Comma) {
+                    columns.push(self.ident()?);
+                }
+                self.expect_punct(Punct::RParen)?;
+                let filter = if self.eat_keyword(Keyword::Where) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                Some(UpsertTarget { columns, filter })
+            } else {
+                None
+            };
+            self.expect_word("do")?;
+            let action = if self.eat_word("nothing") {
+                UpsertAction::DoNothing
+            } else {
+                self.expect_keyword(Keyword::Update)?;
+                self.expect_keyword(Keyword::Set)?;
+                let mut assignments = Vec::new();
+                loop {
+                    let column = self.ident()?;
+                    self.expect_punct(Punct::Eq)?;
+                    assignments.push((column, self.parse_expr()?));
+                    if !self.eat_punct(Punct::Comma) {
+                        break;
+                    }
+                }
+                let filter = if self.eat_keyword(Keyword::Where) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                UpsertAction::DoUpdate {
+                    assignments,
+                    filter,
+                }
+            };
+            if target.is_none()
+                && self.peek_is_keyword(Keyword::On)
+                && self.peek_at_is_word(1, "conflict")
+            {
+                return self.syntax("ON CONFLICT clause must be the last one");
+            }
+            upserts.push(Upsert { target, action });
+        }
+        Ok(upserts)
+    }
+
+    fn parse_returning(&mut self) -> Result<Vec<SelectItem>> {
+        if !self.eat_word("returning") {
+            return Ok(Vec::new());
+        }
+        let mut items = vec![self.parse_select_item()?];
+        while self.eat_punct(Punct::Comma) {
+            items.push(self.parse_select_item()?);
+        }
+        Ok(items)
+    }
+
     fn parse_insert(&mut self) -> Result<Insert> {
+        let was_in_insert = self.in_insert;
+        self.in_insert = true;
+        let result = self.parse_insert_body();
+        self.in_insert = was_in_insert;
+        result
+    }
+
+    fn parse_insert_body(&mut self) -> Result<Insert> {
+        let conflict = self.parse_conflict_action()?;
         self.expect_keyword(Keyword::Into)?;
         let table = self.ident()?;
 
@@ -655,14 +758,21 @@ impl<'a> Parser<'a> {
             InsertSource::Values(rows)
         };
 
+        let upserts = self.parse_upserts()?;
+        let returning = self.parse_returning()?;
+
         Ok(Insert {
             table,
             columns,
             source,
+            conflict,
+            upserts,
+            returning,
         })
     }
 
     fn parse_update(&mut self) -> Result<Update> {
+        let conflict = self.parse_conflict_action()?;
         let table = self.ident()?;
         self.expect_keyword(Keyword::Set)?;
         let mut assignments = Vec::new();
@@ -680,10 +790,13 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let returning = self.parse_returning()?;
         Ok(Update {
             table,
             assignments,
             filter,
+            conflict,
+            returning,
         })
     }
 
@@ -695,7 +808,12 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Delete { table, filter })
+        let returning = self.parse_returning()?;
+        Ok(Delete {
+            table,
+            filter,
+            returning,
+        })
     }
 
     fn parse_create_index(&mut self) -> Result<CreateIndex> {

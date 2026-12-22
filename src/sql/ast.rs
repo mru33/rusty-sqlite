@@ -722,6 +722,53 @@ pub enum InsertSource {
     DefaultValues,
 }
 
+/// What a constraint violation does to a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictAction {
+    /// `OR ROLLBACK`: undo the whole transaction.
+    Rollback,
+    /// `OR ABORT` (the default): undo the statement.
+    Abort,
+    /// `OR FAIL`: keep the changes already made, then stop.
+    Fail,
+    /// `OR IGNORE`: skip the offending row.
+    Ignore,
+    /// `OR REPLACE`: delete the conflicting rows, then insert.
+    Replace,
+}
+
+/// The conflict target of an UPSERT clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpsertTarget {
+    /// Indexed columns named by the target.
+    pub columns: Vec<String>,
+    /// Optional target `WHERE` (ignored for full indexes).
+    pub filter: Option<Expr>,
+}
+
+/// What an UPSERT clause does when its target conflicts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpsertAction {
+    /// `DO NOTHING`.
+    DoNothing,
+    /// `DO UPDATE SET ... [WHERE ...]`.
+    DoUpdate {
+        /// Column assignments.
+        assignments: Vec<(String, Expr)>,
+        /// Optional filter on the update.
+        filter: Option<Expr>,
+    },
+}
+
+/// One `ON CONFLICT` clause of an INSERT.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Upsert {
+    /// Conflict target; `None` for a targetless clause.
+    pub target: Option<UpsertTarget>,
+    /// Action taken on a matching conflict.
+    pub action: UpsertAction,
+}
+
 /// An INSERT statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Insert {
@@ -731,6 +778,12 @@ pub struct Insert {
     pub columns: Vec<String>,
     /// Rows of values or a SELECT.
     pub source: InsertSource,
+    /// `INSERT OR ...` action.
+    pub conflict: Option<ConflictAction>,
+    /// `ON CONFLICT` clauses.
+    pub upserts: Vec<Upsert>,
+    /// `RETURNING` items; empty when omitted.
+    pub returning: Vec<SelectItem>,
 }
 
 /// A CREATE TABLE statement.
@@ -764,6 +817,10 @@ pub struct Update {
     pub assignments: Vec<(String, Expr)>,
     /// Optional WHERE clause.
     pub filter: Option<Expr>,
+    /// `UPDATE OR ...` action.
+    pub conflict: Option<ConflictAction>,
+    /// `RETURNING` items; empty when omitted.
+    pub returning: Vec<SelectItem>,
 }
 
 /// A DELETE statement.
@@ -773,6 +830,8 @@ pub struct Delete {
     pub table: String,
     /// Optional WHERE clause.
     pub filter: Option<Expr>,
+    /// `RETURNING` items; empty when omitted.
+    pub returning: Vec<SelectItem>,
 }
 
 /// A CREATE INDEX statement.

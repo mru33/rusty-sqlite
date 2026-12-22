@@ -49,6 +49,12 @@ Nothing queued here: see the sections below.
   wrongly in `table_info`.
 - UNIQUE/PK: a deferred integer PK autoindex is not deduped with a matching
   UNIQUE constraint; `OR REPLACE`/`OR IGNORE`/UPSERT are not implemented.
+- Window functions: huge `lag`/`lead` offsets and ROWS/GROUPS frame bounds
+  can panic (unchecked i64 arithmetic); `OVER name` with a framed named
+  window is wrongly rejected; `group_concat(x, sep)` uses the first frame
+  row's separator; `min`/`max` windows ignore argument collation; GROUP BY
+  emits groups in first-seen order; a bare column in a grouped query does
+  not follow the min/max row.
 - Collations are not applied to GROUP BY, DISTINCT, compound operators or
   executor-level index ordering (KeyInfo is threaded through the b-tree;
   the executor does not build it yet).

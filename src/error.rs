@@ -26,6 +26,13 @@ pub enum Error {
     AmbiguousColumn(String),
     /// A constraint was violated.
     Constraint(String),
+    /// A constraint was violated under an explicit conflict action.
+    Conflict {
+        /// How the statement should react.
+        action: crate::sql::ast::ConflictAction,
+        /// The SQLite-style constraint message.
+        message: String,
+    },
     /// A SQL function does not exist.
     Function(String),
     /// A collation does not exist.
@@ -55,7 +62,9 @@ impl fmt::Display for Error {
             Self::TableNotFound(name) => write!(f, "no such table: {name}"),
             Self::NoSuchColumn(name) => write!(f, "no such column: {name}"),
             Self::AmbiguousColumn(name) => write!(f, "ambiguous column name: {name}"),
-            Self::Constraint(message) => write!(f, "constraint failed: {message}"),
+            Self::Constraint(message) | Self::Conflict { message, .. } => {
+                write!(f, "constraint failed: {message}")
+            }
             Self::Function(name) => write!(f, "no such function: {name}"),
             Self::Collation(name) => write!(f, "no such collation sequence: {name}"),
             Self::Message(message) => write!(f, "{message}"),

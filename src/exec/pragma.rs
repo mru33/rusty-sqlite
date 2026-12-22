@@ -120,8 +120,54 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
         "integrity_check" => integrity_check(pager, pragma, "integrity_check"),
         "quick_check" => integrity_check(pager, pragma, "quick_check"),
         "wal_checkpoint" => wal_checkpoint(pager),
+        "table_list" => Ok(table_list(pager)),
         _ => Ok(empty()),
     }
+}
+
+fn table_list(pager: &mut Pager) -> QueryResult {
+    // SQLite's own row order follows its schema hash table, so we emit the
+    // newest objects first and the schema tables last.
+    let columns = ["schema", "name", "type", "ncol", "wr", "strict"];
+    let mut rows = Vec::new();
+    // Newest object first, like SQLite.
+    for entry in schema::load(pager).unwrap_or_default().iter().rev() {
+        if !matches!(entry.kind.as_str(), "table" | "view") {
+            continue;
+        }
+        let sql = entry.sql.as_deref();
+        let (ncol, wr) = if entry.kind == "view" {
+            let count = sql
+                .and_then(|sql| parser::parse_view_def(sql).ok())
+                .map_or(0, |view| view.select.items.len());
+            (count, 0)
+        } else {
+            match sql.and_then(|sql| parser::parse_table_def(sql).ok()) {
+                Some(def) => (def.columns.len(), i64::from(def.without_rowid)),
+                None => (0, 0),
+            }
+        };
+        rows.push(vec![
+            Value::Text("main".to_owned()),
+            Value::Text(entry.name.clone()),
+            Value::Text(entry.kind.clone()),
+            Value::Integer(ncol as i64),
+            Value::Integer(wr),
+            Value::Integer(0),
+        ]);
+    }
+    // SQLite always lists the schema tables, main then temp.
+    for (schema_name, table_name) in [("main", "sqlite_schema"), ("temp", "sqlite_temp_schema")] {
+        rows.push(vec![
+            Value::Text(schema_name.to_owned()),
+            Value::Text(table_name.to_owned()),
+            Value::Text("table".to_owned()),
+            Value::Integer(5),
+            Value::Integer(0),
+            Value::Integer(0),
+        ]);
+    }
+    result(&columns, rows)
 }
 
 fn wal_checkpoint(pager: &mut Pager) -> Result<QueryResult> {
