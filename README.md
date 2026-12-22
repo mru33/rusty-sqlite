@@ -1,4 +1,4 @@
-# rusty-sqllite
+# rusty-sqlite
 
 A SQLite-compatible embedded database engine written in Rust.
 
@@ -40,8 +40,8 @@ cargo test
 ## Usage
 
 ```sh
-rusty-sqllite <database.db>        # REPL (or run piped input)
-rusty-sqllite <database.db> "SQL"  # run one or more statements
+rusty-sqlite <database.db>        # REPL (or run piped input)
+rusty-sqlite <database.db> "SQL"  # run one or more statements
 ```
 
 The REPL accepts SQL and dot-commands: `.tables`, `.schema [name]`,
