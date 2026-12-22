@@ -488,17 +488,14 @@ pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
         return Err(Error::InvalidDatabase("record header size out of range"));
     }
 
-    let mut serial_types = Vec::new();
-    let mut offset = varint_len;
-    while offset < header_size {
-        let (serial_type, len) = varint::read(&payload[offset..])?;
-        serial_types.push(serial_type);
-        offset += len;
-    }
-
+    // Walk the header and body with two cursors: no intermediate Vec of
+    // serial types, and the values are built in one pass.
+    let mut values = Vec::new();
+    let mut header = varint_len;
     let mut body = header_size;
-    let mut values = Vec::with_capacity(serial_types.len());
-    for serial_type in serial_types {
+    while header < header_size {
+        let (serial_type, len) = varint::read(&payload[header..])?;
+        header += len;
         let end = body
             .checked_add(serial_size(serial_type))
             .ok_or(Error::InvalidDatabase("record body size overflow"))?;
