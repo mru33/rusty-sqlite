@@ -6,7 +6,7 @@ use crate::{
         btree::max_rowid,
         btree_write::{BtreeWriter, TreeKind, create_empty_tree},
         pager::Pager,
-        record::{self, Affinity, Value},
+        record::{self, Value},
         schema, table,
     },
 };
@@ -71,11 +71,37 @@ pub(crate) struct Sequence {
 }
 
 fn numeric_rowid(value: &Value) -> i64 {
-    match value.apply_affinity(Affinity::Numeric) {
-        Value::Integer(integer) => integer,
-        Value::Real(real) => real as i64,
+    match value {
+        Value::Integer(integer) => *integer,
+        Value::Real(real) => *real as i64,
+        // SQLite reads the sequence with OP_AddImm, i.e. an integer prefix.
+        Value::Text(text) => integer_prefix(text),
         _ => 0,
     }
+}
+
+/// SQLite's `sqlite3Atoi64`: optional sign and digits, saturating.
+fn integer_prefix(text: &str) -> i64 {
+    let trimmed = text.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut end = 0;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        end = 1;
+    }
+    let digits_start = end;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == digits_start {
+        return 0;
+    }
+    trimmed[..end].parse::<i64>().unwrap_or_else(|_| {
+        if trimmed.starts_with('-') {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    })
 }
 
 /// Reads the current sequence value for `name`.

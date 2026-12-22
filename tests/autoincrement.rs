@@ -144,6 +144,38 @@ fn autoincrement_rolls_back_with_the_transaction() {
 }
 
 #[test]
+fn text_sequence_values_parse_like_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("text_seq");
+    let _ = fs::remove_file(&db);
+    sqlite3(&db, "PRAGMA user_version = 1;");
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)",
+        )
+        .unwrap();
+        executor::execute(&mut pager, "INSERT INTO t DEFAULT VALUES").unwrap();
+        executor::execute(
+            &mut pager,
+            "UPDATE sqlite_sequence SET seq = '1e5' WHERE name = 't'",
+        )
+        .unwrap();
+        executor::execute(&mut pager, "INSERT INTO t DEFAULT VALUES").unwrap();
+    }
+
+    // SQLite reads the sequence with an integer-prefix conversion: '1e5' is 1.
+    assert_eq!(sqlite3(&db, "SELECT max(id) FROM t;").trim(), "2");
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
 fn autoincrement_schema_and_drop() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
