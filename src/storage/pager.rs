@@ -10,7 +10,7 @@
 //! old database or a hot journal that the next open rolls back.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -214,7 +214,14 @@ pub struct Pager {
     file: File,
     path: Option<PathBuf>,
     header: Header,
-    cache: HashMap<u32, Vec<u8>>,
+    cache: HashMap<u32, Rc<Vec<u8>>>,
+    /// Clock ring of cached page numbers, used for eviction.
+    cache_ring: VecDeque<u32>,
+    /// Reference bits for the clock eviction algorithm.
+    cache_ref: HashMap<u32, bool>,
+    /// Change counter and schema cookie the caches were built from, so a
+    /// read-only connection notices an external writer.
+    cache_stamp: Option<(u32, u32)>,
     dirty: BTreeSet<u32>,
     journal: Option<Journal>,
     /// Database size when the pager was opened, in pages.
@@ -259,7 +266,9 @@ struct Savepoint {
     name: String,
     /// Whether this savepoint opened the transaction.
     started_transaction: bool,
-    cache: HashMap<u32, Vec<u8>>,
+    /// The page cache at savepoint time. Pages are shared through `Rc`, so
+    /// taking a snapshot only copies pointers.
+    cache: HashMap<u32, Rc<Vec<u8>>>,
     dirty: BTreeSet<u32>,
     db_size_pages: u32,
     header: Header,
@@ -305,11 +314,15 @@ impl Pager {
         }
 
         let db_size_pages = header.database_size_pages;
+        let cache_stamp = Some((header.change_counter, header.schema_cookie));
         Ok(Self {
             file,
             path: Some(path),
             header,
             cache: HashMap::new(),
+            cache_ring: VecDeque::new(),
+            cache_ref: HashMap::new(),
+            cache_stamp,
             dirty: BTreeSet::new(),
             journal: None,
             original_pages: db_size_pages,
@@ -437,11 +450,15 @@ impl Pager {
         }
 
         let db_size_pages = header.database_size_pages;
+        let cache_stamp = Some((header.change_counter, header.schema_cookie));
         Ok(Self {
             file,
             path: Some(path),
             header,
             cache: HashMap::new(),
+            cache_ring: VecDeque::new(),
+            cache_ref: HashMap::new(),
+            cache_stamp,
             dirty: BTreeSet::new(),
             journal: None,
             original_pages: db_size_pages,
@@ -483,7 +500,9 @@ impl Pager {
         }
         // Staged or cached pages are newer than the WAL snapshot.
         if let Some(page) = self.cache.get(&page_number) {
-            return Ok(page.clone());
+            let page = page.as_ref().clone();
+            self.touch_cached(page_number);
+            return Ok(page);
         }
         // Committed WAL frames take precedence over the main file.
         if let Some(wal) = &self.wal
@@ -507,7 +526,7 @@ impl Pager {
             }
             Err(err) => return Err(err.into()),
         }
-        self.cache.insert(page_number, page.clone());
+        self.insert_cached(page_number, Rc::new(page.clone()));
         Ok(page)
     }
 
@@ -523,9 +542,112 @@ impl Pager {
             return Err(Error::InvalidDatabase("page has the wrong size"));
         }
         self.journal_page(page_number)?;
-        self.cache.insert(page_number, data.to_vec());
+        // Mark the page dirty before it enters the cache so eviction can
+        // never drop the just-written page.
         self.dirty.insert(page_number);
+        self.insert_cached(page_number, Rc::new(data.to_vec()));
         Ok(())
+    }
+
+    /// Marks a cached page as recently used.
+    fn touch_cached(&mut self, page_number: u32) {
+        if let Some(referenced) = self.cache_ref.get_mut(&page_number) {
+            *referenced = true;
+        }
+    }
+
+    /// Adds a page to the cache and evicts clean pages beyond the limit.
+    fn insert_cached(&mut self, page_number: u32, data: Rc<Vec<u8>>) {
+        let is_new = self.cache.insert(page_number, data).is_none();
+        self.cache_ref.insert(page_number, true);
+        if is_new {
+            self.cache_ring.push_back(page_number);
+        }
+        self.evict_to_limit();
+    }
+
+    /// The page cache limit from `PRAGMA cache_size`.
+    ///
+    /// A positive value is a page count; a negative value is KiB of cache,
+    /// like SQLite. The default is SQLite's -2000 (2000 KiB).
+    fn cache_limit_pages(&self) -> usize {
+        let configured = self.cache_size.or_else(|| {
+            (self.header.default_cache_size != 0)
+                .then_some(i64::from(self.header.default_cache_size))
+        });
+        let value = configured.unwrap_or(-2000);
+        let pages = if value >= 0 {
+            value
+        } else {
+            value
+                .saturating_neg()
+                .saturating_mul(1024)
+                .checked_div(i64::from(self.header.page_size))
+                .unwrap_or(0)
+        };
+        usize::try_from(pages.max(1)).unwrap_or(usize::MAX)
+    }
+
+    /// Evicts clean pages until the cache fits its limit.
+    fn evict_to_limit(&mut self) {
+        let limit = self.cache_limit_pages();
+        while self.cache.len() > limit {
+            if !self.evict_one() {
+                break;
+            }
+        }
+    }
+
+    /// Evicts one clean page with the clock algorithm. Returns whether a
+    /// page was evicted.
+    fn evict_one(&mut self) -> bool {
+        // Two passes are enough: the first clears reference bits, the
+        // second evicts a clean page. Dirty pages are always skipped.
+        let mut budget = self.cache_ring.len().saturating_mul(2).max(1);
+        while budget > 0 {
+            budget -= 1;
+            let Some(page_number) = self.cache_ring.pop_front() else {
+                return false;
+            };
+            if !self.cache.contains_key(&page_number) {
+                self.cache_ref.remove(&page_number);
+                continue;
+            }
+            if self.cache_ref.get(&page_number).copied().unwrap_or(false) {
+                self.cache_ref.insert(page_number, false);
+                self.cache_ring.push_back(page_number);
+                continue;
+            }
+            if self.dirty.contains(&page_number) {
+                // Never evict an uncommitted page: the journal may not hold
+                // it yet. Clean pages named by a savepoint snapshot are safe
+                // to evict: the snapshot owns its own `Rc` to the bytes.
+                self.cache_ring.push_back(page_number);
+                continue;
+            }
+            self.cache.remove(&page_number);
+            self.cache_ref.remove(&page_number);
+            return true;
+        }
+        false
+    }
+
+    /// Rebuilds the clock ring after the cache was replaced wholesale.
+    fn reset_cache_ring(&mut self) {
+        self.cache_ring.clear();
+        self.cache_ref.clear();
+        let mut pages: Vec<u32> = self.cache.keys().copied().collect();
+        pages.sort_unstable();
+        for page_number in pages {
+            self.cache_ref.insert(page_number, true);
+            self.cache_ring.push_back(page_number);
+        }
+    }
+
+    /// Number of pages currently held in the page cache.
+    #[cfg(test)]
+    fn cached_page_count(&self) -> usize {
+        self.cache.len()
     }
 
     /// Appends a new page or reuses one from the freelist.
@@ -637,9 +759,62 @@ impl Pager {
         self.table_def_cache.clear();
     }
 
+    /// The change counter and schema cookie currently stored in the file.
+    fn file_stamp(&mut self) -> Option<(u32, u32)> {
+        let mut buf = [0u8; 100];
+        if self.file.seek(SeekFrom::Start(0)).is_err() || self.file.read_exact(&mut buf).is_err() {
+            return None;
+        }
+        if &buf[0..16] != MAGIC {
+            return None;
+        }
+        Some((be_u32(&buf, 24), be_u32(&buf, 40)))
+    }
+
+    /// Re-checks the database header on a read-only connection.
+    ///
+    /// A read-only connection keeps its page and schema caches across
+    /// statements, but another process may have committed changes since
+    /// they were filled. At each statement boundary the 100-byte header is
+    /// re-read; when its change counter or schema cookie moved, every cache
+    /// built from the old snapshot is dropped instead of being served
+    /// silently.
+    ///
+    /// In WAL mode the log is snapshotted when it is read, so this is a
+    /// point-in-time view: frames appended by a concurrent writer are not
+    /// visible here (reopen to see them). The header check then only
+    /// notices a checkpoint that rewrote the main file; dropping the caches
+    /// is still safe because they are refilled from the WAL snapshot.
+    pub fn revalidate_external_changes(&mut self) -> Result<()> {
+        if self.writable {
+            return Ok(());
+        }
+        let Some(stamp) = self.file_stamp() else {
+            return Ok(());
+        };
+        if self.cache_stamp == Some(stamp) {
+            return Ok(());
+        }
+        self.cache_stamp = Some(stamp);
+        self.invalidate_schema_cache();
+        self.cache.clear();
+        self.reset_cache_ring();
+        if self.wal.is_none() {
+            // No WAL: the header in the file is authoritative, so refresh
+            // the in-memory copy (database size, freelist, encoding, ...).
+            let mut header = read_header(&mut self.file)?;
+            clamp_database_size(&mut header, &self.file)?;
+            self.header = header;
+            self.db_size_pages = self.header.database_size_pages;
+            self.original_pages = self.db_size_pages;
+        }
+        Ok(())
+    }
+
     /// The `sqlite_schema` rows, reusing the cached copy while the schema
     /// cookie is unchanged.
     pub fn schema_entries(&mut self) -> Result<Rc<Vec<SchemaEntry>>> {
+        self.revalidate_external_changes()?;
         let cookie = self.header.schema_cookie;
         if let Some((cached, entries)) = &self.schema_cache
             && *cached == cookie
@@ -654,6 +829,7 @@ impl Pager {
 
     /// Parses and caches one table's `CREATE TABLE` definition.
     pub fn table_def(&mut self, name: &str) -> Result<Option<Rc<TableDef>>> {
+        self.revalidate_external_changes()?;
         let key = name.to_ascii_lowercase();
         // The definition cache is only valid while the schema cache is.
         let cookie = self.header.schema_cookie;
@@ -822,11 +998,13 @@ impl Pager {
         self.invalidate_schema_cache();
         self.journal = None;
         self.cache.clear();
+        self.reset_cache_ring();
         self.dirty.clear();
         self.savepoints.clear();
         self.wal = None;
         self.header = read_header(&mut self.file)?;
         clamp_database_size(&mut self.header, &self.file)?;
+        self.cache_stamp = Some((self.header.change_counter, self.header.schema_cookie));
         self.db_size_pages = self.header.database_size_pages;
         self.original_pages = self.db_size_pages;
         self.started_writing = false;
@@ -908,6 +1086,7 @@ impl Pager {
     /// Sets `PRAGMA cache_size`.
     pub fn set_cache_size(&mut self, value: i64) {
         self.cache_size = Some(value);
+        self.evict_to_limit();
     }
 
     /// `PRAGMA journal_mode` override for this connection.
@@ -1038,6 +1217,7 @@ impl Pager {
             )
         };
         self.cache = cache;
+        self.reset_cache_ring();
         self.dirty = dirty;
         self.db_size_pages = db_size_pages;
         self.header = header;
@@ -1057,6 +1237,7 @@ impl Pager {
     /// database file.
     fn discard(&mut self) {
         self.cache.clear();
+        self.reset_cache_ring();
         self.dirty.clear();
         self.savepoints.clear();
         if !self.started_writing && self.delete_journal().is_err() {
@@ -1159,9 +1340,10 @@ impl Pager {
                 .get(&page_number)
                 .cloned()
                 .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
+            let data = data.as_slice();
             let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
             self.file.seek(SeekFrom::Start(offset))?;
-            self.file.write_all(&data)?;
+            self.file.write_all(data)?;
         }
         self.file.sync_all()?;
         Ok(())
@@ -1189,8 +1371,7 @@ impl Pager {
             .map(|&page_number| {
                 self.cache
                     .get(&page_number)
-                    .cloned()
-                    .map(|data| (page_number, data))
+                    .map(|data| (page_number, data.as_ref().clone()))
                     .ok_or(Error::InvalidDatabase("dirty page missing from cache"))
             })
             .collect::<Result<_>>()?;
@@ -1294,6 +1475,7 @@ impl Pager {
                 self.original_pages = db_size;
             }
             self.cache.clear();
+            self.reset_cache_ring();
 
             // Restart the log: keep the file, drop its frames.
             self.wal
@@ -1722,6 +1904,110 @@ mod tests {
                 .any(|entry| entry.name == "extra")
         );
         assert!(pager.table_def("extra").unwrap().is_none());
+
+        drop(pager);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn readonly_connection_revalidates_after_an_external_write() {
+        use crate::exec::executor;
+
+        let (mut first, path) = temp_database("revalidate");
+        executor::execute(&mut first, "CREATE TABLE old_table(a INTEGER)").unwrap();
+        drop(first);
+
+        let mut reader = Pager::open(&path).unwrap();
+        let before = reader.schema_entries().unwrap();
+        assert!(before.iter().any(|entry| entry.name == "old_table"));
+        // Fill the page cache, too.
+        let _ = reader.read_page(1).unwrap();
+        assert!(reader.cached_page_count() > 0);
+
+        // Another process replaces the database while the read-only
+        // connection is open. Writing through a second `Pager` on the same
+        // file would block on the shared lock, so copy a fully built file
+        // over it instead (the reader keeps the same file handle).
+        let other_path = path.with_extension("other.db");
+        std::fs::copy(&path, &other_path).unwrap();
+        let mut writer = Pager::open_rw(&other_path).unwrap();
+        executor::execute(&mut writer, "CREATE TABLE new_table(a INTEGER)").unwrap();
+        executor::execute(&mut writer, "DROP TABLE old_table").unwrap();
+        drop(writer);
+        std::fs::copy(&other_path, &path).unwrap();
+
+        reader.revalidate_external_changes().unwrap();
+        // Both the schema caches and the page cache were dropped.
+        assert_eq!(reader.cached_page_count(), 0);
+
+        let after = reader.schema_entries().unwrap();
+        assert!(after.iter().any(|entry| entry.name == "new_table"));
+        assert!(!after.iter().any(|entry| entry.name == "old_table"));
+        assert!(!Rc::ptr_eq(&before, &after));
+        assert!(reader.table_def("old_table").unwrap().is_none());
+        assert!(reader.table_def("new_table").unwrap().is_some());
+
+        drop(reader);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&other_path);
+    }
+
+    #[test]
+    fn page_cache_stays_bounded_during_a_full_scan() {
+        use crate::{exec::executor, storage::record::Value};
+
+        let (mut pager, path) = temp_database("cache-limit");
+        executor::execute(&mut pager, "CREATE TABLE t(x TEXT)").unwrap();
+        let payload = "x".repeat(1000);
+        for _ in 0..200 {
+            executor::execute(&mut pager, &format!("INSERT INTO t VALUES ('{payload}')")).unwrap();
+        }
+        assert!(pager.db_size_pages() > 8);
+
+        pager.set_cache_size(4);
+        let result = executor::execute(&mut pager, "SELECT count(*) FROM t").unwrap();
+        assert_eq!(result.rows, vec![vec![Value::Integer(200)]]);
+        assert!(pager.cached_page_count() <= 4);
+
+        // A raw page-by-page scan is bounded as well.
+        let total_pages = pager.db_size_pages();
+        for page in 1..=total_pages {
+            pager.read_page(page).unwrap();
+        }
+        assert!(pager.cached_page_count() <= 4);
+
+        // A negative cache_size is KiB, not pages: 4 KiB of 4 KiB pages.
+        pager.set_cache_size(-4);
+        for page in 1..=total_pages {
+            pager.read_page(page).unwrap();
+        }
+        assert!(pager.cached_page_count() <= 1);
+
+        drop(pager);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn savepoint_snapshot_shares_pages_and_rolls_back_exactly() {
+        let (mut pager, path) = temp_database("savepoint-cow");
+        let page_size = pager.header().page_size as usize;
+        let page = pager.allocate_page().unwrap();
+        let original = vec![7u8; page_size];
+        pager.write_page(page, &original).unwrap();
+        let shared = Rc::clone(pager.cache.get(&page).unwrap());
+
+        pager.savepoint("s").unwrap();
+        // The snapshot shares the page allocation rather than its bytes.
+        let snapshot = &pager.savepoints.last().unwrap().cache;
+        assert!(Rc::ptr_eq(snapshot.get(&page).unwrap(), &shared));
+
+        let changed = vec![9u8; page_size];
+        pager.write_page(page, &changed).unwrap();
+        assert_eq!(pager.read_page(page).unwrap(), changed);
+
+        pager.rollback_to("s").unwrap();
+        assert_eq!(pager.read_page(page).unwrap(), original);
+        pager.release("s").unwrap();
 
         drop(pager);
         let _ = std::fs::remove_file(path);
