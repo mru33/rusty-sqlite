@@ -898,6 +898,15 @@ impl Pager {
             return Err(err);
         }
 
+        // A transaction may have shrunk the database (e.g. ROLLBACK TO).
+        if self.db_size_pages < self.original_pages {
+            let size = u64::from(self.db_size_pages) * u64::from(self.header.page_size);
+            if let Err(err) = self.file.set_len(size).and_then(|()| self.file.sync_all()) {
+                self.poisoned = true;
+                return Err(err.into());
+            }
+        }
+
         if let Err(err) = self.delete_journal() {
             // A journal that outlives a committed write would roll the
             // commit back on the next open.
