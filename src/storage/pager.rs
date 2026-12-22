@@ -655,7 +655,10 @@ impl Pager {
     /// Parses and caches one table's `CREATE TABLE` definition.
     pub fn table_def(&mut self, name: &str) -> Result<Option<Rc<TableDef>>> {
         let key = name.to_ascii_lowercase();
-        if let Some(def) = self.table_def_cache.get(&key) {
+        // The definition cache is only valid while the schema cache is.
+        let cookie = self.header.schema_cookie;
+        let schema_valid = matches!(&self.schema_cache, Some((cached, _)) if *cached == cookie);
+        if schema_valid && let Some(def) = self.table_def_cache.get(&key) {
             return Ok(Some(Rc::clone(def)));
         }
         let entries = self.schema_entries()?;
@@ -815,6 +818,8 @@ impl Pager {
         // Dropping the old handle after the lock is taken releases the old
         // file's lock without leaving a window on the new one.
         self.file = new_file;
+        // The schema cache must never outlive the file it was read from.
+        self.invalidate_schema_cache();
         self.journal = None;
         self.cache.clear();
         self.dirty.clear();
@@ -827,7 +832,6 @@ impl Pager {
         self.started_writing = false;
         self.poisoned = false;
         self.pending_page_size = None;
-        self.invalidate_schema_cache();
         Ok(())
     }
 
