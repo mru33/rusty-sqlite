@@ -1,5 +1,6 @@
 //! Query execution engine.
 
+pub mod batch;
 pub mod datetime;
 pub mod eval;
 pub mod executor;
