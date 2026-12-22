@@ -846,7 +846,11 @@ fn resolve_window_def(index: usize, defs: &[WindowDef]) -> Result<WindowSpec> {
         .iter()
         .rposition(|other| other.name.eq_ignore_ascii_case(&base))
     else {
-        return Ok(spec);
+        // Only the first definition may silently reference a later window.
+        if index == 0 {
+            return Ok(spec);
+        }
+        return Err(Error::Message(format!("no such window: {base}")));
     };
     let base_spec = resolve_window_def(base_index, defs)?;
     merge_windows(&base_spec, &mut spec, &base)?;
