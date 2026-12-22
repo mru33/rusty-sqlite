@@ -136,15 +136,19 @@ fn table_list(pager: &mut Pager) -> QueryResult {
             continue;
         }
         let sql = entry.sql.as_deref();
-        let (ncol, wr) = if entry.kind == "view" {
+        let (ncol, wr, strict) = if entry.kind == "view" {
             let count = sql
                 .and_then(|sql| parser::parse_view_def(sql).ok())
                 .map_or(0, |view| view.select.items.len());
-            (count, 0)
+            (count, 0, 0)
         } else {
             match sql.and_then(|sql| parser::parse_table_def(sql).ok()) {
-                Some(def) => (def.columns.len(), i64::from(def.without_rowid)),
-                None => (0, 0),
+                Some(def) => (
+                    def.columns.len(),
+                    i64::from(def.without_rowid),
+                    i64::from(def.strict),
+                ),
+                None => (0, 0, 0),
             }
         };
         rows.push(vec![
@@ -153,7 +157,7 @@ fn table_list(pager: &mut Pager) -> QueryResult {
             Value::Text(entry.kind.clone()),
             Value::Integer(ncol as i64),
             Value::Integer(wr),
-            Value::Integer(0),
+            Value::Integer(strict),
         ]);
     }
     // SQLite always lists the schema tables, main then temp.

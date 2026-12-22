@@ -2073,13 +2073,22 @@ impl<'a> Parser<'a> {
         }
 
         let mut without_rowid = false;
-        if self.eat_keyword(Keyword::Without) {
-            match self.advance() {
-                TokenKind::Ident(name) if name.eq_ignore_ascii_case("rowid") => {
-                    without_rowid = true;
+        let mut strict = false;
+        // Table options may appear in either order, comma separated.
+        loop {
+            if self.eat_keyword(Keyword::Without) {
+                match self.advance() {
+                    TokenKind::Ident(name) if name.eq_ignore_ascii_case("rowid") => {
+                        without_rowid = true;
+                    }
+                    _ => return self.syntax("expected ROWID after WITHOUT"),
                 }
-                _ => return self.syntax("expected ROWID after WITHOUT"),
+            } else if self.eat_keyword(Keyword::Strict) {
+                strict = true;
+            } else {
+                break;
             }
+            self.eat_punct(Punct::Comma);
         }
         if without_rowid {
             for column in &mut columns {
@@ -2132,6 +2141,7 @@ impl<'a> Parser<'a> {
             TableDef {
                 columns,
                 without_rowid,
+                strict,
                 primary_key,
                 not_null,
                 defaults,
