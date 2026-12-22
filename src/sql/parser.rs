@@ -758,7 +758,12 @@ impl<'a> Parser<'a> {
             InsertSource::Values(rows)
         };
 
-        let upserts = self.parse_upserts()?;
+        let upserts = if matches!(source, InsertSource::DefaultValues) {
+            // SQLite only allows ON CONFLICT after a VALUES or SELECT source.
+            Vec::new()
+        } else {
+            self.parse_upserts()?
+        };
         let returning = self.parse_returning()?;
 
         Ok(Insert {
