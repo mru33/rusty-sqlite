@@ -145,7 +145,9 @@ fn compare_keys(
             let right = record::parse(&right)?;
             Ok(key_info.compare_values(&left, &right))
         }
-        _ => Ok(Ordering::Equal),
+        _ => Err(Error::InvalidDatabase(
+            "cannot compare a rowid with a record",
+        )),
     }
 }
 
@@ -484,7 +486,13 @@ impl<'p> BtreeWriter<'p> {
                 )? == Ordering::Equal
             {
                 let child = interior_child(&cells[index])?;
-                let (predecessor_path, predecessor) = self.rightmost_leaf_cell(child)?;
+                // Seed the predecessor path with this page and the cell whose
+                // subtree we descend into: if the predecessor leaf empties, it
+                // must still know its parent to unlink itself.
+                let mut predecessor_interior = interior;
+                predecessor_interior.push((pgno, index));
+                let (predecessor_path, predecessor) =
+                    self.rightmost_leaf_cell(child, predecessor_interior)?;
                 // The interior payload layout matches a leaf cell after the
                 // 4-byte child pointer, so the predecessor (including any
                 // overflow pointer) moves verbatim.
@@ -513,8 +521,14 @@ impl<'p> BtreeWriter<'p> {
 
     /// Descends the rightmost path below `pgno`, returning the leaf path and
     /// its largest cell.
-    fn rightmost_leaf_cell(&mut self, mut pgno: u32) -> Result<(LeafPath, Vec<u8>)> {
-        let mut interior = Vec::new();
+    ///
+    /// `interior` already holds the ancestors of `pgno` (nearest last), so the
+    /// returned path is complete all the way up to the root.
+    fn rightmost_leaf_cell(
+        &mut self,
+        mut pgno: u32,
+        mut interior: Vec<(u32, usize)>,
+    ) -> Result<(LeafPath, Vec<u8>)> {
         loop {
             let (kind, cells, rightmost) = self.read_cells(pgno)?;
             if kind == self.kind.leaf() {
@@ -619,12 +633,22 @@ impl<'p> BtreeWriter<'p> {
                 } else {
                     rightmost.ok_or(Error::InvalidDatabase("missing rightmost child"))?
                 };
-                self.merge_separator_into_leaf(right, &separator, true)?;
+                if !self.merge_separator_into_leaf(right, &separator, true)? {
+                    // The sibling cannot absorb the separator. Keep the empty
+                    // leaf in place and rebuild the index around it.
+                    self.write_cells(path.leaf, self.kind.leaf(), &[], None)?;
+                    self.rebuild_index()?;
+                    return Ok(true);
+                }
                 cells.remove(child_index);
             } else if !cells.is_empty() {
                 let separator = cells.pop().expect("cells is not empty");
                 let left = interior_child(&separator)?;
-                self.merge_separator_into_leaf(left, &separator, false)?;
+                if !self.merge_separator_into_leaf(left, &separator, false)? {
+                    self.write_cells(path.leaf, self.kind.leaf(), &[], None)?;
+                    self.rebuild_index()?;
+                    return Ok(true);
+                }
                 rightmost = Some(left);
             } else {
                 return Err(Error::InvalidDatabase("interior page lost all children"));
@@ -656,6 +680,16 @@ impl<'p> BtreeWriter<'p> {
             return Ok(true);
         }
 
+        if self.kind == TreeKind::Index {
+            // The parent has no separator left. Replacing it by its only
+            // child in the grandparent would put that child one level too
+            // high, so rebuild the index from its remaining entries instead.
+            self.write_cells(parent, self.kind.interior(), &[], Some(survivor))?;
+            self.pager.free_page(path.leaf)?;
+            self.rebuild_index()?;
+            return Ok(true);
+        }
+
         // Replace the parent by its surviving child in the grandparent.
         let (grandparent, parent_index) = levels[levels.len() - 2];
         let (_, mut grandparent_cells, mut grandparent_rightmost) = self.read_cells(grandparent)?;
@@ -678,13 +712,62 @@ impl<'p> BtreeWriter<'p> {
         Ok(true)
     }
 
+    /// Rebuilds an index tree from its remaining entries.
+    ///
+    /// Used when unlinking a leaf would leave an interior page without any
+    /// separator: promoting its last child into the grandparent would move
+    /// that child one level up and unbalance the tree. Reinserting every
+    /// entry keeps all pages at their proper level. Existing overflow chains
+    /// are reused, because the raw cells are reinserted unchanged.
+    fn rebuild_index(&mut self) -> Result<()> {
+        let mut entries = Vec::new();
+        let mut pages = Vec::new();
+        let mut stack = vec![self.root];
+        while let Some(pgno) = stack.pop() {
+            let (kind, cells, rightmost) = self.read_cells(pgno)?;
+            pages.push(pgno);
+            if kind == self.kind.leaf() {
+                entries.extend(cells);
+            } else if kind == self.kind.interior() {
+                for cell in cells {
+                    stack.push(interior_child(&cell)?);
+                    // An interior index cell is a real entry in the leaf
+                    // cell layout, after its 4-byte child pointer.
+                    entries.push(
+                        cell.get(4..)
+                            .ok_or(Error::InvalidDatabase("truncated interior cell"))?
+                            .to_vec(),
+                    );
+                }
+                if let Some(rightmost) = rightmost {
+                    stack.push(rightmost);
+                }
+            } else {
+                return Err(Error::InvalidDatabase("mismatched b-tree page kind"));
+            }
+        }
+
+        for page in pages {
+            if page != self.root {
+                self.pager.free_page(page)?;
+            }
+        }
+        self.write_cells(self.root, self.kind.leaf(), &[], None)?;
+        for entry in entries {
+            self.insert_cell(entry)?;
+        }
+        Ok(())
+    }
+
     /// Moves an index interior separator entry into a sibling leaf.
+    ///
+    /// Returns false without writing anything when the sibling has no room.
     fn merge_separator_into_leaf(
         &mut self,
         leaf: u32,
         separator: &[u8],
         at_front: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (kind, mut cells, _) = self.read_cells(leaf)?;
         if kind != self.kind.leaf() {
             return Err(Error::InvalidDatabase("expected a leaf page"));
@@ -701,9 +784,10 @@ impl<'p> BtreeWriter<'p> {
             cells.push(cell);
         }
         if !self.fits(leaf, self.kind.leaf(), &cells) {
-            return Err(Error::Unsupported("index page is full while merging"));
+            return Ok(false);
         }
-        self.write_cells(leaf, self.kind.leaf(), &cells, None)
+        self.write_cells(leaf, self.kind.leaf(), &cells, None)?;
+        Ok(true)
     }
 
     /// Tries to make room by sharing cells with a sibling page instead of

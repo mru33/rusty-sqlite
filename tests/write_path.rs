@@ -1,6 +1,7 @@
 //! Write-path tests: our engine writes, the reference SQLite verifies.
 
 use std::{
+    cmp::Ordering,
     ffi::OsString,
     fs,
     io::Write,
@@ -11,7 +12,10 @@ use std::{
 use rusty_sqlite::{
     error::Error,
     exec::executor,
-    storage::{btree_write::BtreeWriter, pager::Pager, record, record::Value, schema},
+    storage::{
+        btree::IndexCursor, btree_write::BtreeWriter, pager::Pager, record, record::Value, schema,
+        varint,
+    },
 };
 
 const SQLITE3: &str = "no rust/sqlite3";
@@ -1296,8 +1300,14 @@ fn long_index_keys_with_a_shared_prefix_keep_the_index_consistent() {
 
     {
         let mut pager = Pager::open_rw(&db).unwrap();
-        for value in &values {
-            executor::execute(&mut pager, &format!("INSERT INTO t(b) VALUES ('{value}')")).unwrap();
+        // Shuffle: inserting in ascending order makes the old byte-order
+        // fallback accidentally agree with value order.
+        for &index in &shuffled(values.len(), 0x5eed) {
+            executor::execute(
+                &mut pager,
+                &format!("INSERT INTO t(b) VALUES ('{}')", values[index]),
+            )
+            .unwrap();
         }
     }
 
@@ -1314,6 +1324,17 @@ fn long_index_keys_with_a_shared_prefix_keep_the_index_consistent() {
             "index lookup for key {index}"
         );
     }
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    let root = index_root(&mut pager, "i_b");
+    let entries = index_entries(&mut pager, root);
+    assert_eq!(entries.len(), values.len());
+    // The engine's own in-order traversal must already be sorted.
+    assert_entries_sorted(&entries);
+    // Every entry can be found and removed, leaving the index empty.
+    delete_all_entries(&mut pager, root, &entries);
+    assert_index_empty(&mut pager, root);
+    drop(pager);
 
     let _ = fs::remove_dir_all(db.parent().unwrap());
 }
@@ -1338,7 +1359,8 @@ fn identical_long_indexed_values_are_ordered_by_rowid() {
     let value = "q".repeat(1500);
     {
         let mut pager = Pager::open_rw(&db).unwrap();
-        for _ in 0..200 {
+        // The insertion order varies (the keys only differ by their rowid).
+        for _ in shuffled(200, 0x1d) {
             executor::execute(&mut pager, &format!("INSERT INTO t(b) VALUES ('{value}')")).unwrap();
         }
     }
@@ -1349,6 +1371,25 @@ fn identical_long_indexed_values_are_ordered_by_rowid() {
         sqlite3(&db, &format!("SELECT count(*) FROM t WHERE b = '{value}';")).trim(),
         "200"
     );
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    let root = index_root(&mut pager, "i_b");
+    let entries = index_entries(&mut pager, root);
+    assert_eq!(entries.len(), 200);
+    assert_entries_sorted(&entries);
+    // Identical text is ordered by the rowid suffix, so the rowids must be
+    // exactly 1..=200 in traversal order.
+    let rowids: Vec<i64> = entries
+        .iter()
+        .map(|entry| match record::parse(entry).unwrap().last() {
+            Some(Value::Integer(rowid)) => *rowid,
+            other => panic!("unexpected index payload tail: {other:?}"),
+        })
+        .collect();
+    assert_eq!(rowids, (1..=200).collect::<Vec<i64>>());
+    delete_all_entries(&mut pager, root, &entries);
+    assert_index_empty(&mut pager, root);
+    drop(pager);
 
     let _ = fs::remove_dir_all(db.parent().unwrap());
 }
@@ -1368,11 +1409,21 @@ fn unique_index_on_long_values_rejects_a_duplicate() {
     );
 
     let value = "u".repeat(1500);
+    let values: Vec<String> = (0..200).map(|i| format!("{value}{i:04}")).collect();
     {
         let mut pager = Pager::open_rw(&db).unwrap();
-        executor::execute(&mut pager, &format!("INSERT INTO t(b) VALUES ('{value}')")).unwrap();
-        let err = executor::execute(&mut pager, &format!("INSERT INTO t(b) VALUES ('{value}')"))
-            .unwrap_err();
+        for &index in &shuffled(values.len(), 0xdead) {
+            executor::execute(
+                &mut pager,
+                &format!("INSERT INTO t(b) VALUES ('{}')", values[index]),
+            )
+            .unwrap();
+        }
+        let err = executor::execute(
+            &mut pager,
+            &format!("INSERT INTO t(b) VALUES ('{value}0000')"),
+        )
+        .unwrap_err();
         assert!(
             matches!(err, Error::Constraint(_) | Error::Conflict { .. }),
             "expected a UNIQUE constraint error, got {err:?}"
@@ -1380,7 +1431,222 @@ fn unique_index_on_long_values_rejects_a_duplicate() {
     }
 
     assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
-    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "1");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "200");
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    let root = index_root(&mut pager, "sqlite_autoindex_t_1");
+    let entries = index_entries(&mut pager, root);
+    assert_eq!(entries.len(), values.len());
+    assert_entries_sorted(&entries);
+    delete_all_entries(&mut pager, root, &entries);
+    assert_index_empty(&mut pager, root);
+    drop(pager);
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+/// Deterministic pseudo-random permutation of `0..n`.
+fn shuffled(n: usize, seed: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&index| {
+        let mixed =
+            (u64::try_from(index).unwrap().wrapping_add(seed)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (mixed.rotate_left(31), index)
+    });
+    order
+}
+
+/// Root page of the schema entry named `name`.
+fn index_root(pager: &mut Pager, name: &str) -> u32 {
+    schema::load(pager)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name == name)
+        .unwrap_or_else(|| panic!("index {name} not found"))
+        .root_page
+}
+
+/// Every entry of the index at `root`, in the engine's own cursor order.
+fn index_entries(pager: &mut Pager, root: u32) -> Vec<Vec<u8>> {
+    let mut entries = Vec::new();
+    let mut cursor = IndexCursor::seek(pager, root, &[]).unwrap();
+    while let Some(row) = cursor.next_row() {
+        entries.push(row.unwrap());
+    }
+    entries
+}
+
+/// Asserts that consecutive entries are in non-decreasing plain BINARY order.
+fn assert_entries_sorted(entries: &[Vec<u8>]) {
+    for pair in entries.windows(2) {
+        let left = record::parse(&pair[0]).unwrap();
+        let right = record::parse(&pair[1]).unwrap();
+        let mut ordering = Ordering::Equal;
+        for (a, b) in left.iter().zip(&right) {
+            ordering = a.sort_cmp(b);
+            if ordering != Ordering::Equal {
+                break;
+            }
+        }
+        if ordering == Ordering::Equal {
+            ordering = left.len().cmp(&right.len());
+        }
+        assert_ne!(
+            ordering,
+            Ordering::Greater,
+            "index entries out of order: {left:?} then {right:?}"
+        );
+    }
+}
+
+/// Deletes every entry through the writer, asserting each was found.
+fn delete_all_entries(pager: &mut Pager, root: u32, entries: &[Vec<u8>]) {
+    let mut writer = BtreeWriter::index(pager, root);
+    for entry in entries {
+        assert!(
+            writer.delete_entry(entry).unwrap(),
+            "entry should exist: {:?}",
+            record::parse(entry).unwrap()
+        );
+    }
+}
+
+/// Asserts that the index at `root` yields no entry.
+fn assert_index_empty(pager: &mut Pager, root: u32) {
+    let mut cursor = IndexCursor::seek(pager, root, &[]).unwrap();
+    assert!(cursor.next_row().is_none(), "index should be empty");
+}
+
+/// Reads a full record payload from the first cell of an interior index page
+/// at `root`, when that payload is entirely local.
+fn first_interior_index_payload(pager: &mut Pager, root: u32) -> Option<Vec<u8>> {
+    let page = pager.read_page(root).unwrap();
+    let header = if root == 1 { 100 } else { 0 };
+    if page[header] != 0x02 {
+        return None;
+    }
+    let n_cells = usize::from(u16::from_be_bytes([page[header + 3], page[header + 4]]));
+    for index in 0..n_cells {
+        let pointer_offset = header + 12 + index * 2;
+        let pointer = usize::from(u16::from_be_bytes([
+            page[pointer_offset],
+            page[pointer_offset + 1],
+        ]));
+        // Interior index cells start with a 4-byte child pointer.
+        let rest = &page[pointer + 4..];
+        let (payload_len, len_len) = varint::read(rest).unwrap();
+        let payload_len = usize::try_from(payload_len).unwrap();
+        let data = &rest[len_len..];
+        // Short payloads are always fully local, so no overflow assembly
+        // is needed here.
+        if payload_len < 100 && data.len() >= payload_len {
+            return Some(data[..payload_len].to_vec());
+        }
+    }
+    None
+}
+
+#[test]
+fn small_pages_with_multi_page_overflow_keep_the_index_consistent() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("index_small_overflow");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "PRAGMA page_size = 512;\
+         CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);\
+         CREATE INDEX i_b ON t(b);",
+    );
+
+    // Each key spans several overflow pages, and 512-byte pages also force
+    // index interior cells to overflow.
+    let prefix = "s".repeat(2500);
+    let values: Vec<String> = (0..200).map(|i| format!("{prefix}{i:04}")).collect();
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        for &index in &shuffled(values.len(), 0x00c0_ffee) {
+            executor::execute(
+                &mut pager,
+                &format!("INSERT INTO t(b) VALUES ('{}')", values[index]),
+            )
+            .unwrap();
+        }
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "200");
+    for index in [0usize, 42, 100, 199] {
+        assert_eq!(
+            sqlite3(
+                &db,
+                &format!("SELECT count(*) FROM t WHERE b = '{}';", values[index])
+            )
+            .trim(),
+            "1",
+            "index lookup for key {index}"
+        );
+    }
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    let root = index_root(&mut pager, "i_b");
+    let entries = index_entries(&mut pager, root);
+    assert_eq!(entries.len(), values.len());
+    assert_entries_sorted(&entries);
+    delete_all_entries(&mut pager, root, &entries);
+    assert_index_empty(&mut pager, root);
+    drop(pager);
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn deleting_an_interior_index_separator_keeps_the_index_valid() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("index_interior_delete");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "PRAGMA page_size = 512;\
+         CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);\
+         CREATE INDEX i_b ON t(b);\
+         WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 400)\
+         INSERT INTO t SELECT x, printf('v%04d', x) FROM c;",
+    );
+
+    // Find a key that actually lives in an interior index page, then delete
+    // its row: the writer must remove that separator and relink the leaves.
+    let (payload, rowid) = {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        let root = index_root(&mut pager, "i_b");
+        let payload = first_interior_index_payload(&mut pager, root)
+            .expect("the index should have an interior page with a local cell");
+        let rowid = match record::parse(&payload).unwrap().last() {
+            Some(Value::Integer(rowid)) => *rowid,
+            other => panic!("unexpected index payload tail: {other:?}"),
+        };
+        (payload, rowid)
+    };
+
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, &format!("DELETE FROM t WHERE a = {rowid}")).unwrap();
+    }
+
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "399");
+    let mut pager = Pager::open_rw(&db).unwrap();
+    let root = index_root(&mut pager, "i_b");
+    let entries = index_entries(&mut pager, root);
+    assert_eq!(entries.len(), 399);
+    assert!(!entries.contains(&payload));
+    assert_entries_sorted(&entries);
+    drop(pager);
 
     let _ = fs::remove_dir_all(db.parent().unwrap());
 }

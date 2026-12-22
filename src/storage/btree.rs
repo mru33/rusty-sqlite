@@ -5,7 +5,7 @@
 //! Index B-trees hold records without a separate rowid.
 //! See <https://sqlite.org/fileformat2.html#b_tree_pages>.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashSet};
 
 use crate::{
     error::{Error, Result},
@@ -134,12 +134,28 @@ pub(crate) fn assemble_overflow(
     if local.len() > payload_len {
         return Err(Error::InvalidDatabase("local payload longer than payload"));
     }
+    // A payload cannot hold more bytes than every page of the database could
+    // store in overflow; reject absurd lengths before growing the buffer.
+    let per_page = u64::from(usable.saturating_sub(4));
+    let max_payload = u64::from(pager.db_size_pages()).saturating_mul(per_page);
+    match u64::try_from(payload_len) {
+        Ok(len) if len <= max_payload => {}
+        _ => {
+            return Err(Error::InvalidDatabase(
+                "payload length exceeds the database",
+            ));
+        }
+    }
     let mut payload = local.to_vec();
+    let mut visited = HashSet::new();
     while payload.len() < payload_len {
         if next == 0 {
             return Err(Error::InvalidDatabase(
                 "overflow chain shorter than payload",
             ));
+        }
+        if !visited.insert(next) {
+            return Err(Error::InvalidDatabase("overflow chain contains a cycle"));
         }
         let page = pager.read_page(next)?;
         next = read_be_u32(&page, 0)?;
@@ -491,33 +507,15 @@ fn find_cell(
     interior: bool,
     key_info: &KeyInfo,
 ) -> Result<usize> {
-    // Table keys are integers and can be binary searched; index keys need
-    // the pager to assemble overflowed payloads, so scan them in order.
-    if kind == CursorKind::Table {
-        let mut low = 0;
-        let mut high = header.n_cells;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            let pointer = header.cell_pointer(page, mid)?;
-            if compare_probe(
-                pager,
-                usable,
-                kind,
-                probe,
-                &page[pointer..],
-                interior,
-                key_info,
-            )? == Ordering::Greater
-            {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        return Ok(low);
-    }
-    for index in 0..header.n_cells {
-        let pointer = header.cell_pointer(page, index)?;
+    // Both table rowids and assembled index records are totally ordered, so
+    // the same binary search finds the first cell not less than the probe for
+    // either kind. Index probes reassemble overflowed payloads through the
+    // pager, which is why this function takes it.
+    let mut low = 0;
+    let mut high = header.n_cells;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let pointer = header.cell_pointer(page, mid)?;
         if compare_probe(
             pager,
             usable,
@@ -526,12 +524,14 @@ fn find_cell(
             &page[pointer..],
             interior,
             key_info,
-        )? != Ordering::Greater
+        )? == Ordering::Greater
         {
-            return Ok(index);
+            low = mid + 1;
+        } else {
+            high = mid;
         }
     }
-    Ok(header.n_cells)
+    Ok(low)
 }
 
 /// Compares a probe with a cell's key.
@@ -545,14 +545,14 @@ fn compare_probe(
     interior: bool,
     key_info: &KeyInfo,
 ) -> Result<Ordering> {
-    Ok(match (kind, probe) {
+    match (kind, probe) {
         (CursorKind::Table, Probe::Rowid(rowid)) => {
             let offset = if interior { 4 } else { varint::read(cell)?.1 };
             let (key, _) = varint::read(
                 cell.get(offset..)
                     .ok_or(Error::InvalidDatabase("truncated table cell"))?,
             )?;
-            rowid.cmp(&key.cast_signed())
+            Ok(rowid.cmp(&key.cast_signed()))
         }
         (CursorKind::Index, Probe::Record(values)) => {
             let offset = if interior { 4 } else { 0 };
@@ -568,10 +568,12 @@ fn compare_probe(
             let local = index_local_payload_size(usable, payload_len);
             let payload = assemble_payload(pager, usable, data, payload_len, local)?;
             let cell_values = record::parse(&payload)?;
-            key_info.compare_values(values, &cell_values)
+            Ok(key_info.compare_values(values, &cell_values))
         }
-        _ => Ordering::Equal,
-    })
+        _ => Err(Error::InvalidDatabase(
+            "probe does not match the b-tree kind",
+        )),
+    }
 }
 
 /// Returns the largest rowid in a table b-tree, in `O(depth)`.
