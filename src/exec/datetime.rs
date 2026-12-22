@@ -1182,7 +1182,15 @@ fn strftime_func(args: &[Value], now_ms: i64) -> Value {
         match bytes[i] {
             b'd' => out.push_str(&format!("{:02}", x.d)),
             b'e' => out.push_str(&format!("{:2}", x.d)),
-            b'f' => out.push_str(&format!("{:06.3}", x.s)),
+            // glibc rounds ties away from zero; Rust rounds to even.
+            b'f' => {
+                let milliseconds = (x.s * 1000.0 + 0.5).floor() as i64;
+                out.push_str(&format!(
+                    "{:02}.{:03}",
+                    milliseconds / 1000,
+                    milliseconds % 1000
+                ));
+            }
             b'F' => {
                 append_year(&mut out, x.y);
                 out.push_str(&format!("-{:02}-{:02}", x.mo, x.d));
@@ -1681,6 +1689,21 @@ mod tests {
             Some(
                 "29 29 06.789 2024-02-29 2024 24 13 01 060 2460370.045217465 13  1 02 05 PM pm 13:05 1709211906 06 13:05:06 4 08 09 4 09 2024 %",
             ),
+        );
+    }
+
+    #[test]
+    fn strftime_fraction_rounds_ties_away_from_zero() {
+        // glibc's %.3f rounds exact ties up; Rust's formatter rounds to even.
+        assert_text(
+            "strftime",
+            &[s("%f"), s("2000-01-01 00:00:00.0625")],
+            Some("00.063"),
+        );
+        assert_text(
+            "strftime",
+            &[s("%f"), s("2000-01-01 00:00:12.0625")],
+            Some("12.063"),
         );
     }
 
