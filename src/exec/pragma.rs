@@ -3,7 +3,7 @@
 use crate::{
     error::{Error, Result},
     sql::{
-        ast::{Expr, IndexOrigin, Pragma},
+        ast::{Expr, IndexOrigin, Pragma, PragmaValue},
         parser,
     },
     storage::{
@@ -193,11 +193,7 @@ fn journal_mode(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
 
 fn recursive_triggers(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
     if let Some(value) = &pragma.value {
-        let enabled = matches!(
-            value.text().to_ascii_lowercase().as_str(),
-            "on" | "1" | "true" | "yes"
-        );
-        pager.set_recursive_triggers(enabled);
+        pager.set_recursive_triggers(boolean_value(value));
         empty()
     } else {
         result(
@@ -205,6 +201,15 @@ fn recursive_triggers(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
             vec![vec![Value::Integer(i64::from(pager.recursive_triggers()))]],
         )
     }
+}
+
+/// SQLite's boolean pragma parsing (`getSafetyLevel`).
+fn boolean_value(value: &PragmaValue) -> bool {
+    let text = value.text().to_ascii_lowercase();
+    if text.starts_with(|c: char| c.is_ascii_digit()) {
+        return text.parse::<i64>().is_ok_and(|number| number != 0);
+    }
+    matches!(text.as_str(), "on" | "yes" | "true")
 }
 
 fn foreign_keys(pragma: &Pragma) -> Result<QueryResult> {

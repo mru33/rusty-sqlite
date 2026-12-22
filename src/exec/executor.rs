@@ -3252,7 +3252,7 @@ fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
     let entries = schema::load(pager)?;
     if entries
         .iter()
-        .any(|entry| entry.name.eq_ignore_ascii_case(&create.name))
+        .any(|entry| entry.kind != "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
     {
         if create.if_not_exists {
             return Ok(());
@@ -3548,11 +3548,6 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
                 new_values[index] = value.apply_affinity(affinities[index]);
             }
         }
-        let mut check_values = new_values.clone();
-        if let Some(index) = alias_index {
-            check_values[index] = Value::Integer(new_rowid);
-        }
-        check_constraints(&update.table, &def, &check_values, Some(new_rowid))?;
         if let Some(index) = alias_index {
             // The alias column is stored as NULL; its value is the rowid.
             new_values[index] = Value::Null;
@@ -3584,6 +3579,14 @@ fn execute_update(pager: &mut Pager, update: &Update) -> Result<()> {
         {
             continue;
         }
+
+        // SQLite checks constraints after BEFORE triggers, so RAISE(IGNORE)
+        // can suppress a violation.
+        let mut check_values = new_values.clone();
+        if let Some(index) = alias_index {
+            check_values[index] = Value::Integer(new_rowid);
+        }
+        check_constraints(&update.table, &def, &check_values, Some(new_rowid))?;
 
         if new_rowid != rowid {
             check_rowid_conflict(pager, root, new_rowid, &update.table, alias_index, &def)?;
@@ -3661,7 +3664,6 @@ fn execute_update_without_rowid(
                 .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
             new_values[index] = eval::eval(expr, &context)?.apply_affinity(affinities[index]);
         }
-        check_constraints(&update.table, def, &new_values, None)?;
         let old_image = RowImage {
             columns: columns.clone(),
             values: values.clone(),
@@ -3688,6 +3690,7 @@ fn execute_update_without_rowid(
             final_rows.push(values);
             continue;
         }
+        check_constraints(&update.table, def, &new_values, None)?;
 
         changed.push((old_image, new_image));
         final_rows.push(new_values);
@@ -3866,7 +3869,7 @@ fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
     let entries = schema::load(pager)?;
     if let Some(existing) = entries
         .iter()
-        .find(|entry| entry.name.eq_ignore_ascii_case(&create.name))
+        .find(|entry| entry.kind != "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
     {
         if create.if_not_exists {
             return Ok(());
@@ -4061,7 +4064,7 @@ fn execute_create_view(pager: &mut Pager, create: &CreateView) -> Result<()> {
     let entries = schema::load(pager)?;
     if let Some(existing) = entries
         .iter()
-        .find(|entry| entry.name.eq_ignore_ascii_case(&create.name))
+        .find(|entry| entry.kind != "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
     {
         if create.if_not_exists {
             return Ok(());
@@ -4114,6 +4117,11 @@ fn execute_create_trigger(pager: &mut Pager, create: &CreateTrigger) -> Result<(
     }) else {
         return Err(Error::TableNotFound(create.table.clone()));
     };
+    if target.name.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err(Error::Message(
+            "cannot create trigger on system table".to_owned(),
+        ));
+    }
     match create.timing {
         TriggerTiming::InsteadOf if target.kind == "table" => {
             return Err(Error::Message(format!(

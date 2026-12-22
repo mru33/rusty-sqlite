@@ -7,6 +7,7 @@ use std::{
 
 use rusty_sqlite::{
     exec::executor,
+    sql::lexer::{Keyword, Punct, TokenKind},
     storage::{pager::Pager, record::Value, schema},
 };
 
@@ -45,8 +46,9 @@ fn run_query(path: &str, sql: &str) -> rusty_sqlite::Result<()> {
 }
 
 fn run_statement(pager: &mut Pager, sql: &str, settings: &Settings) -> rusty_sqlite::Result<()> {
-    let result = executor::execute(pager, sql)?;
-    print_result(&result, settings);
+    for result in executor::execute_all(pager, sql)? {
+        print_result(&result, settings);
+    }
     Ok(())
 }
 
@@ -270,15 +272,69 @@ enum DotResult {
     Read(String),
 }
 
-/// Reads SQL (and dot-commands) until EOF, returning `Quit` when the input
-/// asked to exit. `.read` files recurse through the same loop.
+/// Maximum `.read` nesting depth.
+const MAX_INPUT_DEPTH: usize = 25;
+
+/// Whether the buffered SQL holds at least one non-comment token.
+fn has_sql(sql: &str) -> bool {
+    match rusty_sqlite::sql::lexer::tokenize(sql) {
+        Ok(tokens) => tokens
+            .iter()
+            .any(|token| !matches!(token.kind, TokenKind::Eof)),
+        Err(_) => true,
+    }
+}
+
+/// Whether the buffer ends at a statement boundary: a semicolon outside
+/// strings and comments, with no trigger body left open.
+fn sql_complete(sql: &str) -> bool {
+    let Ok(tokens) = rusty_sqlite::sql::lexer::tokenize(sql) else {
+        // An unterminated string or comment: wait for more input.
+        return false;
+    };
+    let significant: Vec<&TokenKind> = tokens
+        .iter()
+        .map(|token| &token.kind)
+        .filter(|kind| !matches!(kind, TokenKind::Eof))
+        .collect();
+    let Some(last) = significant.last() else {
+        return false;
+    };
+    if !matches!(last, TokenKind::Punct(Punct::Semicolon)) {
+        return false;
+    }
+
+    // Trigger bodies contain semicolons: wait for the matching END.
+    let upper = sql.trim_start().to_ascii_uppercase();
+    if upper.starts_with("CREATE TRIGGER")
+        || upper.starts_with("CREATE TEMP TRIGGER")
+        || upper.starts_with("CREATE TEMPORARY TRIGGER")
+    {
+        let mut depth = 0i32;
+        for kind in significant {
+            match kind {
+                TokenKind::Keyword(Keyword::Begin) => depth += 1,
+                TokenKind::Keyword(Keyword::End) => depth -= 1,
+                _ => {}
+            }
+        }
+        return depth <= 0;
+    }
+    true
+}
+
+/// Reads SQL (and dot-commands) until EOF, returning whether to quit and
+/// how many errors were reported. `.read` files recurse through the same
+/// loop.
 fn run_input<R: BufRead>(
     input: &mut R,
     pager: &mut Pager,
     settings: &mut Settings,
     interactive: bool,
-) -> rusty_sqlite::Result<DotResult> {
+    depth: usize,
+) -> rusty_sqlite::Result<(DotResult, usize)> {
     let mut buffer = String::new();
+    let mut errors = 0;
 
     loop {
         if interactive {
@@ -298,57 +354,71 @@ fn run_input<R: BufRead>(
         let trimmed = line.trim();
 
         if buffer.trim().is_empty() && trimmed.starts_with('.') {
-            match dot_command(trimmed, pager, settings)? {
-                DotResult::Quit => return Ok(DotResult::Quit),
-                DotResult::Read(path) => {
-                    if let Some(result) = read_file(&path, pager, settings)? {
-                        return Ok(result);
+            match dot_command(trimmed, pager, settings) {
+                Ok(DotResult::Quit) => return Ok((DotResult::Quit, errors)),
+                Ok(DotResult::Read(path)) => match read_file(&path, pager, settings, depth + 1) {
+                    Ok((_, nested_errors)) => errors += nested_errors,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        errors += 1;
                     }
+                },
+                Ok(DotResult::Continue) => {}
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    errors += 1;
                 }
-                DotResult::Continue => {}
             }
             continue;
         }
 
         buffer.push_str(&line);
-        if trimmed.ends_with(';') {
-            let sql = buffer.trim().to_owned();
-            buffer.clear();
+        if sql_complete(&buffer) {
+            let sql = std::mem::take(&mut buffer);
             if let Err(err) = run_statement(pager, &sql, settings) {
                 eprintln!("error: {err}");
+                errors += 1;
             }
         }
     }
 
     let sql = buffer.trim().to_owned();
-    if !sql.is_empty() {
-        run_statement(pager, &sql, settings)?;
+    if !sql.is_empty()
+        && has_sql(&sql)
+        && let Err(err) = run_statement(pager, &sql, settings)
+    {
+        eprintln!("error: {err}");
+        errors += 1;
     }
-    Ok(DotResult::Continue)
+    Ok((DotResult::Continue, errors))
 }
 
-/// Executes a `.read` file in the current session. Returns `Some(Quit)` when
-/// the file asks to exit the whole shell.
+/// Executes a `.read` file in the current session. `.quit` inside a file
+/// only stops that file.
 fn read_file(
     path: &str,
     pager: &mut Pager,
     settings: &mut Settings,
-) -> rusty_sqlite::Result<Option<DotResult>> {
+    depth: usize,
+) -> rusty_sqlite::Result<(DotResult, usize)> {
+    if depth > MAX_INPUT_DEPTH {
+        return Err(rusty_sqlite::Error::Message(format!(
+            "input nesting limit ({MAX_INPUT_DEPTH}) reached; check recursion"
+        )));
+    }
     if path.is_empty() {
         eprintln!("usage: .read FILE");
-        return Ok(None);
+        return Ok((DotResult::Continue, 1));
     }
     match File::open(path) {
         Ok(file) => {
             let mut reader = BufReader::new(file);
-            match run_input(&mut reader, pager, settings, false)? {
-                DotResult::Quit => Ok(Some(DotResult::Quit)),
-                DotResult::Continue | DotResult::Read(_) => Ok(None),
-            }
+            let (_result, errors) = run_input(&mut reader, pager, settings, false, depth)?;
+            Ok((DotResult::Continue, errors))
         }
         Err(err) => {
             eprintln!("Error: cannot open \"{path}\": {err}");
-            Ok(None)
+            Ok((DotResult::Continue, 1))
         }
     }
 }
@@ -361,7 +431,12 @@ fn repl(path: &str) -> rusty_sqlite::Result<()> {
 
     let mut pager = open_database(path)?;
     let mut settings = Settings::default();
-    run_input(&mut input, &mut pager, &mut settings, interactive)?;
+    let (_, errors) = run_input(&mut input, &mut pager, &mut settings, interactive, 0)?;
+    if errors > 0 && !interactive {
+        return Err(rusty_sqlite::Error::Message(format!(
+            "{errors} error(s) in input"
+        )));
+    }
     Ok(())
 }
 

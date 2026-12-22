@@ -88,6 +88,33 @@ fn cli_keeps_earlier_statements_when_a_later_one_fails() {
 }
 
 #[test]
+fn cli_handles_multiple_statements_and_semicolons_in_strings() {
+    let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-split-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("split.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, stdout, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(x TEXT);\n\
+         INSERT INTO t VALUES ('a;\n\
+         b');\n\
+         CREATE TABLE y(a); INSERT INTO y VALUES (1); SELECT a FROM y;\n",
+    );
+    assert!(success, "stderr: {stderr}");
+    assert_eq!(stdout.trim(), "1");
+
+    let check = Command::new("no rust/sqlite3")
+        .arg(&db)
+        .arg("SELECT quote(x) FROM t;")
+        .output()
+        .expect("failed to run the reference sqlite3");
+    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "'a;\nb'");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_runs_statements_from_stdin() {
     let dir = std::env::temp_dir().join(format!("rusty-sqlite-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
