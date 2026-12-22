@@ -318,6 +318,8 @@ const QUERIES: &[&str] = &[
     "PRAGMA table_info(nope)",
     "PRAGMA index_list(wr)",
     "PRAGMA table_info(wr)",
+    "PRAGMA index_info(sqlite_autoindex_wr_1)",
+    "PRAGMA index_xinfo(sqlite_autoindex_wr_1)",
     "PRAGMA index_list(t)",
     "PRAGMA integrity_check",
     "PRAGMA quick_check",

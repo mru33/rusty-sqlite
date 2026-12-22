@@ -503,20 +503,61 @@ fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
     let index_name = argument.text();
 
     let entries = schema::load(pager)?;
-    let Some(entry) = entries
+    let entry = entries
         .iter()
-        .find(|entry| entry.kind == "index" && entry.name.eq_ignore_ascii_case(&index_name))
-    else {
-        return Ok(result(columns, Vec::new()));
+        .find(|entry| entry.kind == "index" && entry.name.eq_ignore_ascii_case(&index_name));
+
+    // A WITHOUT ROWID primary key is a real index without a schema row.
+    let mut phantom: Option<(&schema::SchemaEntry, usize)> = None;
+    if entry.is_none() {
+        'search: for table in entries.iter().filter(|entry| entry.kind == "table") {
+            let Some(sql) = table.sql.as_deref() else {
+                continue;
+            };
+            let Ok(table_def) = parser::parse_table_def(sql) else {
+                continue;
+            };
+            for number in 1..=table_def.auto_indexes.len() {
+                if index_name
+                    .eq_ignore_ascii_case(&format!("sqlite_autoindex_{}_{}", table.name, number))
+                {
+                    phantom = Some((table, number));
+                    break 'search;
+                }
+            }
+        }
+    }
+    let table_name = match (entry, &phantom) {
+        (Some(entry), _) => entry.table_name.clone(),
+        (None, Some((table, _))) => table.name.clone(),
+        (None, None) => return Ok(result(columns, Vec::new())),
     };
     let def = entries
         .iter()
-        .find(|table| table.kind == "table" && table.name.eq_ignore_ascii_case(&entry.table_name))
+        .find(|table| table.kind == "table" && table.name.eq_ignore_ascii_case(&table_name))
         .and_then(|table| table.sql.as_deref())
         .map(parser::parse_table_def)
         .transpose()?;
 
-    let keys: Vec<IndexKey> = if let Some(sql) = entry.sql.as_deref() {
+    let keys: Vec<IndexKey> = if let Some((_, number)) = &phantom {
+        def.as_ref()
+            .and_then(|def| def.auto_indexes.get(number - 1))
+            .map(|auto| {
+                auto.columns
+                    .iter()
+                    .map(|indexed| IndexKey {
+                        column: Some(indexed.column),
+                        collation: indexed
+                            .collation
+                            .as_deref()
+                            .and_then(Collation::from_name)
+                            .unwrap_or_default(),
+                        descending: indexed.descending,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else if let Some(sql) = entry.and_then(|entry| entry.sql.as_deref()) {
         match parser::parse_index_def(sql) {
             Ok(create) => create
                 .columns
@@ -549,8 +590,7 @@ fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
             Err(_) => Vec::new(),
         }
     } else if let Some(def) = &def {
-        let suffix: usize = entry
-            .name
+        let suffix: usize = index_name
             .rsplit('_')
             .next()
             .and_then(|number| number.parse().ok())
@@ -622,6 +662,32 @@ fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
                     ),
                     Value::Integer(0),
                 ]);
+            }
+            // The primary key index also stores the remaining columns.
+            if phantom.is_some() {
+                for (index, column) in def.columns.iter().enumerate() {
+                    if keys.iter().any(|key| key.column == Some(index)) {
+                        continue;
+                    }
+                    let seqno = rows.len() as i64;
+                    rows.push(vec![
+                        Value::Integer(seqno),
+                        Value::Integer(index as i64),
+                        Value::Text(column.name.clone()),
+                        Value::Integer(0),
+                        Value::Text(
+                            collation_name(
+                                column
+                                    .collation
+                                    .as_deref()
+                                    .and_then(Collation::from_name)
+                                    .unwrap_or_default(),
+                            )
+                            .to_owned(),
+                        ),
+                        Value::Integer(0),
+                    ]);
+                }
             }
         } else {
             // The rowid column SQLite appends to index keys.
