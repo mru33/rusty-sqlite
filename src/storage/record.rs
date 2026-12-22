@@ -673,12 +673,20 @@ fn serial_size(serial_type: u64) -> usize {
 
 fn decode(serial_type: u64, body: &[u8]) -> Result<Value> {
     Ok(match serial_type {
-        0 => Value::Null,
+        0 | 10 | 11 => Value::Null,
         1..=6 => Value::Integer(read_signed_be(body)),
-        7 => Value::Real(f64::from_be_bytes(
-            body.try_into()
-                .map_err(|_| Error::InvalidDatabase("bad real value"))?,
-        )),
+        7 => {
+            let real = f64::from_be_bytes(
+                body.try_into()
+                    .map_err(|_| Error::InvalidDatabase("bad real value"))?,
+            );
+            // SQLite reads a stored NaN as NULL.
+            if real.is_nan() {
+                Value::Null
+            } else {
+                Value::Real(real)
+            }
+        }
         8 => Value::Integer(0),
         9 => Value::Integer(1),
         10 | 11 => return Err(Error::InvalidDatabase("reserved serial type")),
@@ -818,6 +826,19 @@ mod tests {
         let mut out = [Value::Null];
         decode_projected(&payload, &targets, &mut out).unwrap();
         assert_eq!(out[0], Value::Integer(42));
+    }
+
+    #[test]
+    fn reserved_serial_types_and_nan_decode_as_null() {
+        // Header of two fields with serial types 10 and 11: both are NULL.
+        assert_eq!(
+            parse(&[0x03, 0x0a, 0x0b]).unwrap(),
+            vec![Value::Null, Value::Null]
+        );
+        // A stored quiet NaN is read as NULL, like SQLite.
+        let mut payload = vec![0x02, 0x07];
+        payload.extend_from_slice(&f64::NAN.to_be_bytes());
+        assert_eq!(parse(&payload).unwrap(), vec![Value::Null]);
     }
 
     #[test]
