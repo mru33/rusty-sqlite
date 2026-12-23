@@ -10,7 +10,7 @@
 //! implemented so the callback side of the ABI is ready for that hook.
 
 use core::ffi::{c_char, c_int, c_void};
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 
 use crate::{
     SQLITE_MISUSE, SQLITE_OK,
@@ -163,6 +163,104 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
         },
     );
     SQLITE_OK
+}
+
+/// Reads a NUL-terminated UTF-16 function or collation name.
+///
+/// # Safety
+///
+/// `name` must be NULL or a NUL-terminated UTF-16 string in native byte order.
+unsafe fn utf16_name(name: *const c_void) -> Option<CString> {
+    if name.is_null() {
+        return None;
+    }
+    let mut units = Vec::new();
+    let mut index = 0usize;
+    // SAFETY: name is a NUL-terminated UTF-16 string per the caller contract.
+    loop {
+        let unit = unsafe { name.cast::<u16>().add(index).read() };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+        index += 1;
+    }
+    CString::new(String::from_utf16(&units).ok()?).ok()
+}
+
+/// Registers a function using a UTF-16 name (`sqlite3_create_function16`).
+///
+/// The name is converted to UTF-8; everything else matches
+/// [`sqlite3_create_function_v2`].
+///
+/// # Safety
+///
+/// `db` must be NULL or live, `name` must be NULL or a NUL-terminated UTF-16
+/// string, and the callback/app-data contract of `sqlite3_create_function_v2`
+/// applies.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_create_function16(
+    db: *mut sqlite3,
+    name: *const c_void,
+    n_arg: c_int,
+    text_rep: c_int,
+    app_data: *mut c_void,
+    x_func: XFunc,
+    x_step: XStep,
+    x_final: XFinal,
+) -> c_int {
+    // SAFETY: name is NULL or a UTF-16 string per the caller contract.
+    let Some(name) = (unsafe { utf16_name(name) }) else {
+        if !db.is_null() {
+            // SAFETY: db is live per the caller contract.
+            unsafe { (*db).set_error(SQLITE_MISUSE, "function name is NULL") };
+        }
+        return SQLITE_MISUSE;
+    };
+    // SAFETY: forwarded contract; name is now a valid C string.
+    unsafe {
+        sqlite3_create_function_v2(
+            db,
+            name.as_ptr(),
+            n_arg,
+            text_rep,
+            app_data,
+            x_func,
+            x_step,
+            x_final,
+            None,
+        )
+    }
+}
+
+/// Registers a collation using a UTF-16 name (`sqlite3_create_collation16`).
+///
+/// The name is converted to UTF-8; everything else matches
+/// [`sqlite3_create_collation_v2`].
+///
+/// # Safety
+///
+/// `db` must be NULL or live, `name` must be NULL or a NUL-terminated UTF-16
+/// string, and `app_data` must be usable by `x_compare` until the collation is
+/// replaced.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_create_collation16(
+    db: *mut sqlite3,
+    name: *const c_void,
+    text_rep: c_int,
+    app_data: *mut c_void,
+    x_compare: XCompare,
+) -> c_int {
+    // SAFETY: name is NULL or a UTF-16 string per the caller contract.
+    let Some(name) = (unsafe { utf16_name(name) }) else {
+        if !db.is_null() {
+            // SAFETY: db is live per the caller contract.
+            unsafe { (*db).set_error(SQLITE_MISUSE, "collation name is NULL") };
+        }
+        return SQLITE_MISUSE;
+    };
+    // SAFETY: forwarded contract; name is now a valid C string.
+    unsafe { sqlite3_create_collation_v2(db, name.as_ptr(), text_rep, app_data, x_compare, None) }
 }
 
 /// Registers a collation, or removes one when `x_compare` is NULL

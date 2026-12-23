@@ -6,12 +6,12 @@
 //! mutex entry points are the no-ops SQLite provides in that mode. Callers
 //! that need serialized access must synchronize themselves.
 //!
-//! `sqlite3_config` is variadic in SQLite. This implementation only takes the
-//! option id (extra C arguments are ignored by the callee) and supports the
-//! three thread-mode options; options that need arguments return
-//! `SQLITE_ERROR`.
+//! `sqlite3_config` is variadic in SQLite. This implementation takes the
+//! option id plus the two pointer-sized arguments the supported options use,
+//! and supports the three thread-mode options and `SQLITE_CONFIG_LOG`;
+//! options that need other arguments return `SQLITE_ERROR`.
 
-use core::ffi::c_int;
+use core::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 /// An opaque mutex handle (`sqlite3_mutex`).
@@ -38,6 +38,8 @@ pub const SQLITE_CONFIG_SINGLETHREAD: c_int = 1;
 pub const SQLITE_CONFIG_MULTITHREAD: c_int = 2;
 /// Configuration option: serialized mode.
 pub const SQLITE_CONFIG_SERIALIZED: c_int = 3;
+/// Configuration option: global error-log callback.
+pub const SQLITE_CONFIG_LOG: c_int = 16;
 
 /// Whether SQLite was compiled thread-safe (`sqlite3_threadsafe`).
 ///
@@ -49,21 +51,38 @@ pub extern "C" fn sqlite3_threadsafe() -> c_int {
 
 /// Configures the library (`sqlite3_config`).
 ///
-/// Accepts the thread-mode options and records them. Because the real
-/// function is variadic, this fixed-arity definition reads only the option id;
-/// options that require further arguments return `SQLITE_ERROR`.
+/// Accepts the thread-mode options (recording them) and
+/// `SQLITE_CONFIG_LOG` (with the callback in `arg1` and its argument in
+/// `arg2`). Because the real function is variadic, this fixed-arity
+/// definition reads the option id and two pointer-sized arguments; options
+/// that need other arguments return `SQLITE_ERROR`.
 ///
 /// # Safety
 ///
-/// The real function is variadic. Extra arguments passed for an option this
-/// implementation does not read are ignored, but the caller must still pass
-/// arguments that are valid for that option.
+/// The real function is variadic. For `SQLITE_CONFIG_LOG`, `arg1` must be
+/// NULL or a valid `void(*)(void*,int,const char*)` function pointer and
+/// `arg2` must remain valid while the callback is installed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_config(op: c_int) -> c_int {
+pub unsafe extern "C" fn sqlite3_config(op: c_int, arg1: *mut c_void, arg2: *mut c_void) -> c_int {
     let mode = match op {
         SQLITE_CONFIG_SINGLETHREAD => 0,
         SQLITE_CONFIG_MULTITHREAD => 1,
         SQLITE_CONFIG_SERIALIZED => 2,
+        SQLITE_CONFIG_LOG => {
+            let callback = if arg1.is_null() {
+                None
+            } else {
+                // SAFETY: arg1 is a valid log callback per the caller contract.
+                Some(unsafe {
+                    core::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void, c_int, *const core::ffi::c_char),
+                    >(arg1)
+                })
+            };
+            crate::config::set_log(callback, arg2);
+            return crate::SQLITE_OK;
+        }
         _ => return crate::SQLITE_ERROR,
     };
     THREAD_MODE.store(mode, Ordering::Relaxed);

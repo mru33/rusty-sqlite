@@ -10,6 +10,7 @@ use std::{
     collections::HashMap,
     ffi::{CStr, CString},
     slice, str,
+    sync::OnceLock,
 };
 
 use rusty_sqlite::{
@@ -23,7 +24,7 @@ use rusty_sqlite::{
 };
 
 use crate::{
-    SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_TEXT,
+    SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_STMTSTATUS_RUNS, SQLITE_TEXT,
     config::{
         BusyWait, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_SQL_LENGTH, SQLITE_LIMIT_VARIABLE_NUMBER,
         limit, retry_busy,
@@ -85,6 +86,15 @@ pub struct sqlite3_stmt {
     /// Pointer bindings by 1-based parameter index with their destructors.
     /// The engine value model has no pointer type, so the SQL slot holds NULL.
     pointers: Vec<Option<(*mut c_void, sqlite3_destructor_type)>>,
+    /// Doubly linked list of the connection's live statements.
+    pub(crate) next: *mut sqlite3_stmt,
+    pub(crate) prev: *mut sqlite3_stmt,
+    /// Whether the statement only reads the database (`sqlite3_stmt_readonly`).
+    readonly: bool,
+    /// Number of times the statement has been stepped (`sqlite3_stmt_status`).
+    runs: u64,
+    /// Cached normalized SQL (`sqlite3_normalized_sql`).
+    normalized: Option<CString>,
 }
 
 impl Drop for sqlite3_stmt {
@@ -150,6 +160,11 @@ impl sqlite3_stmt {
             value_cache: Vec::new(),
             column_names16: Vec::new(),
             pointers: vec![None; param_count.max(0) as usize],
+            next: std::ptr::null_mut(),
+            prev: std::ptr::null_mut(),
+            readonly: true,
+            runs: 0,
+            normalized: None,
         }
     }
 
@@ -366,6 +381,25 @@ fn dml_info(statement: &Statement) -> Option<(&str, DmlKind)> {
     }
 }
 
+/// Whether a statement makes no direct changes to the database file
+/// (`sqlite3_stmt_readonly`).
+fn statement_readonly(statement: &Statement) -> bool {
+    match statement {
+        Statement::Select(_)
+        | Statement::Compound(_)
+        | Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::Release(_)
+        | Statement::RollbackTo(_)
+        | Statement::Attach(_)
+        | Statement::Detach(_) => true,
+        Statement::Pragma(pragma) => pragma.value.is_none(),
+        _ => false,
+    }
+}
+
 /// Whether a parsed statement has an explicit `RETURNING` list.
 fn has_returning(statement: &Statement) -> bool {
     match statement {
@@ -570,9 +604,177 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
     statement.track_rows = track_rows;
     statement.dml = dml;
     statement.changes_hint = changes_hint;
-    // SAFETY: pp_stmt is non-null and writable per the caller contract.
-    unsafe { *pp_stmt = Box::into_raw(statement) };
+    statement.readonly = statement_readonly(&parsed);
+    let raw = Box::into_raw(statement);
+    // Link the statement into the connection's registry so sqlite3_close can
+    // refuse to free a connection with live statements and sqlite3_next_stmt
+    // can walk them.
+    // SAFETY: raw is a fresh heap allocation, db_ref is live, and pp_stmt is
+    // writable per the caller contract.
+    unsafe {
+        (*raw).next = db_ref.stmts;
+        if !db_ref.stmts.is_null() {
+            (*db_ref.stmts).prev = raw;
+        }
+        db_ref.stmts = raw;
+        *pp_stmt = raw;
+    }
     SQLITE_OK
+}
+
+/// Prepares a statement (`sqlite3_prepare`), an alias of
+/// [`sqlite3_prepare_v2`].
+///
+/// # Safety
+///
+/// See [`sqlite3_prepare_v2`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare(
+    db: *mut sqlite3,
+    z_sql: *const c_char,
+    n_byte: c_int,
+    pp_stmt: *mut *mut sqlite3_stmt,
+    pz_tail: *mut *const c_char,
+) -> c_int {
+    // SAFETY: forwarded contract from the caller.
+    unsafe { sqlite3_prepare_v2(db, z_sql, n_byte, pp_stmt, pz_tail) }
+}
+
+/// Prepares a statement with flags (`sqlite3_prepare_v3`).
+///
+/// The flags select statement caching and size hints, which are accepted and
+/// ignored; behaviour equals [`sqlite3_prepare_v2`].
+///
+/// # Safety
+///
+/// See [`sqlite3_prepare_v2`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare_v3(
+    db: *mut sqlite3,
+    z_sql: *const c_char,
+    n_byte: c_int,
+    _flags: u32,
+    pp_stmt: *mut *mut sqlite3_stmt,
+    pz_tail: *mut *const c_char,
+) -> c_int {
+    // SAFETY: forwarded contract from the caller.
+    unsafe { sqlite3_prepare_v2(db, z_sql, n_byte, pp_stmt, pz_tail) }
+}
+
+/// Shared body of the `sqlite3_prepare16*` family.
+///
+/// # Safety
+///
+/// `db` must be live, `z_sql` must point to `n_byte` readable bytes (or be
+/// NUL-terminated when negative), and the output pointers follow the
+/// [`sqlite3_prepare_v2`] contract but for UTF-16.
+unsafe fn prepare16(
+    db: *mut sqlite3,
+    z_sql: *const c_void,
+    n_byte: c_int,
+    pp_stmt: *mut *mut sqlite3_stmt,
+    pz_tail: *mut *const c_void,
+) -> c_int {
+    if z_sql.is_null() {
+        // SAFETY: prepare_v2 reports MISUSE for a NULL SQL pointer.
+        return unsafe {
+            sqlite3_prepare_v2(db, std::ptr::null(), 0, pp_stmt, std::ptr::null_mut())
+        };
+    }
+    let length = if n_byte < 0 {
+        let mut units = 0usize;
+        // SAFETY: z_sql is NUL-terminated UTF-16 per the caller contract.
+        while unsafe { z_sql.cast::<u16>().add(units).read() } != 0 {
+            units += 1;
+        }
+        units * 2
+    } else {
+        n_byte as usize
+    };
+    if !length.is_multiple_of(2) {
+        return SQLITE_ERROR;
+    }
+    // SAFETY: z_sql has length readable bytes per the caller contract.
+    let bytes = unsafe { slice::from_raw_parts(z_sql.cast::<u8>(), length) };
+    let Some(text) = utf16_to_utf8(bytes, crate::value::native_big_endian()) else {
+        return SQLITE_ERROR;
+    };
+    let Ok(c_text) = CString::new(text) else {
+        return SQLITE_ERROR;
+    };
+    let mut tail: *const c_char = std::ptr::null();
+    // SAFETY: c_text is a valid NUL-terminated SQL string and db is live.
+    let code = unsafe { sqlite3_prepare_v2(db, c_text.as_ptr(), -1, pp_stmt, &mut tail) };
+    if !pz_tail.is_null() {
+        let offset = if tail.is_null() {
+            0
+        } else {
+            // SAFETY: tail points into c_text's buffer.
+            unsafe { tail.offset_from(c_text.as_ptr()) }.max(0) as usize
+        };
+        let units = std::str::from_utf8(&c_text.as_bytes()[..offset])
+            .map_or(0, |prefix| prefix.encode_utf16().count());
+        // SAFETY: the UTF-16 input has at least `units` code units before the
+        // tail position; z_sql is readable for `length` bytes.
+        unsafe { *pz_tail = z_sql.cast::<u8>().add(units * 2).cast() };
+    }
+    code
+}
+
+/// Prepares a statement from UTF-16 SQL (`sqlite3_prepare16`).
+///
+/// # Safety
+///
+/// See the `sqlite3_prepare16_v2` contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare16(
+    db: *mut sqlite3,
+    z_sql: *const c_void,
+    n_byte: c_int,
+    pp_stmt: *mut *mut sqlite3_stmt,
+    pz_tail: *mut *const c_void,
+) -> c_int {
+    // SAFETY: forwarded contract from the caller.
+    unsafe { prepare16(db, z_sql, n_byte, pp_stmt, pz_tail) }
+}
+
+/// Prepares a statement from UTF-16 SQL (`sqlite3_prepare16_v2`).
+///
+/// # Safety
+///
+/// `db` must be live, `z_sql` must point to `n_byte` readable bytes (or be
+/// NUL-terminated when negative), `pp_stmt` must be NULL or writable, and
+/// `pz_tail` must be NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare16_v2(
+    db: *mut sqlite3,
+    z_sql: *const c_void,
+    n_byte: c_int,
+    pp_stmt: *mut *mut sqlite3_stmt,
+    pz_tail: *mut *const c_void,
+) -> c_int {
+    // SAFETY: forwarded contract from the caller.
+    unsafe { prepare16(db, z_sql, n_byte, pp_stmt, pz_tail) }
+}
+
+/// Prepares a statement from UTF-16 SQL with flags (`sqlite3_prepare16_v3`).
+///
+/// Flags are accepted and ignored.
+///
+/// # Safety
+///
+/// See [`sqlite3_prepare16_v2`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare16_v3(
+    db: *mut sqlite3,
+    z_sql: *const c_void,
+    n_byte: c_int,
+    _flags: u32,
+    pp_stmt: *mut *mut sqlite3_stmt,
+    pz_tail: *mut *const c_void,
+) -> c_int {
+    // SAFETY: forwarded contract from the caller.
+    unsafe { prepare16(db, z_sql, n_byte, pp_stmt, pz_tail) }
 }
 
 /// Executes a prepared statement (`sqlite3_step`).
@@ -609,6 +811,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
     if stmt.done {
         return SQLITE_DONE;
     }
+    stmt.runs = stmt.runs.saturating_add(1);
 
     if !stmt.executed {
         let params = stmt.build_params();
@@ -738,7 +941,28 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
     } else {
         SQLITE_OK
     };
+    let db = statement.db;
+    // Unlink from the connection's statement registry.
+    if !db.is_null() {
+        // SAFETY: the connection outlives its statements per the C contract.
+        let handle = unsafe { &mut *db };
+        if statement.prev.is_null() {
+            handle.stmts = statement.next;
+        } else {
+            // SAFETY: prev is a live statement of the same connection.
+            unsafe { (*statement.prev).next = statement.next };
+        }
+        if !statement.next.is_null() {
+            // SAFETY: next is a live statement of the same connection.
+            unsafe { (*statement.next).prev = statement.prev };
+        }
+    }
     drop(statement);
+    // A connection closed with sqlite3_close_v2 is freed when the last
+    // statement goes away.
+    // SAFETY: db is still live (zombie) or was a normal connection that the
+    // caller has not freed while this statement existed.
+    unsafe { crate::db::finish_zombie(db) };
     code
 }
 
@@ -1089,6 +1313,80 @@ pub unsafe extern "C" fn sqlite3_column_table_name(
     index: c_int,
 ) -> *const c_char {
     let _ = (stmt, index);
+    std::ptr::null()
+}
+
+/// Cached UTF-16 form of the main database name.
+static MAIN_NAME16: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// UTF-16 name of the database result column `index` came from
+/// (`sqlite3_column_database_name16`).
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_database_name16(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+) -> *const c_void {
+    // SAFETY: forwarded contract; the UTF-8 variant checks the handle.
+    if unsafe { sqlite3_column_database_name(stmt, index) }.is_null() {
+        return std::ptr::null();
+    }
+    MAIN_NAME16
+        .get_or_init(|| utf16_native_nul("main"))
+        .as_ptr()
+        .cast()
+}
+
+/// Declared type of result column `index` as UTF-16
+/// (`sqlite3_column_decltype16`).
+///
+/// The engine does not track declared types, so this returns NULL.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_decltype16(
+    _stmt: *mut sqlite3_stmt,
+    _index: c_int,
+) -> *const c_void {
+    std::ptr::null()
+}
+
+/// Table name of result column `index` as UTF-16
+/// (`sqlite3_column_table_name16`).
+///
+/// The engine does not track result-column origin metadata, so this returns
+/// NULL.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_table_name16(
+    _stmt: *mut sqlite3_stmt,
+    _index: c_int,
+) -> *const c_void {
+    std::ptr::null()
+}
+
+/// Origin column name of result column `index` as UTF-16
+/// (`sqlite3_column_origin_name16`).
+///
+/// The engine does not track result-column origin metadata, so this returns
+/// NULL.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_origin_name16(
+    _stmt: *mut sqlite3_stmt,
+    _index: c_int,
+) -> *const c_void {
     std::ptr::null()
 }
 
@@ -1547,7 +1845,14 @@ pub unsafe extern "C" fn sqlite3_bind_zeroblob(
     let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
         return SQLITE_MISUSE;
     };
-    bind_value(stmt, index, Value::Blob(vec![0; n.max(0) as usize]))
+    let length = n.max(0) as usize;
+    if let Some(max) = limit(unsafe { &*stmt.db }, SQLITE_LIMIT_LENGTH)
+        && max >= 0
+        && length > max as usize
+    {
+        return set_error(stmt, SQLITE_TOOBIG, "string or blob too big");
+    }
+    bind_value(stmt, index, Value::Blob(vec![0; length]))
 }
 
 /// Binds a zero-filled blob with a 64-bit length
@@ -1566,15 +1871,23 @@ pub unsafe extern "C" fn sqlite3_bind_zeroblob64(
     let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
         return SQLITE_MISUSE;
     };
-    let Ok(n) = c_int::try_from(n) else {
+    let Ok(length) = usize::try_from(n) else {
         return crate::SQLITE_TOOBIG;
     };
-    bind_value(stmt, index, Value::Blob(vec![0; n.max(0) as usize]))
+    if let Some(max) = limit(unsafe { &*stmt.db }, SQLITE_LIMIT_LENGTH)
+        && max >= 0
+        && length > max as usize
+    {
+        return set_error(stmt, SQLITE_TOOBIG, "string or blob too big");
+    }
+    bind_value(stmt, index, Value::Blob(vec![0; length]))
 }
 
-/// Binds UTF-8 text with a 64-bit length (`sqlite3_bind_text64`).
+/// Binds text with a 64-bit length and an explicit encoding
+/// (`sqlite3_bind_text64`).
 ///
-/// Only `SQLITE_UTF8` is supported; other encodings return `SQLITE_ERROR`.
+/// UTF-8 is bound directly; UTF-16 (little endian, big endian or native) is
+/// converted to UTF-8 first, as the engine stores text as UTF-8.
 ///
 /// # Safety
 ///
@@ -1588,18 +1901,35 @@ pub unsafe extern "C" fn sqlite3_bind_text64(
     destructor: sqlite3_destructor_type,
     encoding: u8,
 ) -> c_int {
-    if encoding != crate::SQLITE_UTF8 as u8 {
-        // SAFETY: stmt is NULL or valid.
-        let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
-            return SQLITE_MISUSE;
+    if encoding == crate::SQLITE_UTF8 as u8 {
+        let Ok(n) = c_int::try_from(n) else {
+            return crate::SQLITE_TOOBIG;
         };
-        return set_error(stmt, SQLITE_ERROR, "only UTF-8 text is supported");
+        // SAFETY: forwarded contract from the caller.
+        return unsafe { sqlite3_bind_text(stmt, index, text, n, destructor) };
     }
-    let Ok(n) = c_int::try_from(n) else {
+    // SAFETY: stmt is NULL or valid.
+    let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
+        return SQLITE_MISUSE;
+    };
+    if text.is_null() {
+        return bind_value(stmt, index, Value::Null);
+    }
+    let Ok(n) = usize::try_from(n) else {
         return crate::SQLITE_TOOBIG;
     };
-    // SAFETY: forwarded contract from the caller.
-    unsafe { sqlite3_bind_text(stmt, index, text, n, destructor) }
+    let big_endian = match encoding as c_int {
+        crate::SQLITE_UTF16LE => false,
+        crate::SQLITE_UTF16BE => true,
+        crate::SQLITE_UTF16 => cfg!(target_endian = "big"),
+        _ => return set_error(stmt, SQLITE_ERROR, "unsupported text encoding"),
+    };
+    // SAFETY: text points to n readable bytes per the caller contract.
+    let bytes = unsafe { slice::from_raw_parts(text.cast::<u8>(), n) };
+    match utf16_to_utf8(bytes, big_endian) {
+        Some(text) => bind_value(stmt, index, Value::Text(text)),
+        None => set_error(stmt, SQLITE_ERROR, "bound text is not valid UTF-16"),
+    }
 }
 
 /// Binds a blob with a 64-bit length (`sqlite3_bind_blob64`).
@@ -1716,4 +2046,373 @@ pub unsafe extern "C" fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_in
         }
         None => SQLITE_MISUSE,
     }
+}
+
+/// Builds the normalized form of a SQL statement.
+///
+/// Comments and redundant whitespace are removed, a single space is kept
+/// where two tokens would otherwise merge, and every literal or parameter is
+/// replaced by `?`. Token spelling is otherwise preserved, matching the
+/// documented minimum of `sqlite3_normalized_sql` (the exact normalization is
+/// unspecified by SQLite).
+fn normalize_sql(sql: &str) -> String {
+    let Ok(tokens) = lexer::tokenize(sql) else {
+        return sql.to_owned();
+    };
+    let mut out = String::new();
+    for token in tokens {
+        let text = match &token.kind {
+            TokenKind::Eof => break,
+            TokenKind::String(_)
+            | TokenKind::Blob(_)
+            | TokenKind::Integer(_)
+            | TokenKind::Real(_)
+            | TokenKind::Parameter(_) => "?".to_owned(),
+            _ => sql
+                .get(token.start..token.end)
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        let needs_space = out
+            .chars()
+            .next_back()
+            .zip(text.chars().next())
+            .is_some_and(|(left, right)| {
+                (left.is_alphanumeric() || left == '_') && (right.is_alphanumeric() || right == '_')
+            });
+        if needs_space {
+            out.push(' ');
+        }
+        out.push_str(&text);
+    }
+    out
+}
+
+/// Normalized SQL text for a statement (`sqlite3_normalized_sql`).
+///
+/// The returned pointer is managed by the statement and stays valid until it
+/// is finalized. Returns NULL for a NULL statement.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_normalized_sql(stmt: *mut sqlite3_stmt) -> *const c_char {
+    if stmt.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: stmt is live per the caller contract.
+    let stmt = unsafe { &mut *stmt };
+    if stmt.normalized.is_none() {
+        stmt.normalized = Some(CString::new(normalize_sql(&stmt.sql)).unwrap_or_default());
+    }
+    stmt.normalized
+        .as_ref()
+        .map_or(std::ptr::null(), |sql| sql.as_ptr())
+}
+
+/// The connection that prepared a statement (`sqlite3_db_handle`).
+///
+/// Returns NULL for a NULL statement.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_handle(stmt: *mut sqlite3_stmt) -> *mut sqlite3 {
+    if stmt.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: stmt is live per the caller contract.
+    unsafe { (*stmt).db }
+}
+
+/// Whether a statement has been stepped and has not finished or been reset
+/// (`sqlite3_stmt_busy`).
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_busy(stmt: *mut sqlite3_stmt) -> c_int {
+    if stmt.is_null() {
+        return 0;
+    }
+    // SAFETY: stmt is live per the caller contract.
+    let stmt = unsafe { &*stmt };
+    c_int::from(stmt.executed && !stmt.done && !stmt.failed)
+}
+
+/// Whether a statement only reads the database (`sqlite3_stmt_readonly`).
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_readonly(stmt: *mut sqlite3_stmt) -> c_int {
+    if stmt.is_null() {
+        return 1;
+    }
+    // SAFETY: stmt is live per the caller contract.
+    c_int::from(unsafe { &*stmt }.readonly)
+}
+
+/// Whether a statement is running in EXPLAIN mode (`sqlite3_stmt_isexplain`).
+///
+/// Always 0: the engine has no EXPLAIN execution mode.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_isexplain(_stmt: *mut sqlite3_stmt) -> c_int {
+    0
+}
+
+/// Switches a statement into or out of EXPLAIN mode (`sqlite3_stmt_explain`).
+///
+/// Mode 0 (normal) always succeeds. Modes 1 and 2 need EXPLAIN output from
+/// the engine, which it does not provide, so they return `SQLITE_ERROR`.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_explain(stmt: *mut sqlite3_stmt, mode: c_int) -> c_int {
+    if stmt.is_null() {
+        return SQLITE_MISUSE;
+    }
+    if mode == 0 {
+        return SQLITE_OK;
+    }
+    set_error(
+        // SAFETY: stmt is live per the caller contract.
+        unsafe { &mut *stmt },
+        SQLITE_ERROR,
+        "EXPLAIN execution is not supported",
+    )
+}
+
+/// Per-statement counters (`sqlite3_stmt_status`).
+///
+/// Only `SQLITE_STMTSTATUS_RUNS` is tracked (the number of steps); the other
+/// counters return 0. `reset` clears the counter after reading it.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_status(
+    stmt: *mut sqlite3_stmt,
+    op: c_int,
+    reset: c_int,
+) -> c_int {
+    if stmt.is_null() {
+        return 0;
+    }
+    // SAFETY: stmt is live per the caller contract.
+    let stmt = unsafe { &mut *stmt };
+    if op != SQLITE_STMTSTATUS_RUNS {
+        return 0;
+    }
+    let value = c_int::try_from(stmt.runs).unwrap_or(c_int::MAX);
+    if reset != 0 {
+        stmt.runs = 0;
+    }
+    value
+}
+
+/// Metadata about a table column (`sqlite3_table_column_metadata`).
+///
+/// The declared type and collation sequence strings are cached on the
+/// connection and stay valid until it closes. A NULL `column` returns
+/// `SQLITE_OK` when the table exists. A missing table or column returns
+/// `SQLITE_ERROR` and sets the connection error.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `db_name`, `table` and `column`
+/// must be NULL or valid NUL-terminated strings; every output pointer must be
+/// NULL or writable for its type.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_table_column_metadata(
+    db: *mut sqlite3,
+    db_name: *const c_char,
+    table: *const c_char,
+    column: *const c_char,
+    data_type: *mut *const c_char,
+    collation: *mut *const c_char,
+    not_null: *mut c_int,
+    primary_key: *mut c_int,
+    autoincrement: *mut c_int,
+) -> c_int {
+    // SAFETY: every output pointer is NULL or writable per the contract.
+    unsafe {
+        if !data_type.is_null() {
+            *data_type = std::ptr::null();
+        }
+        if !collation.is_null() {
+            *collation = std::ptr::null();
+        }
+        if !not_null.is_null() {
+            *not_null = 0;
+        }
+        if !primary_key.is_null() {
+            *primary_key = 0;
+        }
+        if !autoincrement.is_null() {
+            *autoincrement = 0;
+        }
+    }
+    if db.is_null() || table.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is live per the caller contract.
+    let db = unsafe { &mut *db };
+    if !db_name.is_null()
+        && !unsafe { CStr::from_ptr(db_name) }
+            .to_bytes()
+            .eq_ignore_ascii_case(b"main")
+    {
+        db.set_error(SQLITE_ERROR, "no such table");
+        return SQLITE_ERROR;
+    }
+    // SAFETY: table is a valid C string per the caller contract.
+    let table_name = unsafe { CStr::from_ptr(table) }
+        .to_string_lossy()
+        .into_owned();
+    let column_name = if column.is_null() {
+        None
+    } else {
+        // SAFETY: column is a valid C string per the caller contract.
+        Some(
+            unsafe { CStr::from_ptr(column) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+
+    let schema_sql = {
+        let Some(pager) = db.pager.as_mut() else {
+            return SQLITE_MISUSE;
+        };
+        let mut params = Params::new();
+        params.push(Value::Text(table_name.clone()));
+        match executor::execute_with_params(
+            pager,
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            &params,
+        ) {
+            Ok(result) => result
+                .rows
+                .first()
+                .and_then(|row| row.first())
+                .map(Value::to_cli_string),
+            Err(err) => {
+                let code = code_for(&err);
+                db.set_error(code, message_for(&err));
+                return code;
+            }
+        }
+    };
+    let Some(schema_sql) = schema_sql else {
+        db.set_error(SQLITE_ERROR, format!("no such table: {table_name}"));
+        return SQLITE_ERROR;
+    };
+    let def = match parser::parse_statement(&schema_sql) {
+        Ok(Statement::CreateTable(create)) => create.def,
+        _ => {
+            db.set_error(SQLITE_ERROR, "could not read the table definition");
+            return SQLITE_ERROR;
+        }
+    };
+    let Some(column_name) = column_name else {
+        return SQLITE_OK;
+    };
+    let Some(index) = def
+        .columns
+        .iter()
+        .position(|definition| definition.name.eq_ignore_ascii_case(&column_name))
+    else {
+        db.set_error(SQLITE_ERROR, format!("no such column: {column_name}"));
+        return SQLITE_ERROR;
+    };
+    let definition = &def.columns[index];
+    let is_primary_key =
+        definition.rowid_alias || def.primary_key.iter().any(|key| key.column == index);
+    let key = (
+        table_name.to_ascii_lowercase(),
+        column_name.to_ascii_lowercase(),
+    );
+    let declared = definition.type_name.clone().map(cstring);
+    let collation_name = definition
+        .collation
+        .clone()
+        .unwrap_or_else(|| "BINARY".to_owned());
+    let entry = db
+        .metadata_cache
+        .entry(key)
+        .or_insert_with(|| (declared, cstring(collation_name)));
+    // SAFETY: every output pointer is NULL or writable per the contract.
+    unsafe {
+        if !data_type.is_null() {
+            *data_type = entry
+                .0
+                .as_ref()
+                .map_or(std::ptr::null(), |name| name.as_ptr());
+        }
+        if !collation.is_null() {
+            *collation = entry.1.as_ptr();
+        }
+        if !not_null.is_null() {
+            *not_null = c_int::from(
+                definition.rowid_alias
+                    || def.not_null.contains(&index)
+                    || (def.without_rowid && is_primary_key),
+            );
+        }
+        if !primary_key.is_null() {
+            *primary_key = c_int::from(is_primary_key);
+        }
+        if !autoincrement.is_null() {
+            *autoincrement = c_int::from(
+                def.autoincrement && definition.rowid_alias && def.primary_key.len() <= 1,
+            );
+        }
+    }
+    SQLITE_OK
+}
+
+/// Moves every parameter binding from one statement to another
+/// (`sqlite3_transfer_bindings`).
+///
+/// Both statements must have the same number of parameters, otherwise
+/// `SQLITE_ERROR` is returned and nothing changes.
+///
+/// # Safety
+///
+/// `from` and `to` must be NULL or live prepared statements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_transfer_bindings(
+    from: *mut sqlite3_stmt,
+    to: *mut sqlite3_stmt,
+) -> c_int {
+    if from.is_null() || to.is_null() || from == to {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: both handles are live and distinct per the caller contract.
+    let (from, to) = unsafe { (&mut *from, &mut *to) };
+    if from.param_count != to.param_count {
+        return SQLITE_ERROR;
+    }
+    for index in 1..=to.param_count {
+        to.clear_pointer(index);
+    }
+    for (index, slot) in from.slots.iter_mut().enumerate() {
+        to.slots[index] = slot.take();
+    }
+    for (index, pointer) in from.pointers.iter_mut().enumerate() {
+        to.pointers[index] = pointer.take();
+    }
+    SQLITE_OK
 }

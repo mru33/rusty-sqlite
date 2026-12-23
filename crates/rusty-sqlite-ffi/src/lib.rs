@@ -65,7 +65,9 @@ mod hooks;
 mod memory;
 mod serialize;
 mod stmt;
+mod str;
 mod thread;
+mod util;
 mod value;
 mod version;
 
@@ -78,7 +80,7 @@ pub use blob::{
     sqlite3_blob_reopen, sqlite3_blob_write,
 };
 pub use config::{
-    SQLITE_DBCONFIG_DEFENSIVE, SQLITE_DBCONFIG_DQS_DDL, SQLITE_DBCONFIG_DQS_DML,
+    LogCallback, SQLITE_DBCONFIG_DEFENSIVE, SQLITE_DBCONFIG_DQS_DDL, SQLITE_DBCONFIG_DQS_DML,
     SQLITE_DBCONFIG_ENABLE_COMMENTS, SQLITE_DBCONFIG_ENABLE_FKEY,
     SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,
     SQLITE_DBCONFIG_ENABLE_QPSG, SQLITE_DBCONFIG_ENABLE_TRIGGER,
@@ -90,16 +92,19 @@ pub use config::{
     SQLITE_LIMIT_EXPR_DEPTH, SQLITE_LIMIT_FUNCTION_ARG, SQLITE_LIMIT_LENGTH,
     SQLITE_LIMIT_LIKE_PATTERN_LENGTH, SQLITE_LIMIT_SQL_LENGTH, SQLITE_LIMIT_TRIGGER_DEPTH,
     SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_VDBE_OP, SQLITE_LIMIT_WORKER_THREADS,
-    sqlite3_busy_handler, sqlite3_db_config, sqlite3_db_filename, sqlite3_db_readonly,
-    sqlite3_error_offset, sqlite3_extended_result_codes, sqlite3_interrupt, sqlite3_limit,
-    sqlite3_system_errno,
+    SQLITE_TXN_NONE, SQLITE_TXN_READ, SQLITE_TXN_WRITE, sqlite3_busy_handler, sqlite3_db_config,
+    sqlite3_db_filename, sqlite3_db_readonly, sqlite3_error_offset, sqlite3_extended_result_codes,
+    sqlite3_get_autocommit, sqlite3_get_clientdata, sqlite3_interrupt, sqlite3_is_interrupted,
+    sqlite3_limit, sqlite3_log, sqlite3_set_clientdata, sqlite3_set_errmsg, sqlite3_system_errno,
+    sqlite3_txn_state,
 };
 pub use db::{
     sqlite3, sqlite3_busy_timeout, sqlite3_changes, sqlite3_changes64, sqlite3_close,
-    sqlite3_errcode, sqlite3_errmsg, sqlite3_errstr, sqlite3_extended_errcode,
-    sqlite3_last_insert_rowid, sqlite3_open, sqlite3_open_v2, sqlite3_set_last_insert_rowid,
-    sqlite3_total_changes, sqlite3_total_changes64,
+    sqlite3_close_v2, sqlite3_db_name, sqlite3_errcode, sqlite3_errmsg, sqlite3_errstr,
+    sqlite3_extended_errcode, sqlite3_last_insert_rowid, sqlite3_next_stmt, sqlite3_open,
+    sqlite3_open_v2, sqlite3_set_last_insert_rowid, sqlite3_total_changes, sqlite3_total_changes64,
 };
+pub use db::{sqlite3_errmsg16, sqlite3_open16};
 pub use error::{
     SQLITE_ABORT, SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_CONSTRAINT, SQLITE_CORRUPT, SQLITE_DONE,
     SQLITE_ERROR, SQLITE_FULL, SQLITE_INTERRUPT, SQLITE_IOERR, SQLITE_LOCKED, SQLITE_MISUSE,
@@ -111,6 +116,7 @@ pub use func::{
     XCompare, XDestroy, XFinal, XFunc, XStep, sqlite3_create_collation,
     sqlite3_create_collation_v2, sqlite3_create_function, sqlite3_create_function_v2,
 };
+pub use func::{sqlite3_create_collation16, sqlite3_create_function16};
 pub use hooks::{
     CommitCallback, PreupdateCallback, RollbackCallback, UpdateCallback, WalCallback,
     sqlite3_commit_hook, sqlite3_preupdate_hook, sqlite3_rollback_hook, sqlite3_update_hook,
@@ -118,8 +124,12 @@ pub use hooks::{
     sqlite3_wal_hook,
 };
 pub use memory::{
-    sqlite3_free, sqlite3_malloc, sqlite3_malloc64, sqlite3_msize, sqlite3_realloc,
-    sqlite3_realloc64,
+    SQLITE_STATUS_MALLOC_COUNT, SQLITE_STATUS_MALLOC_SIZE, SQLITE_STATUS_MEMORY_USED,
+    SQLITE_STATUS_PAGECACHE_OVERFLOW, SQLITE_STATUS_PAGECACHE_SIZE, SQLITE_STATUS_PAGECACHE_USED,
+    SQLITE_STATUS_PARSER_STACK, SQLITE_STATUS_SCRATCH_SIZE, sqlite3_free,
+    sqlite3_hard_heap_limit64, sqlite3_malloc, sqlite3_malloc64, sqlite3_memory_highwater,
+    sqlite3_memory_used, sqlite3_msize, sqlite3_realloc, sqlite3_realloc64, sqlite3_release_memory,
+    sqlite3_soft_heap_limit64, sqlite3_status, sqlite3_status64,
 };
 pub use serialize::{
     SQLITE_DESERIALIZE_FREEONCLOSE, SQLITE_DESERIALIZE_READONLY, SQLITE_DESERIALIZE_RESIZEABLE,
@@ -136,16 +146,26 @@ pub use stmt::{
     sqlite3_column_int, sqlite3_column_int64, sqlite3_column_name, sqlite3_column_name16,
     sqlite3_column_origin_name, sqlite3_column_table_name, sqlite3_column_text,
     sqlite3_column_text16, sqlite3_column_type, sqlite3_column_value, sqlite3_data_count,
-    sqlite3_expanded_sql, sqlite3_finalize, sqlite3_prepare_v2, sqlite3_reset, sqlite3_sql,
-    sqlite3_step, sqlite3_stmt,
+    sqlite3_db_handle, sqlite3_expanded_sql, sqlite3_finalize, sqlite3_normalized_sql,
+    sqlite3_prepare_v2, sqlite3_reset, sqlite3_sql, sqlite3_step, sqlite3_stmt, sqlite3_stmt_busy,
+    sqlite3_stmt_explain, sqlite3_stmt_isexplain, sqlite3_stmt_readonly, sqlite3_stmt_status,
+    sqlite3_table_column_metadata, sqlite3_transfer_bindings,
 };
+pub use stmt::{
+    sqlite3_column_database_name16, sqlite3_column_decltype16, sqlite3_column_origin_name16,
+    sqlite3_column_table_name16, sqlite3_prepare, sqlite3_prepare_v3, sqlite3_prepare16,
+    sqlite3_prepare16_v2, sqlite3_prepare16_v3,
+};
+pub use str::*;
 pub use thread::{
-    SQLITE_CONFIG_MULTITHREAD, SQLITE_CONFIG_SERIALIZED, SQLITE_CONFIG_SINGLETHREAD,
-    SQLITE_MUTEX_FAST, SQLITE_MUTEX_RECURSIVE, SQLITE_MUTEX_STATIC_MAIN, sqlite3_config,
-    sqlite3_db_mutex, sqlite3_initialize, sqlite3_mutex, sqlite3_mutex_alloc, sqlite3_mutex_enter,
-    sqlite3_mutex_free, sqlite3_mutex_held, sqlite3_mutex_leave, sqlite3_mutex_notheld,
-    sqlite3_mutex_try, sqlite3_os_end, sqlite3_os_init, sqlite3_shutdown, sqlite3_threadsafe,
+    SQLITE_CONFIG_LOG, SQLITE_CONFIG_MULTITHREAD, SQLITE_CONFIG_SERIALIZED,
+    SQLITE_CONFIG_SINGLETHREAD, SQLITE_MUTEX_FAST, SQLITE_MUTEX_RECURSIVE,
+    SQLITE_MUTEX_STATIC_MAIN, sqlite3_config, sqlite3_db_mutex, sqlite3_initialize, sqlite3_mutex,
+    sqlite3_mutex_alloc, sqlite3_mutex_enter, sqlite3_mutex_free, sqlite3_mutex_held,
+    sqlite3_mutex_leave, sqlite3_mutex_notheld, sqlite3_mutex_try, sqlite3_os_end, sqlite3_os_init,
+    sqlite3_shutdown, sqlite3_threadsafe,
 };
+pub use util::*;
 pub use value::*;
 pub use version::{
     sqlite3_compileoption_get, sqlite3_compileoption_used, sqlite3_libversion,
@@ -199,3 +219,22 @@ pub const SQLITE_OPEN_DELETEONCLOSE: core::ffi::c_int = 0x0000_0008;
 pub const SQLITE_OPEN_MEMORY: core::ffi::c_int = 0x0000_0080;
 /// `sqlite3_open_v2` flag: `file:` URI filenames (not supported yet).
 pub const SQLITE_OPEN_URI: core::ffi::c_int = 0x0000_0040;
+
+/// `sqlite3_stmt_status` counter: full table scans.
+pub const SQLITE_STMTSTATUS_FULLSCAN_STEP: core::ffi::c_int = 1;
+/// `sqlite3_stmt_status` counter: sorts.
+pub const SQLITE_STMTSTATUS_SORT: core::ffi::c_int = 2;
+/// `sqlite3_stmt_status` counter: automatic index inserts.
+pub const SQLITE_STMTSTATUS_AUTOINDEX: core::ffi::c_int = 3;
+/// `sqlite3_stmt_status` counter: virtual machine steps.
+pub const SQLITE_STMTSTATUS_VM_STEP: core::ffi::c_int = 4;
+/// `sqlite3_stmt_status` counter: statement reprepares.
+pub const SQLITE_STMTSTATUS_REPREPARE: core::ffi::c_int = 5;
+/// `sqlite3_stmt_status` counter: times the statement was stepped.
+pub const SQLITE_STMTSTATUS_RUNS: core::ffi::c_int = 6;
+/// `sqlite3_stmt_status` counter: rows rejected by a Bloom filter.
+pub const SQLITE_STMTSTATUS_FILTER_MISS: core::ffi::c_int = 7;
+/// `sqlite3_stmt_status` counter: rows accepted by a Bloom filter.
+pub const SQLITE_STMTSTATUS_FILTER_HIT: core::ffi::c_int = 8;
+/// `sqlite3_stmt_status` counter: memory currently used.
+pub const SQLITE_STMTSTATUS_MEMUSED: core::ffi::c_int = 9;

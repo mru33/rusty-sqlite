@@ -7,8 +7,13 @@
 //! in the statement layer; the rest are recorded and documented as advisory.
 
 use core::ffi::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use crate::{SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK, db::sqlite3, error::cstring};
+use crate::{
+    SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK,
+    db::sqlite3,
+    error::{cstring, errstr_bytes},
+};
 
 /// Number of `sqlite3_limit` categories (`SQLITE_LIMIT_WORKER_THREADS + 1`).
 pub const LIMIT_COUNT: usize = 12;
@@ -408,4 +413,233 @@ pub unsafe extern "C" fn sqlite3_system_errno(db: *mut sqlite3) -> c_int {
 pub unsafe extern "C" fn sqlite3_error_offset(db: *mut sqlite3) -> c_int {
     let _ = db;
     -1
+}
+
+/// `sqlite3_txn_state` value: no transaction is open.
+pub const SQLITE_TXN_NONE: c_int = 0;
+/// `sqlite3_txn_state` value: a read transaction is open.
+pub const SQLITE_TXN_READ: c_int = 1;
+/// `sqlite3_txn_state` value: a write transaction is open.
+pub const SQLITE_TXN_WRITE: c_int = 2;
+
+/// Whether the connection is in autocommit mode (`sqlite3_get_autocommit`).
+///
+/// Returns 1 outside a transaction and 0 while one is open.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return 1;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &*db };
+    db.pager
+        .as_ref()
+        .map_or(1, |pager| c_int::from(!pager.in_transaction()))
+}
+
+/// Transaction state of a schema (`sqlite3_txn_state`).
+///
+/// The pager tracks only whether a transaction is open, not whether it has
+/// written, so an open transaction reports `SQLITE_TXN_READ`. A schema other
+/// than `main` reports -1.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `schema` must be NULL or a valid
+/// NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_txn_state(db: *mut sqlite3, schema: *const c_char) -> c_int {
+    if db.is_null() {
+        return -1;
+    }
+    if !schema.is_null()
+        && !unsafe { core::ffi::CStr::from_ptr(schema) }
+            .to_bytes()
+            .eq_ignore_ascii_case(b"main")
+    {
+        return -1;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &*db };
+    match db.pager.as_ref() {
+        Some(pager) if pager.in_transaction() => SQLITE_TXN_READ,
+        _ => SQLITE_TXN_NONE,
+    }
+}
+
+/// Whether `sqlite3_interrupt` was called for this connection
+/// (`sqlite3_is_interrupted`).
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_is_interrupted(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return 0;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    c_int::from(unsafe { &*db }.interrupted)
+}
+
+/// Client data previously registered under `name`
+/// (`sqlite3_get_clientdata`).
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection and `name` must be NULL or a valid
+/// NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_get_clientdata(
+    db: *mut sqlite3,
+    name: *const c_char,
+) -> *mut c_void {
+    if db.is_null() || name.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: db is live and name is a valid C string.
+    let db = unsafe { &*db };
+    // SAFETY: name is a valid NUL-terminated string.
+    let key = unsafe { core::ffi::CStr::from_ptr(name) };
+    db.clientdata
+        .get(key)
+        .map_or(core::ptr::null_mut(), |(pointer, _)| *pointer)
+}
+
+/// Registers or removes client data (`sqlite3_set_clientdata`).
+///
+/// A NULL `data` removes the entry. Replacing or removing an entry calls its
+/// destructor. Returns `SQLITE_OK`, or `SQLITE_MISUSE` for a NULL connection or
+/// name.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection, `name` must be NULL or a valid
+/// NUL-terminated string, and `data`/`destructor` follow SQLite's contract
+/// (the destructor runs once, when the entry is replaced or the connection
+/// closes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_set_clientdata(
+    db: *mut sqlite3,
+    name: *const c_char,
+    data: *mut c_void,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> c_int {
+    if db.is_null() || name.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is live and name is a valid C string.
+    let db = unsafe { &mut *db };
+    // SAFETY: name is a valid NUL-terminated string.
+    let key: std::ffi::CString = unsafe { core::ffi::CStr::from_ptr(name) }.to_owned();
+    let previous = if data.is_null() {
+        db.clientdata.remove(&key)
+    } else {
+        db.clientdata.insert(key, (data, destructor))
+    };
+    if let Some((pointer, Some(destructor))) = previous
+        && !pointer.is_null()
+    {
+        // SAFETY: the destructor was registered with this pointer.
+        unsafe { destructor(pointer) };
+    }
+    SQLITE_OK
+}
+
+/// Sets the connection's error code and message (`sqlite3_set_errmsg`).
+///
+/// A NULL `message` uses the default text for `errcode`.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `message` must be NULL or a valid
+/// NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_set_errmsg(
+    db: *mut sqlite3,
+    errcode: c_int,
+    message: *const c_char,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    let text = if message.is_null() {
+        let bytes = errstr_bytes(errcode & 0xff);
+        String::from_utf8_lossy(&bytes[..bytes.len().saturating_sub(1)]).into_owned()
+    } else {
+        // SAFETY: message is a valid NUL-terminated string.
+        unsafe { core::ffi::CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    db.set_error(errcode, text);
+    SQLITE_OK
+}
+
+/// Error-log callback signature (`SQLITE_CONFIG_LOG`).
+pub type LogCallback = Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_char)>;
+
+/// Registered error-log callback, stored as a function pointer.
+static LOG_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+/// Argument passed to the error-log callback.
+static LOG_ARG: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Installs or removes the global error-log callback.
+pub(crate) fn set_log(callback: LogCallback, arg: *mut c_void) {
+    LOG_CALLBACK.store(
+        callback.map_or(0, |callback| callback as usize),
+        Ordering::Release,
+    );
+    LOG_ARG.store(arg, Ordering::Release);
+}
+
+/// Writes a message to the error log (`sqlite3_log`).
+///
+/// The real function is variadic; this shim formats with the fixed-arity
+/// argument convention documented in [`crate::str`]. It is a no-op when no
+/// log callback is configured.
+///
+/// # Safety
+///
+/// `fmt` must be NULL or a valid C string, and the arguments it consumes must
+/// be valid for their conversions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_log(
+    error_code: c_int,
+    fmt: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) {
+    let address = LOG_CALLBACK.load(Ordering::Acquire);
+    if address == 0 || fmt.is_null() {
+        return;
+    }
+    // SAFETY: the callback was stored from a valid function pointer.
+    let callback: unsafe extern "C" fn(*mut c_void, c_int, *const c_char) = unsafe {
+        core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void, c_int, *const c_char)>(
+            address,
+        )
+    };
+    // SAFETY: fmt is a valid C string per the caller contract.
+    let fmt = unsafe { core::ffi::CStr::from_ptr(fmt) }.to_bytes();
+    let message = crate::str::format(fmt, &[a1, a2, a3, a4, a5, a6, a7, a8]);
+    let Ok(message) = std::ffi::CString::new(message) else {
+        return;
+    };
+    let arg = LOG_ARG.load(Ordering::Acquire);
+    // SAFETY: the callback and argument were registered together and the
+    // message is NUL-terminated.
+    unsafe { callback(arg, error_code, message.as_ptr()) };
 }
