@@ -1,0 +1,238 @@
+# Architecture
+
+rusty-sqlite is a SQLite-compatible embedded engine in Rust with **zero
+third-party dependencies** and **no `unsafe`** (`Cargo.toml` sets
+`unsafe_code = "forbid"`; `scripts/check-no-deps.sh` enforces the dependency
+rule). SQLite is the executable specification: features are accepted only when
+a differential test against the reference `sqlite3` in `no rust/` passes.
+
+## Layering
+
+```
+src/main.rs            CLI: argument handling, REPL, dot-commands, output modes
+      |
+src/exec/              query execution
+  executor.rs            statement dispatch, SELECT/DML, windows, joins, FKs
+  eval.rs                expression evaluation (SubqueryHooks, RowContext)
+  vector/                batch operators: scan, filter, project, aggregate
+  batch.rs               Batch: columnar rows + selection vector
+  accumulator.rs         incremental aggregate state (single semantics source)
+  trigger.rs params.rs pragma.rs vacuum.rs alter.rs sequence.rs datetime.rs
+      |
+src/sql/               SQL front end
+  lexer.rs               tokenize() -> tokens with byte offsets
+  parser.rs              parse_statement(s), parse_table_def/index/view/trigger
+  ast.rs                 Statement, Query, Select, Expr, TableDef, ...
+      |
+src/storage/           file format
+  pager.rs               page cache, rollback journal, WAL, savepoints, freelist
+  wal.rs                 write-ahead log reader/appender
+  btree.rs btree_write.rs b-tree read cursors and mutation
+  record.rs varint.rs keyinfo.rs    record encoding, varints, key comparison
+  table.rs schema.rs free.rs       table scans, sqlite_schema, page freeing
+```
+
+`src/lib.rs` re-exports `error`, `exec`, `sql` and `storage`. The dependency
+direction is `main -> exec -> sql/storage`, `exec -> storage`, and `storage`
+depends on nothing but `error` and the standard library.
+
+## File format layer
+
+**Pages and header.** A database is fixed-size pages (512..65536, power of two).
+Page 1 begins with the 100-byte header parsed by `pager::Header::parse`: magic
+`"SQLite format 3\0"`, page size, read/write version, reserved space, payload
+fractions, change counter, database size, freelist trunk/count, schema cookie,
+schema format, text encoding, user version, application id and the SQLite
+version stamp. `Header::usable_size` is the page size minus reserved space.
+
+**Pager (`src/storage/pager.rs`).** `Pager` owns the file, the header, the page
+cache, the dirty set, the optional journal and the optional `Wal`.
+
+- *Cache*: `HashMap<u32, Rc<Vec<u8>>>` with a clock eviction ring
+  (`cache_ring`, `cache_ref`, `evict_one`). Clean pages are evicted; dirty
+  pages are never evicted because their journal entry may not exist yet.
+  `read_page` serves staged pages, then committed WAL frames, then the file.
+- *Write path*: `write_page` journals the old image (`journal_page`), marks the
+  page dirty and stages it in the cache. Nothing reaches the file until
+  `commit`.
+- *Rollback journal*: `<db>-journal` follows SQLite's protocol. On commit the
+  journal count is synced, the directory entry synced, dirty pages written,
+  the file truncated if the transaction shrank it, the journal deleted and the
+  directory synced again. `recover_hot_journal` rolls a crashed transaction
+  back on the next `open_rw`. A read-only `open` refuses a hot journal.
+- *WAL* (`src/storage/wal.rs`): `Wal::read` snapshots the log and keeps only
+  frames up to the last commit (checksum chain, salts, database-size field).
+  `Wal::append` writes frames from `commit_wal`, then auto-checkpoints past
+  `AUTO_CHECKPOINT_FRAMES`. `Pager::checkpoint` copies committed frames into
+  the main file and restarts the log. A `-shm` index is never maintained: a
+  database with one is refused rather than corrupted.
+- *Transactions and savepoints*: `begin`/`commit_transaction`/`rollback`;
+  `savepoint`/`release`/`rollback_to` snapshot the cache (shared `Rc`s), dirty
+  set, database size, header and pending foreign-key checks. Executor-level
+  statement isolation uses the hidden savepoint `__rusty_statement__`.
+- *Freelist*: `allocate_page` reuses freelist leaves (zeroing them) before
+  growing the file; `free_page` pushes onto a trunk page or starts a new trunk.
+  `src/storage/free.rs` walks a b-tree and frees all its pages and overflow
+  chains (`free_tree`, `free_children`).
+
+**B-tree reads (`src/storage/btree.rs`).** `PageHeader` parses the 8/12-byte
+page header (offset 100 on page 1) and cell pointers. `Cursor` descends with a
+`Vec<Frame>` stack; `TableCursor` exposes `new`/`seek`/`next_row` and
+`IndexCursor` adds `seek_with_key_info`. Index interior pages emit real entries
+between children. Payloads are assembled from the local part plus overflow
+pages (`assemble_payload`, `assemble_overflow`), with cycle detection.
+`KeyInfo` supplies per-field collation and DESC/ASC ordering.
+
+**B-tree writes (`src/storage/btree_write.rs`).** `BtreeWriter::table`/`index`/
+`index_with_key_info` provide `insert_row`, `insert_entry`, `append_entry`,
+`delete_row`, `delete_entry` and `reset`; `create_empty_tree` allocates a root.
+Pages are rebuilt from raw cells on every change, so no freeblocks accumulate.
+Splits use a byte-balanced `split_point`, may produce more than two pages
+(`SplitPlan` groups plus promoted separators), and a root split keeps the root
+page number by copying content into two new children.
+
+**Records (`src/storage/record.rs`).** `Value` is NULL/INTEGER/REAL/TEXT/BLOB;
+`parse`/`encode` implement the serial-type header plus bodies with the smallest
+integer width. `decode_projected` with `FieldTarget` decodes only wanted fields.
+`compare_records`, `Collation` (BINARY/NOCASE/RTRIM) and `Affinity` implement
+SQLite comparison and type affinity. `varint.rs` reads/encodes 1..9-byte
+varints. `table.rs` layers `scan`, `scan_range` and `lookup` over cursors.
+
+**Schema (`src/storage/schema.rs`).** `SchemaEntry` is one `sqlite_schema` row
+(kind, name, table name, root page, SQL). `load` goes through the pager's
+cookie-keyed cache; `load_uncached` scans page 1 directly.
+
+## SQL pipeline
+
+1. **Lex and parse.** `lexer::tokenize` produces `Token`s (keyword, punctuation,
+   parameter, string/number/blob) with spans; `parser::parse_statement(s)`
+   builds `ast::Statement`, and `parser::Statements` streams multi-statement
+   input one statement at a time. Stored schema SQL is re-parsed with
+   `parse_table_def`, `parse_index_def`, `parse_view_def` and
+   `parse_trigger_def`.
+2. **Bind parameters.** `params::Params` holds positional and named values;
+   `bind_parameters` substitutes `Literal`s into the AST, so the executor never
+   sees `Expr::Parameter`.
+3. **Statement framing.** `executor::execute_parsed` runs transaction control
+   directly. Otherwise each statement gets an implicit transaction, or, inside
+   an explicit one, the `__rusty_statement__` savepoint, so `ABORT`/`FAIL`/
+   `ROLLBACK` conflict actions and `RAISE` can be honored.
+4. **Normalize.** `normalize_select`/`normalize_compound` expand views
+   (`resolve_views`), CTEs (`CteResolver`), and select aliases in
+   `GROUP BY`/`HAVING`/`ORDER BY` (`resolve_aliases`, `resolve_where_aliases`).
+5. **Subqueries.** `eval::SubqueryHooks` is the indirection that lets
+   expression evaluation run SQL; the executor's `ExecutorHooks` implements it.
+   A subquery runs in the enclosing `RowContext` (which chains `outer` scopes),
+   so correlation works in `SELECT`. Uncorrelated subqueries are memoized in
+   the thread-local `SUBQUERY_CACHE`, keyed by the query's structure and
+   `first_row_only`; `query_references_scope` decides cacheability.
+   `EXISTS` gets an injected `LIMIT 1` (`inject_first_row_limit`). DML
+   subqueries are still eager (see `COMPAT.md`).
+6. **Plan.** There is no cost-based planner. The executor picks access paths
+   from what it can prove: `rowid_bounds` pushes rowid ranges into
+   `TableCursor::seek`, `equality_probe` uses an index on an equality term,
+   `readable_indexes`/`index_key_info` build index metadata, and
+   `join_with_lookup` probes the right table by rowid or index for
+   equi-joins. Conjuncts are split (`split_conjuncts`) and pushed into the
+   first table (`load_from` receives the filter).
+7. **Execute.** `execute_select_scalar` loads the FROM scope
+   (`load_from`, `load_table`, `scan_table`, `load_derived`), filters, joins
+   (`join`, `join_with_lookup`), groups (`group_indices` hashes keys into
+   buckets, `eval_group`/`substitute_aggregates` evaluate aggregates), computes
+   windows (`compute_window`, `WindowRun::compute_partition`), sorts
+   (`sort_rows_by_keys`), dedupes (`dedupe`) and applies LIMIT/OFFSET
+   (`row_limits`). Compound selects go through `execute_compound`.
+8. **Vectorized fast path.** `try_vector_select` only accepts a single plain
+   table scan without `WITH`, `DISTINCT`, `ORDER BY`, windows, LIMIT/OFFSET,
+   WITHOUT ROWID, generated columns or unsupported expressions. It builds a
+   `TableScan` -> optional `Filter` -> `Project` or `HashAggregate` pipeline
+   (`src/exec/vector/`). `Batch` keeps columns dense plus a selection vector,
+   so a filter intersects the selection instead of copying data.
+   `RUSTY_VECTOR=off` disables the path; it must match the scalar path.
+
+**Write paths.** `execute_insert`, `execute_update` and `execute_delete` (plus
+`*_without_rowid` and `*_view` variants for `INSTEAD OF` triggers) load the
+table definition, apply affinity, compute generated columns
+(`compute_generated`), check STRICT types (`check_strict_types`), constraints
+(`check_constraints`), then maintain every index (`insert_index_entries`,
+`delete_index_entries`) and the b-tree (`BtreeWriter`). Conflicts are modeled
+as `ConflictSource`s (`conflict_sources`, `resolve_upsert_target`,
+`matching_upsert`), implement `OR IGNORE/REPLACE/FAIL/ABORT/ROLLBACK`,
+`ON CONFLICT DO NOTHING/UPDATE` (`replace_delete_row`, `upsert_update`) and
+`RETURNING` (`eval_returning`). Rowid allocation is `RowidAllocator`
+(`AUTOINCREMENT` high-water marks live in `sqlite_sequence`, `sequence.rs`).
+Triggers (`trigger.rs`: `has`, `fire`, `RowImage`, OLD/NEW substitution, up to
+`MAX_DEPTH` = 1000) run around each row. Foreign keys are checked per row
+(`check_child_foreign_keys`), queued for end-of-statement or COMMIT
+(`verify_pending_foreign_keys`, `check_commit_foreign_keys`), and parent
+actions run in `parent_foreign_key_actions`.
+
+`PRAGMA` goes to `exec::pragma::execute`; `VACUUM` to `exec::vacuum::execute`,
+which rebuilds into a fresh pager and swaps it in (`install_vacuum`);
+`ALTER TABLE` rewrites stored schema SQL by token spans (`exec/alter.rs`);
+`src/main.rs` renders `QueryResult` in list, tabs, csv, column or quote mode and
+handles dot-commands.
+
+## Invariants
+
+- **SQLite file compatibility.** Files we read and write use SQLite's page
+  layout, header and record format. Databases we write must pass the reference
+  `PRAGMA integrity_check` (`tests/integrity.rs`, `tests/write_path.rs`).
+- **Oracle-validated writes.** The reference `sqlite3` in `no rust/` is the
+  judge for read and write behavior; differential tests skip cleanly when it is
+  absent.
+- **One writer per file.** Locks are whole-file (`File::lock`/`lock_shared`),
+  not SQLite's byte-range protocol, so mixing our writers with a `sqlite3`
+  process on the same file is unsafe. WAL writing is single-process and never
+  maintains `-shm`.
+- **No unsafe, no dependencies.** Enforced by the crate lints and
+  `scripts/check-no-deps.sh`.
+- **Robustness.** Arbitrary input must return an error, not panic or corrupt
+  the file (fuzz suites below).
+
+## Extending the engine
+
+- **New statement**: add a variant to `ast::Statement`, parse it in
+  `parser::parse_statement`, dispatch in `executor::execute_statement`, and
+  update `may_write`/`is_transaction_control` (and `params::bind_statement` if
+  it can contain parameters).
+- **New scalar function**: add an arm to `eval::scalar_function`; also list it
+  in `executor::is_scalar_function` so window misuse reports the right error.
+- **New aggregate**: teach `eval::is_aggregate` and
+  `parser::is_aggregate_function`, add a variant and `step`/`finish` logic in
+  `exec::accumulator::Accumulator`, and route it through `executor::aggregate`/
+  `aggregate_values` (the vectorized `HashAggregate` reuses `Accumulator`).
+- **New window function**: add a `WindowKind`, register it in
+  `WINDOW_ONLY_FUNCTIONS`, validate it in `window_kind`, and compute it in
+  `WindowRun::compute_partition` (frames via `frame_positions`/`frame_value`).
+
+## Tests
+
+- **Unit tests** live in `#[cfg(test)] mod tests` inside `pager.rs`,
+  `record.rs`, `varint.rs`, `wal.rs`, `keyinfo.rs`, `lexer.rs`, `parser.rs`,
+  `eval.rs`, `datetime.rs`, `accumulator.rs`, `batch.rs`, `vector/filter.rs`,
+  `vector/scan.rs` and `executor.rs`.
+- **Differential vs. `no rust/sqlite3`**: `tests/sql_differential.rs` compares
+  rendered SQL output; `tests/reference_db.rs` reads databases built by the
+  oracle; `tests/differential_fuzz.rs` replays seeded random programs through
+  both engines.
+- **Oracle-backed writes**: `tests/write_path.rs` writes with our engine and
+  verifies with `sqlite3`.
+- **Topic suites** (`tests/*.rs`): joins, window(_exclude), conflict,
+  upsert_edges, triggers(_edges), foreign_keys, without_rowid, strict,
+  generated_columns, alter(_edges), autoincrement(_edges), vacuum, wal(_recovery),
+  journal, savepoints, pragmas, keyinfo, encoding, integrity, params, cli(_script),
+  limit_errors, recursive, primitives, refusals, index_probe, btree_model,
+  vector.
+- **Fuzz**: `tests/fuzz.rs` runs seeded random SQL programs and parser token
+  soup, checking no panic, `integrity_check` = ok and a matching in-memory
+  model; `FUZZ_SEED`/`FUZZ_ROUNDS` widen or narrow a run.
+- **sqllogictest**: `tests/sqllogictest.rs` executes `tests/slt/*.test`; the
+  official corpus (`scripts/fetch-slt.sh`, `tests/slt/corpus/`) runs only with
+  `SLT_CORPUS=1` (lenient) or `SLT_CORPUS_STRICT=1`.
+
+## Roadmap
+
+What is done and what is missing lives in [COMPAT.md](COMPAT.md) and
+[ROADMAP.md](ROADMAP.md); measured speed and storage work is in
+[PERFORMANCE.md](PERFORMANCE.md).
