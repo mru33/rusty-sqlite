@@ -1,0 +1,147 @@
+# Transactions and savepoints: BEGIN/COMMIT/ROLLBACK, SAVEPOINT/RELEASE/
+# ROLLBACK TO.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)
+
+# ROLLBACK discards the transaction's work.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (1,'a')
+
+query I nosort
+SELECT count(*) FROM t
+----
+1
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT count(*) FROM t
+----
+0
+
+# COMMIT keeps it.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (1,'a')
+
+statement ok
+COMMIT
+
+query I nosort
+SELECT count(*) FROM t
+----
+1
+
+# SAVEPOINT / ROLLBACK TO / RELEASE.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (2,'b')
+
+statement ok
+SAVEPOINT s1
+
+statement ok
+INSERT INTO t VALUES (3,'c')
+
+statement ok
+SAVEPOINT s2
+
+statement ok
+INSERT INTO t VALUES (4,'d')
+
+query I nosort
+SELECT id FROM t ORDER BY id
+----
+1
+2
+3
+4
+
+statement ok
+ROLLBACK TO s2
+
+query I nosort
+SELECT id FROM t ORDER BY id
+----
+1
+2
+3
+
+statement ok
+RELEASE s1
+
+query I nosort
+SELECT id FROM t ORDER BY id
+----
+1
+2
+3
+
+statement ok
+COMMIT
+
+query I nosort
+SELECT id FROM t ORDER BY id
+----
+1
+2
+3
+
+# Reusing a savepoint name after ROLLBACK TO and RELEASE.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (5,'e')
+
+statement ok
+SAVEPOINT again
+
+statement ok
+INSERT INTO t VALUES (6,'f')
+
+statement ok
+ROLLBACK TO again
+
+statement ok
+RELEASE again
+
+statement ok
+COMMIT
+
+query I nosort
+SELECT id FROM t ORDER BY id
+----
+1
+2
+3
+5
+
+# A plain ROLLBACK after a savepoint discards the whole transaction.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (7,'g')
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT id FROM t ORDER BY id
+----
+1
+2
+3
+5

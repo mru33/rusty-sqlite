@@ -1,0 +1,102 @@
+# Outer joins beyond LEFT: RIGHT, FULL, NATURAL and USING, plus NULL
+# extension from a LEFT JOIN.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE l(id INTEGER, v TEXT)
+
+statement ok
+CREATE TABLE r(id INTEGER, w TEXT)
+
+statement ok
+INSERT INTO l VALUES (1,'a'),(2,'b'),(3,'c')
+
+statement ok
+INSERT INTO r VALUES (2,'x'),(3,'y'),(4,'z')
+
+# LEFT JOIN pads unmatched left rows with NULL.
+query ITT nosort
+SELECT l.id, l.v, r.w FROM l LEFT JOIN r ON l.id = r.id ORDER BY l.id
+----
+1 a NULL
+2 b x
+3 c y
+
+# RIGHT JOIN keeps every right row.
+query TIT nosort
+SELECT l.v, r.id, r.w FROM l RIGHT JOIN r ON l.id = r.id ORDER BY r.id
+----
+b 2 x
+c 3 y
+NULL 4 z
+
+# FULL JOIN keeps rows from both sides.
+query ITIT nosort
+SELECT l.id AS lid, l.v, r.id AS rid, r.w FROM l FULL JOIN r ON l.id = r.id ORDER BY coalesce(l.id, r.id)
+----
+1 a NULL NULL
+2 b 2 x
+3 c 3 y
+NULL NULL 4 z
+
+statement ok
+CREATE TABLE nl(id INTEGER, a TEXT)
+
+statement ok
+CREATE TABLE nr(id INTEGER, b TEXT)
+
+statement ok
+INSERT INTO nl VALUES (1,'one'),(2,'two')
+
+statement ok
+INSERT INTO nr VALUES (2,'TWO'),(3,'THREE')
+
+# NATURAL JOIN on the shared column id.
+query ITT nosort
+SELECT id, a, b FROM nl NATURAL JOIN nr ORDER BY id
+----
+2 two TWO
+
+query ITT nosort
+SELECT id, a, b FROM nl NATURAL LEFT JOIN nr ORDER BY id
+----
+1 one NULL
+2 two TWO
+
+statement ok
+CREATE TABLE u1(id INTEGER, p TEXT)
+
+statement ok
+CREATE TABLE u2(id INTEGER, q TEXT)
+
+statement ok
+INSERT INTO u1 VALUES (1,'P1'),(2,'P2')
+
+statement ok
+INSERT INTO u2 VALUES (2,'Q2'),(3,'Q3')
+
+query ITT nosort
+SELECT id, p, q FROM u1 JOIN u2 USING(id) ORDER BY id
+----
+2 P2 Q2
+
+query ITT nosort
+SELECT id, p, q FROM u1 LEFT JOIN u2 USING(id) ORDER BY id
+----
+1 P1 NULL
+2 P2 Q2
+
+query ITT nosort
+SELECT id, p, q FROM u1 RIGHT JOIN u2 USING(id) ORDER BY id
+----
+2 P2 Q2
+3 NULL Q3
+
+# USING columns are coalesced by FULL JOIN.
+query ITT nosort
+SELECT id, p, q FROM u1 FULL JOIN u2 USING(id) ORDER BY coalesce(u1.id, u2.id)
+----
+1 P1 NULL
+2 P2 Q2
+3 NULL Q3

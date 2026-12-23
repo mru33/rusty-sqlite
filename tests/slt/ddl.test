@@ -1,0 +1,106 @@
+# DDL: CREATE TABLE/INDEX/VIEW/TRIGGER, ALTER TABLE and DROP.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)
+
+statement ok
+CREATE INDEX idx_v ON t(v)
+
+statement ok
+INSERT INTO t VALUES (1,'a'), (2,'b'), (3,'c')
+
+# An index does not change the results.
+query IT nosort
+SELECT id, v FROM t WHERE v = 'b'
+----
+2 b
+
+statement ok
+CREATE VIEW vw AS SELECT id, upper(v) AS uv FROM t
+
+query IT nosort
+SELECT id, uv FROM vw ORDER BY id
+----
+1 A
+2 B
+3 C
+
+# A trigger writes to an audit table.
+statement ok
+CREATE TABLE audit(op TEXT, tid INTEGER)
+
+statement ok
+CREATE TRIGGER tr AFTER INSERT ON t
+BEGIN
+  INSERT INTO audit VALUES ('ins', new.id);
+END
+
+statement ok
+INSERT INTO t VALUES (4,'d')
+
+query TI nosort
+SELECT op, tid FROM audit
+----
+ins 4
+
+# ALTER TABLE ADD COLUMN backfills existing rows with the default.
+statement ok
+ALTER TABLE t ADD COLUMN n INTEGER DEFAULT 5
+
+query ITI nosort
+SELECT id, v, n FROM t ORDER BY id
+----
+1 a 5
+2 b 5
+3 c 5
+4 d 5
+
+statement ok
+ALTER TABLE t RENAME COLUMN v TO label
+
+query IT nosort
+SELECT id, label FROM t ORDER BY id
+----
+1 a
+2 b
+3 c
+4 d
+
+statement ok
+ALTER TABLE t RENAME TO t2
+
+query IT nosort
+SELECT id, label FROM t2 ORDER BY id
+----
+1 a
+2 b
+3 c
+4 d
+
+# IF NOT EXISTS is a no-op for an existing table.
+statement ok
+CREATE TABLE IF NOT EXISTS t2(id INTEGER)
+
+statement ok
+CREATE TABLE IF NOT EXISTS fresh(x TEXT)
+
+statement ok
+DROP TABLE IF EXISTS fresh
+
+# DROP of every object kind.
+statement ok
+DROP TRIGGER tr
+
+statement ok
+DROP VIEW vw
+
+statement ok
+DROP INDEX idx_v
+
+statement ok
+DROP TABLE audit
+
+statement ok
+DROP TABLE t2

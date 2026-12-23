@@ -1,0 +1,89 @@
+# Recursive CTEs: numeric and text generation, walking a tree, LIMIT and
+# feeding an INSERT.
+
+hash-threshold 100
+
+# Fibonacci until the term reaches 50.
+query I nosort
+WITH RECURSIVE fib(a, b) AS (
+  SELECT 0, 1
+  UNION ALL
+  SELECT b, a + b FROM fib WHERE b < 50
+)
+SELECT a FROM fib
+----
+0
+1
+1
+2
+3
+5
+8
+13
+21
+34
+
+# String building.
+query T nosort
+WITH RECURSIVE word(w) AS (
+  SELECT 'x'
+  UNION ALL
+  SELECT w || 'x' FROM word WHERE length(w) < 4
+)
+SELECT w FROM word
+----
+x
+xx
+xxx
+xxxx
+
+# Walk an employee tree from its roots.
+statement ok
+CREATE TABLE org(id INTEGER PRIMARY KEY, boss INTEGER)
+
+statement ok
+INSERT INTO org VALUES (1, NULL), (2, 1), (3, 1), (4, 2), (5, 4)
+
+query II nosort
+WITH RECURSIVE chain(id, depth) AS (
+  SELECT id, 0 FROM org WHERE boss IS NULL
+  UNION ALL
+  SELECT org.id, chain.depth + 1 FROM org JOIN chain ON org.boss = chain.id
+)
+SELECT id, depth FROM chain ORDER BY id
+----
+1 0
+2 1
+3 1
+4 2
+5 3
+
+# ORDER BY on the outer select of a recursive CTE.
+query I nosort
+WITH RECURSIVE cnt(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT n + 1 FROM cnt WHERE n < 3
+)
+SELECT n FROM cnt ORDER BY n DESC
+----
+3
+2
+1
+
+# A recursive CTE can feed an INSERT.
+statement ok
+CREATE TABLE seq(x INTEGER)
+
+statement ok
+INSERT INTO seq
+WITH RECURSIVE gen(n) AS (SELECT 10 UNION ALL SELECT n + 10 FROM gen WHERE n < 40)
+SELECT n FROM gen
+
+query I nosort
+SELECT x FROM seq ORDER BY x
+----
+10
+20
+30
+40

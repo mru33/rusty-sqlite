@@ -1,0 +1,50 @@
+# Window functions: ranking, aggregate windows, lag/lead and explicit frames.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE sales(region TEXT, rep TEXT, amount INTEGER)
+
+statement ok
+INSERT INTO sales VALUES ('east','ann',10),('east','bob',20),('east','cid',20),('west','dan',5),('west','eve',15)
+
+# Ranking functions partition by region and order by amount.
+query TIIIII nosort
+SELECT region, rep, amount,
+  row_number() OVER (PARTITION BY region ORDER BY amount, rep) AS rn,
+  rank() OVER (PARTITION BY region ORDER BY amount) AS rnk,
+  dense_rank() OVER (PARTITION BY region ORDER BY amount) AS drnk
+FROM sales ORDER BY region, rn
+----
+east ann 10 1 1 1
+east bob 20 2 2 2
+east cid 20 3 2 2
+west dan 5 1 1 1
+west eve 15 2 2 2
+
+# Explicit ROWS frames plus lag/lead.
+query TIIIII nosort
+SELECT rep, amount,
+  sum(amount) OVER (PARTITION BY region ORDER BY amount, rep ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running,
+  sum(amount) OVER (PARTITION BY region ORDER BY amount, rep ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS centered,
+  lag(amount) OVER (PARTITION BY region ORDER BY amount, rep) AS prev,
+  lead(amount, 2) OVER (PARTITION BY region ORDER BY amount, rep) AS next2
+FROM sales ORDER BY region, rep
+----
+ann 10 10 30 NULL 20
+bob 20 30 50 10 NULL
+cid 20 50 40 20 NULL
+dan 5 5 20 NULL NULL
+eve 15 20 20 5 NULL
+
+# A whole-partition frame and a trailing frame.
+query TIIR nosort
+SELECT rep, amount, count(*) OVER (PARTITION BY region) AS peers,
+  avg(amount) OVER (PARTITION BY region ORDER BY amount, rep ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS tail_avg
+FROM sales ORDER BY region, rep
+----
+ann 10 3 16.667
+bob 20 3 20.000
+cid 20 3 20.000
+dan 5 2 10.000
+eve 15 2 15.000

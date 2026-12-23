@@ -1,0 +1,95 @@
+# UPSERT: ON CONFLICT DO NOTHING / DO UPDATE, the excluded pseudo-table
+# and RETURNING.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE inventory(sku TEXT PRIMARY KEY, qty INTEGER NOT NULL DEFAULT 0, price REAL)
+
+statement ok
+INSERT INTO inventory VALUES('a', 5, 1.5), ('b', 2, 2.0)
+
+# DO NOTHING leaves the conflicting row untouched.
+statement ok
+INSERT INTO inventory(sku, qty) VALUES('a', 99) ON CONFLICT(sku) DO NOTHING
+
+query TIR nosort
+SELECT sku, qty, price FROM inventory ORDER BY sku
+----
+a 5 1.500
+b 2 2.000
+
+# DO UPDATE can read both the old row and excluded.
+statement ok
+INSERT INTO inventory(sku, qty, price) VALUES('a', 10, 3.0) ON CONFLICT(sku) DO UPDATE SET qty = inventory.qty + excluded.qty, price = excluded.price
+
+query TIR nosort
+SELECT sku, qty, price FROM inventory ORDER BY sku
+----
+a 15 3.000
+b 2 2.000
+
+# A WHERE on the DO UPDATE can veto the update.
+statement ok
+INSERT INTO inventory(sku, qty) VALUES('b', 1) ON CONFLICT(sku) DO UPDATE SET qty = qty + excluded.qty WHERE inventory.qty < 10
+
+query TI nosort
+SELECT sku, qty FROM inventory ORDER BY sku
+----
+a 15
+b 3
+
+# A non-conflicting row is still inserted.
+statement ok
+INSERT INTO inventory(sku, qty, price) VALUES('c', 7, 4.25) ON CONFLICT(sku) DO UPDATE SET qty = 0
+
+query TIR nosort
+SELECT sku, qty, price FROM inventory ORDER BY sku
+----
+a 15 3.000
+b 3 2.000
+c 7 4.250
+
+# RETURNING reports the updated row.
+query TIR nosort
+INSERT INTO inventory(sku, qty, price) VALUES('a', 1, 9.5) ON CONFLICT(sku) DO UPDATE SET qty = excluded.qty RETURNING sku, qty, price
+----
+a 1 3.000
+
+# DO NOTHING returns no rows.
+query
+INSERT INTO inventory(sku, qty) VALUES('a', 100) ON CONFLICT(sku) DO NOTHING RETURNING sku, qty
+----
+
+# An INTEGER PRIMARY KEY conflict targets rowid uniqueness.
+statement ok
+CREATE TABLE kv(id INTEGER PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO kv VALUES(1, 'x')
+
+statement ok
+INSERT INTO kv(id, v) VALUES(1, 'y') ON CONFLICT(id) DO UPDATE SET v = excluded.v
+
+query IT nosort
+SELECT id, v FROM kv
+----
+1 y
+
+# Without a conflict target DO NOTHING catches any uniqueness conflict.
+statement ok
+INSERT INTO kv(id, v) VALUES(1, 'z') ON CONFLICT DO NOTHING
+
+query IT nosort
+SELECT id, v FROM kv
+----
+1 y
+
+statement ok
+INSERT INTO kv(id, v) VALUES(2, 'w') ON CONFLICT DO NOTHING
+
+query IT nosort
+SELECT id, v FROM kv ORDER BY id
+----
+1 y
+2 w

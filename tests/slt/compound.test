@@ -1,0 +1,91 @@
+# Compound selects: UNION, UNION ALL, INTERSECT and EXCEPT with ORDER BY.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE a(x INTEGER)
+
+statement ok
+CREATE TABLE b(x INTEGER)
+
+statement ok
+INSERT INTO a VALUES (1),(2),(2),(3)
+
+statement ok
+INSERT INTO b VALUES (2),(3),(4)
+
+# UNION removes duplicates; UNION ALL keeps them.
+query I nosort
+SELECT x FROM a UNION SELECT x FROM b ORDER BY x
+----
+1
+2
+3
+4
+
+query I nosort
+SELECT x FROM a UNION ALL SELECT x FROM b ORDER BY x
+----
+1
+2
+2
+2
+3
+3
+4
+
+query I nosort
+SELECT x FROM a INTERSECT SELECT x FROM b ORDER BY x
+----
+2
+3
+
+# ORDER BY applies to the whole compound result.
+query I nosort
+SELECT x FROM a EXCEPT SELECT x FROM b ORDER BY x DESC
+----
+1
+
+query I nosort
+SELECT x FROM a EXCEPT SELECT x FROM b ORDER BY x
+----
+1
+
+query I nosort
+SELECT x FROM a UNION SELECT x FROM b ORDER BY x DESC LIMIT 3
+----
+4
+3
+2
+
+statement ok
+CREATE TABLE c(k TEXT, n INTEGER)
+
+statement ok
+INSERT INTO c VALUES ('p',1),('q',2)
+
+query TI nosort
+SELECT k, n FROM c UNION ALL SELECT 'r', n * 10 FROM c ORDER BY k
+----
+p 1
+q 2
+r 10
+r 20
+
+query IT nosort
+SELECT 1 AS x, 'one' UNION SELECT 2, 'two' ORDER BY x
+----
+1 one
+2 two
+
+query I nosort
+SELECT x FROM a INTERSECT SELECT x FROM a ORDER BY x
+----
+1
+2
+3
+
+# EXCEPT of a set with itself is empty.
+query I
+SELECT x FROM b EXCEPT SELECT x FROM b
+----

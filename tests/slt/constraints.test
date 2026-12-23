@@ -1,0 +1,62 @@
+# Constraints: UNIQUE, NOT NULL, CHECK and PRIMARY KEY conflicts, plus
+# column DEFAULTs.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER CHECK (age >= 0), email TEXT UNIQUE, status TEXT DEFAULT 'active')
+
+statement ok
+INSERT INTO t(name, age, email) VALUES ('a', 1, 'a@x')
+
+query TITTT nosort
+SELECT id, name, age, email, status FROM t
+----
+1 a 1 a@x active
+
+# PRIMARY KEY conflict.
+statement error
+INSERT INTO t(id, name, age, email) VALUES (1, 'b', 2, 'b@x')
+
+# NOT NULL violation.
+statement error
+INSERT INTO t(name, age) VALUES (NULL, 3)
+
+# CHECK violation.
+statement error
+INSERT INTO t(name, age) VALUES ('c', -1)
+
+# UNIQUE violation on a non-PK column.
+statement error
+INSERT INTO t(name, age, email) VALUES ('d', 4, 'a@x')
+
+# Missing columns take their DEFAULT (or NULL when there is none).
+statement ok
+INSERT INTO t(name) VALUES ('e')
+
+query TITTT nosort
+SELECT id, name, age, email, status FROM t ORDER BY id
+----
+1 a 1 a@x active
+2 e NULL NULL active
+
+# DEFAULT values, explicit and implicit.
+statement ok
+CREATE TABLE d(id INTEGER PRIMARY KEY, n INTEGER DEFAULT 42, s TEXT DEFAULT 'hi', r REAL DEFAULT 1.5, e TEXT)
+
+statement ok
+INSERT INTO d(e) VALUES ('x')
+
+query IIRTT nosort
+SELECT id, n, s, r, e FROM d
+----
+1 42 hi 1.500 x
+
+statement ok
+INSERT INTO d DEFAULT VALUES
+
+query IIRTT nosort
+SELECT id, n, s, r, e FROM d ORDER BY id
+----
+1 42 hi 1.500 x
+2 42 hi 1.500 NULL

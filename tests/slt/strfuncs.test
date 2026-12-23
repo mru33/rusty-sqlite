@@ -1,0 +1,69 @@
+# Scalar string and value functions: length, substr, trim, replace, instr,
+# round, coalesce, typeof and quote.
+
+hash-threshold 100
+
+# length counts characters and ignores NULL.
+query III nosort
+SELECT length('hello'), length(''), length(NULL)
+----
+5 0 NULL
+
+query I nosort
+SELECT length('héllo')
+----
+5
+
+# substr: 1-based, negative start counts from the end, length 0 is a prefix.
+query TTTT nosort
+SELECT substr('abcdef', 2, 3), substr('abcdef', -2), substr('abcdef', 0, 2), substr('abcdef', 3)
+----
+bcd ef a cdef
+
+query TT nosort
+SELECT substr('abcdef', 2, -1), substr('abcdef', -3, 2)
+----
+a de
+
+query TTTT nosort
+SELECT trim('  hi  '), ltrim('xxhi', 'x'), rtrim('hi  '), trim('..a..', '.')
+----
+hi hi hi a
+
+query TT nosort
+SELECT replace('a-b-c', '-', '_'), replace('abc', 'x', 'y')
+----
+a_b_c abc
+
+# instr is 1-based and 0 when not found; the empty needle matches at 1.
+query III nosort
+SELECT instr('abcdef', 'cd'), instr('abc', 'z'), instr('abc', '')
+----
+3 0 1
+
+# round returns a real, half away from zero, with an optional digit count.
+query RRRR nosort
+SELECT round(2.5), round(3.14159, 2), round(-1.5), round(1234.5, -2)
+----
+3.000 3.140 -2.000 1235.000
+
+query RRR nosort
+SELECT round(2.4), round(1.0), round(NULL)
+----
+2.000 1.000 NULL
+
+query TIIII nosort
+SELECT coalesce(NULL, NULL, 'x'), coalesce(NULL, 1), ifnull(NULL, 7), nullif(3, 3), nullif(3, 4)
+----
+x 1 7 NULL 3
+
+query TTTTTT nosort
+SELECT typeof(1), typeof(1.0), typeof('a'), typeof(NULL), typeof(x'00'), typeof(1 + 1.0)
+----
+integer real text null blob real
+
+# quote renders SQL literals and keeps numeric/text forms.
+query TTTTT nosort
+SELECT quote('it''s'), quote(42), quote(NULL), quote(1.5), quote('a"b')
+----
+'it''s' 42 NULL 1.5 'a"b'
