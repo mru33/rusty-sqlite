@@ -118,6 +118,7 @@ pub(in crate::exec) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Res
             name,
             args,
             distinct,
+            order_by,
         } => Expr::Function {
             name: name.clone(),
             args: args
@@ -125,6 +126,7 @@ pub(in crate::exec) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Res
                 .map(|arg| resolve_subqueries(arg, pager))
                 .collect::<Result<_>>()?,
             distinct: *distinct,
+            order_by: order_by.clone(),
         },
         Expr::Like {
             expr,
@@ -190,6 +192,28 @@ pub(in crate::exec) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Res
                 .map(|filter| resolve_subqueries(filter, pager).map(Box::new))
                 .transpose()?,
             window: resolve_window_subqueries(window, pager)?,
+        },
+        Expr::Filter { function, filter } => Expr::Filter {
+            function: Box::new(resolve_subqueries(function, pager)?),
+            filter: Box::new(resolve_subqueries(filter, pager)?),
+        },
+        Expr::InTable {
+            expr,
+            table,
+            function_args,
+            not,
+        } => Expr::InTable {
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+            table: table.clone(),
+            function_args: function_args
+                .as_ref()
+                .map(|args| {
+                    args.iter()
+                        .map(|arg| resolve_subqueries(arg, pager))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?,
+            not: *not,
         },
         Expr::Row(items) => Expr::Row(
             items
@@ -264,6 +288,22 @@ pub(in crate::exec) fn cte_refs_select(select: &Select, name: &str) -> RefCount 
                 let refs = cte_refs_query(&cte.term, name);
                 count.nested += refs.total();
             }
+            TableSource::Function { args, .. } => {
+                for arg in args {
+                    count.nested += cte_refs_expr(arg, name);
+                }
+            }
+            TableSource::Join(tables) => {
+                for table in tables {
+                    if let TableSource::Subquery(query) = &table.source {
+                        let refs = cte_refs_query(query, name);
+                        count.nested += refs.total();
+                    }
+                    if let Some(on) = &table.on {
+                        count.nested += cte_refs_expr(on, name);
+                    }
+                }
+            }
         }
         if let Some(on) = &table.on {
             count.nested += cte_refs_expr(on, name);
@@ -322,6 +362,19 @@ pub(in crate::exec) fn cte_refs_expr(expr: &Expr, name: &str) -> usize {
         } => cte_refs_query(query, name).total(),
         Expr::InSubquery { expr, subquery, .. } => {
             recurse(expr) + cte_refs_query(subquery, name).total()
+        }
+        Expr::Filter { function, filter } => recurse(function) + recurse(filter),
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            recurse(expr)
+                + function_args
+                    .iter()
+                    .flatten()
+                    .map(|arg| cte_refs_expr(arg, name))
+                    .sum::<usize>()
         }
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)

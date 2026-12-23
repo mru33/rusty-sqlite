@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sql::ast::NullsOrder;
 
 /// Collects the aggregate calls of an expression into `specs`.
 #[allow(clippy::too_many_lines)]
@@ -12,6 +13,7 @@ pub(in crate::exec) fn collect_aggregates(
             name,
             args,
             distinct,
+            ..
         } if eval::is_aggregate(name, args.len()) => {
             if *distinct {
                 return Err(Error::Unsupported("DISTINCT aggregate"));
@@ -108,6 +110,21 @@ pub(in crate::exec) fn collect_aggregates(
             }
             Ok(())
         }
+        Expr::Filter { function, filter } => {
+            collect_aggregates(function, specs)?;
+            collect_aggregates(filter, specs)
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            collect_aggregates(expr, specs)?;
+            for arg in function_args.iter().flatten() {
+                collect_aggregates(arg, specs)?;
+            }
+            Ok(())
+        }
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Parameter(_)
@@ -161,6 +178,12 @@ pub(in crate::exec) fn contains_window(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(recurse)
         }
         Expr::Raise { message, .. } => message.as_deref().is_some_and(recurse),
+        Expr::Filter { function, filter } => recurse(function) || recurse(filter),
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => recurse(expr) || function_args.iter().flatten().any(recurse),
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Parameter(_)
@@ -241,6 +264,18 @@ pub(in crate::exec) fn contains_aggregate_inner(expr: &Expr, through_windows: bo
         Expr::InList { expr, list, .. } => recurse(expr) || list.iter().any(recurse),
         Expr::Row(items) => items.iter().any(recurse),
         Expr::Raise { message, .. } => message.as_deref().is_some_and(recurse),
+        Expr::Filter { function, filter } => recurse(function) || recurse(filter),
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            recurse(expr)
+                || function_args
+                    .iter()
+                    .flatten()
+                    .any(|arg| contains_aggregate_inner(arg, through_windows))
+        }
         Expr::Subquery(_)
         | Expr::Exists { .. }
         | Expr::TriggerValue { .. }
@@ -354,7 +389,7 @@ pub(in crate::exec) fn eval_group(
 /// select list, then HAVING, then ORDER BY. Windows do not contribute.
 pub(in crate::exec) fn query_extrema<'a>(
     select: &'a Select,
-    order_terms: &'a [(Expr, bool)],
+    order_terms: &'a [(Expr, bool, Option<NullsOrder>)],
 ) -> Vec<(&'a str, &'a Expr, bool)> {
     let mut found = Vec::new();
     for item in &select.items {
@@ -365,7 +400,7 @@ pub(in crate::exec) fn query_extrema<'a>(
     if let Some(having) = &select.having {
         collect_extrema(having, &mut found);
     }
-    for (expr, _) in order_terms {
+    for (expr, _, _) in order_terms {
         collect_extrema(expr, &mut found);
     }
     found
@@ -458,6 +493,16 @@ pub(in crate::exec) fn find_aggregate(expr: &Expr) -> Option<&str> {
             })
             .or_else(|| else_expr.as_deref().and_then(find_aggregate)),
         Expr::Raise { message, .. } => message.as_deref().and_then(find_aggregate),
+        Expr::Filter { function, filter } => {
+            find_aggregate(function).or_else(|| find_aggregate(filter))
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            find_aggregate(expr).or_else(|| function_args.iter().flatten().find_map(find_aggregate))
+        }
         Expr::Row(items) => items.iter().find_map(find_aggregate),
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
@@ -478,6 +523,7 @@ fn collect_extrema<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, &'a Expr, bool)
             name,
             args,
             distinct,
+            ..
         } if eval::is_aggregate(name, args.len()) => {
             if args.len() == 1
                 && (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
@@ -548,6 +594,20 @@ fn collect_extrema<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, &'a Expr, bool)
                 collect_extrema(item, found);
             }
         }
+        Expr::Filter { function, filter } => {
+            collect_extrema(function, found);
+            collect_extrema(filter, found);
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            collect_extrema(expr, found);
+            for arg in function_args.iter().flatten() {
+                collect_extrema(arg, found);
+            }
+        }
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Parameter(_)
@@ -588,13 +648,34 @@ pub(in crate::exec) fn substitute_aggregates(
             name,
             args,
             distinct,
-        } if eval::is_aggregate(name, args.len()) => Expr::Literal(value_to_literal(aggregate(
-            name, args, *distinct, rows, source, outer, pager,
-        )?)),
+            order_by,
+        } if eval::is_aggregate(name, args.len()) => {
+            let ordered = filtered_and_ordered_rows(rows, None, order_by, source, outer, pager)?;
+            Expr::Literal(value_to_literal(aggregate(
+                name, args, *distinct, &ordered, source, outer, pager,
+            )?))
+        }
+        Expr::Filter { function, filter } => {
+            let Expr::Function {
+                name,
+                args,
+                distinct,
+                order_by,
+            } = &**function
+            else {
+                return Err(Error::Unsupported("FILTER on non-window aggregates"));
+            };
+            let ordered =
+                filtered_and_ordered_rows(rows, Some(filter), order_by, source, outer, pager)?;
+            Expr::Literal(value_to_literal(aggregate(
+                name, args, *distinct, &ordered, source, outer, pager,
+            )?))
+        }
         Expr::Function {
             name,
             args,
             distinct,
+            order_by,
         } => Expr::Function {
             name: name.clone(),
             args: args
@@ -602,6 +683,7 @@ pub(in crate::exec) fn substitute_aggregates(
                 .map(|arg| substitute_aggregates(arg, rows, source, outer, pager))
                 .collect::<Result<_>>()?,
             distinct: *distinct,
+            order_by: order_by.clone(),
         },
         Expr::Like {
             expr,
@@ -697,6 +779,24 @@ pub(in crate::exec) fn substitute_aggregates(
         } => Expr::InSubquery {
             expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
             subquery: subquery.clone(),
+            not: *not,
+        },
+        Expr::InTable {
+            expr,
+            table,
+            function_args,
+            not,
+        } => Expr::InTable {
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
+            table: table.clone(),
+            function_args: function_args
+                .as_ref()
+                .map(|args| {
+                    args.iter()
+                        .map(|arg| substitute_aggregates(arg, rows, source, outer, pager))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?,
             not: *not,
         },
         Expr::Raise { action, message } => Expr::Raise {
@@ -837,4 +937,75 @@ pub(in crate::exec) fn aggregate(
         accumulator.step(value);
     }
     accumulator.finish()
+}
+
+/// Rows of a group kept by an aggregate `FILTER` and sorted by its `ORDER BY`.
+fn filtered_and_ordered_rows<'a>(
+    rows: &[&'a SourceRow],
+    filter: Option<&Expr>,
+    order_by: &[OrderTerm],
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Vec<&'a SourceRow>> {
+    let mut kept: Vec<&'a SourceRow> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let scope = row_scope(&source.tables, row);
+        let context = RowContext::nested(&scope, outer);
+        if let Some(filter) = filter {
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            if !eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+                continue;
+            }
+        }
+        kept.push(*row);
+    }
+    if order_by.is_empty() {
+        return Ok(kept);
+    }
+    let mut keyed: Vec<(Vec<(Value, Collation)>, &'a SourceRow)> = Vec::with_capacity(kept.len());
+    for row in kept {
+        let scope = row_scope(&source.tables, row);
+        let context = RowContext::nested(&scope, outer);
+        let mut keys = Vec::with_capacity(order_by.len());
+        for term in order_by {
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            let value = eval::eval_with(&term.expr, &context, &mut hooks)?;
+            keys.push((value, scope_collation(&term.expr, &source.tables, outer)));
+        }
+        keyed.push((keys, row));
+    }
+    keyed.sort_by(|(left, _), (right, _)| {
+        for (index, term) in order_by.iter().enumerate() {
+            let (left_value, collation) = &left[index];
+            let right_value = &right[index].0;
+            if let Some(nulls) = term.nulls {
+                let left_null = left_value.is_null();
+                let right_null = right_value.is_null();
+                if left_null != right_null {
+                    let ordering = if left_null {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    };
+                    return if nulls == NullsOrder::First {
+                        ordering
+                    } else {
+                        ordering.reverse()
+                    };
+                }
+            }
+            let ordering = left_value.sort_cmp_with(right_value, *collation);
+            let ordering = if term.descending {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        Ordering::Equal
+    });
+    Ok(keyed.into_iter().map(|(_, row)| row).collect())
 }

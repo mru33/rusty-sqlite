@@ -7,7 +7,10 @@ use std::{cell::Cell, cmp::Ordering};
 
 use crate::{
     error::{Error, Result},
-    sql::ast::{BinaryOp, Expr, Literal, Query, UnaryOp},
+    sql::ast::{
+        BinaryOp, Expr, JoinConstraint, JoinKind, Literal, Query, Select, SelectItem, TableRef,
+        TableSource, UnaryOp,
+    },
     storage::record::{Affinity, Collation, Value},
 };
 
@@ -222,6 +225,7 @@ pub fn eval_with(
                 UnaryOp::Plus => value,
                 UnaryOp::Minus => negate(&value),
                 UnaryOp::Not => logical_not(&value),
+                UnaryOp::BitNot => bitwise_not(&value),
             }
         }
         Expr::Binary { left, op, right } => match op {
@@ -260,7 +264,21 @@ pub fn eval_with(
                 Value::Integer(i64::from(equal))
             }
             BinaryOp::Glob => {
-                return Err(Error::Unsupported("GLOB"));
+                let left = eval_with(left, context, hooks)?;
+                let right = eval_with(right, context, hooks)?;
+                glob(&left, &right)
+            }
+            BinaryOp::JsonExtract => {
+                return Err(Error::Unsupported("-> operator"));
+            }
+            BinaryOp::JsonExtractText => {
+                return Err(Error::Unsupported("->> operator"));
+            }
+            BinaryOp::Match => {
+                return Err(Error::Unsupported("MATCH"));
+            }
+            BinaryOp::Regexp => {
+                return Err(Error::Unsupported("REGEXP"));
             }
             _ => {
                 let left_operand = eval_operand(left, context, hooks)?;
@@ -310,6 +328,33 @@ pub fn eval_with(
             if *not { logical_not(&result) } else { result }
         }
         Expr::InList { expr, list, not } => {
+            if let Expr::Row(items) = expr.as_ref() {
+                if list.is_empty() {
+                    return Ok(Value::Integer(i64::from(*not)));
+                }
+                let lhs_operands = items
+                    .iter()
+                    .map(|item| eval_operand(item, context, hooks))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut rows = Vec::with_capacity(list.len());
+                for item in list {
+                    let Expr::Row(values) = item else {
+                        return Err(Error::Message("row value misused".to_owned()));
+                    };
+                    if values.len() != items.len() {
+                        return Err(Error::Message("row value misused".to_owned()));
+                    }
+                    rows.push(
+                        values
+                            .iter()
+                            .map(|value| eval_with(value, context, hooks))
+                            .collect::<Result<Vec<_>>>()?,
+                    );
+                }
+                let columns = vec![SubqueryColumn::default(); items.len()];
+                let result = in_subquery_result(&lhs_operands, &columns, rows);
+                return Ok(if *not { logical_not(&result) } else { result });
+            }
             let lhs_operand = eval_operand(expr, context, hooks)?;
             // An empty set (from an empty subquery) is always false, even for
             // a NULL left operand: `x IN ()` is 0 and `x NOT IN ()` is 1.
@@ -411,6 +456,36 @@ pub fn eval_with(
             let result = in_subquery_result(&lhs_operands, &columns, rows);
             if *not { logical_not(&result) } else { result }
         }
+        Expr::InTable {
+            expr,
+            table,
+            function_args,
+            not,
+        } => {
+            let lhs_exprs: Vec<&Expr> = match expr.as_ref() {
+                Expr::Row(items) => items.iter().collect(),
+                other => vec![other],
+            };
+            let lhs_operands = lhs_exprs
+                .iter()
+                .map(|expr| eval_operand(expr, context, hooks))
+                .collect::<Result<Vec<_>>>()?;
+            let query = in_table_query(table, function_args.as_ref());
+            let (columns, rows) = hooks.run(&query, context, false)?;
+            if columns.len() != lhs_exprs.len() {
+                return Err(Error::Message(format!(
+                    "sub-select returns {} columns - expected {}",
+                    columns.len(),
+                    lhs_exprs.len()
+                )));
+            }
+            let result = in_subquery_result(&lhs_operands, &columns, rows);
+            if *not { logical_not(&result) } else { result }
+        }
+        Expr::Filter { function, .. } => {
+            let _ = function;
+            return Err(Error::Unsupported("FILTER on non-window aggregates"));
+        }
         Expr::Row(_) => return Err(Error::Message("row value misused".to_owned())),
         Expr::Collate { expr, collation } => {
             if Collation::from_name(collation).is_none() {
@@ -466,6 +541,50 @@ pub fn eval_with(
                 "misuse of window function {name}()"
             )));
         }
+    })
+}
+
+/// The subquery `IN table` / `IN table_function(args)` stands for:
+/// `SELECT * FROM table`.
+fn in_table_query(table: &str, function_args: Option<&Vec<Expr>>) -> Query {
+    let (schema, name) = match table.rsplit_once('.') {
+        Some((schema, name)) => (Some(schema.to_owned()), name.to_owned()),
+        None => (None, table.to_owned()),
+    };
+    let (source, table_schema) = match function_args {
+        Some(args) => (
+            TableSource::Function {
+                schema: schema.clone(),
+                name,
+                args: args.clone(),
+            },
+            None,
+        ),
+        None => (TableSource::Table(name), schema),
+    };
+    Query::Select(Select {
+        with: None,
+        distinct: false,
+        items: vec![SelectItem::Wildcard(None)],
+        from: vec![TableRef {
+            source,
+            schema: table_schema,
+            alias: None,
+            join: JoinKind::Plain,
+            natural: false,
+            constraint: JoinConstraint::None,
+            on: None,
+            column_aliases: Vec::new(),
+            indexed_by: None,
+        }],
+        filter: None,
+        group_by: Vec::new(),
+        having: None,
+        window_defs: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        values: None,
     })
 }
 
@@ -686,9 +805,50 @@ fn apply_binary(op: BinaryOp, left: &Value, right: &Value, collation: Collation)
         BinaryOp::GtEq => comparison(left, right, collation, |ordering| {
             ordering != Ordering::Less
         }),
-        BinaryOp::Is | BinaryOp::IsNot | BinaryOp::And | BinaryOp::Or | BinaryOp::Glob => {
-            Value::Null
+        BinaryOp::Is
+        | BinaryOp::IsNot
+        | BinaryOp::And
+        | BinaryOp::Or
+        | BinaryOp::Glob
+        | BinaryOp::JsonExtract
+        | BinaryOp::JsonExtractText
+        | BinaryOp::Match
+        | BinaryOp::Regexp => Value::Null,
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::ShiftLeft | BinaryOp::ShiftRight => {
+            bitwise(op, left, right)
         }
+    }
+}
+
+/// SQLite's bitwise operators: both operands become 64-bit integers.
+fn bitwise(op: BinaryOp, left: &Value, right: &Value) -> Value {
+    let (Some(left), Some(right)) = (numeric(left), numeric(right)) else {
+        return Value::Null;
+    };
+    let left = left.to_i64();
+    let right = right.to_i64();
+    Value::Integer(match op {
+        BinaryOp::BitAnd => left & right,
+        BinaryOp::BitOr => left | right,
+        BinaryOp::ShiftLeft => shift(left, right),
+        BinaryOp::ShiftRight => shift(left, -right),
+        _ => unreachable!("bitwise only handles bit operators"),
+    })
+}
+
+/// A shift by a possibly negative or oversized amount, as SQLite defines it.
+fn shift(value: i64, amount: i64) -> i64 {
+    match amount {
+        amount if amount <= -64 || amount >= 64 => 0,
+        amount if amount < 0 => value >> (-amount),
+        amount => value << amount,
+    }
+}
+
+fn bitwise_not(value: &Value) -> Value {
+    match numeric(value) {
+        None => Value::Null,
+        Some(number) => Value::Integer(!number.to_i64()),
     }
 }
 
@@ -1093,6 +1253,95 @@ fn like_match(pattern: &[char], text: &[char], escape: Option<char>) -> bool {
                 && like_match(rest, &text[1..], escape)
         }
     }
+}
+
+/// SQLite's `GLOB`: a case-sensitive match with `*`, `?` and `[...]`.
+fn glob(value: &Value, pattern: &Value) -> Value {
+    let (Some(text), Some(pattern)) = (to_text(value), to_text(pattern)) else {
+        return Value::Null;
+    };
+    let text: Vec<char> = text.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    Value::Integer(i64::from(glob_match(&text, &pattern)))
+}
+
+fn glob_match(text: &[char], pattern: &[char]) -> bool {
+    let mut t = 0;
+    let mut p = 0;
+    let mut star = None;
+    let mut mark = 0;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == '?' {
+            t += 1;
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            mark = t;
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == '[' {
+            if let Some((matched, next)) = match_class(pattern, p, text[t]) {
+                if matched {
+                    t += 1;
+                    p = next;
+                    continue;
+                }
+            } else if text[t] == '[' {
+                t += 1;
+                p += 1;
+                continue;
+            }
+            if let Some(s) = star {
+                p = s + 1;
+                mark += 1;
+                t = mark;
+            } else {
+                return false;
+            }
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            t += 1;
+            p += 1;
+        } else if let Some(s) = star {
+            p = s + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Matches one `[...]` character class starting at `start`; returns whether
+/// it matched and the index just past the closing `]`.
+fn match_class(pattern: &[char], start: usize, character: char) -> Option<(bool, usize)> {
+    let mut index = start + 1;
+    let negate = pattern.get(index) == Some(&'^');
+    if negate {
+        index += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while index < pattern.len() {
+        if pattern[index] == ']' && !first {
+            return Some((matched != negate, index + 1));
+        }
+        first = false;
+        if index + 2 < pattern.len() && pattern[index + 1] == '-' && pattern[index + 2] != ']' {
+            if pattern[index] <= character && character <= pattern[index + 2] {
+                matched = true;
+            }
+            index += 3;
+        } else {
+            if pattern[index] == character {
+                matched = true;
+            }
+            index += 1;
+        }
+    }
+    None
 }
 
 /// A numeric view of a value, as SQLite uses in arithmetic.

@@ -204,7 +204,7 @@ pub(in crate::exec) fn validate_without_rowid_primary_key(
     def: &TableDef,
 ) -> Result<()> {
     if def.primary_key.is_empty() {
-        return Err(Error::Constraint(format!(
+        return Err(Error::Message(format!(
             "PRIMARY KEY missing on table {table}"
         )));
     }

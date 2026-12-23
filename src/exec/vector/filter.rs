@@ -566,7 +566,9 @@ fn is_constant(expr: &Expr) -> bool {
                     .all(|(when, then)| is_constant(when) && is_constant(then))
                 && else_expr.as_deref().is_none_or(is_constant)
         }
+        Expr::Filter { function, filter } => is_constant(function) && is_constant(filter),
         Expr::Column { .. }
+        | Expr::InTable { .. }
         | Expr::Row(_)
         | Expr::Subquery(_)
         | Expr::Exists { .. }

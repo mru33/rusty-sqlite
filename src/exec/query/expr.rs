@@ -41,6 +41,7 @@ pub(in crate::exec) fn substitute_vector_expr(
         name,
         args,
         distinct,
+        ..
     } = expr
         && eval::is_aggregate(name, args.len())
     {
@@ -117,6 +118,7 @@ pub(in crate::exec) fn substitute_vector_expr(
             name,
             args,
             distinct,
+            order_by,
         } => Expr::Function {
             name: name.clone(),
             args: args
@@ -124,6 +126,7 @@ pub(in crate::exec) fn substitute_vector_expr(
                 .map(|arg| substitute_vector_expr(arg, group_by, aggregates))
                 .collect::<Result<_>>()?,
             distinct: *distinct,
+            order_by: order_by.clone(),
         },
         Expr::Like {
             expr,
@@ -178,7 +181,12 @@ pub(in crate::exec) fn substitute_vector_expr(
                 .map(|message| substitute_vector_expr(message, group_by, aggregates).map(Box::new))
                 .transpose()?,
         },
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::Window { .. } => {
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::InTable { .. }
+        | Expr::Filter { .. }
+        | Expr::Window { .. } => {
             return Err(Error::Unsupported("expression in vectorized aggregate"));
         }
     })

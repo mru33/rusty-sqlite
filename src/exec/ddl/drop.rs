@@ -31,6 +31,8 @@ pub(in crate::exec) fn delete_referencing_rows_before_drop(
     let delete = Delete {
         table: target.to_owned(),
         schema: None,
+        alias: None,
+        with: None,
         filter: None,
         returning: Vec::new(),
     };

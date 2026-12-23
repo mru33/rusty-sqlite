@@ -26,6 +26,7 @@ fn expand_row_values(expr: &mut Expr) {
     rewrite_row_root(expr);
 }
 
+#[allow(clippy::too_many_lines)]
 fn expand_children(expr: &mut Expr) {
     match expr {
         Expr::Literal(_)
@@ -58,6 +59,20 @@ fn expand_children(expr: &mut Expr) {
         }
         Expr::Function { args, .. } => {
             for arg in args {
+                expand_row_values(arg);
+            }
+        }
+        Expr::Filter { function, filter } => {
+            expand_row_values(function);
+            expand_row_values(filter);
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            expand_row_values(expr);
+            for arg in function_args.iter_mut().flatten() {
                 expand_row_values(arg);
             }
         }

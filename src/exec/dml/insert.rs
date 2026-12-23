@@ -11,6 +11,11 @@ enum InsertTarget {
 
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
+    if insert.with.is_some() {
+        let mut resolved = insert.clone();
+        resolve_insert_ctes(&mut resolved)?;
+        return execute_insert(pager, &resolved);
+    }
     ensure_writable_target(pager, insert.schema.as_deref(), &insert.table)?;
     let _changes = eval::DmlGuard::enter();
     if is_view(pager, &insert.table)? {
@@ -334,7 +339,7 @@ pub(in crate::exec) fn returning_columns(items: &[SelectItem], columns: &[String
     let mut out = Vec::new();
     for item in items {
         match item {
-            SelectItem::Wildcard => out.extend(columns.iter().cloned()),
+            SelectItem::Wildcard(_) => out.extend(columns.iter().cloned()),
             SelectItem::Expr { expr, alias } => {
                 out.push(alias.clone().unwrap_or_else(|| output_name(expr)));
             }
@@ -370,7 +375,14 @@ pub(in crate::exec) fn eval_returning(
     let mut out = Vec::new();
     for item in items {
         match item {
-            SelectItem::Wildcard => out.extend(values.iter().cloned()),
+            SelectItem::Wildcard(qualifier) => {
+                if let Some(qualifier) = qualifier
+                    && !qualifier.eq_ignore_ascii_case(table)
+                {
+                    return Err(Error::TableNotFound(qualifier.clone()));
+                }
+                out.extend(values.iter().cloned());
+            }
             SelectItem::Expr { expr, .. } => {
                 let mut hooks = ExecutorHooks { pager: &mut *pager };
                 out.push(eval::eval_with(expr, &context, &mut hooks)?);

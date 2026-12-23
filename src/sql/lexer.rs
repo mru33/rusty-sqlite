@@ -229,6 +229,13 @@ pub enum Punct {
     Gt,
     GtEq,
     Concat,
+    Amp,
+    Pipe,
+    Shl,
+    Shr,
+    Tilde,
+    Arrow,
+    ArrowText,
 }
 
 /// A bound-parameter token.
@@ -672,9 +679,21 @@ impl Lexer<'_> {
             '.' => Punct::Dot,
             '*' => Punct::Star,
             '+' => Punct::Plus,
-            '-' => Punct::Minus,
+            '-' => {
+                if self.bump_if('>') {
+                    if self.bump_if('>') {
+                        Punct::ArrowText
+                    } else {
+                        Punct::Arrow
+                    }
+                } else {
+                    Punct::Minus
+                }
+            }
             '/' => Punct::Slash,
             '%' => Punct::Percent,
+            '&' => Punct::Amp,
+            '~' => Punct::Tilde,
             '=' => {
                 self.bump_if('=');
                 Punct::Eq
@@ -684,6 +703,8 @@ impl Lexer<'_> {
                     Punct::LtEq
                 } else if self.bump_if('>') {
                     Punct::NotEq
+                } else if self.bump_if('<') {
+                    Punct::Shl
                 } else {
                     Punct::Lt
                 }
@@ -691,6 +712,8 @@ impl Lexer<'_> {
             '>' => {
                 if self.bump_if('=') {
                     Punct::GtEq
+                } else if self.bump_if('>') {
+                    Punct::Shr
                 } else {
                     Punct::Gt
                 }
@@ -709,10 +732,7 @@ impl Lexer<'_> {
                 if self.bump_if('|') {
                     Punct::Concat
                 } else {
-                    return Err(Error::Syntax {
-                        message: "unexpected '|'".to_owned(),
-                        offset: start,
-                    });
+                    Punct::Pipe
                 }
             }
             other => {

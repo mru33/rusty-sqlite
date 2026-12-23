@@ -56,7 +56,8 @@ impl fmt::Display for Error {
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::InvalidDatabase(reason) => write!(f, "invalid database: {reason}"),
             Self::Syntax { message, offset } => {
-                write!(f, "syntax error at byte {offset}: {message}")
+                let _ = offset;
+                write!(f, "{message}")
             }
             Self::Unsupported(what) => write!(f, "not implemented: {what}"),
             Self::TableNotFound(name) => write!(f, "no such table: {name}"),

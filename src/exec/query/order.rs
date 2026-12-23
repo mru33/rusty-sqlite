@@ -1,14 +1,36 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sql::ast::NullsOrder;
+
+/// One ORDER BY key: the resolved expression, its direction and an explicit
+/// NULLS FIRST/LAST.
+pub(in crate::exec) type OrderTermKey = (Expr, bool, Option<NullsOrder>);
 
 pub(in crate::exec) fn compare_order_keys(
     left: &[SortKey],
     right: &[SortKey],
-    terms: &[(Expr, bool)],
+    terms: &[OrderTermKey],
 ) -> Ordering {
-    for (index, (_, descending)) in terms.iter().enumerate() {
+    for (index, (_, descending, nulls)) in terms.iter().enumerate() {
         let (left_value, collation) = &left[index];
-        let ordering = left_value.sort_cmp_with(&right[index].0, *collation);
+        let right_value = &right[index].0;
+        if let Some(nulls) = nulls {
+            let left_null = left_value.is_null();
+            let right_null = right_value.is_null();
+            if left_null != right_null {
+                let ordering = if left_null {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+                return if *nulls == NullsOrder::First {
+                    ordering
+                } else {
+                    ordering.reverse()
+                };
+            }
+        }
+        let ordering = left_value.sort_cmp_with(right_value, *collation);
         let ordering = if *descending {
             ordering.reverse()
         } else {
@@ -21,7 +43,7 @@ pub(in crate::exec) fn compare_order_keys(
     Ordering::Equal
 }
 
-pub(in crate::exec) fn sort_rows_by_keys(rows: &mut [KeyedRow], terms: &[(Expr, bool)]) {
+pub(in crate::exec) fn sort_rows_by_keys(rows: &mut [KeyedRow], terms: &[OrderTermKey]) {
     rows.sort_by(|(left, _), (right, _)| compare_order_keys(left, right, terms));
 }
 
@@ -66,11 +88,10 @@ pub(in crate::exec) fn resolve_order_term(
         let mut position = 0usize;
         for item in &select.items {
             match item {
-                SelectItem::Wildcard => {
-                    let width = visible_column_count(&source.tables);
+                SelectItem::Wildcard(qualifier) => {
+                    let width = wildcard_columns(&source.tables, qualifier.as_deref())?.len();
                     if index > position && index <= position + width {
-                        let target = index - 1 - position;
-                        return order_column_expr(&source.tables, target);
+                        return order_column_expr(&source.tables, index - 1 - position);
                     }
                     position += width;
                 }
@@ -142,6 +163,7 @@ pub(in crate::exec) fn merge_to_expr(tables: &[SourceTable], merge: &MergeExpr) 
             name: "coalesce".to_owned(),
             args: vec![merge_to_expr(tables, left), merge_to_expr(tables, right)],
             distinct: false,
+            order_by: Vec::new(),
         },
     }
 }
@@ -166,7 +188,7 @@ pub(in crate::exec) fn resolve_order_expr(expr: &Expr, select: &Select) -> Resul
     {
         return match &select.items[index - 1] {
             SelectItem::Expr { expr, .. } => Ok(expr.clone()),
-            SelectItem::Wildcard => Err(Error::Unsupported("ORDER BY on a wildcard column")),
+            SelectItem::Wildcard(_) => Err(Error::Unsupported("ORDER BY on a wildcard column")),
         };
     }
     Ok(expr.clone())

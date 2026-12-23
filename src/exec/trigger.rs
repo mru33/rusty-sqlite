@@ -4,9 +4,9 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            Compound, CreateTrigger, Expr, Literal, Query, RaiseAction, Select, SelectItem,
-            Statement, TableRef, TableSource, TriggerEvent, TriggerTiming, UpsertAction,
-            WindowSpec,
+            Compound, CreateTrigger, Expr, Literal, OrderTerm, Query, RaiseAction, Select,
+            SelectItem, Statement, TableRef, TableSource, TriggerEvent, TriggerTiming,
+            UpsertAction, WindowSpec,
         },
         parser,
     },
@@ -165,6 +165,7 @@ fn relation_columns(
             .rev()
             .find(|entry| !entry.shadows && entry.name.eq_ignore_ascii_case(name))
             .and_then(|entry| entry.columns.clone())),
+        TableSource::Function { .. } | TableSource::Join(_) => Ok(None),
     }
 }
 
@@ -206,7 +207,7 @@ fn query_output_names(
             let mut out = Vec::new();
             for item in &select.items {
                 match item {
-                    SelectItem::Wildcard => {
+                    SelectItem::Wildcard(_) => {
                         for table in &select.from {
                             let Some(name) = relation_name(table) else {
                                 continue;
@@ -542,6 +543,7 @@ fn substitute_expr(
             name,
             args,
             distinct,
+            order_by,
         } => Expr::Function {
             name: name.clone(),
             args: args
@@ -549,6 +551,15 @@ fn substitute_expr(
                 .map(|arg| substitute_expr(pager, arg, old, new, scope))
                 .collect::<Result<_>>()?,
             distinct: *distinct,
+            order_by: order_by
+                .iter()
+                .map(|term| {
+                    Ok(OrderTerm {
+                        expr: substitute_expr(pager, &term.expr, old, new, scope)?,
+                        ..term.clone()
+                    })
+                })
+                .collect::<Result<_>>()?,
         },
         Expr::Like {
             expr,
@@ -624,6 +635,28 @@ fn substitute_expr(
                 .as_ref()
                 .map(|message| substitute_expr(pager, message, old, new, scope).map(Box::new))
                 .transpose()?,
+        },
+        Expr::Filter { function, filter } => Expr::Filter {
+            function: Box::new(substitute_expr(pager, function, old, new, scope)?),
+            filter: Box::new(substitute_expr(pager, filter, old, new, scope)?),
+        },
+        Expr::InTable {
+            expr,
+            table,
+            function_args,
+            not,
+        } => Expr::InTable {
+            expr: Box::new(substitute_expr(pager, expr, old, new, scope)?),
+            table: table.clone(),
+            function_args: function_args
+                .as_ref()
+                .map(|args| {
+                    args.iter()
+                        .map(|arg| substitute_expr(pager, arg, old, new, scope))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?,
+            not: *not,
         },
         Expr::Window {
             function,
@@ -836,8 +869,8 @@ fn substitute_statement(
                 update.table.clone(),
                 table_columns_by_name(pager, &update.table)?,
             ));
-            for (_, expr) in &mut update.assignments {
-                *expr = substitute_expr(pager, expr, old, new, &local)?;
+            for assignment in &mut update.assignments {
+                assignment.value = substitute_expr(pager, &assignment.value, old, new, &local)?;
             }
             if let Some(filter) = &mut update.filter {
                 *filter = substitute_expr(pager, filter, old, new, &local)?;

@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sql::ast::NullsOrder;
 
 pub(in crate::exec) fn execute_compound(
     pager: &mut Pager,
@@ -18,6 +19,7 @@ pub(in crate::exec) fn execute_compound_with_outer(
 
 /// Runs a compound SELECT, also returning the metadata of its result columns
 /// (taken from the leftmost SELECT, as SQLite does).
+#[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_compound_output(
     pager: &mut Pager,
     compound: &Compound,
@@ -84,10 +86,27 @@ pub(in crate::exec) fn execute_compound_output(
             terms.push((
                 order_column_index(&term.expr, &result.columns)?,
                 term.descending,
+                term.nulls,
             ));
         }
         result.rows.sort_by(|left, right| {
-            for (index, descending) in &terms {
+            for (index, descending, nulls) in &terms {
+                if let Some(nulls) = nulls {
+                    let left_null = left[*index].is_null();
+                    let right_null = right[*index].is_null();
+                    if left_null != right_null {
+                        let ordering = if left_null {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        };
+                        return if *nulls == NullsOrder::First {
+                            ordering
+                        } else {
+                            ordering.reverse()
+                        };
+                    }
+                }
                 let collation = collations.get(*index).copied().unwrap_or_default();
                 let ordering = left[*index].sort_cmp_with(&right[*index], collation);
                 let ordering = if *descending {

@@ -1,8 +1,15 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::exec::eval::SubqueryHooks;
+use crate::sql::ast::Assignment;
 
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
+    if update.with.is_some() {
+        let mut resolved = update.clone();
+        resolve_update_ctes(&mut resolved)?;
+        return execute_update(pager, &resolved);
+    }
     ensure_writable_target(pager, update.schema.as_deref(), &update.table)?;
     let _changes = eval::DmlGuard::enter();
     if is_view(pager, &update.table)? {
@@ -23,7 +30,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
     let assigned: Vec<String> = update
         .assignments
         .iter()
-        .map(|(column, _)| column.clone())
+        .flat_map(|assignment| assignment.columns.iter().cloned())
         .collect();
     let event = TriggerEvent::Update(&assigned);
     let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
@@ -34,39 +41,80 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
     // SQLite evaluates WHERE once, while building the rowid list, and never
     // re-tests it. Triggers may still delete or rewrite a later row, so the
     // list only holds rowids: each row is re-read (existence) but not filtered.
-    let mut doomed = Vec::new();
-    for (rowid, values) in rows {
-        let matches = match filter {
-            Some(filter) => {
-                let scope = [TableRow {
-                    name: &update.table,
+    //
+    // With `UPDATE ... FROM`, WHERE runs over the join of the target row and
+    // every FROM row; a target row is updated once, with the last matching
+    // FROM row in scope.
+    let from_source = if update.from.is_empty() {
+        None
+    } else {
+        Some(load_from(pager, &update.from, None, None, None)?)
+    };
+    let target_name = update.alias.as_deref().unwrap_or(&update.table);
+    let mut doomed: Vec<(i64, Option<usize>)> = Vec::new();
+    for (rowid, values) in &rows {
+        let mut matched = false;
+        let mut matched_from = None;
+        if let Some(source) = &from_source {
+            for (index, from_row) in source.rows.iter().enumerate() {
+                let mut scope = vec![TableRow {
+                    name: target_name,
                     columns: &columns,
-                    values: &values,
+                    values,
                     collations: &collations,
                     affinities: &affinities,
-                    rowid: Some(rowid),
+                    rowid: Some(*rowid),
                     hidden: &[],
                     has_rowid: false,
                     merged: Vec::new(),
                 }];
+                scope.extend(row_scope(&source.tables, from_row));
                 let context = RowContext::new(&scope);
-                let mut hooks = ExecutorHooks { pager: &mut *pager };
-                eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+                let keep = match filter {
+                    Some(filter) => {
+                        let mut hooks = ExecutorHooks { pager: &mut *pager };
+                        eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+                    }
+                    None => true,
+                };
+                if keep {
+                    matched = true;
+                    matched_from = Some(index);
+                }
             }
-            None => true,
-        };
-        if matches {
-            doomed.push(rowid);
+        } else {
+            let scope = [TableRow {
+                name: target_name,
+                columns: &columns,
+                values,
+                collations: &collations,
+                affinities: &affinities,
+                rowid: Some(*rowid),
+                has_rowid: false,
+                hidden: &[],
+                merged: Vec::new(),
+            }];
+            let context = RowContext::new(&scope);
+            matched = match filter {
+                Some(filter) => {
+                    let mut hooks = ExecutorHooks { pager: &mut *pager };
+                    eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+                }
+                None => true,
+            };
+        }
+        if matched {
+            doomed.push((*rowid, matched_from));
         }
     }
 
-    for rowid in doomed {
+    for (rowid, from_index) in doomed {
         // Re-read: an earlier row's trigger may have rewritten or deleted it.
         let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
             continue;
         };
-        let scope = [TableRow {
-            name: &update.table,
+        let mut scope = vec![TableRow {
+            name: target_name,
             columns: &columns,
             values: &values,
             collations: &collations,
@@ -76,34 +124,43 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             has_rowid: false,
             merged: Vec::new(),
         }];
+        if let (Some(source), Some(index)) = (&from_source, from_index)
+            && let Some(from_row) = source.rows.get(index)
+        {
+            scope.extend(row_scope(&source.tables, from_row));
+        }
         let context = RowContext::new(&scope);
 
         let mut new_values = values.clone();
         let mut new_rowid = rowid;
         let mut assigned_indices = Vec::new();
-        for (column, expr) in &update.assignments {
-            let index = def
-                .columns
-                .iter()
-                .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
-                .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
-            if def.is_generated(index) {
-                return Err(Error::Message(format!(
-                    "cannot UPDATE generated column \"{}\"",
-                    def.columns[index].name
-                )));
+        for assignment in &update.assignments {
+            let assigned = evaluate_assignment(pager, assignment, &context)?;
+            if assigned.len() != assignment.columns.len() {
+                return Err(Error::Message("row value misused".to_owned()));
             }
-            let mut hooks = ExecutorHooks { pager: &mut *pager };
-            let value = eval::eval_with(expr, &context, &mut hooks)?;
-            if Some(index) == alias_index {
-                match value.apply_affinity(Affinity::Integer) {
-                    Value::Integer(rowid) => new_rowid = rowid,
-                    _ => return Err(Error::Message("datatype mismatch".to_owned())),
+            for (column, value) in assignment.columns.iter().zip(assigned) {
+                let index = def
+                    .columns
+                    .iter()
+                    .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+                    .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
+                if def.is_generated(index) {
+                    return Err(Error::Message(format!(
+                        "cannot UPDATE generated column \"{}\"",
+                        def.columns[index].name
+                    )));
                 }
-            } else {
-                new_values[index] = value.apply_affinity(affinities[index]);
+                if Some(index) == alias_index {
+                    match value.apply_affinity(Affinity::Integer) {
+                        Value::Integer(rowid) => new_rowid = rowid,
+                        _ => return Err(Error::Message("datatype mismatch".to_owned())),
+                    }
+                } else {
+                    new_values[index] = value.apply_affinity(affinities[index]);
+                }
+                assigned_indices.push(index);
             }
-            assigned_indices.push(index);
         }
         if let Some(index) = alias_index {
             // The alias column is stored as NULL; its value is the rowid.
@@ -357,7 +414,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
     let assigned: Vec<String> = update
         .assignments
         .iter()
-        .map(|(column, _)| column.clone())
+        .flat_map(|assignment| assignment.columns.iter().cloned())
         .collect();
     let event = TriggerEvent::Update(&assigned);
     let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
@@ -373,7 +430,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
         let matches = match filter {
             Some(filter) => {
                 let scope = [TableRow {
-                    name: &update.table,
+                    name: update.alias.as_deref().unwrap_or(&update.table),
                     columns: &columns,
                     values: &values,
                     collations: &collations,
@@ -404,7 +461,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
         let mut assigned_indices = Vec::new();
         {
             let scope = [TableRow {
-                name: &update.table,
+                name: update.alias.as_deref().unwrap_or(&update.table),
                 columns: &columns,
                 values: &current,
                 collations: &collations,
@@ -415,7 +472,11 @@ pub(in crate::exec) fn execute_update_without_rowid(
                 merged: Vec::new(),
             }];
             let context = RowContext::new(&scope);
-            for (column, expr) in &update.assignments {
+            for assignment in &update.assignments {
+                let [column] = assignment.columns.as_slice() else {
+                    return Err(Error::Unsupported("multi-column UPDATE assignment"));
+                };
+                let expr = &assignment.value;
                 let index = def
                     .columns
                     .iter()
@@ -540,14 +601,18 @@ pub(in crate::exec) fn execute_update_view(
     let assigned: Vec<String> = update
         .assignments
         .iter()
-        .map(|(column, _)| column.clone())
+        .flat_map(|assignment| assignment.columns.iter().cloned())
         .collect();
     let event = TriggerEvent::Update(&assigned);
     if !trigger::has(pager, &update.table, TriggerTiming::InsteadOf, &event)? {
         return Err(cannot_modify_view(&update.table));
     }
     let (columns, collations, affinities) = view_column_meta(pager, &update.table)?;
-    for (column, _) in &update.assignments {
+    for column in update
+        .assignments
+        .iter()
+        .flat_map(|assignment| &assignment.columns)
+    {
         if !columns
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(column))
@@ -566,7 +631,7 @@ pub(in crate::exec) fn execute_update_view(
         let mut new_values = row.clone();
         {
             let scope = [TableRow {
-                name: &update.table,
+                name: update.alias.as_deref().unwrap_or(&update.table),
                 columns: &columns,
                 values: &row,
                 collations: &collations,
@@ -577,7 +642,11 @@ pub(in crate::exec) fn execute_update_view(
                 merged: Vec::new(),
             }];
             let context = RowContext::new(&scope);
-            for (column, expr) in &update.assignments {
+            for assignment in &update.assignments {
+                let [column] = assignment.columns.as_slice() else {
+                    return Err(Error::Unsupported("multi-column UPDATE assignment"));
+                };
+                let expr = &assignment.value;
                 let index = columns
                     .iter()
                     .position(|candidate| candidate.eq_ignore_ascii_case(column))
@@ -618,4 +687,48 @@ pub(in crate::exec) fn execute_update_view(
         columns: returning_columns(&update.returning, &columns),
         rows: returned,
     })
+}
+
+/// Evaluates one `SET` assignment, returning one value per assigned column.
+fn evaluate_assignment(
+    pager: &mut Pager,
+    assignment: &Assignment,
+    context: &RowContext<'_>,
+) -> Result<Vec<Value>> {
+    if assignment.columns.len() == 1 {
+        let mut hooks = ExecutorHooks { pager };
+        return Ok(vec![eval::eval_with(
+            &assignment.value,
+            context,
+            &mut hooks,
+        )?]);
+    }
+    match &assignment.value {
+        Expr::Row(items) => {
+            if items.len() != assignment.columns.len() {
+                return Err(Error::Message("row value misused".to_owned()));
+            }
+            let mut hooks = ExecutorHooks { pager };
+            items
+                .iter()
+                .map(|item| eval::eval_with(item, context, &mut hooks))
+                .collect()
+        }
+        Expr::Subquery(query) => {
+            let mut hooks = ExecutorHooks { pager };
+            let (columns, rows) = SubqueryHooks::run(&mut hooks, query.as_ref(), context, false)?;
+            if columns.len() != assignment.columns.len() {
+                return Err(Error::Message(format!(
+                    "sub-select returns {} columns - expected {}",
+                    columns.len(),
+                    assignment.columns.len()
+                )));
+            }
+            let row = rows.into_iter().next().unwrap_or_default();
+            Ok((0..assignment.columns.len())
+                .map(|index| row.get(index).cloned().unwrap_or(Value::Null))
+                .collect())
+        }
+        _ => Err(Error::Message("row value misused".to_owned())),
+    }
 }

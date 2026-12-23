@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sql::ast::NullsOrder;
 
 pub(in crate::exec) fn is_window_only_function(name: &str) -> bool {
     WINDOW_ONLY_FUNCTIONS
@@ -450,6 +451,22 @@ pub(in crate::exec) fn compare_window_keys(
 ) -> Ordering {
     for (index, term) in terms.iter().enumerate() {
         let collation = collations.get(index).copied().unwrap_or_default();
+        if let Some(nulls) = term.nulls {
+            let left_null = left[index].is_null();
+            let right_null = right[index].is_null();
+            if left_null != right_null {
+                let ordering = if left_null {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+                return if nulls == NullsOrder::First {
+                    ordering
+                } else {
+                    ordering.reverse()
+                };
+            }
+        }
         let ordering = left[index].sort_cmp_with(&right[index], collation);
         let ordering = if term.descending {
             ordering.reverse()
@@ -501,6 +518,7 @@ pub(in crate::exec) fn compute_window(
         name,
         args,
         distinct,
+        ..
     } = &**function
     else {
         return Err(Error::Message(
@@ -668,6 +686,12 @@ pub(in crate::exec) fn find_window(expr: &Expr) -> Option<&Expr> {
             })
             .or_else(|| else_expr.as_deref().and_then(find_window)),
         Expr::Raise { message, .. } => message.as_deref().and_then(find_window),
+        Expr::Filter { function, filter } => find_window(function).or_else(|| find_window(filter)),
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => find_window(expr).or_else(|| function_args.iter().flatten().find_map(find_window)),
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Parameter(_)
@@ -780,6 +804,21 @@ pub(in crate::exec) fn check_window_placement(expr: &Expr, inside_aggregate: boo
                         | FrameBound::UnboundedFollowing => {}
                     }
                 }
+            }
+            Ok(())
+        }
+        Expr::Filter { function, filter } => {
+            check_window_placement(function, inside_aggregate)?;
+            check_window_placement(filter, inside_aggregate)
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            check_window_placement(expr, inside_aggregate)?;
+            for arg in function_args.iter().flatten() {
+                check_window_placement(arg, inside_aggregate)?;
             }
             Ok(())
         }
@@ -922,6 +961,20 @@ pub(in crate::exec) fn collect_windows<'a>(expr: &'a Expr, out: &mut Vec<&'a Exp
                 collect_windows(message, out);
             }
         }
+        Expr::Filter { function, filter } => {
+            collect_windows(function, out);
+            collect_windows(filter, out);
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            collect_windows(expr, out);
+            for arg in function_args.iter().flatten() {
+                collect_windows(arg, out);
+            }
+        }
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Parameter(_)
@@ -980,10 +1033,12 @@ pub(in crate::exec) fn substitute_window_values(
             name,
             args,
             distinct,
+            order_by,
         } => Expr::Function {
             name: name.clone(),
             args: args.iter().map(|arg| substitute(arg, counter)).collect(),
             distinct: *distinct,
+            order_by: order_by.clone(),
         },
         Expr::Like {
             expr,
@@ -1037,6 +1092,23 @@ pub(in crate::exec) fn substitute_window_values(
                 .map(|message| Box::new(substitute(message, counter))),
         },
         Expr::Row(items) => Expr::Row(items.iter().map(|item| substitute(item, counter)).collect()),
+        Expr::Filter { function, filter } => Expr::Filter {
+            function: Box::new(substitute(function, counter)),
+            filter: Box::new(substitute(filter, counter)),
+        },
+        Expr::InTable {
+            expr,
+            table,
+            function_args,
+            not,
+        } => Expr::InTable {
+            expr: Box::new(substitute(expr, counter)),
+            table: table.clone(),
+            function_args: function_args
+                .as_ref()
+                .map(|args| args.iter().map(|arg| substitute(arg, counter)).collect()),
+            not: *not,
+        },
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Parameter(_)

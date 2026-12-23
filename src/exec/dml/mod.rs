@@ -58,7 +58,14 @@ pub(in crate::exec) fn view_column_meta(
         .as_deref()
         .ok_or(Error::InvalidDatabase("view without SQL"))?;
     let definition = parser::parse_view_def(sql)?;
-    let mut select = *definition.select;
+    let mut select = match *definition.select {
+        Query::Select(select) => select,
+        Query::Compound(compound) => compound
+            .parts
+            .first()
+            .cloned()
+            .ok_or(Error::InvalidDatabase("empty compound view query"))?,
+    };
     select.limit = Some(Expr::Literal(Literal::Integer(0)));
     let output = execute_select_scalar(pager, &select, None)?;
     let mut columns = output.result.columns.clone();

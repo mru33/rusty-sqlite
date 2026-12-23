@@ -164,25 +164,31 @@ fn create_temp_trigger_is_refused() {
 }
 
 #[test]
-fn partial_index_is_refused_and_table_stays_usable() {
+fn partial_index_is_created_and_table_stays_usable() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
     }
-    let (db, err) = refusal(
-        "partial-index",
-        "CREATE TABLE p(a, b)",
-        "CREATE INDEX pi ON p(a) WHERE b > 0",
-    );
-    match &err {
-        Error::Syntax { message, .. } => {
-            assert!(
-                message.contains("partial indexes are not supported"),
-                "unexpected message: {message}"
-            );
-        }
-        other => panic!("expected Syntax, got {other:?}"),
+    let db = fresh_db("partial-index");
+    {
+        let mut pager = Pager::open_rw(&db).expect("failed to open the database");
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE p(a, b); CREATE INDEX pi ON p(a) WHERE b > 0",
+        )
+        .expect("partial index rejected");
+        let index = executor::execute(
+            &mut pager,
+            "SELECT name FROM sqlite_schema WHERE type='index' AND name='pi'",
+        )
+        .expect("reading the schema failed");
+        assert_eq!(
+            index.rows.len(),
+            1,
+            "partial index is missing from the schema"
+        );
     }
+    assert_integrity(&db);
     assert_table_usable(
         &db,
         "INSERT INTO p VALUES (1, 2), (3, 0)",
@@ -238,23 +244,22 @@ fn unique_index_is_refused_and_table_stays_usable() {
 }
 
 #[test]
-fn create_table_as_select_is_refused() {
+fn create_table_as_select_creates_and_fills_the_table() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
     }
-    let (db, err) = refusal("ctas", "", "CREATE TABLE c AS SELECT 1 AS x");
-    assert!(
-        matches!(err, Error::Syntax { .. }),
-        "expected Syntax, got {err:?}"
-    );
-    // The refused statement must not have created the table.
-    let mut pager = Pager::open_rw(&db).expect("failed to reopen the database");
-    let err = executor::execute(&mut pager, "SELECT * FROM c").expect_err("table c exists");
-    assert!(
-        matches!(err, Error::TableNotFound(_)),
-        "expected TableNotFound, got {err:?}"
-    );
+    let db = fresh_db("ctas");
+    {
+        let mut pager = Pager::open_rw(&db).expect("failed to open the database");
+        executor::execute(&mut pager, "CREATE TABLE c AS SELECT 1 AS x")
+            .expect("CREATE TABLE AS was rejected");
+        let result =
+            executor::execute(&mut pager, "SELECT * FROM c").expect("table c was not created");
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0], vec![Value::Integer(1)]);
+    }
+    assert_integrity(&db);
 }
 
 #[test]

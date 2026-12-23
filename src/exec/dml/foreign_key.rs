@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sql::ast::Assignment;
 
 pub(in crate::exec) fn foreign_key_mismatch(child: &str, parent: &str) -> Error {
     Error::Message(format!(
@@ -541,6 +542,8 @@ pub(in crate::exec) fn delete_child_row(
     let delete = Delete {
         table: table.to_owned(),
         schema: None,
+        alias: None,
+        with: None,
         filter: Some(filter),
         returning: Vec::new(),
     };
@@ -562,20 +565,21 @@ pub(in crate::exec) fn update_child_row(
     let Some(filter) = row_identity_filter(pager, table, rowid, values)? else {
         return Ok(());
     };
-    let assignments: Vec<(String, Expr)> = fk
+    let assignments: Vec<Assignment> = fk
         .columns
         .iter()
         .zip(replacements)
-        .map(|(&column, value)| {
-            (
-                def.columns[column].name.clone(),
-                Expr::Literal(value_to_literal(value.clone())),
-            )
+        .map(|(&column, value)| Assignment {
+            columns: vec![def.columns[column].name.clone()],
+            value: Expr::Literal(value_to_literal(value.clone())),
         })
         .collect();
     let update = Update {
         table: table.to_owned(),
         schema: None,
+        alias: None,
+        with: None,
+        from: Vec::new(),
         assignments,
         filter: Some(filter),
         conflict: None,
