@@ -122,15 +122,16 @@ pub(in crate::exec) fn resolve_upsert_target(
         .map(|column| column.to_ascii_lowercase())
         .collect();
     wanted.sort();
-    // Duplicate columns never match a constraint.
-    if wanted.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(Error::Message(
-            "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".to_owned(),
-        ));
-    }
-    if let Some(alias) = alias_index {
-        let alias_name = def.columns[alias].name.to_ascii_lowercase();
-        if wanted.len() == 1 && (wanted[0] == alias_name || wanted[0] == "rowid") {
+    if wanted.len() == 1 {
+        // A declared column keeps its name; only an otherwise unknown
+        // `rowid`/`_rowid_`/`oid` names the hidden rowid.
+        let named_column = def
+            .columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(&wanted[0]));
+        let is_alias = alias_index
+            .is_some_and(|alias| wanted[0] == def.columns[alias].name.to_ascii_lowercase());
+        if is_alias || (!named_column && eval::is_rowid_name(&wanted[0])) {
             return Ok(ConflictSource::Rowid);
         }
     }
@@ -138,13 +139,20 @@ pub(in crate::exec) fn resolve_upsert_target(
         if !index.unique {
             continue;
         }
+        // SQLite cannot match a conflict target against an index that holds
+        // the INTEGER PRIMARY KEY alias: the target term resolves to the
+        // rowid, while the index column is an ordinary column expression.
+        if alias_index.is_some_and(|alias| index.column_indices.contains(&alias)) {
+            continue;
+        }
         let mut columns: Vec<String> = index
             .column_indices
             .iter()
             .map(|&column| def.columns[column].name.to_ascii_lowercase())
             .collect();
+        // Repeated index columns are kept: UNIQUE(a, a) matches only a
+        // target that names `a` twice.
         columns.sort();
-        columns.dedup();
         if columns == wanted {
             return Ok(ConflictSource::Index(position));
         }
@@ -200,6 +208,7 @@ pub(in crate::exec) fn matching_upsert<'a>(
 pub(in crate::exec) fn replace_delete_row(
     pager: &mut Pager,
     table: &str,
+    def: &TableDef,
     root: u32,
     indexes: &[IndexInfo],
     columns: &[String],
@@ -236,6 +245,9 @@ pub(in crate::exec) fn replace_delete_row(
     }
     delete_index_entries(pager, indexes, &resolved, Some(rowid))?;
     BtreeWriter::table(pager, root).delete_row(rowid)?;
+    // A REPLACE delete runs the parent-side foreign key actions, like a
+    // DELETE statement does.
+    parent_foreign_key_actions(pager, table, def, &resolved, None)?;
     if fire {
         trigger::fire(
             pager,

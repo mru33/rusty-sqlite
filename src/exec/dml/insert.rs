@@ -9,8 +9,44 @@ enum InsertTarget {
     Rowid,
 }
 
+/// The table name as written, for error messages.
+fn insert_target_name(insert: &Insert) -> String {
+    match &insert.schema {
+        Some(schema) => format!("{schema}.{}", insert.table),
+        None => insert.table.clone(),
+    }
+}
+
+/// SQLite rejects a VALUES list whose rows do not all have the same width
+/// before it looks at the table.
+fn check_values_widths(rows: &[Vec<Expr>]) -> Result<()> {
+    let Some(first) = rows.first() else {
+        return Ok(());
+    };
+    if rows.iter().any(|row| row.len() != first.len()) {
+        return Err(Error::Message(
+            "all VALUES must have the same number of terms".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The error for a row whose width does not match the INSERT target.
+fn width_error(table: &str, expected: usize, found: usize, named_columns: bool) -> Error {
+    if named_columns {
+        Error::Message(format!("{found} values for {expected} columns"))
+    } else {
+        Error::Message(format!(
+            "table {table} has {expected} columns but {found} values were supplied"
+        ))
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
+    if let InsertSource::Values(rows) = &insert.source {
+        check_values_widths(rows)?;
+    }
     if insert.with.is_some() {
         let mut resolved = insert.clone();
         resolve_insert_ctes(&mut resolved)?;
@@ -58,7 +94,10 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     // table has one, and the hidden rowid otherwise.
                     return Ok(alias_index.map_or(InsertTarget::Rowid, InsertTarget::Column));
                 }
-                Err(Error::NoSuchColumn(name.clone()))
+                Err(Error::Message(format!(
+                    "table {} has no column named {name}",
+                    insert_target_name(insert)
+                )))
             })
             .collect::<Result<_>>()?
     };
@@ -96,7 +135,20 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             }
             out
         }
-        InsertSource::Select(query) => execute_query(pager, query)?.rows,
+        InsertSource::Select(query) => {
+            let result = execute_query(pager, query)?;
+            // SQLite checks the SELECT's width when it prepares the
+            // statement, even when the SELECT returns no rows.
+            if result.columns.len() != target_indices.len() {
+                return Err(width_error(
+                    &insert_target_name(insert),
+                    target_indices.len(),
+                    result.columns.len(),
+                    !insert.columns.is_empty(),
+                ));
+            }
+            result.rows
+        }
         InsertSource::DefaultValues => vec![Vec::new()],
     };
 
@@ -107,15 +159,12 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
     for row in &input_rows {
         if row.len() != target_indices.len() {
-            return Err(Error::Message(if insert.columns.is_empty() {
-                format!(
-                    "table {table_name} has {} columns but {} values were supplied",
-                    target_indices.len(),
-                    row.len()
-                )
-            } else {
-                format!("{} values for {} columns", row.len(), target_indices.len())
-            }));
+            return Err(width_error(
+                &insert_target_name(insert),
+                target_indices.len(),
+                row.len(),
+                !insert.columns.is_empty(),
+            ));
         }
 
         let mut values = default_values(&def)?;
@@ -189,7 +238,16 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         };
         // The rowid is known now: recompute generated columns that read it.
         compute_generated(&def, &mut values, Some(rowid), false)?;
-        let resolved = image_values(&values, alias_index, rowid);
+        let mut resolved = image_values(&values, alias_index, rowid);
+
+        // REPLACE turns a NOT NULL violation into the column's default.
+        if action == ConflictAction::Replace
+            && apply_replace_defaults(&def, &mut values, alias_index)?
+        {
+            compute_generated(&def, &mut values, Some(rowid), false)?;
+            check_strict_types(&table_name, &def, &values)?;
+            resolved = image_values(&values, alias_index, rowid);
+        }
 
         // NOT NULL and CHECK: IGNORE skips, REPLACE still aborts.
         if let Err(err) = check_constraints(&table_name, &def, &resolved, Some(rowid)) {
@@ -249,6 +307,9 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                         )? {
                             returned.push(returned_row);
                         }
+                        // A DO UPDATE runs UPDATE triggers, which may have
+                        // inserted rows of their own.
+                        allocator.refresh(pager, root)?;
                     }
                 }
                 break;
@@ -261,6 +322,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     if !replace_delete_row(
                         pager,
                         &table_name,
+                        &def,
                         root,
                         &indexes,
                         &columns,
@@ -272,6 +334,10 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     )? {
                         let message = source.message(&table_name, &def, &indexes, alias_index);
                         return Err(Error::Constraint(message));
+                    }
+                    if fire {
+                        // AFTER DELETE triggers may have inserted rows.
+                        allocator.refresh(pager, root)?;
                     }
                     // Another constraint may now be free; re-check from the
                     // start so the delete order stays rowid then newest index.
@@ -405,7 +471,12 @@ pub(in crate::exec) fn execute_insert_view(
                 columns
                     .iter()
                     .position(|column| column.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| Error::NoSuchColumn(name.clone()))
+                    .ok_or_else(|| {
+                        Error::Message(format!(
+                            "table {} has no column named {name}",
+                            insert_target_name(insert)
+                        ))
+                    })
             })
             .collect::<Result<_>>()?
     };
@@ -422,18 +493,30 @@ pub(in crate::exec) fn execute_insert_view(
             }
             out
         }
-        InsertSource::Select(query) => execute_query(pager, query)?.rows,
+        InsertSource::Select(query) => {
+            let result = execute_query(pager, query)?;
+            if result.columns.len() != target_indices.len() {
+                return Err(width_error(
+                    &insert_target_name(insert),
+                    target_indices.len(),
+                    result.columns.len(),
+                    !insert.columns.is_empty(),
+                ));
+            }
+            result.rows
+        }
         InsertSource::DefaultValues => vec![Vec::new()],
     };
 
     let mut returned = Vec::new();
     for row in &input_rows {
         if row.len() != target_indices.len() {
-            return Err(Error::Constraint(format!(
-                "{} values for {} columns",
+            return Err(width_error(
+                &insert_target_name(insert),
+                target_indices.len(),
                 row.len(),
-                target_indices.len()
-            )));
+                !insert.columns.is_empty(),
+            ));
         }
         let mut values = vec![Value::Null; columns.len()];
         for (value, &index) in row.iter().zip(&target_indices) {

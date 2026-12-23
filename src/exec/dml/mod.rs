@@ -271,6 +271,28 @@ pub(in crate::exec) fn default_values(def: &TableDef) -> Result<Vec<Value>> {
     Ok(values)
 }
 
+/// Applies the REPLACE rule for NOT NULL: a NULL in a column that has a
+/// default becomes that default. Returns whether any value changed.
+pub(in crate::exec) fn apply_replace_defaults(
+    def: &TableDef,
+    values: &mut [Value],
+    alias_index: Option<usize>,
+) -> Result<bool> {
+    let affinities = column_affinities(def);
+    let mut changed = false;
+    for &index in &def.not_null {
+        if Some(index) == alias_index || !values.get(index).is_none_or(Value::is_null) {
+            continue;
+        }
+        let Some((_, expr)) = def.defaults.iter().find(|(target, _)| *target == index) else {
+            continue;
+        };
+        values[index] = eval_constant(expr)?.apply_affinity(affinities[index]);
+        changed = true;
+    }
+    Ok(changed)
+}
+
 /// Enforces NOT NULL and CHECK constraints for one row.
 #[allow(clippy::float_cmp)]
 pub(in crate::exec) fn check_constraints(

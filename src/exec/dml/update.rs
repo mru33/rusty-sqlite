@@ -213,14 +213,30 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             new_values[index] = Value::Null;
         }
         compute_generated(&def, &mut new_values, Some(new_rowid), false)?;
-        let resolved = image_values(&new_values, alias_index, new_rowid);
-        let new_image = RowImage::collated(
+        let mut resolved = image_values(&new_values, alias_index, new_rowid);
+        let mut new_image = RowImage::collated(
             columns.clone(),
             resolved.clone(),
             Some(new_rowid),
             collations.clone(),
         )
         .with_alias_index(alias_index);
+
+        // REPLACE turns a NOT NULL violation into the column's default.
+        if action == ConflictAction::Replace
+            && apply_replace_defaults(&def, &mut new_values, alias_index)?
+        {
+            compute_generated(&def, &mut new_values, Some(new_rowid), false)?;
+            check_strict_types(&update.table, &def, &new_values)?;
+            resolved = image_values(&new_values, alias_index, new_rowid);
+            new_image = RowImage::collated(
+                columns.clone(),
+                resolved.clone(),
+                Some(new_rowid),
+                collations.clone(),
+            )
+            .with_alias_index(alias_index);
+        }
 
         // SQLite checks constraints after BEFORE triggers, so RAISE(IGNORE)
         // can suppress a violation.
@@ -254,6 +270,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     if !replace_delete_row(
                         pager,
                         &update.table,
+                        &def,
                         root,
                         &indexes,
                         &columns,
@@ -313,6 +330,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     if !replace_delete_row(
                         pager,
                         &update.table,
+                        &def,
                         root,
                         &indexes,
                         &columns,
