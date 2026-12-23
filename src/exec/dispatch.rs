@@ -169,6 +169,7 @@ pub(in crate::exec) fn may_write(statement: &Statement) -> bool {
             | Statement::DropView(_)
             | Statement::DropTrigger(_)
             | Statement::AlterTable(_)
+            | Statement::Analyze { .. }
             | Statement::Pragma(_)
     )
 }
@@ -359,8 +360,39 @@ fn execute_statement_inner(pager: &mut Pager, statement: &Statement) -> Result<Q
         Statement::CreateVirtualTable(create) => {
             Err(Error::Message(format!("no such module: {}", create.module)))
         }
-        Statement::Explain { .. } => Err(Error::Unsupported("EXPLAIN")),
-        Statement::Analyze { .. } => Err(Error::Unsupported("ANALYZE")),
+        Statement::Explain {
+            query_plan,
+            statement,
+        } => {
+            if *query_plan {
+                explain_query_plan(pager, statement)
+            } else {
+                // The VDBE bytecode listing is not modelled.
+                Err(Error::Unsupported("EXPLAIN"))
+            }
+        }
+        Statement::Analyze { schema, name } => {
+            match schema.as_deref() {
+                Some(schema_name)
+                    if !schema_name.eq_ignore_ascii_case("main")
+                        && !schema_name.eq_ignore_ascii_case("temp") =>
+                {
+                    let Some(index) = pager.attached_index(schema_name) else {
+                        return Err(Error::TableNotFound(format!(
+                            "{schema_name}.{}",
+                            name.as_deref().unwrap_or("")
+                        )));
+                    };
+                    let _ = with_database(pager, DatabaseTarget::Attached(index), |sub| {
+                        analyze(sub, None, name.as_deref())
+                    })?;
+                }
+                _ => {
+                    let _ = analyze(pager, schema.as_deref(), name.as_deref())?;
+                }
+            }
+            Ok(empty_result())
+        }
         Statement::Reindex { schema, name } => {
             execute_reindex(pager, schema.as_deref(), name.as_deref())?;
             Ok(empty_result())

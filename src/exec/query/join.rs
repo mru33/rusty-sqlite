@@ -5,37 +5,54 @@ pub(in crate::exec) fn lookup_kind(info: &TableInfo, column_index: usize) -> Opt
     if info.alias_indices.contains(&column_index) {
         return Some(Lookup::Rowid);
     }
-    info.indexes
+    let mut best: Option<(&IndexInfo, i64)> = None;
+    for index in info
+        .indexes
         .iter()
-        .find(|index| index.column_indices.first() == Some(&column_index))
-        .cloned()
-        .map(Lookup::Index)
+        .filter(|index| index.column_indices.first() == Some(&column_index))
+    {
+        let rows = index_name(info, index)
+            .and_then(|name| info.stats.index_prefix_rows(name, 1))
+            .unwrap_or(i64::MAX);
+        // Ties go to the index created last, like the equality planner.
+        if best.is_none_or(|(_, best_rows)| rows <= best_rows) {
+            best = Some((index, rows));
+        }
+    }
+    best.map(|(index, _)| Lookup::Index(index.clone()))
 }
 
-/// Matches `ON left_expr = right.column` against the table being joined.
-pub(in crate::exec) fn join_equality<'a>(
+/// Every `left_expr = right.column` conjunct of an ON clause.
+pub(in crate::exec) fn join_equalities<'a>(
     on: Option<&'a Expr>,
     info: &TableInfo,
-) -> Option<(&'a Expr, usize)> {
-    let Some(Expr::Binary {
-        left,
-        op: BinaryOp::Eq,
-        right,
-    }) = on
-    else {
-        return None;
+) -> Vec<(&'a Expr, usize)> {
+    let Some(on) = on else {
+        return Vec::new();
     };
-    if let Expr::Column { table, name } = &**left
-        && let Some(index) = resolve_right_column(info, table.as_deref(), name)
-    {
-        return Some((right, index));
+    let mut equalities = Vec::new();
+    for conjunct in split_conjuncts(on) {
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = conjunct
+        else {
+            continue;
+        };
+        if let Expr::Column { table, name } = &**left
+            && let Some(index) = resolve_right_column(info, table.as_deref(), name)
+        {
+            equalities.push((&**right, index));
+            continue;
+        }
+        if let Expr::Column { table, name } = &**right
+            && let Some(index) = resolve_right_column(info, table.as_deref(), name)
+        {
+            equalities.push((&**left, index));
+        }
     }
-    if let Expr::Column { table, name } = &**right
-        && let Some(index) = resolve_right_column(info, table.as_deref(), name)
-    {
-        return Some((left, index));
-    }
-    None
+    equalities
 }
 
 pub(in crate::exec) fn resolve_right_column(
@@ -62,47 +79,59 @@ pub(in crate::exec) fn join_with_lookup(
     mut left: Source,
     info: &TableInfo,
     lookup: &Lookup,
-    left_expr: &Expr,
+    left_exprs: &[Expr],
     is_left_join: bool,
     outer: Option<&RowContext<'_>>,
 ) -> Result<Source> {
     let right_width = info.columns.len();
-    let right_affinity = match lookup {
-        Lookup::Rowid => Affinity::Integer,
-        Lookup::Index(index) => index
-            .column_indices
-            .first()
-            .and_then(|&index| info.affinities.get(index))
-            .copied()
-            .unwrap_or_default(),
+    let right_affinities: Vec<Option<Affinity>> = match lookup {
+        Lookup::Rowid => vec![Some(Affinity::Integer)],
+        Lookup::Index(index) => (0..left_exprs.len())
+            .map(|position| {
+                index
+                    .column_indices
+                    .get(position)
+                    .and_then(|&column| info.affinities.get(column))
+                    .copied()
+            })
+            .collect(),
     };
-    let (left_conversion, _) = eval::affinity_pair(
-        expression_affinity(left_expr, &left.tables),
-        Some(right_affinity),
-    );
+    let left_conversions: Vec<Option<Affinity>> = left_exprs
+        .iter()
+        .zip(&right_affinities)
+        .map(|(expr, right)| eval::affinity_pair(expression_affinity(expr, &left.tables), *right).0)
+        .collect();
     let mut rows = Vec::new();
 
     for left_row in &left.rows {
         let scope = row_scope(&left.tables, left_row);
         let context = RowContext::nested(&scope, outer);
         let mut hooks = ExecutorHooks { pager: &mut *pager };
-        let key = eval::eval_with(left_expr, &context, &mut hooks)?;
+        let mut keys = Vec::with_capacity(left_exprs.len());
+        let mut has_null = false;
+        for (expr, conversion) in left_exprs.iter().zip(&left_conversions) {
+            let key = eval::eval_with(expr, &context, &mut hooks)?;
+            // A NULL (or NaN) key never compares equal, even to an index entry
+            // that also holds NULL.
+            if key.is_null() || key.is_nan() {
+                has_null = true;
+                break;
+            }
+            keys.push(eval::apply_optional_affinity(key, *conversion));
+        }
 
-        // A NULL (or NaN) key never compares equal, even to an index entry
-        // that also holds NULL.
-        let matches = if key.is_null() || key.is_nan() {
+        let matches = if has_null {
             Vec::new()
         } else {
-            let key = eval::apply_optional_affinity(key, left_conversion);
             match lookup {
-                Lookup::Rowid => match key.apply_affinity(Affinity::Integer) {
+                Lookup::Rowid => match keys[0].apply_affinity(Affinity::Integer) {
                     Value::Integer(rowid) => match table::lookup(pager, info.root, rowid)? {
                         Some(values) => vec![(rowid, values)],
                         None => Vec::new(),
                     },
                     _ => Vec::new(),
                 },
-                Lookup::Index(index) => index_lookup(pager, index, &key, info.root)?,
+                Lookup::Index(index) => index_lookup(pager, index, &keys, info.root)?,
             }
         };
 
@@ -477,62 +506,133 @@ pub(in crate::exec) fn join_on(table_ref: &TableRef) -> Option<&Expr> {
     table_ref.on.as_ref().or_else(|| table_ref.join_on())
 }
 
-/// The column and expression a join can probe an index with, if any. Besides
-/// `ON left = right.col`, a single BINARY, unmerged `USING` column qualifies.
+/// The expressions a join can probe an index with, in index-prefix order,
+/// plus the chosen lookup.
 ///
-/// Probing evaluates the expression against the rows collected so far, so it
-/// is only offered when that means the same as evaluating it after the join:
-/// the expression must not reference the table being joined, and the
-/// comparison must not convert the right-hand column (its stored value is what
-/// the index is probed with).
+/// Candidates are `ON left = right.col` equalities and a single BINARY,
+/// unmerged `USING` column. Probing evaluates the expressions against the rows
+/// collected so far, so it is only offered when that means the same as
+/// evaluating after the join: each expression must not reference the table
+/// being joined, and the comparison must not convert the right-hand column
+/// (its stored value is what the index is probed with).
 pub(in crate::exec) fn probe_for_join(
     table_ref: &TableRef,
     info: &TableInfo,
     tables: &[SourceTable],
     pairs: &[UsingPair],
     left_width: usize,
-) -> Option<(Expr, usize)> {
-    if let Some((left_expr, column_index)) = join_equality(join_on(table_ref), info) {
-        if !resolves_outside_right(left_expr, tables, info) {
-            return None;
+    filter: Option<&Expr>,
+) -> Option<(Vec<Expr>, Lookup)> {
+    // The probe replaces the whole ON clause, so only use it when every
+    // conjunct is an equality the index can answer; otherwise the nested
+    // loop must still evaluate the remaining conditions.
+    let on = join_on(table_ref);
+    let equalities = join_equalities(on, info);
+    if equalities.len() != on.map_or(0, |on| split_conjuncts(on).len()) {
+        return None;
+    }
+    // WHERE equalities that tie the right table to the tables already read
+    // are probes too; the WHERE clause still runs afterwards.
+    let mut raw = equalities;
+    if let Some(filter) = filter {
+        raw.extend(join_equalities(Some(filter), info));
+    }
+    let mut candidates: Vec<(Expr, usize)> = Vec::new();
+    for (expr, column) in raw {
+        if candidates.iter().any(|(_, existing)| *existing == column) {
+            continue;
         }
-        let right_affinity = info.affinities.get(column_index).copied();
-        let (_, right_conversion) =
-            eval::affinity_pair(expression_affinity(left_expr, tables), right_affinity);
-        if right_conversion.is_some() {
-            return None;
+        let (_, right_conversion) = eval::affinity_pair(
+            expression_affinity(expr, tables),
+            info.affinities.get(column).copied(),
+        );
+        if right_conversion.is_none() && resolves_outside_right(expr, tables, info) {
+            candidates.push((expr.clone(), column));
         }
-        return Some((left_expr.clone(), column_index));
     }
-    let [pair] = pairs else {
-        return None;
-    };
-    let (table, column) = locate_column(tables, pair.left);
-    let source = &tables[table];
-    let usable = source.is_visible(column)
-        && source.merged[column].is_none()
-        && !source.name.is_empty()
-        && pair.collation == Collation::Binary;
-    if !usable {
-        return None;
+    if candidates.is_empty()
+        && let [pair] = pairs
+    {
+        let (table, column) = locate_column(tables, pair.left);
+        let source = &tables[table];
+        let usable = source.is_visible(column)
+            && source.merged[column].is_none()
+            && !source.name.is_empty()
+            && pair.collation == Collation::Binary;
+        let right = pair.right.checked_sub(left_width);
+        if usable && let Some(right) = right {
+            let (_, right_conversion) = eval::affinity_pair(
+                source.affinities.get(column).copied(),
+                info.affinities.get(right).copied(),
+            );
+            if right_conversion.is_none() {
+                candidates.push((
+                    Expr::Column {
+                        table: Some(source.name.clone()),
+                        name: source.columns[column].clone(),
+                    },
+                    right,
+                ));
+            }
+        }
     }
-    let right_affinity = pair
-        .right
-        .checked_sub(left_width)
-        .and_then(|right| info.affinities.get(right))
-        .copied();
-    let (_, right_conversion) =
-        eval::affinity_pair(source.affinities.get(column).copied(), right_affinity);
-    if right_conversion.is_some() {
-        return None;
+
+    let mut best: Option<(Vec<Expr>, Lookup, usize, i64)> = None;
+    for (_, column) in &candidates {
+        let Some(lookup) = lookup_kind(info, *column) else {
+            continue;
+        };
+        let Some(exprs) = align_join_probe(&candidates, &lookup, info, tables) else {
+            continue;
+        };
+        let rows = match &lookup {
+            Lookup::Rowid => 1,
+            Lookup::Index(index) => index_name(info, index)
+                .and_then(|name| info.stats.index_prefix_rows(name, exprs.len()))
+                .unwrap_or(i64::MAX),
+        };
+        let score = (exprs.len(), -rows.min(i64::MAX - 1));
+        let better = best.as_ref().is_none_or(|(_, _, best_len, best_rows)| {
+            score.0 > *best_len || (score.0 == *best_len && rows <= *best_rows)
+        });
+        if better {
+            best = Some((exprs, lookup, score.0, rows));
+        }
     }
-    Some((
-        Expr::Column {
-            table: Some(source.name.clone()),
-            name: source.columns[column].clone(),
-        },
-        pair.right - left_width,
-    ))
+    best.map(|(exprs, lookup, _, _)| (exprs, lookup))
+}
+
+/// Orders and truncates candidate equalities to the leading prefix of the
+/// chosen lookup, checking each term's collation.
+fn align_join_probe(
+    candidates: &[(Expr, usize)],
+    lookup: &Lookup,
+    info: &TableInfo,
+    tables: &[SourceTable],
+) -> Option<Vec<Expr>> {
+    match lookup {
+        Lookup::Rowid => {
+            let (expr, _column) = candidates
+                .iter()
+                .find(|(_, column)| info.alias_indices.contains(column))?;
+            Some(vec![expr.clone()])
+        }
+        Lookup::Index(index) => {
+            let mut exprs = Vec::new();
+            for (position, &column) in index.column_indices.iter().enumerate() {
+                let Some((expr, _)) = candidates.iter().find(|(_, key)| *key == column) else {
+                    break;
+                };
+                if index.key_info.field(position).collation
+                    != join_probe_collation(expr, column, info, tables)
+                {
+                    break;
+                }
+                exprs.push(expr.clone());
+            }
+            if exprs.is_empty() { None } else { Some(exprs) }
+        }
+    }
 }
 
 /// Affinity of an expression given only the metadata of `tables`.

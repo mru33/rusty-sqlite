@@ -137,7 +137,40 @@ pub(in crate::exec) fn execute_select_scalar(
     } else {
         None
     };
-    let mut source = load_from(pager, &select.from, select.filter.as_ref(), outer, row_cap)?;
+    let order_hint: Vec<(Expr, bool)> = if select.from.len() == 1 {
+        let mut hint = Vec::with_capacity(select.order_by.len());
+        for term in &select.order_by {
+            // An index scan uses SQLite's default NULL placement: first for
+            // ASC, last for DESC. An explicit opposite NULLS order needs the
+            // sorter, so drop the hint.
+            let nulls_ok = match term.nulls {
+                None => true,
+                Some(crate::sql::ast::NullsOrder::First) => !term.descending,
+                Some(crate::sql::ast::NullsOrder::Last) => term.descending,
+            };
+            if let Ok(expr) = resolve_order_expr(&term.expr, select)
+                && nulls_ok
+            {
+                hint.push((expr, term.descending));
+            } else {
+                hint.clear();
+                break;
+            }
+        }
+        hint
+    } else {
+        Vec::new()
+    };
+    let needed = NeededColumns::collect(select);
+    let mut source = load_from_hinted(
+        pager,
+        &select.from,
+        select.filter.as_ref(),
+        outer,
+        row_cap,
+        &order_hint,
+        Some(&needed),
+    )?;
 
     if let Some(filter) = &select.filter {
         let filter = resolve_where_aliases(pager, filter, select, &source.tables)?;
@@ -320,11 +353,9 @@ pub(in crate::exec) fn execute_select_scalar(
                 // SQLite returns for a scalar subquery's first row.
                 rows.truncate(boundary);
             } else {
-                // Only the first `boundary` rows can survive, so partition in
-                // linear time and sort just those.
-                rows.select_nth_unstable_by(boundary, |(left, _), (right, _)| {
-                    compare_order_keys(left, right, &order_terms)
-                });
+                // Ties must keep their scan order, so sort before cutting:
+                // an unstable partition could reorder equal keys.
+                sort_rows_by_keys(&mut rows, &order_terms);
                 rows.truncate(boundary);
             }
         }
@@ -439,12 +470,13 @@ pub(in crate::exec) fn try_vector_select(
         .as_ref()
         .and_then(|filter| rowid_bounds(filter, &info));
     if bounds.is_none()
-        && select.filter.as_ref().is_some_and(|filter| {
-            equality_probe(filter, &info.columns, &info.collations, &info.indexes).is_some()
-        })
+        && select
+            .filter
+            .as_ref()
+            .is_some_and(|filter| best_index_range(filter, &info).is_some())
     {
-        // The indexed probe returns rows in index order, which the scan
-        // cannot reproduce: keep the old path.
+        // An index probe returns rows in index order, which the scan cannot
+        // reproduce: keep the old path.
         return Ok(None);
     }
 

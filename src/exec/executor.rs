@@ -16,11 +16,11 @@ use crate::{
             AlterTable, AlterTableAction, AutoIndex, BinaryOp, Compound, CompoundOp,
             ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Delete, DropIndex,
             DropTable, DropTrigger, DropView, Expr, ForeignKey, ForeignKeyAction, FrameBound,
-            FrameExclude, FrameSpec, FrameUnits, GeneratedColumn, GeneratedKind, IndexOrigin,
-            IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind, Literal, OrderTerm,
-            Query, RaiseAction, RecursiveCte, Select, SelectItem, Statement, TableDef, TableRef,
-            TableSource, TriggerTiming, Update, Upsert, UpsertAction, UpsertTarget, WindowDef,
-            WindowSpec, With,
+            FrameExclude, FrameSpec, FrameUnits, GeneratedColumn, GeneratedKind, IndexChoice,
+            IndexOrigin, IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind, Literal,
+            OrderTerm, Query, RaiseAction, RecursiveCte, Select, SelectItem, Statement, TableDef,
+            TableRef, TableSource, TriggerTiming, Update, Upsert, UpsertAction, UpsertTarget,
+            WindowDef, WindowSpec, With,
         },
         parser,
     },
@@ -60,19 +60,25 @@ use super::vector::{
 
 // Feature modules. Declared here (with explicit paths) so they stay
 // descendants of this module and keep access to its private helpers.
+#[path = "analyze.rs"]
+mod analyze;
 #[path = "ddl/mod.rs"]
 mod ddl;
 #[path = "dispatch.rs"]
 mod dispatch;
 #[path = "dml/mod.rs"]
 mod dml;
+#[path = "plan.rs"]
+mod plan;
 #[path = "query/mod.rs"]
 mod query;
 
+pub use analyze::analyze;
 pub(in crate::exec) use ddl::*;
 pub(in crate::exec) use dispatch::*;
 pub use dispatch::{execute, execute_all, execute_all_with_params, execute_with_params};
 pub(in crate::exec) use dml::*;
+pub use plan::explain_query_plan;
 pub(in crate::exec) use query::*;
 
 /// The result of a query.
@@ -879,6 +885,12 @@ pub(in crate::exec) struct TableInfo {
     affinities: Vec<Affinity>,
     alias_indices: Vec<usize>,
     indexes: Vec<IndexInfo>,
+    /// Index name per index root page, for `sqlite_stat1` lookups.
+    index_names: Vec<(u32, String)>,
+    /// Parsed `sqlite_stat1` (empty when the database was never analyzed).
+    stats: Statistics,
+    /// `INDEXED BY` / `NOT INDEXED` on this FROM item.
+    index_choice: Option<IndexChoice>,
     without_rowid: bool,
     /// Declared defaults, used to pad records written before ADD COLUMN.
     defaults: Vec<(usize, Expr)>,

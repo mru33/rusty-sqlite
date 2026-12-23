@@ -11,6 +11,7 @@ mod limits;
 mod names;
 mod order;
 mod select;
+mod stats;
 mod subquery;
 mod window;
 
@@ -24,5 +25,6 @@ pub(in crate::exec) use limits::*;
 pub(in crate::exec) use names::*;
 pub(in crate::exec) use order::*;
 pub(in crate::exec) use select::*;
+pub(in crate::exec) use stats::*;
 pub(in crate::exec) use subquery::*;
 pub(in crate::exec) use window::*;
