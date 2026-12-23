@@ -65,6 +65,7 @@ mod hooks;
 mod memory;
 mod serialize;
 mod stmt;
+mod str;
 mod thread;
 mod value;
 mod version;
@@ -140,6 +141,7 @@ pub use stmt::{
     sqlite3_sql, sqlite3_step, sqlite3_stmt, sqlite3_stmt_busy, sqlite3_stmt_explain,
     sqlite3_stmt_isexplain, sqlite3_stmt_readonly, sqlite3_stmt_status, sqlite3_transfer_bindings,
 };
+pub use str::*;
 pub use thread::{
     SQLITE_CONFIG_MULTITHREAD, SQLITE_CONFIG_SERIALIZED, SQLITE_CONFIG_SINGLETHREAD,
     SQLITE_MUTEX_FAST, SQLITE_MUTEX_RECURSIVE, SQLITE_MUTEX_STATIC_MAIN, sqlite3_config,
