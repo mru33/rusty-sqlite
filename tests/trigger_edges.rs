@@ -502,3 +502,56 @@ fn returning_in_a_trigger_body_is_rejected() {
         "cannot use RETURNING in a trigger",
     );
 }
+
+#[test]
+fn foreign_key_delete_actions_fire_child_triggers() {
+    assert_script(
+        "fk_delete_cascade",
+        "PRAGMA foreign_keys = on;\
+         CREATE TABLE p(id INTEGER PRIMARY KEY);\
+         CREATE TABLE c(pid REFERENCES p(id) ON DELETE CASCADE, x);\
+         CREATE TABLE log(y);\
+         CREATE TRIGGER ad AFTER DELETE ON c BEGIN INSERT INTO log VALUES('del ' || OLD.x); END;\
+         CREATE TRIGGER ai AFTER INSERT ON c BEGIN INSERT INTO log VALUES('ins ' || NEW.x); END;\
+         INSERT INTO p VALUES(1);\
+         INSERT INTO c VALUES(1, 'a'), (1, 'b');\
+         DELETE FROM p WHERE id = 1;\
+         SELECT * FROM log;\
+         SELECT * FROM c;",
+    );
+}
+
+#[test]
+fn foreign_key_update_cascade_fires_child_triggers() {
+    assert_script(
+        "fk_update_cascade",
+        "PRAGMA foreign_keys = on;\
+         CREATE TABLE p(id INTEGER PRIMARY KEY);\
+         CREATE TABLE c(pid REFERENCES p(id) ON UPDATE CASCADE, x);\
+         CREATE TABLE log(y);\
+         CREATE TRIGGER au AFTER UPDATE ON c BEGIN \
+             INSERT INTO log VALUES('upd ' || OLD.pid || '>' || NEW.pid || ' ' || OLD.x);\
+         END;\
+         INSERT INTO p VALUES(1);\
+         INSERT INTO c VALUES(1, 'a');\
+         UPDATE p SET id = 2;\
+         SELECT * FROM log;\
+         SELECT * FROM c;",
+    );
+}
+
+#[test]
+fn trigger_body_cte_and_upsert_see_old_and_new() {
+    assert_script(
+        "cte_upsert_body",
+        "CREATE TABLE u(k PRIMARY KEY, v);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER ui AFTER INSERT ON u BEGIN \
+             INSERT INTO u VALUES(NEW.k + 10, NEW.v) ON CONFLICT(k) DO UPDATE SET v = NEW.v + 100;\
+             INSERT INTO log WITH src(z) AS (SELECT NEW.k) SELECT 'row ' || z FROM src;\
+         END;\
+         INSERT INTO u VALUES(1, 5);\
+         SELECT 'u', k, v FROM u ORDER BY k;\
+         SELECT * FROM log;",
+    );
+}
