@@ -122,8 +122,12 @@ pub use hooks::{
     sqlite3_wal_hook,
 };
 pub use memory::{
-    sqlite3_free, sqlite3_malloc, sqlite3_malloc64, sqlite3_msize, sqlite3_realloc,
-    sqlite3_realloc64,
+    SQLITE_STATUS_MALLOC_COUNT, SQLITE_STATUS_MALLOC_SIZE, SQLITE_STATUS_MEMORY_USED,
+    SQLITE_STATUS_PAGECACHE_OVERFLOW, SQLITE_STATUS_PAGECACHE_SIZE, SQLITE_STATUS_PAGECACHE_USED,
+    SQLITE_STATUS_PARSER_STACK, SQLITE_STATUS_SCRATCH_SIZE, sqlite3_free,
+    sqlite3_hard_heap_limit64, sqlite3_malloc, sqlite3_malloc64, sqlite3_memory_highwater,
+    sqlite3_memory_used, sqlite3_msize, sqlite3_realloc, sqlite3_realloc64, sqlite3_release_memory,
+    sqlite3_soft_heap_limit64, sqlite3_status, sqlite3_status64,
 };
 pub use serialize::{
     SQLITE_DESERIALIZE_FREEONCLOSE, SQLITE_DESERIALIZE_READONLY, SQLITE_DESERIALIZE_RESIZEABLE,

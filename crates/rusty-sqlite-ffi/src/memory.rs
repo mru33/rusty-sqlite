@@ -6,8 +6,100 @@
 //! byte image (which may contain NULs) rather than a NUL-terminated string.
 
 use core::ffi::{c_char, c_int, c_void};
-use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::alloc::{GlobalAlloc, Layout, System, alloc_zeroed, dealloc};
 use std::ptr;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+/// Bytes currently allocated through the Rust allocator.
+static MEMORY_USED: AtomicUsize = AtomicUsize::new(0);
+/// Peak of [`MEMORY_USED`].
+static MEMORY_PEAK: AtomicUsize = AtomicUsize::new(0);
+/// Number of live allocations.
+static ALLOCATION_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Advisory hard heap limit in bytes (0 or negative means none).
+static HARD_LIMIT: AtomicI64 = AtomicI64::new(0);
+/// Advisory soft heap limit in bytes (0 or negative means none).
+static SOFT_LIMIT: AtomicI64 = AtomicI64::new(0);
+
+/// Allocator that tracks the current and peak heap use for
+/// `sqlite3_memory_used`/`sqlite3_status`.
+pub struct CountingAllocator;
+
+fn record_allocation(size: usize) {
+    let used = MEMORY_USED.fetch_add(size, Ordering::Relaxed) + size;
+    ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut peak = MEMORY_PEAK.load(Ordering::Relaxed);
+    while used > peak {
+        match MEMORY_PEAK.compare_exchange_weak(peak, used, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(current) => peak = current,
+        }
+    }
+}
+
+fn record_free(size: usize) {
+    MEMORY_USED.fetch_sub(size, Ordering::Relaxed);
+    ALLOCATION_COUNT.fetch_sub(1, Ordering::Relaxed);
+}
+
+// SAFETY: every method forwards to the system allocator and only adds atomic
+// bookkeeping around it; the returned pointers have exactly the layout the
+// caller asked for.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded to the system allocator with the same layout.
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            record_allocation(layout.size());
+        }
+        pointer
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded to the system allocator with the same layout.
+        let pointer = unsafe { System.alloc_zeroed(layout) };
+        if !pointer.is_null() {
+            record_allocation(layout.size());
+        }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: pointer/layout came from this allocator per the contract.
+        unsafe { System.dealloc(pointer, layout) };
+        record_free(layout.size());
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: pointer/layout are live and new_size is valid per the
+        // GlobalAlloc contract.
+        let fresh = unsafe { System.realloc(pointer, layout, new_size) };
+        if !fresh.is_null() {
+            if new_size >= layout.size() {
+                record_allocation(new_size - layout.size());
+            } else {
+                MEMORY_USED.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+            }
+            let used = MEMORY_USED.load(Ordering::Relaxed);
+            let mut peak = MEMORY_PEAK.load(Ordering::Relaxed);
+            while used > peak {
+                match MEMORY_PEAK.compare_exchange_weak(
+                    peak,
+                    used,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => peak = current,
+                }
+            }
+        }
+        fresh
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
 
 /// Alignment and size of the length header in front of every allocation.
 const HEADER: usize = 16;
@@ -200,4 +292,150 @@ unsafe fn realloc_raw(pointer: *mut c_void, size: usize) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_msize(pointer: *mut c_void) -> u64 {
     allocation_size(pointer) as u64
+}
+
+/// `sqlite3_status` op: bytes of heap in use.
+pub const SQLITE_STATUS_MEMORY_USED: c_int = 0;
+/// `sqlite3_status` op: page cache slots in use (not tracked).
+pub const SQLITE_STATUS_PAGECACHE_USED: c_int = 1;
+/// `sqlite3_status` op: page cache overflow (not tracked).
+pub const SQLITE_STATUS_PAGECACHE_OVERFLOW: c_int = 2;
+/// `sqlite3_status` op: largest single allocation (not tracked).
+pub const SQLITE_STATUS_MALLOC_SIZE: c_int = 5;
+/// `sqlite3_status` op: parser stack depth (not tracked).
+pub const SQLITE_STATUS_PARSER_STACK: c_int = 6;
+/// `sqlite3_status` op: page cache size (not tracked).
+pub const SQLITE_STATUS_PAGECACHE_SIZE: c_int = 7;
+/// `sqlite3_status` op: scratch memory size (not tracked).
+pub const SQLITE_STATUS_SCRATCH_SIZE: c_int = 8;
+/// `sqlite3_status` op: number of live allocations.
+pub const SQLITE_STATUS_MALLOC_COUNT: c_int = 9;
+
+/// Heap statistics (`sqlite3_status64`).
+///
+/// `SQLITE_STATUS_MEMORY_USED` and `SQLITE_STATUS_MALLOC_COUNT` report real
+/// counters from the crate allocator; the page-cache and scratch ops are
+/// recognised but report 0 because the engine exposes no such counters.
+/// Unknown ops return `SQLITE_ERROR`.
+///
+/// # Safety
+///
+/// `current` and `highwater` must be NULL or writable for one integer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_status64(
+    op: c_int,
+    current: *mut i64,
+    highwater: *mut i64,
+    reset_flag: c_int,
+) -> c_int {
+    let (now, high) = match op {
+        SQLITE_STATUS_MEMORY_USED => (
+            MEMORY_USED.load(Ordering::Relaxed) as i64,
+            MEMORY_PEAK.load(Ordering::Relaxed) as i64,
+        ),
+        SQLITE_STATUS_MALLOC_COUNT => {
+            let count = ALLOCATION_COUNT.load(Ordering::Relaxed) as i64;
+            (count, count)
+        }
+        SQLITE_STATUS_PAGECACHE_USED
+        | SQLITE_STATUS_PAGECACHE_OVERFLOW
+        | SQLITE_STATUS_MALLOC_SIZE
+        | SQLITE_STATUS_PARSER_STACK
+        | SQLITE_STATUS_PAGECACHE_SIZE
+        | SQLITE_STATUS_SCRATCH_SIZE => (0, 0),
+        _ => return crate::error::SQLITE_ERROR,
+    };
+    if reset_flag != 0 && op == SQLITE_STATUS_MEMORY_USED {
+        MEMORY_PEAK.store(MEMORY_USED.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    if !current.is_null() {
+        // SAFETY: current is writable per the caller contract.
+        unsafe { *current = now };
+    }
+    if !highwater.is_null() {
+        // SAFETY: highwater is writable per the caller contract.
+        unsafe { *highwater = high };
+    }
+    crate::error::SQLITE_OK
+}
+
+/// Heap statistics, 32-bit form (`sqlite3_status`).
+///
+/// # Safety
+///
+/// `current` and `highwater` must be NULL or writable for one integer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_status(
+    op: c_int,
+    current: *mut c_int,
+    highwater: *mut c_int,
+    reset_flag: c_int,
+) -> c_int {
+    let mut now = 0i64;
+    let mut high = 0i64;
+    // SAFETY: the outputs are local and writable.
+    let code = unsafe { sqlite3_status64(op, &mut now, &mut high, reset_flag) };
+    if code == crate::error::SQLITE_OK {
+        if !current.is_null() {
+            // SAFETY: current is writable per the caller contract.
+            unsafe { *current = c_int::try_from(now).unwrap_or(c_int::MAX) };
+        }
+        if !highwater.is_null() {
+            // SAFETY: highwater is writable per the caller contract.
+            unsafe { *highwater = c_int::try_from(high).unwrap_or(c_int::MAX) };
+        }
+    }
+    code
+}
+
+/// Bytes of heap currently in use (`sqlite3_memory_used`).
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_memory_used() -> i64 {
+    MEMORY_USED.load(Ordering::Relaxed) as i64
+}
+
+/// Peak heap use (`sqlite3_memory_highwater`).
+///
+/// A non-zero `reset_flag` resets the peak to the current value.
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_memory_highwater(reset_flag: c_int) -> i64 {
+    let peak = MEMORY_PEAK.load(Ordering::Relaxed) as i64;
+    if reset_flag != 0 {
+        MEMORY_PEAK.store(MEMORY_USED.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    peak
+}
+
+/// Attempts to free `n` bytes of heap (`sqlite3_release_memory`).
+///
+/// The allocator has no reclaimable caches, so this frees nothing and
+/// returns 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_release_memory(_n: c_int) -> c_int {
+    0
+}
+
+/// Sets or queries the hard heap limit (`sqlite3_hard_heap_limit64`).
+///
+/// A negative argument queries without changing the limit; 0 disables it.
+/// Returns the previous limit (0 when none). The limit is advisory: the Rust
+/// allocator cannot turn a failed allocation into `SQLITE_NOMEM`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_hard_heap_limit64(limit: i64) -> i64 {
+    if limit < 0 {
+        return HARD_LIMIT.load(Ordering::Relaxed);
+    }
+    HARD_LIMIT.swap(limit, Ordering::Relaxed)
+}
+
+/// Sets or queries the soft heap limit (`sqlite3_soft_heap_limit64`).
+///
+/// Same argument convention as [`sqlite3_hard_heap_limit64`]. The limit is
+/// advisory in this engine.
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_soft_heap_limit64(limit: i64) -> i64 {
+    if limit < 0 {
+        return SOFT_LIMIT.load(Ordering::Relaxed);
+    }
+    SOFT_LIMIT.swap(limit, Ordering::Relaxed)
 }
