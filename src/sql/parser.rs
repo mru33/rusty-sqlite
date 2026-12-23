@@ -899,6 +899,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let indexed_start = self.start();
+        let indexed_token = self.peek().clone();
         let indexed_by = if self.peek_is_word("indexed") && self.peek_at_is_keyword(1, Keyword::By)
         {
             self.advance();
@@ -911,6 +913,12 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        if indexed_by.is_some() && !matches!(source, TableSource::Table(_)) {
+            return Err(Error::Syntax {
+                message: format!("near \"{}\": syntax error", near_token_text(&indexed_token)),
+                offset: indexed_start,
+            });
+        }
         let constraint = if natural {
             if self.peek_is_keyword(Keyword::On) || self.peek_is_keyword(Keyword::Using) {
                 return Err(Error::Syntax {

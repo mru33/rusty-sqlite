@@ -113,11 +113,14 @@ pub(in crate::exec) fn execute_create_table_as(
         } else {
             column.clone()
         };
+        let base = name.clone();
+        let mut suffix = 0;
         while names
             .iter()
             .any(|existing| existing.eq_ignore_ascii_case(&name))
         {
-            name.push_str(":1");
+            suffix += 1;
+            name = format!("{base}:{suffix}");
         }
         names.push(name);
     }

@@ -313,10 +313,11 @@ pub(in crate::exec) fn load_source(
             let name = table_ref.table_name().unwrap_or_default();
             if let Some(IndexChoice::Index(index)) = &table_ref.indexed_by {
                 let entries = schema::load(pager)?;
-                if !entries
-                    .iter()
-                    .any(|entry| entry.kind == "index" && entry.name.eq_ignore_ascii_case(index))
-                {
+                if !entries.iter().any(|entry| {
+                    entry.kind == "index"
+                        && entry.name.eq_ignore_ascii_case(index)
+                        && entry.table_name.eq_ignore_ascii_case(name)
+                }) {
                     return Err(Error::Message(format!("no such index: {index}")));
                 }
             }
