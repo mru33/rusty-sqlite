@@ -427,7 +427,9 @@ impl<'a> Parser<'a> {
                 || (self.peek_at_is_temp(1) && self.peek_at_is_word(2, "trigger"));
             let view = self.peek_at_is_keyword(1, Keyword::View)
                 || (self.peek_at_is_temp(1) && self.peek_at_is_keyword(2, Keyword::View));
-            if self.peek_at_is_word(1, "virtual") {
+            if self.peek_at_is_word(1, "virtual")
+                || (self.peek_at_is_temp(1) && self.peek_at_is_word(2, "virtual"))
+            {
                 return Ok(Statement::CreateVirtualTable(
                     self.parse_create_virtual_table()?,
                 ));
@@ -1225,6 +1227,10 @@ impl<'a> Parser<'a> {
 
     fn parse_create_virtual_table(&mut self) -> Result<CreateVirtualTable> {
         self.expect_keyword(Keyword::Create)?;
+        if self.eat_keyword(Keyword::Temp) || self.eat_keyword(Keyword::Temporary) {
+            // TEMP virtual tables are accepted by the grammar; storage of a
+            // temp database is handled elsewhere.
+        }
         self.expect_word("virtual")?;
         self.expect_keyword(Keyword::Table)?;
         let if_not_exists = if self.eat_keyword(Keyword::If) {
@@ -1246,10 +1252,10 @@ impl<'a> Parser<'a> {
         Ok(CreateVirtualTable {
             name,
             schema,
-            if_not_exists,
             module,
             args,
             sql,
+            if_not_exists,
         })
     }
 
@@ -4004,6 +4010,39 @@ mod tests {
             Statement::Select(select) => select,
             other => panic!("expected a SELECT statement, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn create_virtual_table_keeps_module_arguments() {
+        let statement =
+            parse_statement("CREATE VIRTUAL TABLE t USING toy(1, 'two', x + 3)").unwrap();
+        let Statement::CreateVirtualTable(create) = statement else {
+            panic!("expected CREATE VIRTUAL TABLE");
+        };
+        assert_eq!(create.name, "t");
+        assert_eq!(create.module, "toy");
+        assert_eq!(create.args, ["1", "'two'", "x + 3"]);
+    }
+
+    #[test]
+    fn generate_series_parses_as_a_table_valued_function() {
+        let select = select("SELECT value FROM generate_series(1, 5)");
+        assert!(matches!(
+            select.from[0].source,
+            TableSource::Function { .. }
+        ));
+    }
+
+    #[test]
+    fn table_valued_functions_parse_in_from() {
+        let select = select("SELECT * FROM json_each(data, '$.a') AS j");
+        assert_eq!(select.from.len(), 1);
+        let TableSource::Function { name, args, .. } = &select.from[0].source else {
+            panic!("expected a table-valued function");
+        };
+        assert_eq!(name, "json_each");
+        assert_eq!(args.len(), 2);
+        assert_eq!(select.from[0].alias.as_deref(), Some("j"));
     }
 
     fn first_item(select: &Select) -> &Expr {

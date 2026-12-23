@@ -9,6 +9,7 @@ pub(in crate::exec) fn column_count(tables: &[SourceTable]) -> usize {
     tables.iter().map(|table| table.columns.len()).sum()
 }
 
+#[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Result<TableInfo> {
     let Some(table_name) = table_ref.table_name() else {
         return Err(Error::Unsupported("table metadata for a derived table"));
@@ -41,18 +42,104 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
             without_rowid: false,
             defaults: Vec::new(),
             def: None,
+            vtab: None,
         });
     }
 
     let entries = schema::load(pager)?;
     let entry = entries
         .iter()
-        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(table_name))
-        .ok_or_else(|| Error::TableNotFound(table_name.to_owned()))?;
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(table_name));
+
+    let Some(entry) = entry else {
+        // A bare eponymous module name is usable as a table.
+        ensure_builtins();
+        let Some(module) = crate::ext::find_module(table_name) else {
+            return Err(Error::TableNotFound(table_name.to_owned()));
+        };
+        if !module.eponymous() {
+            return Err(Error::TableNotFound(table_name.to_owned()));
+        }
+        let vtab_schema = table_schema_cached(pager, table_name, module.name(), &[])?;
+        let width = vtab_schema.columns.len();
+        return Ok(TableInfo {
+            name: table_ref
+                .alias
+                .clone()
+                .unwrap_or_else(|| table_name.to_owned()),
+            root: 0,
+            columns: vtab_schema
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+            collations: vec![Collation::Binary; width],
+            affinities: vtab_schema
+                .columns
+                .iter()
+                .map(|column| Affinity::of_type(Some(&column.decl_type)))
+                .collect(),
+            alias_indices: Vec::new(),
+            indexes: Vec::new(),
+            index_names: Vec::new(),
+            stats: Statistics::default(),
+            index_choice: table_ref.indexed_by.clone(),
+            without_rowid: false,
+            defaults: Vec::new(),
+            def: None,
+            vtab: Some(VTabInfo {
+                table: table_name.to_owned(),
+                module: module.name().to_owned(),
+                args: Vec::new(),
+            }),
+        });
+    };
+
+    if let Some(sql) = entry.sql.as_deref()
+        && schema::is_create_virtual_table(sql)
+    {
+        let create =
+            parse_virtual_sql(sql).ok_or(Error::Unsupported("this virtual table declaration"))?;
+        let args = stored_args(&create.args);
+        let vtab_schema = table_schema_cached(pager, &entry.name, &create.module, &args)?;
+        let columns: Vec<String> = vtab_schema
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
+        let width = columns.len();
+        return Ok(TableInfo {
+            name: table_ref
+                .alias
+                .clone()
+                .unwrap_or_else(|| table_name.to_owned()),
+            root: 0,
+            columns,
+            collations: vec![Collation::Binary; width],
+            affinities: vtab_schema
+                .columns
+                .iter()
+                .map(|column| Affinity::of_type(Some(&column.decl_type)))
+                .collect(),
+            alias_indices: Vec::new(),
+            indexes: Vec::new(),
+            index_names: Vec::new(),
+            stats: Statistics::default(),
+            index_choice: table_ref.indexed_by.clone(),
+            without_rowid: false,
+            defaults: Vec::new(),
+            def: None,
+            vtab: Some(VTabInfo {
+                table: entry.name.clone(),
+                module: create.module,
+                args,
+            }),
+        });
+    }
 
     let def = pager
         .table_def(&entry.name)?
-        .ok_or(Error::Unsupported("virtual tables"))?;
+        .ok_or(Error::Unsupported("table without a definition"))?;
 
     let columns: Vec<String> = def
         .columns
@@ -112,6 +199,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
         without_rowid: def.without_rowid,
         defaults: def.defaults.clone(),
         def: Some(def),
+        vtab: None,
     })
 }
 
@@ -122,6 +210,9 @@ pub(in crate::exec) fn scan_table(
     order: &[(Expr, bool)],
     needed: Option<&NeededColumns>,
 ) -> Result<Source> {
+    if let Some(vtab) = &info.vtab {
+        return scan_named(pager, vtab, &info.name, filter);
+    }
     let mut rows = Vec::new();
     let encoding = pager.header().text_encoding;
 
@@ -1074,7 +1165,7 @@ pub(in crate::exec) fn resolve_views(pager: &mut Pager, select: &mut Select) -> 
                 resolve_views_query(pager, &mut cte.term)?;
                 continue;
             }
-            TableSource::Function { .. } => continue,
+            TableSource::Function { .. } | TableSource::TableValuedFunction { .. } => continue,
             TableSource::Join(tables) => {
                 for table in tables {
                     if let TableSource::Subquery(inner) = &mut table.source {
@@ -1166,10 +1257,29 @@ pub(in crate::exec) fn load_source(
         TableSource::RecursiveCte(cte) => {
             materialize_recursive(pager, cte, table_ref.alias.as_deref(), outer, row_cap)
         }
-        TableSource::CteRef(name) => load_cte_ref(name, table_ref.alias.as_deref()),
-        TableSource::Function { name, args, .. } => {
-            load_table_function(pager, name, args, table_ref.alias.as_deref())
+        TableSource::Function { name, args, .. }
+        | TableSource::TableValuedFunction { name, args } => {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(match outer {
+                    Some(outer) => {
+                        let context = RowContext::nested(&[], Some(outer));
+                        eval::eval(arg, &context)?
+                    }
+                    None => eval_constant_query(pager, arg)?,
+                });
+            }
+            materialize(
+                pager,
+                name,
+                &[],
+                &values,
+                table_ref.alias.as_deref().unwrap_or(name),
+                filter,
+                outer,
+            )
         }
+        TableSource::CteRef(name) => load_cte_ref(name, table_ref.alias.as_deref()),
         TableSource::Join(tables) => {
             let mut source = Source {
                 tables: Vec::new(),
@@ -1254,58 +1364,6 @@ pub(in crate::exec) fn load_derived(
             columns,
             vec![Collation::Binary; width],
             vec![Affinity::Blob; width],
-        )],
-        rows,
-    })
-}
-
-/// Loads a table-valued function. `generate_series` is built in; other
-/// modules are not available in this engine yet.
-fn load_table_function(
-    pager: &mut Pager,
-    name: &str,
-    args: &[Expr],
-    alias: Option<&str>,
-) -> Result<Source> {
-    if !name.eq_ignore_ascii_case("generate_series") {
-        return Err(Error::Message(format!("no such table function: {name}")));
-    }
-    if args.len() < 2 || args.len() > 3 {
-        return Err(Error::Message(
-            "wrong number of arguments to function generate_series()".to_owned(),
-        ));
-    }
-    let mut numbers = Vec::with_capacity(args.len());
-    for arg in args {
-        let value = eval_constant_query(pager, arg)?;
-        numbers.push(eval::numeric(&value).map_or(0, |n| n.to_i64()));
-    }
-    let start = numbers[0];
-    let end = numbers[1];
-    let step = numbers.get(2).copied().unwrap_or(1);
-    if step == 0 {
-        return Err(Error::Message(
-            "step argument to generate_series() cannot be zero".to_owned(),
-        ));
-    }
-    let mut rows = Vec::new();
-    let mut value = start;
-    while (step > 0 && value <= end) || (step < 0 && value >= end) {
-        rows.push(SourceRow {
-            values: vec![Value::Integer(value)],
-            rowids: vec![None],
-        });
-        match value.checked_add(step) {
-            Some(next) => value = next,
-            None => break,
-        }
-    }
-    Ok(Source {
-        tables: vec![SourceTable::new(
-            alias.unwrap_or(name).to_owned(),
-            vec!["value".to_owned()],
-            vec![Collation::Binary],
-            vec![Affinity::Integer],
         )],
         rows,
     })

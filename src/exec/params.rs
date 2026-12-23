@@ -177,7 +177,7 @@ fn bind_table_ref(table: &mut TableRef, params: &Params) {
             }
         }
         TableSource::Table(_) | TableSource::CteRef(_) => {}
-        TableSource::Function { args, .. } => {
+        TableSource::Function { args, .. } | TableSource::TableValuedFunction { args, .. } => {
             for arg in args {
                 bind_expr(arg, params);
             }

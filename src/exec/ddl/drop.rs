@@ -81,6 +81,12 @@ pub(in crate::exec) fn execute_drop_table(pager: &mut Pager, drop_table: &DropTa
         .and_then(|entry| entry.sql.as_deref())
         .and_then(|sql| parser::parse_table_def(sql).ok())
         .is_some_and(|def| def.autoincrement);
+    let virtual_sql = target_entry
+        .and_then(|entry| entry.sql.as_deref())
+        .filter(|sql| schema::is_create_virtual_table(sql));
+    let shadow_tables = virtual_sql
+        .map(|sql| super::vtab::shadow_names(sql, &target))
+        .unwrap_or_default();
     delete_referencing_rows_before_drop(pager, &entries, &target)?;
     let schema_rows = table::scan(pager, 1)?;
     let mut kept = Vec::with_capacity(schema_rows.len());
@@ -93,7 +99,12 @@ pub(in crate::exec) fn execute_drop_table(pager: &mut Pager, drop_table: &DropTa
             Some(Value::Integer(root)) => u32::try_from(*root).unwrap_or(0),
             _ => 0,
         };
-        let is_target = kind == "table" && name.eq_ignore_ascii_case(&target);
+        let is_shadow = shadow_tables.iter().any(|shadow| {
+            name.eq_ignore_ascii_case(shadow)
+                || (matches!(kind.as_str(), "index" | "trigger")
+                    && table_name.eq_ignore_ascii_case(shadow))
+        });
+        let is_target = (kind == "table" && name.eq_ignore_ascii_case(&target)) || is_shadow;
         let belongs_to_target = matches!(kind.as_str(), "index" | "trigger")
             && table_name.eq_ignore_ascii_case(&target);
         if is_target || belongs_to_target {
@@ -107,6 +118,10 @@ pub(in crate::exec) fn execute_drop_table(pager: &mut Pager, drop_table: &DropTa
 
     for root in dropped_roots {
         free::free_tree(pager, root)?;
+    }
+    if let Some(sql) = virtual_sql {
+        super::vtab::destroy(sql)?;
+        pager.disconnect_virtual_table(&target);
     }
     if target_is_autoincrement {
         sequence::delete_rows_for(pager, &target)?;

@@ -165,7 +165,9 @@ fn relation_columns(
             .rev()
             .find(|entry| !entry.shadows && entry.name.eq_ignore_ascii_case(name))
             .and_then(|entry| entry.columns.clone())),
-        TableSource::Function { .. } | TableSource::Join(_) => Ok(None),
+        TableSource::Function { .. }
+        | TableSource::TableValuedFunction { .. }
+        | TableSource::Join(_) => Ok(None),
     }
 }
 

@@ -140,6 +140,8 @@ pub struct Pager {
     attached: Vec<AttachedDatabase>,
     /// Connection-local `PRAGMA` settings.
     settings: header::PragmaSettings,
+    /// Live virtual-table instances, keyed by table name.
+    virtual_tables: HashMap<String, Box<dyn crate::ext::Table>>,
 }
 
 /// One AUTOINCREMENT counter, kept for the duration of a statement.
@@ -432,6 +434,36 @@ mod tests {
 }
 
 impl Pager {
+    /// A live virtual-table instance, if one is connected.
+    pub(crate) fn virtual_table(&mut self, name: &str) -> Option<&mut Box<dyn crate::ext::Table>> {
+        self.virtual_tables.get_mut(&name.to_ascii_lowercase())
+    }
+
+    /// Connects and caches a virtual-table instance.
+    pub(crate) fn connect_virtual_table(
+        &mut self,
+        name: &str,
+        table: Box<dyn crate::ext::Table>,
+    ) -> &mut Box<dyn crate::ext::Table> {
+        self.virtual_tables
+            .entry(name.to_ascii_lowercase())
+            .or_insert(table)
+    }
+
+    /// Drops a cached virtual-table instance.
+    pub(crate) fn disconnect_virtual_table(&mut self, name: &str) {
+        self.virtual_tables.remove(&name.to_ascii_lowercase());
+    }
+
+    /// Renames a cached virtual-table instance, keeping its state.
+    pub(crate) fn rename_virtual_table(&mut self, old: &str, new: &str) -> Result<()> {
+        if let Some(mut table) = self.virtual_tables.remove(&old.to_ascii_lowercase()) {
+            table.rename(new)?;
+            self.virtual_tables.insert(new.to_ascii_lowercase(), table);
+        }
+        Ok(())
+    }
+
     /// The database file path.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {

@@ -1121,8 +1121,14 @@ fn collation_list() -> QueryResult {
 
 /// `PRAGMA module_list`: virtual table modules registered on this connection.
 fn module_list() -> QueryResult {
-    // No module exists until the virtual table framework lands (S4-EXT-1).
-    result(&["name"], Vec::new())
+    crate::exec::executor::vtab::ensure_builtins();
+    result(
+        &["name"],
+        crate::ext::module_names()
+            .into_iter()
+            .map(|name| vec![Value::Text(name.to_owned())])
+            .collect(),
+    )
 }
 
 /// `PRAGMA function_list`: every function in the engine's registry.
@@ -1336,10 +1342,55 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
     }
 
     let entries = schema::load(pager)?;
-    let Some(entry) = entries
+    let entry = entries
         .iter()
-        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&name))
-    else {
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&name));
+    let virtual_schema = match entry.and_then(|entry| entry.sql.as_deref()) {
+        Some(sql) if schema::is_create_virtual_table(sql) => {
+            let create = crate::exec::executor::vtab::parse_virtual_sql(sql)
+                .ok_or(Error::Unsupported("this virtual table declaration"))?;
+            Some(crate::exec::executor::vtab::table_schema(
+                &create.module,
+                &crate::exec::executor::vtab::stored_args(&create.args),
+            )?)
+        }
+        Some(_) => None,
+        None => {
+            crate::exec::executor::vtab::ensure_builtins();
+            match crate::ext::find_module(&name) {
+                Some(module) if module.eponymous() => Some(
+                    crate::exec::executor::vtab::table_schema(module.name(), &[])?,
+                ),
+                _ => None,
+            }
+        }
+    };
+    if let Some(vtab_schema) = virtual_schema {
+        let rows = vtab_schema
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| extended || column.hidden == crate::ext::Hidden::No)
+            .map(|(index, column)| {
+                let mut row = vec![
+                    Value::Integer(index as i64),
+                    Value::Text(column.name.clone()),
+                    Value::Text(column.decl_type.clone()),
+                    Value::Integer(0),
+                    Value::Null,
+                    Value::Integer(0),
+                ];
+                if extended {
+                    row.push(Value::Integer(i64::from(
+                        column.hidden != crate::ext::Hidden::No,
+                    )));
+                }
+                row
+            })
+            .collect();
+        return Ok(result(&columns, rows));
+    }
+    let Some(entry) = entry else {
         return Ok(result(&columns, Vec::new()));
     };
     let Some(def) = pager.table_def(&entry.name)? else {

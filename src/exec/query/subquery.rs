@@ -277,7 +277,9 @@ pub(in crate::exec) fn cte_refs_select(select: &Select, name: &str) -> RefCount 
     for table in &select.from {
         match &table.source {
             TableSource::CteRef(cte) if cte.eq_ignore_ascii_case(name) => count.direct += 1,
-            TableSource::CteRef(_) | TableSource::Table(_) => {}
+            TableSource::CteRef(_)
+            | TableSource::Table(_)
+            | TableSource::TableValuedFunction { .. } => {}
             TableSource::Subquery(query) => {
                 let refs = cte_refs_query(query, name);
                 count.nested += refs.total();

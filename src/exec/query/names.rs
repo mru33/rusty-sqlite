@@ -65,7 +65,7 @@ pub(in crate::exec) fn wildcard_columns(
     for index in table_indices {
         let table = &tables[index];
         for column in 0..table.columns.len() {
-            if table.is_visible(column) {
+            if table.is_wildcard_visible(column) {
                 columns.push((index, column));
             }
         }
@@ -188,7 +188,7 @@ fn visit_table_source(source: &TableSource, visit: &mut impl FnMut(Option<&str>,
                 visit_expr(expr, visit);
             }
         }
-        TableSource::Function { args, .. } => {
+        TableSource::Function { args, .. } | TableSource::TableValuedFunction { args, .. } => {
             for arg in args {
                 visit_expr(arg, visit);
             }
@@ -757,7 +757,7 @@ fn resolve_select_aliases(
                 }
             }
             TableSource::Table(_) | TableSource::CteRef(_) => {}
-            TableSource::Function { args, .. } => {
+            TableSource::Function { args, .. } | TableSource::TableValuedFunction { args, .. } => {
                 for arg in args {
                     *arg = resolve_aliases_scoped(pager, arg, aliases, shadow)?;
                 }
@@ -929,7 +929,10 @@ fn table_ref_column_names(pager: &mut Pager, table_ref: &TableRef) -> Option<Vec
                 cte.columns.clone()
             }
         }
-        TableSource::CteRef(_) | TableSource::Function { .. } | TableSource::Join(_) => {
+        TableSource::CteRef(_)
+        | TableSource::Function { .. }
+        | TableSource::TableValuedFunction { .. }
+        | TableSource::Join(_) => {
             return None;
         }
     };

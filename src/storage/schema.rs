@@ -86,10 +86,12 @@ fn entry_from_row(values: &[Value], page_count: u32) -> Result<SchemaEntry> {
         _ => return Err(Error::InvalidDatabase("sqlite_schema SQL is not text")),
     };
 
+    let virtual_table = kind == "table" && sql.as_deref().is_some_and(is_create_virtual_table);
     match kind.as_str() {
         "table" | "index" => {
-            // Page 1 is the schema itself, so a real object starts at 2.
-            if root_page < 2 || root_page > page_count {
+            // A virtual table has no b-tree of its own. Otherwise page 1 is
+            // the schema itself, so a real object starts at 2.
+            if !(virtual_table && root_page == 0) && (root_page < 2 || root_page > page_count) {
                 return Err(Error::InvalidDatabase(
                     "sqlite_schema rootpage is out of bounds",
                 ));
@@ -138,8 +140,10 @@ fn validate_sql(kind: &str, sql: &str) -> Result<()> {
     };
     let matches_kind = matches!(
         (kind, statement),
-        ("table", Statement::CreateTable(_))
-            | ("index", Statement::CreateIndex(_))
+        (
+            "table",
+            Statement::CreateTable(_) | Statement::CreateVirtualTable(_)
+        ) | ("index", Statement::CreateIndex(_))
             | ("view", Statement::CreateView(_))
             | ("trigger", Statement::CreateTrigger(_))
     );
@@ -166,6 +170,18 @@ fn validate_names(entries: &[SchemaEntry]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `sql` declares a virtual table.
+pub fn is_create_virtual_table(sql: &str) -> bool {
+    let sql = sql.trim_start();
+    let mut words = sql.split_whitespace();
+    matches!(
+        words.next().map(str::to_ascii_uppercase).as_deref(),
+        Some("CREATE")
+    ) && words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("virtual"))
 }
 
 fn text<'a>(value: &'a Value, column: &'static str) -> Result<&'a str> {

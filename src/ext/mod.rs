@@ -1,0 +1,373 @@
+//! Virtual-table extension framework.
+//!
+//! The traits mirror SQLite's `sqlite3_module` and `sqlite3_vtab` interfaces.
+//! Modules are registered in a per-thread registry; the executor connects
+//! them when a `CREATE VIRTUAL TABLE` row is found in `sqlite_schema` or when
+//! a table-valued function appears in a `FROM` clause.
+
+use std::{cell::RefCell, collections::HashMap};
+
+use crate::{
+    error::{Error, Result},
+    storage::record::Value,
+};
+
+/// Whether a declared column is hidden from `SELECT *`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hidden {
+    /// An ordinary column.
+    No,
+    /// Hidden from `*` but usable in a WHERE constraint.
+    Hidden,
+    /// Hidden and never usable in a constraint.
+    NotUsed,
+}
+
+/// One column declared by a virtual table.
+#[derive(Debug, Clone)]
+pub struct Column {
+    /// Column name.
+    pub name: String,
+    /// Declared type, as written in the module's schema.
+    pub decl_type: String,
+    /// Visibility of the column.
+    pub hidden: Hidden,
+}
+
+impl Column {
+    /// An ordinary column.
+    #[must_use]
+    pub fn new(name: impl Into<String>, decl_type: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            decl_type: decl_type.into(),
+            hidden: Hidden::No,
+        }
+    }
+
+    /// A hidden column.
+    #[must_use]
+    pub fn hidden(name: impl Into<String>, decl_type: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            decl_type: decl_type.into(),
+            hidden: Hidden::Hidden,
+        }
+    }
+}
+
+/// The columns a virtual table exposes.
+#[derive(Debug, Clone, Default)]
+pub struct TableSchema {
+    /// Declared columns, in order.
+    pub columns: Vec<Column>,
+}
+
+impl TableSchema {
+    /// Builds a schema from columns.
+    #[must_use]
+    pub fn new(columns: Vec<Column>) -> Self {
+        Self { columns }
+    }
+
+    /// Creates a schema by parsing a `CREATE TABLE x(...)` declaration.
+    ///
+    /// This is the text a SQLite module passes to `sqlite3_declare_vtab`.
+    pub fn parse(declaration: &str) -> Result<Self> {
+        let def = crate::sql::parser::parse_table_def(declaration)?;
+        let columns = def
+            .columns
+            .iter()
+            .map(|column| Column {
+                name: column.name.clone(),
+                decl_type: column.type_name.clone().unwrap_or_default(),
+                hidden: Hidden::No,
+            })
+            .collect();
+        Ok(Self { columns })
+    }
+}
+
+/// A shadow table a module asks the engine to create.
+#[derive(Debug, Clone)]
+pub struct ShadowTable {
+    /// Suffix appended to the virtual table's name.
+    pub suffix: String,
+    /// Column declarations, without `CREATE TABLE name(...)`.
+    pub declaration: String,
+}
+
+/// One constraint passed to [`Table::best_index`].
+#[derive(Debug, Clone, Copy)]
+pub struct Constraint {
+    /// Column the constraint applies to.
+    pub column: usize,
+    /// Comparison operator.
+    pub op: ConstraintOp,
+    /// Whether the module may consume the constraint.
+    pub usable: bool,
+}
+
+/// A constraint operator, mirroring `SQLITE_INDEX_CONSTRAINT_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintOp {
+    /// `=`
+    Eq,
+    /// `>`
+    Gt,
+    /// `<=`
+    Le,
+    /// `<`
+    Lt,
+    /// `>=`
+    Ge,
+    /// `MATCH`
+    Match,
+    /// `LIKE`
+    Like,
+    /// `GLOB`
+    Glob,
+    /// `REGEXP`
+    Regexp,
+    /// `!=`
+    Ne,
+    /// `IS NULL`
+    IsNull,
+    /// `IS NOT NULL`
+    IsNotNull,
+    /// `IS`
+    Is,
+    /// `IS NOT`
+    IsNot,
+    /// `LIMIT`
+    Limit,
+    /// `OFFSET`
+    Offset,
+}
+
+/// One `ORDER BY` term passed to [`Table::best_index`].
+#[derive(Debug, Clone, Copy)]
+pub struct OrderBy {
+    /// Column index, or `None` for an expression or the rowid.
+    pub column: Option<usize>,
+    /// Whether the term is descending.
+    pub descending: bool,
+}
+
+/// The plan a module chooses in [`Table::best_index`].
+#[derive(Debug, Clone, Default)]
+pub struct IndexInfo {
+    /// Opaque plan number passed back to [`Cursor::filter`].
+    pub idx_num: i64,
+    /// Opaque plan string passed back to [`Cursor::filter`].
+    pub idx_str: Option<String>,
+    /// Whether the plan returns rows in the requested order.
+    pub order_by_consumed: bool,
+    /// Estimated cost per row.
+    pub estimated_cost: f64,
+    /// Estimated number of rows.
+    pub estimated_rows: i64,
+    /// Constraint positions the plan consumes, in argument order.
+    pub used: Vec<usize>,
+    /// Constraint positions whose WHERE term can be omitted.
+    pub omit: Vec<usize>,
+}
+
+/// One open virtual-table connection.
+pub trait Table {
+    /// The columns this table exposes.
+    fn schema(&self) -> &TableSchema;
+
+    /// Chooses a query plan for the given constraints.
+    fn best_index(&mut self, constraints: &[Constraint], order_by: &[OrderBy])
+    -> Result<IndexInfo>;
+
+    /// Opens a cursor over the table.
+    fn open(&mut self) -> Result<Box<dyn Cursor>>;
+
+    /// Called when the table is disconnected.
+    fn disconnect(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Applies one row change, mirroring `xUpdate`.
+    ///
+    /// The argument vector is `[old rowid, new rowid, columns...]`; a NULL
+    /// old rowid inserts, a NULL new rowid deletes, and both set updates.
+    /// Returns the rowid of an inserted or updated row.
+    fn update(&mut self, _args: &[Value]) -> Result<Option<i64>> {
+        Err(Error::Unsupported("writes to virtual tables"))
+    }
+
+    /// Starts a transaction on the table.
+    fn begin(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Commits a transaction on the table.
+    fn commit(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Rolls a transaction back.
+    fn rollback(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Starts a nested transaction.
+    fn savepoint(&mut self, _number: i32) -> Result<()> {
+        Ok(())
+    }
+
+    /// Releases a nested transaction.
+    fn release(&mut self, _number: i32) -> Result<()> {
+        Ok(())
+    }
+
+    /// Rolls back to a nested transaction.
+    fn rollback_to(&mut self, _number: i32) -> Result<()> {
+        Ok(())
+    }
+
+    /// Renames the table.
+    fn rename(&mut self, _new_name: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// An open cursor over a virtual table.
+pub trait Cursor {
+    /// Starts a scan using the plan chosen by `best_index`.
+    fn filter(&mut self, idx_num: i64, idx_str: Option<&str>, args: &[Value]) -> Result<()>;
+
+    /// Advances to the next row.
+    fn next(&mut self) -> Result<()>;
+
+    /// Whether the cursor is past the last row.
+    fn eof(&self) -> bool;
+
+    /// Reads column `column` of the current row.
+    fn column(&mut self, column: usize) -> Result<Value>;
+
+    /// Reads the current rowid.
+    fn rowid(&mut self) -> Result<i64>;
+}
+
+/// A virtual-table module, mirroring `sqlite3_module`.
+pub trait Module {
+    /// The module name used in SQL.
+    fn name(&self) -> &'static str;
+
+    /// Connects to an existing virtual table.
+    fn connect(&self, args: &[Value]) -> Result<Box<dyn Table>>;
+
+    /// Connects with access to the database, for modules that inspect pages.
+    fn connect_with_pager(
+        &self,
+        _pager: &mut crate::storage::pager::Pager,
+        args: &[Value],
+    ) -> Result<Box<dyn Table>> {
+        self.connect(args)
+    }
+
+    /// Creates a new virtual table.
+    ///
+    /// The default is the same as [`Module::connect`].
+    fn create(&self, args: &[Value]) -> Result<Box<dyn Table>> {
+        self.connect(args)
+    }
+
+    /// Whether the module can be used without `CREATE VIRTUAL TABLE`.
+    fn eponymous(&self) -> bool {
+        false
+    }
+
+    /// Whether the module can *only* be used without `CREATE VIRTUAL TABLE`.
+    fn eponymous_only(&self) -> bool {
+        false
+    }
+
+    /// Whether the module is omitted from `PRAGMA module_list`.
+    fn internal(&self) -> bool {
+        false
+    }
+
+    /// Names of shadow tables created for `CREATE VIRTUAL TABLE`.
+    fn shadow_names(&self, _args: &[Value]) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Shadow tables created for `CREATE VIRTUAL TABLE`.
+    fn shadow_tables(&self, _args: &[Value]) -> Vec<ShadowTable> {
+        Vec::new()
+    }
+
+    /// Names a shadow table belonging to `table`.
+    fn shadow_name(&self, table: &str, suffix: &str) -> String {
+        format!("{table}_{suffix}")
+    }
+
+    /// Called when a virtual table is dropped.
+    fn destroy(&self, _args: &[Value]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Looks up a function the module provides to SQL, by name.
+    fn find_function(&self, _name: &str) -> Option<&'static str> {
+        None
+    }
+}
+
+thread_local! {
+    static REGISTRY: RefCell<Vec<&'static dyn Module>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Registers a module for the current thread.
+pub fn register_module(module: &'static dyn Module) {
+    REGISTRY.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        if let Some(slot) = registry
+            .iter_mut()
+            .find(|registered| registered.name().eq_ignore_ascii_case(module.name()))
+        {
+            *slot = module;
+        } else {
+            registry.push(module);
+        }
+    });
+}
+
+/// Looks up a registered module by name.
+#[must_use]
+pub fn find_module(name: &str) -> Option<&'static dyn Module> {
+    REGISTRY.with(|registry| {
+        registry
+            .borrow()
+            .iter()
+            .rev()
+            .find(|module| module.name().eq_ignore_ascii_case(name))
+            .copied()
+    })
+}
+
+/// Every registered module name, sorted like SQLite's `module_list`.
+#[must_use]
+pub fn module_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = REGISTRY.with(|registry| {
+        let mut seen = HashMap::new();
+        for module in registry.borrow().iter() {
+            if !module.internal() {
+                seen.entry(module.name().to_ascii_lowercase())
+                    .or_insert(module.name());
+            }
+        }
+        seen.into_values().collect()
+    });
+    names.sort_unstable();
+    names
+}
+
+/// A convenience error for a missing module.
+pub fn no_such_module(name: &str) -> Error {
+    Error::Message(format!("no such module: {name}"))
+}

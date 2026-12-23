@@ -450,6 +450,10 @@ impl Pager {
         let Some(sql) = entry.sql.as_deref() else {
             return Ok(None);
         };
+        // Virtual tables get their columns from their module.
+        if crate::storage::schema::is_create_virtual_table(sql) {
+            return Ok(None);
+        }
         let def = Rc::new(crate::sql::parser::parse_table_def(sql)?);
         self.table_def_cache.insert(key, Rc::clone(&def));
         Ok(Some(def))

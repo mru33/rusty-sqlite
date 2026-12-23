@@ -9,6 +9,7 @@
 
 pub mod error;
 pub mod exec;
+pub mod ext;
 pub mod sql;
 pub mod storage;
 

@@ -109,6 +109,7 @@ impl Keyword {
             Self::Real => "real",
             Self::Blob => "blob",
             Self::Numeric => "numeric",
+            Self::Key => "key",
             _ => return None,
         })
     }

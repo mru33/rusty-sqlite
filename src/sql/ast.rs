@@ -801,6 +801,13 @@ pub enum TableSource {
     RecursiveCte(Box<RecursiveCte>),
     /// A reference to the recursive table inside its own recursive arm.
     CteRef(String),
+    /// A table-valued function: `name(args...)`.
+    TableValuedFunction {
+        /// Function (module) name.
+        name: String,
+        /// Argument expressions.
+        args: Vec<Expr>,
+    },
 }
 
 /// An index hint on a FROM item: `INDEXED BY name` or `NOT INDEXED`.
@@ -846,7 +853,8 @@ impl TableRef {
             | TableSource::Function { .. }
             | TableSource::Join(_)
             | TableSource::RecursiveCte(_)
-            | TableSource::CteRef(_) => None,
+            | TableSource::CteRef(_)
+            | TableSource::TableValuedFunction { .. } => None,
         }
     }
 
@@ -1062,6 +1070,23 @@ pub struct CreateTable {
     pub if_not_exists: bool,
     /// Whether the table was declared `TEMP`/`TEMPORARY`.
     pub temp: bool,
+}
+
+/// A `CREATE VIRTUAL TABLE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateVirtualTable {
+    /// Table name.
+    pub name: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
+    /// The module name after `USING`.
+    pub module: String,
+    /// The module arguments, kept as their original SQL text.
+    pub args: Vec<String>,
+    /// The original statement text, stored in `sqlite_schema`.
+    pub sql: String,
+    /// Whether `IF NOT EXISTS` was given.
+    pub if_not_exists: bool,
 }
 
 /// A DROP TABLE statement.
@@ -1455,23 +1480,6 @@ pub struct CreateTableAs {
     pub sql: String,
 }
 
-/// `CREATE VIRTUAL TABLE [IF NOT EXISTS] [schema.]v USING module[(args)]`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CreateVirtualTable {
-    /// Table name.
-    pub name: String,
-    /// Optional database qualifier.
-    pub schema: Option<String>,
-    /// Whether `IF NOT EXISTS` was given.
-    pub if_not_exists: bool,
-    /// The module name after `USING`.
-    pub module: String,
-    /// The module arguments, as written.
-    pub args: Vec<String>,
-    /// The original statement text, stored in `sqlite_schema`.
-    pub sql: String,
-}
-
 /// The mode of a `BEGIN`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionMode {
@@ -1499,7 +1507,7 @@ pub enum Statement {
     CreateTable(CreateTable),
     /// `CREATE TABLE ... AS SELECT`.
     CreateTableAs(CreateTableAs),
-    /// `CREATE VIRTUAL TABLE`.
+    /// A CREATE VIRTUAL TABLE statement.
     CreateVirtualTable(CreateVirtualTable),
     /// A CREATE INDEX statement.
     CreateIndex(CreateIndex),

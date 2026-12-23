@@ -605,7 +605,15 @@ fn introspection_lists_report_our_capabilities() {
 
     let modules = run(&db, "PRAGMA module_list;");
     assert_eq!(modules[0].columns, vec!["name".to_owned()]);
-    assert!(modules[0].rows.is_empty(), "no vtab modules exist yet");
+    let module_names: Vec<&str> = modules[0]
+        .rows
+        .iter()
+        .filter_map(|row| match row.first() {
+            Some(Value::Text(name)) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(module_names.contains(&"generate_series"));
 
     let functions = run(&db, "PRAGMA function_list;");
     let functions = &functions[0];

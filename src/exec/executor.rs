@@ -14,13 +14,13 @@ use crate::{
     sql::{
         ast::{
             AlterTable, AlterTableAction, AutoIndex, BinaryOp, Compound, CompoundOp,
-            ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Delete, DropIndex,
-            DropTable, DropTrigger, DropView, Expr, ForeignKey, ForeignKeyAction, FrameBound,
-            FrameExclude, FrameSpec, FrameUnits, GeneratedColumn, GeneratedKind, IndexChoice,
-            IndexOrigin, IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind, Literal,
-            OrderTerm, Query, RaiseAction, RecursiveCte, Select, SelectItem, Statement, TableDef,
-            TableRef, TableSource, TriggerTiming, Update, Upsert, UpsertAction, UpsertTarget,
-            WindowDef, WindowSpec, With,
+            ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView,
+            CreateVirtualTable, Delete, DropIndex, DropTable, DropTrigger, DropView, Expr,
+            ForeignKey, ForeignKeyAction, FrameBound, FrameExclude, FrameSpec, FrameUnits,
+            GeneratedColumn, GeneratedKind, IndexChoice, IndexOrigin, IndexedColumn, Insert,
+            InsertSource, JoinConstraint, JoinKind, Literal, OrderTerm, Query, RaiseAction,
+            RecursiveCte, Select, SelectItem, Statement, TableDef, TableRef, TableSource,
+            TriggerTiming, Update, Upsert, UpsertAction, UpsertTarget, WindowDef, WindowSpec, With,
         },
         parser,
     },
@@ -72,6 +72,8 @@ mod dml;
 mod plan;
 #[path = "query/mod.rs"]
 mod query;
+#[path = "vtab/mod.rs"]
+pub(in crate::exec) mod vtab;
 
 pub use analyze::analyze;
 pub(in crate::exec) use ddl::*;
@@ -80,6 +82,7 @@ pub use dispatch::{execute, execute_all, execute_all_with_params, execute_with_p
 pub(in crate::exec) use dml::*;
 pub use plan::explain_query_plan;
 pub(in crate::exec) use query::*;
+pub(in crate::exec) use vtab::*;
 
 /// The result of a query.
 #[derive(Debug, Clone, PartialEq)]
@@ -161,6 +164,8 @@ pub(in crate::exec) struct SourceTable {
     affinities: Vec<Affinity>,
     /// Columns hidden from `*` and unqualified lookup by `USING`/`NATURAL`.
     hidden: Vec<bool>,
+    /// Columns hidden from `*` only (virtual-table hidden columns).
+    wildcard_hidden: Vec<bool>,
     /// Per-column value override for merged join columns.
     merged: Vec<Option<MergeExpr>>,
     /// Whether this source has a rowid at all (false for derived tables and
@@ -183,6 +188,7 @@ impl SourceTable {
             collations,
             affinities,
             hidden: vec![false; width],
+            wildcard_hidden: vec![false; width],
             merged: vec![None; width],
             has_rowid: false,
         }
@@ -207,6 +213,11 @@ impl SourceTable {
             .and_then(Option::as_ref)
             .and_then(MergeExpr::collation)
             .or_else(|| self.collations.get(index).copied())
+    }
+
+    /// Whether column `index` is part of `*`.
+    fn is_wildcard_visible(&self, index: usize) -> bool {
+        self.is_visible(index) && !self.wildcard_hidden.get(index).copied().unwrap_or(false)
     }
 }
 
@@ -896,6 +907,8 @@ pub(in crate::exec) struct TableInfo {
     defaults: Vec<(usize, Expr)>,
     /// Table definition, for generated columns and `STRICT` metadata.
     def: Option<Rc<TableDef>>,
+    /// Set when the table is virtual.
+    vtab: Option<VTabInfo>,
 }
 
 /// How the right side of a join can be probed.
@@ -1026,7 +1039,8 @@ impl CteResolver {
                     }
                 }
                 TableSource::CteRef(_) => {}
-                TableSource::Function { args, .. } => {
+                TableSource::Function { args, .. }
+                | TableSource::TableValuedFunction { args, .. } => {
                     for arg in args {
                         self.resolve_expr(arg)?;
                     }

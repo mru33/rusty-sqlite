@@ -41,6 +41,16 @@ pub(in crate::exec) fn execute_alter_table(
             entry.name
         )));
     }
+    if let Some(sql) = entry
+        .sql
+        .as_deref()
+        .filter(|sql| schema::is_create_virtual_table(sql))
+    {
+        return match &alter_table.action {
+            AlterTableAction::RenameTo(new) => alter_rename_virtual_table(pager, &entry, sql, new),
+            _ => Err(Error::Unsupported("this ALTER TABLE on a virtual table")),
+        };
+    }
     let def = pager
         .table_def(&entry.name)?
         .ok_or(Error::Unsupported("virtual tables"))?;
@@ -56,6 +66,123 @@ pub(in crate::exec) fn execute_alter_table(
             new_quoted,
         } => alter_rename_column(pager, &entry, &def, old, new, *new_quoted),
     }
+}
+
+/// Renames a virtual table, its shadow tables and its module instance.
+fn alter_rename_virtual_table(
+    pager: &mut Pager,
+    entry: &schema::SchemaEntry,
+    sql: &str,
+    new: &str,
+) -> Result<()> {
+    let entries = schema::load(pager)?;
+    if new.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err(Error::Constraint(format!(
+            "object name reserved for internal use: {new}"
+        )));
+    }
+    if entries
+        .iter()
+        .any(|existing| existing.kind != "trigger" && existing.name.eq_ignore_ascii_case(new))
+    {
+        return Err(Error::Message(format!(
+            "there is already another table or index with this name: {new}"
+        )));
+    }
+    let old = entry.name.clone();
+    let shadows = super::vtab::shadow_names(sql, &old);
+    let renamed_sql = rename_virtual_table_name(sql, &old, new)?;
+    rewrite_schema_rows(pager, |values| {
+        let kind = schema_text(values, 0)?;
+        let name = schema_text(values, 1)?;
+        let table_name = schema_text(values, 2)?;
+        let stored = schema_sql(values);
+        let mut new_name = name.clone();
+        let mut new_table_name = table_name.clone();
+        let mut new_sql = stored.clone();
+        if kind == "table" && name.eq_ignore_ascii_case(&old) {
+            new.clone_into(&mut new_name);
+            new.clone_into(&mut new_table_name);
+            new_sql = Some(renamed_sql.clone());
+        } else if shadows
+            .iter()
+            .any(|shadow| name.eq_ignore_ascii_case(shadow))
+        {
+            let renamed = rename_shadow(&name, &old, new);
+            if let Some(sql) = &stored {
+                new_sql = Some(alter::rename_table_in_table(sql, &renamed)?);
+            }
+            new_table_name.clone_from(&renamed);
+            new_name = renamed;
+        } else if matches!(kind.as_str(), "index" | "trigger")
+            && (table_name.eq_ignore_ascii_case(&old)
+                || shadows
+                    .iter()
+                    .any(|shadow| table_name.eq_ignore_ascii_case(shadow)))
+        {
+            let renamed_table = rename_shadow(&table_name, &old, new);
+            if kind == "index" {
+                new_name = rename_autoindex(&name, &table_name, &renamed_table);
+                if let Some(sql) = &stored {
+                    new_sql = Some(alter::rename_table_in_index(
+                        sql,
+                        &table_name,
+                        &renamed_table,
+                    )?);
+                }
+            } else if let Some(sql) = &stored {
+                new_sql = Some(alter::rename_table_in_view_trigger(
+                    sql,
+                    &table_name,
+                    &renamed_table,
+                    &name,
+                )?);
+            }
+            new_table_name = renamed_table;
+        }
+        set_schema_text(values, 1, new_name);
+        set_schema_text(values, 2, new_table_name);
+        if let Some(sql) = new_sql {
+            set_schema_text(values, 4, sql);
+        }
+        Ok(())
+    })?;
+    pager.rename_virtual_table(&old, new)?;
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
+/// Replaces the old table-name prefix of a shadow-table name.
+fn rename_shadow(name: &str, old: &str, new: &str) -> String {
+    if name.len() >= old.len() && name[..old.len()].eq_ignore_ascii_case(old) {
+        format!("{new}{}", &name[old.len()..])
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Rewrites the table name in a stored `CREATE VIRTUAL TABLE` statement.
+fn rename_virtual_table_name(sql: &str, old: &str, new: &str) -> Result<String> {
+    let tokens = crate::sql::lexer::tokenize(sql)?;
+    let table = tokens
+        .iter()
+        .position(|token| {
+            matches!(
+                token.kind,
+                crate::sql::lexer::TokenKind::Keyword(crate::sql::lexer::Keyword::Table)
+            )
+        })
+        .ok_or_else(|| Error::Message("malformed CREATE VIRTUAL TABLE".to_owned()))?;
+    let position = (table + 1..tokens.len())
+        .find(|&index| match &tokens[index].kind {
+            crate::sql::lexer::TokenKind::Ident(name) => name.eq_ignore_ascii_case(old),
+            _ => false,
+        })
+        .ok_or_else(|| Error::Message("malformed CREATE VIRTUAL TABLE".to_owned()))?;
+    let token = &tokens[position];
+    let mut out = sql.to_owned();
+    out.replace_range(token.start..token.end, &alter::quote_ident(new));
+    Ok(out)
 }
 
 /// Rebuilds `sqlite_schema` after transforming its rows.

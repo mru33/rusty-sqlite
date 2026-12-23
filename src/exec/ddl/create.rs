@@ -214,3 +214,73 @@ fn ctas_name(name: &str) -> String {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 }
+
+pub(in crate::exec) fn execute_create_virtual_table(
+    pager: &mut Pager,
+    create: &CreateVirtualTable,
+) -> Result<()> {
+    ensure_writable_schema(pager, create.schema.as_deref())?;
+    if create.name.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err(Error::Constraint(format!(
+            "object name reserved for internal use: {}",
+            create.name
+        )));
+    }
+    let entries = schema::load(pager)?;
+    if let Some(existing) = entries
+        .iter()
+        .find(|entry| entry.kind != "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
+    {
+        if create.if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::Constraint(match existing.kind.as_str() {
+            "view" => format!("view {} already exists", create.name),
+            "index" => format!("there is already an index named {}", create.name),
+            _ => format!("table {} already exists", create.name),
+        }));
+    }
+
+    let args = stored_args(&create.args);
+    let table = super::vtab::create(&create.module, &args)?;
+    if table.schema().columns.is_empty() {
+        return Err(Error::Message("virtual table has no columns".to_owned()));
+    }
+
+    // Shadow tables are ordinary tables owned by the module.
+    let module = crate::ext::find_module(&create.module)
+        .ok_or_else(|| crate::ext::no_such_module(&create.module))?;
+    for shadow in module.shadow_tables(&args) {
+        let name = module.shadow_name(&create.name, &shadow.suffix);
+        let sql = format!("CREATE TABLE {name}({})", shadow.declaration);
+        let def = parser::parse_table_def(&sql)?;
+        execute_create_table(
+            pager,
+            &CreateTable {
+                name,
+                schema: create.schema.clone(),
+                def,
+                sql,
+                if_not_exists: true,
+                temp: false,
+            },
+        )?;
+    }
+
+    let schema_rowid = max_rowid(pager, 1)?
+        .checked_add(1)
+        .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
+    let payload = record::encode(&[
+        Value::Text("table".to_owned()),
+        Value::Text(create.name.clone()),
+        Value::Text(create.name.clone()),
+        Value::Integer(0),
+        Value::Text(create.sql.clone()),
+    ]);
+    {
+        let mut writer = BtreeWriter::table(pager, 1);
+        writer.insert_row(schema_rowid, &payload)?;
+    }
+    pager.bump_schema_cookie();
+    finish(pager)
+}

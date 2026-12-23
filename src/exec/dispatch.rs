@@ -161,6 +161,7 @@ pub(in crate::exec) fn may_write(statement: &Statement) -> bool {
             | Statement::Update(_)
             | Statement::Delete(_)
             | Statement::CreateTable(_)
+            | Statement::CreateVirtualTable(_)
             | Statement::CreateIndex(_)
             | Statement::CreateView(_)
             | Statement::CreateTrigger(_)
@@ -221,7 +222,20 @@ fn execute_statement_inner(pager: &mut Pager, statement: &Statement) -> Result<Q
     match statement {
         Statement::Select(select) => execute_select(pager, select),
         Statement::Compound(compound) => execute_compound(pager, compound),
-        Statement::Insert(insert) => execute_insert(pager, insert),
+        Statement::Insert(insert) => {
+            if let Some(vtab) = virtual_target(pager, insert.schema.as_deref(), &insert.table)? {
+                execute_insert_virtual(pager, &vtab, insert)
+            } else {
+                execute_insert(pager, insert)
+            }
+        }
+        Statement::CreateVirtualTable(create) => {
+            execute_create_virtual_table(pager, create)?;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
         Statement::CreateTable(create) => {
             execute_create_table(pager, create)?;
             Ok(QueryResult {
@@ -285,8 +299,20 @@ fn execute_statement_inner(pager: &mut Pager, statement: &Statement) -> Result<Q
                 rows: Vec::new(),
             })
         }
-        Statement::Update(update) => execute_update(pager, update),
-        Statement::Delete(delete) => execute_delete(pager, delete),
+        Statement::Update(update) => {
+            if let Some(vtab) = virtual_target(pager, update.schema.as_deref(), &update.table)? {
+                execute_update_virtual(pager, &vtab, update)
+            } else {
+                execute_update(pager, update)
+            }
+        }
+        Statement::Delete(delete) => {
+            if let Some(vtab) = virtual_target(pager, delete.schema.as_deref(), &delete.table)? {
+                execute_delete_virtual(pager, &vtab, delete)
+            } else {
+                execute_delete(pager, delete)
+            }
+        }
         Statement::Begin(_) => {
             pager.begin()?;
             pager.mark_explicit_transaction();
@@ -356,9 +382,6 @@ fn execute_statement_inner(pager: &mut Pager, statement: &Statement) -> Result<Q
         Statement::CreateTableAs(create) => {
             execute_create_table_as(pager, create)?;
             Ok(empty_result())
-        }
-        Statement::CreateVirtualTable(create) => {
-            Err(Error::Message(format!("no such module: {}", create.module)))
         }
         Statement::Explain {
             query_plan,
@@ -474,6 +497,10 @@ pub(in crate::exec) fn resolve_table_database(
         return Ok(target);
     }
     if schema_has_object(pager, name)? {
+        return Ok(DatabaseTarget::Main);
+    }
+    crate::exec::executor::vtab::ensure_builtins();
+    if crate::ext::find_module(name).is_some_and(crate::ext::Module::eponymous) {
         return Ok(DatabaseTarget::Main);
     }
     for index in 0..pager.attached_databases().len() {

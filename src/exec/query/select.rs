@@ -425,7 +425,7 @@ pub(in crate::exec) fn try_vector_select(
         // Views (and unknown names) have no table definition: use the old path.
         return Ok(None);
     };
-    if info.without_rowid {
+    if info.without_rowid || info.vtab.is_some() {
         return Ok(None);
     }
     if info
