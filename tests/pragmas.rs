@@ -972,6 +972,31 @@ fn wal_autocheckpoint_bounds_the_log() {
 }
 
 #[test]
+fn wal_checkpoint_through_sql_checkpoints() {
+    let db = setup("wal_checkpoint_sql");
+    let mut pager = Pager::open_or_create(&db).unwrap();
+    executor::execute_all(
+        &mut pager,
+        "PRAGMA journal_mode=wal; CREATE TABLE t(a); INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+    assert!(pager.wal_frame_count() > 0);
+    let results = executor::execute_all(&mut pager, "PRAGMA wal_checkpoint;").unwrap();
+    let rendered = render(&results);
+    assert!(
+        rendered.starts_with("0|"),
+        "checkpoint did not report success: {rendered}"
+    );
+    assert_eq!(pager.wal_frame_count(), 0, "the log was not checkpointed");
+    assert_eq!(
+        render(&executor::execute_all(&mut pager, "SELECT a FROM t;").unwrap()),
+        "1"
+    );
+    drop(pager);
+    cleanup(&db);
+}
+
+#[test]
 fn query_only_refuses_writes() {
     let db = setup("query_only");
     let error = ours_try(

@@ -35,7 +35,7 @@ checked-in tests, not a fresh test run.
 | Derived tables | done: `FROM (SELECT ...)` | tests/sql_differential.rs |
 | `LIKE ... ESCAPE` | done | tests/sql_differential.rs |
 | Multi-statement input | done | tests/cli.rs |
-| `PRAGMA` | done: introspection (including `database_list`), header settings, integrity checks, `foreign_keys` | tests/sql_differential.rs |
+| `PRAGMA` | done: introspection (including `database_list`), header settings, integrity checks, `foreign_keys`, journal-mode switching (delete/truncate/persist/memory/WAL), and connection settings such as `query_only`, `max_page_count`, `secure_delete`, `wal_autocheckpoint` and `auto_vacuum` on an empty database | tests/sql_differential.rs, tests/pragmas.rs |
 | `ATTACH`/`DETACH` | partial: read-only attach, attached schemas queryable by name and listed by `PRAGMA database_list`; writes to them refused | tests/attach.rs, tests/refusals.rs |
 | Foreign keys | done: parse, store, enforce when enabled, actions, deferred checks, `foreign_key_check`/`foreign_key_list` | tests/foreign_keys.rs |
 | `GENERATED` columns | done: virtual and stored, topological evaluation, restrictions, `table_xinfo` | tests/generated_columns.rs |
@@ -74,7 +74,13 @@ checked-in tests, not a fresh test run.
 - File locking is a whole-file lock, not SQLite's byte-range locking
   protocol, so mixing our writers with `sqlite3` processes is not safe.
 - WAL databases can be read and written by us when no `-shm` file exists;
-  we never maintain the WAL-index.
+  we never maintain the WAL-index. `PRAGMA journal_mode` can switch a
+  database into and out of WAL, checkpointing on the way out.
+- Several `PRAGMA` settings only configure other layers (the planner,
+  result formatting, heap limits); they are stored and reported but not
+  acted on yet. `mmap_size` is a hint: we never map the file.
+  `busy_timeout` and `locking_mode` are stored after open, when the file
+  lock has already been taken.
 - Index lookups cover equality probes on the first index column; range
   scans and index-ordered results are not planned yet.
 - Collations apply to comparisons, `ORDER BY` and DESC/NOCASE index keys,

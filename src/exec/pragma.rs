@@ -80,7 +80,7 @@
 //! | `trusted_schema` | implemented-noop | stored; schema functions are not guarded yet |
 //! | `user_version` | implemented-real | |
 //! | `wal_autocheckpoint` | implemented-real | the frame threshold for the automatic checkpoint after a WAL commit |
-//! | `wal_checkpoint` | implemented-real | always-busy through SQL is a pager gap |
+//! | `wal_checkpoint` | implemented-real | every mode checkpoints and restarts the log; the mode names are not distinguished |
 //! | `writable_schema` | implemented-noop | the flag round-trips and resets at transaction end; direct `sqlite_schema` editing is still refused |
 //!
 //! Any pragma not listed above returns no rows, exactly like SQLite's
@@ -495,7 +495,7 @@ fn wal_checkpoint(pager: &mut Pager) -> Result<QueryResult> {
         ));
     }
     let log = i64::from(pager.wal_frame_count());
-    match pager.checkpoint() {
+    match outside_implicit_transaction(pager, Pager::checkpoint) {
         Ok(()) => Ok(result(
             &columns,
             vec![vec![
@@ -915,24 +915,34 @@ fn journal_mode(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
         return Ok(row(pager));
     }
 
-    // The executor wraps this statement in an implicit transaction. The
-    // switch needs the pager outside any transaction, so commit the (empty)
-    // implicit one and open a fresh one afterwards for the executor to close.
+    outside_implicit_transaction(pager, |pager| {
+        if target == "wal" {
+            pager.enter_wal_mode()
+        } else {
+            pager.leave_wal_mode(&target)
+        }
+    })?;
+    Ok(row(pager))
+}
+
+/// Runs `operation` with the pager outside the implicit transaction the
+/// executor opened for this statement, then opens a fresh one for it to
+/// close. Pager operations that refuse an open transaction (journal mode
+/// switches, checkpoints) use this.
+fn outside_implicit_transaction<T>(
+    pager: &mut Pager,
+    operation: impl FnOnce(&mut Pager) -> Result<T>,
+) -> Result<T> {
     let implicit =
         pager.in_transaction() && !pager.explicit_transaction() && pager.savepoint_count() == 0;
     if implicit {
         pager.commit_transaction()?;
     }
-    let switched = if target == "wal" {
-        pager.enter_wal_mode()
-    } else {
-        pager.leave_wal_mode(&target)
-    };
+    let outcome = operation(pager);
     if implicit {
         pager.begin()?;
     }
-    switched?;
-    Ok(row(pager))
+    outcome
 }
 
 fn recursive_triggers(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
