@@ -91,6 +91,7 @@ impl BatchSource for TableScan {
             None => TableCursor::new(pager, self.spec.root)?,
         };
         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(self.spec.batch_rows);
+        let mut values = vec![Value::Null; self.spec.columns];
         while rows.len() < self.spec.batch_rows {
             let Some(row) = cursor.next_row() else {
                 self.done = true;
@@ -103,7 +104,8 @@ impl BatchSource for TableScan {
                 self.done = true;
                 break;
             }
-            let mut values = vec![Value::Null; self.spec.columns];
+            values.clear();
+            values.resize(self.spec.columns, Value::Null);
             let stored = record::field_count(&payload)?;
             record::decode_projected_with(&payload, &self.targets, &mut values, encoding)?;
             for (index, default) in &self.spec.defaults {
@@ -119,7 +121,7 @@ impl BatchSource for TableScan {
                 }
             }
             restore_real_affinity(&self.spec.affinities, &mut values);
-            rows.push(values);
+            rows.push(values.clone());
             if let Some(next) = rowid.checked_add(1) {
                 self.next_rowid = Some(next);
             } else {
