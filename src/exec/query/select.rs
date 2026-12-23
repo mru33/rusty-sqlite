@@ -170,7 +170,7 @@ pub(in crate::exec) fn execute_select_scalar(
             SelectItem::Expr { expr, .. } => {
                 compute_expr_windows(expr, select, &eval_rows, &source, outer, &mut *pager)
             }
-            SelectItem::Wildcard => Ok(Vec::new()),
+            SelectItem::Wildcard(_) => Ok(Vec::new()),
         })
         .collect::<Result<Vec<_>>>()?;
     let order_windows = order_terms
@@ -198,7 +198,7 @@ pub(in crate::exec) fn execute_select_scalar(
         let mut projected = Vec::new();
         for (item, windows) in select.items.iter().zip(&item_windows) {
             match item {
-                SelectItem::Wildcard => {
+                SelectItem::Wildcard(_) => {
                     if let Some(group) = &eval_row.group {
                         if let Some(&index) = group.first() {
                             projected.extend(visible_row_values(&source, &source.rows[index]));
@@ -314,7 +314,7 @@ pub(in crate::exec) fn try_vector_select(
     }
 
     if !select.items.iter().all(|item| match item {
-        SelectItem::Wildcard => true,
+        SelectItem::Wildcard(_) => true,
         SelectItem::Expr { expr, .. } => vector_expr_supported(expr, &info),
     }) || select
         .filter
@@ -519,7 +519,7 @@ pub(in crate::exec) fn vector_item_expressions(
     let mut expressions = Vec::new();
     for item in &select.items {
         match item {
-            SelectItem::Wildcard => {
+            SelectItem::Wildcard(_) => {
                 if aggregate {
                     // A grouped wildcard reads bare columns from an
                     // arbitrary row: keep the old path.
@@ -626,7 +626,9 @@ pub(in crate::exec) fn vector_expr_supported(expr: &Expr, info: &TableInfo) -> b
         | Expr::Exists { .. }
         | Expr::InSubquery { .. }
         | Expr::Row(_)
-        | Expr::Window { .. } => false,
+        | Expr::Window { .. }
+        | Expr::InTable { .. }
+        | Expr::Filter { .. } => false,
     }
 }
 

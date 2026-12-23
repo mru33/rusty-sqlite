@@ -123,7 +123,7 @@ pub(in crate::exec) fn view_select(view: &str, filter: Option<&Expr>, no_rows: b
     Select {
         with: None,
         distinct: false,
-        items: vec![SelectItem::Wildcard],
+        items: vec![SelectItem::Wildcard(None)],
         from: vec![TableRef {
             source: TableSource::Table(view.to_owned()),
             schema: None,
@@ -133,6 +133,7 @@ pub(in crate::exec) fn view_select(view: &str, filter: Option<&Expr>, no_rows: b
             constraint: JoinConstraint::None,
             on: None,
             column_aliases: Vec::new(),
+            indexed_by: None,
         }],
         filter: filter.cloned(),
         group_by: Vec::new(),
@@ -141,6 +142,7 @@ pub(in crate::exec) fn view_select(view: &str, filter: Option<&Expr>, no_rows: b
         order_by: Vec::new(),
         limit: no_rows.then_some(Expr::Literal(Literal::Integer(0))),
         offset: None,
+        values: None,
     }
 }
 

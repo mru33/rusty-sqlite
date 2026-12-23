@@ -23,7 +23,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
     let assigned: Vec<String> = update
         .assignments
         .iter()
-        .map(|(column, _)| column.clone())
+        .flat_map(|assignment| assignment.columns.iter().cloned())
         .collect();
     let event = TriggerEvent::Update(&assigned);
     let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
@@ -79,7 +79,11 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         let mut new_values = values.clone();
         let mut new_rowid = rowid;
         let mut assigned_indices = Vec::new();
-        for (column, expr) in &update.assignments {
+        for assignment in &update.assignments {
+            let [column] = assignment.columns.as_slice() else {
+                return Err(Error::Unsupported("multi-column UPDATE assignment"));
+            };
+            let expr = &assignment.value;
             let index = def
                 .columns
                 .iter()
@@ -350,7 +354,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
     let assigned: Vec<String> = update
         .assignments
         .iter()
-        .map(|(column, _)| column.clone())
+        .flat_map(|assignment| assignment.columns.iter().cloned())
         .collect();
     let event = TriggerEvent::Update(&assigned);
     let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
@@ -406,7 +410,11 @@ pub(in crate::exec) fn execute_update_without_rowid(
                 merged: Vec::new(),
             }];
             let context = RowContext::new(&scope);
-            for (column, expr) in &update.assignments {
+            for assignment in &update.assignments {
+                let [column] = assignment.columns.as_slice() else {
+                    return Err(Error::Unsupported("multi-column UPDATE assignment"));
+                };
+                let expr = &assignment.value;
                 let index = def
                     .columns
                     .iter()
@@ -527,14 +535,18 @@ pub(in crate::exec) fn execute_update_view(pager: &mut Pager, update: &Update) -
     let assigned: Vec<String> = update
         .assignments
         .iter()
-        .map(|(column, _)| column.clone())
+        .flat_map(|assignment| assignment.columns.iter().cloned())
         .collect();
     let event = TriggerEvent::Update(&assigned);
     if !trigger::has(pager, &update.table, TriggerTiming::InsteadOf, &event)? {
         return Err(cannot_modify_view(&update.table));
     }
     let columns = view_columns(pager, &update.table)?;
-    for (column, _) in &update.assignments {
+    for column in update
+        .assignments
+        .iter()
+        .flat_map(|assignment| &assignment.columns)
+    {
         if !columns
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(column))
@@ -564,7 +576,11 @@ pub(in crate::exec) fn execute_update_view(pager: &mut Pager, update: &Update) -
                 merged: Vec::new(),
             }];
             let context = RowContext::new(&scope);
-            for (column, expr) in &update.assignments {
+            for assignment in &update.assignments {
+                let [column] = assignment.columns.as_slice() else {
+                    return Err(Error::Unsupported("multi-column UPDATE assignment"));
+                };
+                let expr = &assignment.value;
                 let index = columns
                     .iter()
                     .position(|candidate| candidate.eq_ignore_ascii_case(column))

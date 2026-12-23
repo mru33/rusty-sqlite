@@ -209,6 +209,14 @@ pub(in crate::exec) fn normalize_compound(
     Ok(())
 }
 
+/// Expands CTEs and views in a query body.
+pub(in crate::exec) fn normalize_query(pager: &mut Pager, query: &mut Query) -> Result<()> {
+    match query {
+        Query::Select(select) => normalize_select(pager, select),
+        Query::Compound(compound) => normalize_compound(pager, compound),
+    }
+}
+
 pub(in crate::exec) fn resolve_views_query(pager: &mut Pager, query: &mut Query) -> Result<()> {
     match query {
         Query::Select(select) => resolve_views(pager, select),
@@ -237,6 +245,15 @@ pub(in crate::exec) fn resolve_views(pager: &mut Pager, select: &mut Select) -> 
             TableSource::RecursiveCte(cte) => {
                 resolve_views_query(pager, &mut cte.initial)?;
                 resolve_views_query(pager, &mut cte.term)?;
+                continue;
+            }
+            TableSource::Function { .. } => continue,
+            TableSource::Join(tables) => {
+                for table in tables {
+                    if let TableSource::Subquery(inner) = &mut table.source {
+                        resolve_views_query(pager, inner)?;
+                    }
+                }
                 continue;
             }
             TableSource::Table(_) | TableSource::CteRef(_) => {}
@@ -269,7 +286,7 @@ pub(in crate::exec) fn resolve_views(pager: &mut Pager, select: &mut Select) -> 
 
         let mut body = *view.select;
         pager.push_view(entry.name.clone());
-        let result = normalize_select(pager, &mut body);
+        let result = normalize_query(pager, &mut body);
         pager.pop_view();
         result?;
 
@@ -277,7 +294,7 @@ pub(in crate::exec) fn resolve_views(pager: &mut Pager, select: &mut Select) -> 
             table_ref.alias = Some(view.name.clone());
         }
         table_ref.column_aliases = view.columns;
-        table_ref.source = TableSource::Subquery(Box::new(Query::Select(body)));
+        table_ref.source = TableSource::Subquery(Box::new(body));
     }
     Ok(())
 }
@@ -309,6 +326,23 @@ pub(in crate::exec) fn load_source(
             materialize_recursive(pager, cte, table_ref.alias.as_deref(), outer, row_cap)
         }
         TableSource::CteRef(name) => load_cte_ref(name, table_ref.alias.as_deref()),
+        TableSource::Function { name, .. } => {
+            Err(Error::Message(format!("no such table function: {name}")))
+        }
+        TableSource::Join(tables) => {
+            let mut source = Source {
+                tables: Vec::new(),
+                rows: vec![SourceRow {
+                    values: Vec::new(),
+                    rowids: Vec::new(),
+                }],
+            };
+            for table in tables {
+                let right = load_source(pager, table, None, outer, None)?;
+                source = join(source, right, table, outer, pager)?;
+            }
+            Ok(source)
+        }
     }
 }
 

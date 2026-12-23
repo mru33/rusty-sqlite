@@ -958,6 +958,12 @@ impl CteResolver {
                     }
                 }
                 TableSource::CteRef(_) => {}
+                TableSource::Function { args, .. } => {
+                    for arg in args {
+                        self.resolve_expr(arg)?;
+                    }
+                }
+                TableSource::Join(tables) => self.resolve_from(tables)?,
             }
         }
         Ok(())
@@ -1088,6 +1094,20 @@ impl CteResolver {
                 self.resolve_expr(expr)?;
                 for item in list {
                     self.resolve_expr(item)?;
+                }
+            }
+            Expr::Filter { function, filter } => {
+                self.resolve_expr(function)?;
+                self.resolve_expr(filter)?;
+            }
+            Expr::InTable {
+                expr,
+                function_args,
+                ..
+            } => {
+                self.resolve_expr(expr)?;
+                for arg in function_args.iter_mut().flatten() {
+                    self.resolve_expr(arg)?;
                 }
             }
             Expr::Function { args, .. } => {

@@ -4,8 +4,9 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            Compound, CreateTrigger, Expr, Literal, Query, RaiseAction, Select, SelectItem,
-            Statement, TableSource, TriggerEvent, TriggerTiming, UpsertAction, WindowSpec,
+            Compound, CreateTrigger, Expr, Literal, OrderTerm, Query, RaiseAction, Select,
+            SelectItem, Statement, TableSource, TriggerEvent, TriggerTiming, UpsertAction,
+            WindowSpec,
         },
         parser,
     },
@@ -353,6 +354,7 @@ fn substitute_expr(
             name,
             args,
             distinct,
+            order_by,
         } => Expr::Function {
             name: name.clone(),
             args: args
@@ -360,6 +362,15 @@ fn substitute_expr(
                 .map(|arg| substitute_expr(arg, old, new, scope))
                 .collect::<Result<_>>()?,
             distinct: *distinct,
+            order_by: order_by
+                .iter()
+                .map(|term| {
+                    Ok(OrderTerm {
+                        expr: substitute_expr(&term.expr, old, new, scope)?,
+                        ..term.clone()
+                    })
+                })
+                .collect::<Result<_>>()?,
         },
         Expr::Like {
             expr,
@@ -435,6 +446,28 @@ fn substitute_expr(
                 .as_ref()
                 .map(|message| substitute_expr(message, old, new, scope).map(Box::new))
                 .transpose()?,
+        },
+        Expr::Filter { function, filter } => Expr::Filter {
+            function: Box::new(substitute_expr(function, old, new, scope)?),
+            filter: Box::new(substitute_expr(filter, old, new, scope)?),
+        },
+        Expr::InTable {
+            expr,
+            table,
+            function_args,
+            not,
+        } => Expr::InTable {
+            expr: Box::new(substitute_expr(expr, old, new, scope)?),
+            table: table.clone(),
+            function_args: function_args
+                .as_ref()
+                .map(|args| {
+                    args.iter()
+                        .map(|arg| substitute_expr(arg, old, new, scope))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?,
+            not: *not,
         },
         Expr::Window {
             function,
@@ -633,8 +666,8 @@ fn substitute_statement(
             let mut update = update.clone();
             let mut local = scope.to_vec();
             local.push(update.table.clone());
-            for (_, expr) in &mut update.assignments {
-                *expr = substitute_expr(expr, old, new, &local)?;
+            for assignment in &mut update.assignments {
+                assignment.value = substitute_expr(&assignment.value, old, new, &local)?;
             }
             if let Some(filter) = &mut update.filter {
                 *filter = substitute_expr(filter, old, new, &local)?;

@@ -55,7 +55,7 @@ pub(in crate::exec) fn resolve_order_term(
         let mut position = 0usize;
         for item in &select.items {
             match item {
-                SelectItem::Wildcard => {
+                SelectItem::Wildcard(_) => {
                     let width = visible_column_count(&source.tables);
                     if index > position && index <= position + width {
                         let target = index - 1 - position;
@@ -118,6 +118,7 @@ pub(in crate::exec) fn merge_to_expr(tables: &[SourceTable], merge: &MergeExpr) 
             name: "coalesce".to_owned(),
             args: vec![merge_to_expr(tables, left), merge_to_expr(tables, right)],
             distinct: false,
+            order_by: Vec::new(),
         },
     }
 }
@@ -142,7 +143,7 @@ pub(in crate::exec) fn resolve_order_expr(expr: &Expr, select: &Select) -> Resul
     {
         return match &select.items[index - 1] {
             SelectItem::Expr { expr, .. } => Ok(expr.clone()),
-            SelectItem::Wildcard => Err(Error::Unsupported("ORDER BY on a wildcard column")),
+            SelectItem::Wildcard(_) => Err(Error::Unsupported("ORDER BY on a wildcard column")),
         };
     }
     Ok(expr.clone())

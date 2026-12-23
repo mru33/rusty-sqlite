@@ -214,6 +214,20 @@ pub(in crate::exec) fn only_references(expr: &Expr, table: &str) -> bool {
         Expr::Raise { message, .. } => message
             .as_deref()
             .is_none_or(|message| only_references(message, table)),
+        Expr::Filter { function, filter } => {
+            only_references(function, table) && only_references(filter, table)
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            only_references(expr, table)
+                && function_args
+                    .iter()
+                    .flatten()
+                    .all(|arg| only_references(arg, table))
+        }
         Expr::Column { table: None, .. }
         | Expr::Row(_)
         | Expr::Subquery(_)
@@ -591,6 +605,11 @@ pub(in crate::exec) fn resolves_outside_right(
         Expr::Raise { message, .. } => message
             .as_deref()
             .is_none_or(|message| resolves_outside_right(message, tables, info)),
+        Expr::Filter { function, filter } => {
+            resolves_outside_right(function, tables, info)
+                && resolves_outside_right(filter, tables, info)
+        }
+        Expr::InTable { expr, .. } => resolves_outside_right(expr, tables, info),
         // A subquery can reference the joined table through its own FROM or
         // enclosing scope, which the left-only evaluation would not see.
         Expr::Row(_)

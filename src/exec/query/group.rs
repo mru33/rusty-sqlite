@@ -12,6 +12,7 @@ pub(in crate::exec) fn collect_aggregates(
             name,
             args,
             distinct,
+            ..
         } if eval::is_aggregate(name, args.len()) => {
             if *distinct {
                 return Err(Error::Unsupported("DISTINCT aggregate"));
@@ -108,6 +109,21 @@ pub(in crate::exec) fn collect_aggregates(
             }
             Ok(())
         }
+        Expr::Filter { function, filter } => {
+            collect_aggregates(function, specs)?;
+            collect_aggregates(filter, specs)
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            collect_aggregates(expr, specs)?;
+            for arg in function_args.iter().flatten() {
+                collect_aggregates(arg, specs)?;
+            }
+            Ok(())
+        }
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Parameter(_)
@@ -162,6 +178,12 @@ pub(in crate::exec) fn contains_window(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(recurse)
         }
         Expr::Raise { message, .. } => message.as_deref().is_some_and(recurse),
+        Expr::Filter { function, filter } => recurse(function) || recurse(filter),
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => recurse(expr) || function_args.iter().flatten().any(recurse),
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Parameter(_)
@@ -242,6 +264,18 @@ pub(in crate::exec) fn contains_aggregate_inner(expr: &Expr, through_windows: bo
         Expr::InList { expr, list, .. } => recurse(expr) || list.iter().any(recurse),
         Expr::Row(items) => items.iter().any(recurse),
         Expr::Raise { message, .. } => message.as_deref().is_some_and(recurse),
+        Expr::Filter { function, filter } => recurse(function) || recurse(filter),
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            recurse(expr)
+                || function_args
+                    .iter()
+                    .flatten()
+                    .any(|arg| contains_aggregate_inner(arg, through_windows))
+        }
         Expr::Subquery(_)
         | Expr::Exists { .. }
         | Expr::TriggerValue { .. }
@@ -421,6 +455,7 @@ fn collect_extrema<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, &'a Expr, bool)
             name,
             args,
             distinct,
+            ..
         } if eval::is_aggregate(name, args.len()) => {
             if args.len() == 1
                 && (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
@@ -491,6 +526,20 @@ fn collect_extrema<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, &'a Expr, bool)
                 collect_extrema(item, found);
             }
         }
+        Expr::Filter { function, filter } => {
+            collect_extrema(function, found);
+            collect_extrema(filter, found);
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            collect_extrema(expr, found);
+            for arg in function_args.iter().flatten() {
+                collect_extrema(arg, found);
+            }
+        }
         Expr::Literal(_)
         | Expr::TriggerValue { .. }
         | Expr::Parameter(_)
@@ -531,6 +580,7 @@ pub(in crate::exec) fn substitute_aggregates(
             name,
             args,
             distinct,
+            ..
         } if eval::is_aggregate(name, args.len()) => Expr::Literal(value_to_literal(aggregate(
             name, args, *distinct, rows, source, outer, pager,
         )?)),
@@ -538,6 +588,7 @@ pub(in crate::exec) fn substitute_aggregates(
             name,
             args,
             distinct,
+            order_by,
         } => Expr::Function {
             name: name.clone(),
             args: args
@@ -545,6 +596,7 @@ pub(in crate::exec) fn substitute_aggregates(
                 .map(|arg| substitute_aggregates(arg, rows, source, outer, pager))
                 .collect::<Result<_>>()?,
             distinct: *distinct,
+            order_by: order_by.clone(),
         },
         Expr::Like {
             expr,
@@ -640,6 +692,28 @@ pub(in crate::exec) fn substitute_aggregates(
         } => Expr::InSubquery {
             expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
             subquery: subquery.clone(),
+            not: *not,
+        },
+        Expr::Filter { function, filter } => Expr::Filter {
+            function: Box::new(substitute_aggregates(function, rows, source, outer, pager)?),
+            filter: Box::new(substitute_aggregates(filter, rows, source, outer, pager)?),
+        },
+        Expr::InTable {
+            expr,
+            table,
+            function_args,
+            not,
+        } => Expr::InTable {
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
+            table: table.clone(),
+            function_args: function_args
+                .as_ref()
+                .map(|args| {
+                    args.iter()
+                        .map(|arg| substitute_aggregates(arg, rows, source, outer, pager))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?,
             not: *not,
         },
         Expr::Raise { action, message } => Expr::Raise {

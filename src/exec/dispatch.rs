@@ -174,7 +174,7 @@ pub(in crate::exec) fn may_write(statement: &Statement) -> bool {
 pub(in crate::exec) fn is_transaction_control(statement: &Statement) -> bool {
     matches!(
         statement,
-        Statement::Begin
+        Statement::Begin(_)
             | Statement::Commit
             | Statement::Rollback
             | Statement::Savepoint(_)
@@ -257,7 +257,7 @@ pub(in crate::exec) fn execute_statement(
         }
         Statement::Update(update) => execute_update(pager, update),
         Statement::Delete(delete) => execute_delete(pager, delete),
-        Statement::Begin => {
+        Statement::Begin(_) => {
             pager.begin()?;
             pager.mark_explicit_transaction();
             Ok(QueryResult {
@@ -317,6 +317,14 @@ pub(in crate::exec) fn execute_statement(
                 rows: Vec::new(),
             })
         }
+        Statement::Values(_) => Err(Error::Unsupported("VALUES statement")),
+        Statement::CreateTableAs(_) => Err(Error::Unsupported("CREATE TABLE AS")),
+        Statement::CreateVirtualTable(create) => {
+            Err(Error::Message(format!("no such module: {}", create.module)))
+        }
+        Statement::Explain { .. } => Err(Error::Unsupported("EXPLAIN")),
+        Statement::Analyze { .. } => Err(Error::Unsupported("ANALYZE")),
+        Statement::Reindex { .. } => Err(Error::Unsupported("REINDEX")),
     }
 }
 

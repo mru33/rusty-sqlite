@@ -129,6 +129,39 @@ pub(in crate::exec) fn visit_query(query: &Query, visit: &mut impl FnMut(Option<
     }
 }
 
+fn visit_table_source(source: &TableSource, visit: &mut impl FnMut(Option<&str>, &str)) {
+    match source {
+        TableSource::Subquery(query) => visit_query(query, visit),
+        TableSource::RecursiveCte(cte) => {
+            visit_query(&cte.initial, visit);
+            visit_query(&cte.term, visit);
+            for term in &cte.order_by {
+                visit_expr(&term.expr, visit);
+            }
+            if let Some(expr) = &cte.limit {
+                visit_expr(expr, visit);
+            }
+            if let Some(expr) = &cte.offset {
+                visit_expr(expr, visit);
+            }
+        }
+        TableSource::Function { args, .. } => {
+            for arg in args {
+                visit_expr(arg, visit);
+            }
+        }
+        TableSource::Join(tables) => {
+            for table in tables {
+                if let Some(on) = &table.on {
+                    visit_expr(on, visit);
+                }
+                visit_table_source(&table.source, visit);
+            }
+        }
+        TableSource::Table(_) | TableSource::CteRef(_) => {}
+    }
+}
+
 pub(in crate::exec) fn visit_select(select: &Select, visit: &mut impl FnMut(Option<&str>, &str)) {
     if let Some(with) = &select.with {
         for cte in &with.ctes {
@@ -139,23 +172,7 @@ pub(in crate::exec) fn visit_select(select: &Select, visit: &mut impl FnMut(Opti
         if let Some(on) = &table.on {
             visit_expr(on, visit);
         }
-        match &table.source {
-            TableSource::Subquery(query) => visit_query(query, visit),
-            TableSource::RecursiveCte(cte) => {
-                visit_query(&cte.initial, visit);
-                visit_query(&cte.term, visit);
-                for term in &cte.order_by {
-                    visit_expr(&term.expr, visit);
-                }
-                if let Some(expr) = &cte.limit {
-                    visit_expr(expr, visit);
-                }
-                if let Some(expr) = &cte.offset {
-                    visit_expr(expr, visit);
-                }
-            }
-            TableSource::Table(_) | TableSource::CteRef(_) => {}
-        }
+        visit_table_source(&table.source, visit);
     }
     for item in &select.items {
         if let SelectItem::Expr { expr, .. } = item {
@@ -283,6 +300,20 @@ pub(in crate::exec) fn visit_expr(expr: &Expr, visit: &mut impl FnMut(Option<&st
                 visit_expr(message, visit);
             }
         }
+        Expr::Filter { function, filter } => {
+            visit_expr(function, visit);
+            visit_expr(filter, visit);
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            visit_expr(expr, visit);
+            for arg in function_args.iter().flatten() {
+                visit_expr(arg, visit);
+            }
+        }
         Expr::Window {
             function,
             filter,
@@ -348,6 +379,7 @@ pub(in crate::exec) fn resolve_aliases(expr: &Expr, select: &Select) -> Result<E
             name,
             args,
             distinct,
+            order_by,
         } => Expr::Function {
             name: name.clone(),
             args: args
@@ -355,6 +387,7 @@ pub(in crate::exec) fn resolve_aliases(expr: &Expr, select: &Select) -> Result<E
                 .map(|arg| resolve_aliases(arg, select))
                 .collect::<Result<_>>()?,
             distinct: *distinct,
+            order_by: order_by.clone(),
         },
         Expr::Like {
             expr,
@@ -423,6 +456,28 @@ pub(in crate::exec) fn resolve_aliases(expr: &Expr, select: &Select) -> Result<E
             Some(inner) => Expr::Parenthesized(Box::new(resolve_aliases(inner, select)?)),
             None => Expr::Subquery(query.clone()),
         },
+        Expr::Filter { function, filter } => Expr::Filter {
+            function: Box::new(resolve_aliases(function, select)?),
+            filter: Box::new(resolve_aliases(filter, select)?),
+        },
+        Expr::InTable {
+            expr,
+            table,
+            function_args,
+            not,
+        } => Expr::InTable {
+            expr: Box::new(resolve_aliases(expr, select)?),
+            table: table.clone(),
+            function_args: function_args
+                .as_ref()
+                .map(|args| {
+                    args.iter()
+                        .map(|arg| resolve_aliases(arg, select))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?,
+            not: *not,
+        },
         Expr::Column { table: Some(_), .. }
         | Expr::Exists { .. }
         | Expr::Row(_)
@@ -482,7 +537,7 @@ pub(in crate::exec) fn output_columns(source: &Source, select: &Select) -> Resul
     let mut columns = Vec::new();
     for item in &select.items {
         match item {
-            SelectItem::Wildcard => {
+            SelectItem::Wildcard(_) => {
                 if source.tables.is_empty() {
                     return Err(Error::Syntax {
                         message: "no tables specified".to_owned(),
@@ -519,7 +574,7 @@ pub(in crate::exec) fn output_column_metas(
     let mut metas = Vec::new();
     for item in &select.items {
         match item {
-            SelectItem::Wildcard => {
+            SelectItem::Wildcard(_) => {
                 for table in &source.tables {
                     for index in 0..table.columns.len() {
                         if table.is_visible(index) {

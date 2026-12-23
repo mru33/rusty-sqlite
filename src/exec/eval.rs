@@ -123,6 +123,7 @@ pub fn eval_with(
                 UnaryOp::Plus => value,
                 UnaryOp::Minus => negate(&value),
                 UnaryOp::Not => logical_not(&value),
+                UnaryOp::BitNot => bitwise_not(&value),
             }
         }
         Expr::Binary { left, op, right } => match op {
@@ -162,6 +163,18 @@ pub fn eval_with(
             }
             BinaryOp::Glob => {
                 return Err(Error::Unsupported("GLOB"));
+            }
+            BinaryOp::JsonExtract => {
+                return Err(Error::Unsupported("-> operator"));
+            }
+            BinaryOp::JsonExtractText => {
+                return Err(Error::Unsupported("->> operator"));
+            }
+            BinaryOp::Match => {
+                return Err(Error::Unsupported("MATCH"));
+            }
+            BinaryOp::Regexp => {
+                return Err(Error::Unsupported("REGEXP"));
             }
             _ => {
                 let left_operand = eval_operand(left, context, hooks)?;
@@ -311,6 +324,16 @@ pub fn eval_with(
             }
             let result = in_subquery_result(&lhs_operands, &columns, rows);
             if *not { logical_not(&result) } else { result }
+        }
+        Expr::InTable {
+            expr, table, not, ..
+        } => {
+            let _ = (expr, table, not);
+            return Err(Error::Unsupported("IN table"));
+        }
+        Expr::Filter { function, .. } => {
+            let _ = function;
+            return Err(Error::Unsupported("FILTER on non-window aggregates"));
         }
         Expr::Row(_) => return Err(Error::Message("row value misused".to_owned())),
         Expr::Collate { expr, collation } => {
@@ -582,6 +605,45 @@ fn apply_binary(op: BinaryOp, left: &Value, right: &Value, collation: Collation)
         BinaryOp::Is | BinaryOp::IsNot | BinaryOp::And | BinaryOp::Or | BinaryOp::Glob => {
             Value::Null
         }
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::ShiftLeft | BinaryOp::ShiftRight => {
+            bitwise(op, left, right)
+        }
+        // Handled (or rejected) before reaching here.
+        BinaryOp::JsonExtract | BinaryOp::JsonExtractText | BinaryOp::Match | BinaryOp::Regexp => {
+            Value::Null
+        }
+    }
+}
+
+/// SQLite's bitwise operators: both operands become 64-bit integers.
+fn bitwise(op: BinaryOp, left: &Value, right: &Value) -> Value {
+    let (Some(left), Some(right)) = (numeric(left), numeric(right)) else {
+        return Value::Null;
+    };
+    let left = left.to_i64();
+    let right = right.to_i64();
+    Value::Integer(match op {
+        BinaryOp::BitAnd => left & right,
+        BinaryOp::BitOr => left | right,
+        BinaryOp::ShiftLeft => shift(left, right),
+        BinaryOp::ShiftRight => shift(left, -right),
+        _ => unreachable!("bitwise only handles bit operators"),
+    })
+}
+
+/// A shift by a possibly negative or oversized amount, as SQLite defines it.
+fn shift(value: i64, amount: i64) -> i64 {
+    match amount {
+        amount if amount <= -64 || amount >= 64 => 0,
+        amount if amount < 0 => value >> (-amount),
+        amount => value << amount,
+    }
+}
+
+fn bitwise_not(value: &Value) -> Value {
+    match numeric(value) {
+        None => Value::Null,
+        Some(number) => Value::Integer(!number.to_i64()),
     }
 }
 

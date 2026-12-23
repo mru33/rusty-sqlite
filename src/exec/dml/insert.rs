@@ -330,7 +330,7 @@ pub(in crate::exec) fn returning_columns(items: &[SelectItem], columns: &[String
     let mut out = Vec::new();
     for item in items {
         match item {
-            SelectItem::Wildcard => out.extend(columns.iter().cloned()),
+            SelectItem::Wildcard(_) => out.extend(columns.iter().cloned()),
             SelectItem::Expr { expr, alias } => {
                 out.push(alias.clone().unwrap_or_else(|| output_name(expr)));
             }
@@ -365,7 +365,7 @@ pub(in crate::exec) fn eval_returning(
     let mut out = Vec::new();
     for item in items {
         match item {
-            SelectItem::Wildcard => out.extend(values.iter().cloned()),
+            SelectItem::Wildcard(_) => out.extend(values.iter().cloned()),
             SelectItem::Expr { expr, .. } => {
                 let mut hooks = ExecutorHooks { pager: &mut *pager };
                 out.push(eval::eval_with(expr, &context, &mut hooks)?);

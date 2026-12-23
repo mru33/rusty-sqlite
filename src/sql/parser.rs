@@ -6,15 +6,15 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            AlterTable, AlterTableAction, Attach, AutoIndex, BinaryOp, ColumnDef, Compound,
-            CompoundOp, ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Cte,
-            Delete, Detach, DropIndex, DropTable, DropTrigger, DropView, Expr, ForeignKey,
-            ForeignKeyAction, FrameBound, FrameExclude, FrameSpec, FrameUnits, GeneratedColumn,
-            GeneratedKind, IndexOrigin, IndexTerm, IndexedColumn, Insert, InsertSource,
-            JoinConstraint, JoinKind, Literal, OrderTerm, ParameterKind, ParameterRef, Pragma,
-            PragmaValue, Query, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
-            TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert, UpsertAction,
-            UpsertTarget, Vacuum, WindowDef, WindowSpec, With,
+            AlterTable, AlterTableAction, Assignment, Attach, AutoIndex, BinaryOp, ColumnDef,
+            Compound, CompoundOp, ConflictAction, CreateIndex, CreateTable, CreateTrigger,
+            CreateView, Cte, Delete, Detach, DropIndex, DropTable, DropTrigger, DropView, Expr,
+            ForeignKey, ForeignKeyAction, FrameBound, FrameExclude, FrameSpec, FrameUnits,
+            GeneratedColumn, GeneratedKind, IndexOrigin, IndexTerm, IndexedColumn, Insert,
+            InsertSource, JoinConstraint, JoinKind, Literal, OrderTerm, ParameterKind,
+            ParameterRef, Pragma, PragmaValue, Query, RaiseAction, Select, SelectItem, Statement,
+            TableDef, TableRef, TableSource, TransactionMode, TriggerEvent, TriggerTiming, UnaryOp,
+            Update, Upsert, UpsertAction, UpsertTarget, Vacuum, WindowDef, WindowSpec, With,
         },
         lexer::{self, Keyword, ParameterToken, Punct, Token, TokenKind},
     },
@@ -363,6 +363,7 @@ impl<'a> Parser<'a> {
                         def,
                         sql,
                         if_not_exists,
+                        temp: false,
                     })
                 }
             } else if self.peek_is_word("alter") {
@@ -383,7 +384,7 @@ impl<'a> Parser<'a> {
                 Statement::Delete(self.parse_delete()?)
             } else if self.eat_keyword(Keyword::Begin) {
                 self.eat_keyword(Keyword::Transaction);
-                Statement::Begin
+                Statement::Begin(TransactionMode::Deferred)
             } else if self.eat_keyword(Keyword::Commit) {
                 self.eat_keyword(Keyword::Transaction);
                 Statement::Commit
@@ -501,6 +502,7 @@ impl<'a> Parser<'a> {
                 name,
                 columns,
                 body,
+                materialized: None,
             });
             if !self.eat_punct(Punct::Comma) {
                 break;
@@ -567,6 +569,7 @@ impl<'a> Parser<'a> {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            values: None,
         })
     }
 
@@ -599,7 +602,7 @@ impl<'a> Parser<'a> {
 
     fn parse_select_item(&mut self) -> Result<SelectItem> {
         if self.eat_punct(Punct::Star) {
-            return Ok(SelectItem::Wildcard);
+            return Ok(SelectItem::Wildcard(None));
         }
         let expr = self.parse_expr()?;
         let returning_boundary = self.in_insert && self.peek_is_word("returning");
@@ -710,6 +713,7 @@ impl<'a> Parser<'a> {
             constraint,
             on,
             column_aliases: Vec::new(),
+            indexed_by: None,
         })
     }
 
@@ -857,6 +861,8 @@ impl<'a> Parser<'a> {
         Ok(Insert {
             table,
             schema,
+            alias: None,
+            with: None,
             columns,
             source,
             conflict,
@@ -874,7 +880,10 @@ impl<'a> Parser<'a> {
             let column = self.ident()?;
             self.expect_punct(Punct::Eq)?;
             let value = self.parse_expr()?;
-            assignments.push((column, value));
+            assignments.push(Assignment {
+                columns: vec![column],
+                value,
+            });
             if !self.eat_punct(Punct::Comma) {
                 break;
             }
@@ -888,6 +897,9 @@ impl<'a> Parser<'a> {
         Ok(Update {
             table,
             schema,
+            alias: None,
+            with: None,
+            from: Vec::new(),
             assignments,
             filter,
             conflict,
@@ -907,6 +919,8 @@ impl<'a> Parser<'a> {
         Ok(Delete {
             table,
             schema,
+            alias: None,
+            with: None,
             filter,
             returning,
         })
@@ -968,6 +982,7 @@ impl<'a> Parser<'a> {
             unique,
             sql,
             if_not_exists,
+            filter: None,
         })
     }
 
@@ -1009,10 +1024,7 @@ impl<'a> Parser<'a> {
             self.expect_punct(Punct::RParen)?;
         }
         self.expect_keyword(Keyword::As)?;
-        let select = match self.parse_select_statement()? {
-            Statement::Select(select) => Box::new(select),
-            _ => return Err(Error::Unsupported("compound SELECT in a view")),
-        };
+        let select = Box::new(self.parse_subquery_body()?);
         let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
         Ok(CreateView {
             name,
@@ -1021,6 +1033,7 @@ impl<'a> Parser<'a> {
             select,
             sql,
             if_not_exists,
+            temp: false,
         })
     }
 
@@ -1135,6 +1148,7 @@ impl<'a> Parser<'a> {
             body,
             sql,
             if_not_exists,
+            temp: false,
         })
     }
 
@@ -1329,7 +1343,11 @@ impl<'a> Parser<'a> {
             self.eat_keyword(Keyword::Asc);
             false
         };
-        Ok(OrderTerm { expr, descending })
+        Ok(OrderTerm {
+            expr,
+            descending,
+            nulls: None,
+        })
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {
@@ -1806,6 +1824,7 @@ impl<'a> Parser<'a> {
                         name,
                         args,
                         distinct,
+                        order_by: Vec::new(),
                     };
                     self.parse_function_suffix(function)
                 } else if self.eat_punct(Punct::Dot) {
@@ -1832,6 +1851,7 @@ impl<'a> Parser<'a> {
                         name: name.to_ascii_lowercase(),
                         args: Vec::new(),
                         distinct: false,
+                        order_by: Vec::new(),
                     })
                 } else {
                     Ok(Expr::Column { table: None, name })
@@ -2782,6 +2802,21 @@ fn validate_generated_expr(def: &TableDef, expr: &Expr) -> Result<()> {
             }
             Ok(())
         }
+        Expr::Filter { function, filter } => {
+            validate_generated_expr(def, function)?;
+            validate_generated_expr(def, filter)
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            validate_generated_expr(def, expr)?;
+            for arg in function_args.iter().flatten() {
+                validate_generated_expr(def, arg)?;
+            }
+            Ok(())
+        }
         Expr::Window { function, .. } => {
             let name = match &**function {
                 Expr::Function { name, .. } => name.as_str(),
@@ -3400,6 +3435,13 @@ fn near_token_text(kind: &TokenKind) -> String {
             Punct::Gt => ">",
             Punct::GtEq => ">=",
             Punct::Concat => "||",
+            Punct::Amp => "&",
+            Punct::Pipe => "|",
+            Punct::Shl => "<<",
+            Punct::Shr => ">>",
+            Punct::Tilde => "~",
+            Punct::Arrow => "->",
+            Punct::ArrowText => "->>",
         }
         .to_owned(),
         TokenKind::Eof => String::new(),
@@ -3420,7 +3462,7 @@ mod tests {
     fn first_item(select: &Select) -> &Expr {
         match &select.items[0] {
             SelectItem::Expr { expr, .. } => expr,
-            SelectItem::Wildcard => panic!("expected an expression"),
+            SelectItem::Wildcard(_) => panic!("expected an expression"),
         }
     }
 
@@ -3682,7 +3724,7 @@ mod tests {
             .iter()
             .map(|item| match item {
                 SelectItem::Expr { expr, .. } => expr.to_string(),
-                SelectItem::Wildcard => panic!("expected an expression"),
+                SelectItem::Wildcard(_) => panic!("expected an expression"),
             })
             .collect();
         assert_eq!(text, ["?", "?5", ":x", "@y", "$z"]);

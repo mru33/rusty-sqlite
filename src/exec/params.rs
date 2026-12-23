@@ -85,7 +85,7 @@ fn bind_statement(statement: &mut Statement, params: &Params) {
         Statement::Compound(compound) => bind_compound(compound, params),
         Statement::Insert(insert) => bind_insert(insert, params),
         Statement::CreateTable(create) => bind_table_def(&mut create.def, params),
-        Statement::CreateView(create) => bind_select(&mut create.select, params),
+        Statement::CreateView(create) => bind_query(&mut create.select, params),
         Statement::CreateTrigger(create) => {
             if let Some(when) = &mut create.when {
                 bind_expr(when, params);
@@ -177,6 +177,16 @@ fn bind_table_ref(table: &mut TableRef, params: &Params) {
             }
         }
         TableSource::Table(_) | TableSource::CteRef(_) => {}
+        TableSource::Function { args, .. } => {
+            for arg in args {
+                bind_expr(arg, params);
+            }
+        }
+        TableSource::Join(tables) => {
+            for table in tables {
+                bind_table_ref(table, params);
+            }
+        }
     }
     if let JoinConstraint::On(expr) = &mut table.constraint {
         bind_expr(expr, params);
@@ -251,8 +261,8 @@ fn bind_insert(insert: &mut Insert, params: &Params) {
 }
 
 fn bind_update(update: &mut Update, params: &Params) {
-    for (_, expr) in &mut update.assignments {
-        bind_expr(expr, params);
+    for assignment in &mut update.assignments {
+        bind_expr(&mut assignment.value, params);
     }
     if let Some(filter) = &mut update.filter {
         bind_expr(filter, params);
@@ -325,9 +335,12 @@ fn bind_expr(expr: &mut Expr, params: &Params) {
                 bind_expr(item, params);
             }
         }
-        Expr::Function { args, .. } => {
+        Expr::Function { args, order_by, .. } => {
             for arg in args {
                 bind_expr(arg, params);
+            }
+            for term in order_by {
+                bind_expr(&mut term.expr, params);
             }
         }
         Expr::Like {
@@ -346,6 +359,20 @@ fn bind_expr(expr: &mut Expr, params: &Params) {
         Expr::InSubquery { expr, subquery, .. } => {
             bind_expr(expr, params);
             bind_query(subquery, params);
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            bind_expr(expr, params);
+            for arg in function_args.iter_mut().flatten() {
+                bind_expr(arg, params);
+            }
+        }
+        Expr::Filter { function, filter } => {
+            bind_expr(function, params);
+            bind_expr(filter, params);
         }
         Expr::Row(items) => {
             for item in items {

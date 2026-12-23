@@ -40,6 +40,8 @@ pub enum UnaryOp {
     Minus,
     /// Logical NOT.
     Not,
+    /// Bitwise NOT (`~`).
+    BitNot,
 }
 
 /// Infix and comparison operators.
@@ -79,6 +81,22 @@ pub enum BinaryOp {
     Or,
     /// `GLOB`
     Glob,
+    /// `&`
+    BitAnd,
+    /// `|`
+    BitOr,
+    /// `<<`
+    ShiftLeft,
+    /// `>>`
+    ShiftRight,
+    /// `->`
+    JsonExtract,
+    /// `->>`
+    JsonExtractText,
+    /// `MATCH`
+    Match,
+    /// `REGEXP`
+    Regexp,
 }
 
 /// How a bound parameter was written.
@@ -177,6 +195,8 @@ pub enum Expr {
         args: Vec<Expr>,
         /// Whether the aggregate was written with DISTINCT.
         distinct: bool,
+        /// `ORDER BY` inside an aggregate's argument list.
+        order_by: Vec<OrderTerm>,
     },
     /// `expr LIKE pattern [ESCAPE escape]`.
     Like {
@@ -202,6 +222,17 @@ pub enum Expr {
         expr: Box<Expr>,
         /// The subquery.
         subquery: Box<Query>,
+        /// Whether this is `NOT IN`.
+        not: bool,
+    },
+    /// `expr [NOT] IN table` or `expr [NOT] IN table_function(args)`.
+    InTable {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// Table name, possibly schema-qualified as written.
+        table: String,
+        /// Arguments when the target is a table-valued function.
+        function_args: Option<Vec<Expr>>,
         /// Whether this is `NOT IN`.
         not: bool,
     },
@@ -238,6 +269,14 @@ pub enum Expr {
         action: RaiseAction,
         /// Optional message expression.
         message: Option<Box<Expr>>,
+    },
+    /// A non-window aggregate with a `FILTER (WHERE ...)` clause:
+    /// `func(args) FILTER (WHERE expr)`.
+    Filter {
+        /// The function call, normally [`Expr::Function`].
+        function: Box<Expr>,
+        /// The filter condition.
+        filter: Box<Expr>,
     },
     /// A window function call:
     /// `func(args) [FILTER (WHERE expr)] OVER ( ... )`.
@@ -384,6 +423,7 @@ impl fmt::Display for Expr {
                 UnaryOp::Plus => write!(f, "+{expr}"),
                 UnaryOp::Minus => write!(f, "-{expr}"),
                 UnaryOp::Not => write!(f, "NOT {expr}"),
+                UnaryOp::BitNot => write!(f, "~{expr}"),
             },
             Self::Binary { left, op, right } => write!(f, "{left} {op} {right}"),
             Self::Between {
@@ -410,6 +450,7 @@ impl fmt::Display for Expr {
                 name,
                 args,
                 distinct,
+                order_by,
             } => {
                 let args = args
                     .iter()
@@ -420,7 +461,22 @@ impl fmt::Display for Expr {
                     f,
                     "{name}({}{args})",
                     if *distinct { "DISTINCT " } else { "" }
-                )
+                )?;
+                if !order_by.is_empty() {
+                    let terms = order_by
+                        .iter()
+                        .map(|term| {
+                            if term.descending {
+                                format!("{} DESC", term.expr)
+                            } else {
+                                term.expr.to_string()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    write!(f, " ORDER BY {terms}")?;
+                }
+                Ok(())
             }
             Self::Like {
                 expr,
@@ -443,6 +499,23 @@ impl fmt::Display for Expr {
                     "{expr} {}IN (SELECT ...)",
                     if *not { "NOT " } else { "" }
                 )
+            }
+            Self::InTable {
+                expr,
+                table,
+                function_args,
+                not,
+            } => {
+                write!(f, "{expr} {}IN {table}", if *not { "NOT " } else { "" })?;
+                if let Some(args) = function_args {
+                    let args = args
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    write!(f, "({args})")?;
+                }
+                Ok(())
             }
             Self::Row(items) => {
                 let items = items
@@ -478,6 +551,9 @@ impl fmt::Display for Expr {
                     write!(f, ", {message}")?;
                 }
                 write!(f, ")")
+            }
+            Self::Filter { function, filter } => {
+                write!(f, "{function} FILTER (WHERE {filter})")
             }
             Self::Window {
                 function,
@@ -530,11 +606,17 @@ impl fmt::Display for WindowSpec {
                 .order_by
                 .iter()
                 .map(|term| {
-                    if term.descending {
+                    let mut text = if term.descending {
                         format!("{} DESC", term.expr)
                     } else {
                         term.expr.to_string()
+                    };
+                    match term.nulls {
+                        Some(NullsOrder::First) => text.push_str(" NULLS FIRST"),
+                        Some(NullsOrder::Last) => text.push_str(" NULLS LAST"),
+                        None => {}
                     }
+                    text
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -620,6 +702,14 @@ impl fmt::Display for BinaryOp {
             Self::And => "AND",
             Self::Or => "OR",
             Self::Glob => "GLOB",
+            Self::BitAnd => "&",
+            Self::BitOr => "|",
+            Self::ShiftLeft => "<<",
+            Self::ShiftRight => ">>",
+            Self::JsonExtract => "->",
+            Self::JsonExtractText => "->>",
+            Self::Match => "MATCH",
+            Self::Regexp => "REGEXP",
         };
         f.write_str(text)
     }
@@ -628,8 +718,8 @@ impl fmt::Display for BinaryOp {
 /// One item in a SELECT list.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectItem {
-    /// `*`
-    Wildcard,
+    /// `*`, or `table.*` with a qualifier.
+    Wildcard(Option<String>),
     /// An expression with an optional alias.
     Expr {
         /// The expression.
@@ -696,10 +786,30 @@ pub enum TableSource {
     Table(String),
     /// A parenthesized subquery: `(SELECT ...)`.
     Subquery(Box<Query>),
+    /// A table-valued function: `[schema.]func(args)`.
+    Function {
+        /// Optional database qualifier.
+        schema: Option<String>,
+        /// Function name.
+        name: String,
+        /// Call arguments.
+        args: Vec<Expr>,
+    },
+    /// A parenthesized join: `(t1 JOIN t2 ON ...)`.
+    Join(Vec<TableRef>),
     /// A recursive CTE reference, materialized by the executor.
     RecursiveCte(Box<RecursiveCte>),
     /// A reference to the recursive table inside its own recursive arm.
     CteRef(String),
+}
+
+/// An index hint on a FROM item: `INDEXED BY name` or `NOT INDEXED`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexChoice {
+    /// `INDEXED BY name`.
+    Index(String),
+    /// `NOT INDEXED`.
+    NotIndexed,
 }
 
 /// A table in the FROM clause.
@@ -722,6 +832,8 @@ pub struct TableRef {
     pub on: Option<Expr>,
     /// Column names given by a view or CTE definition.
     pub column_aliases: Vec<String>,
+    /// `INDEXED BY` / `NOT INDEXED` hint.
+    pub indexed_by: Option<IndexChoice>,
 }
 
 impl TableRef {
@@ -730,9 +842,11 @@ impl TableRef {
     pub fn table_name(&self) -> Option<&str> {
         match &self.source {
             TableSource::Table(name) => Some(name),
-            TableSource::Subquery(_) | TableSource::RecursiveCte(_) | TableSource::CteRef(_) => {
-                None
-            }
+            TableSource::Subquery(_)
+            | TableSource::Function { .. }
+            | TableSource::Join(_)
+            | TableSource::RecursiveCte(_)
+            | TableSource::CteRef(_) => None,
         }
     }
 
@@ -762,6 +876,17 @@ pub struct OrderTerm {
     pub expr: Expr,
     /// Whether the order is descending.
     pub descending: bool,
+    /// Explicit `NULLS FIRST` / `NULLS LAST`.
+    pub nulls: Option<NullsOrder>,
+}
+
+/// Where NULLs sort in an ORDER BY term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullsOrder {
+    /// `NULLS FIRST`.
+    First,
+    /// `NULLS LAST`.
+    Last,
 }
 
 /// One common table expression: `name [(cols)] AS (SELECT ...)`.
@@ -773,6 +898,9 @@ pub struct Cte {
     pub columns: Vec<String>,
     /// The CTE's query.
     pub body: Box<Query>,
+    /// `AS MATERIALIZED` (`Some(true)`) or `AS NOT MATERIALIZED`
+    /// (`Some(false)`); `None` when neither was written.
+    pub materialized: Option<bool>,
 }
 
 /// A `WITH` clause.
@@ -810,6 +938,11 @@ pub struct Select {
     pub limit: Option<Expr>,
     /// OFFSET expression.
     pub offset: Option<Expr>,
+    /// Rows of a `VALUES (...), ...` term, when this select is one.
+    ///
+    /// A VALUES term has no select list or FROM clause; the rows are
+    /// evaluated positionally and the columns are named `column1`, ...
+    pub values: Option<Vec<Vec<Expr>>>,
 }
 
 /// Where an INSERT gets its rows.
@@ -877,6 +1010,10 @@ pub struct Insert {
     pub table: String,
     /// Optional database qualifier.
     pub schema: Option<String>,
+    /// Optional table alias (`INSERT INTO t AS x`).
+    pub alias: Option<String>,
+    /// Optional leading `WITH` clause.
+    pub with: Option<With>,
     /// Column list; empty when omitted.
     pub columns: Vec<String>,
     /// Rows of values or a SELECT.
@@ -902,6 +1039,8 @@ pub struct CreateTable {
     pub sql: String,
     /// Whether `IF NOT EXISTS` was given.
     pub if_not_exists: bool,
+    /// Whether the table was declared `TEMP`/`TEMPORARY`.
+    pub temp: bool,
 }
 
 /// A DROP TABLE statement.
@@ -946,6 +1085,15 @@ pub enum AlterTableAction {
     },
 }
 
+/// One `SET` assignment of an UPDATE.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignment {
+    /// Assigned columns: one for `SET a = ...`, several for `SET (a,b) = ...`.
+    pub columns: Vec<String>,
+    /// The assigned value: an expression, a row value or a subquery.
+    pub value: Expr,
+}
+
 /// An UPDATE statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Update {
@@ -953,8 +1101,14 @@ pub struct Update {
     pub table: String,
     /// Optional database qualifier.
     pub schema: Option<String>,
+    /// Optional table alias (`UPDATE t AS x SET`).
+    pub alias: Option<String>,
+    /// Optional leading `WITH` clause.
+    pub with: Option<With>,
+    /// Additional tables in an `UPDATE ... FROM` clause.
+    pub from: Vec<TableRef>,
     /// Column assignments.
-    pub assignments: Vec<(String, Expr)>,
+    pub assignments: Vec<Assignment>,
     /// Optional WHERE clause.
     pub filter: Option<Expr>,
     /// `UPDATE OR ...` action.
@@ -970,6 +1124,10 @@ pub struct Delete {
     pub table: String,
     /// Optional database qualifier.
     pub schema: Option<String>,
+    /// Optional table alias (`DELETE FROM t AS x`).
+    pub alias: Option<String>,
+    /// Optional leading `WITH` clause.
+    pub with: Option<With>,
     /// Optional WHERE clause.
     pub filter: Option<Expr>,
     /// `RETURNING` items; empty when omitted.
@@ -1004,6 +1162,8 @@ pub struct CreateIndex {
     pub sql: String,
     /// Whether `IF NOT EXISTS` was given.
     pub if_not_exists: bool,
+    /// Partial-index filter (`WHERE expr`).
+    pub filter: Option<Expr>,
 }
 
 /// How two SELECT results are combined.
@@ -1130,11 +1290,13 @@ pub struct CreateView {
     /// Optional column names.
     pub columns: Vec<String>,
     /// The view's query.
-    pub select: Box<Select>,
+    pub select: Box<Query>,
     /// The original statement text, stored in `sqlite_schema`.
     pub sql: String,
     /// Whether `IF NOT EXISTS` was given.
     pub if_not_exists: bool,
+    /// Whether the view was declared `TEMP`/`TEMPORARY`.
+    pub temp: bool,
 }
 
 /// A DROP VIEW statement.
@@ -1217,6 +1379,8 @@ pub struct CreateTrigger {
     pub sql: String,
     /// Whether `IF NOT EXISTS` was given.
     pub if_not_exists: bool,
+    /// Whether the trigger was declared `TEMP`/`TEMPORARY`.
+    pub temp: bool,
 }
 
 /// A DROP TRIGGER statement.
@@ -1246,6 +1410,58 @@ pub struct Detach {
     pub name: String,
 }
 
+/// A standalone `VALUES (expr, ...), ...` statement or term.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Values {
+    /// One expression list per row.
+    pub rows: Vec<Vec<Expr>>,
+}
+
+/// `CREATE [TEMP] TABLE [IF NOT EXISTS] [schema.]t AS <query>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTableAs {
+    /// Table name.
+    pub name: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
+    /// Whether `IF NOT EXISTS` was given.
+    pub if_not_exists: bool,
+    /// Whether the table was declared `TEMP`/`TEMPORARY`.
+    pub temp: bool,
+    /// The query whose result defines the table.
+    pub select: Box<Query>,
+    /// The original statement text, stored in `sqlite_schema`.
+    pub sql: String,
+}
+
+/// `CREATE VIRTUAL TABLE [IF NOT EXISTS] [schema.]v USING module[(args)]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateVirtualTable {
+    /// Table name.
+    pub name: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
+    /// Whether `IF NOT EXISTS` was given.
+    pub if_not_exists: bool,
+    /// The module name after `USING`.
+    pub module: String,
+    /// The module arguments, as written.
+    pub args: Vec<String>,
+    /// The original statement text, stored in `sqlite_schema`.
+    pub sql: String,
+}
+
+/// The mode of a `BEGIN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionMode {
+    /// `DEFERRED` (the default).
+    Deferred,
+    /// `IMMEDIATE`.
+    Immediate,
+    /// `EXCLUSIVE`.
+    Exclusive,
+}
+
 /// A parsed statement.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
@@ -1254,10 +1470,16 @@ pub enum Statement {
     Select(Select),
     /// A compound SELECT.
     Compound(Compound),
+    /// A standalone `VALUES` statement.
+    Values(Values),
     /// An INSERT statement.
     Insert(Insert),
     /// A CREATE TABLE statement.
     CreateTable(CreateTable),
+    /// `CREATE TABLE ... AS SELECT`.
+    CreateTableAs(CreateTableAs),
+    /// `CREATE VIRTUAL TABLE`.
+    CreateVirtualTable(CreateVirtualTable),
     /// A CREATE INDEX statement.
     CreateIndex(CreateIndex),
     /// A DROP TABLE statement.
@@ -1279,7 +1501,7 @@ pub enum Statement {
     /// A DELETE statement.
     Delete(Delete),
     /// `BEGIN [TRANSACTION]`
-    Begin,
+    Begin(TransactionMode),
     /// `COMMIT [TRANSACTION]`
     Commit,
     /// `ROLLBACK [TRANSACTION]`
@@ -1298,6 +1520,27 @@ pub enum Statement {
     Detach(Detach),
     /// A `VACUUM` statement.
     Vacuum(Vacuum),
+    /// `EXPLAIN [QUERY PLAN] <statement>`.
+    Explain {
+        /// Whether `QUERY PLAN` was written.
+        query_plan: bool,
+        /// The wrapped statement.
+        statement: Box<Statement>,
+    },
+    /// `ANALYZE [schema.]name`.
+    Analyze {
+        /// Optional database qualifier.
+        schema: Option<String>,
+        /// Optional table or index name.
+        name: Option<String>,
+    },
+    /// `REINDEX [schema.]name`.
+    Reindex {
+        /// Optional database qualifier.
+        schema: Option<String>,
+        /// Optional table, index or collation name.
+        name: Option<String>,
+    },
 }
 
 /// How a generated column is stored.
@@ -1563,9 +1806,12 @@ pub fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
                 collect_column_names(item, out);
             }
         }
-        Expr::Function { args, .. } => {
+        Expr::Function { args, order_by, .. } => {
             for arg in args {
                 collect_column_names(arg, out);
+            }
+            for term in order_by {
+                collect_column_names(&term.expr, out);
             }
         }
         Expr::Like {
@@ -1604,6 +1850,22 @@ pub fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
             if let Some(message) = message {
                 collect_column_names(message, out);
             }
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            collect_column_names(expr, out);
+            if let Some(args) = function_args {
+                for arg in args {
+                    collect_column_names(arg, out);
+                }
+            }
+        }
+        Expr::Filter { function, filter } => {
+            collect_column_names(function, out);
+            collect_column_names(filter, out);
         }
         Expr::Window {
             function,

@@ -1009,6 +1009,21 @@ fn validate_expr(expr: &Expr, scope: &[String], trigger: &str) -> Result<()> {
             validate_expr(expr, scope, trigger)?;
             validate_query(subquery, scope, trigger)
         }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            validate_expr(expr, scope, trigger)?;
+            for arg in function_args.iter().flatten() {
+                validate_expr(arg, scope, trigger)?;
+            }
+            Ok(())
+        }
+        Expr::Filter { function, filter } => {
+            validate_expr(function, scope, trigger)?;
+            validate_expr(filter, scope, trigger)
+        }
         Expr::Row(items) => {
             for item in items {
                 validate_expr(item, scope, trigger)?;
@@ -1183,8 +1198,8 @@ fn validate_statement(statement: &Statement, scope: &[String], trigger: &str) ->
         Statement::Update(update) => {
             let mut local = scope.to_vec();
             local.push(update.table.clone());
-            for (_, expr) in &update.assignments {
-                validate_expr(expr, &local, trigger)?;
+            for assignment in &update.assignments {
+                validate_expr(&assignment.value, &local, trigger)?;
             }
             if let Some(filter) = &update.filter {
                 validate_expr(filter, &local, trigger)?;

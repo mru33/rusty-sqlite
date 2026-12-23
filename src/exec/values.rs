@@ -110,6 +110,20 @@ fn expand_children(expr: &mut Expr) {
                 expand_row_values(arg);
             }
         }
+        Expr::Filter { function, filter } => {
+            expand_row_values(function);
+            expand_row_values(filter);
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            expand_row_values(expr);
+            for arg in function_args.iter_mut().flatten() {
+                expand_row_values(arg);
+            }
+        }
         Expr::Like {
             expr,
             pattern,
