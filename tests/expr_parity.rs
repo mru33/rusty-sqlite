@@ -173,6 +173,9 @@ fn json_extract_paths_match_reference() {
             "SELECT quote(json_extract('[1,2,3]', '$[#-1]'));",
             "SELECT quote(json_extract('[1]', '$[x]'));",
             "SELECT quote(json_extract('{\"a\":1}', ''));",
+            "SELECT quote(json_type('{\"a\":1}', '$[x]')), quote(json_type('{\"a\":1}', 'a'));",
+            "SELECT quote(json_type('[1]', '$[x]'));",
+            "SELECT quote(json_array_length('{\"a\":[1]}', '$[x]')), quote(json_array_length('[1,2]', '$[x]'));",
         ],
     );
 }
@@ -226,6 +229,8 @@ fn aggregate_filter_and_order_by_match_reference() {
             &format!("{rows} SELECT min(a ORDER BY b), max(a ORDER BY b) FROM t;"),
             &format!("{rows} SELECT count(DISTINCT a ORDER BY a) FROM t;"),
             &format!("{rows} SELECT json_group_array(a ORDER BY b DESC) FROM t;"),
+            "WITH t(b) AS (VALUES ('B'),('a'),('C')) SELECT group_concat(b ORDER BY b), group_concat(b ORDER BY b COLLATE NOCASE) FROM t;",
+            "WITH t(a) AS (VALUES (2),(NULL),(1)) SELECT group_concat(a ORDER BY a DESC NULLS FIRST), group_concat(a ORDER BY a NULLS LAST) FROM t;",
             &format!("{rows} SELECT a, group_concat(b ORDER BY b) FROM t GROUP BY a ORDER BY a;"),
             &format!(
                 "{rows} SELECT median(a) FILTER (WHERE a>1), percentile(a,50) FILTER (WHERE a IS NOT NULL) FROM t;"

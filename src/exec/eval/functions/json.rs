@@ -453,23 +453,6 @@ pub(crate) fn parse_path(path: &str) -> Result<Vec<Step>> {
     Ok(steps)
 }
 
-fn select<'a>(value: &'a Json, steps: &[Step]) -> Option<&'a Json> {
-    let mut current = value;
-    for step in steps {
-        current = match (step, current) {
-            (Step::Key(key), Json::Object(members)) => {
-                &members.iter().find(|(name, _)| name == key)?.1
-            }
-            (Step::Index(index), Json::Array(items)) => items.get(*index)?,
-            (Step::FromEnd(distance), Json::Array(items)) => {
-                items.get(items.len().checked_sub(*distance)?)?
-            }
-            _ => return None,
-        };
-    }
-    Some(current)
-}
-
 /// Maximum path nesting SQLite's JSON lookup allows.
 const JSON_MAX_DEPTH: usize = 1000;
 
@@ -579,6 +562,21 @@ fn lookup<'a>(root: &'a Json, path: &str) -> Lookup<'a> {
         if depth >= JSON_MAX_DEPTH {
             return Lookup::TooDeep;
         }
+    }
+}
+
+/// Walks a full `$`-rooted path, mapping SQLite's lookup outcomes to a
+/// value-or-not-found result.
+fn lookup_path<'a>(document: &'a Json, path: &Value) -> Result<Option<&'a Json>> {
+    let text = super::super::c_text(&path.to_cli_string()).to_owned();
+    let Some(walk) = text.strip_prefix('$') else {
+        return Err(bad_path(&text));
+    };
+    match lookup(document, walk) {
+        Lookup::Found(found) => Ok(Some(found)),
+        Lookup::NotFound => Ok(None),
+        Lookup::PathError => Err(bad_path(&text)),
+        Lookup::TooDeep => Err(Error::Message("JSON path too deep".to_owned())),
     }
 }
 
@@ -780,10 +778,11 @@ pub(super) fn json_type(name: &str, args: &[Value]) -> Result<Value> {
                 return Ok(Value::Null);
             }
             let document = parse_argument(value)?;
-            let steps = parse_path(&path.to_cli_string())?;
-            Ok(select(&document, &steps).map_or(Value::Null, |selected| {
-                Value::Text(type_name(selected).to_owned())
-            }))
+            Ok(
+                lookup_path(&document, path)?.map_or(Value::Null, |selected| {
+                    Value::Text(type_name(selected).to_owned())
+                }),
+            )
         }
         _ => Err(Error::Function(name.to_owned())),
     }
@@ -889,10 +888,11 @@ pub(super) fn json_array_length(name: &str, args: &[Value]) -> Result<Value> {
                 return Ok(Value::Null);
             }
             let document = parse_argument(value)?;
-            let steps = parse_path(&path.to_cli_string())?;
-            Ok(select(&document, &steps).map_or(Value::Null, |selected| {
-                Value::Integer(array_length(selected))
-            }))
+            Ok(
+                lookup_path(&document, path)?.map_or(Value::Null, |selected| {
+                    Value::Integer(array_length(selected))
+                }),
+            )
         }
         _ => Err(Error::Function(name.to_owned())),
     }
