@@ -74,8 +74,8 @@
 //! | `table_info` | implemented-real | view column types differ (gap) |
 //! | `table_list` | implemented-real | temp and virtual tables are missing (gap) |
 //! | `table_xinfo` | implemented-real | same gap as `table_info` |
-//! | `temp_store` | implemented-noop | stored and reported; there is no temp database yet |
-//! | `temp_store_directory` | implemented-noop | stored per connection and reported after a setter |
+//! | `temp_store` | implemented-real | MEMORY uses the in-memory pager, FILE a private temp file |
+//! | `temp_store_directory` | implemented-real | where a FILE TEMP database is created |
 //! | `threads` | implemented-noop | stored and echoed; the engine is single-threaded |
 //! | `trusted_schema` | implemented-noop | stored; schema functions are not guarded yet |
 //! | `user_version` | implemented-real | |
@@ -805,13 +805,25 @@ fn secure_delete(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
 /// to 0, like SQLite.
 fn temp_store(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
     if let Some(value) = &pragma.value {
-        let store = pragma_i64(value);
+        // The symbolic names are accepted as well as the numbers.
+        let store = match value.text().to_ascii_lowercase().as_str() {
+            "default" => 0,
+            "file" => 1,
+            "memory" => 2,
+            _ => pragma_i64(value),
+        };
         // Out-of-range values fall back to the default, like SQLite.
-        pager.settings_mut().temp_store = if (0..=2).contains(&store) {
+        let store = if (0..=2).contains(&store) {
             store as u8
         } else {
             0
         };
+        if pager.settings().temp_store != store {
+            pager.settings_mut().temp_store = store;
+            // SQLite closes the TEMP database when the store changes, so
+            // every temp object is lost.
+            pager.discard_temp();
+        }
         return empty();
     }
     result(
@@ -824,7 +836,13 @@ fn temp_store(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
 /// setter the stored directory is reported back.
 fn temp_store_directory(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
     if let Some(value) = &pragma.value {
-        pager.settings_mut().temp_store_directory = Some(value.text());
+        // An empty string resets the directory, like SQLite.
+        let directory = value.text();
+        pager.settings_mut().temp_store_directory = if directory.is_empty() {
+            None
+        } else {
+            Some(directory)
+        };
         return empty();
     }
     match &pager.settings().temp_store_directory {

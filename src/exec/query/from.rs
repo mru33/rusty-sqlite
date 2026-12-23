@@ -16,6 +16,8 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
     };
     if table_name.eq_ignore_ascii_case("sqlite_schema")
         || table_name.eq_ignore_ascii_case("sqlite_master")
+        || table_name.eq_ignore_ascii_case("sqlite_temp_schema")
+        || table_name.eq_ignore_ascii_case("sqlite_temp_master")
     {
         return Ok(TableInfo {
             name: table_ref
@@ -1149,8 +1151,10 @@ pub(in crate::exec) fn resolve_views_query(pager: &mut Pager, query: &mut Query)
 
 /// Replaces views in the FROM clause with their definitions.
 pub(in crate::exec) fn resolve_views(pager: &mut Pager, select: &mut Select) -> Result<()> {
-    // One schema read per invocation, shared by every FROM item.
+    // One schema read per invocation, shared by every FROM item. TEMP views
+    // shadow main ones for unqualified names.
     let entries = schema::load(pager)?;
+    let temp_entries = pager.temp_schema_entries()?;
     for table_ref in &mut select.from {
         match &mut table_ref.source {
             TableSource::Subquery(inner) => {
@@ -1176,19 +1180,41 @@ pub(in crate::exec) fn resolve_views(pager: &mut Pager, select: &mut Select) -> 
             }
             TableSource::Table(_) | TableSource::CteRef(_) => {}
         }
-        if table_ref.schema.is_some() {
+        let from_temp = table_ref
+            .schema
+            .as_deref()
+            .is_some_and(|schema| schema.eq_ignore_ascii_case("temp"));
+        if table_ref.schema.is_some() && !from_temp {
             // A qualified name is resolved against that database directly;
-            // view expansion is only wired for main in this phase.
+            // view expansion is only wired for main and temp.
             continue;
         }
         let TableSource::Table(name) = &table_ref.source else {
             continue;
         };
         let name = name.clone();
-        let Some(entry) = entries
-            .iter()
-            .find(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(&name))
-        else {
+        let find_relation = |entries: &[schema::SchemaEntry]| {
+            entries
+                .iter()
+                .find(|entry| {
+                    matches!(entry.kind.as_str(), "table" | "view")
+                        && entry.name.eq_ignore_ascii_case(&name)
+                })
+                .cloned()
+        };
+        let entry = if from_temp {
+            temp_entries
+                .as_deref()
+                .and_then(|entries| find_relation(entries))
+        } else {
+            temp_entries
+                .as_deref()
+                .and_then(|entries| find_relation(entries))
+                .or_else(|| find_relation(&entries))
+        };
+        // Only the winning relation expands when it is a view: a TEMP table
+        // shadows a main view of the same name.
+        let Some(entry) = entry.filter(|entry| entry.kind == "view") else {
             continue;
         };
         if pager.view_active(&entry.name) {
@@ -1212,6 +1238,8 @@ pub(in crate::exec) fn resolve_views(pager: &mut Pager, select: &mut Select) -> 
             table_ref.alias = Some(view.name.clone());
         }
         table_ref.column_aliases = view.columns;
+        // The body runs in the connection's context, not the temp pager's.
+        table_ref.schema = None;
         table_ref.source = TableSource::Subquery(Box::new(body));
     }
     Ok(())

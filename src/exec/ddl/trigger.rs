@@ -5,9 +5,6 @@ pub(in crate::exec) fn execute_create_trigger(
     pager: &mut Pager,
     create: &CreateTrigger,
 ) -> Result<()> {
-    if create.temp {
-        return Err(Error::Unsupported("temporary triggers"));
-    }
     ensure_writable_schema(pager, create.schema.as_deref())?;
     ensure_writable_schema(pager, create.table_schema.as_deref())?;
     if create.name.to_ascii_lowercase().starts_with("sqlite_") {
@@ -79,6 +76,83 @@ pub(in crate::exec) fn execute_create_trigger(
     BtreeWriter::table(pager, 1).insert_row(schema_rowid, &payload)?;
     pager.bump_schema_cookie();
     finish(pager)
+}
+
+/// Creates a TEMP trigger on a table that lives in main.
+///
+/// The target is resolved against the whole connection, but the trigger row
+/// is written into the TEMP schema. Routing the statement to the temp pager
+/// would hide main's tables, so it is handled here.
+pub(in crate::exec) fn execute_create_temp_trigger_on_main(
+    pager: &mut Pager,
+    create: &CreateTrigger,
+) -> Result<()> {
+    if create.name.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err(Error::Constraint(format!(
+            "object name reserved for internal use: {}",
+            create.name
+        )));
+    }
+    let temp_entries = pager.temp_schema_entries()?;
+    if temp_entries.as_deref().is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry.kind == "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
+    }) {
+        if create.if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::Message(format!(
+            "trigger {} already exists",
+            create.name
+        )));
+    }
+    let entries = schema::load(pager)?;
+    let Some(target) = entries.iter().find(|entry| {
+        matches!(entry.kind.as_str(), "table" | "view")
+            && entry.name.eq_ignore_ascii_case(&create.table)
+    }) else {
+        return Err(Error::TableNotFound(create.table.clone()));
+    };
+    if target.name.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err(Error::Message(
+            "cannot create trigger on system table".to_owned(),
+        ));
+    }
+    match create.timing {
+        TriggerTiming::InsteadOf if target.kind == "table" => {
+            return Err(Error::Message(format!(
+                "cannot create INSTEAD OF trigger on table: {}",
+                create.table
+            )));
+        }
+        TriggerTiming::Before | TriggerTiming::After if target.kind == "view" => {
+            return Err(Error::Message(format!(
+                "cannot create {} trigger on view: {}",
+                create.timing.name(),
+                create.table
+            )));
+        }
+        _ => {}
+    }
+
+    let temp = pager.ensure_temp()?;
+    let schema_rowid = max_rowid(temp, 1)?
+        .checked_add(1)
+        .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
+    let payload = record::encode_with(
+        &[
+            Value::Text("trigger".to_owned()),
+            Value::Text(create.name.clone()),
+            Value::Text(create.table.clone()),
+            Value::Integer(0),
+            Value::Text(create.sql.clone()),
+        ],
+        temp.header().text_encoding,
+    );
+    BtreeWriter::table(temp, 1).insert_row(schema_rowid, &payload)?;
+    temp.bump_schema_cookie();
+    finish(temp)
 }
 
 pub(in crate::exec) fn execute_drop_trigger(

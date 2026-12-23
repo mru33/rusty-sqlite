@@ -407,9 +407,11 @@ pub(in crate::exec) fn try_vector_select(
         return Ok(None);
     }
     let table_ref = &select.from[0];
-    if table_ref.schema.as_deref().is_some_and(|schema| {
-        !schema.eq_ignore_ascii_case("main") && !schema.eq_ignore_ascii_case("temp")
-    }) {
+    if table_ref
+        .schema
+        .as_deref()
+        .is_some_and(|schema| !schema.eq_ignore_ascii_case("main"))
+    {
         // The vector path scans with the main pager only.
         return Ok(None);
     }
@@ -420,6 +422,25 @@ pub(in crate::exec) fn try_vector_select(
         || table_ref.indexed_by.is_some()
     {
         return Ok(None);
+    }
+    // An unqualified name may be shadowed by TEMP or an attached database,
+    // which the vector path (main only) would not see.
+    if table_ref.schema.is_none() {
+        let name = table_ref.table_name().unwrap_or_default();
+        // The temp schema tables live in the TEMP database, not main.
+        if name.eq_ignore_ascii_case("sqlite_temp_schema")
+            || name.eq_ignore_ascii_case("sqlite_temp_master")
+            || temp_has_object(pager, name)?
+        {
+            return Ok(None);
+        }
+        for index in 0..pager.attached_databases().len() {
+            if let Some(sub) = pager.attached_mut(index)
+                && schema_has_object(sub, name)?
+            {
+                return Ok(None);
+            }
+        }
     }
     let Ok(info) = table_info(pager, table_ref) else {
         // Views (and unknown names) have no table definition: use the old path.

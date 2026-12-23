@@ -50,9 +50,6 @@ pub(in crate::exec) fn execute_drop_view(pager: &mut Pager, drop_view: &DropView
 }
 
 pub(in crate::exec) fn execute_create_view(pager: &mut Pager, create: &CreateView) -> Result<()> {
-    if create.temp {
-        return Err(Error::Unsupported("temporary views"));
-    }
     ensure_writable_schema(pager, create.schema.as_deref())?;
     if create.name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err(Error::Constraint(format!(

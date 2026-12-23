@@ -14,12 +14,18 @@
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs::{File, OpenOptions},
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
     error::{Error, Result},
-    storage::vfs::{FileLock, LockConfig},
+    storage::{
+        schema::SchemaEntry,
+        vfs::{FileLock, LockConfig},
+    },
 };
 
 use super::{Header, MAGIC, Pager, Savepoint};
@@ -143,6 +149,7 @@ impl Pager {
             schema_cache: None,
             table_def_cache: HashMap::new(),
             attached: Vec::new(),
+            temp: None,
             settings: super::header::PragmaSettings::default(),
             virtual_tables: HashMap::new(),
         })
@@ -177,6 +184,158 @@ impl Pager {
         Ok(())
     }
 
+    /// The TEMP database, when it has been created.
+    #[must_use]
+    pub fn temp_pager(&self) -> Option<&Pager> {
+        self.temp.as_ref().map(TempDatabase::pager)
+    }
+
+    /// The TEMP database, when it has been created.
+    #[must_use]
+    pub fn temp_pager_mut(&mut self) -> Option<&mut Pager> {
+        self.temp.as_mut().map(TempDatabase::pager_mut)
+    }
+
+    /// The TEMP database, creating it on first use.
+    ///
+    /// `PRAGMA temp_store` decides where it lives: `MEMORY` (2) uses the
+    /// in-memory pager, everything else a private file in the temp
+    /// directory.
+    pub fn ensure_temp(&mut self) -> Result<&mut Pager> {
+        if self.temp.is_none() {
+            let database = if self.settings.temp_store == 2 {
+                TempDatabase::memory()?
+            } else {
+                TempDatabase::file(temp_file_path(&self.temp_directory()))?
+            };
+            self.temp = Some(database);
+        }
+        Ok(self
+            .temp
+            .as_mut()
+            .expect("temp was just created")
+            .pager_mut())
+    }
+
+    /// Drops the TEMP database and its file, if any.
+    ///
+    /// SQLite closes the temp database when `PRAGMA temp_store` changes, so
+    /// every temp object disappears.
+    pub fn discard_temp(&mut self) {
+        self.temp = None;
+    }
+
+    /// The TEMP schema entries, when the TEMP database exists.
+    pub fn temp_schema_entries(&mut self) -> Result<Option<Rc<Vec<SchemaEntry>>>> {
+        match &mut self.temp {
+            Some(database) => Ok(Some(database.pager_mut().schema_entries()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Joins the TEMP database to an already open transaction.
+    ///
+    /// The TEMP database is created lazily, so a `CREATE TEMP` inside a
+    /// transaction may be its first use; it must then join the transaction
+    /// and mirror every open savepoint so ROLLBACK reaches it too.
+    pub fn sync_temp_transaction(&mut self) -> Result<()> {
+        if !self.in_transaction {
+            return Ok(());
+        }
+        let savepoints: Vec<String> = self
+            .savepoints
+            .iter()
+            .filter(|savepoint| savepoint.name != MEMORY_BASELINE)
+            .map(|savepoint| savepoint.name.clone())
+            .collect();
+        if let Some(database) = &mut self.temp {
+            let pager = database.pager_mut();
+            if !pager.in_transaction {
+                pager.begin()?;
+            }
+            for name in savepoints {
+                if pager.find_savepoint(&name).is_err() {
+                    pager.savepoint(&name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts a transaction on the TEMP database, if it exists.
+    pub(super) fn begin_temp(&mut self) -> Result<()> {
+        if let Some(database) = &mut self.temp
+            && !database.pager().in_transaction
+        {
+            database.pager_mut().begin()?;
+        }
+        Ok(())
+    }
+
+    /// Mirrors a savepoint onto the TEMP database.
+    pub(super) fn savepoint_temp(&mut self, name: &str) -> Result<()> {
+        if let Some(database) = &mut self.temp {
+            database.pager_mut().savepoint(name)?;
+        }
+        Ok(())
+    }
+
+    /// Releases a savepoint on the TEMP database when it has it.
+    pub(super) fn release_temp(&mut self, name: &str) -> Result<()> {
+        if let Some(database) = &mut self.temp
+            && database.pager().find_savepoint(name).is_ok()
+        {
+            database.pager_mut().release(name)?;
+        }
+        Ok(())
+    }
+
+    /// Rolls the TEMP database back to a savepoint.
+    pub(super) fn rollback_to_temp(&mut self, name: &str) -> Result<()> {
+        if let Some(database) = &mut self.temp
+            && database.pager().find_savepoint(name).is_ok()
+        {
+            database.pager_mut().rollback_to(name)?;
+        }
+        Ok(())
+    }
+
+    /// Discards the TEMP database's transaction.
+    pub(super) fn rollback_temp(&mut self) -> Result<()> {
+        if let Some(database) = &mut self.temp {
+            let pager = database.pager_mut();
+            if pager.in_transaction {
+                pager.rollback()?;
+            } else if pager.has_pending_write() {
+                pager.discard();
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits the TEMP database outside the multi-database super-journal,
+    /// exactly as SQLite excludes TEMP from it.
+    pub(super) fn commit_temp(&mut self) -> Result<()> {
+        if let Some(database) = &mut self.temp {
+            let pager = database.pager_mut();
+            if pager.in_transaction || pager.has_uncommitted_changes() {
+                pager.commit()?;
+            }
+            pager.savepoints.clear();
+            pager.in_transaction = false;
+            pager.original_pages = pager.db_size_pages;
+        }
+        Ok(())
+    }
+
+    /// Directory where a FILE temp database is created.
+    fn temp_directory(&self) -> PathBuf {
+        self.settings
+            .temp_store_directory
+            .as_ref()
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+    }
+
     /// Rolls an in-memory transaction back to its baseline.
     pub(super) fn memory_rollback(&mut self) {
         if let Some(snapshot) = self.savepoints.first() {
@@ -191,5 +350,77 @@ impl Pager {
         self.pending_foreign_keys.clear();
         self.original_pages = self.db_size_pages;
         self.invalidate_schema_cache();
+    }
+}
+
+/// The TEMP database of one connection.
+///
+/// It is a full pager of its own, either in memory or backed by a private
+/// file that is removed when the connection closes. Temp objects are never
+/// part of the main database file, so they vanish on reopen just as they do
+/// in SQLite.
+pub(super) struct TempDatabase {
+    pager: Option<Box<Pager>>,
+    file: Option<PathBuf>,
+}
+
+impl TempDatabase {
+    /// An in-memory TEMP database (`PRAGMA temp_store = MEMORY`).
+    fn memory() -> Result<Self> {
+        Ok(Self {
+            pager: Some(Box::new(Pager::open_memory()?)),
+            file: None,
+        })
+    }
+
+    /// A file-backed TEMP database (`PRAGMA temp_store = FILE`).
+    fn file(path: PathBuf) -> Result<Self> {
+        let pager = Pager::open_or_create(&path)?;
+        Ok(Self {
+            pager: Some(Box::new(pager)),
+            file: Some(path),
+        })
+    }
+
+    fn pager(&self) -> &Pager {
+        self.pager.as_ref().expect("temp database is open")
+    }
+
+    fn pager_mut(&mut self) -> &mut Pager {
+        self.pager.as_mut().expect("temp database is open")
+    }
+}
+
+impl Drop for TempDatabase {
+    fn drop(&mut self) {
+        // Close the pager first so its locks and journal are released, then
+        // remove the private file.
+        drop(self.pager.take());
+        if let Some(path) = self.file.take() {
+            remove_temp_files(&path);
+        }
+    }
+}
+
+/// A unique, private file name for a FILE TEMP database.
+fn temp_file_path(directory: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    directory.join(format!(
+        "rusty-temp-{}-{nanos}-{counter}.db",
+        std::process::id()
+    ))
+}
+
+/// Removes a temp database and every side file it may have left.
+fn remove_temp_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(side));
     }
 }

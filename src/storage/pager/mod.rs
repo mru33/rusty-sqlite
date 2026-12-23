@@ -138,6 +138,9 @@ pub struct Pager {
     table_def_cache: HashMap<String, Rc<TableDef>>,
     /// Databases attached to this connection, in attach order, read-only.
     attached: Vec<AttachedDatabase>,
+    /// The TEMP database, created on first use and discarded when
+    /// `PRAGMA temp_store` changes or the connection closes.
+    temp: Option<memory::TempDatabase>,
     /// Connection-local `PRAGMA` settings.
     settings: header::PragmaSettings,
     /// Live virtual-table instances, keyed by table name.
@@ -756,6 +759,7 @@ impl Pager {
             self.push_memory_baseline();
         }
         self.begin_attached()?;
+        self.begin_temp()?;
         Ok(())
     }
 
@@ -780,6 +784,7 @@ impl Pager {
             ));
         }
         self.rollback_attached()?;
+        self.rollback_temp()?;
         self.discard();
         self.in_transaction = false;
         self.reset_foreign_key_state();
@@ -814,6 +819,7 @@ impl Pager {
             pending_foreign_keys: self.pending_foreign_keys.clone(),
         });
         self.savepoint_attached(name)?;
+        self.savepoint_temp(name)?;
         Ok(())
     }
 
@@ -824,6 +830,7 @@ impl Pager {
         let position = self.find_savepoint(name)?;
         let started_transaction = self.savepoints[position].started_transaction;
         self.release_attached(name)?;
+        self.release_temp(name)?;
         self.savepoints.truncate(position);
         // An in-memory database keeps a hidden baseline savepoint, so the
         // list is not empty when the last user savepoint is released.
@@ -861,6 +868,7 @@ impl Pager {
         self.invalidate_schema_cache();
         self.savepoints.truncate(position + 1);
         self.rollback_to_attached(name)?;
+        self.rollback_to_temp(name)?;
         Ok(())
     }
 
@@ -915,7 +923,7 @@ impl Pager {
 
     /// Commits all staged pages, updating the database header.
     pub fn commit(&mut self) -> Result<()> {
-        if !self.attached.is_empty() {
+        if !self.attached.is_empty() || self.temp.is_some() {
             return self.commit_multi();
         }
         self.commit_single()

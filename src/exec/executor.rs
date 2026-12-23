@@ -138,6 +138,8 @@ pub(in crate::exec) enum DatabaseTarget {
     Main,
     /// An attached database, by attach-order index.
     Attached(usize),
+    /// The connection's TEMP database.
+    Temp,
 }
 
 impl DatabaseTarget {

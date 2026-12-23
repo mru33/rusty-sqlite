@@ -121,49 +121,6 @@ fn assert_table_usable(db: &Path, insert: &str, query: &str, expected: &str) {
 }
 
 #[test]
-fn create_temp_table_is_refused() {
-    if !oracle_available() {
-        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
-        return;
-    }
-    let (_, err) = refusal("temp-table", "", "CREATE TEMP TABLE tt(a)");
-    assert!(
-        matches!(err, Error::Unsupported(_)),
-        "expected Unsupported, got {err:?}"
-    );
-}
-
-#[test]
-fn create_temp_view_is_refused() {
-    if !oracle_available() {
-        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
-        return;
-    }
-    let (_, err) = refusal("temp-view", "", "CREATE TEMP VIEW tv AS SELECT 1");
-    assert!(
-        matches!(err, Error::Unsupported(_)),
-        "expected Unsupported, got {err:?}"
-    );
-}
-
-#[test]
-fn create_temp_trigger_is_refused() {
-    if !oracle_available() {
-        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
-        return;
-    }
-    let (_, err) = refusal(
-        "temp-trigger",
-        "CREATE TABLE t(a)",
-        "CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
-    );
-    assert!(
-        matches!(err, Error::Unsupported(_)),
-        "expected Unsupported, got {err:?}"
-    );
-}
-
-#[test]
 fn partial_index_is_created_and_table_stays_usable() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

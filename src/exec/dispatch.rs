@@ -162,6 +162,7 @@ pub(in crate::exec) fn may_write(statement: &Statement) -> bool {
             | Statement::Delete(_)
             | Statement::CreateTable(_)
             | Statement::CreateVirtualTable(_)
+            | Statement::CreateTableAs(_)
             | Statement::CreateIndex(_)
             | Statement::CreateView(_)
             | Statement::CreateTrigger(_)
@@ -204,7 +205,7 @@ pub(in crate::exec) fn execute_statement(
     } else {
         Ok(())
     };
-    let result = prepared.and_then(|()| match execute_in_attached(pager, statement) {
+    let result = prepared.and_then(|()| match execute_in_other_database(pager, statement) {
         Ok(Some(result)) => Ok(result),
         Ok(None) => execute_statement_inner(pager, statement),
         Err(err) => Err(err),
@@ -459,6 +460,12 @@ pub(in crate::exec) fn with_database<R>(
                 .ok_or(Error::TableNotFound(String::new()))?;
             f(sub)
         }
+        DatabaseTarget::Temp => {
+            let sub = pager
+                .temp_pager_mut()
+                .ok_or(Error::TableNotFound(String::new()))?;
+            f(sub)
+        }
     }
 }
 
@@ -473,6 +480,26 @@ pub(in crate::exec) fn schema_has_object(pager: &mut Pager, name: &str) -> Resul
     }))
 }
 
+/// Whether the TEMP database holds a table or view named `name`.
+pub(in crate::exec) fn temp_has_object(pager: &mut Pager, name: &str) -> Result<bool> {
+    let Some(entries) = pager.temp_schema_entries()? else {
+        return Ok(false);
+    };
+    Ok(entries.iter().any(|entry| {
+        matches!(entry.kind.as_str(), "table" | "view") && entry.name.eq_ignore_ascii_case(name)
+    }))
+}
+
+/// Whether the TEMP database holds any object named `name`.
+pub(in crate::exec) fn temp_has_name(pager: &mut Pager, name: &str) -> Result<bool> {
+    let Some(entries) = pager.temp_schema_entries()? else {
+        return Ok(false);
+    };
+    Ok(entries
+        .iter()
+        .any(|entry| entry.name.eq_ignore_ascii_case(name)))
+}
+
 /// Resolves a table reference for SELECT-like statements.
 ///
 /// Unqualified names search main, then attached databases in attach order.
@@ -485,6 +512,11 @@ pub(in crate::exec) fn resolve_table_database(
     if let Some(schema_name) = schema_name {
         let target = if schema_name.eq_ignore_ascii_case("main") {
             DatabaseTarget::Main
+        } else if schema_name.eq_ignore_ascii_case("temp") {
+            // Any temp reference opens the TEMP database, like SQLite's
+            // in-memory temp store.
+            pager.ensure_temp()?;
+            DatabaseTarget::Temp
         } else if let Some(index) = pager.attached_index(schema_name) {
             DatabaseTarget::Attached(index)
         } else {
@@ -495,6 +527,22 @@ pub(in crate::exec) fn resolve_table_database(
             return Err(Error::TableNotFound(format!("{schema_name}.{name}")));
         }
         return Ok(target);
+    }
+    // The schema tables have fixed homes: `sqlite_master` is main's and
+    // `sqlite_temp_master` is temp's.
+    if name.eq_ignore_ascii_case("sqlite_temp_schema")
+        || name.eq_ignore_ascii_case("sqlite_temp_master")
+    {
+        pager.ensure_temp()?;
+        return Ok(DatabaseTarget::Temp);
+    }
+    if name.eq_ignore_ascii_case("sqlite_schema") || name.eq_ignore_ascii_case("sqlite_master") {
+        return Ok(DatabaseTarget::Main);
+    }
+    // Unqualified names search TEMP first, then main, then attached
+    // databases in attach order.
+    if temp_has_object(pager, name)? {
+        return Ok(DatabaseTarget::Temp);
     }
     if schema_has_object(pager, name)? {
         return Ok(DatabaseTarget::Main);
@@ -523,7 +571,7 @@ pub(in crate::exec) fn ensure_writable_target(
     name: &str,
 ) -> Result<()> {
     let Some(schema_name) = schema_name else {
-        if schema_has_object(pager, name)? {
+        if temp_has_object(pager, name)? || schema_has_object(pager, name)? {
             return Ok(());
         }
         for index in 0..pager.attached_databases().len() {
@@ -538,7 +586,7 @@ pub(in crate::exec) fn ensure_writable_target(
         // Let the write path report its own "no such table".
         return Ok(());
     };
-    if schema_name.eq_ignore_ascii_case("main") {
+    if schema_name.eq_ignore_ascii_case("main") || schema_name.eq_ignore_ascii_case("temp") {
         return Ok(());
     }
     if pager.attached_index(schema_name).is_some() {
@@ -560,11 +608,8 @@ pub(in crate::exec) fn ensure_writable_schema(
     let Some(schema_name) = schema_name else {
         return Ok(());
     };
-    if schema_name.eq_ignore_ascii_case("main") {
+    if schema_name.eq_ignore_ascii_case("main") || schema_name.eq_ignore_ascii_case("temp") {
         return Ok(());
-    }
-    if schema_name.eq_ignore_ascii_case("temp") {
-        return Err(Error::Unsupported("temporary tables"));
     }
     if pager.attached_index(schema_name).is_some() {
         return Err(Error::Message(
@@ -574,37 +619,67 @@ pub(in crate::exec) fn ensure_writable_schema(
     Err(Error::Message(format!("unknown database {schema_name}")))
 }
 
-/// Runs a statement on an attached database when it targets one.
+/// Runs a statement on the TEMP or an attached database when it targets one.
 ///
-/// The schema qualifier is removed first: inside the attached pager its
+/// The schema qualifier is removed first: inside the target pager its
 /// database is the main one. Connection-wide settings (foreign keys,
-/// recursive triggers) are copied across because each attached database is a
+/// recursive triggers) are copied across because every database is a
 /// separate pager.
-fn execute_in_attached(pager: &mut Pager, statement: &Statement) -> Result<Option<QueryResult>> {
-    let Some(index) = attached_target_of(pager, statement)? else {
+fn execute_in_other_database(
+    pager: &mut Pager,
+    statement: &Statement,
+) -> Result<Option<QueryResult>> {
+    let Some(target) = statement_target_of(pager, statement)? else {
         return Ok(None);
     };
+    // A TEMP trigger on a main table is written into the TEMP schema while
+    // its target is resolved in main.
+    if target == DatabaseTarget::Temp
+        && let Statement::CreateTrigger(create) = statement
+        && !temp_has_object(pager, &create.table)?
+        && schema_has_object(pager, &create.table)?
+    {
+        execute_create_temp_trigger_on_main(pager, create)?;
+        return Ok(Some(empty_result()));
+    }
     // INSERT ... SELECT: SQLite resolves the source query against the whole
     // connection (main first), not against the target database, so evaluate it
-    // here and insert its rows into the attached database.
-    if let Statement::Insert(insert) = statement
-        && let InsertSource::Select(query) = &insert.source
-    {
-        let rows = execute_query(pager, query)?.rows;
-        let values: Vec<Vec<Expr>> = rows
-            .into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .map(|value| Expr::Literal(literal_value(value)))
-                    .collect()
-            })
-            .collect();
-        let mut inner = insert.clone();
-        inner.schema = None;
-        inner.source = InsertSource::Values(values);
-        return execute_on_attached(pager, index, &Statement::Insert(inner)).map(Some);
+    // here and insert its rows into the target database.
+    if let Statement::Insert(insert) = statement {
+        // The source of an INSERT sees the whole connection (TEMP, main and
+        // attached), while the target database alone cannot. Evaluate it here
+        // and hand the rows to the target as literals.
+        let evaluated = match &insert.source {
+            InsertSource::Select(query) => Some(execute_query(pager, query)?.rows),
+            InsertSource::Values(rows) => {
+                let mut evaluated = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut values = Vec::with_capacity(row.len());
+                    for expr in row {
+                        values.push(eval_constant_query(pager, expr)?);
+                    }
+                    evaluated.push(values);
+                }
+                Some(evaluated)
+            }
+            InsertSource::DefaultValues => None,
+        };
+        if let Some(rows) = evaluated {
+            let values: Vec<Vec<Expr>> = rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|value| Expr::Literal(literal_value(value)))
+                        .collect()
+                })
+                .collect();
+            let mut inner = insert.clone();
+            inner.schema = None;
+            inner.source = InsertSource::Values(values);
+            return execute_on_database(pager, target, &Statement::Insert(inner)).map(Some);
+        }
     }
-    execute_on_attached(pager, index, statement).map(Some)
+    execute_on_database(pager, target, statement).map(Some)
 }
 
 /// The AST literal for a stored value.
@@ -618,10 +693,10 @@ fn literal_value(value: Value) -> Literal {
     }
 }
 
-/// Runs `statement` on the attached database at `index`.
-fn execute_on_attached(
+/// Runs `statement` on the target database.
+fn execute_on_database(
     pager: &mut Pager,
-    index: usize,
+    target: DatabaseTarget,
     statement: &Statement,
 ) -> Result<QueryResult> {
     let inner = without_schema(statement);
@@ -629,65 +704,169 @@ fn execute_on_attached(
     let defer_foreign_keys = pager.defer_foreign_keys();
     let recursive_triggers = pager.recursive_triggers();
     let in_transaction = pager.in_transaction();
-    let Some(sub) = pager.attached_mut(index) else {
-        return Err(Error::TableNotFound(String::new()));
-    };
-    sub.set_foreign_keys(foreign_keys);
-    sub.set_defer_foreign_keys(defer_foreign_keys);
-    sub.set_recursive_triggers(recursive_triggers);
-    // A read-only main database never opens a transaction, so a writable
-    // attached database runs the statement in its own.
-    let owns_transaction = !in_transaction && sub.is_writable() && may_write(&inner);
-    if owns_transaction {
-        sub.begin()?;
+    if target == DatabaseTarget::Temp {
+        // The TEMP database may have been created after BEGIN.
+        pager.sync_temp_transaction()?;
     }
-    let result = execute_statement(sub, &inner).and_then(|value| {
-        finish_statement_foreign_keys(sub)?;
+    let result = with_database(pager, target, |sub| {
+        sub.set_foreign_keys(foreign_keys);
+        sub.set_defer_foreign_keys(defer_foreign_keys);
+        sub.set_recursive_triggers(recursive_triggers);
+        // A read-only main database never opens a transaction, so a writable
+        // target database runs the statement in its own.
+        let owns_transaction = !in_transaction && sub.is_writable() && may_write(&inner);
         if owns_transaction {
-            sub.commit_transaction()?;
+            sub.begin()?;
         }
-        Ok(value)
+        let result = execute_statement(sub, &inner).and_then(|value| {
+            finish_statement_foreign_keys(sub)?;
+            if owns_transaction {
+                sub.commit_transaction()?;
+            }
+            Ok(value)
+        });
+        if result.is_err() && owns_transaction {
+            let _ = sub.rollback();
+        }
+        result
     });
-    if result.is_err() && owns_transaction {
-        let _ = sub.rollback();
+    // Inside the TEMP database its schema is the main one, so restore the
+    // qualifier in errors that name a missing object.
+    if target == DatabaseTarget::Temp {
+        return result.map_err(|err| match err {
+            Error::TableNotFound(name) if !name.contains('.') => {
+                Error::TableNotFound(format!("temp.{name}"))
+            }
+            other => other,
+        });
     }
     result
 }
 
-/// The attach-order index of the database a statement targets, if any.
+/// Resolves an explicit schema qualifier to a target database.
 ///
-/// A qualified name routes to the named database. Unqualified DML routes to
-/// the first attached database that holds the table, but only when main does
-/// not (SQLite searches main first). DDL without a qualifier always stays in
-/// main.
-fn attached_target_of(pager: &mut Pager, statement: &Statement) -> Result<Option<usize>> {
-    let (schema, table, is_dml) = match statement {
-        Statement::Insert(insert) => (insert.schema.as_deref(), Some(insert.table.as_str()), true),
-        Statement::Update(update) => (update.schema.as_deref(), Some(update.table.as_str()), true),
-        Statement::Delete(delete) => (delete.schema.as_deref(), Some(delete.table.as_str()), true),
-        Statement::CreateTable(create) => (create.schema.as_deref(), None, false),
-        Statement::CreateIndex(create) => (create.schema.as_deref(), None, false),
-        Statement::CreateView(create) => (create.schema.as_deref(), None, false),
-        Statement::CreateTrigger(create) => (create.schema.as_deref(), None, false),
-        Statement::DropTable(drop) => (drop.schema.as_deref(), None, false),
-        Statement::DropIndex(drop) => (drop.schema.as_deref(), None, false),
-        Statement::DropView(drop) => (drop.schema.as_deref(), None, false),
-        Statement::DropTrigger(drop) => (drop.schema.as_deref(), None, false),
-        Statement::AlterTable(alter) => (alter.schema.as_deref(), None, false),
-        _ => return Ok(None),
+/// `main` stays on the main pager and is reported as `None`; `temp` opens the
+/// TEMP database; anything else must be attached.
+fn explicit_target(pager: &mut Pager, schema: Option<&str>) -> Result<Option<DatabaseTarget>> {
+    let Some(schema) = schema else {
+        return Ok(None);
     };
-    if let Some(schema) = schema {
-        if schema.eq_ignore_ascii_case("main") || schema.eq_ignore_ascii_case("temp") {
-            return Ok(None);
+    if schema.eq_ignore_ascii_case("main") {
+        return Ok(None);
+    }
+    if schema.eq_ignore_ascii_case("temp") {
+        pager.ensure_temp()?;
+        return Ok(Some(DatabaseTarget::Temp));
+    }
+    // An unknown qualifier is left to the statement itself, which reports
+    // SQLite's message for its kind ("unknown database" for DDL, "no such
+    // table" for DML).
+    Ok(pager.attached_index(schema).map(DatabaseTarget::Attached))
+}
+
+/// The database a statement targets, when it is not the main one.
+///
+/// A qualified name routes to the named database. Unqualified names search
+/// TEMP first, then main, then attached databases in attach order, matching
+/// SQLite's resolution. DDL without a qualifier stays in main unless it
+/// belongs to a TEMP object (an index or trigger on a temp table, or a drop
+/// of a temp object).
+fn statement_target_of(pager: &mut Pager, statement: &Statement) -> Result<Option<DatabaseTarget>> {
+    match statement {
+        Statement::Insert(insert) => {
+            if insert.schema.is_some() {
+                return explicit_target(pager, insert.schema.as_deref());
+            }
+            named_table_target(pager, &insert.table)
         }
-        return Ok(pager.attached_index(schema));
+        Statement::Update(update) => {
+            if update.schema.is_some() {
+                return explicit_target(pager, update.schema.as_deref());
+            }
+            named_table_target(pager, &update.table)
+        }
+        Statement::Delete(delete) => {
+            if delete.schema.is_some() {
+                return explicit_target(pager, delete.schema.as_deref());
+            }
+            named_table_target(pager, &delete.table)
+        }
+        Statement::CreateTable(create) => explicit_target(pager, create.schema.as_deref()),
+        Statement::CreateTableAs(create) => explicit_target(pager, create.schema.as_deref()),
+        Statement::CreateView(create) => explicit_target(pager, create.schema.as_deref()),
+        Statement::CreateIndex(create) => {
+            if create.schema.is_some() {
+                let target = explicit_target(pager, create.schema.as_deref())?;
+                if target == Some(DatabaseTarget::Temp)
+                    && !temp_has_object(pager, &create.table)?
+                    && schema_has_object(pager, &create.table)?
+                {
+                    return Err(Error::Message(format!(
+                        "cannot create a TEMP index on non-TEMP table \"{}\"",
+                        create.table
+                    )));
+                }
+                return Ok(target);
+            }
+            named_temp_table_target(pager, &create.table)
+        }
+        Statement::CreateTrigger(create) => {
+            if create.schema.is_some() {
+                return explicit_target(pager, create.schema.as_deref());
+            }
+            if create.table_schema.is_some() {
+                return explicit_target(pager, create.table_schema.as_deref());
+            }
+            named_temp_table_target(pager, &create.table)
+        }
+        Statement::DropTable(drop) => {
+            if drop.schema.is_some() {
+                return explicit_target(pager, drop.schema.as_deref());
+            }
+            named_object_target(pager, &drop.name)
+        }
+        Statement::DropIndex(drop) => {
+            if drop.schema.is_some() {
+                return explicit_target(pager, drop.schema.as_deref());
+            }
+            named_object_target(pager, &drop.name)
+        }
+        Statement::DropView(drop) => {
+            if drop.schema.is_some() {
+                return explicit_target(pager, drop.schema.as_deref());
+            }
+            named_object_target(pager, &drop.name)
+        }
+        Statement::DropTrigger(drop) => {
+            if drop.schema.is_some() {
+                return explicit_target(pager, drop.schema.as_deref());
+            }
+            named_object_target(pager, &drop.name)
+        }
+        Statement::AlterTable(alter) => {
+            if alter.schema.is_some() {
+                return explicit_target(pager, alter.schema.as_deref());
+            }
+            named_temp_table_target(pager, &alter.table)
+        }
+        _ => Ok(None),
     }
-    if !is_dml {
-        return Ok(None);
+}
+
+/// A table target for unqualified DDL: only TEMP is searched, because
+/// unqualified DDL otherwise stays in main.
+fn named_temp_table_target(pager: &mut Pager, table: &str) -> Result<Option<DatabaseTarget>> {
+    if temp_has_object(pager, table)? {
+        return Ok(Some(DatabaseTarget::Temp));
     }
-    let Some(table) = table else {
-        return Ok(None);
-    };
+    Ok(None)
+}
+
+/// A table target for unqualified DML/DDL: TEMP shadows main and attached.
+fn named_table_target(pager: &mut Pager, table: &str) -> Result<Option<DatabaseTarget>> {
+    if temp_has_object(pager, table)? {
+        return Ok(Some(DatabaseTarget::Temp));
+    }
     if schema_has_object(pager, table)? {
         return Ok(None);
     }
@@ -695,8 +874,16 @@ fn attached_target_of(pager: &mut Pager, statement: &Statement) -> Result<Option
         if let Some(sub) = pager.attached_mut(index)
             && schema_has_object(sub, table)?
         {
-            return Ok(Some(index));
+            return Ok(Some(DatabaseTarget::Attached(index)));
         }
+    }
+    Ok(None)
+}
+
+/// A named-object target (used by DROP): TEMP is searched first.
+fn named_object_target(pager: &mut Pager, name: &str) -> Result<Option<DatabaseTarget>> {
+    if temp_has_name(pager, name)? {
+        return Ok(Some(DatabaseTarget::Temp));
     }
     Ok(None)
 }
@@ -710,6 +897,7 @@ fn without_schema(statement: &Statement) -> Statement {
         Statement::Update(update) => update.schema = None,
         Statement::Delete(delete) => delete.schema = None,
         Statement::CreateTable(create) => create.schema = None,
+        Statement::CreateTableAs(create) => create.schema = None,
         Statement::CreateIndex(create) => create.schema = None,
         Statement::CreateView(create) => create.schema = None,
         Statement::CreateTrigger(create) => {

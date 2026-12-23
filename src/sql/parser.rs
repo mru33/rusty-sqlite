@@ -70,10 +70,16 @@ impl<'a> Statements<'a> {
             .trim()
             .to_owned();
         match &mut statement {
-            Statement::CreateTable(create) => create.sql = text,
+            Statement::CreateTable(create) => {
+                create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
+            }
             Statement::CreateIndex(create) => create.sql = text,
-            Statement::CreateView(create) => create.sql = text,
-            Statement::CreateTrigger(create) => create.sql = text,
+            Statement::CreateView(create) => {
+                create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
+            }
+            Statement::CreateTrigger(create) => {
+                create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
+            }
             _ => {}
         }
         Ok(Some(statement))
@@ -101,6 +107,85 @@ pub fn parse_view_def(sql: &str) -> Result<CreateView> {
 /// Parses a `CREATE TRIGGER` statement from stored schema SQL.
 pub fn parse_trigger_def(sql: &str) -> Result<CreateTrigger> {
     Parser::new(lexer::tokenize(sql)?, sql).parse_create_trigger()
+}
+
+/// Whether a schema qualifier names the TEMP database.
+fn is_temp_schema(schema: Option<&str>) -> bool {
+    schema.is_some_and(|schema| schema.eq_ignore_ascii_case("temp"))
+}
+
+/// Resolves the schema of a `CREATE TEMP` object.
+///
+/// `TEMP` without a qualifier means the temp database, a `temp.` qualifier
+/// is redundant and accepted, and any other qualifier is an error, exactly as
+/// SQLite words it.
+fn temporary_schema(schema: Option<String>, temporary: bool, kind: &str) -> Result<Option<String>> {
+    if !temporary {
+        return Ok(schema);
+    }
+    match schema {
+        None => Ok(Some("temp".to_owned())),
+        Some(schema) if schema.eq_ignore_ascii_case("temp") => Ok(Some(schema)),
+        Some(_) => Err(Error::Message(format!(
+            "temporary {kind} name must be unqualified"
+        ))),
+    }
+}
+
+/// The SQL stored in the schema for an object, with the TEMP keyword and the
+/// redundant `temp.` qualifier removed like SQLite does.
+fn stored_sql(text: &str, name: &str, schema: Option<&str>) -> String {
+    if is_temp_schema(schema) {
+        normalize_temp_sql(text, name)
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Rewrites the stored SQL of a TEMP object the way SQLite stores it:
+/// without the `TEMP` keyword and without the redundant `temp.` qualifier.
+///
+/// The object's own name is the anchor, so `temp.` references inside a view
+/// body are left untouched.
+fn normalize_temp_sql(sql: &str, name: &str) -> String {
+    let mut text = sql.to_owned();
+    // Drop the TEMP/TEMPORARY keyword right after CREATE.
+    let lower = text.to_ascii_lowercase();
+    if let Some(create) = lower.find("create") {
+        let after_create = create + "create".len();
+        let rest = text[after_create..].trim_start();
+        let skipped = text[after_create..].len() - rest.len();
+        for keyword in ["temporary", "temp"] {
+            if rest.len() >= keyword.len()
+                && rest[..keyword.len()].eq_ignore_ascii_case(keyword)
+                && rest[keyword.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace)
+            {
+                let start = after_create + skipped;
+                let mut end = start + keyword.len();
+                while text[end..].starts_with(char::is_whitespace) {
+                    end += text[end..].chars().next().map_or(0, char::len_utf8);
+                }
+                text.replace_range(start..end, "");
+                break;
+            }
+        }
+    }
+    // Drop the `temp.` in front of the object name.
+    let lower = text.to_ascii_lowercase();
+    let needle = name.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(offset) = lower[from..].find(&needle) {
+        let at = from + offset;
+        if at >= 5 && &lower[at - 5..at] == "temp." {
+            text.replace_range(at - 5..at, "");
+            break;
+        }
+        from = at + needle.len();
+    }
+    text
 }
 
 struct Parser<'a> {
@@ -309,14 +394,28 @@ impl<'a> Parser<'a> {
         self.ident()
     }
 
+    /// Parses one part of a dotted name.
+    ///
+    /// `temp` is a keyword but is also the reserved name of the TEMP
+    /// database, so it is accepted as a qualifier (`temp.t`).
+    fn name_part(&mut self) -> Result<String> {
+        if self.peek_is_keyword(Keyword::Temp)
+            && matches!(self.peek_at(1), TokenKind::Punct(Punct::Dot))
+        {
+            self.advance();
+            return Ok("temp".to_owned());
+        }
+        self.ident()
+    }
+
     /// Parses a possibly dotted name, returning `(schema, name)`.
     ///
     /// SQLite keeps at most the last two parts: `a.b.c` is `b.c` in schema
     /// `a`'s sense of a table named `c` qualified by `b`.
     fn qualified_name(&mut self) -> Result<(Option<String>, String)> {
-        let mut parts = vec![self.ident()?];
+        let mut parts = vec![self.name_part()?];
         while self.eat_punct(Punct::Dot) {
-            parts.push(self.ident()?);
+            parts.push(self.name_part()?);
         }
         let name = parts.pop().expect("qualified_name starts with one part");
         let schema = parts.pop();
@@ -446,6 +545,7 @@ impl<'a> Parser<'a> {
             match self.parse_create_table()? {
                 CreateTableParsed::Table(schema, name, def, if_not_exists, temp) => {
                     let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
+                    let sql = stored_sql(&sql, &name, schema.as_deref());
                     return Ok(Statement::CreateTable(CreateTable {
                         name,
                         schema,
@@ -1304,8 +1404,10 @@ impl<'a> Parser<'a> {
 
     fn parse_create_index(&mut self) -> Result<CreateIndex> {
         self.expect_keyword(Keyword::Create)?;
-        self.eat_keyword(Keyword::Temp);
-        self.eat_keyword(Keyword::Temporary);
+        if self.eat_keyword(Keyword::Temp) || self.eat_keyword(Keyword::Temporary) {
+            // SQLite has no `CREATE TEMP INDEX`; it reports the INDEX token.
+            return self.syntax_near(&self.peek().clone());
+        }
         let unique = self.eat_keyword(Keyword::Unique);
         self.expect_keyword(Keyword::Index)?;
         let if_not_exists = if self.eat_keyword(Keyword::If) {
@@ -1390,6 +1492,7 @@ impl<'a> Parser<'a> {
             false
         };
         let (schema, name) = self.qualified_name()?;
+        let schema = temporary_schema(schema, temp, "table")?;
         let mut columns = Vec::new();
         if self.eat_punct(Punct::LParen) {
             columns.push(self.ident()?);
@@ -1401,6 +1504,7 @@ impl<'a> Parser<'a> {
         self.expect_keyword(Keyword::As)?;
         let select = Box::new(self.parse_subquery_body()?);
         let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
+        let sql = stored_sql(&sql, &name, schema.as_deref());
         Ok(CreateView {
             name,
             schema,
@@ -1425,6 +1529,16 @@ impl<'a> Parser<'a> {
             false
         };
         let (schema, name) = self.qualified_name()?;
+        let schema = if temp {
+            if schema.is_some() {
+                return Err(Error::Message(
+                    "temporary trigger may not have qualified name".to_owned(),
+                ));
+            }
+            Some("temp".to_owned())
+        } else {
+            schema
+        };
 
         let timing = if self.eat_word("before") {
             TriggerTiming::Before
@@ -1508,6 +1622,7 @@ impl<'a> Parser<'a> {
         self.in_trigger = was_in_trigger;
 
         let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
+        let sql = stored_sql(&sql, &name, schema.as_deref());
         Ok(CreateTrigger {
             name,
             schema,
@@ -2676,9 +2791,11 @@ impl<'a> Parser<'a> {
             false
         };
         let (schema, name) = self.qualified_name()?;
+        let schema = temporary_schema(schema, temp, "table")?;
         if self.eat_keyword(Keyword::As) {
             let select = Box::new(self.parse_subquery_body()?);
             let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
+            let sql = stored_sql(&sql, &name, schema.as_deref());
             return Ok(CreateTableParsed::As(CreateTableAs {
                 name,
                 schema,

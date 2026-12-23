@@ -210,6 +210,11 @@ impl Pager {
             })
         };
         let mut rows = vec![(0, "main".to_owned(), absolute(self.path.as_deref()))];
+        // Sequence 1 is the TEMP database; it only appears once it exists,
+        // and its file name is reported as empty (SQLite does the same).
+        if self.temp.is_some() {
+            rows.push((1, "temp".to_owned(), String::new()));
+        }
         for (index, database) in self.attached.iter().enumerate() {
             rows.push((
                 (index + 2) as i64,
@@ -400,6 +405,9 @@ impl Pager {
                 database.pager.commit_single()?;
             }
         }
+
+        // TEMP is excluded from the super-journal, so it commits on its own.
+        self.commit_temp()?;
 
         // The transaction is over for every attached database.
         for database in &mut self.attached {

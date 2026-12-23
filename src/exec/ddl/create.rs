@@ -3,9 +3,6 @@ use super::*;
 use crate::sql::ast::{ColumnDef, CreateTableAs};
 
 pub(in crate::exec) fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
-    if create.temp {
-        return Err(Error::Unsupported("temporary tables"));
-    }
     ensure_writable_schema(pager, create.schema.as_deref())?;
     if create.def.without_rowid {
         validate_without_rowid_primary_key(&create.name, &create.def)?;
@@ -93,9 +90,6 @@ pub(in crate::exec) fn execute_create_table_as(
     pager: &mut Pager,
     create: &CreateTableAs,
 ) -> Result<()> {
-    if create.temp {
-        return Err(Error::Unsupported("temporary tables"));
-    }
     ensure_writable_schema(pager, create.schema.as_deref())?;
     let entries = schema::load(pager)?;
     if entries

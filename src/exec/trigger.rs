@@ -265,17 +265,27 @@ pub(super) enum Outcome {
 
 fn load_triggers(pager: &mut Pager, table: &str) -> Result<Vec<CreateTrigger>> {
     let entries = schema::load(pager)?;
-    entries
-        .iter()
-        .filter(|entry| entry.kind == "trigger" && entry.table_name.eq_ignore_ascii_case(table))
-        .map(|entry| {
-            let sql = entry
-                .sql
-                .as_deref()
-                .ok_or(Error::InvalidDatabase("trigger without SQL"))?;
-            parser::parse_trigger_def(sql)
-        })
-        .collect()
+    let temp_entries = pager.temp_schema_entries()?;
+    let matching = |entries: &[schema::SchemaEntry]| {
+        entries
+            .iter()
+            .filter(|entry| entry.kind == "trigger" && entry.table_name.eq_ignore_ascii_case(table))
+            .map(|entry| {
+                let sql = entry
+                    .sql
+                    .as_deref()
+                    .ok_or(Error::InvalidDatabase("trigger without SQL"))?;
+                parser::parse_trigger_def(sql)
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    // Main triggers first, then TEMP ones: the caller runs the list in
+    // reverse, which makes TEMP triggers fire before main ones like SQLite.
+    let mut triggers = matching(&entries)?;
+    if let Some(temp_entries) = &temp_entries {
+        triggers.extend(matching(temp_entries)?);
+    }
+    Ok(triggers)
 }
 
 fn event_matches(trigger: &TriggerEvent, event: &Event<'_>) -> bool {

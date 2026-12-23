@@ -541,8 +541,8 @@ const MATRIX: &[(&str, Status)] = &[
     ("table_info", ImplementedReal),
     ("table_list", ImplementedReal),
     ("table_xinfo", ImplementedReal),
-    ("temp_store", ImplementedNoop), // stored; no temp database yet
-    ("temp_store_directory", ImplementedNoop), // stored; never reported
+    ("temp_store", ImplementedReal), // selects the TEMP database storage
+    ("temp_store_directory", ImplementedReal), // where a FILE TEMP database lives
     ("threads", ImplementedNoop),    // single-threaded engine
     ("trusted_schema", ImplementedNoop), // stored; schema functions unguarded
     ("user_version", ImplementedReal),
@@ -572,8 +572,8 @@ fn pragma_matrix_covers_the_oracle_list() {
     assert_eq!(total, 66, "the oracle reports 66 pragmas");
 
     let count = |status| MATRIX.iter().filter(|(_, it)| *it == status).count();
-    assert_eq!(count(ImplementedReal), 39);
-    assert_eq!(count(ImplementedNoop), 27);
+    assert_eq!(count(ImplementedReal), 41);
+    assert_eq!(count(ImplementedNoop), 25);
 
     let expected: Vec<String> = MATRIX.iter().map(|(name, _)| (*name).to_owned()).collect();
 
