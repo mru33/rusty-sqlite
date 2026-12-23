@@ -159,42 +159,34 @@ pub(in crate::exec) fn without_rowid_key_info(
     Ok(KeyInfo::new(fields).with_encoding(encoding))
 }
 
-/// Enforces the implicit NOT NULL and uniqueness of a WITHOUT ROWID
-/// primary key.
-pub(in crate::exec) fn check_without_rowid_pk(
-    pager: &mut Pager,
-    root: u32,
+/// Enforces the implicit NOT NULL of a WITHOUT ROWID primary key.
+pub(in crate::exec) fn check_without_rowid_pk_not_null(
     def: &TableDef,
     values: &[Value],
     table: &str,
 ) -> Result<()> {
-    let mut key = Vec::with_capacity(def.primary_key.len());
-    for pk in &def.primary_key {
-        let value = values.get(pk.column).cloned().unwrap_or(Value::Null);
-        if value.is_null() {
-            let column = def
+    for &column in &without_rowid_pk_columns(def) {
+        if values.get(column).is_none_or(Value::is_null) {
+            let name = def
                 .columns
-                .get(pk.column)
+                .get(column)
                 .map_or("", |column| column.name.as_str());
             return Err(Error::Constraint(format!(
-                "NOT NULL constraint failed: {table}.{column}"
+                "NOT NULL constraint failed: {table}.{name}"
             )));
         }
-        key.push(value);
-    }
-    if key.iter().any(Value::is_nan) {
-        return Ok(());
-    }
-    let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
-    if key_exists(pager, root, &key, &key_info)? {
-        let columns: Vec<String> = def
-            .primary_key
-            .iter()
-            .map(|pk| def.columns[pk.column].name.clone())
-            .collect();
-        return Err(unique_constraint_error(table, &columns));
     }
     Ok(())
+}
+
+/// The PRIMARY KEY columns of a WITHOUT ROWID table, deduplicated exactly
+/// like the stored record (same column and collation listed once).
+pub(in crate::exec) fn without_rowid_pk_error(def: &TableDef, table: &str) -> Error {
+    let columns: Vec<String> = without_rowid_pk_columns(def)
+        .iter()
+        .map(|&column| def.columns[column].name.clone())
+        .collect();
+    unique_constraint_error(table, &columns)
 }
 
 /// Rejects WITHOUT ROWID primary keys the current key comparison cannot
@@ -208,18 +200,401 @@ pub(in crate::exec) fn validate_without_rowid_primary_key(
             "PRIMARY KEY missing on table {table}"
         )));
     }
-    let mut seen: Vec<usize> = Vec::new();
-    for pk in &def.primary_key {
-        // A repeated column with a different collation would need more than
-        // one record field, which the layout does not model yet.
-        if seen.contains(&pk.column) {
-            return Err(Error::Unsupported(
-                "repeated primary key columns on WITHOUT ROWID tables",
-            ));
-        }
-        seen.push(pk.column);
+    // Each PRIMARY KEY declaration contributes one automatic index of that
+    // origin; more than one means the table declared the key twice. (The
+    // primary key itself has no separate b-tree on WITHOUT ROWID tables.)
+    let declarations = def
+        .auto_indexes
+        .iter()
+        .filter(|auto| auto.origin == IndexOrigin::PrimaryKey)
+        .count();
+    if declarations > 1 {
+        return Err(Error::Constraint(format!(
+            "table {table} has more than one primary key"
+        )));
     }
     Ok(())
+}
+
+/// The primary key values of a row, in stored-key order.
+fn without_rowid_pk_values(def: &TableDef, values: &[Value]) -> Vec<Value> {
+    without_rowid_pk_columns(def)
+        .iter()
+        .map(|&column| values.get(column).cloned().unwrap_or(Value::Null))
+        .collect()
+}
+
+/// Whether two rows have the same primary key under the table's key rules.
+pub(in crate::exec) fn without_rowid_same_pk(
+    def: &TableDef,
+    key_info: &KeyInfo,
+    left: &[Value],
+    right: &[Value],
+) -> bool {
+    let left = without_rowid_pk_values(def, left);
+    let right = without_rowid_pk_values(def, right);
+    key_info.compare_prefix(&left, &right) == Ordering::Equal
+}
+
+/// Error text for one uniqueness constraint of a WITHOUT ROWID table.
+pub(in crate::exec) fn without_rowid_source_error(
+    source: ConflictSource,
+    table: &str,
+    def: &TableDef,
+    indexes: &[IndexInfo],
+) -> Error {
+    match source {
+        ConflictSource::Rowid => without_rowid_pk_error(def, table),
+        ConflictSource::Index(position) => {
+            let columns: Vec<String> = indexes[position]
+                .column_indices
+                .iter()
+                .map(|&column| def.columns[column].name.clone())
+                .collect();
+            unique_constraint_error(table, &columns)
+        }
+    }
+}
+
+/// Finds the row stored under a unique index key on a WITHOUT ROWID table.
+fn without_rowid_index_conflicting_row(
+    pager: &mut Pager,
+    root: u32,
+    def: &TableDef,
+    index: &IndexInfo,
+    values: &[Value],
+) -> Result<Option<Vec<Value>>> {
+    let Some(key) = index_key(values, &index.column_indices) else {
+        return Ok(None);
+    };
+    let encoding = pager.header().text_encoding;
+    let mut cursor = IndexCursor::seek_with_key_info(pager, index.root, &key, &index.key_info)?;
+    while let Some(entry) = cursor.next_row() {
+        let fields = record::parse_with(&entry?, encoding)?;
+        match index.key_info.compare_prefix(&key, &fields) {
+            // The key sorts after this entry: keep scanning.
+            Ordering::Greater => {}
+            Ordering::Equal => {
+                // Index entries end with the primary key: rebuild enough of
+                // the row to look it up in the table.
+                let mut probe = vec![Value::Null; def.columns.len()];
+                for (position, &column) in index.column_indices.iter().enumerate() {
+                    if let Some(value) = fields.get(position) {
+                        probe[column] = value.clone();
+                    }
+                }
+                for (position, &column) in index.pk_suffix.iter().enumerate() {
+                    if let Some(value) = fields.get(index.column_indices.len() + position) {
+                        probe[column] = value.clone();
+                    }
+                }
+                return without_rowid_lookup(pager, root, def, &probe);
+            }
+            // The key sorts before this entry: it cannot appear later.
+            Ordering::Less => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Finds the row conflicting with `values` at one uniqueness constraint.
+/// `exclude` is the row being rewritten, which never conflicts with itself.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::exec) fn without_rowid_source_conflict(
+    pager: &mut Pager,
+    root: u32,
+    def: &TableDef,
+    indexes: &[IndexInfo],
+    source: ConflictSource,
+    values: &[Value],
+    exclude: Option<&[Value]>,
+    key_info: &KeyInfo,
+) -> Result<Option<Vec<Value>>> {
+    let found = match source {
+        ConflictSource::Rowid => without_rowid_lookup(pager, root, def, values)?,
+        ConflictSource::Index(position) => {
+            without_rowid_index_conflicting_row(pager, root, def, &indexes[position], values)?
+        }
+    };
+    if let (Some(found), Some(exclude)) = (&found, exclude)
+        && without_rowid_same_pk(def, key_info, found, exclude)
+    {
+        return Ok(None);
+    }
+    Ok(found)
+}
+
+/// The order in which WITHOUT ROWID uniqueness constraints are checked:
+/// unique indexes newest-first, then the primary key (as in SQLite).
+pub(in crate::exec) fn without_rowid_conflict_sources(
+    indexes: &[IndexInfo],
+) -> Vec<ConflictSource> {
+    let mut sources = Vec::new();
+    for position in (0..indexes.len()).rev() {
+        if indexes[position].unique {
+            sources.push(ConflictSource::Index(position));
+        }
+    }
+    sources.push(ConflictSource::Rowid);
+    sources
+}
+
+/// Resolves an UPSERT target on a WITHOUT ROWID table. The primary key is the
+/// table itself rather than a rowid alias.
+pub(in crate::exec) fn resolve_upsert_target_without_rowid(
+    target: &UpsertTarget,
+    def: &TableDef,
+    indexes: &[IndexInfo],
+) -> Result<ConflictSource> {
+    for column in &target.columns {
+        if !def
+            .columns
+            .iter()
+            .any(|candidate| candidate.name.eq_ignore_ascii_case(column))
+        {
+            return Err(Error::NoSuchColumn(column.clone()));
+        }
+    }
+    let mut wanted: Vec<String> = target
+        .columns
+        .iter()
+        .map(|column| column.to_ascii_lowercase())
+        .collect();
+    wanted.sort();
+    if wanted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::Message(
+            "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".to_owned(),
+        ));
+    }
+    // SQLite checks unique indexes before the primary key, so a target that
+    // names both binds to the index (observable only when they are
+    // equivalent).
+    if let Ok(source) = resolve_upsert_target(target, def, indexes, None) {
+        return Ok(source);
+    }
+    let mut pk_columns: Vec<String> = without_rowid_pk_columns(def)
+        .iter()
+        .map(|&column| def.columns[column].name.to_ascii_lowercase())
+        .collect();
+    pk_columns.sort();
+    pk_columns.dedup();
+    if pk_columns == wanted {
+        return Ok(ConflictSource::Rowid);
+    }
+    Err(Error::Message(
+        "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".to_owned(),
+    ))
+}
+
+/// Deletes one row for `OR REPLACE`, firing DELETE triggers when `fire` is
+/// set. Returns `false` when a BEFORE DELETE trigger raised `IGNORE`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::exec) fn replace_delete_without_rowid_row(
+    pager: &mut Pager,
+    table: &str,
+    root: u32,
+    def: &TableDef,
+    indexes: &[IndexInfo],
+    columns: &[String],
+    values: &[Value],
+    fire: bool,
+) -> Result<bool> {
+    let collations = column_collations(def)?;
+    let old_image = RowImage::collated(columns.to_vec(), values.to_vec(), None, collations);
+    let event = TriggerEvent::Delete;
+    if fire
+        && matches!(
+            trigger::fire(
+                pager,
+                table,
+                TriggerTiming::Before,
+                &event,
+                Some(&old_image),
+                None,
+            )?,
+            TriggerOutcome::Ignore
+        )
+    {
+        return Ok(false);
+    }
+    // A BEFORE trigger may have rewritten the row: delete what is live.
+    let Some(current) = without_rowid_lookup(pager, root, def, values)? else {
+        return Ok(false);
+    };
+    delete_without_rowid_row(pager, root, def, indexes, &current)?;
+    if fire {
+        trigger::fire(
+            pager,
+            table,
+            TriggerTiming::After,
+            &event,
+            Some(&old_image),
+            None,
+        )?;
+    }
+    Ok(true)
+}
+
+/// Runs the `DO UPDATE` arm of an UPSERT on a WITHOUT ROWID table. Returns
+/// the `RETURNING` row, if the update happened.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(in crate::exec) fn without_rowid_upsert_update(
+    pager: &mut Pager,
+    table: &str,
+    def: &TableDef,
+    root: u32,
+    indexes: &[IndexInfo],
+    existing_values: &[Value],
+    excluded_values: &[Value],
+    assignments: &[(String, Expr)],
+    filter: Option<&Expr>,
+    returning: &[SelectItem],
+) -> Result<Option<Vec<Value>>> {
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let collations = column_collations(def)?;
+    let affinities = column_affinities(def);
+    let excluded_hidden = vec![true; columns.len()];
+    let scope = [
+        TableRow {
+            name: table,
+            columns: &columns,
+            values: existing_values,
+            collations: &collations,
+            affinities: &affinities,
+            rowid: None,
+            hidden: &[],
+            merged: Vec::new(),
+        },
+        TableRow {
+            name: "excluded",
+            columns: &columns,
+            values: excluded_values,
+            collations: &collations,
+            affinities: &affinities,
+            rowid: None,
+            hidden: &excluded_hidden,
+            merged: Vec::new(),
+        },
+    ];
+    let context = RowContext::new(&scope);
+    if let Some(filter) = filter {
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        if !eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+            return Ok(None);
+        }
+    }
+
+    let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
+    let mut new_values = existing_values.to_vec();
+    let mut assigned_indices = Vec::new();
+    for (column, expr) in assignments {
+        let index = def
+            .columns
+            .iter()
+            .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+            .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
+        if def.is_generated(index) {
+            return Err(Error::Message(format!(
+                "cannot UPDATE generated column \"{}\"",
+                def.columns[index].name
+            )));
+        }
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        let value = eval::eval_with(expr, &context, &mut hooks)?;
+        new_values[index] = value.apply_affinity(affinities[index]);
+        assigned_indices.push(index);
+    }
+    compute_generated(def, &mut new_values, None, false)?;
+    check_strict_types(table, def, &new_values)?;
+
+    let old_image = RowImage::collated(
+        columns.clone(),
+        existing_values.to_vec(),
+        None,
+        collations.clone(),
+    );
+    let new_image = RowImage::collated(
+        columns.clone(),
+        new_values.clone(),
+        None,
+        collations.clone(),
+    );
+    let assigned: Vec<String> = assignments
+        .iter()
+        .map(|(column, _)| column.clone())
+        .collect();
+    let event = TriggerEvent::Update(&assigned);
+    let before = trigger::has(pager, table, TriggerTiming::Before, &event)?;
+    if before
+        && matches!(
+            trigger::fire(
+                pager,
+                table,
+                TriggerTiming::Before,
+                &event,
+                Some(&old_image),
+                Some(&new_image),
+            )?,
+            TriggerOutcome::Ignore
+        )
+    {
+        return Ok(None);
+    }
+
+    check_constraints(table, def, &new_values, None)?;
+    // The update may move the row onto another key or index entry.
+    for source in without_rowid_conflict_sources(indexes) {
+        if without_rowid_source_conflict(
+            pager,
+            root,
+            def,
+            indexes,
+            source,
+            &new_values,
+            Some(existing_values),
+            &key_info,
+        )?
+        .is_some()
+        {
+            return Err(without_rowid_source_error(source, table, def, indexes));
+        }
+    }
+    delete_without_rowid_row(pager, root, def, indexes, existing_values)?;
+    insert_without_rowid_row(pager, root, def, indexes, &new_values)?;
+    eval::record_row_change();
+    check_child_foreign_keys(pager, table, def, &new_values, Some(&assigned_indices))?;
+    parent_foreign_key_actions(pager, table, def, existing_values, Some(&new_values))?;
+
+    let returned = if returning.is_empty() {
+        None
+    } else {
+        Some(eval_returning(
+            pager,
+            returning,
+            table,
+            &columns,
+            &new_values,
+            None,
+            &collations,
+            &affinities,
+        )?)
+    };
+    let after = trigger::has(pager, table, TriggerTiming::After, &event)?;
+    if after {
+        trigger::fire(
+            pager,
+            table,
+            TriggerTiming::After,
+            &event,
+            Some(&old_image),
+            Some(&new_image),
+        )?;
+    }
+    Ok(returned)
 }
 
 /// INSERT into a WITHOUT ROWID table: the table itself is the primary key
@@ -231,7 +606,7 @@ pub(in crate::exec) fn execute_insert_without_rowid(
     root: u32,
     def: &TableDef,
     table_name: &str,
-) -> Result<()> {
+) -> Result<QueryResult> {
     let _changes = eval::DmlGuard::enter();
     let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
         Vec::new()
@@ -268,6 +643,18 @@ pub(in crate::exec) fn execute_insert_without_rowid(
         .collect();
     let indexes = load_indexes(pager, table_name, def)?;
     let table_key = without_rowid_key_info(def, pager.header().text_encoding)?;
+    let key_info = table_key.clone();
+
+    let targets: Vec<Option<ConflictSource>> = insert
+        .upserts
+        .iter()
+        .map(|upsert| match &upsert.target {
+            Some(target) => resolve_upsert_target_without_rowid(target, def, &indexes).map(Some),
+            None => Ok(None),
+        })
+        .collect::<Result<_>>()?;
+    let sources = without_rowid_conflict_sources(&indexes);
+    let action = insert.conflict.unwrap_or(ConflictAction::Abort);
 
     let input_rows: Vec<Vec<Value>> = match &insert.source {
         InsertSource::Values(rows) => {
@@ -288,6 +675,7 @@ pub(in crate::exec) fn execute_insert_without_rowid(
     let event = TriggerEvent::Insert;
     let before = trigger::has(pager, table_name, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, table_name, TriggerTiming::After, &event)?;
+    let mut returned = Vec::new();
 
     for row in &input_rows {
         if row.len() != target_indices.len() {
@@ -330,26 +718,129 @@ pub(in crate::exec) fn execute_insert_without_rowid(
             }
         }
 
-        check_constraints(table_name, def, &values, None)?;
-        check_without_rowid_pk(pager, root, def, &values, table_name)?;
-        check_index_conflicts(pager, &indexes, &values, table_name, def)?;
-        let payload = without_rowid_payload(def, &values, pager.header().text_encoding);
-        BtreeWriter::index_with_key_info(pager, root, table_key.clone()).insert_entry(&payload)?;
-        insert_index_entries(pager, &indexes, &values, None)?;
-        eval::record_row_change();
-        check_child_foreign_keys(pager, table_name, def, &values, None)?;
+        // NOT NULL and CHECK beat uniqueness; IGNORE skips, REPLACE aborts.
+        if let Err(err) = check_constraints(table_name, def, &values, None)
+            .and_then(|()| check_without_rowid_pk_not_null(def, &values, table_name))
+        {
+            match action {
+                ConflictAction::Ignore => continue,
+                ConflictAction::Replace => return Err(err),
+                other => return Err(as_conflict(err, other)),
+            }
+        }
 
-        if after {
-            let new_image = RowImage::collated(columns.clone(), values, None, collations.clone());
-            trigger::fire(
-                pager,
-                table_name,
-                TriggerTiming::After,
-                &event,
-                None,
-                Some(&new_image),
-            )?;
+        let mut inserted = false;
+        loop {
+            let mut hit = None;
+            for &source in &sources {
+                if let Some(conflict) = without_rowid_source_conflict(
+                    pager, root, def, &indexes, source, &values, None, &key_info,
+                )? {
+                    hit = Some((source, conflict));
+                    break;
+                }
+            }
+            let Some((source, conflict_values)) = hit else {
+                let payload = without_rowid_payload(def, &values, pager.header().text_encoding);
+                BtreeWriter::index_with_key_info(pager, root, table_key.clone())
+                    .insert_entry(&payload)?;
+                insert_index_entries(pager, &indexes, &values, None)?;
+                inserted = true;
+                break;
+            };
+
+            if let Some(upsert) = matching_upsert(&insert.upserts, &targets, source) {
+                match &upsert.action {
+                    UpsertAction::DoNothing => {}
+                    UpsertAction::DoUpdate {
+                        assignments,
+                        filter,
+                    } => {
+                        if let Some(returned_row) = without_rowid_upsert_update(
+                            pager,
+                            table_name,
+                            def,
+                            root,
+                            &indexes,
+                            &conflict_values,
+                            &values,
+                            assignments,
+                            filter.as_ref(),
+                            &insert.returning,
+                        )? {
+                            returned.push(returned_row);
+                        }
+                    }
+                }
+                break;
+            }
+
+            match action {
+                ConflictAction::Ignore => break,
+                ConflictAction::Replace => {
+                    let fire = pager.recursive_triggers();
+                    if !replace_delete_without_rowid_row(
+                        pager,
+                        table_name,
+                        root,
+                        def,
+                        &indexes,
+                        &columns,
+                        &conflict_values,
+                        fire,
+                    )? {
+                        return Err(without_rowid_source_error(
+                            source, table_name, def, &indexes,
+                        ));
+                    }
+                    // Another constraint may now be free; re-check.
+                }
+                other => {
+                    let message =
+                        match without_rowid_source_error(source, table_name, def, &indexes) {
+                            Error::Constraint(message) => message,
+                            other => return Err(other),
+                        };
+                    return Err(Error::Conflict {
+                        action: other,
+                        message,
+                    });
+                }
+            }
+        }
+
+        if inserted {
+            eval::record_row_change();
+            check_child_foreign_keys(pager, table_name, def, &values, None)?;
+            if !insert.returning.is_empty() {
+                returned.push(eval_returning(
+                    pager,
+                    &insert.returning,
+                    table_name,
+                    &columns,
+                    &values,
+                    None,
+                    &collations,
+                    &affinities,
+                )?);
+            }
+            if after {
+                let new_image =
+                    RowImage::collated(columns.clone(), values, None, collations.clone());
+                trigger::fire(
+                    pager,
+                    table_name,
+                    TriggerTiming::After,
+                    &event,
+                    None,
+                    Some(&new_image),
+                )?;
+            }
         }
     }
-    finish(pager)
+    finish(pager)?;
+    Ok(QueryResult {
+        columns: returning_columns(&insert.returning, &columns),
+        rows: returned,
+    })
 }

@@ -23,8 +23,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     }
     let (root, def, table_name) = load_table_for_write(pager, &insert.table)?;
     if def.without_rowid {
-        execute_insert_without_rowid(pager, insert, root, &def, &table_name)?;
-        return Ok(empty_result());
+        return execute_insert_without_rowid(pager, insert, root, &def, &table_name);
     }
 
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);

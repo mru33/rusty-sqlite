@@ -221,11 +221,6 @@ pub(in crate::exec) fn alter_add_column(
     def: &TableDef,
     definition: &str,
 ) -> Result<()> {
-    if def.without_rowid {
-        return Err(Error::Unsupported(
-            "ALTER TABLE ADD COLUMN on WITHOUT ROWID",
-        ));
-    }
     let sql = entry
         .sql
         .as_deref()
@@ -318,7 +313,13 @@ pub(in crate::exec) fn alter_add_column(
         return Err(Error::Message("Cannot add a UNIQUE column".to_owned()));
     }
 
-    let has_rows = !table::scan(pager, entry.root_page)?.is_empty();
+    let has_rows = if def.without_rowid {
+        !load_without_rowid_rows(pager, entry.root_page, def)?
+            .1
+            .is_empty()
+    } else {
+        !table::scan(pager, entry.root_page)?.is_empty()
+    };
     if has_rows
         && matches!(
             new_column.generated,
@@ -368,10 +369,17 @@ pub(in crate::exec) fn alter_add_column(
             .clone()
             .unwrap_or(Value::Null)
             .apply_affinity(combined_affinities[index]);
-        for (rowid, fields) in table::scan(pager, entry.root_page)? {
-            let mut values = decode_row(def, &fields, Some(rowid))?;
-            values.push(new_value.clone());
-            check_constraints(&entry.name, &combined, &values, Some(rowid))?;
+        if def.without_rowid {
+            for mut values in load_without_rowid_rows(pager, entry.root_page, def)?.1 {
+                values.push(new_value.clone());
+                check_constraints(&entry.name, &combined, &values, None)?;
+            }
+        } else {
+            for (rowid, fields) in table::scan(pager, entry.root_page)? {
+                let mut values = decode_row(def, &fields, Some(rowid))?;
+                values.push(new_value.clone());
+                check_constraints(&entry.name, &combined, &values, Some(rowid))?;
+            }
         }
     }
 
@@ -569,11 +577,6 @@ pub(in crate::exec) fn alter_drop_column(
             "cannot drop column \"{column}\": no other columns exist"
         )));
     }
-    if def.without_rowid {
-        return Err(Error::Unsupported(
-            "ALTER TABLE DROP COLUMN on WITHOUT ROWID",
-        ));
-    }
     let sql = entry
         .sql
         .as_deref()
@@ -641,19 +644,39 @@ pub(in crate::exec) fn alter_drop_column(
         }
     }
 
-    let mut rows = table::scan(pager, entry.root_page)?;
     let rewritten_def = parser::parse_table_def(&new_sql).ok();
-    let mut rewritten_rows = Vec::with_capacity(rows.len());
-    for (rowid, fields) in rows.drain(..) {
-        let mut values = decode_row(def, &fields, Some(rowid))?;
-        if index < values.len() {
-            values.remove(index);
-        }
-        rewritten_rows.push((rowid, values));
-    }
-    free::free_children(pager, entry.root_page)?;
     let encoding = pager.header().text_encoding;
-    {
+    if def.without_rowid {
+        let mut rewritten_rows = Vec::new();
+        for mut values in load_without_rowid_rows(pager, entry.root_page, def)?.1 {
+            if index < values.len() {
+                values.remove(index);
+            }
+            rewritten_rows.push(values);
+        }
+        free::free_children(pager, entry.root_page)?;
+        let key_def = rewritten_def.as_ref().unwrap_or(def);
+        let key_info = without_rowid_key_info(key_def, encoding)?;
+        let mut writer = BtreeWriter::index_with_key_info(pager, entry.root_page, key_info);
+        writer.reset()?;
+        for values in rewritten_rows {
+            let payload = match &rewritten_def {
+                Some(new_def) => encode_stored(new_def, &values, encoding),
+                None => record::encode_with(&values, encoding),
+            };
+            writer.insert_entry(&payload)?;
+        }
+    } else {
+        let mut rows = table::scan(pager, entry.root_page)?;
+        let mut rewritten_rows = Vec::with_capacity(rows.len());
+        for (rowid, fields) in rows.drain(..) {
+            let mut values = decode_row(def, &fields, Some(rowid))?;
+            if index < values.len() {
+                values.remove(index);
+            }
+            rewritten_rows.push((rowid, values));
+        }
+        free::free_children(pager, entry.root_page)?;
         let mut writer = BtreeWriter::table(pager, entry.root_page);
         writer.reset()?;
         for (rowid, values) in rewritten_rows {

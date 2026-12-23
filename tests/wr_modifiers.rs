@@ -1,23 +1,6 @@
-//! DML modifiers on WITHOUT ROWID tables, differential against the reference
-//! SQLite CLI.
-//!
-//! A review found that the WITHOUT ROWID write paths silently ignore the
-//! conflict clauses (`OR IGNORE`, `OR REPLACE`, UPSERT), the UPSERT target
-//! validation and `RETURNING`. These tests pin the current behaviour so the
-//! gap is documented rather than lost: every case below asserts what the
-//! reference SQLite does *and* what this engine does today.
-//!
-//! Current behaviour summary (all are known gaps):
-//!
-//! | case                                  | reference SQLite      | this engine today            |
-//! |---------------------------------------|-----------------------|------------------------------|
-//! | INSERT OR IGNORE (duplicate PK)       | ignores the row       | UNIQUE constraint error      |
-//! | INSERT OR REPLACE (duplicate PK)      | replaces the row      | UNIQUE constraint error      |
-//! | INSERT ... ON CONFLICT DO UPDATE      | updates the row       | UNIQUE constraint error      |
-//! | INSERT ... ON CONFLICT(nope)          | no such column: nope  | target ignored, insert runs  |
-//! | INSERT/UPDATE/DELETE ... RETURNING    | returns affected rows | returns no rows              |
-//! | UPDATE OR IGNORE (UNIQUE conflict)    | ignores the update    | UNIQUE constraint error      |
-//! | UPDATE OR REPLACE (UNIQUE conflict)   | replaces the other row| UNIQUE constraint error      |
+//! DML modifiers on WITHOUT ROWID tables: conflict clauses (`OR IGNORE`,
+//! `OR REPLACE`), UPSERT, target validation and `RETURNING`, checked against
+//! the reference SQLite CLI where it is available.
 
 use std::{
     fs,
@@ -114,8 +97,7 @@ fn open_ours(dir: &Path) -> Pager {
     Pager::open_or_create(dir.join("ours.db")).expect("failed to open the database")
 }
 
-// INSERT OR IGNORE on a duplicate primary key: SQLite drops the row, this
-// engine raises the UNIQUE error because the conflict clause is ignored.
+// INSERT OR IGNORE on a duplicate primary key drops the row.
 #[test]
 fn insert_or_ignore_duplicate_pk() {
     let dir = temp_dir("or-ignore");
@@ -135,18 +117,12 @@ fn insert_or_ignore_duplicate_pk() {
     let mut pager = open_ours(&dir);
     executor::execute(&mut pager, SCHEMA).unwrap();
     executor::execute(&mut pager, "INSERT INTO w VALUES(1,'x')").unwrap();
-    // KNOWN GAP: the WITHOUT ROWID insert path never consults `OR IGNORE`.
-    let err = executor::execute(&mut pager, "INSERT OR IGNORE INTO w VALUES(1,'y')").unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "constraint failed: UNIQUE constraint failed: w.a"
-    );
+    executor::execute(&mut pager, "INSERT OR IGNORE INTO w VALUES(1,'y')").unwrap();
     assert_eq!(select(&mut pager, "SELECT * FROM w"), "1|x");
     let _ = fs::remove_dir_all(dir);
 }
 
-// INSERT OR REPLACE on a duplicate primary key: SQLite replaces the row, this
-// engine raises the UNIQUE error because the conflict clause is ignored.
+// INSERT OR REPLACE on a duplicate primary key replaces the row.
 #[test]
 fn insert_or_replace_duplicate_pk() {
     let dir = temp_dir("or-replace");
@@ -166,18 +142,12 @@ fn insert_or_replace_duplicate_pk() {
     let mut pager = open_ours(&dir);
     executor::execute(&mut pager, SCHEMA).unwrap();
     executor::execute(&mut pager, "INSERT INTO w VALUES(1,'x')").unwrap();
-    // KNOWN GAP: the WITHOUT ROWID insert path never consults `OR REPLACE`.
-    let err = executor::execute(&mut pager, "INSERT OR REPLACE INTO w VALUES(1,'y')").unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "constraint failed: UNIQUE constraint failed: w.a"
-    );
-    assert_eq!(select(&mut pager, "SELECT * FROM w"), "1|x");
+    executor::execute(&mut pager, "INSERT OR REPLACE INTO w VALUES(1,'y')").unwrap();
+    assert_eq!(select(&mut pager, "SELECT * FROM w"), "1|y");
     let _ = fs::remove_dir_all(dir);
 }
 
-// INSERT ... ON CONFLICT(a) DO UPDATE: SQLite updates the conflicting row,
-// this engine raises the UNIQUE error because the UPSERT clause is ignored.
+// INSERT ... ON CONFLICT(a) DO UPDATE updates the conflicting row.
 #[test]
 fn insert_on_conflict_do_update() {
     let dir = temp_dir("upsert-update");
@@ -197,22 +167,16 @@ fn insert_on_conflict_do_update() {
     let mut pager = open_ours(&dir);
     executor::execute(&mut pager, SCHEMA).unwrap();
     executor::execute(&mut pager, "INSERT INTO w VALUES(1,'x')").unwrap();
-    // KNOWN GAP: the WITHOUT ROWID insert path never consults `upserts`.
-    let err = executor::execute(
+    executor::execute(
         &mut pager,
         "INSERT INTO w VALUES(1,'y') ON CONFLICT(a) DO UPDATE SET v=excluded.v",
     )
-    .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "constraint failed: UNIQUE constraint failed: w.a"
-    );
-    assert_eq!(select(&mut pager, "SELECT * FROM w"), "1|x");
+    .unwrap();
+    assert_eq!(select(&mut pager, "SELECT * FROM w"), "1|y");
     let _ = fs::remove_dir_all(dir);
 }
 
-// INSERT ... ON CONFLICT(nope): SQLite rejects the unknown target column,
-// this engine ignores the target entirely and performs a plain insert.
+// INSERT ... ON CONFLICT(nope): the target column does not exist.
 #[test]
 fn insert_on_conflict_unknown_target() {
     let dir = temp_dir("upsert-bad-target");
@@ -231,19 +195,17 @@ fn insert_on_conflict_unknown_target() {
     let mut pager = open_ours(&dir);
     executor::execute(&mut pager, SCHEMA).unwrap();
     executor::execute(&mut pager, "INSERT INTO w VALUES(1,'x')").unwrap();
-    // KNOWN GAP: the UPSERT target is never validated on WITHOUT ROWID, so
-    // the statement succeeds where SQLite reports "no such column: nope".
-    executor::execute(
+    let err = executor::execute(
         &mut pager,
         "INSERT INTO w VALUES(2,'y') ON CONFLICT(nope) DO NOTHING",
     )
-    .unwrap();
-    assert_eq!(select(&mut pager, "SELECT * FROM w"), "1|x\n2|y");
+    .unwrap_err();
+    assert_eq!(err.to_string(), "no such column: nope");
+    assert_eq!(select(&mut pager, "SELECT * FROM w"), "1|x");
     let _ = fs::remove_dir_all(dir);
 }
 
-// INSERT ... RETURNING: SQLite returns the inserted row, this engine returns
-// an empty result set (the WITHOUT ROWID insert path has no RETURNING).
+// INSERT ... RETURNING returns the inserted row.
 #[test]
 fn insert_returning() {
     let dir = temp_dir("insert-returning");
@@ -258,19 +220,13 @@ fn insert_returning() {
 
     let mut pager = open_ours(&dir);
     executor::execute(&mut pager, SCHEMA).unwrap();
-    // KNOWN GAP: RETURNING is dropped for WITHOUT ROWID inserts.
     let result =
         executor::execute(&mut pager, "INSERT INTO w VALUES(1,'x') RETURNING a, v").unwrap();
-    assert!(
-        result.rows.is_empty(),
-        "expected no rows, got {:?}",
-        result.rows
-    );
+    assert_eq!(render(&result.rows), "1|x");
     let _ = fs::remove_dir_all(dir);
 }
 
-// UPDATE ... RETURNING: SQLite returns the updated row, this engine returns
-// an empty result set (the WITHOUT ROWID update path has no RETURNING).
+// UPDATE ... RETURNING returns the updated row.
 #[test]
 fn update_returning() {
     let dir = temp_dir("update-returning");
@@ -289,20 +245,14 @@ fn update_returning() {
     let mut pager = open_ours(&dir);
     executor::execute(&mut pager, SCHEMA).unwrap();
     executor::execute(&mut pager, "INSERT INTO w VALUES(1,'x')").unwrap();
-    // KNOWN GAP: RETURNING is dropped for WITHOUT ROWID updates.
     let result =
         executor::execute(&mut pager, "UPDATE w SET v='z' WHERE a=1 RETURNING a, v").unwrap();
-    assert!(
-        result.rows.is_empty(),
-        "expected no rows, got {:?}",
-        result.rows
-    );
+    assert_eq!(render(&result.rows), "1|z");
     assert_eq!(select(&mut pager, "SELECT * FROM w"), "1|z");
     let _ = fs::remove_dir_all(dir);
 }
 
-// DELETE ... RETURNING: SQLite returns the deleted row, this engine returns
-// an empty result set (the WITHOUT ROWID delete path has no RETURNING).
+// DELETE ... RETURNING returns the deleted row.
 #[test]
 fn delete_returning() {
     let dir = temp_dir("delete-returning");
@@ -321,19 +271,13 @@ fn delete_returning() {
     let mut pager = open_ours(&dir);
     executor::execute(&mut pager, SCHEMA).unwrap();
     executor::execute(&mut pager, "INSERT INTO w VALUES(1,'x')").unwrap();
-    // KNOWN GAP: RETURNING is dropped for WITHOUT ROWID deletes.
     let result = executor::execute(&mut pager, "DELETE FROM w WHERE a=1 RETURNING a, v").unwrap();
-    assert!(
-        result.rows.is_empty(),
-        "expected no rows, got {:?}",
-        result.rows
-    );
+    assert_eq!(render(&result.rows), "1|x");
     assert_eq!(select(&mut pager, "SELECT * FROM w"), "");
     let _ = fs::remove_dir_all(dir);
 }
 
-// UPDATE OR IGNORE hitting a UNIQUE conflict: SQLite skips the row, this
-// engine raises the UNIQUE error because the conflict clause is ignored.
+// UPDATE OR IGNORE hitting a UNIQUE conflict skips the row.
 #[test]
 fn update_or_ignore_unique_conflict() {
     let dir = temp_dir("update-or-ignore");
@@ -353,18 +297,12 @@ fn update_or_ignore_unique_conflict() {
     let mut pager = open_ours(&dir);
     executor::execute(&mut pager, SCHEMA).unwrap();
     executor::execute(&mut pager, "INSERT INTO w VALUES(1,'x'),(2,'y')").unwrap();
-    // KNOWN GAP: the WITHOUT ROWID update path never consults `OR IGNORE`.
-    let err = executor::execute(&mut pager, "UPDATE OR IGNORE w SET v='y' WHERE a=1").unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "constraint failed: UNIQUE constraint failed: w.v"
-    );
+    executor::execute(&mut pager, "UPDATE OR IGNORE w SET v='y' WHERE a=1").unwrap();
     assert_eq!(select(&mut pager, "SELECT * FROM w"), "1|x\n2|y");
     let _ = fs::remove_dir_all(dir);
 }
 
-// UPDATE OR REPLACE hitting a UNIQUE conflict: SQLite deletes the conflicting
-// row and updates this one, this engine raises the UNIQUE error.
+// UPDATE OR REPLACE hitting a UNIQUE conflict deletes the other row.
 #[test]
 fn update_or_replace_unique_conflict() {
     let dir = temp_dir("update-or-replace");
@@ -384,12 +322,7 @@ fn update_or_replace_unique_conflict() {
     let mut pager = open_ours(&dir);
     executor::execute(&mut pager, SCHEMA).unwrap();
     executor::execute(&mut pager, "INSERT INTO w VALUES(1,'x'),(2,'y')").unwrap();
-    // KNOWN GAP: the WITHOUT ROWID update path never consults `OR REPLACE`.
-    let err = executor::execute(&mut pager, "UPDATE OR REPLACE w SET v='y' WHERE a=1").unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "constraint failed: UNIQUE constraint failed: w.v"
-    );
-    assert_eq!(select(&mut pager, "SELECT * FROM w"), "1|x\n2|y");
+    executor::execute(&mut pager, "UPDATE OR REPLACE w SET v='y' WHERE a=1").unwrap();
+    assert_eq!(select(&mut pager, "SELECT * FROM w"), "1|y");
     let _ = fs::remove_dir_all(dir);
 }

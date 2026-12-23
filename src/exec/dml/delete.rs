@@ -15,8 +15,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
     }
     let (root, def, _) = load_table_for_write(pager, &delete.table)?;
     if def.without_rowid {
-        execute_delete_without_rowid(pager, delete, root, &def)?;
-        return Ok(empty_result());
+        return execute_delete_without_rowid(pager, delete, root, &def);
     }
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
     let filter = delete.filter.as_ref();
@@ -131,7 +130,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
     delete: &Delete,
     root: u32,
     def: &TableDef,
-) -> Result<()> {
+) -> Result<QueryResult> {
     let _changes = eval::DmlGuard::enter();
     let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
     let filter = delete.filter.as_ref();
@@ -169,6 +168,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
     let event = TriggerEvent::Delete;
     let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
+    let mut returned = Vec::new();
     for snapshot in doomed {
         // A trigger on an earlier row may have deleted this one or changed
         // its key; re-read it from the live tree.
@@ -199,6 +199,18 @@ pub(in crate::exec) fn execute_delete_without_rowid(
         delete_without_rowid_row(pager, root, def, &indexes, &current)?;
         eval::record_row_change();
         parent_foreign_key_actions(pager, &delete.table, def, &current, None)?;
+        if !delete.returning.is_empty() {
+            returned.push(eval_returning(
+                pager,
+                &delete.returning,
+                &delete.table,
+                &columns,
+                &values,
+                None,
+                &collations,
+                &affinities,
+            )?);
+        }
         if after {
             trigger::fire(
                 pager,
@@ -210,7 +222,11 @@ pub(in crate::exec) fn execute_delete_without_rowid(
             )?;
         }
     }
-    finish(pager)
+    finish(pager)?;
+    Ok(QueryResult {
+        columns: returning_columns(&delete.returning, &columns),
+        rows: returned,
+    })
 }
 
 pub(in crate::exec) fn execute_delete_view(

@@ -17,8 +17,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
     }
     let (root, def, _) = load_table_for_write(pager, &update.table)?;
     if def.without_rowid {
-        execute_update_without_rowid(pager, update, root, &def)?;
-        return Ok(empty_result());
+        return execute_update_without_rowid(pager, update, root, &def);
     }
     let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
@@ -404,7 +403,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
     update: &Update,
     root: u32,
     def: &TableDef,
-) -> Result<()> {
+) -> Result<QueryResult> {
     let _changes = eval::DmlGuard::enter();
     let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
     let filter = update.filter.as_ref();
@@ -419,9 +418,10 @@ pub(in crate::exec) fn execute_update_without_rowid(
     let event = TriggerEvent::Update(&assigned);
     let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &update.table, TriggerTiming::After, &event)?;
+    let action = update.conflict.unwrap_or(ConflictAction::Abort);
+    let mut returned = Vec::new();
 
     let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
-    let pk_columns = without_rowid_pk_columns(def);
 
     // WHERE is evaluated once against the snapshot; the primary keys it
     // selects are then processed against the live tree one at a time.
@@ -530,44 +530,90 @@ pub(in crate::exec) fn execute_update_without_rowid(
             }
         }
         compute_generated(def, &mut new_values, None, false)?;
-        check_constraints(&update.table, def, &new_values, None)?;
 
-        let old_key: Vec<Value> = pk_columns
-            .iter()
-            .map(|&column| after_before[column].clone())
-            .collect();
-        let new_key: Vec<Value> = pk_columns
-            .iter()
-            .map(|&column| new_values[column].clone())
-            .collect();
-        if key_info.compare_prefix(&old_key, &new_key) != Ordering::Equal {
-            check_without_rowid_pk(pager, root, def, &new_values, &update.table)?;
+        // NOT NULL, CHECK and the primary key's implicit NOT NULL follow the
+        // statement's conflict action.
+        let checked = check_constraints(&update.table, def, &new_values, None)
+            .and_then(|()| check_without_rowid_pk_not_null(def, &new_values, &update.table));
+        if let Err(err) = checked {
+            match action {
+                ConflictAction::Ignore => continue,
+                ConflictAction::Replace => return Err(err),
+                other => return Err(as_conflict(err, other)),
+            }
         }
-        for index in indexes.iter().rev().filter(|index| index.unique) {
-            let Some(key) = index_key(&new_values, &index.column_indices) else {
-                continue;
+
+        let mut skipped = false;
+        loop {
+            let mut hit = None;
+            for source in without_rowid_conflict_sources(&indexes) {
+                if let Some(conflict) = without_rowid_source_conflict(
+                    pager,
+                    root,
+                    def,
+                    &indexes,
+                    source,
+                    &new_values,
+                    Some(&after_before),
+                    &key_info,
+                )? {
+                    hit = Some((source, conflict));
+                    break;
+                }
+            }
+            let Some((source, conflict_values)) = hit else {
+                break;
             };
-            if !index_key_exists(pager, index, &key)? {
-                continue;
-            }
-            // The old row is still indexed; it is not a conflict.
-            let previous: Vec<Value> = index
-                .column_indices
-                .iter()
-                .map(|&column| after_before[column].clone())
-                .collect();
-            if index.key_info.compare_prefix(&key, &previous) != Ordering::Equal {
-                let columns: Vec<String> = index
-                    .column_indices
-                    .iter()
-                    .map(|&column| def.columns[column].name.clone())
-                    .collect();
-                return Err(unique_constraint_error(&update.table, &columns));
+            match action {
+                ConflictAction::Ignore => {
+                    skipped = true;
+                    break;
+                }
+                ConflictAction::Replace => {
+                    let fire = pager.recursive_triggers();
+                    if !replace_delete_without_rowid_row(
+                        pager,
+                        &update.table,
+                        root,
+                        def,
+                        &indexes,
+                        &columns,
+                        &conflict_values,
+                        fire,
+                    )? {
+                        return Err(without_rowid_source_error(
+                            source,
+                            &update.table,
+                            def,
+                            &indexes,
+                        ));
+                    }
+                }
+                other => {
+                    let message =
+                        match without_rowid_source_error(source, &update.table, def, &indexes) {
+                            Error::Constraint(message) => message,
+                            other => return Err(other),
+                        };
+                    return Err(Error::Conflict {
+                        action: other,
+                        message,
+                    });
+                }
             }
         }
+        if skipped {
+            continue;
+        }
 
-        delete_without_rowid_row(pager, root, def, &indexes, &after_before)?;
-        insert_without_rowid_row(pager, root, def, &indexes, &new_values)?;
+        // A no-op UPDATE keeps the stored row and its index entries.
+        let unchanged = without_rowid_same_pk(def, &key_info, &after_before, &new_values)
+            && without_rowid_payload(def, &after_before, pager.header().text_encoding)
+                == without_rowid_payload(def, &new_values, pager.header().text_encoding);
+        if !unchanged {
+            delete_without_rowid_row(pager, root, def, &indexes, &after_before)?;
+            insert_without_rowid_row(pager, root, def, &indexes, &new_values)?;
+        }
         eval::record_row_change();
         check_child_foreign_keys(
             pager,
@@ -578,6 +624,18 @@ pub(in crate::exec) fn execute_update_without_rowid(
         )?;
         parent_foreign_key_actions(pager, &update.table, def, &after_before, Some(&new_values))?;
 
+        if !update.returning.is_empty() {
+            returned.push(eval_returning(
+                pager,
+                &update.returning,
+                &update.table,
+                &columns,
+                &new_values,
+                None,
+                &collations,
+                &affinities,
+            )?);
+        }
         if after {
             let new_image =
                 RowImage::collated(columns.clone(), new_values, None, collations.clone());
@@ -591,7 +649,11 @@ pub(in crate::exec) fn execute_update_without_rowid(
             )?;
         }
     }
-    finish(pager)
+    finish(pager)?;
+    Ok(QueryResult {
+        columns: returning_columns(&update.returning, &columns),
+        rows: returned,
+    })
 }
 
 pub(in crate::exec) fn execute_update_view(
