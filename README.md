@@ -35,8 +35,10 @@ specification: a feature is accepted only when a differential test passes.
 - **Parameters and pragmas:** `?`, `?NNN`, `:name`, `@name`, `$name` via the
   library API; pragmas for introspection, header settings, integrity checks and `foreign_keys`.
 - **Storage and CLI:** rollback journal with hot-journal recovery, write-ahead
-  log, freelist reuse, new database files; a REPL with dot-commands, output
-  modes and multi-statement SQL arguments.
+  log, freelist reuse, new database files and in-memory databases
+  (`Pager::open_memory`); read-only `ATTACH`/`DETACH` with schema-qualified
+  names; a REPL with dot-commands, output modes and multi-statement SQL
+  arguments.
 
 Collation handling and index use are partial; [COMPAT.md](COMPAT.md) has the exact matrix and known gaps.
 
@@ -51,6 +53,9 @@ cargo test
 
 Differential and oracle-backed tests use `no rust/sqlite3` and skip cleanly when it is absent.
 
+There is no CI workflow by project rule; the same checks run locally with
+`cargo test` or through the compose wrappers below.
+
 ## Usage
 
 ```sh
@@ -60,9 +65,11 @@ rusty-sqlite app.db ".schema" ".dump"     # dot-commands share one session
 ```
 
 The REPL accepts SQL and `.tables`, `.schema [name]`, `.indexes [pattern]`,
-`.mode list|csv|column|tabs|quote`, `.headers on|off`, `.read FILE`,
-`.dump [table]`, `.help`, `.quit`. The database file is created when missing;
-`:memory:` is not supported yet.
+`.mode MODE`, `.headers on|off`, `.explain on|off|auto`, `.read FILE`,
+`.dump [table]`, `.help`, `.quit`. Output modes are `list`, `csv`, `column`,
+`tabs`, `quote`, `ascii`, `box`, `html`, `insert`, `json`, `line`, `markdown`,
+`table` and `tcl`. The database file is created when missing. `:memory:` is
+supported by the library (`Pager::open_memory`); the CLI still rejects it.
 
 ## Library
 
@@ -82,6 +89,10 @@ for row in &result.rows {
 
 Each statement outside an explicit transaction commits on success; `execute_with_params` binds a `Params` value and `execute_all` runs a script.
 
+`Pager::open_memory()` opens a private in-memory database with no file,
+journal or WAL; `Pager::open_memory_with(page_size, reserved_space)` chooses
+the page size and reserved space. The CLI does not expose it yet.
+
 ## Docker compose experiments
 
 `docker-compose.yml` defines a reproducible dev image (`docker/Dockerfile`) with the toolchain and the SQLite oracle. Two wrappers run inside it:
@@ -97,14 +108,19 @@ Both match the container user to the host (`HOST_UID`/`HOST_GID`) so bind-mounte
 ## Repository map
 
 ```
-src/storage/   pager (journal, WAL, savepoints, freelist), b-tree read/write,
-               records, varints, key info, schema, table scans
+src/storage/   pager/ (cache, journal, WAL index, locks, attach, vacuum,
+               in-memory, ptrmap), vfs/, b-tree read/write, records, varints,
+               key info, schema, table scans
 src/sql/       lexer, parser, AST
-src/exec/      executor, expression eval, pragmas, triggers, parameters,
-               VACUUM, ALTER, sequences, datetime, batch/vector operators
+src/exec/      executor core and dispatch; query/, dml/ and ddl/ modules;
+               eval/ functions, pragmas, triggers, parameters, VACUUM, ALTER,
+               sequences, datetime, batch/vector operators
 src/main.rs    CLI: REPL, dot-commands, output modes
+crates/rusty-sqlite-ffi/  SQLite-compatible C ABI (the only crate allowed
+               unsafe), with the C header in include/
 tests/         integration, differential, fuzz and sqllogictest suites
                (tests/slt/*.test); fixtures/ holds sample databases
+examples/      small library examples (query, params, transactions)
 scripts/       setup, oracle fetch, fixtures, bench, demos, compose wrappers
 docker/        Dockerfile for the compose image
 no rust/       reference SQLite (oracle): sqlite3, sqldiff, sqlite3_rsync

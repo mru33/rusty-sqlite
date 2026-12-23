@@ -7,7 +7,19 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 ## Completed recently
 
 - Recursive CTEs (`tests/recursive.rs`).
-- Read-only `ATTACH`/`DETACH`, schema-qualified names and `PRAGMA database_list`.
+- Read-only `ATTACH`/`DETACH`, schema-qualified names and `PRAGMA database_list`
+  (`tests/attach.rs`).
+- In-memory databases in the library: `Pager::open_memory` /
+  `open_memory_with`, with transactions and savepoints (`tests/memory_db.rs`);
+  the CLI still rejects `:memory:`.
+- C ABI crate `crates/rusty-sqlite-ffi`: connections, exec, prepare/step,
+  bind/column access and the registration/value surface (S1-CAP-1 and
+  S2-CAP-1); backup, blob I/O, VFS access and dispatch of registered
+  functions remain.
+- Module splits with no behaviour change: `exec/{query,dml,ddl}` plus
+  `dispatch.rs`, `eval/functions/`, and `storage/pager/*` plus `storage/vfs/`.
+- Full CLI output-mode set matched against the reference shell
+  (`tests/cli.rs`).
 - `STRICT` enforcement: type validation, storage classes, implicit PK NOT NULL (`tests/strict.rs`).
 - Generated columns: virtual/stored, topological evaluation, restrictions (`tests/generated_columns.rs`).
 - Foreign keys: parse, store, enforce when enabled, actions, deferred checks (`tests/foreign_keys.rs`).
@@ -17,16 +29,24 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - `AUTOINCREMENT` + `sqlite_sequence` (`tests/autoincrement.rs`, `tests/autoincrement_edges.rs`).
 - `WITHOUT ROWID` read/write, DESC/non-BINARY PKs readable (`tests/without_rowid.rs`, `tests/keyinfo.rs`).
 - Savepoints, hot-journal recovery, WAL read/append/checkpoint (single process).
+- Edge-case suites for aggregates, date/time, foreign keys, VACUUM/DDL errors,
+  triggers, ALTER, AUTOINCREMENT, WAL recovery, index probes, CLI scripts,
+  pragmas, refusals and limits (`tests/*_edges.rs`, `tests/index_probe.rs`,
+  `tests/refusals.rs`, `tests/limit_errors.rs`).
 - Schema caching, first vectorized operators, binary-search seeks, rowid range pushdown, join probe + pushdown, hashed grouping, top-N partition.
 
 ## Priority queue
 
-1. Writable `ATTACH` and multi-database transactions (super-journal).
+1. Writable `ATTACH`/`DETACH` (read-only attach works today) and
+   multi-database transactions (super-journal).
 2. `TEMP` tables, views and triggers (a TEMP database; `CREATE TEMP TABLE` currently misroutes to the view parser).
 3. Partial and expression indexes (rejected at parse time today).
 4. `FTS` / `JSON` extensions.
 5. Multi-process byte-range locking, UTF-16 / non-UTF8 databases, auto-vacuum pointer maps.
-6. A C API surface compatible with `libsqlite3` (long-term).
+6. Finish the C API surface compatible with `libsqlite3` (long-term;
+   `crates/rusty-sqlite-ffi` covers the core open/exec/prepare/bind/column
+   surface today, but backup, blob I/O, VFS access and dispatch of registered
+   functions/collations remain).
 
 ## Known correctness gaps
 
@@ -65,8 +85,8 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - Error precedence PK vs UNIQUE differs.
 - REAL affinity not restored in the write loader.
 - No-op statements still rebuild everything.
-- CREATE rejects DESC / non-BINARY PKs (writes refused cleanly).
-- DML modifiers (conflict clauses, UPSERT, RETURNING) silently dropped.
+- DML modifiers (conflict clauses, UPSERT, RETURNING) are silently dropped;
+  `tests/wr_modifiers.rs` pins the current behaviour.
 
 ### AUTOINCREMENT
 - CREATE INDEX on `sqlite_sequence` allowed while internal writes bypass it.
@@ -120,7 +140,8 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - `i64::MIN` literal parses as unary minus on a REAL: prints a float, `abs()` does not raise overflow, `% -1` is REAL.
 
 ### Storage
-- B-tree split fails when a leaf must become more than two pages (`split_page` halves; `merge_leaf_pair` rebalances one pair) — repro `tests/btree_model.rs` seed 0x9e3779b97f4a7c15 step 113.
+- Sibling redistribution is not implemented, so random-order inserts use more
+  pages than SQLite (218 vs 147 at 20k rows; see PERFORMANCE.md).
 - No expression/subquery depth limit: deeply nested input overflows the stack (SQLite errors at depth 1000).
 
 ### Misc / CLI
@@ -130,34 +151,27 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - `PRAGMA schema_version=N` applies (no-op in SQLite 3.55); `journal_mode=off` always accepted; `defer_foreign_keys` outside a transaction resets immediately.
 - `.dump` differences: `unistr()` missing, ordering, `sqlite_stat`, options, IF NOT EXISTS deviation.
 - `table_list` misses temp objects/virtual tables; `index_list` partial/expression `unique`; `table_info` view column type text.
-- Oracle path hardcoded as `no rust/sqlite3`; make it env-configurable and fail in CI.
+- Oracle path hardcoded as `no rust/sqlite3`; make it env-configurable and fail loudly when it is missing.
 
 ## Coverage / test gaps
 
 High risk first:
-- Guard writes to auto-vacuum databases (pointer maps never maintained -> silent corruption; only VACUUM refuses today).
-- WITHOUT ROWID DML modifiers: conflict clauses, UPSERT and RETURNING.
-- Hot-journal recovery end to end (uncommitted copy + journal -> rollback; read-only open refuses).
-- Savepoints: nesting, DDL, WAL, triggers, RAISE(ROLLBACK), failed statement inside a savepoint.
-- WAL corners: torn frame tail, `PRAGMA wal_checkpoint` via SQL, savepoint rollback, journal-mode transitions, `-shm` refusal.
-- WITHOUT ROWID writes with DESC/collated PK, secondary indexes and PK-changing UPDATE.
-- AUTOINCREMENT corners: seq at `i64::MAX`, savepoint rollback, REPLACE/upsert interplay, ALTER RENAME of the sequence row (partly in `autoincrement_edges.rs`).
-- ALTER TABLE: trigger rewrite on RENAME COLUMN, `sqlite_sequence` rename, ALTER inside a transaction, wr ADD/DROP rejection.
-- Upsert: multi-row self-conflict, composite UNIQUE target, DO UPDATE onto another key, AUTOINCREMENT + DO NOTHING.
-- Triggers: INSERT trigger on WITHOUT ROWID, OLD/NEW misuse in INSTEAD OF, recursion limit, multi-column UPDATE OF.
+- WITHOUT ROWID DML modifiers: conflict clauses, UPSERT target validation and
+  RETURNING are pinned as known gaps in `tests/wr_modifiers.rs`.
+- WITHOUT ROWID writes with DESC/collated PK, secondary indexes and
+  PK-changing UPDATE.
+- `PRAGMA wal_checkpoint` via SQL and the remaining WAL/`-shm` corners.
+- Trigger recursion limit (`triggers nested too deep`).
 - `.dump` replay and the untested dot-commands.
-- PRAGMA setters and introspection (schema_version, synchronous, cache_size, database_list, table_list, compile_options).
-- integrity_check failure path (every existing test asserts "ok").
-- Window EXCLUDE combinations with PARTITION BY and ranking functions.
-- Index probe natural row order, IS NULL probes, composite prefixes.
-- Explicit UNIQUE INDEX refusal; numeric boundaries (`abs(i64::MIN)`, `MIN / -1`); BLOB end-to-end.
-- COMPAT.md is stale in several places (joins, correlated subqueries, upsert, parameters marked planned; some claims contradicted) — refresh it.
+- PRAGMA setters and introspection (schema_version, synchronous, cache_size,
+  database_list, table_list, compile_options).
+- RETURNING atomicity; numeric boundaries (`abs(i64::MIN)`, `MIN / -1`);
+  BLOB end-to-end.
 
 Lower priority:
-- Guard tests for the documented COLLATE gaps (GROUP BY / DISTINCT / compound).
-- LIMIT/OFFSET and compound-select error cases; RETURNING atomicity.
-- Partial/expression index clean error; TEMP object rejection.
-- Fetch the official sqllogictest corpus in CI (`SLT_CORPUS=1`) as a broad regression net.
+- Compound-select ORDER BY tie-breaking (documented gap).
+- Fetch the official sqllogictest corpus in the local gate (`SLT_CORPUS=1`)
+  as a broad regression net.
 
 ## Performance plan
 

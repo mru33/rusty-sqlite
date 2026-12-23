@@ -2,7 +2,8 @@
 
 Tracks behaviour compatibility with the reference SQLite in `no rust/`.
 A feature is only marked done when it is covered by a differential or
-sqllogictest test.
+sqllogictest test. The matrix was refreshed against the current source and
+checked-in tests, not a fresh test run.
 
 ## Query language
 
@@ -34,7 +35,8 @@ sqllogictest test.
 | Derived tables | done: `FROM (SELECT ...)` | tests/sql_differential.rs |
 | `LIKE ... ESCAPE` | done | tests/sql_differential.rs |
 | Multi-statement input | done | tests/cli.rs |
-| `PRAGMA` | done: introspection, header settings, integrity checks, `foreign_keys` | tests/sql_differential.rs |
+| `PRAGMA` | done: introspection (including `database_list`), header settings, integrity checks, `foreign_keys` | tests/sql_differential.rs |
+| `ATTACH`/`DETACH` | partial: read-only attach, attached schemas queryable by name and listed by `PRAGMA database_list`; writes to them refused | tests/attach.rs, tests/refusals.rs |
 | Foreign keys | done: parse, store, enforce when enabled, actions, deferred checks, `foreign_key_check`/`foreign_key_list` | tests/foreign_keys.rs |
 | `GENERATED` columns | done: virtual and stored, topological evaluation, restrictions, `table_xinfo` | tests/generated_columns.rs |
 | `STRICT` tables | done: type validation and storage-class enforcement, implicit PK NOT NULL | tests/strict.rs |
@@ -56,6 +58,13 @@ sqllogictest test.
 | Write-ahead log | done: read, append, checkpoint (single process); `-shm` coordination refused |
 | Freelist reuse | done |
 | Create new database files | done |
+
+## Connections and in-memory
+
+| Feature | Status | Covered by |
+| --- | --- | --- |
+| In-memory database (`Pager::open_memory`) | done in the library: read/write SQL, transactions and savepoints with no file behind the pager; `VACUUM` refused; the CLI still rejects `:memory:` | tests/memory_db.rs |
+| Fixture-backed databases | done while `fixtures/` is present: differential reads and writes against the oracle, plus an oracle `integrity_check` after read-only tests; each test skips when its fixture is missing | tests/fixture_db.rs, tests/reference_db.rs |
 
 ## Known gaps
 
@@ -98,6 +107,6 @@ sqllogictest test.
 | Feature | Status |
 | --- | --- |
 | Execute SQL argument | done: multiple statements |
-| REPL, dot-commands | done: `.tables`, `.schema`, `.indexes`, `.headers`, `.mode`, `.read`, `.dump`, `.help`, `.quit` |
-| Output modes | done: list, tabs, csv, column, quote |
+| REPL, dot-commands | done: `.tables`, `.schema`, `.indexes`, `.headers`, `.mode`, `.explain`, `.read`, `.dump`, `.help`, `.quit` (tests/cli.rs) |
+| Output modes | done: list, tabs, csv, column, quote, ascii, box, html, insert, json, line, markdown, table, tcl (tests/cli.rs) |
 | Multi-line input | partial: statement boundaries are tested; `CREATE TRIGGER ... BEGIN ... END` buffering is in `sql_complete` with no dedicated test |

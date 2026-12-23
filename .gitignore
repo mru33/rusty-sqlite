@@ -1,11 +1,16 @@
 # Build artifacts
 /target/
+crates/*/target/
+crates/*/Cargo.lock
 
 # Scratch / working notes
 /tmp/
 
 # Downloaded reference SQLite (see scripts/fetch-sqlite.sh)
 /no rust/
+
+# Downloaded sqllogictest corpus (see scripts/fetch-slt.sh)
+/tests/slt/corpus/
 
 # Generated databases and fixtures
 /fixtures/
