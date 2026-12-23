@@ -121,6 +121,17 @@ pub(in crate::exec) fn resolve_upsert_target(
         .iter()
         .map(|column| column.to_ascii_lowercase())
         .collect();
+    // SQLite resolves the target columns as names first.
+    for column in &target.columns {
+        let known = def
+            .columns
+            .iter()
+            .any(|candidate| candidate.name.eq_ignore_ascii_case(column))
+            || eval::is_rowid_name(column);
+        if !known {
+            return Err(Error::NoSuchColumn(column.clone()));
+        }
+    }
     wanted.sort();
     if wanted.len() == 1 {
         // A declared column keeps its name; only an otherwise unknown

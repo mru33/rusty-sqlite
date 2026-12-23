@@ -573,3 +573,15 @@ fn duplicate_insert_columns() {
          SELECT * FROM u;",
     );
 }
+
+// D16: an unknown conflict-target column is a name error, not the generic
+// "does not match" error.
+#[test]
+fn upsert_target_unknown_column() {
+    assert_error(
+        "upsert_target_unknown_column",
+        "CREATE TABLE t(a UNIQUE, b);\
+         INSERT INTO t VALUES(1, 2) ON CONFLICT(nope) DO NOTHING;",
+        "no such column: nope",
+    );
+}
