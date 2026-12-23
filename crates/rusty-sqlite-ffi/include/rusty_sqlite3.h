@@ -376,6 +376,174 @@ const char *sqlite3_sourceid(void);
 int sqlite3_compileoption_used(const char *name);
 const char *sqlite3_compileoption_get(int n);
 
+/* ------------------------------------------------------------------ */
+/* S5-CAP-1 additions                                                  */
+/*                                                                     */
+/* The printf-style entry points are variadic in SQLite. This library   */
+/* exports fixed-arity shims that read eight machine-word arguments,    */
+/* so integer, pointer and string conversions work while doubles and    */
+/* va_list forms do not. Declare them variadic for source compatibility */
+/* with ordinary integer/string call sites.                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct sqlite3_str sqlite3_str;
+typedef const char *sqlite3_filename;
+
+/* Connection and statement lifecycle */
+int sqlite3_close_v2(sqlite3 *db);
+sqlite3_stmt *sqlite3_next_stmt(sqlite3 *db, sqlite3_stmt *stmt);
+const char *sqlite3_db_name(sqlite3 *db, int n);
+sqlite3 *sqlite3_db_handle(sqlite3_stmt *stmt);
+int sqlite3_stmt_busy(sqlite3_stmt *stmt);
+int sqlite3_stmt_readonly(sqlite3_stmt *stmt);
+int sqlite3_stmt_isexplain(sqlite3_stmt *stmt);
+int sqlite3_stmt_explain(sqlite3_stmt *stmt, int mode);
+int sqlite3_stmt_status(sqlite3_stmt *stmt, int op, int resetFlag);
+int sqlite3_transfer_bindings(sqlite3_stmt *from, sqlite3_stmt *to);
+
+#define SQLITE_STMTSTATUS_FULLSCAN_STEP 1
+#define SQLITE_STMTSTATUS_SORT 2
+#define SQLITE_STMTSTATUS_AUTOINDEX 3
+#define SQLITE_STMTSTATUS_VM_STEP 4
+#define SQLITE_STMTSTATUS_REPREPARE 5
+#define SQLITE_STMTSTATUS_RUNS 6
+#define SQLITE_STMTSTATUS_FILTER_MISS 7
+#define SQLITE_STMTSTATUS_FILTER_HIT 8
+#define SQLITE_STMTSTATUS_MEMUSED 9
+
+/* Encoding, prepare variants and 16-bit accessors */
+int sqlite3_open16(const void *filename, sqlite3 **ppDb);
+const void *sqlite3_errmsg16(sqlite3 *db);
+int sqlite3_prepare(sqlite3 *db, const char *zSql, int nByte,
+                    sqlite3_stmt **ppStmt, const char **pzTail);
+int sqlite3_prepare_v3(sqlite3 *db, const char *zSql, int nByte,
+                      unsigned int prepFlags, sqlite3_stmt **ppStmt,
+                      const char **pzTail);
+int sqlite3_prepare16(sqlite3 *db, const void *zSql, int nByte,
+                      sqlite3_stmt **ppStmt, const void **pzTail);
+int sqlite3_prepare16_v2(sqlite3 *db, const void *zSql, int nByte,
+                        sqlite3_stmt **ppStmt, const void **pzTail);
+int sqlite3_prepare16_v3(sqlite3 *db, const void *zSql, int nByte,
+                        unsigned int prepFlags, sqlite3_stmt **ppStmt,
+                        const void **pzTail);
+const void *sqlite3_column_database_name16(sqlite3_stmt *stmt, int N);
+const void *sqlite3_column_decltype16(sqlite3_stmt *stmt, int N);
+const void *sqlite3_column_table_name16(sqlite3_stmt *stmt, int N);
+const void *sqlite3_column_origin_name16(sqlite3_stmt *stmt, int N);
+int sqlite3_create_function16(
+    sqlite3 *db, const void *zFunctionName, int nArg, int eTextRep, void *pApp,
+    void (*xFunc)(sqlite3_context *, int, sqlite3_value **),
+    void (*xStep)(sqlite3_context *, int, sqlite3_value **),
+    void (*xFinal)(sqlite3_context *));
+int sqlite3_create_collation16(
+    sqlite3 *db, const void *zName, int eTextRep, void *pArg,
+    int (*xCompare)(void *, int, const void *, int, const void *));
+void sqlite3_result_error16(sqlite3_context *ctx, const void *z, int n);
+void sqlite3_result_str(sqlite3_context *ctx, sqlite3_str *str, int flags);
+int sqlite3_value_encoding(sqlite3_value *value);
+int sqlite3_value_frombind(sqlite3_value *value);
+int sqlite3_value_nochange(sqlite3_value *value);
+
+#define SQLITE_COPY 0
+#define SQLITE_XFER 1
+#define SQLITE_FINISH 2
+
+/* String builder and printf */
+char *sqlite3_mprintf(const char *zFormat, ...);
+int sqlite3_snprintf(int n, char *zBuf, const char *zFormat, ...);
+sqlite3_str *sqlite3_str_new(sqlite3 *db);
+char *sqlite3_str_finish(sqlite3_str *str);
+void sqlite3_str_free(sqlite3_str *str);
+void sqlite3_str_append(sqlite3_str *str, const char *z, int n);
+void sqlite3_str_appendall(sqlite3_str *str, const char *z);
+void sqlite3_str_appendchar(sqlite3_str *str, int n, char c);
+void sqlite3_str_appendf(sqlite3_str *str, const char *zFormat, ...);
+int sqlite3_str_length(sqlite3_str *str);
+const char *sqlite3_str_value(sqlite3_str *str);
+int sqlite3_str_errcode(sqlite3_str *str);
+void sqlite3_str_reset(sqlite3_str *str);
+void sqlite3_str_truncate(sqlite3_str *str, int n);
+int sqlite3_strglob(const char *zGlobPattern, const char *zString);
+int sqlite3_strlike(const char *zPattern, const char *zString, unsigned int cEsc);
+int sqlite3_stricmp(const char *a, const char *b);
+int sqlite3_strnicmp(const char *a, const char *b, int n);
+
+/* Lexical utilities and introspection */
+int sqlite3_complete(const char *sql);
+int sqlite3_complete16(const void *sql);
+sqlite3_int64 sqlite3_incomplete(const char *sql);
+#define SQLITE_EMPTY 16
+int sqlite3_keyword_count(void);
+int sqlite3_keyword_name(int n, const char **pzName);
+int sqlite3_keyword_check(const char *zText, int n);
+int sqlite3_sleep(int milliseconds);
+void sqlite3_randomness(int n, void *pBuffer);
+extern const char sqlite3_version[];
+int sqlite3_get_table(sqlite3 *db, const char *zSql, char ***pazResult,
+                      int *pnRow, int *pnColumn, char **pzErrmsg);
+void sqlite3_free_table(char **azResult);
+int sqlite3_table_column_metadata(
+    sqlite3 *db, const char *zDbName, const char *zTableName,
+    const char *zColumnName, const char **pzDataType, const char **pzCollSeq,
+    int *pNotNull, int *pPrimaryKey, int *pAutoinc);
+
+/* URI filename parameters */
+const char *sqlite3_uri_parameter(sqlite3_filename z, const char *zParam);
+int sqlite3_uri_boolean(sqlite3_filename z, const char *zParam, int bDefault);
+sqlite3_int64 sqlite3_uri_int64(sqlite3_filename z, const char *zParam,
+                               sqlite3_int64 nDefault);
+const char *sqlite3_uri_key(sqlite3_filename z, int n);
+
+/* Heap accounting */
+int sqlite3_status(int op, int *pCurrent, int *pHighwater, int resetFlag);
+int sqlite3_status64(int op, sqlite3_int64 *pCurrent,
+                     sqlite3_int64 *pHighwater, int resetFlag);
+sqlite3_int64 sqlite3_memory_used(void);
+sqlite3_int64 sqlite3_memory_highwater(int resetFlag);
+int sqlite3_release_memory(int n);
+sqlite3_int64 sqlite3_hard_heap_limit64(sqlite3_int64 n);
+sqlite3_int64 sqlite3_soft_heap_limit64(sqlite3_int64 n);
+
+#define SQLITE_STATUS_MEMORY_USED 0
+#define SQLITE_STATUS_PAGECACHE_USED 1
+#define SQLITE_STATUS_PAGECACHE_OVERFLOW 2
+#define SQLITE_STATUS_MALLOC_SIZE 5
+#define SQLITE_STATUS_PARSER_STACK 6
+#define SQLITE_STATUS_PAGECACHE_SIZE 7
+#define SQLITE_STATUS_SCRATCH_SIZE 8
+#define SQLITE_STATUS_MALLOC_COUNT 9
+
+/* Connection state and diagnostics */
+int sqlite3_get_autocommit(sqlite3 *db);
+int sqlite3_txn_state(sqlite3 *db, const char *zSchema);
+int sqlite3_is_interrupted(sqlite3 *db);
+void *sqlite3_get_clientdata(sqlite3 *db, const char *zName);
+int sqlite3_set_clientdata(sqlite3 *db, const char *zName, void *pData,
+                           void (*xDestructor)(void *));
+int sqlite3_set_errmsg(sqlite3 *db, int errcode, const char *zErrMsg);
+void sqlite3_log(int iErrCode, const char *zFormat, ...);
+
+#define SQLITE_TXN_NONE 0
+#define SQLITE_TXN_READ 1
+#define SQLITE_TXN_WRITE 2
+
+/* Deprecated interfaces, kept for source compatibility */
+int sqlite3_expired(sqlite3_stmt *stmt);
+int sqlite3_aggregate_count(sqlite3_context *ctx);
+int sqlite3_global_recover(void);
+void sqlite3_thread_cleanup(void);
+int sqlite3_memory_alarm(void (*xCallback)(void *, sqlite3_int64, int),
+                        void *pArg, sqlite3_int64 iThreshold);
+void sqlite3_soft_heap_limit(int n);
+int sqlite3_enable_shared_cache(int enable);
+int sqlite3_db_release_memory(sqlite3 *db);
+void *sqlite3_profile(sqlite3 *db,
+                      void (*xProfile)(void *, const char *, sqlite3_uint64),
+                      void *pArg);
+void *sqlite3_trace(sqlite3 *db,
+                    void (*xTrace)(void *, const char *), void *pArg);
+int sqlite3_test_control(int op, ...);
+
 #ifdef __cplusplus
 }
 #endif
