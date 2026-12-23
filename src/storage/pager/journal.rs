@@ -367,6 +367,11 @@ impl Pager {
                 file.seek(SeekFrom::Start(0))?;
                 // A zero magic string tells recovery the journal is stale.
                 file.write_all(&[0u8; JOURNAL_HEADER_SIZE])?;
+                // A non-negative size limit caps the file left behind.
+                if self.settings.journal_size_limit >= 0 {
+                    let limit = u64::try_from(self.settings.journal_size_limit).unwrap_or(0);
+                    file.set_len(limit)?;
+                }
                 file.sync_all()?;
             }
             _ => {

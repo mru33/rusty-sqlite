@@ -36,7 +36,7 @@ fn null_file() -> Result<File> {
 /// Builds a fresh page 1 (database header plus an empty schema b-tree) and
 /// parses its header. This mirrors the on-disk initialisation but keeps the
 /// bytes in memory.
-fn initial_page(page_size: u32, reserved_space: u8) -> Result<(Vec<u8>, Header)> {
+pub(super) fn initial_page(page_size: u32, reserved_space: u8) -> Result<(Vec<u8>, Header)> {
     if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
         return Err(Error::InvalidDatabase(
             "page size is not a power of two between 512 and 65536",

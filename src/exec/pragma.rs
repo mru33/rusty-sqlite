@@ -50,7 +50,7 @@
 //! | `index_xinfo` | implemented-real | same gap as `index_info` |
 //! | `integrity_check` | implemented-real | |
 //! | `journal_mode` | implemented-real | delete/truncate/persist/memory/wal switch for real; OFF is refused like the oracle |
-//! | `journal_size_limit` | implemented-noop | stored and reported; the journal is deleted after commit |
+//! | `journal_size_limit` | implemented-real | stored and echoed; a PERSIST-mode journal is truncated to it after commit |
 //! | `legacy_alter_table` | implemented-noop | stored; ALTER TABLE always rewrites |
 //! | `locking_mode` | implemented-noop | stored and reported; file locks are taken at open |
 //! | `max_page_count` | implemented-real | enforced by page allocation |
@@ -175,7 +175,7 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             |pager| pager.header().schema_cookie,
             Some(Pager::set_schema_version),
         ),
-        "page_size" => Ok(page_size(pager, pragma)),
+        "page_size" => page_size(pager, pragma),
         "page_count" => integer_pragma(pager, pragma, "page_count", Pager::db_size_pages, None),
         "freelist_count" => integer_pragma(
             pager,
@@ -538,19 +538,24 @@ fn integer_pragma(
 
 /// `PRAGMA page_size`: reading reports the current page size; writing
 /// records a pending size that the next VACUUM applies.
-fn page_size(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
+fn page_size(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
     if let Some(value) = &pragma.value {
         if let Ok(size) = value.integer()
             && let Ok(size) = u32::try_from(size)
         {
-            pager.set_pending_page_size(size);
+            // An empty database changes immediately; otherwise the request
+            // waits for VACUUM.
+            pager.set_page_size_now(size)?;
+            if pager.header().page_size != size {
+                pager.set_pending_page_size(size);
+            }
         }
-        return empty();
+        return Ok(empty());
     }
-    result(
+    Ok(result(
         &["page_size"],
         vec![vec![Value::Integer(i64::from(pager.header().page_size))]],
-    )
+    ))
 }
 
 /// `PRAGMA encoding`: the header's text encoding. Like SQLite, the setter

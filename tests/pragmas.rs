@@ -331,6 +331,22 @@ fn page_size_matches_reference_sqlite() {
 }
 
 #[test]
+fn page_size_setter_applies_to_an_empty_database() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // On an empty database the new size takes effect at once; once a table
+    // exists a later setter is ignored until VACUUM.
+    assert_matches_oracle(
+        "page_size_empty",
+        "PRAGMA page_size=8192; PRAGMA page_size;\
+         CREATE TABLE t(a); PRAGMA page_size;\
+         PRAGMA page_size=1024; PRAGMA page_size;",
+    );
+}
+
+#[test]
 fn encoding_matches_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -502,7 +518,7 @@ const MATRIX: &[(&str, Status)] = &[
     ("index_xinfo", ImplementedReal),
     ("integrity_check", ImplementedReal),
     ("journal_mode", ImplementedReal),
-    ("journal_size_limit", ImplementedNoop), // stored; the journal is deleted
+    ("journal_size_limit", ImplementedReal), // caps a PERSIST-mode journal
     ("legacy_alter_table", ImplementedNoop), // stored; ALTER always rewrites
     ("locking_mode", ImplementedNoop),       // stored; locks are taken at open
     ("max_page_count", ImplementedReal),
@@ -557,8 +573,8 @@ fn pragma_matrix_covers_the_oracle_list() {
     assert_eq!(total, 66, "the oracle reports 66 pragmas");
 
     let count = |status| MATRIX.iter().filter(|(_, it)| *it == status).count();
-    assert_eq!(count(ImplementedReal), 38);
-    assert_eq!(count(ImplementedNoop), 28);
+    assert_eq!(count(ImplementedReal), 39);
+    assert_eq!(count(ImplementedNoop), 27);
 
     let expected: Vec<String> = MATRIX.iter().map(|(name, _)| (*name).to_owned()).collect();
 
@@ -926,6 +942,23 @@ fn max_page_count_limits_growth() {
         ours(&db, "PRAGMA page_count; SELECT count(*) FROM t;"),
         format!("{pages}\n1")
     );
+    cleanup(&db);
+}
+
+#[test]
+fn journal_size_limit_caps_a_persistent_journal() {
+    let db = setup("journal_size_limit");
+    ours(
+        &db,
+        "PRAGMA journal_mode=persist;\
+         PRAGMA journal_size_limit=512;\
+         CREATE TABLE t(a); INSERT INTO t VALUES (1);",
+    );
+    let journal = PathBuf::from(format!("{}-journal", db.display()));
+    let len = fs::metadata(&journal)
+        .expect("persist keeps the journal")
+        .len();
+    assert_eq!(len, 512, "the journal was not truncated to the limit");
     cleanup(&db);
 }
 

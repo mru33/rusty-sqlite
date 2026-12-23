@@ -2,6 +2,7 @@
 //! cache derived from the schema cookie.
 
 use std::{
+    collections::{BTreeSet, HashMap},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     rc::Rc,
@@ -519,6 +520,67 @@ impl Pager {
     /// Connection-local `PRAGMA` settings.
     pub fn settings_mut(&mut self) -> &mut PragmaSettings {
         &mut self.settings
+    }
+
+    /// Whether the database holds no schema objects yet, so its page size can
+    /// still change.
+    pub fn is_empty_database(&mut self) -> Result<bool> {
+        Ok(self.db_size_pages <= 1 && schema::load(self)?.is_empty())
+    }
+
+    /// `PRAGMA page_size=N` on an empty database: rebuilds page 1 with the new
+    /// size immediately, like SQLite. A non-empty database or a WAL leaves the
+    /// request for VACUUM instead.
+    pub fn set_page_size_now(&mut self, page_size: u32) -> Result<()> {
+        if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+            return Ok(());
+        }
+        if page_size == self.header.page_size || self.wal.is_some() || !self.is_empty_database()? {
+            return Ok(());
+        }
+        // The executor wraps this statement in an implicit transaction; the
+        // rebuild needs the pager outside it.
+        let implicit =
+            self.in_transaction && !self.explicit_transaction && self.savepoints.is_empty();
+        if implicit {
+            self.commit_transaction()?;
+        }
+        let outcome = self.rebuild_empty_database(page_size);
+        if implicit {
+            self.begin()?;
+        }
+        outcome
+    }
+
+    /// Rewrites an empty database with a different page size.
+    fn rebuild_empty_database(&mut self, page_size: u32) -> Result<()> {
+        let reserved = self.header.reserved_space;
+        if self.is_memory() {
+            let (page, header) = super::memory::initial_page(page_size, reserved)?;
+            self.header = header;
+            self.cache = HashMap::from([(1u32, Rc::new(page))]);
+            self.cache_ring.clear();
+            self.cache_ref.clear();
+            self.dirty = BTreeSet::from([1u32]);
+            self.db_size_pages = 1;
+            self.original_pages = 1;
+            self.reset_cache_ring();
+            self.invalidate_schema_cache();
+            return Ok(());
+        }
+        self.delete_journal()?;
+        initialize_database(&mut self.file, page_size, reserved)?;
+        let mut header = read_header(&mut self.file)?;
+        clamp_database_size(&mut header, &self.file)?;
+        self.header = header;
+        self.cache.clear();
+        self.cache_ring.clear();
+        self.cache_ref.clear();
+        self.dirty.clear();
+        self.db_size_pages = 1;
+        self.original_pages = 1;
+        self.invalidate_schema_cache();
+        Ok(())
     }
 
     /// `PRAGMA shrink_memory`: drops every clean cached page, keeping only
