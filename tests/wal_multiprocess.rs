@@ -22,6 +22,7 @@ use rusty_sqlite::{
     storage::{
         pager::{Header, Pager},
         record::Value,
+        vfs::LockConfig,
         wal::{self, Wal, WalIndex},
     },
 };
@@ -263,6 +264,33 @@ fn concurrent_writers_serialize_and_readers_see_stable_snapshots() {
             "missing {expected}: {final_values:?}"
         );
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_second_wal_writer_honours_the_busy_timeout() {
+    let dir = temp_dir("wal-busy");
+    let database = wal_database(&dir);
+    let first = Pager::open_rw(&database).unwrap();
+
+    let mut config = LockConfig::default();
+    config.set_busy_timeout_millis(50);
+    let start = Instant::now();
+    let Err(err) = Pager::open_rw_with_config(&database, config) else {
+        panic!("the second WAL writer must not get the lock");
+    };
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(&err, Error::Message(message) if message == "database is locked"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(45),
+        "the busy timeout returned too early: {elapsed:?}"
+    );
+
+    drop(first);
+    Pager::open_rw(&database).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
 
