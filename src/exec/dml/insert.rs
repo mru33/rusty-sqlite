@@ -42,6 +42,43 @@ fn width_error(table: &str, expected: usize, found: usize, named_columns: bool) 
     }
 }
 
+/// Materializes the rows an INSERT consumes.
+///
+/// A SELECT's width is checked here, as SQLite does when it prepares the
+/// statement, so a SELECT that returns no rows still reports a mismatch.
+fn insert_input_rows(
+    pager: &mut Pager,
+    insert: &Insert,
+    expected: usize,
+) -> Result<Vec<Vec<Value>>> {
+    match &insert.source {
+        InsertSource::Values(rows) => {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut values = Vec::with_capacity(row.len());
+                for expr in row {
+                    values.push(eval_constant_query(pager, expr)?);
+                }
+                out.push(values);
+            }
+            Ok(out)
+        }
+        InsertSource::Select(query) => {
+            let result = execute_query(pager, query)?;
+            if result.columns.len() != expected {
+                return Err(width_error(
+                    &insert_target_name(insert),
+                    expected,
+                    result.columns.len(),
+                    !insert.columns.is_empty(),
+                ));
+            }
+            Ok(result.rows)
+        }
+        InsertSource::DefaultValues => Ok(vec![Vec::new()]),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
     if let InsertSource::Values(rows) = &insert.source {
@@ -133,34 +170,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let sources = conflict_sources(&targets, &indexes);
     let action = insert.conflict.unwrap_or(ConflictAction::Abort);
 
-    let input_rows: Vec<Vec<Value>> = match &insert.source {
-        InsertSource::Values(rows) => {
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let mut values = Vec::with_capacity(row.len());
-                for expr in row {
-                    values.push(eval_constant_query(pager, expr)?);
-                }
-                out.push(values);
-            }
-            out
-        }
-        InsertSource::Select(query) => {
-            let result = execute_query(pager, query)?;
-            // SQLite checks the SELECT's width when it prepares the
-            // statement, even when the SELECT returns no rows.
-            if result.columns.len() != target_indices.len() {
-                return Err(width_error(
-                    &insert_target_name(insert),
-                    target_indices.len(),
-                    result.columns.len(),
-                    !insert.columns.is_empty(),
-                ));
-            }
-            result.rows
-        }
-        InsertSource::DefaultValues => vec![Vec::new()],
-    };
+    let input_rows = insert_input_rows(pager, insert, target_indices.len())?;
 
     let event = TriggerEvent::Insert;
     let before = trigger::has(pager, &table_name, TriggerTiming::Before, &event)?;
@@ -179,6 +189,9 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
         let mut values = default_values(&def)?;
         let mut explicit_rowid = None;
+        // A column named twice keeps its first value; the rowid (or its
+        // alias) keeps the last.
+        let mut assigned = vec![false; def.columns.len()];
         for (value, target) in row.iter().zip(&target_indices) {
             let index = match *target {
                 InsertTarget::Rowid => {
@@ -198,7 +211,8 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     _ => return Err(Error::Message("datatype mismatch".to_owned())),
                 }
                 // The rowid alias is stored as NULL in the record.
-            } else {
+            } else if !assigned[index] {
+                assigned[index] = true;
                 values[index] = value.clone();
             }
         }
@@ -541,32 +555,7 @@ pub(in crate::exec) fn execute_insert_view(
         ));
     }
 
-    let input_rows: Vec<Vec<Value>> = match &insert.source {
-        InsertSource::Values(rows) => {
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let mut values = Vec::with_capacity(row.len());
-                for expr in row {
-                    values.push(eval_constant_query(pager, expr)?);
-                }
-                out.push(values);
-            }
-            out
-        }
-        InsertSource::Select(query) => {
-            let result = execute_query(pager, query)?;
-            if result.columns.len() != target_indices.len() {
-                return Err(width_error(
-                    &insert_target_name(insert),
-                    target_indices.len(),
-                    result.columns.len(),
-                    !insert.columns.is_empty(),
-                ));
-            }
-            result.rows
-        }
-        InsertSource::DefaultValues => vec![Vec::new()],
-    };
+    let input_rows = insert_input_rows(pager, insert, target_indices.len())?;
 
     let mut returned = Vec::new();
     for row in &input_rows {
@@ -579,13 +568,19 @@ pub(in crate::exec) fn execute_insert_view(
             ));
         }
         let mut values = vec![Value::Null; columns.len()];
+        // A column named twice keeps its first value, like a table insert.
+        let mut assigned = vec![false; columns.len()];
         for (value, target) in row.iter().zip(&target_indices) {
             match *target {
                 InsertTarget::Rowid => match value.apply_affinity(Affinity::Integer) {
                     Value::Null | Value::Integer(_) => {}
                     _ => return Err(Error::Message("datatype mismatch".to_owned())),
                 },
-                InsertTarget::Column(index) => values[index] = value.clone(),
+                InsertTarget::Column(index) if !assigned[index] => {
+                    assigned[index] = true;
+                    values[index] = value.clone();
+                }
+                InsertTarget::Column(_) => {}
             }
         }
         let new_image =

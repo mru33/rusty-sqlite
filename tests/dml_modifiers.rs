@@ -555,3 +555,21 @@ fn view_insert_modifiers() {
         "cannot UPSERT a view",
     );
 }
+
+// D15: a column named twice in an INSERT list keeps its first value, while
+// the rowid (or its alias) keeps the last.
+#[test]
+fn duplicate_insert_columns() {
+    assert_script(
+        "duplicate_insert_columns",
+        "CREATE TABLE t(a, b);\
+         INSERT INTO t(a, a) VALUES(1, 2);\
+         INSERT INTO t(a, b, a) VALUES(3, 4, 5);\
+         SELECT * FROM t;\
+         CREATE TABLE u(id INTEGER PRIMARY KEY, a);\
+         INSERT INTO u(rowid, id, a) VALUES(1, 2, 'x');\
+         INSERT INTO u(id, rowid, a) VALUES(3, 4, 'y');\
+         INSERT INTO u(id, id, a) VALUES(5, 6, 'z');\
+         SELECT * FROM u;",
+    );
+}
