@@ -11,7 +11,7 @@ pub(in crate::exec) fn eval_eval_row(
 ) -> Result<Value> {
     let rows = eval_row.source_rows(source);
     if eval_row.group.is_some() {
-        return eval_group(expr, &rows, source, outer, pager);
+        return eval_group(expr, &rows, source, outer, pager, eval_row.bare_row);
     }
     let scope = rows
         .first()

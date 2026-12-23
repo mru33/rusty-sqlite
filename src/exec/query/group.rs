@@ -119,13 +119,12 @@ pub(in crate::exec) fn collect_aggregates(
     }
 }
 
-pub(in crate::exec) fn is_aggregate_query(select: &Select, order_terms: &[(Expr, bool)]) -> bool {
+pub(in crate::exec) fn is_aggregate_query(select: &Select) -> bool {
     !select.group_by.is_empty()
         || select.having.is_some()
         || select.items.iter().any(|item| {
             matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate_through_windows(expr))
         })
-        || order_terms.iter().any(|(expr, _)| contains_aggregate(expr))
 }
 
 /// Whether an expression contains a window function.
@@ -311,17 +310,17 @@ pub(in crate::exec) fn group_indices(
 /// Evaluates an expression that may contain aggregate functions over a
 /// group of rows.
 ///
-/// Bare columns come from the row that supplied the group's single `min` or
-/// `max` extremum (SQLite's bare-column rule), or from the group's first row
-/// otherwise.
+/// Bare columns come from `bare_row` when it is set: the row that supplied
+/// the query's `min` or `max` extremum (SQLite's bare-column rule). Otherwise
+/// they come from the group's first row.
 pub(in crate::exec) fn eval_group(
     expr: &Expr,
     rows: &[&SourceRow],
     source: &Source,
     outer: Option<&RowContext<'_>>,
     pager: &mut Pager,
+    bare_row: Option<usize>,
 ) -> Result<Value> {
-    let extremum = extremum_row(expr, rows, source, outer, pager)?;
     let substituted = substitute_aggregates(expr, rows, source, outer, pager)?;
     let empty_values: Vec<Value> = Vec::new();
     let empty_scope: Vec<TableRow<'_>> = source
@@ -338,7 +337,7 @@ pub(in crate::exec) fn eval_group(
             merged: Vec::new(),
         })
         .collect();
-    let chosen = extremum
+    let chosen = bare_row
         .and_then(|index| rows.get(index))
         .or_else(|| rows.first());
     let scope = match chosen {
@@ -350,26 +349,37 @@ pub(in crate::exec) fn eval_group(
     eval::eval_with(&substituted, &context, &mut hooks)
 }
 
-/// The index of the row holding the extremum when `expr` contains exactly one
-/// `min`/`max` aggregate, so bare columns beside it follow that row.
-///
-/// SQLite decides this once per query ("exactly one `min()` or `max()`
-/// aggregate in the query"), but an expression is all this function sees, so
-/// it decides per expression. A `DISTINCT` extremum has no defined
-/// bare-column row.
-fn extremum_row(
-    expr: &Expr,
+/// The `min`/`max` aggregate calls of a whole query, in evaluation order:
+/// select list, then HAVING, then ORDER BY. Windows do not contribute.
+pub(in crate::exec) fn query_extrema<'a>(
+    select: &'a Select,
+    order_terms: &'a [(Expr, bool)],
+) -> Vec<(&'a str, &'a Expr, bool)> {
+    let mut found = Vec::new();
+    for item in &select.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            collect_extrema(expr, &mut found);
+        }
+    }
+    if let Some(having) = &select.having {
+        collect_extrema(having, &mut found);
+    }
+    for (expr, _) in order_terms {
+        collect_extrema(expr, &mut found);
+    }
+    found
+}
+
+/// The index of the row holding one `min`/`max` extremum, so bare columns
+/// follow that row. A `DISTINCT` extremum has no defined bare-column row.
+pub(in crate::exec) fn extremum_row(
+    extremum: (&str, &Expr, bool),
     rows: &[&SourceRow],
     source: &Source,
     outer: Option<&RowContext<'_>>,
     pager: &mut Pager,
 ) -> Result<Option<usize>> {
-    let mut found = Vec::new();
-    collect_extrema(expr, &mut found);
-    if found.len() != 1 {
-        return Ok(None);
-    }
-    let (name, arg, distinct) = found[0];
+    let (name, arg, distinct) = extremum;
     if distinct {
         return Ok(None);
     }
@@ -400,6 +410,63 @@ fn extremum_row(
         }
     }
     Ok(best.map(|(index, _)| index))
+}
+
+/// The first aggregate function in `expr`, not looking inside windows or
+/// subqueries. Used to reject aggregates in a non-aggregate query's ORDER BY.
+pub(in crate::exec) fn find_aggregate(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Function { name, args, .. } => {
+            if eval::is_aggregate(name, args.len()) {
+                Some(name)
+            } else {
+                args.iter().find_map(find_aggregate)
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => find_aggregate(expr),
+        Expr::Binary { left, right, .. } => find_aggregate(left).or_else(|| find_aggregate(right)),
+        Expr::Between {
+            expr, low, high, ..
+        } => find_aggregate(expr)
+            .or_else(|| find_aggregate(low))
+            .or_else(|| find_aggregate(high)),
+        Expr::InList { expr, list, .. } => {
+            find_aggregate(expr).or_else(|| list.iter().find_map(find_aggregate))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => find_aggregate(expr)
+            .or_else(|| find_aggregate(pattern))
+            .or_else(|| escape.as_deref().and_then(find_aggregate)),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => base
+            .as_deref()
+            .and_then(find_aggregate)
+            .or_else(|| {
+                whens
+                    .iter()
+                    .find_map(|(when, then)| find_aggregate(when).or_else(|| find_aggregate(then)))
+            })
+            .or_else(|| else_expr.as_deref().and_then(find_aggregate)),
+        Expr::Raise { message, .. } => message.as_deref().and_then(find_aggregate),
+        Expr::Row(items) => items.iter().find_map(find_aggregate),
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Window { .. } => None,
+    }
 }
 
 /// Collects the `min`/`max` aggregate calls of an expression, with the
@@ -766,19 +833,6 @@ pub(in crate::exec) fn aggregate(
 
     let mut accumulator = Accumulator::new(name, None)?.with_collation(collation);
     for value in &values {
-        accumulator.step(value);
-    }
-    accumulator.finish()
-}
-
-/// Folds already-evaluated argument values into an aggregate result.
-pub(in crate::exec) fn aggregate_values(
-    name: &str,
-    values: &[Value],
-    separator: Option<String>,
-) -> Result<Value> {
-    let mut accumulator = Accumulator::new(name, separator)?;
-    for value in values {
         accumulator.step(value);
     }
     accumulator.finish()
