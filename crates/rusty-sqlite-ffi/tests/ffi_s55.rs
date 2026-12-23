@@ -478,7 +478,10 @@ fn thread_modes_and_mutexes() {
     // SAFETY: the mutex comes from the API and is used per its contract.
     unsafe {
         assert_eq!(sqlite3_threadsafe(), 0);
-        assert_eq!(sqlite3_config(SQLITE_CONFIG_MULTITHREAD), SQLITE_OK);
+        assert_eq!(
+            sqlite3_config(SQLITE_CONFIG_MULTITHREAD, ptr::null_mut(), ptr::null_mut()),
+            SQLITE_OK
+        );
         let mutex = sqlite3_mutex_alloc(0);
         assert!(!mutex.is_null());
         sqlite3_mutex_enter(mutex);

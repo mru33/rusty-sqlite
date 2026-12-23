@@ -90,10 +90,22 @@ pub struct sqlite3 {
     pub(crate) zombie: bool,
     /// Cached UTF-16 form of `last_error` for `sqlite3_errmsg16`.
     pub(crate) last_error16: Option<Vec<u8>>,
+    /// Named client data (`sqlite3_get_clientdata`) with its destructors.
+    pub(crate) clientdata:
+        HashMap<CString, (*mut c_void, Option<unsafe extern "C" fn(*mut c_void)>)>,
 }
 
 impl Drop for sqlite3 {
     fn drop(&mut self) {
+        for (_, (pointer, destructor)) in self.clientdata.drain() {
+            if let Some(destructor) = destructor
+                && !pointer.is_null()
+            {
+                // SAFETY: the destructor was registered with this pointer and
+                // runs once, when the entry is replaced or the connection dies.
+                unsafe { destructor(pointer) };
+            }
+        }
         if !self.deserialize_buffer.is_null() {
             // The pointer was accepted from sqlite3_deserialize with
             // SQLITE_DESERIALIZE_FREEONCLOSE, which promises it came from the
@@ -134,6 +146,7 @@ impl sqlite3 {
             stmts: std::ptr::null_mut(),
             zombie: false,
             last_error16: None,
+            clientdata: HashMap::new(),
         }
     }
 

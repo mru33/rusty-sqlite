@@ -69,7 +69,7 @@ unsafe fn c_bytes<'a>(text: *const c_char) -> &'a [u8] {
 }
 
 /// Formats `fmt` with the fixed-arity argument shim.
-fn format(fmt: &[u8], args: &[usize]) -> Vec<u8> {
+pub(crate) fn format(fmt: &[u8], args: &[usize]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut next = 0usize;
     let mut index = 0usize;

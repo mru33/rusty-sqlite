@@ -80,7 +80,7 @@ pub use blob::{
     sqlite3_blob_reopen, sqlite3_blob_write,
 };
 pub use config::{
-    SQLITE_DBCONFIG_DEFENSIVE, SQLITE_DBCONFIG_DQS_DDL, SQLITE_DBCONFIG_DQS_DML,
+    LogCallback, SQLITE_DBCONFIG_DEFENSIVE, SQLITE_DBCONFIG_DQS_DDL, SQLITE_DBCONFIG_DQS_DML,
     SQLITE_DBCONFIG_ENABLE_COMMENTS, SQLITE_DBCONFIG_ENABLE_FKEY,
     SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,
     SQLITE_DBCONFIG_ENABLE_QPSG, SQLITE_DBCONFIG_ENABLE_TRIGGER,
@@ -92,9 +92,11 @@ pub use config::{
     SQLITE_LIMIT_EXPR_DEPTH, SQLITE_LIMIT_FUNCTION_ARG, SQLITE_LIMIT_LENGTH,
     SQLITE_LIMIT_LIKE_PATTERN_LENGTH, SQLITE_LIMIT_SQL_LENGTH, SQLITE_LIMIT_TRIGGER_DEPTH,
     SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_VDBE_OP, SQLITE_LIMIT_WORKER_THREADS,
-    sqlite3_busy_handler, sqlite3_db_config, sqlite3_db_filename, sqlite3_db_readonly,
-    sqlite3_error_offset, sqlite3_extended_result_codes, sqlite3_interrupt, sqlite3_limit,
-    sqlite3_system_errno,
+    SQLITE_TXN_NONE, SQLITE_TXN_READ, SQLITE_TXN_WRITE, sqlite3_busy_handler, sqlite3_db_config,
+    sqlite3_db_filename, sqlite3_db_readonly, sqlite3_error_offset, sqlite3_extended_result_codes,
+    sqlite3_get_autocommit, sqlite3_get_clientdata, sqlite3_interrupt, sqlite3_is_interrupted,
+    sqlite3_limit, sqlite3_log, sqlite3_set_clientdata, sqlite3_set_errmsg, sqlite3_system_errno,
+    sqlite3_txn_state,
 };
 pub use db::{
     sqlite3, sqlite3_busy_timeout, sqlite3_changes, sqlite3_changes64, sqlite3_close,
@@ -156,11 +158,12 @@ pub use stmt::{
 };
 pub use str::*;
 pub use thread::{
-    SQLITE_CONFIG_MULTITHREAD, SQLITE_CONFIG_SERIALIZED, SQLITE_CONFIG_SINGLETHREAD,
-    SQLITE_MUTEX_FAST, SQLITE_MUTEX_RECURSIVE, SQLITE_MUTEX_STATIC_MAIN, sqlite3_config,
-    sqlite3_db_mutex, sqlite3_initialize, sqlite3_mutex, sqlite3_mutex_alloc, sqlite3_mutex_enter,
-    sqlite3_mutex_free, sqlite3_mutex_held, sqlite3_mutex_leave, sqlite3_mutex_notheld,
-    sqlite3_mutex_try, sqlite3_os_end, sqlite3_os_init, sqlite3_shutdown, sqlite3_threadsafe,
+    SQLITE_CONFIG_LOG, SQLITE_CONFIG_MULTITHREAD, SQLITE_CONFIG_SERIALIZED,
+    SQLITE_CONFIG_SINGLETHREAD, SQLITE_MUTEX_FAST, SQLITE_MUTEX_RECURSIVE,
+    SQLITE_MUTEX_STATIC_MAIN, sqlite3_config, sqlite3_db_mutex, sqlite3_initialize, sqlite3_mutex,
+    sqlite3_mutex_alloc, sqlite3_mutex_enter, sqlite3_mutex_free, sqlite3_mutex_held,
+    sqlite3_mutex_leave, sqlite3_mutex_notheld, sqlite3_mutex_try, sqlite3_os_end, sqlite3_os_init,
+    sqlite3_shutdown, sqlite3_threadsafe,
 };
 pub use util::*;
 pub use value::*;
