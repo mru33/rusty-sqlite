@@ -31,7 +31,7 @@ pub(in crate::exec) fn load_indexes(
                 .iter()
                 .map(|column| (column.column, column.collation.clone(), column.descending))
                 .collect();
-            let (key_info, pk_suffix) = index_key_info(def, &terms)?;
+            let (key_info, pk_suffix) = index_key_info(def, &terms, pager.header().text_encoding)?;
             indexes.push(IndexInfo {
                 root: entry.root_page,
                 column_indices,
@@ -56,7 +56,7 @@ pub(in crate::exec) fn load_indexes(
             column_indices.push(index);
             terms.push((index, term.collation.clone(), term.descending));
         }
-        let (key_info, pk_suffix) = index_key_info(def, &terms)?;
+        let (key_info, pk_suffix) = index_key_info(def, &terms, pager.header().text_encoding)?;
         indexes.push(IndexInfo {
             root: entry.root_page,
             column_indices,
@@ -237,10 +237,10 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
         column_indices.push(index);
         terms.push((index, term.collation.clone(), term.descending));
     }
-    let (key_info, pk_suffix) = index_key_info(&def, &terms)?;
+    let encoding = pager.header().text_encoding;
+    let (key_info, pk_suffix) = index_key_info(&def, &terms, encoding)?;
 
     let index_root = btree_write::create_empty_tree(pager, btree_write::TreeKind::Index)?;
-    let encoding = pager.header().text_encoding;
     if def.without_rowid {
         for values in load_without_rowid_rows(pager, table_root, &def)?.1 {
             let mut entry: Vec<Value> = column_indices

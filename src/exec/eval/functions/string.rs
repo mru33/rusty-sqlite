@@ -13,7 +13,10 @@ pub(super) fn length(name: &str, args: &[Value]) -> Result<Value> {
     match args {
         [Value::Null] => Ok(Value::Null),
         [Value::Blob(blob)] => Ok(Value::Integer(blob.len() as i64)),
-        [Value::Text(text)] => Ok(Value::Integer(text.chars().count() as i64)),
+        // SQLite walks text as a C string here, so an embedded NUL ends it.
+        [Value::Text(text)] => Ok(Value::Integer(
+            super::super::c_text(text).chars().count() as i64
+        )),
         [value] => Ok(Value::Integer(value.to_cli_string().chars().count() as i64)),
         _ => Err(Error::Function(name.to_owned())),
     }
@@ -42,6 +45,9 @@ pub(super) fn substr(name: &str, args: &[Value]) -> Result<Value> {
         [value, start, value_len] => (value, start, Some(value_len)),
         _ => return Err(Error::Function(name.to_owned())),
     };
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
     let Some(start) = numeric(start) else {
         return Ok(Value::Null);
     };
@@ -54,7 +60,14 @@ pub(super) fn substr(name: &str, args: &[Value]) -> Result<Value> {
         }
         None => None,
     };
-    Ok(substr_value(&value.to_cli_string(), start.to_i64(), length))
+    // SQLite measures text as a C string, so an embedded NUL ends it; blobs
+    // keep every byte.
+    let text = value.to_cli_string();
+    let text = match value {
+        Value::Text(_) => super::super::c_text(&text),
+        _ => &text,
+    };
+    Ok(substr_value(text, start.to_i64(), length))
 }
 
 /// `trim()`, `ltrim()` and `rtrim()`.

@@ -890,7 +890,8 @@ impl<'p> IndexCursor<'p> {
     /// Opens a cursor at the first entry whose key is `>= probe`, using
     /// plain ascending BINARY order.
     pub fn seek(pager: &'p mut Pager, root: u32, probe: &[record::Value]) -> Result<Self> {
-        Self::seek_with_key_info(pager, root, probe, &KeyInfo::empty())
+        let key_info = KeyInfo::empty().with_encoding(pager.header().text_encoding);
+        Self::seek_with_key_info(pager, root, probe, &key_info)
     }
 
     /// Opens a cursor at the first entry `>= probe` using the index's own

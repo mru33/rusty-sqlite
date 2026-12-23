@@ -912,6 +912,15 @@ fn to_text(value: &Value) -> Option<String> {
     }
 }
 
+/// SQLite's C-string view of text: everything before the first NUL.
+///
+/// Several text functions (`length`, `substr`, `quote`, `LIKE`) walk text as
+/// a NUL-terminated string, so an embedded NUL hides the rest even though the
+/// value keeps it for storage and comparison.
+pub(crate) fn c_text(text: &str) -> &str {
+    text.split('\0').next().unwrap_or("")
+}
+
 pub(crate) fn like(value: &Value, pattern: &Value, escape: Option<&Value>) -> Result<Value> {
     let escape = match escape {
         None => None,
@@ -934,8 +943,8 @@ pub(crate) fn like(value: &Value, pattern: &Value, escape: Option<&Value>) -> Re
     let (Some(text), Some(pattern)) = (to_text(value), to_text(pattern)) else {
         return Ok(Value::Null);
     };
-    let text: Vec<char> = text.chars().collect();
-    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = c_text(&text).chars().collect();
+    let pattern: Vec<char> = c_text(&pattern).chars().collect();
     Ok(Value::Integer(i64::from(like_match(
         &pattern, &text, escape,
     ))))

@@ -60,6 +60,24 @@ impl Collation {
             Self::NoCase => nocase_compare(left, right),
         }
     }
+
+    /// Compares two text values the way SQLite does in a database using
+    /// `encoding`.
+    ///
+    /// BINARY is a raw byte comparison of the text in the database encoding,
+    /// so in a UTF-16 database it orders by UTF-16 bytes (which is not code
+    /// point order). NOCASE and RTRIM work on the UTF-8 form.
+    #[must_use]
+    pub fn compare_text(self, left: &str, right: &str, encoding: TextEncoding) -> Ordering {
+        match (self, encoding) {
+            (Self::Binary, TextEncoding::Utf8) => left.as_bytes().cmp(right.as_bytes()),
+            (Self::Binary, _) => encode_text(left, encoding).cmp(&encode_text(right, encoding)),
+            (Self::RTrim, _) => {
+                trim_end_spaces(left.as_bytes()).cmp(trim_end_spaces(right.as_bytes()))
+            }
+            (Self::NoCase, _) => nocase_compare(left.as_bytes(), right.as_bytes()),
+        }
+    }
 }
 
 fn trim_end_spaces(mut bytes: &[u8]) -> &[u8] {
@@ -229,6 +247,18 @@ impl Value {
     /// Returns `None` when either value is NULL.
     #[must_use]
     pub fn compare_with(&self, other: &Self, collation: Collation) -> Option<Ordering> {
+        self.compare_with_encoding(other, collation, TextEncoding::Utf8)
+    }
+
+    /// Like [`Value::compare_with`], comparing text as stored in a database
+    /// with `encoding`.
+    #[must_use]
+    pub fn compare_with_encoding(
+        &self,
+        other: &Self,
+        collation: Collation,
+        encoding: TextEncoding,
+    ) -> Option<Ordering> {
         if self.is_nan() || other.is_nan() {
             // SQLite treats NaN like NULL.
             return None;
@@ -237,7 +267,7 @@ impl Value {
             (Self::Null, _) | (_, Self::Null) => None,
             _ if self.class() != other.class() => Some(self.class().cmp(&other.class())),
             (Self::Text(left), Self::Text(right)) => {
-                Some(collation.compare(left.as_bytes(), right.as_bytes()))
+                Some(collation.compare_text(left, right, encoding))
             }
             (Self::Blob(left), Self::Blob(right)) => Some(left.cmp(right)),
             _ => Some(compare_numbers(self, other)),
@@ -247,6 +277,18 @@ impl Value {
     /// Total order for sorting with `collation`: NULL and NaN sort first.
     #[must_use]
     pub fn sort_cmp_with(&self, other: &Self, collation: Collation) -> Ordering {
+        self.sort_cmp_with_encoding(other, collation, TextEncoding::Utf8)
+    }
+
+    /// Like [`Value::sort_cmp_with`], comparing text as stored in a database
+    /// with `encoding`.
+    #[must_use]
+    pub fn sort_cmp_with_encoding(
+        &self,
+        other: &Self,
+        collation: Collation,
+        encoding: TextEncoding,
+    ) -> Ordering {
         let self_null = self.is_null() || self.is_nan();
         let other_null = other.is_null() || other.is_nan();
         match (self_null, other_null) {
@@ -254,7 +296,7 @@ impl Value {
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
             (false, false) => self
-                .compare_with(other, collation)
+                .compare_with_encoding(other, collation, encoding)
                 .unwrap_or(Ordering::Equal),
         }
     }
@@ -1221,6 +1263,129 @@ mod tests {
         // body bytes.
         assert_eq!(encode(&[Value::Text(String::new())]), vec![0x02, 13]);
         assert_eq!(encode(&[Value::Blob(Vec::new())]), vec![0x02, 12]);
+    }
+
+    #[test]
+    fn utf16_text_decodes_like_sqlite() {
+        // BMP text in both byte orders.
+        assert_eq!(decode_text(b"h\0i\0", TextEncoding::Utf16Le).unwrap(), "hi");
+        assert_eq!(
+            decode_text(&[0x00, 0x68, 0x00, 0x69], TextEncoding::Utf16Be).unwrap(),
+            "hi"
+        );
+        // Surrogate pairs become one char.
+        assert_eq!(
+            decode_text(&[0x3D, 0xD8, 0x00, 0xDE], TextEncoding::Utf16Le).unwrap(),
+            "😀"
+        );
+        assert_eq!(
+            decode_text(&[0xD8, 0x3D, 0xDE, 0x00], TextEncoding::Utf16Be).unwrap(),
+            "😀"
+        );
+        // Embedded NUL code units are preserved.
+        assert_eq!(
+            decode_text(&[0x61, 0x00, 0x00, 0x00, 0x62, 0x00], TextEncoding::Utf16Le).unwrap(),
+            "a\0b"
+        );
+        // Unpaired surrogates become U+FFFD; a high surrogate not followed
+        // by a low one does not consume the next unit.
+        assert_eq!(
+            decode_text(&[0x3D, 0xD8], TextEncoding::Utf16Le).unwrap(),
+            "\u{FFFD}"
+        );
+        assert_eq!(
+            decode_text(&[0x00, 0xDE], TextEncoding::Utf16Le).unwrap(),
+            "\u{FFFD}"
+        );
+        assert_eq!(
+            decode_text(&[0x3D, 0xD8, 0x42, 0x00], TextEncoding::Utf16Le).unwrap(),
+            "\u{FFFD}B"
+        );
+        assert_eq!(
+            decode_text(&[0x3D, 0xD8, 0x3D, 0xD8, 0x00, 0xDE], TextEncoding::Utf16Le).unwrap(),
+            "\u{FFFD}😀"
+        );
+        // A trailing odd byte is ignored.
+        assert_eq!(
+            decode_text(&[0x41, 0x00, 0x42], TextEncoding::Utf16Le).unwrap(),
+            "A"
+        );
+    }
+
+    #[test]
+    fn text_encodes_and_round_trips_in_every_encoding() {
+        for encoding in [
+            TextEncoding::Utf8,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ] {
+            for text in ["", "a", "héllo", "😀", "漢字", "a\0b", "\u{FFFD}"] {
+                let bytes = encode_text(text, encoding);
+                assert_eq!(
+                    decode_text(&bytes, encoding).unwrap(),
+                    text,
+                    "{encoding:?} {text:?}"
+                );
+            }
+        }
+        assert_eq!(encode_text("A", TextEncoding::Utf16Le), vec![0x41, 0x00]);
+        assert_eq!(encode_text("A", TextEncoding::Utf16Be), vec![0x00, 0x41]);
+        assert_eq!(
+            encode_text("😀", TextEncoding::Utf16Le),
+            vec![0x3D, 0xD8, 0x00, 0xDE]
+        );
+    }
+
+    #[test]
+    fn records_round_trip_in_every_encoding() {
+        let values = vec![
+            Value::Text("héllo".into()),
+            Value::Blob(vec![0, 0xff]),
+            Value::Text("a\0b".into()),
+            Value::Integer(-5),
+            Value::Null,
+        ];
+        for encoding in [
+            TextEncoding::Utf8,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ] {
+            let payload = encode_with(&values, encoding);
+            assert_eq!(parse_with(&payload, encoding).unwrap(), values);
+            let targets: Vec<FieldTarget> = (0..values.len())
+                .map(|field| FieldTarget { field, out: field })
+                .collect();
+            let mut out = vec![Value::Null; values.len()];
+            decode_projected_with(&payload, &targets, &mut out, encoding).unwrap();
+            assert_eq!(out, values);
+        }
+    }
+
+    #[test]
+    fn binary_collation_compares_raw_utf16_bytes() {
+        // In a UTF-16 database BINARY compares the stored bytes, so "😀"
+        // (D83D DE00) sorts before 'z' (007A) in little endian.
+        assert_eq!(
+            Collation::Binary.compare_text("😀", "z", TextEncoding::Utf16Le),
+            Ordering::Less
+        );
+        assert_eq!(
+            Collation::Binary.compare_text("😀", "z", TextEncoding::Utf16Be),
+            Ordering::Greater
+        );
+        // UTF-8 and the other collations keep their usual order.
+        assert_eq!(
+            Collation::Binary.compare_text("😀", "z", TextEncoding::Utf8),
+            Ordering::Greater
+        );
+        assert_eq!(
+            Collation::NoCase.compare_text("AbC", "aBc", TextEncoding::Utf16Le),
+            Ordering::Equal
+        );
+        assert_eq!(
+            Collation::RTrim.compare_text("a ", "a", TextEncoding::Utf16Le),
+            Ordering::Equal
+        );
     }
 
     #[test]

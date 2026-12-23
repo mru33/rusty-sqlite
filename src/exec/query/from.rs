@@ -1,6 +1,8 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+use crate::storage::pager::TextEncoding;
+
 /// Combined column count across all source tables.
 pub(in crate::exec) fn column_count(tables: &[SourceTable]) -> usize {
     tables.iter().map(|table| table.columns.len()).sum()
@@ -67,7 +69,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
         // columns instead of a rowid, which the read path does not model yet.
         Vec::new()
     } else {
-        readable_indexes(&entries, table_name, &def)
+        readable_indexes(&entries, table_name, &def, pager.header().text_encoding)
     };
 
     Ok(TableInfo {
@@ -535,6 +537,7 @@ pub(in crate::exec) fn pk_suffix_fields(
 pub(in crate::exec) fn index_key_info(
     def: &TableDef,
     terms: &[(usize, Option<String>, bool)],
+    encoding: TextEncoding,
 ) -> Result<(KeyInfo, Vec<usize>)> {
     let key: Vec<(usize, Option<String>)> = terms
         .iter()
@@ -564,7 +567,7 @@ pub(in crate::exec) fn index_key_info(
         fields.push(KeyField::ASC_BINARY);
     }
     Ok((
-        KeyInfo::new(fields),
+        KeyInfo::new(fields).with_encoding(encoding),
         suffix.iter().map(|(column, _)| *column).collect(),
     ))
 }
@@ -574,6 +577,7 @@ pub(in crate::exec) fn readable_indexes(
     entries: &[schema::SchemaEntry],
     table_name: &str,
     def: &TableDef,
+    encoding: TextEncoding,
 ) -> Vec<IndexInfo> {
     let mut indexes = Vec::new();
     for entry in entries
@@ -605,7 +609,7 @@ pub(in crate::exec) fn readable_indexes(
                 break;
             }
         }
-        if resolved && let Ok((key_info, pk_suffix)) = index_key_info(def, &terms) {
+        if resolved && let Ok((key_info, pk_suffix)) = index_key_info(def, &terms, encoding) {
             indexes.push(IndexInfo {
                 root: entry.root_page,
                 column_indices,

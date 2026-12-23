@@ -77,7 +77,7 @@ pub(in crate::exec) fn without_rowid_lookup(
     def: &TableDef,
     values: &[Value],
 ) -> Result<Option<Vec<Value>>> {
-    let key_info = without_rowid_key_info(def)?;
+    let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
     let probe: Vec<Value> = without_rowid_pk_columns(def)
         .iter()
         .map(|&column| values.get(column).cloned().unwrap_or(Value::Null))
@@ -106,8 +106,8 @@ pub(in crate::exec) fn insert_without_rowid_row(
     values: &[Value],
 ) -> Result<()> {
     let payload = without_rowid_payload(def, values, pager.header().text_encoding);
-    BtreeWriter::index_with_key_info(pager, root, without_rowid_key_info(def)?)
-        .insert_entry(&payload)?;
+    let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
+    BtreeWriter::index_with_key_info(pager, root, key_info).insert_entry(&payload)?;
     insert_index_entries(pager, indexes, values, None)
 }
 
@@ -121,9 +121,8 @@ pub(in crate::exec) fn delete_without_rowid_row(
 ) -> Result<()> {
     delete_index_entries(pager, indexes, values, None)?;
     let payload = without_rowid_payload(def, values, pager.header().text_encoding);
-    if !BtreeWriter::index_with_key_info(pager, root, without_rowid_key_info(def)?)
-        .delete_entry(&payload)?
-    {
+    let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
+    if !BtreeWriter::index_with_key_info(pager, root, key_info).delete_entry(&payload)? {
         return Err(Error::InvalidDatabase("row not found"));
     }
     Ok(())
@@ -132,7 +131,10 @@ pub(in crate::exec) fn delete_without_rowid_row(
 /// Key rules of a WITHOUT ROWID table b-tree: primary key fields (deduped by
 /// column and collation, inheriting the PK's collation and sort order) then
 /// the remaining payload columns ascending BINARY.
-pub(in crate::exec) fn without_rowid_key_info(def: &TableDef) -> Result<KeyInfo> {
+pub(in crate::exec) fn without_rowid_key_info(
+    def: &TableDef,
+    encoding: TextEncoding,
+) -> Result<KeyInfo> {
     let mut fields = Vec::new();
     let mut seen: Vec<(usize, Option<String>)> = Vec::new();
     for pk in &def.primary_key {
@@ -154,7 +156,7 @@ pub(in crate::exec) fn without_rowid_key_info(def: &TableDef) -> Result<KeyInfo>
             fields.push(KeyField::ASC_BINARY);
         }
     }
-    Ok(KeyInfo::new(fields))
+    Ok(KeyInfo::new(fields).with_encoding(encoding))
 }
 
 /// Enforces the implicit NOT NULL and uniqueness of a WITHOUT ROWID
@@ -183,7 +185,8 @@ pub(in crate::exec) fn check_without_rowid_pk(
     if key.iter().any(Value::is_nan) {
         return Ok(());
     }
-    if key_exists(pager, root, &key, &without_rowid_key_info(def)?)? {
+    let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
+    if key_exists(pager, root, &key, &key_info)? {
         let columns: Vec<String> = def
             .primary_key
             .iter()
@@ -263,7 +266,7 @@ pub(in crate::exec) fn execute_insert_without_rowid(
         .map(|column| column.name.clone())
         .collect();
     let indexes = load_indexes(pager, table_name, def)?;
-    let table_key = without_rowid_key_info(def)?;
+    let table_key = without_rowid_key_info(def, pager.header().text_encoding)?;
 
     let input_rows: Vec<Vec<Value>> = match &insert.source {
         InsertSource::Values(rows) => {

@@ -357,7 +357,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
     let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &update.table, TriggerTiming::After, &event)?;
 
-    let key_info = without_rowid_key_info(def)?;
+    let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
     let pk_columns = without_rowid_pk_columns(def);
 
     // WHERE is evaluated once against the snapshot; the primary keys it

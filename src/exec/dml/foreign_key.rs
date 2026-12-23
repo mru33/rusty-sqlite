@@ -56,7 +56,7 @@ pub(in crate::exec) fn parent_unique_indexes(
             .iter()
             .map(|column| (column.column, column.collation.clone(), column.descending))
             .collect();
-        let (key_info, pk_suffix) = index_key_info(def, &terms)?;
+        let (key_info, pk_suffix) = index_key_info(def, &terms, pager.header().text_encoding)?;
         let column_indices: Vec<usize> = auto.columns.iter().map(|column| column.column).collect();
         if def.without_rowid && auto.origin == IndexOrigin::PrimaryKey {
             // The table b-tree itself is the primary key index.
@@ -114,7 +114,7 @@ pub(in crate::exec) fn parent_unique_indexes(
         if !resolved {
             continue;
         }
-        let (key_info, pk_suffix) = index_key_info(def, &terms)?;
+        let (key_info, pk_suffix) = index_key_info(def, &terms, pager.header().text_encoding)?;
         indexes.push(IndexInfo {
             root: index_entry.root_page,
             column_indices,
@@ -195,7 +195,7 @@ pub(in crate::exec) fn resolve_parent_key(
     Ok(ParentKey {
         name,
         columns,
-        key_info: KeyInfo::new(fields),
+        key_info: KeyInfo::new(fields).with_encoding(pager.header().text_encoding),
         affinities,
         lookup,
     })

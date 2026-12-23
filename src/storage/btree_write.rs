@@ -327,7 +327,8 @@ impl<'p> BtreeWriter<'p> {
     /// Prefer [`Self::index_with_key_info`] when the index has collations or
     /// descending columns.
     pub fn index(pager: &'p mut Pager, root: u32) -> Self {
-        Self::index_with_key_info(pager, root, KeyInfo::empty())
+        let encoding = pager.header().text_encoding;
+        Self::index_with_key_info(pager, root, KeyInfo::empty().with_encoding(encoding))
     }
 
     /// Creates a writer for an index b-tree with the index's key rules.
