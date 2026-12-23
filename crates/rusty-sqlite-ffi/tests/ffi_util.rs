@@ -5,11 +5,11 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 
 use rusty_sqlite_ffi::{
-    SQLITE_EMPTY, SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK, sqlite3, sqlite3_complete,
+    SQLITE_EMPTY, SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK, sqlite3, sqlite3_complete, sqlite3_exec,
     sqlite3_finalize, sqlite3_free, sqlite3_free_table, sqlite3_get_table, sqlite3_incomplete,
     sqlite3_keyword_check, sqlite3_keyword_count, sqlite3_keyword_name, sqlite3_normalized_sql,
     sqlite3_open, sqlite3_prepare_v2, sqlite3_randomness, sqlite3_sleep, sqlite3_stmt,
-    sqlite3_version,
+    sqlite3_table_column_metadata, sqlite3_version,
 };
 
 fn c(text: &str) -> CString {
@@ -146,6 +146,131 @@ fn get_table_returns_names_and_rows() {
         );
         assert!(!error.is_null());
         sqlite3_free(error.cast());
+        assert_eq!(rusty_sqlite_ffi::sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn table_column_metadata_describes_columns() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+        let sql = c(
+            "CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT NOT NULL COLLATE NOCASE, c)",
+        );
+        assert_eq!(
+            sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()),
+            SQLITE_OK
+        );
+        let table = c("t");
+        let mut data_type: *const std::ffi::c_char = ptr::null();
+        let mut collation: *const std::ffi::c_char = ptr::null();
+        let mut not_null = 0;
+        let mut primary_key = 0;
+        let mut autoincrement = 0;
+
+        let column = c("a");
+        assert_eq!(
+            sqlite3_table_column_metadata(
+                db,
+                ptr::null(),
+                table.as_ptr(),
+                column.as_ptr(),
+                &mut data_type,
+                &mut collation,
+                &mut not_null,
+                &mut primary_key,
+                &mut autoincrement,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(CStr::from_ptr(data_type).to_str().unwrap(), "INTEGER");
+        assert_eq!(CStr::from_ptr(collation).to_str().unwrap(), "BINARY");
+        assert_eq!((not_null, primary_key, autoincrement), (1, 1, 1));
+
+        let column = c("b");
+        assert_eq!(
+            sqlite3_table_column_metadata(
+                db,
+                ptr::null(),
+                table.as_ptr(),
+                column.as_ptr(),
+                &mut data_type,
+                &mut collation,
+                &mut not_null,
+                &mut primary_key,
+                &mut autoincrement,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(CStr::from_ptr(data_type).to_str().unwrap(), "TEXT");
+        assert_eq!(CStr::from_ptr(collation).to_str().unwrap(), "NOCASE");
+        assert_eq!((not_null, primary_key, autoincrement), (1, 0, 0));
+
+        let column = c("c");
+        assert_eq!(
+            sqlite3_table_column_metadata(
+                db,
+                ptr::null(),
+                table.as_ptr(),
+                column.as_ptr(),
+                &mut data_type,
+                &mut collation,
+                &mut not_null,
+                &mut primary_key,
+                &mut autoincrement,
+            ),
+            SQLITE_OK
+        );
+        assert!(data_type.is_null());
+        assert_eq!(CStr::from_ptr(collation).to_str().unwrap(), "BINARY");
+        assert_eq!((not_null, primary_key, autoincrement), (0, 0, 0));
+
+        // A NULL column only checks the table.
+        assert_eq!(
+            sqlite3_table_column_metadata(
+                db,
+                ptr::null(),
+                table.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            SQLITE_OK
+        );
+        let missing = c("nope");
+        assert_eq!(
+            sqlite3_table_column_metadata(
+                db,
+                ptr::null(),
+                table.as_ptr(),
+                missing.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            SQLITE_ERROR
+        );
+        let absent = c("absent");
+        assert_eq!(
+            sqlite3_table_column_metadata(
+                db,
+                ptr::null(),
+                absent.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            SQLITE_ERROR
+        );
         assert_eq!(rusty_sqlite_ffi::sqlite3_close(db), SQLITE_OK);
     }
 }

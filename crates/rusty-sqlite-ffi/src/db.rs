@@ -93,6 +93,9 @@ pub struct sqlite3 {
     /// Named client data (`sqlite3_get_clientdata`) with its destructors.
     pub(crate) clientdata:
         HashMap<CString, (*mut c_void, Option<unsafe extern "C" fn(*mut c_void)>)>,
+    /// Cached declared type and collation strings returned by
+    /// `sqlite3_table_column_metadata`, keyed by (table, column).
+    pub(crate) metadata_cache: HashMap<(String, String), (Option<CString>, CString)>,
 }
 
 impl Drop for sqlite3 {
@@ -147,6 +150,7 @@ impl sqlite3 {
             zombie: false,
             last_error16: None,
             clientdata: HashMap::new(),
+            metadata_cache: HashMap::new(),
         }
     }
 

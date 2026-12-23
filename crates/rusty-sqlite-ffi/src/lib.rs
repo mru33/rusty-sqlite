@@ -149,7 +149,7 @@ pub use stmt::{
     sqlite3_db_handle, sqlite3_expanded_sql, sqlite3_finalize, sqlite3_normalized_sql,
     sqlite3_prepare_v2, sqlite3_reset, sqlite3_sql, sqlite3_step, sqlite3_stmt, sqlite3_stmt_busy,
     sqlite3_stmt_explain, sqlite3_stmt_isexplain, sqlite3_stmt_readonly, sqlite3_stmt_status,
-    sqlite3_transfer_bindings,
+    sqlite3_table_column_metadata, sqlite3_transfer_bindings,
 };
 pub use stmt::{
     sqlite3_column_database_name16, sqlite3_column_decltype16, sqlite3_column_origin_name16,

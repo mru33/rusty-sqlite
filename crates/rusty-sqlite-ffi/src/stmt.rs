@@ -2222,6 +2222,167 @@ pub unsafe extern "C" fn sqlite3_stmt_status(
     value
 }
 
+/// Metadata about a table column (`sqlite3_table_column_metadata`).
+///
+/// The declared type and collation sequence strings are cached on the
+/// connection and stay valid until it closes. A NULL `column` returns
+/// `SQLITE_OK` when the table exists. A missing table or column returns
+/// `SQLITE_ERROR` and sets the connection error.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `db_name`, `table` and `column`
+/// must be NULL or valid NUL-terminated strings; every output pointer must be
+/// NULL or writable for its type.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_table_column_metadata(
+    db: *mut sqlite3,
+    db_name: *const c_char,
+    table: *const c_char,
+    column: *const c_char,
+    data_type: *mut *const c_char,
+    collation: *mut *const c_char,
+    not_null: *mut c_int,
+    primary_key: *mut c_int,
+    autoincrement: *mut c_int,
+) -> c_int {
+    // SAFETY: every output pointer is NULL or writable per the contract.
+    unsafe {
+        if !data_type.is_null() {
+            *data_type = std::ptr::null();
+        }
+        if !collation.is_null() {
+            *collation = std::ptr::null();
+        }
+        if !not_null.is_null() {
+            *not_null = 0;
+        }
+        if !primary_key.is_null() {
+            *primary_key = 0;
+        }
+        if !autoincrement.is_null() {
+            *autoincrement = 0;
+        }
+    }
+    if db.is_null() || table.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is live per the caller contract.
+    let db = unsafe { &mut *db };
+    if !db_name.is_null()
+        && !unsafe { CStr::from_ptr(db_name) }
+            .to_bytes()
+            .eq_ignore_ascii_case(b"main")
+    {
+        db.set_error(SQLITE_ERROR, "no such table");
+        return SQLITE_ERROR;
+    }
+    // SAFETY: table is a valid C string per the caller contract.
+    let table_name = unsafe { CStr::from_ptr(table) }
+        .to_string_lossy()
+        .into_owned();
+    let column_name = if column.is_null() {
+        None
+    } else {
+        // SAFETY: column is a valid C string per the caller contract.
+        Some(
+            unsafe { CStr::from_ptr(column) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+
+    let schema_sql = {
+        let Some(pager) = db.pager.as_mut() else {
+            return SQLITE_MISUSE;
+        };
+        let mut params = Params::new();
+        params.push(Value::Text(table_name.clone()));
+        match executor::execute_with_params(
+            pager,
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            &params,
+        ) {
+            Ok(result) => result
+                .rows
+                .first()
+                .and_then(|row| row.first())
+                .map(Value::to_cli_string),
+            Err(err) => {
+                let code = code_for(&err);
+                db.set_error(code, message_for(&err));
+                return code;
+            }
+        }
+    };
+    let Some(schema_sql) = schema_sql else {
+        db.set_error(SQLITE_ERROR, format!("no such table: {table_name}"));
+        return SQLITE_ERROR;
+    };
+    let def = match parser::parse_statement(&schema_sql) {
+        Ok(Statement::CreateTable(create)) => create.def,
+        _ => {
+            db.set_error(SQLITE_ERROR, "could not read the table definition");
+            return SQLITE_ERROR;
+        }
+    };
+    let Some(column_name) = column_name else {
+        return SQLITE_OK;
+    };
+    let Some(index) = def
+        .columns
+        .iter()
+        .position(|definition| definition.name.eq_ignore_ascii_case(&column_name))
+    else {
+        db.set_error(SQLITE_ERROR, format!("no such column: {column_name}"));
+        return SQLITE_ERROR;
+    };
+    let definition = &def.columns[index];
+    let is_primary_key =
+        definition.rowid_alias || def.primary_key.iter().any(|key| key.column == index);
+    let key = (
+        table_name.to_ascii_lowercase(),
+        column_name.to_ascii_lowercase(),
+    );
+    let declared = definition.type_name.clone().map(cstring);
+    let collation_name = definition
+        .collation
+        .clone()
+        .unwrap_or_else(|| "BINARY".to_owned());
+    let entry = db
+        .metadata_cache
+        .entry(key)
+        .or_insert_with(|| (declared, cstring(collation_name)));
+    // SAFETY: every output pointer is NULL or writable per the contract.
+    unsafe {
+        if !data_type.is_null() {
+            *data_type = entry
+                .0
+                .as_ref()
+                .map_or(std::ptr::null(), |name| name.as_ptr());
+        }
+        if !collation.is_null() {
+            *collation = entry.1.as_ptr();
+        }
+        if !not_null.is_null() {
+            *not_null = c_int::from(
+                definition.rowid_alias
+                    || def.not_null.contains(&index)
+                    || (def.without_rowid && is_primary_key),
+            );
+        }
+        if !primary_key.is_null() {
+            *primary_key = c_int::from(is_primary_key);
+        }
+        if !autoincrement.is_null() {
+            *autoincrement = c_int::from(
+                def.autoincrement && definition.rowid_alias && def.primary_key.len() <= 1,
+            );
+        }
+    }
+    SQLITE_OK
+}
+
 /// Moves every parameter binding from one statement to another
 /// (`sqlite3_transfer_bindings`).
 ///
