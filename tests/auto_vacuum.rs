@@ -409,6 +409,69 @@ fn incremental_vacuum_pragma_reclaims_free_pages() {
 }
 
 #[test]
+fn full_auto_vacuum_relocates_a_trailing_root() {
+    let dir = temp_dir("trailing-root");
+    let db = dir.join("trailing-root.db");
+    let _ = fs::remove_file(&db);
+
+    let mut pager = Pager::open_or_create_with(&db, 1024, 0).unwrap();
+    executor::execute(&mut pager, "PRAGMA auto_vacuum=INCREMENTAL").unwrap();
+    executor::execute(&mut pager, "CREATE TABLE big(x)").unwrap();
+    let payload = "p".repeat(600);
+    for _ in 0..500 {
+        executor::execute(&mut pager, &format!("INSERT INTO big VALUES ('{payload}')")).unwrap();
+    }
+    executor::execute(&mut pager, "CREATE TABLE last(y)").unwrap();
+    executor::execute(&mut pager, "INSERT INTO last VALUES ('tail')").unwrap();
+    pager.commit().unwrap();
+
+    let root = |pager: &mut Pager| -> u32 {
+        let result = executor::execute(
+            pager,
+            "SELECT rootpage FROM sqlite_schema WHERE name='last'",
+        )
+        .unwrap();
+        match result.rows[0][0] {
+            Value::Integer(root) => u32::try_from(root).unwrap(),
+            ref other => panic!("unexpected root page {other:?}"),
+        }
+    };
+    let old_root = root(&mut pager);
+    assert_eq!(
+        old_root,
+        pager.db_size_pages(),
+        "the last table's root should be the trailing page"
+    );
+
+    // Switching to full mode makes the next commit compact the file. The
+    // root page has to move (and sqlite_schema follow it), or truncation
+    // would stop in front of it and leave free pages behind.
+    executor::execute(&mut pager, "PRAGMA auto_vacuum=FULL").unwrap();
+    pager.commit().unwrap();
+    executor::execute(&mut pager, "DELETE FROM big").unwrap();
+    pager.commit().unwrap();
+
+    assert_eq!(
+        pager.header().freelist_pages,
+        0,
+        "full auto-vacuum left free pages"
+    );
+    assert!(pager.db_size_pages() < old_root);
+    assert!(root(&mut pager) < old_root, "the schema root did not move");
+    let last = executor::execute(&mut pager, "SELECT y FROM last").unwrap();
+    assert_eq!(last.rows.len(), 1);
+    let check = executor::execute(&mut pager, "PRAGMA integrity_check").unwrap();
+    assert_eq!(check.rows[0][0], Value::Text("ok".to_owned()));
+    drop(pager);
+
+    if oracle_available() {
+        assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+        assert_eq!(sqlite3(&db, "SELECT y FROM last;").trim(), "tail");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn churn_keeps_pointer_maps_consistent() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

@@ -14,7 +14,7 @@ use crate::{
 use super::{
     Pager,
     header::{clamp_database_size, read_header},
-    ptrmap::{PTRMAP_BTREE, PTRMAP_FREEPAGE, PTRMAP_OVERFLOW1, PTRMAP_OVERFLOW2},
+    ptrmap::{PTRMAP_BTREE, PTRMAP_FREEPAGE, PTRMAP_OVERFLOW1, PTRMAP_OVERFLOW2, PTRMAP_ROOTPAGE},
 };
 
 /// Overwrites `target` with the contents of `source`, keeping the file's
@@ -177,8 +177,22 @@ impl Pager {
                     self.db_size_pages -= 1;
                     removed += 1;
                 }
-                // Moving a live root would require rewriting sqlite_schema;
-                // an unknown entry is not safe to touch either. Stop here.
+                Some((PTRMAP_ROOTPAGE, _)) => {
+                    // A root page has no parent to patch, but its entry in
+                    // sqlite_schema has to name its new page. The schema edit
+                    // may allocate or release pages, so refresh the map and
+                    // let the next iteration reclaim the vacated page.
+                    let Some(free) = self.find_free_page_below(last)? else {
+                        break;
+                    };
+                    self.relocate_page(last, free)?;
+                    // The vacated page is not on the freelist yet; adding it
+                    // lets the next iteration reclaim it (or reuse it) and
+                    // keeps the rebuilt map consistent in between.
+                    self.free_page(last)?;
+                    self.rebuild_pointer_map()?;
+                }
+                // An unknown entry is not safe to touch.
                 _ => break,
             }
         }
