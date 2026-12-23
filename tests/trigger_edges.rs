@@ -368,3 +368,137 @@ fn before_insert_nested_update_does_not_change_new() {
          SELECT * FROM log;",
     );
 }
+
+#[test]
+fn returning_on_a_view_uses_the_new_image() {
+    assert_script(
+        "view_returning",
+        "CREATE TABLE base(a, b);\
+         INSERT INTO base VALUES(1, 2);\
+         CREATE VIEW v AS SELECT a, b FROM base;\
+         CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN \
+             INSERT INTO base VALUES(NEW.a + 100, NEW.b + 100);\
+         END;\
+         CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN \
+             UPDATE base SET a = NEW.a + 100;\
+         END;\
+         CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN \
+             DELETE FROM base;\
+         END;\
+         INSERT INTO v VALUES(3, 4) RETURNING a, b;\
+         UPDATE v SET a = 10 RETURNING a, b;\
+         DELETE FROM v RETURNING a, b;\
+         SELECT * FROM base;",
+    );
+}
+
+#[test]
+fn view_column_affinity_is_not_applied_to_new() {
+    // A view does not apply the underlying column's affinity: NEW keeps the
+    // value as written, and RETURNING shows it unchanged.
+    assert_script(
+        "view_affinity",
+        "CREATE TABLE base(a INTEGER, b TEXT);\
+         CREATE VIEW v AS SELECT a, b FROM base;\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN \
+             INSERT INTO log VALUES(typeof(NEW.a) || ':' || NEW.a || ',' || typeof(NEW.b) || ':' || NEW.b);\
+         END;\
+         INSERT INTO v VALUES('5', 6) RETURNING a, typeof(a), b, typeof(b);\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn instead_of_view_images_keep_column_collations() {
+    assert_script(
+        "instead_of_collations",
+        "CREATE TABLE base(a TEXT COLLATE NOCASE);\
+         INSERT INTO base VALUES('abc');\
+         CREATE VIEW v AS SELECT a FROM base;\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN \
+             INSERT INTO log VALUES(NEW.a = 'ABC');\
+         END;\
+         CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN \
+             INSERT INTO log VALUES(OLD.a = 'ABC');\
+             INSERT INTO log VALUES(NEW.a = 'XYZ');\
+         END;\
+         CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN \
+             INSERT INTO log VALUES(OLD.a = 'ABC');\
+         END;\
+         INSERT INTO v VALUES('AbC');\
+         UPDATE v SET a = 'xyz';\
+         DELETE FROM v;\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn replace_delete_images_keep_column_collations() {
+    assert_script(
+        "replace_collations",
+        "PRAGMA recursive_triggers = on;\
+         CREATE TABLE t(a TEXT COLLATE NOCASE UNIQUE);\
+         INSERT INTO t VALUES('abc');\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER bd BEFORE DELETE ON t BEGIN \
+             INSERT INTO log VALUES('before ' || (OLD.a = 'ABC'));\
+         END;\
+         CREATE TRIGGER ad AFTER DELETE ON t BEGIN \
+             INSERT INTO log VALUES('after ' || (OLD.a = 'ABC'));\
+         END;\
+         INSERT OR REPLACE INTO t VALUES('AbC');\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn a_relation_without_the_column_does_not_shadow_new() {
+    // `new` has only column b, so NEW.a still resolves to the trigger row;
+    // NEW.b resolves to the FROM relation.
+    assert_script(
+        "shadow_fallback",
+        "CREATE TABLE t(a);\
+         CREATE TABLE new(b);\
+         INSERT INTO new VALUES(100), (200);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT NEW.a || '/' || NEW.b FROM new;\
+         END;\
+         INSERT INTO t VALUES(7);\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn nested_queries_restart_pseudo_table_shadowing() {
+    // A FROM relation named NEW shadows only in its own query scope: inside a
+    // subquery, NEW.a is the trigger row again unless that subquery has its
+    // own relation named NEW.
+    assert_script(
+        "shadow_reset",
+        "CREATE TABLE t(a);\
+         CREATE TABLE new(a);\
+         INSERT INTO new VALUES(100);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
+             INSERT INTO log WITH new AS (SELECT 100 AS a) SELECT (SELECT NEW.a) FROM new;\
+             INSERT INTO log SELECT 'on ' || (SELECT count(*) FROM new JOIN (SELECT 7 AS c) y ON NEW.a = y.c);\
+             INSERT INTO log SELECT 'sub ' || (SELECT count(*) FROM new JOIN (SELECT 7 AS c) y ON (SELECT NEW.a) = y.c);\
+             INSERT INTO log SELECT (SELECT (SELECT NEW.a) FROM new) FROM new;\
+         END;\
+         INSERT INTO t VALUES(7);\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn returning_in_a_trigger_body_is_rejected() {
+    assert_error(
+        "returning_in_trigger",
+        "CREATE TABLE t(a);",
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t VALUES(1) RETURNING a; END;",
+        "cannot use RETURNING in a trigger",
+    );
+}

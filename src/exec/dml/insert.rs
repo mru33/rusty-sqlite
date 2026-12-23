@@ -13,8 +13,7 @@ enum InsertTarget {
 pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
     ensure_writable_target(pager, insert.schema.as_deref(), &insert.table)?;
     if is_view(pager, &insert.table)? {
-        execute_insert_view(pager, insert)?;
-        return Ok(empty_result());
+        return execute_insert_view(pager, insert);
     }
     let (root, def, table_name) = load_table_for_write(pager, &insert.table)?;
     if def.without_rowid {
@@ -267,6 +266,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                         &columns,
                         conflict_rowid,
                         &conflict_values,
+                        &collations,
                         alias_index,
                         fire,
                     )? {
@@ -375,12 +375,15 @@ pub(in crate::exec) fn eval_returning(
     Ok(out)
 }
 
-pub(in crate::exec) fn execute_insert_view(pager: &mut Pager, insert: &Insert) -> Result<()> {
+pub(in crate::exec) fn execute_insert_view(
+    pager: &mut Pager,
+    insert: &Insert,
+) -> Result<QueryResult> {
     let event = TriggerEvent::Insert;
     if !trigger::has(pager, &insert.table, TriggerTiming::InsteadOf, &event)? {
         return Err(cannot_modify_view(&insert.table));
     }
-    let columns = view_columns(pager, &insert.table)?;
+    let (columns, collations, affinities) = view_column_meta(pager, &insert.table)?;
     let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
         Vec::new()
     } else if insert.columns.is_empty() {
@@ -414,6 +417,7 @@ pub(in crate::exec) fn execute_insert_view(pager: &mut Pager, insert: &Insert) -
         InsertSource::DefaultValues => vec![Vec::new()],
     };
 
+    let mut returned = Vec::new();
     for row in &input_rows {
         if row.len() != target_indices.len() {
             return Err(Error::Constraint(format!(
@@ -426,7 +430,8 @@ pub(in crate::exec) fn execute_insert_view(pager: &mut Pager, insert: &Insert) -
         for (value, &index) in row.iter().zip(&target_indices) {
             values[index] = value.clone();
         }
-        let new_image = RowImage::new(columns.clone(), values, None);
+        let new_image =
+            RowImage::collated(columns.clone(), values.clone(), None, collations.clone());
         trigger::fire(
             pager,
             &insert.table,
@@ -435,6 +440,22 @@ pub(in crate::exec) fn execute_insert_view(pager: &mut Pager, insert: &Insert) -
             None,
             Some(&new_image),
         )?;
+        if !insert.returning.is_empty() {
+            returned.push(eval_returning(
+                pager,
+                &insert.returning,
+                &insert.table,
+                &columns,
+                &values,
+                None,
+                &collations,
+                &affinities,
+            )?);
+        }
     }
-    finish(pager)
+    finish(pager)?;
+    Ok(QueryResult {
+        columns: returning_columns(&insert.returning, &columns),
+        rows: returned,
+    })
 }

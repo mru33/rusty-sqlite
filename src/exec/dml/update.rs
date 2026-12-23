@@ -5,8 +5,7 @@ use super::*;
 pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
     ensure_writable_target(pager, update.schema.as_deref(), &update.table)?;
     if is_view(pager, &update.table)? {
-        execute_update_view(pager, update)?;
-        return Ok(empty_result());
+        return execute_update_view(pager, update);
     }
     let (root, def, _) = load_table_for_write(pager, &update.table)?;
     if def.without_rowid {
@@ -201,6 +200,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                         &columns,
                         conflict_rowid,
                         &conflict_values,
+                        &collations,
                         alias_index,
                         fire,
                     )? {
@@ -259,6 +259,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                         &columns,
                         conflict_rowid,
                         &conflict_values,
+                        &collations,
                         alias_index,
                         fire,
                     )? {
@@ -523,7 +524,10 @@ pub(in crate::exec) fn execute_update_without_rowid(
     finish(pager)
 }
 
-pub(in crate::exec) fn execute_update_view(pager: &mut Pager, update: &Update) -> Result<()> {
+pub(in crate::exec) fn execute_update_view(
+    pager: &mut Pager,
+    update: &Update,
+) -> Result<QueryResult> {
     let assigned: Vec<String> = update
         .assignments
         .iter()
@@ -533,7 +537,7 @@ pub(in crate::exec) fn execute_update_view(pager: &mut Pager, update: &Update) -
     if !trigger::has(pager, &update.table, TriggerTiming::InsteadOf, &event)? {
         return Err(cannot_modify_view(&update.table));
     }
-    let columns = view_columns(pager, &update.table)?;
+    let (columns, collations, affinities) = view_column_meta(pager, &update.table)?;
     for (column, _) in &update.assignments {
         if !columns
             .iter()
@@ -542,15 +546,14 @@ pub(in crate::exec) fn execute_update_view(pager: &mut Pager, update: &Update) -
             return Err(Error::NoSuchColumn(column.clone()));
         }
     }
-    let collations = vec![Collation::Binary; columns.len()];
-    let affinities = vec![Affinity::Blob; columns.len()];
     let rows = execute_select(
         pager,
         &view_select(&update.table, update.filter.as_ref(), false),
     )?
     .rows;
+    let mut returned = Vec::new();
     for row in rows {
-        let old_image = RowImage::new(columns.clone(), row.clone(), None);
+        let old_image = RowImage::collated(columns.clone(), row.clone(), None, collations.clone());
         let mut new_values = row.clone();
         {
             let scope = [TableRow {
@@ -573,7 +576,12 @@ pub(in crate::exec) fn execute_update_view(pager: &mut Pager, update: &Update) -
                 new_values[index] = eval::eval_with(expr, &context, &mut hooks)?;
             }
         }
-        let new_image = RowImage::new(columns.clone(), new_values, None);
+        let new_image = RowImage::collated(
+            columns.clone(),
+            new_values.clone(),
+            None,
+            collations.clone(),
+        );
         trigger::fire(
             pager,
             &update.table,
@@ -582,6 +590,22 @@ pub(in crate::exec) fn execute_update_view(pager: &mut Pager, update: &Update) -
             Some(&old_image),
             Some(&new_image),
         )?;
+        if !update.returning.is_empty() {
+            returned.push(eval_returning(
+                pager,
+                &update.returning,
+                &update.table,
+                &columns,
+                &new_values,
+                None,
+                &collations,
+                &affinities,
+            )?);
+        }
     }
-    finish(pager)
+    finish(pager)?;
+    Ok(QueryResult {
+        columns: returning_columns(&update.returning, &columns),
+        rows: returned,
+    })
 }
