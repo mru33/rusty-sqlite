@@ -121,7 +121,6 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - Long-lived `Rc<TableDef>` used across trigger phases.
 - `-shm` coordination / stale WAL index.
 - Read-only open can observe a torn main DB during a concurrent checkpoint.
-- `PRAGMA wal_checkpoint` via SQL always returns busy=1 (implicit transaction wraps every pragma).
 
 ### Name resolution / scope
 - Qualified lookup stops at the first same-named source (SQLite: unique match or "ambiguous column name").
@@ -148,7 +147,7 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - Compound SELECT ORDER BY on a tied key breaks ties differently (SQLite orders by full row).
 - `sql_complete` counts the `END` of a `CASE` expression as a trigger's `END`.
 - `PRAGMA synchronous=FULL|OFF|NORMAL` rejected by the parser (numeric levels work).
-- `PRAGMA schema_version=N` applies (no-op in SQLite 3.55); `journal_mode=off` always accepted; `defer_foreign_keys` outside a transaction resets immediately.
+- `defer_foreign_keys` outside a transaction resets immediately (SQLite keeps it until the next transaction ends).
 - `.dump` differences: `unistr()` missing, ordering, `sqlite_stat`, options, IF NOT EXISTS deviation.
 - `table_list` misses temp objects/virtual tables; `index_list` partial/expression `unique`; `table_info` view column type text.
 - Oracle path hardcoded as `no rust/sqlite3`; make it env-configurable and fail loudly when it is missing.
@@ -160,7 +159,7 @@ High risk first:
   RETURNING are pinned as known gaps in `tests/wr_modifiers.rs`.
 - WITHOUT ROWID writes with DESC/collated PK, secondary indexes and
   PK-changing UPDATE.
-- `PRAGMA wal_checkpoint` via SQL and the remaining WAL/`-shm` corners.
+- The remaining WAL/`-shm` corners.
 - Trigger recursion limit (`triggers nested too deep`).
 - `.dump` replay and the untested dot-commands.
 - PRAGMA setters and introspection (schema_version, synchronous, cache_size,

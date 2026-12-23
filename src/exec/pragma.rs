@@ -65,7 +65,7 @@
 //! | `read_uncommitted` | implemented-noop | stored; only meaningful with a shared cache |
 //! | `recursive_triggers` | implemented-real | |
 //! | `reverse_unordered_selects` | implemented-noop | stored; output order lives in the executor |
-//! | `schema_version` | implemented-real | values are truncated to i32 (pager gap) |
+//! | `schema_version` | implemented-real | the setter is ignored like SQLite 3.55; the read is truncated to i32 |
 //! | `secure_delete` | implemented-real | page-level: freed pages are zeroed; deleted cell bytes inside a page are not yet overwritten |
 //! | `short_column_names` | implemented-noop | stored; result-column naming lives in the executor |
 //! | `shrink_memory` | implemented-noop | frees caches; our cache is already bounded |
@@ -168,13 +168,20 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             |pager| pager.header().application_id,
             Some(Pager::set_application_id),
         ),
-        "schema_version" => integer_pragma(
-            pager,
-            pragma,
-            "schema_version",
-            |pager| pager.header().schema_cookie,
-            Some(Pager::set_schema_version),
-        ),
+        // SQLite 3.55 keeps this pragma for compatibility but ignores the
+        // setter, so the schema cookie only moves when the schema changes.
+        "schema_version" => {
+            if pragma.value.is_some() {
+                Ok(empty())
+            } else {
+                Ok(result(
+                    &["schema_version"],
+                    vec![vec![Value::Integer(i64::from(
+                        pager.header().schema_cookie as i32,
+                    ))]],
+                ))
+            }
+        }
         "page_size" => page_size(pager, pragma),
         "page_count" => integer_pragma(pager, pragma, "page_count", Pager::db_size_pages, None),
         "freelist_count" => integer_pragma(

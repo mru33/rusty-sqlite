@@ -169,35 +169,20 @@ fn sql_or_ours(db: &Path, sql: &str, oracle: bool) -> String {
 }
 
 #[test]
-fn schema_version_setter_invalidates_the_schema_cache() {
-    let db = setup("schema_version");
-    // The setter is not a no-op: it stores the new cookie and drops the cached
-    // schema, so the reload after it still sees the tables created earlier.
-    let first = ours(
-        &db,
-        "CREATE TABLE t(a);\
-         CREATE TABLE u(b);\
-         PRAGMA schema_version=7;\
-         PRAGMA schema_version;\
-         SELECT name FROM sqlite_schema WHERE name IN ('t', 'u') ORDER BY name;",
+fn schema_version_setter_is_ignored_like_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // SQLite 3.55 ignores `PRAGMA schema_version=N`; the cookie only moves
+    // when the schema itself changes.
+    assert_matches_oracle(
+        "schema_version_setter",
+        "PRAGMA schema_version;\
+         CREATE TABLE t(a); PRAGMA schema_version;\
+         PRAGMA schema_version=7; PRAGMA schema_version;\
+         DROP TABLE t; PRAGMA schema_version;",
     );
-    assert_eq!(first, "7\nt\nu");
-
-    // The cookie is in the header, so a fresh connection reads it back.
-    let reopened = ours(&db, "PRAGMA schema_version; SELECT count(*) FROM t;");
-    assert_eq!(reopened, "7\n0");
-
-    // A dropped table disappears on the reload that follows the next set.
-    let dropped = ours(
-        &db,
-        "DROP TABLE u;\
-         PRAGMA schema_version=9;\
-         PRAGMA schema_version;\
-         SELECT name FROM sqlite_schema WHERE name IN ('t', 'u') ORDER BY name;",
-    );
-    assert_eq!(dropped, "9\nt");
-
-    cleanup(&db);
 }
 
 #[test]
