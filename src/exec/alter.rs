@@ -1583,7 +1583,13 @@ fn probe_table_ref(
         (Some(alias), _) => alias.clone(),
         (None, TableSource::Table(name) | TableSource::CteRef(name)) => name.clone(),
         (None, TableSource::RecursiveCte(cte)) => cte.name.clone(),
-        (None, TableSource::Subquery(_)) => return,
+        (
+            None,
+            TableSource::Subquery(_)
+            | TableSource::Function { .. }
+            | TableSource::Join(_)
+            | TableSource::TableValuedFunction { .. },
+        ) => return,
     };
     let underlying = match &table.source {
         TableSource::Table(name) => Some(name.clone()),
@@ -1727,8 +1733,8 @@ fn probe_statement(
         Statement::Update(update) => {
             let mut local = scope.to_vec();
             local.push((update.table.clone(), Some(update.table.clone())));
-            for (_, expr) in &update.assignments {
-                probe_expr(expr, &local, probe);
+            for assignment in &update.assignments {
+                probe_expr(&assignment.value, &local, probe);
             }
             if let Some(filter) = &update.filter {
                 probe_expr(filter, &local, probe);
@@ -1750,6 +1756,22 @@ fn probe_expr(expr: &Expr, scope: &[(String, Option<String>)], probe: &mut Colum
     match expr {
         Expr::Literal(_) | Expr::Parameter(_) | Expr::TriggerValue { .. } => {}
         Expr::Column { table, name } => probe.column(table.as_deref(), name, scope),
+        Expr::Filter { function, filter } => {
+            probe_expr(function, scope, probe);
+            probe_expr(filter, scope, probe);
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            probe_expr(expr, scope, probe);
+            if let Some(args) = function_args {
+                for arg in args {
+                    probe_expr(arg, scope, probe);
+                }
+            }
+        }
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::Collate { expr, .. }
@@ -1846,7 +1868,7 @@ fn probe_object(sql: &str, kind: &str, table: &str, column: &str) -> ColumnProbe
     match kind {
         "view" => {
             if let Ok(view) = parser::parse_view_def(sql) {
-                probe_select(&view.select, &[], &mut probe);
+                probe_query(&view.select, &[], &mut probe);
             }
         }
         "trigger" => {

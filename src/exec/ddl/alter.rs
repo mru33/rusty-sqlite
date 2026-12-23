@@ -193,6 +193,8 @@ fn rename_virtual_table_name(sql: &str, old: &str, new: &str) -> Result<String> 
     let mut out = sql.to_owned();
     out.replace_range(token.start..token.end, &alter::quote_ident(new));
     Ok(out)
+}
+
 /// Reparses every trigger against the current schema.
 ///
 /// SQLite reparses dependent objects after a `RENAME`/`DROP COLUMN` edit and
@@ -787,6 +789,22 @@ pub(in crate::exec) fn expr_mentions_column(expr: &Expr, name: &str) -> bool {
 pub(in crate::exec) fn expr_column_refs(expr: &Expr, out: &mut Vec<(Option<String>, String)>) {
     match expr {
         Expr::Column { table, name } => out.push((table.clone(), name.clone())),
+        Expr::Filter { function, filter } => {
+            expr_column_refs(function, out);
+            expr_column_refs(filter, out);
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            expr_column_refs(expr, out);
+            if let Some(args) = function_args {
+                for arg in args {
+                    expr_column_refs(arg, out);
+                }
+            }
+        }
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::Collate { expr, .. }
