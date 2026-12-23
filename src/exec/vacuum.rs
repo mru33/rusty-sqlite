@@ -96,7 +96,15 @@ pub fn execute(pager: &mut Pager, vacuum: &Vacuum) -> Result<()> {
         {
             return Err(Error::Message("output file already exists".to_owned()));
         }
-        build(pager, &target, page_size, reserved_space, true)?;
+        if let Err(err) = build(pager, &target, page_size, reserved_space, true) {
+            // Like SQLite's backup API, a failed VACUUM INTO rolls the
+            // target back to an empty database instead of leaving a
+            // half-written file that a retry would then refuse.
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&target) {
+                let _ = file.set_len(0);
+            }
+            return Err(err);
+        }
         sync_parent_directory(&target);
         return Ok(());
     }
