@@ -773,21 +773,21 @@ fn cli_double_dash_allows_a_database_named_like_an_option() {
 }
 
 #[test]
-fn cli_memory_database_is_refused_without_creating_a_file() {
+fn cli_memory_database_works_without_creating_a_file() {
     let dir = temp_dir("memory");
 
     let output = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
         .arg(":memory:")
-        .arg("SELECT 1;")
+        .arg("CREATE TABLE t(a); INSERT INTO t VALUES(1); SELECT * FROM t;")
         .current_dir(&dir)
         .output()
         .expect("failed to run the CLI");
-    assert!(!output.status.success(), ":memory: is not supported yet");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains(":memory:"),
+        output.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
     assert!(
         std::fs::read_dir(&dir).unwrap().next().is_none(),
         "no file named :memory: may be created"
