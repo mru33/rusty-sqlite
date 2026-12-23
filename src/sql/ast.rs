@@ -945,6 +945,27 @@ pub struct Select {
     pub values: Option<Vec<Vec<Expr>>>,
 }
 
+impl Select {
+    /// A SELECT-shaped term holding only `VALUES` rows.
+    #[must_use]
+    pub fn values(rows: Vec<Vec<Expr>>) -> Self {
+        Self {
+            with: None,
+            distinct: false,
+            items: Vec::new(),
+            from: Vec::new(),
+            filter: None,
+            group_by: Vec::new(),
+            having: None,
+            window_defs: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            values: Some(rows),
+        }
+    }
+}
+
 /// Where an INSERT gets its rows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InsertSource {
@@ -1774,6 +1795,7 @@ impl TableDef {
 }
 
 /// Collects the unqualified column names an expression reads.
+#[allow(clippy::too_many_lines)]
 pub fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Literal(_)

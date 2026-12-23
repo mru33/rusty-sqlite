@@ -11,6 +11,11 @@ enum InsertTarget {
 
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
+    if insert.with.is_some() {
+        let mut resolved = insert.clone();
+        resolve_insert_ctes(&mut resolved)?;
+        return execute_insert(pager, &resolved);
+    }
     ensure_writable_target(pager, insert.schema.as_deref(), &insert.table)?;
     if is_view(pager, &insert.table)? {
         execute_insert_view(pager, insert)?;

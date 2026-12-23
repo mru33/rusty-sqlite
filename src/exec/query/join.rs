@@ -609,7 +609,17 @@ pub(in crate::exec) fn resolves_outside_right(
             resolves_outside_right(function, tables, info)
                 && resolves_outside_right(filter, tables, info)
         }
-        Expr::InTable { expr, .. } => resolves_outside_right(expr, tables, info),
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            resolves_outside_right(expr, tables, info)
+                && function_args
+                    .iter()
+                    .flatten()
+                    .all(|arg| resolves_outside_right(arg, tables, info))
+        }
         // A subquery can reference the joined table through its own FROM or
         // enclosing scope, which the left-only evaluation would not see.
         Expr::Row(_)

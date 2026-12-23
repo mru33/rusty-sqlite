@@ -1,14 +1,36 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sql::ast::NullsOrder;
+
+/// One ORDER BY key: the resolved expression, its direction and an explicit
+/// NULLS FIRST/LAST.
+pub(in crate::exec) type OrderTermKey = (Expr, bool, Option<NullsOrder>);
 
 pub(in crate::exec) fn compare_order_keys(
     left: &[SortKey],
     right: &[SortKey],
-    terms: &[(Expr, bool)],
+    terms: &[OrderTermKey],
 ) -> Ordering {
-    for (index, (_, descending)) in terms.iter().enumerate() {
+    for (index, (_, descending, nulls)) in terms.iter().enumerate() {
         let (left_value, collation) = &left[index];
-        let ordering = left_value.sort_cmp_with(&right[index].0, *collation);
+        let right_value = &right[index].0;
+        if let Some(nulls) = nulls {
+            let left_null = left_value.is_null();
+            let right_null = right_value.is_null();
+            if left_null != right_null {
+                let ordering = if left_null {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+                return if *nulls == NullsOrder::First {
+                    ordering
+                } else {
+                    ordering.reverse()
+                };
+            }
+        }
+        let ordering = left_value.sort_cmp_with(right_value, *collation);
         let ordering = if *descending {
             ordering.reverse()
         } else {
@@ -21,7 +43,7 @@ pub(in crate::exec) fn compare_order_keys(
     Ordering::Equal
 }
 
-pub(in crate::exec) fn sort_rows_by_keys(rows: &mut [KeyedRow], terms: &[(Expr, bool)]) {
+pub(in crate::exec) fn sort_rows_by_keys(rows: &mut [KeyedRow], terms: &[OrderTermKey]) {
     rows.sort_by(|(left, _), (right, _)| compare_order_keys(left, right, terms));
 }
 

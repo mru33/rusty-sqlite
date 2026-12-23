@@ -317,8 +317,11 @@ pub(in crate::exec) fn execute_statement(
                 rows: Vec::new(),
             })
         }
-        Statement::Values(_) => Err(Error::Unsupported("VALUES statement")),
-        Statement::CreateTableAs(_) => Err(Error::Unsupported("CREATE TABLE AS")),
+        Statement::Values(values) => execute_select(pager, &Select::values(values.rows.clone())),
+        Statement::CreateTableAs(create) => {
+            execute_create_table_as(pager, create)?;
+            Ok(empty_result())
+        }
         Statement::CreateVirtualTable(create) => {
             Err(Error::Message(format!("no such module: {}", create.module)))
         }

@@ -5,6 +5,9 @@ pub(in crate::exec) fn execute_create_trigger(
     pager: &mut Pager,
     create: &CreateTrigger,
 ) -> Result<()> {
+    if create.temp {
+        return Err(Error::Unsupported("temporary triggers"));
+    }
     ensure_writable_schema(pager, create.schema.as_deref())?;
     ensure_writable_schema(pager, create.table_schema.as_deref())?;
     if create.name.to_ascii_lowercase().starts_with("sqlite_") {

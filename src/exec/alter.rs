@@ -959,6 +959,7 @@ fn check_column(table: Option<&str>, name: &str, scope: &[String], trigger: &str
     )))
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_expr(expr: &Expr, scope: &[String], trigger: &str) -> Result<()> {
     match expr {
         Expr::Literal(_) | Expr::Parameter(_) | Expr::TriggerValue { .. } => Ok(()),

@@ -1,7 +1,11 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sql::ast::{ColumnDef, CreateTableAs};
 
 pub(in crate::exec) fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
+    if create.temp {
+        return Err(Error::Unsupported("temporary tables"));
+    }
     ensure_writable_schema(pager, create.schema.as_deref())?;
     if create.def.without_rowid {
         validate_without_rowid_primary_key(&create.name, &create.def)?;
@@ -74,4 +78,130 @@ pub(in crate::exec) fn execute_create_table(pager: &mut Pager, create: &CreateTa
     pager.set_schema_format(4)?;
     pager.bump_schema_cookie();
     finish(pager)
+}
+
+/// `CREATE TABLE ... AS <query>`: runs the query, then creates the table from
+/// its columns and fills it with its rows.
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn execute_create_table_as(
+    pager: &mut Pager,
+    create: &CreateTableAs,
+) -> Result<()> {
+    if create.temp {
+        return Err(Error::Unsupported("temporary tables"));
+    }
+    ensure_writable_schema(pager, create.schema.as_deref())?;
+    let entries = schema::load(pager)?;
+    if entries
+        .iter()
+        .any(|entry| entry.kind != "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
+    {
+        if create.if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::Constraint(format!(
+            "table {} already exists",
+            create.name
+        )));
+    }
+    let result = execute_query(pager, &create.select)?;
+
+    let mut names: Vec<String> = Vec::new();
+    for (index, column) in result.columns.iter().enumerate() {
+        let mut name = if column.is_empty() {
+            format!("column{}", index + 1)
+        } else {
+            column.clone()
+        };
+        while names
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            name.push_str(":1");
+        }
+        names.push(name);
+    }
+    let def = TableDef {
+        columns: names
+            .iter()
+            .map(|name| ColumnDef {
+                name: name.clone(),
+                rowid_alias: false,
+                collation: None,
+                type_name: None,
+                generated: None,
+            })
+            .collect(),
+        without_rowid: false,
+        strict: false,
+        primary_key: Vec::new(),
+        not_null: Vec::new(),
+        defaults: Vec::new(),
+        checks: Vec::new(),
+        auto_indexes: Vec::new(),
+        autoincrement: false,
+        foreign_keys: Vec::new(),
+    };
+    let sql = format!(
+        "CREATE TABLE {}({})",
+        create.name,
+        names
+            .iter()
+            .map(|name| ctas_name(name))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    execute_create_table(
+        pager,
+        &CreateTable {
+            name: create.name.clone(),
+            schema: create.schema.clone(),
+            def,
+            sql,
+            if_not_exists: false,
+            temp: false,
+        },
+    )?;
+    if result.rows.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<Vec<Expr>> = result
+        .rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|value| Expr::Literal(value_to_literal(value)))
+                .collect()
+        })
+        .collect();
+    execute_insert(
+        pager,
+        &Insert {
+            table: create.name.clone(),
+            schema: create.schema.clone(),
+            alias: None,
+            with: None,
+            columns: Vec::new(),
+            source: InsertSource::Values(rows),
+            conflict: None,
+            upserts: Vec::new(),
+            returning: Vec::new(),
+        },
+    )?;
+    Ok(())
+}
+
+/// Quotes a column name for the schema text of a CTAS, if it needs it.
+fn ctas_name(name: &str) -> String {
+    let simple = !name.is_empty()
+        && !name
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if simple {
+        name.to_owned()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
 }

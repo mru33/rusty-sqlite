@@ -75,6 +75,7 @@ fn expand_row_values(expr: &mut Expr) {
     rewrite_row_root(expr);
 }
 
+#[allow(clippy::too_many_lines)]
 fn expand_children(expr: &mut Expr) {
     match expr {
         Expr::Literal(_)

@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sql::ast::NullsOrder;
 
 /// Collects the aggregate calls of an expression into `specs`.
 #[allow(clippy::too_many_lines)]
@@ -135,13 +136,15 @@ pub(in crate::exec) fn collect_aggregates(
     }
 }
 
-pub(in crate::exec) fn is_aggregate_query(select: &Select, order_terms: &[(Expr, bool)]) -> bool {
+pub(in crate::exec) fn is_aggregate_query(select: &Select, order_terms: &[OrderTermKey]) -> bool {
     !select.group_by.is_empty()
         || select.having.is_some()
         || select.items.iter().any(|item| {
             matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate_through_windows(expr))
         })
-        || order_terms.iter().any(|(expr, _)| contains_aggregate(expr))
+        || order_terms
+            .iter()
+            .any(|(expr, _, _)| contains_aggregate(expr))
 }
 
 /// Whether an expression contains a window function.
@@ -580,10 +583,29 @@ pub(in crate::exec) fn substitute_aggregates(
             name,
             args,
             distinct,
-            ..
-        } if eval::is_aggregate(name, args.len()) => Expr::Literal(value_to_literal(aggregate(
-            name, args, *distinct, rows, source, outer, pager,
-        )?)),
+            order_by,
+        } if eval::is_aggregate(name, args.len()) => {
+            let ordered = filtered_and_ordered_rows(rows, None, order_by, source, outer, pager)?;
+            Expr::Literal(value_to_literal(aggregate(
+                name, args, *distinct, &ordered, source, outer, pager,
+            )?))
+        }
+        Expr::Filter { function, filter } => {
+            let Expr::Function {
+                name,
+                args,
+                distinct,
+                order_by,
+            } = &**function
+            else {
+                return Err(Error::Unsupported("FILTER on non-window aggregates"));
+            };
+            let ordered =
+                filtered_and_ordered_rows(rows, Some(filter), order_by, source, outer, pager)?;
+            Expr::Literal(value_to_literal(aggregate(
+                name, args, *distinct, &ordered, source, outer, pager,
+            )?))
+        }
         Expr::Function {
             name,
             args,
@@ -693,10 +715,6 @@ pub(in crate::exec) fn substitute_aggregates(
             expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
             subquery: subquery.clone(),
             not: *not,
-        },
-        Expr::Filter { function, filter } => Expr::Filter {
-            function: Box::new(substitute_aggregates(function, rows, source, outer, pager)?),
-            filter: Box::new(substitute_aggregates(filter, rows, source, outer, pager)?),
         },
         Expr::InTable {
             expr,
@@ -856,4 +874,75 @@ pub(in crate::exec) fn aggregate_values(
         accumulator.step(value);
     }
     accumulator.finish()
+}
+
+/// Rows of a group kept by an aggregate `FILTER` and sorted by its `ORDER BY`.
+fn filtered_and_ordered_rows<'a>(
+    rows: &[&'a SourceRow],
+    filter: Option<&Expr>,
+    order_by: &[OrderTerm],
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Vec<&'a SourceRow>> {
+    let mut kept: Vec<&'a SourceRow> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let scope = row_scope(&source.tables, row);
+        let context = RowContext::nested(&scope, outer);
+        if let Some(filter) = filter {
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            if !eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+                continue;
+            }
+        }
+        kept.push(*row);
+    }
+    if order_by.is_empty() {
+        return Ok(kept);
+    }
+    let mut keyed: Vec<(Vec<(Value, Collation)>, &'a SourceRow)> = Vec::with_capacity(kept.len());
+    for row in kept {
+        let scope = row_scope(&source.tables, row);
+        let context = RowContext::nested(&scope, outer);
+        let mut keys = Vec::with_capacity(order_by.len());
+        for term in order_by {
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            let value = eval::eval_with(&term.expr, &context, &mut hooks)?;
+            keys.push((value, scope_collation(&term.expr, &source.tables, outer)));
+        }
+        keyed.push((keys, row));
+    }
+    keyed.sort_by(|(left, _), (right, _)| {
+        for (index, term) in order_by.iter().enumerate() {
+            let (left_value, collation) = &left[index];
+            let right_value = &right[index].0;
+            if let Some(nulls) = term.nulls {
+                let left_null = left_value.is_null();
+                let right_null = right_value.is_null();
+                if left_null != right_null {
+                    let ordering = if left_null {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    };
+                    return if nulls == NullsOrder::First {
+                        ordering
+                    } else {
+                        ordering.reverse()
+                    };
+                }
+            }
+            let ordering = left_value.sort_cmp_with(right_value, *collation);
+            let ordering = if term.descending {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        Ordering::Equal
+    });
+    Ok(keyed.into_iter().map(|(_, row)| row).collect())
 }

@@ -969,6 +969,105 @@ impl CteResolver {
         Ok(())
     }
 
+    fn resolve_insert(&mut self, insert: &mut Insert) -> Result<()> {
+        let pushed = match insert.with.take() {
+            Some(with) => {
+                self.push(&with)?;
+                true
+            }
+            None => false,
+        };
+        match &mut insert.source {
+            InsertSource::Select(query) => self.resolve_query(query)?,
+            InsertSource::Values(rows) => {
+                for row in rows {
+                    for expr in row {
+                        self.resolve_expr(expr)?;
+                    }
+                }
+            }
+            InsertSource::DefaultValues => {}
+        }
+        for upsert in &mut insert.upserts {
+            if let Some(target) = &mut upsert.target
+                && let Some(filter) = &mut target.filter
+            {
+                self.resolve_expr(filter)?;
+            }
+            match &mut upsert.action {
+                UpsertAction::DoNothing => {}
+                UpsertAction::DoUpdate {
+                    assignments,
+                    filter,
+                } => {
+                    for (_, expr) in assignments {
+                        self.resolve_expr(expr)?;
+                    }
+                    if let Some(filter) = filter {
+                        self.resolve_expr(filter)?;
+                    }
+                }
+            }
+        }
+        for item in &mut insert.returning {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.resolve_expr(expr)?;
+            }
+        }
+        if pushed {
+            self.pop();
+        }
+        Ok(())
+    }
+
+    fn resolve_update(&mut self, update: &mut Update) -> Result<()> {
+        let pushed = match update.with.take() {
+            Some(with) => {
+                self.push(&with)?;
+                true
+            }
+            None => false,
+        };
+        self.resolve_from(&mut update.from)?;
+        for assignment in &mut update.assignments {
+            self.resolve_expr(&mut assignment.value)?;
+        }
+        if let Some(filter) = &mut update.filter {
+            self.resolve_expr(filter)?;
+        }
+        for item in &mut update.returning {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.resolve_expr(expr)?;
+            }
+        }
+        if pushed {
+            self.pop();
+        }
+        Ok(())
+    }
+
+    fn resolve_delete(&mut self, delete: &mut Delete) -> Result<()> {
+        let pushed = match delete.with.take() {
+            Some(with) => {
+                self.push(&with)?;
+                true
+            }
+            None => false,
+        };
+        if let Some(filter) = &mut delete.filter {
+            self.resolve_expr(filter)?;
+        }
+        for item in &mut delete.returning {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.resolve_expr(expr)?;
+            }
+        }
+        if pushed {
+            self.pop();
+        }
+        Ok(())
+    }
+
     fn resolve_query(&mut self, query: &mut Query) -> Result<()> {
         match query {
             Query::Select(select) => self.resolve_select(select),
@@ -1062,6 +1161,7 @@ impl CteResolver {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn resolve_expr(&mut self, expr: &mut Expr) -> Result<()> {
         match expr {
             Expr::Subquery(query) => self.resolve_query(query)?,
@@ -1540,6 +1640,21 @@ impl ParentKey {
             }
         }
     }
+}
+
+/// Resolves the CTEs of an `INSERT` (from a leading `WITH`) in its parts.
+pub(in crate::exec) fn resolve_insert_ctes(insert: &mut Insert) -> Result<()> {
+    CteResolver::default().resolve_insert(insert)
+}
+
+/// Resolves the CTEs of an `UPDATE` (from a leading `WITH`) in its parts.
+pub(in crate::exec) fn resolve_update_ctes(update: &mut Update) -> Result<()> {
+    CteResolver::default().resolve_update(update)
+}
+
+/// Resolves the CTEs of a `DELETE` (from a leading `WITH`) in its parts.
+pub(in crate::exec) fn resolve_delete_ctes(delete: &mut Delete) -> Result<()> {
+    CteResolver::default().resolve_delete(delete)
 }
 
 #[cfg(test)]

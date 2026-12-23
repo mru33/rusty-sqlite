@@ -3,6 +3,11 @@ use super::*;
 
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
+    if delete.with.is_some() {
+        let mut resolved = delete.clone();
+        resolve_delete_ctes(&mut resolved)?;
+        return execute_delete(pager, &resolved);
+    }
     ensure_writable_target(pager, delete.schema.as_deref(), &delete.table)?;
     if is_view(pager, &delete.table)? {
         execute_delete_view(pager, delete)?;
@@ -31,7 +36,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         let matches = match filter {
             Some(filter) => {
                 let scope = [TableRow {
-                    name: &delete.table,
+                    name: delete.alias.as_deref().unwrap_or(&delete.table),
                     columns: &columns,
                     values: &values,
                     collations: &collations,
@@ -136,7 +141,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
         let matches = match filter {
             Some(filter) => {
                 let scope = [TableRow {
-                    name: &delete.table,
+                    name: delete.alias.as_deref().unwrap_or(&delete.table),
                     columns: &columns,
                     values: &values,
                     collations: &collations,

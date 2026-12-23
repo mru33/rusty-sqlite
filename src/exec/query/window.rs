@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sql::ast::NullsOrder;
 
 pub(in crate::exec) fn is_window_only_function(name: &str) -> bool {
     WINDOW_ONLY_FUNCTIONS
@@ -450,6 +451,22 @@ pub(in crate::exec) fn compare_window_keys(
 ) -> Ordering {
     for (index, term) in terms.iter().enumerate() {
         let collation = collations.get(index).copied().unwrap_or_default();
+        if let Some(nulls) = term.nulls {
+            let left_null = left[index].is_null();
+            let right_null = right[index].is_null();
+            if left_null != right_null {
+                let ordering = if left_null {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+                return if nulls == NullsOrder::First {
+                    ordering
+                } else {
+                    ordering.reverse()
+                };
+            }
+        }
         let ordering = left[index].sort_cmp_with(&right[index], collation);
         let ordering = if term.descending {
             ordering.reverse()

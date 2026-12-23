@@ -34,6 +34,40 @@ pub(in crate::exec) fn execute_select_inner(
     Ok(execute_select_scalar(pager, select, outer)?.result)
 }
 
+/// Evaluates a `VALUES` term: one row per expression list, with the columns
+/// named `column1`, `column2`, ...
+fn execute_values_rows(
+    pager: &mut Pager,
+    rows: &[Vec<Expr>],
+    outer: Option<&RowContext<'_>>,
+) -> Result<SelectOutput> {
+    let width = rows.first().map_or(0, Vec::len);
+    let scope: Vec<TableRow<'_>> = Vec::new();
+    let context = RowContext::nested(&scope, outer);
+    let mut result_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.len() != width {
+            return Err(Error::Message(
+                "all VALUES must have the same number of terms".to_owned(),
+            ));
+        }
+        let mut values = Vec::with_capacity(width);
+        for expr in row {
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            values.push(eval::eval_with(expr, &context, &mut hooks)?);
+        }
+        result_rows.push(values);
+    }
+    let columns = (1..=width).map(|index| format!("column{index}")).collect();
+    Ok(SelectOutput {
+        result: QueryResult {
+            columns,
+            rows: result_rows,
+        },
+        columns: vec![ColumnMeta::default(); width],
+    })
+}
+
 /// Runs a query body, returning its result.
 pub(in crate::exec) fn execute_query(pager: &mut Pager, query: &Query) -> Result<QueryResult> {
     match query {
@@ -58,6 +92,9 @@ pub(in crate::exec) fn execute_select_scalar(
     select: &Select,
     outer: Option<&RowContext<'_>>,
 ) -> Result<SelectOutput> {
+    if let Some(rows) = &select.values {
+        return execute_values_rows(pager, rows, outer);
+    }
     let mut select = select.clone();
     normalize_select(pager, &mut select)?;
     // Select-list aliases are visible in GROUP BY, HAVING and ORDER BY (a
@@ -114,6 +151,7 @@ pub(in crate::exec) fn execute_select_scalar(
             Ok((
                 resolve_order_term(&term.expr, select, &source)?,
                 term.descending,
+                term.nulls,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -131,7 +169,7 @@ pub(in crate::exec) fn execute_select_scalar(
     let column_metas = output_column_metas(&source, select, outer);
     let order_collations: Vec<Collation> = order_terms
         .iter()
-        .map(|(expr, _)| scope_collation(expr, &source.tables, outer))
+        .map(|(expr, _, _)| scope_collation(expr, &source.tables, outer))
         .collect();
 
     // The rows windows run over: one per group for an aggregate query, one
@@ -175,7 +213,7 @@ pub(in crate::exec) fn execute_select_scalar(
         .collect::<Result<Vec<_>>>()?;
     let order_windows = order_terms
         .iter()
-        .map(|(expr, _)| {
+        .map(|(expr, _, _)| {
             compute_expr_windows(expr, select, &eval_rows, &source, outer, &mut *pager)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -186,7 +224,7 @@ pub(in crate::exec) fn execute_select_scalar(
             .iter()
             .zip(&order_collations)
             .zip(&order_windows)
-            .map(|(((expr, _), collation), windows)| {
+            .map(|(((expr, _, _), collation), windows)| {
                 let mut counter = 0;
                 let expr = substitute_window_values(expr, windows, &mut counter, row_index);
                 Ok((
@@ -293,6 +331,7 @@ pub(in crate::exec) fn try_vector_select(
         || table_ref.join != JoinKind::Plain
         || !matches!(table_ref.constraint, JoinConstraint::None)
         || !table_ref.column_aliases.is_empty()
+        || table_ref.indexed_by.is_some()
     {
         return Ok(None);
     }

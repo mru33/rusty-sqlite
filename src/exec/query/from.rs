@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sql::ast::IndexChoice;
 
 /// Combined column count across all source tables.
 pub(in crate::exec) fn column_count(tables: &[SourceTable]) -> usize {
@@ -310,6 +311,15 @@ pub(in crate::exec) fn load_source(
     match &table_ref.source {
         TableSource::Table(_) => {
             let name = table_ref.table_name().unwrap_or_default();
+            if let Some(IndexChoice::Index(index)) = &table_ref.indexed_by {
+                let entries = schema::load(pager)?;
+                if !entries
+                    .iter()
+                    .any(|entry| entry.kind == "index" && entry.name.eq_ignore_ascii_case(index))
+                {
+                    return Err(Error::Message(format!("no such index: {index}")));
+                }
+            }
             let target = resolve_table_database(pager, table_ref.schema.as_deref(), name)?;
             with_database(pager, target, |sub| load_table(sub, table_ref, filter))
         }
@@ -326,8 +336,8 @@ pub(in crate::exec) fn load_source(
             materialize_recursive(pager, cte, table_ref.alias.as_deref(), outer, row_cap)
         }
         TableSource::CteRef(name) => load_cte_ref(name, table_ref.alias.as_deref()),
-        TableSource::Function { name, .. } => {
-            Err(Error::Message(format!("no such table function: {name}")))
+        TableSource::Function { name, args, .. } => {
+            load_table_function(pager, name, args, table_ref.alias.as_deref())
         }
         TableSource::Join(tables) => {
             let mut source = Source {
@@ -413,6 +423,58 @@ pub(in crate::exec) fn load_derived(
             columns,
             vec![Collation::Binary; width],
             vec![Affinity::Blob; width],
+        )],
+        rows,
+    })
+}
+
+/// Loads a table-valued function. `generate_series` is built in; other
+/// modules are not available in this engine yet.
+fn load_table_function(
+    pager: &mut Pager,
+    name: &str,
+    args: &[Expr],
+    alias: Option<&str>,
+) -> Result<Source> {
+    if !name.eq_ignore_ascii_case("generate_series") {
+        return Err(Error::Message(format!("no such table function: {name}")));
+    }
+    if args.len() < 2 || args.len() > 3 {
+        return Err(Error::Message(
+            "wrong number of arguments to function generate_series()".to_owned(),
+        ));
+    }
+    let mut numbers = Vec::with_capacity(args.len());
+    for arg in args {
+        let value = eval_constant_query(pager, arg)?;
+        numbers.push(eval::numeric(&value).map_or(0, |n| n.to_i64()));
+    }
+    let start = numbers[0];
+    let end = numbers[1];
+    let step = numbers.get(2).copied().unwrap_or(1);
+    if step == 0 {
+        return Err(Error::Message(
+            "step argument to generate_series() cannot be zero".to_owned(),
+        ));
+    }
+    let mut rows = Vec::new();
+    let mut value = start;
+    while (step > 0 && value <= end) || (step < 0 && value >= end) {
+        rows.push(SourceRow {
+            values: vec![Value::Integer(value)],
+            rowids: vec![None],
+        });
+        match value.checked_add(step) {
+            Some(next) => value = next,
+            None => break,
+        }
+    }
+    Ok(Source {
+        tables: vec![SourceTable::new(
+            alias.unwrap_or(name).to_owned(),
+            vec!["value".to_owned()],
+            vec![Collation::Binary],
+            vec![Affinity::Integer],
         )],
         rows,
     })
@@ -619,7 +681,7 @@ pub(in crate::exec) fn readable_indexes(
         let Ok(create) = parser::parse_index_def(sql) else {
             continue;
         };
-        if create.unique {
+        if create.unique || create.filter.is_some() {
             continue;
         }
         let mut column_indices = Vec::with_capacity(create.columns.len());

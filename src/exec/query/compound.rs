@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::sql::ast::NullsOrder;
 
 pub(in crate::exec) fn execute_compound(
     pager: &mut Pager,
@@ -52,10 +53,27 @@ pub(in crate::exec) fn execute_compound_with_outer(
             terms.push((
                 order_column_index(&term.expr, &result.columns)?,
                 term.descending,
+                term.nulls,
             ));
         }
         result.rows.sort_by(|left, right| {
-            for (index, descending) in &terms {
+            for (index, descending, nulls) in &terms {
+                if let Some(nulls) = nulls {
+                    let left_null = left[*index].is_null();
+                    let right_null = right[*index].is_null();
+                    if left_null != right_null {
+                        let ordering = if left_null {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        };
+                        return if *nulls == NullsOrder::First {
+                            ordering
+                        } else {
+                            ordering.reverse()
+                        };
+                    }
+                }
                 let ordering = left[*index].sort_cmp(&right[*index]);
                 let ordering = if *descending {
                     ordering.reverse()

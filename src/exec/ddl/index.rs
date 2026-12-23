@@ -42,8 +42,9 @@ pub(in crate::exec) fn load_indexes(
             continue;
         };
         let create = parser::parse_index_def(sql)?;
-        if create.unique {
-            return Err(Error::Unsupported("UNIQUE indexes"));
+        if create.unique || create.filter.is_some() {
+            // Partial indexes are kept in the schema but not used for reads.
+            continue;
         }
         let mut column_indices = Vec::with_capacity(create.columns.len());
         let mut terms = Vec::with_capacity(create.columns.len());
