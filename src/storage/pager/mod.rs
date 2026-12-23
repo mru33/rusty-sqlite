@@ -112,6 +112,12 @@ pub struct Pager {
     trigger_stack: Vec<String>,
     /// Names of the views currently being expanded, outermost first.
     view_stack: Vec<String>,
+    /// AUTOINCREMENT counters for the statement currently executing,
+    /// shared by trigger programs like SQLite's `AutoincInfo` registers.
+    autoinc: Vec<AutoincEntry>,
+    /// Nesting depth of statement execution, so only the outermost statement
+    /// writes the AUTOINCREMENT counters back.
+    statement_depth: usize,
     /// `PRAGMA synchronous` for this connection.
     synchronous: u8,
     /// `PRAGMA cache_size` override for this connection.
@@ -131,6 +137,24 @@ pub struct Pager {
     attached: Vec<AttachedDatabase>,
     /// Connection-local `PRAGMA` settings.
     settings: header::PragmaSettings,
+}
+
+/// One AUTOINCREMENT counter, kept for the duration of a statement.
+///
+/// Mirrors SQLite's `AutoincInfo`: the counter only ever rises, the rowid of
+/// the `sqlite_sequence` row is remembered from the statement's start, and the
+/// value stored there at the start decides whether the row is written back.
+#[derive(Debug, Clone)]
+pub struct AutoincEntry {
+    /// Table the counter belongs to.
+    pub table: String,
+    /// Highest rowid allocated or seen so far.
+    pub counter: i64,
+    /// Rowid of the sequence row, when one existed at the start.
+    pub rowid: Option<i64>,
+    /// Stored sequence value integerized like SQLite's `OP_AddImm`, when a row
+    /// existed at the start. `None` means the row was missing.
+    pub original: Option<i64>,
 }
 
 /// One foreign key check that still has to be verified, at the end of the
@@ -1112,6 +1136,49 @@ impl Pager {
     /// Marks the innermost trigger program as finished.
     pub fn pop_trigger(&mut self) {
         self.trigger_stack.pop();
+    }
+
+    /// Enters one level of statement execution.
+    pub fn enter_statement(&mut self) {
+        self.statement_depth += 1;
+    }
+
+    /// Leaves one level of statement execution.
+    ///
+    /// The outermost level discards the statement's AUTOINCREMENT counters,
+    /// which have been written back (or abandoned) by then.
+    pub fn leave_statement(&mut self) {
+        self.statement_depth = self.statement_depth.saturating_sub(1);
+        if self.statement_depth == 0 {
+            self.autoinc.clear();
+        }
+    }
+
+    /// Whether this is the outermost statement level.
+    #[must_use]
+    pub fn is_outermost_statement(&self) -> bool {
+        self.statement_depth == 1
+    }
+
+    /// The AUTOINCREMENT counter kept for `table` during this statement.
+    #[must_use]
+    pub fn autoinc(&self, table: &str) -> Option<&AutoincEntry> {
+        self.autoinc.iter().find(|entry| entry.table == table)
+    }
+
+    /// The mutable AUTOINCREMENT counter kept for `table`.
+    pub fn autoinc_mut(&mut self, table: &str) -> Option<&mut AutoincEntry> {
+        self.autoinc.iter_mut().find(|entry| entry.table == table)
+    }
+
+    /// Starts tracking AUTOINCREMENT for `table` during this statement.
+    pub fn push_autoinc(&mut self, entry: AutoincEntry) {
+        self.autoinc.push(entry);
+    }
+
+    /// Removes every AUTOINCREMENT counter, in creation order.
+    pub fn take_autoinc(&mut self) -> Vec<AutoincEntry> {
+        std::mem::take(&mut self.autoinc)
     }
 
     /// Whether a view is already being expanded.

@@ -1,11 +1,15 @@
 //! `sqlite_sequence`: the high-water marks for AUTOINCREMENT tables.
+//!
+//! Counters live on the [`Pager`] for the whole statement, shared with every
+//! trigger program it runs, and are written back once when the outermost
+//! statement finishes. This mirrors SQLite's `AutoincInfo` registers.
 
 use crate::{
     error::{Error, Result},
     storage::{
         btree::max_rowid,
         btree_write::{BtreeWriter, TreeKind, create_empty_tree},
-        pager::Pager,
+        pager::{AutoincEntry, Pager},
         record::{self, Value},
         schema, table,
     },
@@ -48,13 +52,15 @@ pub(crate) fn ensure_table(pager: &mut Pager) -> Result<()> {
 
 /// Deletes every sequence row belonging to `table` (case-sensitive, like
 /// SQLite).
-pub(crate) fn delete_rows_for(pager: &mut Pager, table: &str) -> Result<()> {
+pub(crate) fn delete_rows_for(pager: &mut Pager, table_name: &str) -> Result<()> {
     let Some(entry) = find_table(pager)? else {
         return Ok(());
     };
     let doomed: Vec<i64> = table::scan(pager, entry.root_page)?
         .into_iter()
-        .filter(|(_, values)| matches!(values.first(), Some(Value::Text(name)) if name == table))
+        .filter(
+            |(_, values)| matches!(values.first(), Some(Value::Text(name)) if name == table_name),
+        )
         .map(|(rowid, _)| rowid)
         .collect();
     if !doomed.is_empty() {
@@ -89,23 +95,14 @@ pub(crate) fn rename_rows_for(pager: &mut Pager, old: &str, new: &str) -> Result
     Ok(())
 }
 
-/// One table's sequence row while an INSERT runs.
-pub(crate) struct Sequence {
-    root: Option<u32>,
-    /// Rowid of the existing sequence row, reused if a trigger deletes it.
-    rowid: Option<i64>,
-    numeric: i64,
-    raw: Value,
-    name: String,
-}
-
 fn numeric_rowid(value: &Value) -> i64 {
     match value {
         Value::Integer(integer) => *integer,
         Value::Real(real) => *real as i64,
         // SQLite reads the sequence with OP_AddImm, i.e. an integer prefix.
         Value::Text(text) => integer_prefix(text),
-        _ => 0,
+        Value::Blob(bytes) => integer_prefix(&String::from_utf8_lossy(bytes)),
+        Value::Null => 0,
     }
 }
 
@@ -133,71 +130,97 @@ fn integer_prefix(text: &str) -> i64 {
     })
 }
 
-/// Reads the current sequence value for `name`.
-pub(crate) fn begin(pager: &mut Pager, name: &str) -> Result<Sequence> {
-    let mut sequence = Sequence {
-        root: None,
+/// Reads the sequence row for `table` into the statement's counter map, if it
+/// is not tracked yet.
+///
+/// Like SQLite's `autoIncBegin`, the stored value and the rowid are captured
+/// once: later trigger edits to `sqlite_sequence` do not change them.
+pub(crate) fn begin(pager: &mut Pager, table_name: &str) -> Result<()> {
+    if pager.autoinc(table_name).is_some() {
+        return Ok(());
+    }
+    let mut entry = AutoincEntry {
+        table: table_name.to_owned(),
+        counter: 0,
         rowid: None,
-        numeric: 0,
-        raw: Value::Integer(0),
-        name: name.to_owned(),
+        original: None,
     };
-    let Some(entry) = find_table(pager)? else {
-        return Ok(sequence);
-    };
-    sequence.root = Some(entry.root_page);
-    for (rowid, values) in table::scan(pager, entry.root_page)? {
-        if matches!(values.first(), Some(Value::Text(found)) if found == name) {
-            let raw = values.get(1).cloned().unwrap_or(Value::Null);
-            sequence.rowid = Some(rowid);
-            sequence.numeric = numeric_rowid(&raw);
-            sequence.raw = raw;
-            break;
+    if let Some(sequence_table) = find_table(pager)? {
+        for (rowid, values) in table::scan(pager, sequence_table.root_page)? {
+            if matches!(values.first(), Some(Value::Text(found)) if found == table_name) {
+                let stored = values.get(1).cloned().unwrap_or(Value::Null);
+                entry.counter = numeric_rowid(&stored);
+                // OP_AddImm integerizes even NULL, so a stored NULL compares
+                // as 0; only a missing row leaves the original unset.
+                entry.original = Some(numeric_rowid(&stored));
+                entry.rowid = Some(rowid);
+                break;
+            }
         }
     }
-    if sequence.rowid.is_none() {
-        // SQLite picks the rowid for a missing sequence row when the statement
-        // starts, not when it ends: later inserts into `sqlite_sequence` must
-        // not move it.
-        sequence.rowid = Some(
-            max_rowid(pager, entry.root_page)?
+    pager.push_autoinc(entry);
+    Ok(())
+}
+
+/// Allocates the next rowid for an AUTOINCREMENT table, raising the counter.
+///
+/// This is SQLite's `OP_NewRowid` with an autoincrement register: the rowid is
+/// one above the larger of the counter and the table's current maximum.
+pub(crate) fn next(pager: &mut Pager, table_name: &str, max: i64) -> Result<i64> {
+    let entry = pager
+        .autoinc_mut(table_name)
+        .ok_or_else(|| Error::Message("AUTOINCREMENT counter missing".to_owned()))?;
+    let candidate = max.max(entry.counter).checked_add(1).ok_or(Error::Full)?;
+    entry.counter = candidate;
+    Ok(candidate)
+}
+
+/// Raises the counter to `rowid`, like SQLite's `autoIncStep` (`OP_MemMax`).
+pub(crate) fn step(pager: &mut Pager, table_name: &str, rowid: i64) {
+    if let Some(entry) = pager.autoinc_mut(table_name) {
+        entry.counter = entry.counter.max(rowid);
+    }
+}
+
+/// Writes the statement's counters back into `sqlite_sequence`.
+///
+/// Runs only for the outermost statement. Each counter is written at the
+/// sequence rowid seen at the start, or at a fresh `max+1` rowid for a row
+/// that did not exist then. Like SQLite's `autoIncrementEnd`, a counter that
+/// did not grow past the stored value leaves the row untouched.
+pub(crate) fn finish_statement(pager: &mut Pager) -> Result<()> {
+    if !pager.is_outermost_statement() {
+        return Ok(());
+    }
+    let entries = pager.take_autoinc();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let Some(sequence_table) = find_table(pager)? else {
+        return Ok(());
+    };
+    let root = sequence_table.root_page;
+    // SQLite walks its AutoincInfo list newest first, which decides the rowids
+    // when several sequence rows are created by one statement.
+    for entry in entries.iter().rev() {
+        if entry
+            .original
+            .is_some_and(|original| original >= entry.counter)
+        {
+            continue;
+        }
+        let rowid = match entry.rowid {
+            Some(rowid) => rowid,
+            None => max_rowid(pager, root)?
                 .unwrap_or(0)
                 .checked_add(1)
                 .ok_or(Error::Full)?,
-        );
-    }
-    Ok(sequence)
-}
-
-impl Sequence {
-    /// The current high-water mark.
-    pub(crate) fn numeric(&self) -> i64 {
-        self.numeric
-    }
-
-    /// Raises the high-water mark to `rowid` if it is larger.
-    pub(crate) fn step(&mut self, rowid: i64) {
-        if rowid > self.numeric {
-            self.numeric = rowid;
-            self.raw = Value::Integer(rowid);
-        }
-    }
-
-    /// Writes the sequence row back at the rowid chosen when the statement
-    /// began, overwriting whatever now lives there.
-    ///
-    /// SQLite does not re-read the stored value here: a trigger that raised,
-    /// lowered, deleted or renamed the row during this statement is overwritten
-    /// by this statement's own high-water mark.
-    pub(crate) fn finish(self, pager: &mut Pager) -> Result<()> {
-        let Some(root) = self.root else {
-            return Ok(());
-        };
-        let Some(rowid) = self.rowid else {
-            return Ok(());
         };
         let payload = record::encode_with(
-            &[Value::Text(self.name), self.raw],
+            &[
+                Value::Text(entry.table.clone()),
+                Value::Integer(entry.counter),
+            ],
             pager.header().text_encoding,
         );
         let occupied = table::lookup(pager, root, rowid)?.is_some();
@@ -206,6 +229,6 @@ impl Sequence {
             writer.delete_row(rowid)?;
         }
         writer.insert_row(rowid, &payload)?;
-        Ok(())
     }
+    Ok(())
 }

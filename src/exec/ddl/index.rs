@@ -200,9 +200,6 @@ pub(in crate::exec) fn index_key_exists(
 
 pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
     ensure_writable_schema(pager, create.schema.as_deref())?;
-    if create.unique {
-        return Err(Error::Unsupported("UNIQUE indexes"));
-    }
     let (table_root, def, _) =
         load_table_for_write(pager, &create.table).map_err(|err| match err {
             Error::TableNotFound(name) => Error::TableNotFound(format!("main.{name}")),
@@ -213,6 +210,9 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
             "table {} may not be indexed",
             sequence::TABLE
         )));
+    }
+    if create.unique {
+        return Err(Error::Unsupported("UNIQUE indexes"));
     }
     let entries = schema::load(pager)?;
     if entries

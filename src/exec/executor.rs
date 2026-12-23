@@ -1560,84 +1560,79 @@ impl ConflictSource {
 }
 
 /// Allocates rowids for one INSERT, honoring AUTOINCREMENT.
+///
+/// AUTOINCREMENT counters live on the pager for the whole statement (see
+/// [`sequence`]), so nested trigger programs share one counter and only the
+/// outermost statement writes it back.
 pub(in crate::exec) struct RowidAllocator {
     auto: bool,
-    /// Highest rowid used so far.
+    /// Highest rowid used so far, for plain rowid tables.
     base: i64,
-    sequence: Option<sequence::Sequence>,
+    /// AUTOINCREMENT table whose counter this allocator uses.
+    table: Option<String>,
 }
 
 impl RowidAllocator {
     fn new(pager: &mut Pager, root: u32, def: &TableDef, table_name: &str) -> Result<Self> {
-        let max = max_rowid(pager, root)?;
         if def.autoincrement {
-            let sequence = sequence::begin(pager, table_name)?;
-            let base = max.max(sequence.numeric());
+            sequence::begin(pager, table_name)?;
             Ok(Self {
                 auto: true,
-                base,
-                sequence: Some(sequence),
+                base: 0,
+                table: Some(table_name.to_owned()),
             })
         } else {
             Ok(Self {
                 auto: false,
-                base: max,
-                sequence: None,
+                base: max_rowid(pager, root)?,
+                table: None,
             })
         }
     }
 
     /// Re-reads the user table's highest rowid after a trigger program may
-    /// have inserted rows.
+    /// have inserted rows into a plain rowid table.
     ///
-    /// SQLite keeps the AUTOINCREMENT counter in a register for the whole
-    /// statement: a trigger that deletes, renames, lowers or raises the
-    /// `sqlite_sequence` row cannot change it, and the row is written back at
-    /// the rowid found when the statement began. So the pinned sequence rowid
-    /// and this statement's high-water mark are kept; only rows the trigger
-    /// inserted into the table itself can raise the counter.
+    /// AUTOINCREMENT tables need no refresh: every nested insert raises the
+    /// shared counter itself.
     fn refresh(&mut self, pager: &mut Pager, root: u32) -> Result<()> {
-        let max = max_rowid(pager, root)?;
-        self.base = self.base.max(max);
-        if let Some(sequence) = &mut self.sequence {
-            sequence.step(max);
+        if !self.auto {
+            self.base = self.base.max(max_rowid(pager, root)?);
         }
         Ok(())
     }
 
     /// Accounts for an explicit rowid.
-    fn explicit(&mut self, rowid: i64) {
-        self.base = self.base.max(rowid);
-        if let Some(sequence) = &mut self.sequence {
-            sequence.step(rowid);
+    fn explicit(&mut self, pager: &mut Pager, rowid: i64) {
+        if self.auto {
+            if let Some(table_name) = &self.table {
+                sequence::step(pager, table_name, rowid);
+            }
+        } else {
+            self.base = self.base.max(rowid);
         }
     }
 
-    /// Returns the next rowid without consuming it.
-    fn candidate(&self) -> Result<i64> {
+    /// Returns the next rowid.
+    ///
+    /// AUTOINCREMENT allocators consume it here, like SQLite's `OP_NewRowid`,
+    /// even when the row is later skipped by a conflict.
+    fn candidate(&mut self, pager: &mut Pager, root: u32) -> Result<i64> {
+        if self.auto {
+            let max = max_rowid(pager, root)?;
+            let table_name = self.table.as_deref().unwrap_or_default();
+            return sequence::next(pager, table_name, max);
+        }
         if self.base == i64::MAX {
-            return if self.auto {
-                Err(Error::Full)
-            } else {
-                Err(Error::Constraint("rowid overflow".to_owned()))
-            };
+            return Err(Error::Constraint("rowid overflow".to_owned()));
         }
         Ok(self.base + 1)
     }
 
     /// Consumes a rowid produced by [`Self::candidate`].
     fn commit(&mut self, rowid: i64) {
-        self.base = self.base.max(rowid);
-        if let Some(sequence) = &mut self.sequence {
-            sequence.step(rowid);
-        }
-    }
-
-    /// Writes the sequence row back, if any.
-    fn finish(self, pager: &mut Pager) -> Result<()> {
-        match self.sequence {
-            Some(sequence) => sequence.finish(pager),
-            None => Ok(()),
+        if !self.auto {
+            self.base = self.base.max(rowid);
         }
     }
 }

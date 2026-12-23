@@ -190,9 +190,25 @@ pub(in crate::exec) fn execute_statement(
     pager: &mut Pager,
     statement: &Statement,
 ) -> Result<QueryResult> {
-    if let Some(result) = execute_in_attached(pager, statement)? {
-        return Ok(result);
-    }
+    // Every statement level is tracked so nested trigger programs share the
+    // outermost statement's AUTOINCREMENT counters, and only that outermost
+    // level writes them back to sqlite_sequence.
+    pager.enter_statement();
+    let result = match execute_in_attached(pager, statement) {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) => execute_statement_inner(pager, statement),
+        Err(err) => Err(err),
+    };
+    let result = match result {
+        Ok(value) => sequence::finish_statement(pager).map(|()| value),
+        Err(err) => Err(err),
+    };
+    pager.leave_statement();
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+fn execute_statement_inner(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
     match statement {
         Statement::Select(select) => execute_select(pager, select),
         Statement::Compound(compound) => execute_compound(pager, compound),

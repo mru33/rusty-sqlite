@@ -182,16 +182,10 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         }
 
         let rowid = if let Some(rowid) = explicit_rowid {
-            allocator.explicit(rowid);
+            allocator.explicit(pager, rowid);
             rowid
         } else {
-            let rowid = allocator.candidate()?;
-            // AUTOINCREMENT burns the rowid even when the row is later
-            // skipped by a conflict.
-            if allocator.auto {
-                allocator.commit(rowid);
-            }
-            rowid
+            allocator.candidate(pager, root)?
         };
         // The rowid is known now: recompute generated columns that read it.
         compute_generated(&def, &mut values, Some(rowid), false)?;
@@ -325,7 +319,6 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             }
         }
     }
-    allocator.finish(pager)?;
     finish(pager)?;
     Ok(QueryResult {
         columns: returning_columns(&insert.returning, &columns),

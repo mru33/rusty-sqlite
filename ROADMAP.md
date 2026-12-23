@@ -26,7 +26,7 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - `ALTER TABLE`: RENAME TO/COLUMN, ADD/DROP COLUMN on rowid tables (`tests/alter.rs`).
 - Bound parameters `?`, `?NNN`, `:name`, `@name`, `$name` (`tests/params.rs`).
 - Window functions: ranking, value, lag/lead, aggregate windows, frames, FILTER, named windows (`tests/window.rs`).
-- `AUTOINCREMENT` + `sqlite_sequence` (`tests/autoincrement.rs`, `tests/autoincrement_edges.rs`).
+- `AUTOINCREMENT` + `sqlite_sequence` (`tests/autoincrement.rs`, `tests/autoincrement_edges.rs`, `tests/sequence_parity.rs`).
 - `WITHOUT ROWID` read/write, DESC/non-BINARY PKs readable (`tests/without_rowid.rs`, `tests/keyinfo.rs`).
 - Savepoints, hot-journal recovery, WAL read/append/checkpoint.
 - Multi-process WAL coordination among rusty-sqlite processes: concurrent
@@ -89,10 +89,8 @@ claim is checked against the reference `sqlite3` in `no rust/`.
   `tests/wr_modifiers.rs` pins the current behaviour.
 
 ### AUTOINCREMENT
-- CREATE INDEX on `sqlite_sequence` allowed while internal writes bypass it.
-- Allocator not refreshed on indirect trigger paths (UPSERT / REPLACE / IGNORE).
-- "Never lower" rule differs from SQLite; nested writes are eager.
-- Re-inserted sequence row uses max+1 instead of the original rowid.
+- `sqlite_sequence`'s own maximum rowid at `i64::MAX` makes SQLite fall back
+  to a random free rowid; we report "database or disk is full".
 
 ### Window functions
 - `OVER name` on a framed named window wrongly errors.
