@@ -91,6 +91,10 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 ### AUTOINCREMENT
 - `sqlite_sequence`'s own maximum rowid at `i64::MAX` makes SQLite fall back
   to a random free rowid; we report "database or disk is full".
+- A DML statement that processes no rows still compiles its triggers in
+  SQLite, so it can create `sqlite_sequence` rows (seq 0) for AUTOINCREMENT
+  tables those triggers insert into; we only create counters when an insert
+  actually runs.
 
 ### Window functions
 - `OVER name` on a framed named window wrongly errors.
