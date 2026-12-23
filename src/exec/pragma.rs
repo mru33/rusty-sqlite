@@ -40,6 +40,27 @@ fn collation_name(collation: Collation) -> &'static str {
 
 /// Runs a `PRAGMA` statement. Unknown pragmas return no rows, like SQLite.
 pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    if pragma.name.eq_ignore_ascii_case("database_list") {
+        return Ok(database_list(pager));
+    }
+    if let Some(schema_name) = &pragma.schema {
+        if schema_name.eq_ignore_ascii_case("main") {
+            // Fall through to the main pager.
+        } else if schema_name.eq_ignore_ascii_case("temp") {
+            // The temp database is not implemented in this phase.
+            return Ok(empty());
+        } else {
+            let Some(index) = pager.attached_index(schema_name) else {
+                return Err(Error::Message(format!("unknown database {schema_name}")));
+            };
+            let sub = pager
+                .attached_mut(index)
+                .ok_or_else(|| Error::Message(format!("unknown database {schema_name}")))?;
+            let mut inner = pragma.clone();
+            inner.schema = None;
+            return execute(sub, &inner);
+        }
+    }
     match pragma.name.to_ascii_lowercase().as_str() {
         "table_info" => table_info(pager, pragma, false),
         "table_xinfo" => table_info(pager, pragma, true),
@@ -403,19 +424,15 @@ fn foreign_key_check(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> 
 }
 
 fn database_list(pager: &Pager) -> QueryResult {
-    let path = pager.path().map_or_else(String::new, |path| {
-        std::path::absolute(path).map_or_else(
-            |_| path.display().to_string(),
-            |path| path.display().to_string(),
-        )
-    });
     result(
         &["seq", "name", "file"],
-        vec![vec![
-            Value::Integer(0),
-            Value::Text("main".to_owned()),
-            Value::Text(path),
-        ]],
+        pager
+            .database_list()
+            .into_iter()
+            .map(|(seq, name, file)| {
+                vec![Value::Integer(seq), Value::Text(name), Value::Text(file)]
+            })
+            .collect(),
     )
 }
 

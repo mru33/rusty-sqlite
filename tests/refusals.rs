@@ -258,21 +258,63 @@ fn create_table_as_select_is_refused() {
 }
 
 #[test]
-fn attach_and_detach_are_refused() {
+fn attach_is_read_only() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
     }
-    let (_, err) = refusal("attach", "", "ATTACH DATABASE 'other.db' AS o");
-    assert!(
-        matches!(err, Error::Syntax { .. }),
-        "expected Syntax, got {err:?}"
+    let main = fresh_db("attach-main");
+    let aux = temp_db("attach-aux");
+    let _ = fs::remove_file(&aux);
+    sqlite3(
+        &aux,
+        "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2); \
+         CREATE TABLE only_aux(b); INSERT INTO only_aux VALUES (99);",
     );
-    let (_, err) = refusal("detach", "", "DETACH DATABASE o");
+    let mut pager = Pager::open_rw(&main).expect("failed to open the database");
+    executor::execute(
+        &mut pager,
+        &format!("ATTACH DATABASE '{}' AS aux", aux.display()),
+    )
+    .expect("attach failed");
+
+    let result =
+        executor::execute(&mut pager, "SELECT a FROM aux.t ORDER BY a").expect("qualified read");
+    let values: Vec<String> = result
+        .rows
+        .iter()
+        .map(|row| row[0].to_cli_string())
+        .collect();
+    assert_eq!(values, ["1", "2"]);
+    let result = executor::execute(&mut pager, "SELECT b FROM only_aux").expect("unqualified read");
+    assert_eq!(result.rows[0][0].to_cli_string(), "99");
+
+    for sql in [
+        "INSERT INTO aux.t VALUES (3)",
+        "INSERT INTO only_aux VALUES (7)",
+    ] {
+        let err = executor::execute(&mut pager, sql).expect_err("write to an attached database");
+        assert!(
+            matches!(err, Error::Message(ref message) if message.contains("readonly")),
+            "expected a readonly error for {sql}, got {err:?}"
+        );
+    }
+
+    executor::execute(&mut pager, "DETACH DATABASE aux").expect("detach failed");
+    let err = executor::execute(&mut pager, "SELECT * FROM aux.t").expect_err("aux still attached");
     assert!(
-        matches!(err, Error::Syntax { .. }),
-        "expected Syntax, got {err:?}"
+        matches!(err, Error::TableNotFound(_)),
+        "expected TableNotFound, got {err:?}"
     );
+    let err = executor::execute(&mut pager, "DETACH DATABASE main").expect_err("detached main");
+    assert!(
+        matches!(err, Error::Message(ref message) if message.contains("cannot detach")),
+        "expected a cannot-detach error, got {err:?}"
+    );
+
+    // The refused writes never reached the attached file.
+    assert_eq!(sqlite3(&aux, "SELECT count(*) FROM t;").trim(), "2");
+    assert_integrity(&main);
 }
 
 #[test]

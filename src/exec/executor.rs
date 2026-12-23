@@ -153,7 +153,12 @@ pub fn execute_all_with_params(
 const STATEMENT_SAVEPOINT: &str = "__rusty_statement__";
 
 fn execute_parsed(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
-    if is_transaction_control(statement) || matches!(statement, Statement::Vacuum(_)) {
+    if is_transaction_control(statement)
+        || matches!(
+            statement,
+            Statement::Vacuum(_) | Statement::Attach(_) | Statement::Detach(_)
+        )
+    {
         return execute_statement(pager, statement);
     }
     if !pager.is_writable() {
@@ -392,6 +397,14 @@ pub(super) fn execute_statement(pager: &mut Pager, statement: &Statement) -> Res
             })
         }
         Statement::Pragma(pragma) => pragma::execute(pager, pragma),
+        Statement::Attach(attach) => {
+            execute_attach(pager, attach)?;
+            Ok(empty_result())
+        }
+        Statement::Detach(detach) => {
+            pager.detach(&detach.name)?;
+            Ok(empty_result())
+        }
         Statement::Vacuum(vacuum_statement) => {
             vacuum::execute(pager, vacuum_statement)?;
             Ok(QueryResult {
@@ -400,6 +413,155 @@ pub(super) fn execute_statement(pager: &mut Pager, statement: &Statement) -> Res
             })
         }
     }
+}
+
+/// Which database a name resolves to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatabaseTarget {
+    /// The main database.
+    Main,
+    /// An attached database, by attach-order index.
+    Attached(usize),
+}
+
+impl DatabaseTarget {
+    fn is_main(self) -> bool {
+        matches!(self, Self::Main)
+    }
+}
+
+/// Runs `f` against the pager of `target`.
+fn with_database<R>(
+    pager: &mut Pager,
+    target: DatabaseTarget,
+    f: impl FnOnce(&mut Pager) -> Result<R>,
+) -> Result<R> {
+    match target {
+        DatabaseTarget::Main => f(pager),
+        DatabaseTarget::Attached(index) => {
+            let sub = pager
+                .attached_mut(index)
+                .ok_or(Error::TableNotFound(String::new()))?;
+            f(sub)
+        }
+    }
+}
+
+/// Whether a database holds a table or view named `name`.
+fn schema_has_object(pager: &mut Pager, name: &str) -> Result<bool> {
+    if name.eq_ignore_ascii_case("sqlite_schema") || name.eq_ignore_ascii_case("sqlite_master") {
+        return Ok(true);
+    }
+    let entries = schema::load(pager)?;
+    Ok(entries.iter().any(|entry| {
+        matches!(entry.kind.as_str(), "table" | "view") && entry.name.eq_ignore_ascii_case(name)
+    }))
+}
+
+/// Resolves a table reference for SELECT-like statements.
+///
+/// Unqualified names search main, then attached databases in attach order.
+/// A qualified name must name a known database and an existing object.
+fn resolve_table_database(
+    pager: &mut Pager,
+    schema_name: Option<&str>,
+    name: &str,
+) -> Result<DatabaseTarget> {
+    if let Some(schema_name) = schema_name {
+        let target = if schema_name.eq_ignore_ascii_case("main") {
+            DatabaseTarget::Main
+        } else if let Some(index) = pager.attached_index(schema_name) {
+            DatabaseTarget::Attached(index)
+        } else {
+            return Err(Error::TableNotFound(format!("{schema_name}.{name}")));
+        };
+        let exists = with_database(pager, target, |sub| schema_has_object(sub, name))?;
+        if !exists {
+            return Err(Error::TableNotFound(format!("{schema_name}.{name}")));
+        }
+        return Ok(target);
+    }
+    if schema_has_object(pager, name)? {
+        return Ok(DatabaseTarget::Main);
+    }
+    for index in 0..pager.attached_databases().len() {
+        if let Some(sub) = pager.attached_mut(index)
+            && schema_has_object(sub, name)?
+        {
+            return Ok(DatabaseTarget::Attached(index));
+        }
+    }
+    Err(Error::TableNotFound(name.to_owned()))
+}
+
+/// Rejects a DML target in an attached database.
+///
+/// Attached databases are read-only in this phase, so a write there is
+/// refused before anything is changed.
+fn ensure_writable_target(pager: &mut Pager, schema_name: Option<&str>, name: &str) -> Result<()> {
+    let Some(schema_name) = schema_name else {
+        if schema_has_object(pager, name)? {
+            return Ok(());
+        }
+        for index in 0..pager.attached_databases().len() {
+            if let Some(sub) = pager.attached_mut(index)
+                && schema_has_object(sub, name)?
+            {
+                return Err(Error::Message(
+                    "attempt to write a readonly database".to_owned(),
+                ));
+            }
+        }
+        // Let the write path report its own "no such table".
+        return Ok(());
+    };
+    if schema_name.eq_ignore_ascii_case("main") {
+        return Ok(());
+    }
+    if pager.attached_index(schema_name).is_some() {
+        return Err(Error::Message(
+            "attempt to write a readonly database".to_owned(),
+        ));
+    }
+    Err(Error::TableNotFound(format!("{schema_name}.{name}")))
+}
+
+/// Checks a DDL schema qualifier.
+///
+/// DDL defaults to main; an attached target is refused because attached
+/// databases are read-only, and an unknown name is `unknown database`.
+fn ensure_writable_schema(pager: &Pager, schema_name: Option<&str>) -> Result<()> {
+    let Some(schema_name) = schema_name else {
+        return Ok(());
+    };
+    if schema_name.eq_ignore_ascii_case("main") {
+        return Ok(());
+    }
+    if schema_name.eq_ignore_ascii_case("temp") {
+        return Err(Error::Unsupported("temporary tables"));
+    }
+    if pager.attached_index(schema_name).is_some() {
+        return Err(Error::Message(
+            "attempt to write a readonly database".to_owned(),
+        ));
+    }
+    Err(Error::Message(format!("unknown database {schema_name}")))
+}
+
+/// Runs `ATTACH`: evaluates the file expression and opens it read-only.
+fn execute_attach(pager: &mut Pager, attach: &crate::sql::ast::Attach) -> Result<()> {
+    let value = eval_constant(&attach.expr)?;
+    let path = match value {
+        Value::Null => return Err(Error::Unsupported("temporary database")),
+        Value::Text(text) => text,
+        Value::Integer(integer) => integer.to_string(),
+        Value::Real(real) => real.to_string(),
+        Value::Blob(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+    };
+    if path.is_empty() {
+        return Err(Error::Unsupported("temporary database"));
+    }
+    pager.attach(&attach.name, &path)
 }
 
 /// An ORDER BY key with the collation used to compare it.
@@ -1182,6 +1344,12 @@ fn try_vector_select(pager: &mut Pager, select: &Select) -> Result<Option<QueryR
         return Ok(None);
     }
     let table_ref = &select.from[0];
+    if table_ref.schema.as_deref().is_some_and(|schema| {
+        !schema.eq_ignore_ascii_case("main") && !schema.eq_ignore_ascii_case("temp")
+    }) {
+        // The vector path scans with the main pager only.
+        return Ok(None);
+    }
     if !matches!(table_ref.source, TableSource::Table(_))
         || table_ref.join != JoinKind::Plain
         || !matches!(table_ref.constraint, JoinConstraint::None)
@@ -5296,6 +5464,11 @@ fn resolve_views(pager: &mut Pager, select: &mut Select) -> Result<()> {
             }
             TableSource::Table(_) | TableSource::CteRef(_) => {}
         }
+        if table_ref.schema.is_some() {
+            // A qualified name is resolved against that database directly;
+            // view expansion is only wired for main in this phase.
+            continue;
+        }
         let TableSource::Table(name) = &table_ref.source else {
             continue;
         };
@@ -5341,7 +5514,11 @@ fn load_source(
     row_cap: Option<usize>,
 ) -> Result<Source> {
     match &table_ref.source {
-        TableSource::Table(_) => load_table(pager, table_ref, filter),
+        TableSource::Table(_) => {
+            let name = table_ref.table_name().unwrap_or_default();
+            let target = resolve_table_database(pager, table_ref.schema.as_deref(), name)?;
+            with_database(pager, target, |sub| load_table(sub, table_ref, filter))
+        }
         // The outer query applies WHERE after the FROM clause; pushing it
         // into the subquery could change LIMIT semantics.
         TableSource::Subquery(query) => load_derived(
@@ -5852,11 +6029,14 @@ fn load_from(
             continue;
         }
         if table_ref.table_name().is_some() {
-            let info = table_info(pager, table_ref)?;
-            let probe_safe = matches!(
-                table_ref.join,
-                JoinKind::Plain | JoinKind::Inner | JoinKind::Left | JoinKind::Cross
-            );
+            let name = table_ref.table_name().unwrap_or_default();
+            let target = resolve_table_database(pager, table_ref.schema.as_deref(), name)?;
+            let info = with_database(pager, target, |sub| table_info(sub, table_ref))?;
+            let probe_safe = target.is_main()
+                && matches!(
+                    table_ref.join,
+                    JoinKind::Plain | JoinKind::Inner | JoinKind::Left | JoinKind::Cross
+                );
             let left_width = column_count(&source.tables);
             let right_meta = SourceTable::new(
                 info.name.clone(),
@@ -5892,7 +6072,7 @@ fn load_from(
                 apply_merges(&mut source.tables, &pairs, table_ref.join);
                 continue;
             }
-            let right = scan_table(pager, &info, None)?;
+            let right = with_database(pager, target, |sub| scan_table(sub, &info, None))?;
             source = join(source, right, table_ref, outer, pager)?;
         } else {
             let right = load_source(pager, table_ref, None, outer, None)?;
@@ -7726,10 +7906,15 @@ fn check_index_conflicts(
 }
 
 fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
+    ensure_writable_schema(pager, create.schema.as_deref())?;
     if create.unique {
         return Err(Error::Unsupported("UNIQUE indexes"));
     }
-    let (table_root, def, _) = load_table_for_write(pager, &create.table)?;
+    let (table_root, def, _) =
+        load_table_for_write(pager, &create.table).map_err(|err| match err {
+            Error::TableNotFound(name) => Error::TableNotFound(format!("main.{name}")),
+            other => other,
+        })?;
     let entries = schema::load(pager)?;
     if entries
         .iter()
@@ -7792,6 +7977,7 @@ fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
 
 #[allow(clippy::too_many_lines)]
 fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
+    ensure_writable_target(pager, delete.schema.as_deref(), &delete.table)?;
     if is_view(pager, &delete.table)? {
         execute_delete_view(pager, delete)?;
         return Ok(empty_result());
@@ -7993,6 +8179,7 @@ fn execute_delete_without_rowid(
 
 #[allow(clippy::too_many_lines)]
 fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
+    ensure_writable_target(pager, update.schema.as_deref(), &update.table)?;
     if is_view(pager, &update.table)? {
         execute_update_view(pager, update)?;
         return Ok(empty_result());
@@ -8632,6 +8819,7 @@ fn validate_without_rowid_primary_key(table: &str, def: &TableDef) -> Result<()>
 }
 
 fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
+    ensure_writable_schema(pager, create.schema.as_deref())?;
     if create.def.without_rowid {
         validate_without_rowid_primary_key(&create.name, &create.def)?;
     }
@@ -8705,7 +8893,47 @@ fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
     finish(pager)
 }
 
+/// Runs the implicit `DELETE FROM` SQLite performs before dropping a table
+/// that other tables reference, when foreign keys are enforced.
+fn delete_referencing_rows_before_drop(
+    pager: &mut Pager,
+    entries: &[schema::SchemaEntry],
+    target: &str,
+) -> Result<()> {
+    if !pager.foreign_keys() {
+        return Ok(());
+    }
+    let mut referenced = false;
+    for entry in entries.iter().filter(|entry| entry.kind == "table") {
+        let Some(def) = pager.table_def(&entry.name)? else {
+            continue;
+        };
+        if def
+            .foreign_keys
+            .iter()
+            .any(|fk| fk.parent_table.eq_ignore_ascii_case(target))
+        {
+            referenced = true;
+            break;
+        }
+    }
+    if !referenced {
+        return Ok(());
+    }
+    let delete = Delete {
+        table: target.to_owned(),
+        schema: None,
+        filter: None,
+        returning: Vec::new(),
+    };
+    execute_delete(pager, &delete)?;
+    // The implicit DELETE is its own statement for immediate constraints,
+    // before the table disappears from the schema.
+    finish_statement_foreign_keys(pager)
+}
+
 fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
+    ensure_writable_schema(pager, drop_table.schema.as_deref())?;
     let entries = schema::load(pager)?;
     let exists = entries
         .iter()
@@ -8743,40 +8971,7 @@ fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
         .and_then(|entry| entry.sql.as_deref())
         .and_then(|sql| parser::parse_table_def(sql).ok())
         .is_some_and(|def| def.autoincrement);
-    // With foreign keys enforced, SQLite runs an implicit DELETE FROM the
-    // dropped table first so parent actions and constraints apply.
-    if pager.foreign_keys() {
-        let names: Vec<String> = entries
-            .iter()
-            .filter(|entry| entry.kind == "table")
-            .map(|entry| entry.name.clone())
-            .collect();
-        let mut referenced = false;
-        for name in names {
-            let Some(def) = pager.table_def(&name)? else {
-                continue;
-            };
-            if def
-                .foreign_keys
-                .iter()
-                .any(|fk| fk.parent_table.eq_ignore_ascii_case(&target))
-            {
-                referenced = true;
-                break;
-            }
-        }
-        if referenced {
-            let delete = Delete {
-                table: target.clone(),
-                filter: None,
-                returning: Vec::new(),
-            };
-            execute_delete(pager, &delete)?;
-            // The implicit DELETE is its own statement for immediate
-            // constraints, before the table disappears from the schema.
-            finish_statement_foreign_keys(pager)?;
-        }
-    }
+    delete_referencing_rows_before_drop(pager, &entries, &target)?;
     let schema_rows = table::scan(pager, 1)?;
     let mut kept = Vec::with_capacity(schema_rows.len());
     let mut dropped_roots = Vec::new();
@@ -8818,6 +9013,7 @@ fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
 }
 
 fn execute_alter_table(pager: &mut Pager, alter_table: &AlterTable) -> Result<()> {
+    ensure_writable_schema(pager, alter_table.schema.as_deref())?;
     let entries = schema::load(pager)?;
     let Some(entry) = entries
         .iter()
@@ -9456,6 +9652,7 @@ fn alter_drop_column(
 }
 
 fn execute_drop_view(pager: &mut Pager, drop_view: &DropView) -> Result<()> {
+    ensure_writable_schema(pager, drop_view.schema.as_deref())?;
     let entries = schema::load(pager)?;
     let Some(target) = entries
         .iter()
@@ -9502,6 +9699,7 @@ fn execute_drop_view(pager: &mut Pager, drop_view: &DropView) -> Result<()> {
 }
 
 fn execute_create_view(pager: &mut Pager, create: &CreateView) -> Result<()> {
+    ensure_writable_schema(pager, create.schema.as_deref())?;
     if create.name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err(Error::Constraint(format!(
             "object name reserved for internal use: {}",
@@ -9539,6 +9737,8 @@ fn execute_create_view(pager: &mut Pager, create: &CreateView) -> Result<()> {
 }
 
 fn execute_create_trigger(pager: &mut Pager, create: &CreateTrigger) -> Result<()> {
+    ensure_writable_schema(pager, create.schema.as_deref())?;
+    ensure_writable_schema(pager, create.table_schema.as_deref())?;
     if create.name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err(Error::Constraint(format!(
             "object name reserved for internal use: {}",
@@ -9602,6 +9802,7 @@ fn execute_create_trigger(pager: &mut Pager, create: &CreateTrigger) -> Result<(
 }
 
 fn execute_drop_trigger(pager: &mut Pager, drop_trigger: &DropTrigger) -> Result<()> {
+    ensure_writable_schema(pager, drop_trigger.schema.as_deref())?;
     let entries = schema::load(pager)?;
     if !entries
         .iter()
@@ -9639,6 +9840,7 @@ fn execute_drop_trigger(pager: &mut Pager, drop_trigger: &DropTrigger) -> Result
 }
 
 fn execute_drop_index(pager: &mut Pager, drop_index: &DropIndex) -> Result<()> {
+    ensure_writable_schema(pager, drop_index.schema.as_deref())?;
     let entries = schema::load(pager)?;
     let Some(target) = entries
         .iter()
@@ -9720,6 +9922,7 @@ fn view_select(view: &str, filter: Option<&Expr>, no_rows: bool) -> Select {
         items: vec![SelectItem::Wildcard],
         from: vec![TableRef {
             source: TableSource::Table(view.to_owned()),
+            schema: None,
             alias: None,
             join: JoinKind::Plain,
             natural: false,
@@ -10153,6 +10356,7 @@ fn upsert_update(
 
 #[allow(clippy::too_many_lines)]
 fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
+    ensure_writable_target(pager, insert.schema.as_deref(), &insert.table)?;
     if is_view(pager, &insert.table)? {
         execute_insert_view(pager, insert)?;
         return Ok(empty_result());
@@ -11375,6 +11579,7 @@ fn delete_child_row(
     };
     let delete = Delete {
         table: table.to_owned(),
+        schema: None,
         filter: Some(filter),
         returning: Vec::new(),
     };
@@ -11409,6 +11614,7 @@ fn update_child_row(
         .collect();
     let update = Update {
         table: table.to_owned(),
+        schema: None,
         assignments,
         filter: Some(filter),
         conflict: None,

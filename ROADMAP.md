@@ -7,6 +7,7 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 ## Completed recently
 
 - Recursive CTEs (`tests/recursive.rs`).
+- Read-only `ATTACH`/`DETACH`, schema-qualified names and `PRAGMA database_list`.
 - `STRICT` enforcement: type validation, storage classes, implicit PK NOT NULL (`tests/strict.rs`).
 - Generated columns: virtual/stored, topological evaluation, restrictions (`tests/generated_columns.rs`).
 - Foreign keys: parse, store, enforce when enabled, actions, deferred checks (`tests/foreign_keys.rs`).
@@ -20,7 +21,7 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 
 ## Priority queue
 
-1. `ATTACH` / `DETACH` and multi-database transactions (super-journal, database list).
+1. Writable `ATTACH` and multi-database transactions (super-journal).
 2. `TEMP` tables, views and triggers (a TEMP database; `CREATE TEMP TABLE` currently misroutes to the view parser).
 3. Partial and expression indexes (rejected at parse time today).
 4. `FTS` / `JSON` extensions.

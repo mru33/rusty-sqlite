@@ -707,6 +707,8 @@ pub enum TableSource {
 pub struct TableRef {
     /// Named table or derived subquery.
     pub source: TableSource,
+    /// Optional database qualifier: `aux.t`.
+    pub schema: Option<String>,
     /// Optional alias.
     pub alias: Option<String>,
     /// How the table is joined to the previous ones.
@@ -873,6 +875,8 @@ pub struct Upsert {
 pub struct Insert {
     /// Target table.
     pub table: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
     /// Column list; empty when omitted.
     pub columns: Vec<String>,
     /// Rows of values or a SELECT.
@@ -890,6 +894,8 @@ pub struct Insert {
 pub struct CreateTable {
     /// Table name.
     pub name: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
     /// Parsed columns and rowid alias information.
     pub def: TableDef,
     /// The original statement text, stored in `sqlite_schema`.
@@ -903,6 +909,8 @@ pub struct CreateTable {
 pub struct DropTable {
     /// Table name.
     pub name: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
 }
@@ -912,6 +920,8 @@ pub struct DropTable {
 pub struct AlterTable {
     /// Table being altered.
     pub table: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
     /// What to do to it.
     pub action: AlterTableAction,
 }
@@ -941,6 +951,8 @@ pub enum AlterTableAction {
 pub struct Update {
     /// Target table.
     pub table: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
     /// Column assignments.
     pub assignments: Vec<(String, Expr)>,
     /// Optional WHERE clause.
@@ -956,6 +968,8 @@ pub struct Update {
 pub struct Delete {
     /// Target table.
     pub table: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
     /// Optional WHERE clause.
     pub filter: Option<Expr>,
     /// `RETURNING` items; empty when omitted.
@@ -978,6 +992,8 @@ pub struct IndexTerm {
 pub struct CreateIndex {
     /// Index name.
     pub name: String,
+    /// Optional database qualifier for the index.
+    pub schema: Option<String>,
     /// Indexed table.
     pub table: String,
     /// Indexed columns, in index order.
@@ -1035,6 +1051,8 @@ pub enum Query {
 pub struct DropIndex {
     /// Index name.
     pub name: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
 }
@@ -1085,6 +1103,8 @@ impl PragmaValue {
 /// A `PRAGMA name[(value)]` or `PRAGMA name = value` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pragma {
+    /// Optional database name: `PRAGMA aux.page_count`.
+    pub schema: Option<String>,
     /// Pragma name, as written.
     pub name: String,
     /// Optional argument or new value.
@@ -1105,6 +1125,8 @@ pub struct Vacuum {
 pub struct CreateView {
     /// View name.
     pub name: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
     /// Optional column names.
     pub columns: Vec<String>,
     /// The view's query.
@@ -1120,6 +1142,8 @@ pub struct CreateView {
 pub struct DropView {
     /// View name.
     pub name: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
 }
@@ -1175,6 +1199,10 @@ impl TriggerEvent {
 pub struct CreateTrigger {
     /// Trigger name.
     pub name: String,
+    /// Optional database qualifier for the trigger.
+    pub schema: Option<String>,
+    /// Optional database qualifier for the table.
+    pub table_schema: Option<String>,
     /// Table or view the trigger is attached to.
     pub table: String,
     /// When it fires.
@@ -1196,8 +1224,26 @@ pub struct CreateTrigger {
 pub struct DropTrigger {
     /// Trigger name.
     pub name: String,
+    /// Optional database qualifier.
+    pub schema: Option<String>,
     /// Whether `IF EXISTS` was given.
     pub if_exists: bool,
+}
+
+/// An `ATTACH [DATABASE] expr AS name` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attach {
+    /// Expression naming the database file.
+    pub expr: Expr,
+    /// Name the database is attached under.
+    pub name: String,
+}
+
+/// A `DETACH [DATABASE] name` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Detach {
+    /// Name of the attached database.
+    pub name: String,
 }
 
 /// A parsed statement.
@@ -1246,6 +1292,10 @@ pub enum Statement {
     RollbackTo(String),
     /// A `PRAGMA` statement.
     Pragma(Pragma),
+    /// An `ATTACH` statement.
+    Attach(Attach),
+    /// A `DETACH` statement.
+    Detach(Detach),
     /// A `VACUUM` statement.
     Vacuum(Vacuum),
 }

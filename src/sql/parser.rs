@@ -6,15 +6,15 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            AlterTable, AlterTableAction, AutoIndex, BinaryOp, ColumnDef, Compound, CompoundOp,
-            ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Cte, Delete,
-            DropIndex, DropTable, DropTrigger, DropView, Expr, ForeignKey, ForeignKeyAction,
-            FrameBound, FrameExclude, FrameSpec, FrameUnits, GeneratedColumn, GeneratedKind,
-            IndexOrigin, IndexTerm, IndexedColumn, Insert, InsertSource, JoinConstraint, JoinKind,
-            Literal, OrderTerm, ParameterKind, ParameterRef, Pragma, PragmaValue, Query,
-            RaiseAction, Select, SelectItem, Statement, TableDef, TableRef, TableSource,
-            TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert, UpsertAction, UpsertTarget,
-            Vacuum, WindowDef, WindowSpec, With,
+            AlterTable, AlterTableAction, Attach, AutoIndex, BinaryOp, ColumnDef, Compound,
+            CompoundOp, ConflictAction, CreateIndex, CreateTable, CreateTrigger, CreateView, Cte,
+            Delete, Detach, DropIndex, DropTable, DropTrigger, DropView, Expr, ForeignKey,
+            ForeignKeyAction, FrameBound, FrameExclude, FrameSpec, FrameUnits, GeneratedColumn,
+            GeneratedKind, IndexOrigin, IndexTerm, IndexedColumn, Insert, InsertSource,
+            JoinConstraint, JoinKind, Literal, OrderTerm, ParameterKind, ParameterRef, Pragma,
+            PragmaValue, Query, RaiseAction, Select, SelectItem, Statement, TableDef, TableRef,
+            TableSource, TriggerEvent, TriggerTiming, UnaryOp, Update, Upsert, UpsertAction,
+            UpsertTarget, Vacuum, WindowDef, WindowSpec, With,
         },
         lexer::{self, Keyword, ParameterToken, Punct, Token, TokenKind},
     },
@@ -83,7 +83,7 @@ impl<'a> Statements<'a> {
 pub fn parse_table_def(sql: &str) -> Result<TableDef> {
     Parser::new(lexer::tokenize(sql)?, sql)
         .parse_create_table()
-        .map(|(_, def, _)| def)
+        .map(|(_, _, def, _)| def)
 }
 
 /// Parses a `CREATE INDEX` statement from stored schema SQL.
@@ -287,6 +287,20 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses a possibly dotted name, returning `(schema, name)`.
+    ///
+    /// SQLite keeps at most the last two parts: `a.b.c` is `b.c` in schema
+    /// `a`'s sense of a table named `c` qualified by `b`.
+    fn qualified_name(&mut self) -> Result<(Option<String>, String)> {
+        let mut parts = vec![self.ident()?];
+        while self.eat_punct(Punct::Dot) {
+            parts.push(self.ident()?);
+        }
+        let name = parts.pop().expect("qualified_name starts with one part");
+        let schema = parts.pop();
+        Ok((schema, name))
+    }
+
     fn syntax<T>(&self, message: impl Into<String>) -> Result<T> {
         Err(Error::Syntax {
             message: message.into(),
@@ -318,10 +332,11 @@ impl<'a> Parser<'a> {
                 } else if index {
                     Statement::CreateIndex(self.parse_create_index()?)
                 } else {
-                    let (name, def, if_not_exists) = self.parse_create_table()?;
+                    let (schema, name, def, if_not_exists) = self.parse_create_table()?;
                     let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
                     Statement::CreateTable(CreateTable {
                         name,
+                        schema,
                         def,
                         sql,
                         if_not_exists,
@@ -364,6 +379,18 @@ impl<'a> Parser<'a> {
                 Statement::Release(self.ident()?)
             } else if self.eat_keyword(Keyword::Pragma) {
                 Statement::Pragma(self.parse_pragma()?)
+            } else if self.peek_is_word("attach") {
+                self.advance();
+                self.eat_word("database");
+                let expr = self.parse_expr()?;
+                self.expect_keyword(Keyword::As)?;
+                let name = self.ident()?;
+                Statement::Attach(Attach { expr, name })
+            } else if self.peek_is_word("detach") {
+                self.advance();
+                self.eat_word("database");
+                let name = self.ident()?;
+                Statement::Detach(Detach { name })
             } else if self.eat_keyword(Keyword::Vacuum) {
                 Statement::Vacuum(self.parse_vacuum()?)
             } else {
@@ -604,16 +631,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_table_ref(&mut self, join: JoinKind, natural: bool) -> Result<TableRef> {
-        let source = if matches!(self.peek(), TokenKind::Punct(Punct::LParen))
+        let (source, schema) = if matches!(self.peek(), TokenKind::Punct(Punct::LParen))
             && (self.peek_at_is_keyword(1, Keyword::Select)
                 || self.peek_at_is_keyword(1, Keyword::With))
         {
             self.expect_punct(Punct::LParen)?;
             let select = self.parse_subquery_body()?;
             self.expect_punct(Punct::RParen)?;
-            TableSource::Subquery(Box::new(select))
+            (TableSource::Subquery(Box::new(select)), None)
         } else {
-            TableSource::Table(self.ident()?)
+            let (schema, name) = self.qualified_name()?;
+            (TableSource::Table(name), schema)
         };
         let alias = if !self.peek_is_window_clause()
             && (self.eat_keyword(Keyword::As) || matches!(self.peek(), TokenKind::Ident(_)))
@@ -652,6 +680,7 @@ impl<'a> Parser<'a> {
         };
         Ok(TableRef {
             source,
+            schema,
             alias,
             join,
             natural,
@@ -759,7 +788,7 @@ impl<'a> Parser<'a> {
     fn parse_insert_body(&mut self) -> Result<Insert> {
         let conflict = self.parse_conflict_action()?;
         self.expect_keyword(Keyword::Into)?;
-        let table = self.ident()?;
+        let (schema, table) = self.qualified_name()?;
 
         let mut columns = Vec::new();
         if self.eat_punct(Punct::LParen) {
@@ -804,6 +833,7 @@ impl<'a> Parser<'a> {
 
         Ok(Insert {
             table,
+            schema,
             columns,
             source,
             conflict,
@@ -814,7 +844,7 @@ impl<'a> Parser<'a> {
 
     fn parse_update(&mut self) -> Result<Update> {
         let conflict = self.parse_conflict_action()?;
-        let table = self.ident()?;
+        let (schema, table) = self.qualified_name()?;
         self.expect_keyword(Keyword::Set)?;
         let mut assignments = Vec::new();
         loop {
@@ -834,6 +864,7 @@ impl<'a> Parser<'a> {
         let returning = self.parse_returning()?;
         Ok(Update {
             table,
+            schema,
             assignments,
             filter,
             conflict,
@@ -843,7 +874,7 @@ impl<'a> Parser<'a> {
 
     fn parse_delete(&mut self) -> Result<Delete> {
         self.expect_keyword(Keyword::From)?;
-        let table = self.ident()?;
+        let (schema, table) = self.qualified_name()?;
         let filter = if self.eat_keyword(Keyword::Where) {
             Some(self.parse_expr()?)
         } else {
@@ -852,6 +883,7 @@ impl<'a> Parser<'a> {
         let returning = self.parse_returning()?;
         Ok(Delete {
             table,
+            schema,
             filter,
             returning,
         })
@@ -868,12 +900,9 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let mut name = self.ident()?;
-        while self.eat_punct(Punct::Dot) {
-            name = self.ident()?;
-        }
+        let (schema, name) = self.qualified_name()?;
         self.expect_keyword(Keyword::On)?;
-        let table = self.ident()?;
+        let (_table_schema, table) = self.qualified_name()?;
         self.expect_punct(Punct::LParen)?;
         let mut columns = Vec::new();
         loop {
@@ -907,6 +936,7 @@ impl<'a> Parser<'a> {
         let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
         Ok(CreateIndex {
             name,
+            schema,
             table,
             columns,
             unique,
@@ -922,11 +952,12 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let mut name = self.ident()?;
-        while self.eat_punct(Punct::Dot) {
-            name = self.ident()?;
-        }
-        Ok(DropView { name, if_exists })
+        let (schema, name) = self.qualified_name()?;
+        Ok(DropView {
+            name,
+            schema,
+            if_exists,
+        })
     }
 
     fn parse_create_view(&mut self) -> Result<CreateView> {
@@ -942,10 +973,7 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let mut name = self.ident()?;
-        while self.eat_punct(Punct::Dot) {
-            name = self.ident()?;
-        }
+        let (schema, name) = self.qualified_name()?;
         let mut columns = Vec::new();
         if self.eat_punct(Punct::LParen) {
             columns.push(self.ident()?);
@@ -962,6 +990,7 @@ impl<'a> Parser<'a> {
         let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
         Ok(CreateView {
             name,
+            schema,
             columns,
             select,
             sql,
@@ -982,10 +1011,7 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let mut name = self.ident()?;
-        while self.eat_punct(Punct::Dot) {
-            name = self.ident()?;
-        }
+        let (schema, name) = self.qualified_name()?;
 
         let timing = if self.eat_word("before") {
             TriggerTiming::Before
@@ -1019,10 +1045,7 @@ impl<'a> Parser<'a> {
         };
 
         self.expect_keyword(Keyword::On)?;
-        let mut table = self.ident()?;
-        while self.eat_punct(Punct::Dot) {
-            table = self.ident()?;
-        }
+        let (table_schema, table) = self.qualified_name()?;
         if self.eat_word("for") {
             self.expect_word("each")?;
             self.expect_word("row")?;
@@ -1065,6 +1088,8 @@ impl<'a> Parser<'a> {
         let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
         Ok(CreateTrigger {
             name,
+            schema,
+            table_schema,
             table,
             timing,
             event,
@@ -1082,11 +1107,12 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let mut name = self.ident()?;
-        while self.eat_punct(Punct::Dot) {
-            name = self.ident()?;
-        }
-        Ok(DropTrigger { name, if_exists })
+        let (schema, name) = self.qualified_name()?;
+        Ok(DropTrigger {
+            name,
+            schema,
+            if_exists,
+        })
     }
 
     fn parse_drop_index(&mut self) -> Result<DropIndex> {
@@ -1096,18 +1122,21 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let mut name = self.ident()?;
-        while self.eat_punct(Punct::Dot) {
-            name = self.ident()?;
-        }
-        Ok(DropIndex { name, if_exists })
+        let (schema, name) = self.qualified_name()?;
+        Ok(DropIndex {
+            name,
+            schema,
+            if_exists,
+        })
     }
 
     fn parse_pragma(&mut self) -> Result<Pragma> {
-        let mut name = self.pragma_name()?;
-        if self.eat_punct(Punct::Dot) {
-            name = self.pragma_name()?;
-        }
+        let first = self.pragma_name()?;
+        let (schema, name) = if self.eat_punct(Punct::Dot) {
+            (Some(first), self.pragma_name()?)
+        } else {
+            (None, first)
+        };
         let value = if self.eat_punct(Punct::Eq) {
             Some(self.parse_pragma_value()?)
         } else if self.eat_punct(Punct::LParen) {
@@ -1117,7 +1146,11 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Pragma { name, value })
+        Ok(Pragma {
+            schema,
+            name,
+            value,
+        })
     }
 
     fn parse_vacuum(&mut self) -> Result<Vacuum> {
@@ -1171,20 +1204,18 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let mut name = self.ident()?;
-        while self.eat_punct(Punct::Dot) {
-            name = self.ident()?;
-        }
-        Ok(DropTable { name, if_exists })
+        let (schema, name) = self.qualified_name()?;
+        Ok(DropTable {
+            name,
+            schema,
+            if_exists,
+        })
     }
 
     fn parse_alter_table(&mut self) -> Result<AlterTable> {
         self.expect_word("alter")?;
         self.expect_keyword(Keyword::Table)?;
-        let mut table = self.ident()?;
-        while self.eat_punct(Punct::Dot) {
-            table = self.ident()?;
-        }
+        let (schema, table) = self.qualified_name()?;
         let action = if self.eat_word("rename") {
             if self.eat_keyword(Keyword::To) {
                 AlterTableAction::RenameTo(self.ident()?)
@@ -1234,7 +1265,11 @@ impl<'a> Parser<'a> {
                 self.peek()
             ));
         };
-        Ok(AlterTable { table, action })
+        Ok(AlterTable {
+            table,
+            schema,
+            action,
+        })
     }
 
     fn parse_order_term(&mut self) -> Result<OrderTerm> {
@@ -1620,10 +1655,20 @@ impl<'a> Parser<'a> {
                     self.parse_function_suffix(function)
                 } else if self.eat_punct(Punct::Dot) {
                     let column = self.ident()?;
-                    Ok(Expr::Column {
-                        table: Some(name),
-                        name: column,
-                    })
+                    if self.eat_punct(Punct::Dot) {
+                        // schema.table.column: the schema is implicit in the
+                        // FROM clause, so keep the table qualifier and column.
+                        let name = self.ident()?;
+                        Ok(Expr::Column {
+                            table: Some(column),
+                            name,
+                        })
+                    } else {
+                        Ok(Expr::Column {
+                            table: Some(name),
+                            name: column,
+                        })
+                    }
                 } else if matches!(
                     name.to_ascii_lowercase().as_str(),
                     "current_date" | "current_time" | "current_timestamp"
@@ -1923,7 +1968,7 @@ impl<'a> Parser<'a> {
     }
 
     #[allow(clippy::too_many_lines, clippy::match_same_arms)]
-    fn parse_create_table(&mut self) -> Result<(String, TableDef, bool)> {
+    fn parse_create_table(&mut self) -> Result<(Option<String>, String, TableDef, bool)> {
         self.expect_keyword(Keyword::Create)?;
         self.expect_keyword(Keyword::Table)?;
         let if_not_exists = if self.eat_keyword(Keyword::If) {
@@ -1933,10 +1978,7 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let mut name = self.ident()?;
-        while self.eat_punct(Punct::Dot) {
-            name = self.ident()?;
-        }
+        let (schema, name) = self.qualified_name()?;
         self.expect_punct(Punct::LParen)?;
 
         // Split the column list on top-level commas.
@@ -2397,7 +2439,7 @@ impl<'a> Parser<'a> {
             foreign_keys,
         };
         validate_table_def(&name, &def)?;
-        Ok((name, def, if_not_exists))
+        Ok((schema, name, def, if_not_exists))
     }
 }
 

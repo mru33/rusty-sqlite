@@ -94,6 +94,7 @@ fn bind_statement(statement: &mut Statement, params: &Params) {
         }
         Statement::Update(update) => bind_update(update, params),
         Statement::Delete(delete) => bind_delete(delete, params),
+        Statement::Attach(attach) => bind_expr(&mut attach.expr, params),
         Statement::Vacuum(vacuum) => {
             if let Some(into) = &mut vacuum.into {
                 bind_expr(into, params);

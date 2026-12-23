@@ -85,8 +85,11 @@ sqllogictest test.
 - `GENERATED` columns and `STRICT` tables are enforced; `date('now')` in a
   generated column is accepted at CREATE but not re-checked at INSERT, and
   `) STRICT WITHOUT ROWID` without a comma is accepted by our parser.
-- Not implemented: `ATTACH`/`DETACH`, `TEMP` tables, and partial or
-  expression indexes (rejected at parse time).
+- `ATTACH`/`DETACH` and schema-qualified names work read-only: attached
+  databases can be queried and appear in `PRAGMA database_list`, but writes
+  to them are refused and there are no multi-database transactions.
+  `TEMP` tables and partial or expression indexes are not implemented
+  (rejected at parse time).
 - Auto-vacuum databases are not supported: pointer-map pages are not
   maintained.
 
