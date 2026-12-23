@@ -671,10 +671,10 @@ fn without_rowid_rejects_autoincrement() {
 // ATTACH
 // ---------------------------------------------------------------------------
 
-/// An attached database keeps its own `sqlite_sequence`, readable through the
-/// schema qualifier. Writes to attached databases are refused in this phase.
+/// An attached database keeps its own `sqlite_sequence`, readable and
+/// writable through the schema qualifier.
 #[test]
-fn attached_sequence_is_readable_and_writes_refused() {
+fn attached_sequence_is_readable_and_writable() {
     let dir = temp_dir("attach");
     let aux = dir.join("aux.db");
 
@@ -707,20 +707,20 @@ fn attached_sequence_is_readable_and_writes_refused() {
     .unwrap();
     assert_eq!(render(&[aux_rows]), "1|a|2");
 
-    let insert = executor::execute(&mut pager, "INSERT INTO aux.a(v) VALUES('z')").unwrap_err();
-    assert!(
-        insert.to_string().contains("readonly"),
-        "unexpected error: {insert}"
-    );
-    let create = executor::execute(
+    // ATTACH is writable, so the aux database's sequence participates in
+    // writes like the main one.
+    executor::execute(&mut pager, "INSERT INTO aux.a(v) VALUES('z')").unwrap();
+    executor::execute(
         &mut pager,
         "CREATE TABLE aux.b(id INTEGER PRIMARY KEY AUTOINCREMENT)",
     )
-    .unwrap_err();
-    assert!(
-        create.to_string().contains("readonly"),
-        "unexpected error: {create}"
-    );
+    .unwrap();
+    let aux_rows = executor::execute(
+        &mut pager,
+        "SELECT rowid, name, seq FROM aux.sqlite_sequence ORDER BY rowid",
+    )
+    .unwrap();
+    assert_eq!(render(&[aux_rows]), "1|a|3");
 
     drop(pager);
     let _ = fs::remove_dir_all(dir);

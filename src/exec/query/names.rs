@@ -861,7 +861,9 @@ fn alias_captured(expr: &Expr, shadow: &HashSet<String>) -> bool {
         }
         Expr::Filter { function, filter } => recurse(function) || recurse(filter),
         Expr::InTable {
-            expr, function_args, ..
+            expr,
+            function_args,
+            ..
         } => {
             recurse(expr)
                 || function_args
