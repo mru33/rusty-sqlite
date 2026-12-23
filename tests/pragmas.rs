@@ -905,7 +905,14 @@ fn connection_setting_pragmas_match_reference_sqlite() {
          PRAGMA soft_heap_limit; PRAGMA soft_heap_limit=1000000; PRAGMA soft_heap_limit;\
          PRAGMA writable_schema; PRAGMA writable_schema=1; PRAGMA writable_schema;\
          PRAGMA case_sensitive_like=1; PRAGMA case_sensitive_like;\
-         PRAGMA temp_store_directory; PRAGMA temp_store_directory='/tmp'; PRAGMA temp_store_directory;",
+         PRAGMA temp_store_directory; PRAGMA temp_store_directory='/tmp'; PRAGMA temp_store_directory;\
+         PRAGMA busy_timeout=abc; PRAGMA busy_timeout;\
+         PRAGMA temp_store=-1; PRAGMA temp_store;\
+         PRAGMA max_page_count=abc; PRAGMA max_page_count;\
+         PRAGMA secure_delete=abc; PRAGMA secure_delete;\
+         PRAGMA wal_autocheckpoint=abc; PRAGMA wal_autocheckpoint;\
+         PRAGMA analysis_limit=-5; PRAGMA analysis_limit;\
+         PRAGMA threads=-2; PRAGMA threads;",
     );
 }
 

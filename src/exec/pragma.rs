@@ -385,7 +385,10 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             "analysis_limit",
             |pager| i64::from(pager.settings().analysis_limit),
             |pager, value| {
-                pager.settings_mut().analysis_limit = u32::try_from(value.max(0)).unwrap_or(0);
+                // A negative value leaves the current limit unchanged.
+                if value >= 0 {
+                    pager.settings_mut().analysis_limit = u32::try_from(value).unwrap_or(u32::MAX);
+                }
             },
         )),
         "hard_heap_limit" => Ok(echo_int(
