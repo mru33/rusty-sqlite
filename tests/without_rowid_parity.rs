@@ -158,6 +158,48 @@ fn collated_primary_key() {
 }
 
 #[test]
+fn collated_primary_key_update() {
+    parity(
+        "collated-update",
+        &[
+            "CREATE TABLE t(a TEXT COLLATE NOCASE PRIMARY KEY, v TEXT UNIQUE) WITHOUT ROWID",
+            "INSERT INTO t VALUES('b',1),('A',2)",
+            "UPDATE t SET a='B' WHERE a='b'",
+            "UPDATE t SET v='z' WHERE a='a'",
+            "SELECT * FROM t ORDER BY a",
+        ],
+    );
+    let dir = temp_dir("collated-conflict");
+    let mut pager = Pager::open_or_create(dir.join("ours.db")).unwrap();
+    for sql in [
+        "CREATE TABLE t(a TEXT COLLATE NOCASE PRIMARY KEY) WITHOUT ROWID",
+        "INSERT INTO t VALUES('b'),('A')",
+    ] {
+        executor::execute(&mut pager, sql).unwrap();
+    }
+    let err = executor::execute(&mut pager, "UPDATE t SET a='a' WHERE a='b'").unwrap_err();
+    assert!(
+        err.to_string().contains("UNIQUE constraint failed: t.a"),
+        "{err}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn composite_desc_primary_key_update() {
+    parity(
+        "composite-desc",
+        &[
+            "CREATE TABLE t(a INT, b TEXT COLLATE NOCASE, v INT, PRIMARY KEY(a DESC, b)) WITHOUT ROWID",
+            "INSERT INTO t VALUES(1,'x',10),(1,'y',20),(2,'x',30)",
+            "UPDATE t SET a=3 WHERE a=1 AND b='x'",
+            "UPDATE t SET b='Y' WHERE a=1 AND b='y'",
+            "SELECT * FROM t",
+        ],
+    );
+}
+
+#[test]
 fn upsert_battery() {
     parity(
         "upsert",
@@ -216,6 +258,76 @@ fn returning_battery() {
             "INSERT INTO w VALUES(1,'y') ON CONFLICT(a) DO UPDATE SET v=excluded.v RETURNING a, v",
             "UPDATE w SET v='z' WHERE a=1 RETURNING a, v",
             "DELETE FROM w WHERE a=1 RETURNING a, v",
+        ],
+    );
+    parity(
+        "returning-star",
+        &[
+            "CREATE TABLE w(a INT PRIMARY KEY, v TEXT) WITHOUT ROWID",
+            "INSERT INTO w VALUES(1,'x'),(2,'y') RETURNING *",
+            "UPDATE w SET v=v||'!' RETURNING *, a+10",
+            "DELETE FROM w RETURNING *",
+        ],
+    );
+}
+
+#[test]
+fn replace_resolves_every_conflicting_row() {
+    parity(
+        "replace-multi",
+        &[
+            "CREATE TABLE w(a INT PRIMARY KEY, b TEXT UNIQUE, c TEXT UNIQUE) WITHOUT ROWID",
+            "INSERT INTO w VALUES(1,'b1','c1'),(2,'b2','c2'),(3,'b3','c3')",
+            "INSERT OR REPLACE INTO w VALUES(1,'b2','c3')",
+            "SELECT * FROM w ORDER BY a",
+        ],
+    );
+}
+
+#[test]
+fn upsert_moves_the_row_to_a_new_key() {
+    parity(
+        "upsert-move",
+        &[
+            "CREATE TABLE w(a INT PRIMARY KEY, v TEXT UNIQUE) WITHOUT ROWID",
+            "INSERT INTO w VALUES(1,'x'),(2,'y')",
+            "INSERT INTO w VALUES(1,'z') ON CONFLICT(a) DO UPDATE SET a=5, v='w'",
+            "INSERT INTO w VALUES(2,'q') ON CONFLICT(a) DO UPDATE SET v='q2'",
+            "SELECT * FROM w ORDER BY a",
+        ],
+    );
+}
+
+#[test]
+fn ignore_suppresses_not_null_and_check_but_not_replace() {
+    parity(
+        "ignore-constraints",
+        &[
+            "CREATE TABLE t(a INT PRIMARY KEY, v INT CHECK(v>0), n INT NOT NULL) WITHOUT ROWID",
+            "INSERT OR IGNORE INTO t VALUES(1,-1,1)",
+            "INSERT OR IGNORE INTO t VALUES(2,1,NULL)",
+            "INSERT OR IGNORE INTO t VALUES(NULL,1,1)",
+            "INSERT INTO t VALUES(3,1,1)",
+            "UPDATE OR IGNORE t SET v=-5",
+            "SELECT * FROM t",
+        ],
+    );
+}
+
+#[test]
+fn insert_select_and_default_values() {
+    parity(
+        "insert-select",
+        &[
+            "CREATE TABLE w(a INT PRIMARY KEY, v TEXT) WITHOUT ROWID",
+            "CREATE TABLE src(a INT, v TEXT)",
+            "INSERT INTO src VALUES(2,'b'),(1,'a'),(2,'dup')",
+            "INSERT OR IGNORE INTO w SELECT * FROM src",
+            "INSERT INTO w SELECT * FROM src WHERE a=2 ON CONFLICT(a) DO UPDATE SET v=excluded.v",
+            "CREATE TABLE d(a INT PRIMARY KEY DEFAULT 5, b TEXT DEFAULT 'd') WITHOUT ROWID",
+            "INSERT INTO d DEFAULT VALUES",
+            "SELECT * FROM w ORDER BY a",
+            "SELECT * FROM d",
         ],
     );
 }
@@ -405,6 +517,53 @@ fn triggers_see_without_rowid_changes() {
 }
 
 #[test]
+fn before_update_trigger_changes_are_kept() {
+    parity(
+        "trigger-unassigned",
+        &[
+            "CREATE TABLE w(a INT PRIMARY KEY, v TEXT, u TEXT) WITHOUT ROWID",
+            "CREATE TRIGGER bu BEFORE UPDATE OF v ON w BEGIN UPDATE w SET u='changed' WHERE a=OLD.a; END",
+            "INSERT INTO w VALUES(1,'x','u0')",
+            "UPDATE w SET v='y'",
+            "SELECT * FROM w",
+        ],
+    );
+}
+
+#[test]
+fn before_trigger_conflict_is_not_accepted() {
+    let dir = temp_dir("trigger-conflict");
+    let mut pager = Pager::open_or_create(dir.join("ours.db")).unwrap();
+    for sql in [
+        "CREATE TABLE w(a INT PRIMARY KEY, v TEXT) WITHOUT ROWID",
+        "CREATE TRIGGER bu BEFORE UPDATE ON w BEGIN INSERT INTO w VALUES(3,'t'); END",
+        "INSERT INTO w VALUES(1,'x')",
+    ] {
+        executor::execute(&mut pager, sql).unwrap();
+    }
+    let err = executor::execute(&mut pager, "UPDATE w SET a=3 WHERE a=1").unwrap_err();
+    assert!(
+        err.to_string().contains("UNIQUE constraint failed: w.a"),
+        "{err}"
+    );
+    drop(pager);
+    if oracle_available() {
+        let reference = sqlite3_error(
+            &dir.join("ref.db"),
+            "CREATE TABLE w(a INT PRIMARY KEY, v TEXT) WITHOUT ROWID;\
+             CREATE TRIGGER bu BEFORE UPDATE ON w BEGIN INSERT INTO w VALUES(3,'t'); END;\
+             INSERT INTO w VALUES(1,'x');\
+             UPDATE w SET a=3 WHERE a=1;",
+        );
+        assert!(
+            reference.contains("UNIQUE constraint failed: w.a"),
+            "{reference}"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn no_op_update_keeps_the_row() {
     parity(
         "noop",
@@ -416,6 +575,131 @@ fn no_op_update_keeps_the_row() {
             "SELECT * FROM w",
         ],
     );
+}
+
+#[test]
+fn conflict_actions_on_a_multi_row_insert() {
+    // FAIL keeps the rows written before the offending one.
+    let dir = temp_dir("or-fail");
+    let mut pager = Pager::open_or_create(dir.join("ours.db")).unwrap();
+    executor::execute(
+        &mut pager,
+        "CREATE TABLE w(a INT PRIMARY KEY) WITHOUT ROWID",
+    )
+    .unwrap();
+    executor::execute(&mut pager, "INSERT INTO w VALUES(1),(2)").unwrap();
+    let err = executor::execute(&mut pager, "INSERT OR FAIL INTO w VALUES(3),(2),(4)").unwrap_err();
+    assert!(
+        err.to_string().contains("UNIQUE constraint failed: w.a"),
+        "{err}"
+    );
+    assert_eq!(
+        render(
+            &executor::execute(&mut pager, "SELECT * FROM w ORDER BY a")
+                .unwrap()
+                .rows
+        ),
+        "1\n2\n3"
+    );
+    drop(pager);
+    if oracle_available() {
+        let reference = sqlite3_error(
+            &dir.join("ref.db"),
+            "CREATE TABLE w(a INT PRIMARY KEY) WITHOUT ROWID;\
+             INSERT INTO w VALUES(1),(2);\
+             INSERT OR FAIL INTO w VALUES(3),(2),(4);",
+        );
+        assert!(
+            reference.contains("UNIQUE constraint failed: w.a"),
+            "{reference}"
+        );
+        assert_eq!(
+            sqlite3_stdin(&dir.join("ref.db"), "SELECT * FROM w ORDER BY a;").trim(),
+            "1\n2\n3"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+
+    // ABORT undoes the whole statement.
+    let dir = temp_dir("or-abort");
+    let mut pager = Pager::open_or_create(dir.join("ours.db")).unwrap();
+    executor::execute(
+        &mut pager,
+        "CREATE TABLE w(a INT PRIMARY KEY) WITHOUT ROWID",
+    )
+    .unwrap();
+    executor::execute(&mut pager, "INSERT INTO w VALUES(1),(2)").unwrap();
+    let err = executor::execute(&mut pager, "INSERT INTO w VALUES(3),(2),(4)").unwrap_err();
+    assert!(
+        err.to_string().contains("UNIQUE constraint failed: w.a"),
+        "{err}"
+    );
+    assert_eq!(
+        render(
+            &executor::execute(&mut pager, "SELECT * FROM w ORDER BY a")
+                .unwrap()
+                .rows
+        ),
+        "1\n2"
+    );
+    drop(pager);
+    if oracle_available() {
+        let reference = sqlite3_error(
+            &dir.join("ref.db"),
+            "CREATE TABLE w(a INT PRIMARY KEY) WITHOUT ROWID;\
+             INSERT INTO w VALUES(1),(2);\
+             INSERT INTO w VALUES(3),(2),(4);",
+        );
+        assert!(
+            reference.contains("UNIQUE constraint failed: w.a"),
+            "{reference}"
+        );
+        assert_eq!(
+            sqlite3_stdin(&dir.join("ref.db"), "SELECT * FROM w ORDER BY a;").trim(),
+            "1\n2"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_primary_key_stays_not_null_on_update() {
+    let dir = temp_dir("pk-not-null");
+    let mut pager = Pager::open_or_create(dir.join("ours.db")).unwrap();
+    executor::execute(
+        &mut pager,
+        "CREATE TABLE w(a INT PRIMARY KEY, v TEXT) WITHOUT ROWID",
+    )
+    .unwrap();
+    executor::execute(&mut pager, "INSERT INTO w VALUES(1,'x')").unwrap();
+    for sql in [
+        "UPDATE w SET a=NULL",
+        "INSERT INTO w VALUES(1,'y') ON CONFLICT(a) DO UPDATE SET a=NULL",
+    ] {
+        let Err(err) = executor::execute(&mut pager, sql) else {
+            panic!("{sql} unexpectedly succeeded");
+        };
+        assert_eq!(
+            err.to_string(),
+            "constraint failed: NOT NULL constraint failed: w.a",
+            "{sql}"
+        );
+    }
+    drop(pager);
+    if oracle_available() {
+        let reference = sqlite3_error(
+            &dir.join("ref.db"),
+            "CREATE TABLE w(a INT PRIMARY KEY, v TEXT) WITHOUT ROWID;\
+             INSERT INTO w VALUES(1,'x');\
+             UPDATE w SET a=NULL;\
+             INSERT INTO w VALUES(1,'y') ON CONFLICT(a) DO UPDATE SET a=NULL;",
+        );
+        assert!(
+            reference.contains("NOT NULL constraint failed: w.a"),
+            "{reference}"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -517,6 +801,63 @@ fn error_precedence_matches_sqlite() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Deterministic xorshift64: the same sequence on every run.
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[test]
+fn randomized_dml_matches_the_reference() {
+    if !oracle_available() {
+        return;
+    }
+    let dir = temp_dir("random");
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut statements =
+        vec!["CREATE TABLE w(a INT PRIMARY KEY, b TEXT UNIQUE, c INT) WITHOUT ROWID".to_owned()];
+    for _ in 0..120 {
+        let r = xorshift(&mut state);
+        let a = r % 8;
+        let b = (r >> 8) % 8;
+        let c = (r >> 16) % 100;
+        let sql = match r % 8 {
+            0 => format!("INSERT INTO w VALUES({a},'b{b}',{c})"),
+            1 => format!("INSERT OR IGNORE INTO w VALUES({a},'b{b}',{c})"),
+            2 => format!("INSERT OR REPLACE INTO w VALUES({a},'b{b}',{c})"),
+            3 => format!("UPDATE OR IGNORE w SET b='b{b}', c=c+1 WHERE a={a}"),
+            4 => format!("UPDATE OR REPLACE w SET b='b{b}', c=c+1 WHERE a={a}"),
+            5 => format!("DELETE FROM w WHERE a={a}"),
+            6 => format!(
+                "INSERT INTO w VALUES({a},'b{b}',{c}) ON CONFLICT(a) DO UPDATE SET c=c+excluded.c"
+            ),
+            _ => format!("INSERT INTO w VALUES({a},'b{b}',{c}) ON CONFLICT(b) DO UPDATE SET c=99"),
+        };
+        statements.push(sql);
+    }
+    statements.push("SELECT * FROM w ORDER BY a".to_owned());
+
+    let ours = {
+        let mut pager = Pager::open_or_create(dir.join("ours.db")).unwrap();
+        for sql in &statements[..statements.len() - 1] {
+            // Duplicate-key errors are expected; both engines keep going.
+            let _ = executor::execute(&mut pager, sql);
+        }
+        let result = executor::execute(&mut pager, statements.last().unwrap()).unwrap();
+        render(&result.rows)
+    };
+    let reference: Vec<&str> = statements.iter().map(String::as_str).collect();
+    let expected = reference_script(&dir.join("ref.db"), &reference);
+    assert_eq!(ours.trim_end(), expected.trim_end());
+    assert_eq!(
+        sqlite3_stdin(&dir.join("ours.db"), "PRAGMA integrity_check;").trim(),
+        "ok"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn our_without_rowid_writes_pass_the_reference_integrity_check() {
     if !oracle_available() {
@@ -531,6 +872,7 @@ fn our_without_rowid_writes_pass_the_reference_integrity_check() {
         )
         .unwrap();
         executor::execute(&mut pager, "CREATE INDEX t_c ON t(c)").unwrap();
+        executor::execute(&mut pager, "CREATE INDEX t_b ON t(b)").unwrap();
         let values: Vec<String> = (0..500)
             .map(|i| format!("({i}, 'v {i}', {})", i % 37))
             .collect();

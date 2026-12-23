@@ -203,12 +203,22 @@ pub(in crate::exec) fn validate_without_rowid_primary_key(
     // Each PRIMARY KEY declaration contributes one automatic index of that
     // origin; more than one means the table declared the key twice. (The
     // primary key itself has no separate b-tree on WITHOUT ROWID tables.)
-    let declarations = def
+    let declared: Vec<&AutoIndex> = def
         .auto_indexes
         .iter()
         .filter(|auto| auto.origin == IndexOrigin::PrimaryKey)
-        .count();
-    if declarations > 1 {
+        .collect();
+    // A single automatic index that does not list every declared key column
+    // also means the key was declared twice (the parser keeps only the last
+    // table-level declaration).
+    let mismatched = declared.len() == 1
+        && (declared[0].columns.len() != def.primary_key.len()
+            || declared[0]
+                .columns
+                .iter()
+                .zip(&def.primary_key)
+                .any(|(indexed, key)| indexed.column != key.column));
+    if declared.len() > 1 || mismatched {
         return Err(Error::Constraint(format!(
             "table {table} has more than one primary key"
         )));
@@ -546,6 +556,7 @@ pub(in crate::exec) fn without_rowid_upsert_update(
     }
 
     check_constraints(table, def, &new_values, None)?;
+    check_without_rowid_pk_not_null(def, &new_values, table)?;
     // The update may move the row onto another key or index entry.
     for source in without_rowid_conflict_sources(indexes) {
         if without_rowid_source_conflict(
