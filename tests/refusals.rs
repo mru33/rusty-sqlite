@@ -258,7 +258,7 @@ fn create_table_as_select_is_refused() {
 }
 
 #[test]
-fn attach_is_read_only() {
+fn attach_is_writable() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
@@ -293,11 +293,7 @@ fn attach_is_read_only() {
         "INSERT INTO aux.t VALUES (3)",
         "INSERT INTO only_aux VALUES (7)",
     ] {
-        let err = executor::execute(&mut pager, sql).expect_err("write to an attached database");
-        assert!(
-            matches!(err, Error::Message(ref message) if message.contains("readonly")),
-            "expected a readonly error for {sql}, got {err:?}"
-        );
+        executor::execute(&mut pager, sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
     }
 
     executor::execute(&mut pager, "DETACH DATABASE aux").expect("detach failed");
@@ -312,8 +308,12 @@ fn attach_is_read_only() {
         "expected a cannot-detach error, got {err:?}"
     );
 
-    // The refused writes never reached the attached file.
-    assert_eq!(sqlite3(&aux, "SELECT count(*) FROM t;").trim(), "2");
+    // The writes reached the attached file.
+    assert_eq!(sqlite3(&aux, "SELECT count(*) FROM t;").trim(), "3");
+    assert_eq!(
+        sqlite3(&aux, "SELECT b FROM only_aux ORDER BY b;").trim(),
+        "7\n99"
+    );
     assert_integrity(&main);
 }
 

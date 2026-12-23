@@ -119,6 +119,68 @@ fn read_journal_header(
     }))
 }
 
+/// Reads the super-journal name stored at the end of a rollback journal.
+///
+/// The record written by a multi-database commit is:
+///
+/// ```text
+/// + 4 bytes: PAGER_SJ_PGNO (the lock page number)
+/// + N bytes: super-journal filename (utf-8)
+/// + 4 bytes: N
+/// + 4 bytes: checksum of the name
+/// + 8 bytes: journal magic
+/// ```
+///
+/// A journal without this record, or with a torn or corrupt one, returns
+/// `None`: it then rolls back on its own.
+fn read_super_journal_name(journal: &mut File, journal_len: u64) -> Result<Option<String>> {
+    if journal_len < 16 {
+        return Ok(None);
+    }
+    journal.seek(SeekFrom::Start(journal_len - 16))?;
+    let mut trailer = [0u8; 16];
+    if journal.read_exact(&mut trailer).is_err() {
+        return Ok(None);
+    }
+    let name_len = u64::from(be_u32(&trailer, 0));
+    let checksum = be_u32(&trailer, 4);
+    if trailer[8..16] != JOURNAL_MAGIC || name_len == 0 || name_len > journal_len - 16 {
+        return Ok(None);
+    }
+    journal.seek(SeekFrom::Start(journal_len - 16 - name_len))?;
+    let mut name = vec![0u8; usize::try_from(name_len).unwrap_or(0)];
+    if journal.read_exact(&mut name).is_err() {
+        return Ok(None);
+    }
+    // SQLite accepts checksums computed with either unsigned or signed chars.
+    let mut unsigned = checksum;
+    let mut signed_sum = 0i32;
+    for &byte in &name {
+        unsigned = unsigned.wrapping_sub(u32::from(byte));
+        signed_sum = signed_sum.wrapping_add(i32::from(byte.cast_signed()));
+    }
+    if unsigned != 0 && (checksum as i32).wrapping_sub(signed_sum) != 0 {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(name).ok())
+}
+
+/// Reads the journal names listed in a super-journal file.
+fn read_super_journal_file(path: &Path) -> Result<Vec<PathBuf>> {
+    let bytes = std::fs::read(path)?;
+    Ok(bytes
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| PathBuf::from(String::from_utf8_lossy(entry).into_owned()))
+        .collect())
+}
+
+/// The database file a `-journal` path belongs to.
+fn database_path_for_journal(journal: &Path) -> Option<PathBuf> {
+    let name = journal.to_string_lossy();
+    name.strip_suffix("-journal").map(PathBuf::from)
+}
+
 /// Rolls back a journal left behind by a crashed writer, on open.
 ///
 /// The database may have been half written when the writer died, so the
@@ -127,6 +189,11 @@ fn read_journal_header(
 /// header never made it to disk is discarded: the commit protocol writes
 /// and syncs the journal before touching the database, so no database write
 /// can have happened yet.
+///
+/// When the journal names a super-journal, the transaction spanned several
+/// databases. The super-journal is the commit point: while it exists every
+/// database is rolled back; once it is gone the transaction committed and the
+/// leftover journals are merely stale.
 pub(super) fn recover_hot_journal(file: &mut File, path: &Path) -> Result<()> {
     let journal_path = journal_path(path);
     let Ok(metadata) = std::fs::metadata(&journal_path) else {
@@ -140,29 +207,83 @@ pub(super) fn recover_hot_journal(file: &mut File, path: &Path) -> Result<()> {
     }
 
     let mut journal = File::open(&journal_path)?;
+    let super_name = read_super_journal_name(&mut journal, journal_len)?;
+    drop(journal);
+    if let Some(super_name) = super_name {
+        let super_path = PathBuf::from(&super_name);
+        if !super_path.exists() {
+            // The super-journal was deleted: the multi-database transaction
+            // committed, so this journal must not be played back.
+            discard_journal(&journal_path);
+            return Ok(());
+        }
+        let journals = read_super_journal_file(&super_path)?;
+        let current = std::path::absolute(path).ok();
+        let mut played_current = false;
+        for entry in journals {
+            if !entry.exists() {
+                continue;
+            }
+            let is_current = database_path_for_journal(&entry)
+                .and_then(|database| std::path::absolute(database).ok())
+                .is_some_and(|database| Some(&database) == current.as_ref());
+            if is_current {
+                played_current = true;
+                let hint = read_header(file).map_or(0, |header| header.page_size);
+                playback_journal(file, &entry, hint)?;
+            } else if let Some(database) = database_path_for_journal(&entry)
+                && let Ok(mut other) = OpenOptions::new().read(true).write(true).open(&database)
+            {
+                let hint = read_header(&mut other).map_or(0, |header| header.page_size);
+                playback_journal(&mut other, &entry, hint)?;
+            }
+        }
+        // The journal that triggered recovery is rolled back even when the
+        // super-journal does not list it (it may be a leftover).
+        if !played_current && journal_path.exists() {
+            let hint = read_header(file).map_or(0, |header| header.page_size);
+            playback_journal(file, &journal_path, hint)?;
+        }
+        let _ = std::fs::remove_file(&super_path);
+        sync_parent_directory(&super_path);
+        return Ok(());
+    }
+
     let database_header = read_header(file).ok();
     let page_size_hint = database_header
         .as_ref()
         .map_or(0, |header| header.page_size);
+    playback_journal(file, &journal_path, page_size_hint)
+}
+
+/// Copies the original pages of one journal back into its database.
+fn playback_journal(file: &mut File, journal_path: &Path, page_size_hint: u32) -> Result<()> {
+    let journal_len = std::fs::metadata(journal_path)?.len();
+    if journal_len <= u64::from(JOURNAL_SECTOR_SIZE) {
+        discard_journal(journal_path);
+        return Ok(());
+    }
+    let mut journal = File::open(journal_path)?;
+    let database_header = read_header(file).ok();
 
     // The magic string, and every field that follows it, must be intact: a
     // torn header means the writer crashed before the journal was durable.
     let Some(mut header) = read_journal_header(&mut journal, 0, journal_len, page_size_hint)?
     else {
-        discard_journal(&journal_path);
+        discard_journal(journal_path);
         return Ok(());
     };
     // A header that claims a sector larger than the file was torn before it
     // was durable, so the database was never written.
     if header.original_pages == 0 || u64::from(header.sector_size) > journal_len {
-        discard_journal(&journal_path);
+        discard_journal(journal_path);
         return Ok(());
     }
     // A journal only applies to a database with the same page size.
     if let Some(database_header) = &database_header
         && database_header.page_size != header.page_size
     {
-        discard_journal(&journal_path);
+        discard_journal(journal_path);
         return Ok(());
     }
 
@@ -237,7 +358,7 @@ pub(super) fn recover_hot_journal(file: &mut File, path: &Path) -> Result<()> {
 
     file.set_len(u64::from(original_pages) * page_size)?;
     file.sync_all()?;
-    discard_journal(&journal_path);
+    discard_journal(journal_path);
     Ok(())
 }
 
@@ -341,6 +462,51 @@ impl Pager {
             drop(journal.file);
             std::fs::remove_file(&journal.path)?;
         }
+        Ok(())
+    }
+
+    /// The path of this database's rollback journal, when one is open.
+    pub(super) fn journal_path_of(&self) -> Option<PathBuf> {
+        self.journal.as_ref().map(|journal| journal.path.clone())
+    }
+
+    /// Makes every page record durable: the record count goes into the
+    /// header and the journal is synced before any database page is written.
+    pub(super) fn sync_journal_count(&mut self) -> Result<()> {
+        if let Some(journal) = &mut self.journal {
+            journal.file.seek(SeekFrom::Start(8))?;
+            journal.file.write_all(&journal.count.to_be_bytes())?;
+            journal.file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Appends the super-journal name to this database's journal and syncs
+    /// it. This is what makes recovery of a multi-database transaction
+    /// consult the super-journal before rolling this database back.
+    pub(super) fn append_super_journal(&mut self, name: &str) -> Result<()> {
+        let page_size = self.header.page_size;
+        let Some(journal) = &mut self.journal else {
+            return Ok(());
+        };
+        let offset = journal.file.seek(SeekFrom::End(0))?;
+        let mut checksum = 0u32;
+        for byte in name.bytes() {
+            checksum = checksum.wrapping_add(u32::from(byte));
+        }
+        // The lock page number is never a valid page record, marking the
+        // start of the super-journal record.
+        let lock_page = PENDING_BYTE / page_size + 1;
+        journal.file.write_all(&lock_page.to_be_bytes())?;
+        journal.file.write_all(name.as_bytes())?;
+        journal
+            .file
+            .write_all(&u32::try_from(name.len()).unwrap_or(u32::MAX).to_be_bytes())?;
+        journal.file.write_all(&checksum.to_be_bytes())?;
+        journal.file.write_all(&JOURNAL_MAGIC)?;
+        let end = offset + 4 + name.len() as u64 + 4 + 4 + 8;
+        journal.file.set_len(end)?;
+        journal.file.sync_all()?;
         Ok(())
     }
 }

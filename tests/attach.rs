@@ -12,7 +12,6 @@ use std::{
 };
 
 use rusty_sqlite::{
-    error::Error,
     exec::executor,
     storage::{pager::Pager, record::Value},
 };
@@ -149,6 +148,23 @@ fn assert_error_matches_oracle(fixtures: &Fixtures, script: &str) {
         actual.contains(&expected),
         "expected an error containing {expected:?}, got {actual:?}\nscript:\n{script}"
     );
+}
+
+/// Runs a script that writes through both engines, each on its own copy of
+/// the fixtures, and compares everything they print.
+fn assert_write_matches_oracle(tag: &str, script: impl Fn(&Fixtures) -> String) {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let reference = fixtures(&format!("{tag}-reference"));
+    let ours = fixtures(&format!("{tag}-ours"));
+    let reference_script = script(&reference);
+    let expected = oracle_ok(&reference.main, &reference_script);
+    let ours_script = script(&ours);
+    let actual = run(&ours.main, &ours_script)
+        .unwrap_or_else(|err| panic!("our engine failed: {err}\nscript:\n{ours_script}"));
+    assert_eq!(actual, expected, "script:\n{ours_script}");
 }
 
 #[test]
@@ -307,10 +323,16 @@ fn attached_limit() {
         return;
     }
     let fixtures = fixtures("limit");
-    let aux = fixtures.aux.display();
+    // Each attach needs its own file: this pager keeps whole-file locks for
+    // the lifetime of the connection, so the same file cannot be opened twice.
     let mut script = String::new();
     for index in 1..=11 {
-        write!(script, "ATTACH '{aux}' AS a{index}; ").unwrap();
+        write!(
+            script,
+            "ATTACH '{}' AS a{index}; ",
+            fixtures.dir.join(format!("limit{index}.db")).display()
+        )
+        .unwrap();
     }
     assert_error_matches_oracle(&fixtures, &script);
 }
@@ -347,47 +369,29 @@ fn ddl_defaults_to_main() {
 }
 
 #[test]
-fn writes_to_attached_are_refused() {
-    let fixtures = fixtures("readonly");
-    let mut pager = Pager::open_rw(&fixtures.main).expect("failed to open the database");
-    executor::execute(
-        &mut pager,
-        &format!("ATTACH '{}' AS aux", fixtures.aux.display()),
-    )
-    .expect("attach failed");
-
-    for sql in [
-        "INSERT INTO aux.t VALUES (3)",
-        "UPDATE aux.t SET a = 0",
-        "DELETE FROM aux.t",
-        "INSERT INTO only_aux VALUES (7)",
-        "CREATE TABLE aux.z(x)",
-        "DROP TABLE aux.t",
-        "CREATE INDEX aux.i ON t(a)",
-    ] {
-        let err = executor::execute(&mut pager, sql)
-            .expect_err("a write to an attached database must be refused");
-        assert!(
-            matches!(err, Error::Message(ref message) if message.contains("readonly")),
-            "expected a readonly error for {sql}, got {err:?}"
-        );
-    }
-
-    // The refused writes never reached the attached file.
-    if oracle_available() {
-        assert_eq!(
-            oracle_ok(&fixtures.aux, "SELECT count(*) FROM t;").trim(),
-            "2"
-        );
-        assert_eq!(
-            oracle_ok(
-                &fixtures.aux,
-                "SELECT name FROM sqlite_schema ORDER BY name;"
-            )
-            .trim()
-            .lines()
-            .collect::<Vec<_>>(),
-            ["only_aux", "shared", "t"]
-        );
-    }
+fn writes_to_attached() {
+    assert_write_matches_oracle("writes", |fixtures| {
+        let aux = fixtures.aux.display();
+        format!(
+            "ATTACH '{aux}' AS aux; \
+             INSERT INTO aux.t VALUES (3); \
+             UPDATE aux.t SET a = a + 1 WHERE a >= 10; \
+             DELETE FROM aux.t WHERE a = 3; \
+             CREATE TABLE aux.fresh(x, y); \
+             INSERT INTO aux.fresh VALUES (1, 'one'), (2, 'two'); \
+             CREATE INDEX aux.fresh_x ON fresh(x); \
+             SELECT * FROM aux.t ORDER BY a; \
+             SELECT * FROM aux.fresh ORDER BY x; \
+             SELECT type, name FROM aux.sqlite_schema ORDER BY name; \
+             INSERT INTO only_aux VALUES (7); \
+             UPDATE only_aux SET b = b + 1; \
+             SELECT * FROM only_aux; \
+             INSERT INTO t VALUES (99); \
+             CREATE TABLE main.from_main(z); \
+             INSERT INTO main.from_main VALUES (1); \
+             SELECT * FROM from_main; \
+             SELECT * FROM main.t ORDER BY a; \
+             SELECT * FROM aux.t ORDER BY a;"
+        )
+    });
 }
