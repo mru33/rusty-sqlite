@@ -758,3 +758,31 @@ fn dot_import_matches_reference() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dot_recover_matches_reference() {
+    if !reference_available() {
+        eprintln!("skipping dot-recover: reference sqlite3 not found");
+        return;
+    }
+    let dir = temp_dir("dot-recover");
+    let db = dir.join("s.db");
+    // Built by the reference shell so both shells read the same file,
+    // including sqlite_sequence and the sqlite_stat1 table.
+    let setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c BLOB);\n\
+         INSERT INTO t VALUES(5,'it''s',x'0102'),(6,NULL,NULL);\n\
+         CREATE TABLE wr(k TEXT PRIMARY KEY, v) WITHOUT ROWID;\n\
+         INSERT INTO wr VALUES('a',1),('b',2.5);\n\
+         CREATE INDEX ix ON t(b);\n\
+         CREATE VIEW v AS SELECT a FROM t;\n\
+         CREATE TABLE ai(id INTEGER PRIMARY KEY AUTOINCREMENT, v);\n\
+         INSERT INTO ai(v) VALUES('x');\n\
+         ANALYZE;\n";
+    let (ok, _, err) = run_ref(&db, setup);
+    assert!(ok, "setup: {err}");
+    let (_, reference, ref_err) = run_ref(&db, ".recover\n");
+    let (_, ours, our_err) = run_cli(&db, ".recover\n");
+    assert_eq!(ours, reference);
+    assert_eq!(our_err, ref_err);
+    let _ = std::fs::remove_dir_all(&dir);
+}

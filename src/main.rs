@@ -9,7 +9,11 @@ use std::{
 use rusty_sqlite::{
     exec::{executor, params::Params},
     sql::lexer::{Keyword, Punct, TokenKind},
-    storage::{pager::Pager, record::Value, schema},
+    storage::{
+        pager::{Pager, TextEncoding as PagerTextEncoding},
+        record::Value,
+        schema,
+    },
 };
 
 const USAGE: &str = "usage: rusty-sqlite [options] <database.db> [SQL or .command]...";
@@ -1813,6 +1817,7 @@ const DOT_COMMANDS: &[&str] = &[
     "prompt",
     "quit",
     "read",
+    "recover",
     "restore",
     "save",
     "scanstats",
@@ -2196,6 +2201,7 @@ fn dot_command_extra(
         "limit" => dot_limit(settings, args),
         "parameter" => dot_parameter(settings, args),
         "save" | "backup" => dot_save(pager, settings, args),
+        "recover" => dot_recover(pager),
         "restore" => dot_restore(pager, settings, args),
         "clone" => dot_clone(pager, settings, args),
         "fullschema" => dot_fullschema(pager, args),
@@ -3415,6 +3421,143 @@ fn dot_fullschema(pager: &mut Pager, args: &[String]) -> DotResult {
         }
     }
     DotResult::Continue
+}
+
+/// `.recover`: emits SQL that rebuilds the database content from the schema
+/// and the rows that can still be read, in the reference shell's shape.
+fn dot_recover(pager: &mut Pager) -> DotResult {
+    outln!(".dbconfig defensive off");
+    outln!(".safe");
+    outln!("BEGIN;");
+    outln!("PRAGMA writable_schema = on;");
+    outln!("PRAGMA foreign_keys = off;");
+    let (encoding, page_size, auto_vacuum, user_version, application_id) = {
+        let header = pager.header();
+        let encoding = match header.text_encoding {
+            PagerTextEncoding::Utf8 => "UTF-8",
+            PagerTextEncoding::Utf16Le => "UTF-16le",
+            PagerTextEncoding::Utf16Be => "UTF-16be",
+        };
+        let auto_vacuum = if header.incremental_vacuum != 0 {
+            2
+        } else {
+            i64::from(header.largest_root_btree != 0)
+        };
+        (
+            encoding,
+            header.page_size,
+            auto_vacuum,
+            header.user_version,
+            header.application_id,
+        )
+    };
+    outln!("PRAGMA encoding = '{encoding}';");
+    outln!("PRAGMA page_size = '{page_size}';");
+    outln!("PRAGMA auto_vacuum = '{auto_vacuum}';");
+    outln!("PRAGMA user_version = '{user_version}';");
+    outln!("PRAGMA application_id = '{application_id}';");
+
+    let entries = match schema::load(pager) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return DotResult::Error;
+        }
+    };
+    let mut tables: Vec<&schema::SchemaEntry> = entries
+        .iter()
+        .filter(|entry| entry.kind == "table" && entry.sql.is_some())
+        .collect();
+    // The shell creates sqlite_sequence first but fills it last.
+    tables.sort_by_key(|entry| entry.name != "sqlite_sequence");
+    for entry in &tables {
+        outln!("{};", entry.sql.as_deref().unwrap_or_default());
+    }
+    for entry in tables
+        .iter()
+        .filter(|entry| entry.name != "sqlite_sequence")
+        .chain(
+            tables
+                .iter()
+                .filter(|entry| entry.name == "sqlite_sequence"),
+        )
+    {
+        if let Err(err) = recover_table_rows(pager, entry) {
+            eprintln!("error: {err}");
+        }
+    }
+    for entry in entries.iter() {
+        if entry.kind != "table"
+            && let Some(sql) = &entry.sql
+        {
+            outln!("{sql};");
+        }
+    }
+    outln!("PRAGMA writable_schema = off;");
+    outln!("COMMIT;");
+    DotResult::Continue
+}
+
+/// Emits `INSERT OR IGNORE` statements for every readable row of one table.
+fn recover_table_rows(pager: &mut Pager, entry: &schema::SchemaEntry) -> rusty_sqlite::Result<()> {
+    let table = &entry.name;
+    let quoted = quote_identifier(table);
+    if table == "sqlite_sequence" {
+        outln!("DELETE FROM sqlite_sequence;");
+    }
+    let info = executor::execute(pager, &format!("PRAGMA table_info({quoted})"))?;
+    let columns: Vec<(String, String, i64)> = info
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row.get(1).map_or_else(String::new, Value::to_cli_string),
+                row.get(2).map_or_else(String::new, Value::to_cli_string),
+                value_i64(row.get(5)),
+            )
+        })
+        .collect();
+    let without_rowid = entry
+        .sql
+        .as_deref()
+        .is_some_and(|sql| sql.to_ascii_uppercase().contains("WITHOUT ROWID"));
+    let pk_columns = columns.iter().filter(|(_, _, pk)| *pk > 0).count();
+    let integer_pk = pk_columns == 1
+        && columns
+            .iter()
+            .any(|(_, kind, pk)| *pk > 0 && kind.eq_ignore_ascii_case("INTEGER"));
+    let include_rowid = !without_rowid && !integer_pk;
+
+    let select = if include_rowid {
+        format!("SELECT _rowid_, * FROM {quoted}")
+    } else {
+        format!("SELECT * FROM {quoted}")
+    };
+    let result = executor::execute(pager, &select)?;
+    let label = table.replace('\'', "''");
+    let mut names: Vec<String> = Vec::new();
+    if include_rowid {
+        names.push("_rowid_".to_owned());
+    }
+    for (name, _, _) in &columns {
+        names.push(format!("'{}'", name.replace('\'', "''")));
+    }
+    for row in result.rows {
+        let values: Vec<String> = row
+            .iter()
+            .map(|value| match value {
+                // The recover output spells blob literals with a capital X.
+                Value::Blob(_) => quote_value(value, "NULL").replacen("x'", "X'", 1),
+                _ => quote_value(value, "NULL"),
+            })
+            .collect();
+        outln!(
+            "INSERT OR IGNORE INTO '{label}'({}) VALUES ({});",
+            names.join(", "),
+            values.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// `.dbtotxt`: a hex dump of every non-zero 16-byte chunk of the database,
