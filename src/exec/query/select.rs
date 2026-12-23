@@ -13,10 +13,22 @@ pub(in crate::exec) fn execute_select_with_outer(
     if outer.is_some() {
         return execute_select_inner(pager, select, outer);
     }
-    // A top-level SELECT owns the subquery cache; nested scopes share it.
-    SUBQUERY_CACHE.with(|cache| *cache.borrow_mut() = Some(HashMap::new()));
+    // A FROM subquery also runs without an outer scope: keep the enclosing
+    // statement's cache instead of throwing it away. Only the outermost
+    // SELECT owns (and clears) it.
+    let owns_cache = SUBQUERY_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_none() {
+            *cache = Some(HashMap::new());
+            true
+        } else {
+            false
+        }
+    });
     let result = execute_select_inner(pager, select, outer);
-    SUBQUERY_CACHE.with(|cache| *cache.borrow_mut() = None);
+    if owns_cache {
+        SUBQUERY_CACHE.with(|cache| *cache.borrow_mut() = None);
+    }
     result
 }
 
@@ -101,13 +113,13 @@ pub(in crate::exec) fn execute_select_scalar(
     // SQLite extension), including from inside a subquery.
     let alias_scope = select.clone();
     for group in &mut select.group_by {
-        *group = resolve_aliases(group, &alias_scope)?;
+        *group = resolve_aliases(pager, group, &alias_scope)?;
     }
     if let Some(having) = &mut select.having {
-        *having = resolve_aliases(having, &alias_scope)?;
+        *having = resolve_aliases(pager, having, &alias_scope)?;
     }
     for term in &mut select.order_by {
-        term.expr = resolve_aliases(&term.expr, &alias_scope)?;
+        term.expr = resolve_aliases(pager, &term.expr, &alias_scope)?;
     }
     let select = &select;
 
@@ -128,7 +140,7 @@ pub(in crate::exec) fn execute_select_scalar(
     let mut source = load_from(pager, &select.from, select.filter.as_ref(), outer, row_cap)?;
 
     if let Some(filter) = &select.filter {
-        let filter = resolve_where_aliases(filter, select, &source.tables)?;
+        let filter = resolve_where_aliases(pager, filter, select, &source.tables)?;
         let mut kept = Vec::with_capacity(source.rows.len());
         for row in source.rows.drain(..) {
             let keep = {
@@ -163,7 +175,7 @@ pub(in crate::exec) fn execute_select_scalar(
     let having = select
         .having
         .as_ref()
-        .map(|having| resolve_aliases(having, select))
+        .map(|having| resolve_aliases(pager, having, select))
         .transpose()?;
     let columns = output_columns(&source, select)?;
     let column_metas = output_column_metas(&source, select, outer);
@@ -516,7 +528,7 @@ pub(in crate::exec) fn vector_aggregate(
     let having = select
         .having
         .as_ref()
-        .map(|having| resolve_aliases(having, select))
+        .map(|having| resolve_aliases(pager, having, select))
         .transpose()?;
     let Some(item_expressions) = vector_item_expressions(select, info, true) else {
         return Ok(None);

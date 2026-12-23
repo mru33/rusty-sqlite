@@ -29,7 +29,7 @@ checked-in tests, not a fresh test run.
 | Compound selects | done: UNION, UNION ALL, INTERSECT, EXCEPT | tests/sql_differential.rs |
 | Transactions | done: BEGIN/COMMIT/ROLLBACK | tests/write_path.rs |
 | Savepoints | done: SAVEPOINT/RELEASE/ROLLBACK TO | tests/write_path.rs |
-| Subqueries | done: uncorrelated and correlated scalar/IN/EXISTS in `SELECT`; DML subqueries are still eager (see gaps) | tests/sql_differential.rs |
+| Subqueries | done: uncorrelated and correlated scalar/IN/EXISTS/row-value comparisons in `SELECT` and DML | tests/subqueries.rs, tests/sql_differential.rs |
 | Views | done: CREATE/DROP VIEW, column lists; `TEMP` views rejected | tests/sql_differential.rs |
 | CTEs | done: `WITH`, compound bodies, recursive CTEs (queue, `UNION`/`UNION ALL`, `ORDER BY`, `LIMIT`/`OFFSET`) | tests/recursive.rs |
 | Derived tables | done: `FROM (SELECT ...)` | tests/sql_differential.rs |
@@ -90,11 +90,11 @@ checked-in tests, not a fresh test run.
   scans and index-ordered results are not planned yet.
 - Collations apply to comparisons, `ORDER BY` and DESC/NOCASE index keys,
   not yet to `GROUP BY`, `DISTINCT` or compound set operations.
-- Correlated subqueries work in `SELECT`. DML subqueries are still resolved
-  eagerly: `UPDATE`/`DELETE`/`INSERT`/`RETURNING`/upsert lose result affinity
-  and collation, reject matching multi-column `IN` and cannot correlate.
-  Select aliases are not visible inside subqueries, and multi-column `IN`
-  is only rejected once a row is returned.
+- Correlated subqueries work in `SELECT` and DML. Select aliases resolve
+  inside subqueries in WHERE / GROUP BY / HAVING / ORDER BY, except when a
+  nested query reuses the outer table name. Subquery output column names use
+  a normalized form instead of the original SQL text, and column references
+  in a subquery are only checked when a row is produced.
 - Real-to-text output can differ from SQLite in the last digit for values
   that need all 17 significant digits: we round correctly, SQLite's own
   conversion is approximate.

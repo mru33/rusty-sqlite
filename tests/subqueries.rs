@@ -23,7 +23,11 @@ const SETUP: &str = "\
 CREATE TABLE t(a INTEGER, b TEXT);\
 INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z');\
 CREATE TABLE u(a INTEGER, b TEXT);\
-INSERT INTO u VALUES (1, 'x'), (2, 'q');";
+INSERT INTO u VALUES (1, 'x'), (2, 'q');\
+CREATE TABLE v(m INTEGER, n TEXT);\
+INSERT INTO v VALUES (7, 'p'), (8, 'q');\
+CREATE TABLE w(z INTEGER);\
+INSERT INTO w VALUES (5);";
 
 fn oracle_available() -> bool {
     Path::new(SQLITE3).exists()
@@ -165,6 +169,16 @@ fn in_and_exists_subqueries_match_the_oracle() {
             "SELECT (1, 2) IN (SELECT a, b FROM u)",
             "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY a",
             "SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY a",
+            // EXISTS ignores the subquery's column count and only needs a row.
+            "SELECT EXISTS (SELECT 1, 2)",
+            "SELECT EXISTS (SELECT 1 FROM u WHERE 0)",
+            "SELECT EXISTS (SELECT * FROM t, u)",
+            "SELECT EXISTS (SELECT 1 FROM u ORDER BY t.a)",
+            "SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u ORDER BY t.a) ORDER BY a",
+            "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u GROUP BY t.a) ORDER BY a",
+            // Row-value IN over a compound subquery.
+            "SELECT (1, 'x') IN (SELECT a, b FROM u UNION ALL SELECT 1, 'x')",
+            "SELECT (1, 'x') IN (SELECT a, b FROM u UNION SELECT 1, 'x')",
         ],
     );
 }
@@ -187,6 +201,17 @@ fn dml_subqueries_match_the_oracle() {
              INSERT INTO d VALUES (1, 'x') ON CONFLICT DO UPDATE \
                  SET b = (SELECT b FROM u WHERE u.a = excluded.a);\
              SELECT * FROM d",
+            // Row-value comparisons in DML predicates.
+            "CREATE TABLE d(a, b); INSERT INTO d VALUES (1, 'x'), (3, 'r');\
+             UPDATE d SET b = 'hit' WHERE (a, b) = (SELECT a, b FROM u);\
+             SELECT * FROM d",
+            "CREATE TABLE d(a, b); INSERT INTO d VALUES (1, 'x'), (3, 'r');\
+             DELETE FROM d WHERE (a, b) = (SELECT a, b FROM u);\
+             SELECT * FROM d",
+            // A correlated row-value subquery sees the row being changed.
+            "CREATE TABLE d(a, b); INSERT INTO d VALUES (1, 'x'), (3, 'r');\
+             UPDATE d SET b = (SELECT b FROM u WHERE (a, b) = (d.a, d.b));\
+             SELECT * FROM d",
         ],
     );
 }
@@ -206,6 +231,14 @@ fn and_or_subquery_short_circuit_matches_the_oracle() {
             "SELECT 0 OR (SELECT 1, 2)",
             "SELECT 'abc' OR (SELECT 1, 2)",
             "SELECT NULL OR (SELECT 1, 2)",
+            // The subquery is on the left: a constant right operand still
+            // decides the result before the subquery runs.
+            "SELECT (SELECT 1, 2) OR 1",
+            "SELECT (SELECT 1, 2) AND 0",
+            "SELECT (SELECT 1, 2) OR 2",
+            "SELECT (SELECT 1, 2) OR (1)",
+            "SELECT (SELECT 1, 2) OR 0",
+            "SELECT (SELECT 1, 2) AND 1",
         ],
     );
 }
@@ -289,4 +322,60 @@ fn multi_column_subquery_arity_is_rejected() {
         );
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Select-list aliases resolve inside subqueries in WHERE / GROUP BY /
+/// HAVING / ORDER BY, unless the subquery's own scope defines the name.
+#[test]
+fn select_aliases_resolve_inside_subqueries() {
+    check_queries(
+        "alias_scope",
+        &[
+            "SELECT a AS z FROM t WHERE a IN (SELECT z FROM v)",
+            "SELECT a AS z FROM t WHERE (SELECT z FROM v LIMIT 1) = a",
+            "SELECT a AS z FROM t ORDER BY (SELECT z FROM v LIMIT 1) DESC",
+            "SELECT a AS z FROM t GROUP BY (SELECT z FROM v LIMIT 1)",
+            "SELECT a AS z, count(*) FROM t GROUP BY a HAVING (SELECT z FROM v LIMIT 1) = a",
+            "SELECT a AS z FROM t WHERE (SELECT (SELECT z) FROM v)",
+            "SELECT a AS z FROM t WHERE (SELECT c FROM (SELECT z AS c) LIMIT 1) = a",
+            // `w` has its own `z`, which shadows the alias inside the subquery.
+            "SELECT a AS z FROM t WHERE a IN (SELECT z FROM w)",
+            "SELECT a AS z FROM t WHERE (SELECT z FROM w) = 5",
+            // A subquery's select alias does not shadow in its select list...
+            "SELECT a AS z FROM t WHERE (SELECT z AS z FROM u)",
+            // ...but it does in its WHERE clause.
+            "SELECT a AS z FROM t WHERE (SELECT b AS z FROM u WHERE z = 'x') = 'x'",
+            // Outer aliases are not visible in a FROM subquery's siblings.
+            "SELECT a AS z FROM t, (SELECT z) x",
+        ],
+    );
+}
+
+/// Row values compare component by component against a subquery, with
+/// SQLite's affinity, collation and NULL rules.
+#[test]
+fn row_value_subquery_comparisons_match_the_oracle() {
+    check_queries(
+        "row_compare",
+        &[
+            "SELECT (1, 'x') = (SELECT a, b FROM u)",
+            "SELECT (1, 2) = (SELECT a, b FROM u)",
+            "SELECT (1, 2) <> (SELECT a, b FROM u)",
+            "SELECT (1, 2) < (SELECT a, b FROM u ORDER BY a DESC)",
+            "SELECT (1, 2) <= (SELECT 1, 2)",
+            "SELECT (1, 3) > (SELECT 1, 2)",
+            "SELECT (1, 3) >= (SELECT 1, 2)",
+            "SELECT (1, NULL) = (SELECT a, b FROM u)",
+            "SELECT (1, NULL) <> (SELECT a, b FROM u)",
+            "SELECT (1, NULL) IS (SELECT a, b FROM u)",
+            "SELECT (1, NULL) IS NOT (SELECT a, b FROM u)",
+            "SELECT (2, NULL) < (SELECT a, b FROM u)",
+            "SELECT (1, 2) = (SELECT a, b FROM u WHERE 0)",
+            "SELECT (1, 2) IS (SELECT a, b FROM u WHERE 0)",
+            "SELECT ('1', 2) = (SELECT a, b FROM u)",
+            "SELECT (1, 'x' COLLATE NOCASE) = (SELECT a, b FROM u)",
+            "SELECT (1, 'x') = (SELECT a, b COLLATE NOCASE FROM u)",
+            "SELECT (SELECT a, b FROM u) = (1, 'x')",
+        ],
+    );
 }
