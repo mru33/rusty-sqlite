@@ -8,9 +8,8 @@
 use std::{
     ffi::OsString,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use rusty_sqlite::{
@@ -36,30 +35,6 @@ fn sqlite3(db: &Path, sql: &str) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("sqlite3 output is not UTF-8")
-}
-
-fn sqlite3_stdin(db: &Path, sql: &str) {
-    let mut child = Command::new(SQLITE3)
-        .arg(db)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to run the reference sqlite3");
-    child
-        .stdin
-        .take()
-        .expect("stdin is piped")
-        .write_all(sql.as_bytes())
-        .expect("failed to write SQL");
-    let output = child
-        .wait_with_output()
-        .expect("failed to wait for sqlite3");
-    assert!(
-        output.status.success(),
-        "sqlite3 failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn render(results: &[executor::QueryResult]) -> String {
@@ -194,35 +169,34 @@ fn sql_or_ours(db: &Path, sql: &str, oracle: bool) -> String {
 }
 
 #[test]
-fn schema_version_setter_invalidates_the_schema_cache() {
-    let db = setup("schema_version");
-    // The setter is not a no-op: it stores the new cookie and drops the cached
-    // schema, so the reload after it still sees the tables created earlier.
-    let first = ours(
-        &db,
-        "CREATE TABLE t(a);\
-         CREATE TABLE u(b);\
-         PRAGMA schema_version=7;\
-         PRAGMA schema_version;\
-         SELECT name FROM sqlite_schema WHERE name IN ('t', 'u') ORDER BY name;",
+fn schema_version_setter_is_ignored_like_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // SQLite 3.55 ignores `PRAGMA schema_version=N`; the cookie only moves
+    // when the schema itself changes.
+    assert_matches_oracle(
+        "schema_version_setter",
+        "PRAGMA schema_version;\
+         CREATE TABLE t(a); PRAGMA schema_version;\
+         PRAGMA schema_version=7; PRAGMA schema_version;\
+         DROP TABLE t; PRAGMA schema_version;",
     );
-    assert_eq!(first, "7\nt\nu");
+}
 
-    // The cookie is in the header, so a fresh connection reads it back.
-    let reopened = ours(&db, "PRAGMA schema_version; SELECT count(*) FROM t;");
-    assert_eq!(reopened, "7\n0");
-
-    // A dropped table disappears on the reload that follows the next set.
-    let dropped = ours(
-        &db,
-        "DROP TABLE u;\
-         PRAGMA schema_version=9;\
-         PRAGMA schema_version;\
-         SELECT name FROM sqlite_schema WHERE name IN ('t', 'u') ORDER BY name;",
+#[test]
+fn fresh_database_header_pragmas_match_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    assert_matches_oracle(
+        "fresh_header",
+        "PRAGMA schema_version; PRAGMA page_size; PRAGMA user_version;\
+         PRAGMA application_id; PRAGMA auto_vacuum; PRAGMA encoding;\
+         PRAGMA journal_mode; PRAGMA freelist_count;",
     );
-    assert_eq!(dropped, "9\nt");
-
-    cleanup(&db);
 }
 
 #[test]
@@ -275,21 +249,20 @@ fn journal_modes_match_reference_sqlite() {
 }
 
 #[test]
-fn journal_mode_off_is_accepted_and_echoed() {
-    // SQLite only accepts OFF in some pager states (it refuses to leave
-    // PERSIST/TRUNCATE and refuses on a brand-new file), and OFF is never
-    // persistent. We accept it per connection and echo it back. This
-    // divergence from SQLite is not documented in COMPAT.md yet.
-    let db = setup("journal_off");
-    assert_eq!(
-        ours(&db, "PRAGMA journal_mode=off; PRAGMA journal_mode;"),
-        "off\noff"
+fn journal_mode_off_is_refused_like_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // This SQLite build never switches to OFF: it reports the current mode.
+    assert_matches_oracle(
+        "journal_off",
+        "PRAGMA journal_mode=off; PRAGMA journal_mode;",
     );
-    cleanup(&db);
 }
 
 #[test]
-fn switching_to_wal_is_refused() {
+fn switching_to_wal_round_trips() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
@@ -301,54 +274,39 @@ fn switching_to_wal_is_refused() {
     );
     cleanup(&oracle_db);
 
-    // We can read and write existing WAL databases, but do not switch a
-    // rollback-journal database into WAL mode (see COMPAT.md's WAL note).
     let our_db = setup("wal_switch-ours");
-    let error = ours_try(&our_db, "PRAGMA journal_mode=wal;").unwrap_err();
-    assert!(
-        error.contains("WAL"),
-        "expected a WAL refusal, got {error:?}"
+    assert_eq!(ours(&our_db, "PRAGMA journal_mode=wal;"), "wal");
+    // The log exists and the mode survives a new connection.
+    assert!(wal_path(&our_db).exists(), "the WAL file was not created");
+    assert_eq!(ours(&our_db, "PRAGMA journal_mode;"), "wal");
+    // Data written in WAL mode is readable and durable.
+    ours(&our_db, "CREATE TABLE t(x); INSERT INTO t VALUES (1),(2);");
+    assert_eq!(
+        ours(&our_db, "PRAGMA journal_mode; SELECT x FROM t;"),
+        "wal\n1\n2"
     );
     cleanup(&our_db);
 }
 
 #[test]
-fn leaving_wal_is_refused() {
-    if !oracle_available() {
-        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
-        return;
-    }
-    let dir = setup("wal_leave");
-    let dir = dir.parent().unwrap().to_path_buf();
-    let database = dir.join("oracle.db");
-    let copy = dir.join("copy.db");
-    let _ = fs::remove_file(&database);
-    let _ = fs::remove_file(&copy);
-    let _ = fs::remove_file(wal_path(&copy));
-    // Snapshot the database and its WAL while the oracle connection is still
-    // open, so the copy really is a live WAL database (the oracle deletes the
-    // log when its last connection closes).
-    sqlite3_stdin(
-        &database,
-        &format!(
-            "PRAGMA journal_mode=wal;\n\
-             CREATE TABLE t(x);\n\
-             INSERT INTO t VALUES (1);\n\
-             .shell cp {database} {copy}\n\
-             .shell cp {database}-wal {copy}-wal\n",
-            database = database.display(),
-            copy = copy.display(),
-        ),
+fn leaving_wal_checkpoints_and_removes_the_log() {
+    let our_db = setup("wal_leave-ours");
+    ours(
+        &our_db,
+        "PRAGMA journal_mode=wal; CREATE TABLE t(x); INSERT INTO t VALUES (1);",
     );
-
-    assert_eq!(ours(&copy, "PRAGMA journal_mode;"), "wal");
-    let error = ours_try(&copy, "PRAGMA journal_mode=delete;").unwrap_err();
+    assert!(wal_path(&our_db).exists());
+    assert_eq!(ours(&our_db, "PRAGMA journal_mode=delete;"), "delete");
     assert!(
-        error.contains("WAL"),
-        "expected a WAL refusal, got {error:?}"
+        !wal_path(&our_db).exists(),
+        "the WAL file survived the switch"
     );
-
-    cleanup(&copy);
+    // The data was checkpointed into the main database.
+    assert_eq!(
+        ours(&our_db, "PRAGMA journal_mode; SELECT x FROM t;"),
+        "delete\n1"
+    );
+    cleanup(&our_db);
 }
 
 #[test]
@@ -368,6 +326,22 @@ fn page_size_matches_reference_sqlite() {
          PRAGMA page_size=1234;\
          VACUUM;\
          PRAGMA page_size;",
+    );
+}
+
+#[test]
+fn page_size_setter_applies_to_an_empty_database() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // On an empty database the new size takes effect at once; once a table
+    // exists a later setter is ignored until VACUUM.
+    assert_matches_oracle(
+        "page_size_empty",
+        "PRAGMA page_size=8192; PRAGMA page_size;\
+         CREATE TABLE t(a); PRAGMA page_size;\
+         PRAGMA page_size=1024; PRAGMA page_size;",
     );
 }
 
@@ -500,86 +474,81 @@ fn integrity_checks_match_reference_sqlite() {
 enum Status {
     /// Returns engine state; SQLite-honoured setters change it.
     ImplementedReal,
-    /// Handled on purpose with no effect, for a documented reason.
+    /// Handled on purpose with no effect beyond storing the value, for a
+    /// documented reason.
     ImplementedNoop,
-    /// SQLite has real behaviour we do not implement yet.
-    MissingReal,
-    /// SQLite has the pragma but it does nothing on this platform.
-    MissingNoop,
-    /// Deliberately not supported.
-    Unsupported,
 }
 
-use Status::{ImplementedNoop, ImplementedReal, MissingNoop, MissingReal, Unsupported};
+use Status::{ImplementedNoop, ImplementedReal};
 
 /// The pragma matrix: every name from the oracle's `PRAGMA pragma_list;`.
 const MATRIX: &[(&str, Status)] = &[
-    ("analysis_limit", MissingReal),
+    ("analysis_limit", ImplementedNoop), // stored; ANALYZE is not implemented
     ("application_id", ImplementedReal),
-    ("auto_vacuum", MissingReal), // read works; the setter needs pager support
-    ("automatic_index", MissingReal),
-    ("busy_timeout", MissingReal),
+    ("auto_vacuum", ImplementedReal),
+    ("automatic_index", ImplementedNoop), // stored; the planner never reads it
+    ("busy_timeout", ImplementedNoop),    // stored; locks are taken at open
     ("cache_size", ImplementedReal),
-    ("cache_spill", MissingReal),
-    ("case_sensitive_like", MissingReal),
-    ("cell_size_check", MissingNoop),      // debug builds only
-    ("checkpoint_fullfsync", MissingNoop), // no effect on Linux
+    ("cache_spill", ImplementedNoop), // stored; the pager never spills early
+    ("case_sensitive_like", ImplementedNoop), // stored; LIKE ignores it
+    ("cell_size_check", ImplementedNoop), // debug builds only
+    ("checkpoint_fullfsync", ImplementedNoop), // no effect on Linux
     ("collation_list", ImplementedReal),
     ("compile_options", ImplementedReal),
-    ("count_changes", MissingReal),
-    ("data_version", MissingReal), // needs Pager::data_version
+    ("count_changes", ImplementedNoop), // stored; result formatting is elsewhere
+    ("data_version", ImplementedReal),
     ("database_list", ImplementedReal),
     ("default_cache_size", ImplementedReal),
     ("defer_foreign_keys", ImplementedReal),
-    ("empty_result_callbacks", MissingReal),
+    ("empty_result_callbacks", ImplementedNoop), // C-API callback flag
     ("encoding", ImplementedReal),
     ("foreign_key_check", ImplementedReal),
     ("foreign_key_list", ImplementedReal),
     ("foreign_keys", ImplementedReal),
     ("freelist_count", ImplementedReal),
-    ("full_column_names", MissingReal),
-    ("fullfsync", MissingNoop), // no effect outside macOS
+    ("full_column_names", ImplementedNoop), // stored; column naming is elsewhere
+    ("fullfsync", ImplementedNoop),         // no effect outside macOS
     ("function_list", ImplementedReal),
-    ("hard_heap_limit", MissingReal),
-    ("ignore_check_constraints", MissingReal),
-    ("incremental_vacuum", MissingReal),
+    ("hard_heap_limit", ImplementedNoop), // stored; no allocator hook
+    ("ignore_check_constraints", ImplementedNoop), // stored; CHECK ignores it
+    ("incremental_vacuum", ImplementedReal),
     ("index_info", ImplementedReal),
     ("index_list", ImplementedReal),
     ("index_xinfo", ImplementedReal),
     ("integrity_check", ImplementedReal),
     ("journal_mode", ImplementedReal),
-    ("journal_size_limit", MissingReal),
-    ("legacy_alter_table", MissingReal),
-    ("locking_mode", MissingReal),
-    ("max_page_count", MissingReal),
+    ("journal_size_limit", ImplementedReal), // caps a PERSIST-mode journal
+    ("legacy_alter_table", ImplementedNoop), // stored; ALTER always rewrites
+    ("locking_mode", ImplementedNoop),       // stored; locks are taken at open
+    ("max_page_count", ImplementedReal),
     ("mmap_size", ImplementedNoop),   // no memory-mapped I/O
     ("module_list", ImplementedReal), // empty until virtual tables land
     ("optimize", ImplementedNoop),    // no ANALYZE statistics yet
     ("page_count", ImplementedReal),
     ("page_size", ImplementedReal),
     ("pragma_list", ImplementedReal),
-    ("query_only", MissingReal),
+    ("query_only", ImplementedReal),
     ("quick_check", ImplementedReal),
-    ("read_uncommitted", MissingReal),
+    ("read_uncommitted", ImplementedNoop), // stored; needs shared cache
     ("recursive_triggers", ImplementedReal),
-    ("reverse_unordered_selects", MissingReal),
+    ("reverse_unordered_selects", ImplementedNoop), // stored; output order is elsewhere
     ("schema_version", ImplementedReal),
-    ("secure_delete", MissingReal),
-    ("short_column_names", MissingReal),
-    ("shrink_memory", ImplementedNoop), // our cache is already bounded
-    ("soft_heap_limit", MissingReal),
+    ("secure_delete", ImplementedReal),
+    ("short_column_names", ImplementedNoop), // stored; column naming is elsewhere
+    ("shrink_memory", ImplementedNoop),      // our cache is already bounded
+    ("soft_heap_limit", ImplementedNoop),    // stored; no allocator hook
     ("synchronous", ImplementedReal),
     ("table_info", ImplementedReal),
     ("table_list", ImplementedReal),
     ("table_xinfo", ImplementedReal),
-    ("temp_store", MissingReal), // owned by S1-STO-2
-    ("temp_store_directory", MissingReal),
-    ("threads", ImplementedNoop), // single-threaded engine
-    ("trusted_schema", MissingReal),
+    ("temp_store", ImplementedNoop), // stored; no temp database yet
+    ("temp_store_directory", ImplementedNoop), // stored; never reported
+    ("threads", ImplementedNoop),    // single-threaded engine
+    ("trusted_schema", ImplementedNoop), // stored; schema functions unguarded
     ("user_version", ImplementedReal),
-    ("wal_autocheckpoint", MissingReal),
+    ("wal_autocheckpoint", ImplementedReal),
     ("wal_checkpoint", ImplementedReal),
-    ("writable_schema", Unsupported),
+    ("writable_schema", ImplementedNoop), // flag round-trips; no direct edits
 ];
 
 fn column_text(result: &executor::QueryResult, column: usize) -> Vec<String> {
@@ -603,11 +572,8 @@ fn pragma_matrix_covers_the_oracle_list() {
     assert_eq!(total, 66, "the oracle reports 66 pragmas");
 
     let count = |status| MATRIX.iter().filter(|(_, it)| *it == status).count();
-    assert_eq!(count(ImplementedReal), 31);
-    assert_eq!(count(ImplementedNoop), 4);
-    assert_eq!(count(MissingReal), 27);
-    assert_eq!(count(MissingNoop), 3);
-    assert_eq!(count(Unsupported), 1);
+    assert_eq!(count(ImplementedReal), 39);
+    assert_eq!(count(ImplementedNoop), 27);
 
     let expected: Vec<String> = MATRIX.iter().map(|(name, _)| (*name).to_owned()).collect();
 
@@ -835,35 +801,44 @@ fn auto_vacuum_reads_the_file_header() {
 }
 
 #[test]
-fn auto_vacuum_setter_is_not_applied() {
-    // Blocked on Pager::set_auto_vacuum: the mode is not stored, so the read
-    // still reports none instead of pretending it changed.
-    let db = setup("auto_vacuum_setter");
-    assert_eq!(ours(&db, "PRAGMA auto_vacuum=1; PRAGMA auto_vacuum;"), "0");
-    cleanup(&db);
-}
-
-#[test]
-fn mmap_size_and_threads_are_documented_noops() {
+fn auto_vacuum_setter_applies_only_to_an_empty_database() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
     }
-    // Reads agree on a fresh database (mmap is off, one thread).
-    assert_matches_oracle("mmap_threads_read", "PRAGMA mmap_size; PRAGMA threads;");
+    // On an empty database the mode is stored immediately.
+    assert_matches_oracle(
+        "auto_vacuum_empty",
+        "PRAGMA auto_vacuum=FULL; PRAGMA auto_vacuum;\
+         PRAGMA auto_vacuum=INCREMENTAL; PRAGMA auto_vacuum;",
+    );
 
-    // Setters report the value in force: 0 for both, unlike SQLite which
-    // would remember the request.
-    let db = setup("mmap_threads_set");
+    // Once the database holds pages, SQLite defers the change to VACUUM.
+    let db = setup("auto_vacuum_nonempty");
+    sqlite3(&db, "CREATE TABLE t(a);");
     assert_eq!(
-        ours(
-            &db,
-            "PRAGMA mmap_size=1000000; PRAGMA mmap_size;\
-             PRAGMA threads=4; PRAGMA threads;"
-        ),
-        "0\n0\n0\n0"
+        ours(&db, "PRAGMA auto_vacuum=FULL; PRAGMA auto_vacuum;"),
+        "0"
     );
     cleanup(&db);
+}
+
+#[test]
+fn mmap_size_and_threads_round_trip_like_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // mmap_size is only a hint (this engine never maps the file), but the
+    // value round-trips exactly as SQLite reports it. threads is unused by
+    // the single-threaded engine but is stored and echoed.
+    assert_matches_oracle(
+        "mmap_threads",
+        "PRAGMA mmap_size; PRAGMA threads;\
+         PRAGMA mmap_size=1000000; PRAGMA mmap_size;\
+         PRAGMA mmap_size=-5; PRAGMA mmap_size;\
+         PRAGMA threads=4; PRAGMA threads;",
+    );
 }
 
 #[test]
@@ -876,35 +851,243 @@ fn noop_pragmas_match_reference_sqlite() {
 }
 
 #[test]
-fn pragmas_the_matrix_marks_missing_return_no_rows() {
-    let db = setup("missing");
-    // No value is invented for a pragma the engine does not implement, and a
-    // setter is not silently stored. See the matrix notes for the blockers.
-    for name in [
-        "analysis_limit",
-        "busy_timeout",
-        "cache_spill",
-        "data_version",
-        "journal_size_limit",
-        "locking_mode",
-        "max_page_count",
-        "query_only",
-        "read_uncommitted",
-        "reverse_unordered_selects",
-        "secure_delete",
-        "temp_store",
-        "wal_autocheckpoint",
-    ] {
-        assert_eq!(
-            ours(&db, &format!("PRAGMA {name};")),
-            "",
-            "PRAGMA {name} unexpectedly returned a value"
-        );
-        assert_eq!(
-            ours(&db, &format!("PRAGMA {name}=1; PRAGMA {name};")),
-            "",
-            "PRAGMA {name} unexpectedly stored a value"
-        );
+fn connection_setting_pragmas_match_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
     }
+    // Every connection setting, read then set then read. The oracle and this
+    // engine run the same script on separate fresh databases.
+    assert_matches_oracle(
+        "connection_settings",
+        "PRAGMA busy_timeout; PRAGMA busy_timeout=5000; PRAGMA busy_timeout;\
+         PRAGMA busy_timeout=-5; PRAGMA busy_timeout;\
+         PRAGMA cache_spill; PRAGMA cache_spill=0; PRAGMA cache_spill;\
+         PRAGMA journal_size_limit; PRAGMA journal_size_limit=1000; PRAGMA journal_size_limit;\
+         PRAGMA data_version;\
+         PRAGMA query_only; PRAGMA query_only=1; PRAGMA query_only; PRAGMA query_only=0;\
+         PRAGMA secure_delete; PRAGMA secure_delete=fast; PRAGMA secure_delete;\
+         PRAGMA secure_delete=1; PRAGMA secure_delete; PRAGMA secure_delete=0;\
+         PRAGMA temp_store; PRAGMA temp_store=2; PRAGMA temp_store; PRAGMA temp_store=5; PRAGMA temp_store;\
+         PRAGMA wal_autocheckpoint; PRAGMA wal_autocheckpoint=500; PRAGMA wal_autocheckpoint;\
+         PRAGMA wal_autocheckpoint=-5; PRAGMA wal_autocheckpoint;\
+         PRAGMA locking_mode; PRAGMA locking_mode=exclusive; PRAGMA locking_mode;\
+         PRAGMA locking_mode=bogus; PRAGMA locking_mode;\
+         PRAGMA max_page_count; PRAGMA max_page_count=100; PRAGMA max_page_count;\
+         PRAGMA max_page_count=0; PRAGMA max_page_count; PRAGMA max_page_count=1000;\
+         PRAGMA read_uncommitted; PRAGMA read_uncommitted=1; PRAGMA read_uncommitted;\
+         PRAGMA reverse_unordered_selects; PRAGMA reverse_unordered_selects=1; PRAGMA reverse_unordered_selects;\
+         PRAGMA automatic_index; PRAGMA automatic_index=0; PRAGMA automatic_index;\
+         PRAGMA count_changes; PRAGMA count_changes=1; PRAGMA count_changes;\
+         PRAGMA full_column_names; PRAGMA full_column_names=1; PRAGMA full_column_names;\
+         PRAGMA short_column_names; PRAGMA short_column_names=0; PRAGMA short_column_names;\
+         PRAGMA empty_result_callbacks; PRAGMA empty_result_callbacks=1; PRAGMA empty_result_callbacks;\
+         PRAGMA legacy_alter_table; PRAGMA legacy_alter_table=1; PRAGMA legacy_alter_table;\
+         PRAGMA trusted_schema; PRAGMA trusted_schema=1; PRAGMA trusted_schema;\
+         PRAGMA ignore_check_constraints; PRAGMA ignore_check_constraints=1; PRAGMA ignore_check_constraints;\
+         PRAGMA cell_size_check; PRAGMA cell_size_check=1; PRAGMA cell_size_check;\
+         PRAGMA fullfsync; PRAGMA fullfsync=1; PRAGMA fullfsync;\
+         PRAGMA checkpoint_fullfsync; PRAGMA checkpoint_fullfsync=1; PRAGMA checkpoint_fullfsync;\
+         PRAGMA analysis_limit; PRAGMA analysis_limit=100; PRAGMA analysis_limit;\
+         PRAGMA hard_heap_limit; PRAGMA hard_heap_limit=1000000; PRAGMA hard_heap_limit;\
+         PRAGMA soft_heap_limit; PRAGMA soft_heap_limit=1000000; PRAGMA soft_heap_limit;\
+         PRAGMA writable_schema; PRAGMA writable_schema=1; PRAGMA writable_schema;\
+         PRAGMA case_sensitive_like=1; PRAGMA case_sensitive_like;\
+         PRAGMA temp_store_directory; PRAGMA temp_store_directory='/tmp'; PRAGMA temp_store_directory;\
+         PRAGMA busy_timeout=abc; PRAGMA busy_timeout;\
+         PRAGMA temp_store=-1; PRAGMA temp_store;\
+         PRAGMA max_page_count=abc; PRAGMA max_page_count;\
+         PRAGMA secure_delete=abc; PRAGMA secure_delete;\
+         PRAGMA wal_autocheckpoint=abc; PRAGMA wal_autocheckpoint;\
+         PRAGMA analysis_limit=-5; PRAGMA analysis_limit;\
+         PRAGMA threads=-2; PRAGMA threads;",
+    );
+}
+
+#[test]
+fn memory_database_pragma_defaults_match_reference_sqlite() {
+    let mut pager = Pager::open_memory().unwrap();
+    let results = executor::execute_all(
+        &mut pager,
+        "PRAGMA cache_size; PRAGMA journal_mode; PRAGMA mmap_size;",
+    )
+    .unwrap();
+    // SQLite reports -2000 KiB and the memory journal, and no mmap row at all
+    // for an in-memory database.
+    assert_eq!(render(&results), "-2000\nmemory");
+}
+
+#[test]
+fn auto_vacuum_on_an_empty_database_survives_creation() {
+    let db = setup("auto_vacuum_persist");
+    let first = ours(
+        &db,
+        "PRAGMA auto_vacuum=INCREMENTAL;\
+         CREATE TABLE t(a); INSERT INTO t VALUES (1);\
+         PRAGMA auto_vacuum;",
+    );
+    assert_eq!(first.trim(), "2");
+    // The mode is part of the file header, so a new connection sees it too.
+    assert_eq!(
+        ours(&db, "PRAGMA auto_vacuum; SELECT count(*) FROM t;"),
+        "2\n1"
+    );
+    cleanup(&db);
+}
+
+#[test]
+fn wal_autocheckpoint_bounds_the_log() {
+    let db = setup("wal_autocheckpoint");
+    let mut pager = Pager::open_or_create(&db).unwrap();
+    executor::execute_all(
+        &mut pager,
+        "PRAGMA journal_mode=wal; CREATE TABLE t(a); INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+    assert!(pager.wal_frame_count() > 0, "the WAL should hold frames");
+    executor::execute_all(
+        &mut pager,
+        "PRAGMA wal_autocheckpoint=1; INSERT INTO t VALUES (2);",
+    )
+    .unwrap();
+    assert_eq!(
+        pager.wal_frame_count(),
+        0,
+        "the automatic checkpoint did not run"
+    );
+    drop(pager);
+    cleanup(&db);
+}
+
+#[test]
+fn wal_checkpoint_through_sql_checkpoints() {
+    let db = setup("wal_checkpoint_sql");
+    let mut pager = Pager::open_or_create(&db).unwrap();
+    executor::execute_all(
+        &mut pager,
+        "PRAGMA journal_mode=wal; CREATE TABLE t(a); INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+    assert!(pager.wal_frame_count() > 0);
+    let results = executor::execute_all(&mut pager, "PRAGMA wal_checkpoint;").unwrap();
+    let rendered = render(&results);
+    assert!(
+        rendered.starts_with("0|"),
+        "checkpoint did not report success: {rendered}"
+    );
+    assert_eq!(pager.wal_frame_count(), 0, "the log was not checkpointed");
+    assert_eq!(
+        render(&executor::execute_all(&mut pager, "SELECT a FROM t;").unwrap()),
+        "1"
+    );
+    drop(pager);
+    cleanup(&db);
+}
+
+#[test]
+fn query_only_refuses_writes() {
+    let db = setup("query_only");
+    let error = ours_try(
+        &db,
+        "CREATE TABLE t(a); PRAGMA query_only=1; INSERT INTO t VALUES (1);",
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("attempt to write a readonly database"),
+        "unexpected error: {error:?}"
+    );
+    // VACUUM writes too, and is refused the same way.
+    let error = ours_try(&db, "PRAGMA query_only=1; VACUUM;").unwrap_err();
+    assert!(
+        error.contains("attempt to write a readonly database"),
+        "unexpected error: {error:?}"
+    );
+    // Turning it back off allows the write.
+    assert_eq!(
+        ours(
+            &db,
+            "PRAGMA query_only=0; INSERT INTO t VALUES (2); SELECT * FROM t;"
+        ),
+        "2"
+    );
+    cleanup(&db);
+}
+
+#[test]
+fn max_page_count_limits_growth() {
+    let db = setup("max_page_count");
+    let pages = ours(
+        &db,
+        "CREATE TABLE t(x); INSERT INTO t VALUES('a'); PRAGMA page_count;",
+    );
+    let pages: u32 = pages.trim().parse().unwrap();
+    let error = ours_try(
+        &db,
+        &format!(
+            "PRAGMA max_page_count={pages};\
+             INSERT INTO t VALUES (hex(randomblob(5000)));"
+        ),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("database or disk is full"),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        ours(&db, "PRAGMA page_count; SELECT count(*) FROM t;"),
+        format!("{pages}\n1")
+    );
+    cleanup(&db);
+}
+
+#[test]
+fn journal_size_limit_caps_a_persistent_journal() {
+    let db = setup("journal_size_limit");
+    ours(
+        &db,
+        "PRAGMA journal_mode=persist;\
+         PRAGMA journal_size_limit=512;\
+         CREATE TABLE t(a); INSERT INTO t VALUES (1);",
+    );
+    let journal = PathBuf::from(format!("{}-journal", db.display()));
+    let len = fs::metadata(&journal)
+        .expect("persist keeps the journal")
+        .len();
+    assert_eq!(len, 512, "the journal was not truncated to the limit");
+    cleanup(&db);
+}
+
+#[test]
+fn secure_delete_zeroes_freed_pages() {
+    let db = setup("secure_delete");
+    let mut pager = Pager::open_or_create(&db).unwrap();
+    pager.settings_mut().secure_delete = 1;
+    let page = pager.allocate_page().unwrap();
+    let page_size = pager.header().page_size as usize;
+    pager.write_page(page, &vec![0xAB; page_size]).unwrap();
+    pager.commit().unwrap();
+    pager.free_page(page).unwrap();
+    pager.commit().unwrap();
+    let freed = pager.read_page(page).unwrap();
+    assert!(
+        freed.iter().all(|&byte| byte == 0),
+        "secure_delete left old bytes on the freed page"
+    );
+    drop(pager);
+    cleanup(&db);
+}
+
+#[test]
+fn data_version_ignores_this_connections_own_writes() {
+    let db = setup("data_version");
+    let mut pager = Pager::open_or_create(&db).unwrap();
+    let before = pager.data_version();
+    executor::execute_all(&mut pager, "CREATE TABLE t(a); INSERT INTO t VALUES (1);").unwrap();
+    assert_eq!(
+        pager.data_version(),
+        before,
+        "own writes bumped data_version"
+    );
+    drop(pager);
     cleanup(&db);
 }

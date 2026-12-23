@@ -2,6 +2,7 @@
 //! cache derived from the schema cookie.
 
 use std::{
+    collections::{BTreeSet, HashMap},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     rc::Rc,
@@ -10,10 +11,128 @@ use std::{
 use crate::{
     error::{Error, Result},
     sql::ast::TableDef,
-    storage::schema::{self, SchemaEntry},
+    storage::{
+        schema::{self, SchemaEntry},
+        vfs::LockingMode,
+    },
 };
 
 use super::Pager;
+
+/// Connection-local settings controlled by `PRAGMA` statements.
+///
+/// They live next to the header accessors because almost every one of them
+/// either reads or rewrites a header field. Settings that SQLite keeps
+/// process-global (the heap limits and the temp directory) are stored per
+/// connection here: one connection is the common case and a test process
+/// only ever uses one at a time.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PragmaSettings {
+    /// `PRAGMA busy_timeout`, milliseconds.
+    pub busy_timeout_ms: u64,
+    /// `PRAGMA cache_spill`: the dirty-page threshold, or a boolean.
+    pub cache_spill: i32,
+    /// `PRAGMA journal_size_limit`, or -1 for no limit.
+    pub journal_size_limit: i64,
+    /// `PRAGMA mmap_size`: requested memory map, a hint only.
+    pub mmap_size: i64,
+    /// `PRAGMA query_only`: refuse every write on this connection.
+    pub query_only: bool,
+    /// `PRAGMA secure_delete`: 0 off, 1 on, 2 fast.
+    pub secure_delete: u8,
+    /// `PRAGMA temp_store`: 0 default, 1 file, 2 memory.
+    pub temp_store: u8,
+    /// `PRAGMA wal_autocheckpoint`: frames before an automatic checkpoint.
+    pub wal_autocheckpoint: u32,
+    /// `PRAGMA locking_mode`.
+    pub locking_mode: LockingMode,
+    /// `PRAGMA max_page_count`: the page limit, or the default maximum.
+    pub max_page_count: u32,
+    /// `PRAGMA read_uncommitted`.
+    pub read_uncommitted: bool,
+    /// `PRAGMA reverse_unordered_selects`.
+    pub reverse_unordered_selects: bool,
+    /// `PRAGMA automatic_index`.
+    pub automatic_index: bool,
+    /// `PRAGMA count_changes`.
+    pub count_changes: bool,
+    /// `PRAGMA full_column_names`.
+    pub full_column_names: bool,
+    /// `PRAGMA short_column_names`.
+    pub short_column_names: bool,
+    /// `PRAGMA empty_result_callbacks`.
+    pub empty_result_callbacks: bool,
+    /// `PRAGMA legacy_alter_table`.
+    pub legacy_alter_table: bool,
+    /// `PRAGMA trusted_schema`.
+    pub trusted_schema: bool,
+    /// `PRAGMA ignore_check_constraints`.
+    pub ignore_check_constraints: bool,
+    /// `PRAGMA case_sensitive_like` (setter-only in SQLite).
+    pub case_sensitive_like: bool,
+    /// `PRAGMA cell_size_check`.
+    pub cell_size_check: bool,
+    /// `PRAGMA fullfsync`.
+    pub fullfsync: bool,
+    /// `PRAGMA checkpoint_fullfsync`.
+    pub checkpoint_fullfsync: bool,
+    /// `PRAGMA analysis_limit`.
+    pub analysis_limit: u32,
+    /// `PRAGMA writable_schema`, reset when the transaction ends.
+    pub writable_schema: bool,
+    /// `PRAGMA temp_store_directory`.
+    pub temp_store_directory: Option<String>,
+    /// `PRAGMA hard_heap_limit`.
+    pub hard_heap_limit: i64,
+    /// `PRAGMA soft_heap_limit`.
+    pub soft_heap_limit: i64,
+    /// `PRAGMA threads`.
+    pub threads: i64,
+    /// Counter reported by `PRAGMA data_version`.
+    pub data_version: u32,
+    /// Change counter the data version was last computed against.
+    pub data_version_seen: Option<u32>,
+}
+
+impl Default for PragmaSettings {
+    fn default() -> Self {
+        Self {
+            busy_timeout_ms: 0,
+            cache_spill: 483,
+            journal_size_limit: -1,
+            mmap_size: 0,
+            query_only: false,
+            secure_delete: 0,
+            temp_store: 0,
+            wal_autocheckpoint: 1000,
+            locking_mode: LockingMode::Normal,
+            max_page_count: 0xffff_fffe,
+            read_uncommitted: false,
+            reverse_unordered_selects: false,
+            automatic_index: true,
+            count_changes: false,
+            full_column_names: false,
+            short_column_names: true,
+            empty_result_callbacks: false,
+            legacy_alter_table: false,
+            trusted_schema: false,
+            ignore_check_constraints: false,
+            case_sensitive_like: false,
+            cell_size_check: false,
+            fullfsync: false,
+            checkpoint_fullfsync: false,
+            analysis_limit: 0,
+            writable_schema: false,
+            temp_store_directory: None,
+            hard_heap_limit: 0,
+            soft_heap_limit: 0,
+            threads: 0,
+            data_version: 1,
+            data_version_seen: None,
+        }
+    }
+}
 
 /// Magic string at the start of every SQLite 3 database file.
 pub const MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -184,7 +303,7 @@ pub(super) fn initialize_database(
     page[23] = 32;
     page[24..28].copy_from_slice(&1u32.to_be_bytes()); // change counter
     page[28..32].copy_from_slice(&1u32.to_be_bytes()); // database size in pages
-    page[40..44].copy_from_slice(&1u32.to_be_bytes()); // schema cookie
+    page[40..44].copy_from_slice(&0u32.to_be_bytes()); // schema cookie
     page[44..48].copy_from_slice(&4u32.to_be_bytes()); // schema format
     page[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
     page[92..96].copy_from_slice(&1u32.to_be_bytes()); // version valid for
@@ -390,6 +509,213 @@ impl Pager {
         page[52..56].copy_from_slice(&largest_root.to_be_bytes());
         page[64..68].copy_from_slice(&incremental.to_be_bytes());
         self.write_page(1, &page)
+    }
+
+    /// Connection-local `PRAGMA` settings.
+    #[must_use]
+    pub fn settings(&self) -> &PragmaSettings {
+        &self.settings
+    }
+
+    /// Connection-local `PRAGMA` settings.
+    pub fn settings_mut(&mut self) -> &mut PragmaSettings {
+        &mut self.settings
+    }
+
+    /// Whether the database holds no schema objects yet, so its page size can
+    /// still change.
+    pub fn is_empty_database(&mut self) -> Result<bool> {
+        Ok(self.db_size_pages <= 1 && schema::load(self)?.is_empty())
+    }
+
+    /// `PRAGMA page_size=N` on an empty database: rebuilds page 1 with the new
+    /// size immediately, like SQLite. A non-empty database or a WAL leaves the
+    /// request for VACUUM instead.
+    pub fn set_page_size_now(&mut self, page_size: u32) -> Result<()> {
+        if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+            return Ok(());
+        }
+        if page_size == self.header.page_size || self.wal.is_some() || !self.is_empty_database()? {
+            return Ok(());
+        }
+        // The executor wraps this statement in an implicit transaction; the
+        // rebuild needs the pager outside it.
+        let implicit =
+            self.in_transaction && !self.explicit_transaction && self.savepoints.is_empty();
+        if implicit {
+            self.commit_transaction()?;
+        }
+        let outcome = self.rebuild_empty_database(page_size);
+        if implicit {
+            self.begin()?;
+        }
+        outcome
+    }
+
+    /// Rewrites an empty database with a different page size.
+    fn rebuild_empty_database(&mut self, page_size: u32) -> Result<()> {
+        let reserved = self.header.reserved_space;
+        if self.is_memory() {
+            let (page, header) = super::memory::initial_page(page_size, reserved)?;
+            self.header = header;
+            self.cache = HashMap::from([(1u32, Rc::new(page))]);
+            self.cache_ring.clear();
+            self.cache_ref.clear();
+            self.dirty = BTreeSet::from([1u32]);
+            self.db_size_pages = 1;
+            self.original_pages = 1;
+            self.reset_cache_ring();
+            self.invalidate_schema_cache();
+            return Ok(());
+        }
+        self.delete_journal()?;
+        initialize_database(&mut self.file, page_size, reserved)?;
+        let mut header = read_header(&mut self.file)?;
+        clamp_database_size(&mut header, &self.file)?;
+        self.header = header;
+        self.cache.clear();
+        self.cache_ring.clear();
+        self.cache_ref.clear();
+        self.dirty.clear();
+        self.db_size_pages = 1;
+        self.original_pages = 1;
+        self.invalidate_schema_cache();
+        Ok(())
+    }
+
+    /// `PRAGMA shrink_memory`: drops every clean cached page, keeping only
+    /// pages that still have uncommitted changes.
+    pub fn shrink_memory(&mut self) {
+        let dirty = self.dirty.clone();
+        self.cache.retain(|page, _| dirty.contains(page));
+        self.reset_cache_ring();
+    }
+
+    /// `PRAGMA data_version`: a counter that increments when another
+    /// connection commits, but not for this connection's own writes.
+    ///
+    /// The file's change counter is compared against the one this pager has
+    /// in memory. After our own commit both agree (the commit updated the
+    /// in-memory header), while another writer moves only the file's copy.
+    pub fn data_version(&mut self) -> u32 {
+        let current = self
+            .file_stamp()
+            .map_or(self.header.change_counter, |(counter, _)| counter);
+        let seen = self
+            .settings
+            .data_version_seen
+            .unwrap_or(self.header.change_counter);
+        if current == self.header.change_counter {
+            self.settings.data_version_seen = Some(current);
+        } else if current != seen {
+            self.settings.data_version = self.settings.data_version.wrapping_add(1);
+            self.settings.data_version_seen = Some(current);
+        }
+        self.settings.data_version
+    }
+
+    /// `PRAGMA max_page_count`: the largest database size in pages.
+    #[must_use]
+    pub fn max_page_count(&self) -> u32 {
+        self.settings.max_page_count
+    }
+
+    /// `PRAGMA max_page_count=N`: stores a new limit and returns the limit in
+    /// force. A limit below the current size is raised to it, and 0 means
+    /// "leave the limit alone", both like SQLite.
+    pub fn set_max_page_count(&mut self, pages: i64) -> u32 {
+        if pages > 0 {
+            let requested = u32::try_from(pages).unwrap_or(u32::MAX);
+            self.settings.max_page_count = requested.max(self.db_size_pages).min(0xffff_fffe);
+        }
+        self.settings.max_page_count
+    }
+
+    /// Switches this connection into WAL mode.
+    ///
+    /// The database header's file-format versions are set to 2 (WAL) and
+    /// committed through the rollback journal first; a fresh write-ahead log
+    /// is then created so the mode survives reopening.
+    pub fn enter_wal_mode(&mut self) -> Result<()> {
+        if self.is_memory() || self.wal.is_some() {
+            return Ok(());
+        }
+        if self.in_transaction || !self.savepoints.is_empty() {
+            return Err(Error::Message(
+                "cannot change into wal mode from within a transaction".to_owned(),
+            ));
+        }
+        let path = self
+            .path
+            .clone()
+            .ok_or(Error::Unsupported("WAL for an unnamed database"))?;
+        if std::fs::metadata(crate::storage::wal::shm_path(&path)).is_ok() {
+            return Err(Error::Unsupported(
+                "switching to WAL with a shared-memory index",
+            ));
+        }
+        self.delete_journal()?;
+        self.header.write_version = 2;
+        self.header.read_version = 2;
+        let mut page = self.read_page(1)?;
+        page[18] = 2;
+        page[19] = 2;
+        self.write_page(1, &page)?;
+        self.commit()?;
+
+        let page1 = self.read_page(1)?;
+        let mut wal = crate::storage::wal::Wal::empty(self.header.page_size);
+        wal.append(&path, &[(1u32, page1)], self.db_size_pages)?;
+        self.wal = Some(wal);
+        self.journal_mode = Some("wal".to_owned());
+        Ok(())
+    }
+
+    /// Leaves WAL mode for a rollback-journal mode.
+    ///
+    /// The log is checkpointed into the main database, the `-wal`/`-shm`
+    /// files are removed, and the header's file-format versions are set back
+    /// to 1.
+    pub fn leave_wal_mode(&mut self, target: &str) -> Result<()> {
+        if self.wal.is_none() {
+            self.journal_mode = Some(target.to_owned());
+            return Ok(());
+        }
+        if self.in_transaction || !self.savepoints.is_empty() {
+            return Err(Error::Message(
+                "cannot change out of wal mode from within a transaction".to_owned(),
+            ));
+        }
+        self.checkpoint()?;
+        let path = self
+            .path
+            .clone()
+            .ok_or(Error::Unsupported("WAL for an unnamed database"))?;
+        self.wal = None;
+        let _ = std::fs::remove_file(crate::storage::wal::wal_path(&path));
+        let _ = std::fs::remove_file(crate::storage::wal::shm_path(&path));
+
+        self.header.write_version = 1;
+        self.header.read_version = 1;
+        let mut page = self.read_page(1)?;
+        page[18] = 1;
+        page[19] = 1;
+        self.write_page(1, &page)?;
+        self.commit()?;
+        self.journal_mode = Some(target.to_owned());
+        Ok(())
+    }
+
+    /// The journal mode currently in force for this connection.
+    #[must_use]
+    pub fn effective_journal_mode(&self) -> &str {
+        if self.is_memory() {
+            return "memory";
+        }
+        if self.wal.is_some() {
+            return "wal";
+        }
+        self.journal_mode.as_deref().unwrap_or("delete")
     }
 
     /// Sets the schema format number. Format 4 enables descending indexes

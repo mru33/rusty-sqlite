@@ -36,7 +36,7 @@ fn null_file() -> Result<File> {
 /// Builds a fresh page 1 (database header plus an empty schema b-tree) and
 /// parses its header. This mirrors the on-disk initialisation but keeps the
 /// bytes in memory.
-fn initial_page(page_size: u32, reserved_space: u8) -> Result<(Vec<u8>, Header)> {
+pub(super) fn initial_page(page_size: u32, reserved_space: u8) -> Result<(Vec<u8>, Header)> {
     if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
         return Err(Error::InvalidDatabase(
             "page size is not a power of two between 512 and 65536",
@@ -68,7 +68,7 @@ fn initial_page(page_size: u32, reserved_space: u8) -> Result<(Vec<u8>, Header)>
     page[23] = 32;
     page[24..28].copy_from_slice(&1u32.to_be_bytes()); // change counter
     page[28..32].copy_from_slice(&1u32.to_be_bytes()); // database size in pages
-    page[40..44].copy_from_slice(&1u32.to_be_bytes()); // schema cookie
+    page[40..44].copy_from_slice(&0u32.to_be_bytes()); // schema cookie
     page[44..48].copy_from_slice(&4u32.to_be_bytes()); // schema format
     page[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
     page[92..96].copy_from_slice(&1u32.to_be_bytes()); // version valid for
@@ -125,12 +125,15 @@ impl Pager {
             trigger_stack: Vec::new(),
             view_stack: Vec::new(),
             synchronous: 2,
-            cache_size: Some(i64::MAX),
+            // The reported default matches SQLite; every in-memory page is
+            // dirty, so the clock never evicts it whatever the limit says.
+            cache_size: None,
             journal_mode: None,
             pending_page_size: None,
             schema_cache: None,
             table_def_cache: HashMap::new(),
             attached: Vec::new(),
+            settings: super::header::PragmaSettings::default(),
         })
     }
 

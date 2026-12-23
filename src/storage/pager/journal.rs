@@ -257,6 +257,12 @@ impl Pager {
         if self.wal.is_some() {
             return Ok(());
         }
+        // The memory and off modes keep no rollback journal on disk. Our
+        // writes only reach the file at commit, so a rollback before that
+        // point is still exact: it discards the page cache.
+        if matches!(self.journal_mode.as_deref(), Some("memory" | "off")) {
+            return Ok(());
+        }
         // Pages past the original end of file are recreated by truncation
         // during recovery, so they do not need a journal record.
         if page_number > self.original_pages {
@@ -340,6 +346,38 @@ impl Pager {
         if let Some(journal) = self.journal.take() {
             drop(journal.file);
             std::fs::remove_file(&journal.path)?;
+        }
+        Ok(())
+    }
+
+    /// Cleans up the journal after a successful commit, following the
+    /// connection's journal mode: DELETE removes it, TRUNCATE empties it and
+    /// PERSIST invalidates its header but keeps the file.
+    pub(super) fn finish_journal(&mut self) -> Result<()> {
+        let Some(journal) = self.journal.take() else {
+            return Ok(());
+        };
+        match self.journal_mode.as_deref().unwrap_or("delete") {
+            "truncate" => {
+                journal.file.set_len(0)?;
+                journal.file.sync_all()?;
+            }
+            "persist" => {
+                let mut file = journal.file;
+                file.seek(SeekFrom::Start(0))?;
+                // A zero magic string tells recovery the journal is stale.
+                file.write_all(&[0u8; JOURNAL_HEADER_SIZE])?;
+                // A non-negative size limit caps the file left behind.
+                if self.settings.journal_size_limit >= 0 {
+                    let limit = u64::try_from(self.settings.journal_size_limit).unwrap_or(0);
+                    file.set_len(limit)?;
+                }
+                file.sync_all()?;
+            }
+            _ => {
+                drop(journal.file);
+                std::fs::remove_file(&journal.path)?;
+            }
         }
         Ok(())
     }

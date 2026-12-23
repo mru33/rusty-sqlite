@@ -318,26 +318,27 @@ fn journal_mode_transitions_are_reported_or_refused() {
     let dir = temp_dir("journal-mode");
     let copy = oracle_wal_copy(&dir, "modes");
 
-    for mode in ["truncate", "persist", "off", "memory"] {
+    // OFF is refused while the database is in WAL mode: the current mode is
+    // reported instead.
+    let mut pager = Pager::open_rw(&copy).unwrap();
+    let result = executor::execute(&mut pager, "PRAGMA journal_mode=off").unwrap();
+    assert_eq!(result.rows, vec![vec![Value::Text("wal".to_owned())]]);
+    drop(pager);
+
+    // Leaving WAL for a rollback mode checkpoints the log and reports the
+    // requested mode.
+    for mode in ["truncate", "persist", "memory", "delete"] {
         let mut pager = Pager::open_rw(&copy).unwrap();
         let result = executor::execute(&mut pager, &format!("PRAGMA journal_mode={mode}")).unwrap();
         assert_eq!(result.rows, vec![vec![Value::Text(mode.to_owned())]]);
     }
 
-    // Leaving WAL is not supported.
-    let mut pager = Pager::open_rw(&copy).unwrap();
-    let refused = executor::execute(&mut pager, "PRAGMA journal_mode=delete").unwrap_err();
-    assert!(matches!(refused, Error::Unsupported(_)), "got {refused:?}");
-    assert!(refused.to_string().contains("WAL"), "got {refused}");
-    drop(pager);
-
-    // Entering WAL on a database that is not in WAL mode is not supported.
+    // Entering WAL on a database that is not in WAL mode is supported.
     let plain = dir.join("plain.db");
     clean(&plain);
     let mut pager = Pager::open_or_create(&plain).unwrap();
-    let refused = executor::execute(&mut pager, "PRAGMA journal_mode=wal").unwrap_err();
-    assert!(matches!(refused, Error::Unsupported(_)), "got {refused:?}");
-    assert!(refused.to_string().contains("WAL"), "got {refused}");
+    let result = executor::execute(&mut pager, "PRAGMA journal_mode=wal").unwrap();
+    assert_eq!(result.rows, vec![vec![Value::Text("wal".to_owned())]]);
 
     let _ = fs::remove_dir_all(&dir);
 }
