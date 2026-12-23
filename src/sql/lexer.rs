@@ -242,7 +242,9 @@ pub enum ParameterToken {
     Named {
         /// The leading `:`, `@` or `$`.
         sigil: char,
-        /// The binding name, without the sigil or a Tcl suffix.
+        /// The binding name, without the sigil. For `$` parameters this
+        /// includes the Tcl-style suffix, since SQLite treats `$a`,
+        /// `$a::b` and `$a(b)` as distinct names.
         name: String,
     },
 }
@@ -344,9 +346,10 @@ impl Lexer<'_> {
                     }
                 }
                 Some('/') if self.peek_second() == Some('*') => {
-                    let start = self.pos;
                     self.bump();
                     self.bump();
+                    // SQLite treats an unterminated block comment as a comment
+                    // that runs to the end of the input, not as an error.
                     loop {
                         match self.bump() {
                             Some('*') if self.peek() == Some('/') => {
@@ -354,12 +357,7 @@ impl Lexer<'_> {
                                 break;
                             }
                             Some(_) => {}
-                            None => {
-                                return Err(Error::Syntax {
-                                    message: "unterminated block comment".to_owned(),
-                                    offset: start,
-                                });
-                            }
+                            None => break,
                         }
                     }
                 }
@@ -418,8 +416,9 @@ impl Lexer<'_> {
                 Ok(TokenKind::Parameter(ParameterToken::Named { sigil, name }))
             }
             '$' => {
-                let name = self.parameter_name(start)?;
-                // Tcl-style suffixes are part of the token but not the name.
+                let begin = self.pos;
+                self.parameter_name(start)?;
+                // Tcl-style suffixes are part of the token and of the name.
                 loop {
                     if self.peek() == Some('(') {
                         self.skip_balanced(start)?;
@@ -439,6 +438,7 @@ impl Lexer<'_> {
                         break;
                     }
                 }
+                let name = self.input[begin..self.pos].to_owned();
                 Ok(TokenKind::Parameter(ParameterToken::Named { sigil, name }))
             }
             _ => unreachable!("parameter sigils are ? : @ $"),
@@ -498,12 +498,7 @@ impl Lexer<'_> {
                     }
                 }
                 Some(c) => value.push(c),
-                None => {
-                    return Err(Error::Syntax {
-                        message: "unterminated string literal".to_owned(),
-                        offset: start,
-                    });
-                }
+                None => return Err(self.unrecognized(start)),
             }
         }
     }
@@ -523,12 +518,7 @@ impl Lexer<'_> {
                     }
                 }
                 Some(c) => value.push(c),
-                None => {
-                    return Err(Error::Syntax {
-                        message: "unterminated quoted identifier".to_owned(),
-                        offset: start,
-                    });
-                }
+                None => return Err(self.unrecognized(start)),
             }
         }
     }
@@ -541,12 +531,7 @@ impl Lexer<'_> {
             match self.bump() {
                 Some(']') => return Ok(TokenKind::Ident(value)),
                 Some(c) => value.push(c),
-                None => {
-                    return Err(Error::Syntax {
-                        message: "unterminated bracket identifier".to_owned(),
-                        offset: start,
-                    });
-                }
+                None => return Err(self.unrecognized(start)),
             }
         }
     }
@@ -556,29 +541,21 @@ impl Lexer<'_> {
         self.bump(); // X
         self.bump(); // '
         let mut digits = String::new();
+        let mut closed = false;
+        let mut invalid = false;
         loop {
             match self.bump() {
-                Some('\'') => break,
+                Some('\'') => {
+                    closed = true;
+                    break;
+                }
                 Some(c) if c.is_ascii_hexdigit() => digits.push(c),
-                Some(_) => {
-                    return Err(Error::Syntax {
-                        message: "non-hex character in blob literal".to_owned(),
-                        offset: start,
-                    });
-                }
-                None => {
-                    return Err(Error::Syntax {
-                        message: "unterminated blob literal".to_owned(),
-                        offset: start,
-                    });
-                }
+                Some(_) => invalid = true,
+                None => break,
             }
         }
-        if !digits.len().is_multiple_of(2) {
-            return Err(Error::Syntax {
-                message: "blob literal has an odd number of hex digits".to_owned(),
-                offset: start,
-            });
+        if !closed || invalid || !digits.len().is_multiple_of(2) {
+            return Err(self.unrecognized(start));
         }
         let bytes = (0..digits.len())
             .step_by(2)
@@ -593,56 +570,95 @@ impl Lexer<'_> {
             self.bump();
             self.bump();
             let digits_start = self.pos;
-            while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
-                self.bump();
+            self.digit_run(|c| c.is_ascii_hexdigit());
+            if self.peek() == Some('_') || self.pos == digits_start {
+                return Err(self.unrecognized_number(start));
             }
-            let digits = &self.input[digits_start..self.pos];
-            return u64::from_str_radix(digits, 16)
+            let digits: String = self.input[digits_start..self.pos]
+                .chars()
+                .filter(|c| *c != '_')
+                .collect();
+            return u64::from_str_radix(&digits, 16)
                 .map(|value| TokenKind::Integer(value as i64))
-                .map_err(|_| Error::Syntax {
-                    message: "invalid hexadecimal literal".to_owned(),
-                    offset: start,
-                });
+                .map_err(|_| self.unrecognized_number(start));
         }
 
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.bump();
-        }
+        self.digit_run(|c| c.is_ascii_digit());
         if self.peek() == Some('.') {
             self.bump();
-            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                self.bump();
-            }
+            self.digit_run(|c| c.is_ascii_digit());
         }
         if matches!(self.peek(), Some('e' | 'E')) {
             self.bump();
             if matches!(self.peek(), Some('+' | '-')) {
                 self.bump();
             }
-            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                self.bump();
+            let exponent_start = self.pos;
+            self.digit_run(|c| c.is_ascii_digit());
+            if self.pos == exponent_start {
+                return Err(self.unrecognized_number(start));
             }
         }
+        if self.peek() == Some('_') {
+            return Err(self.unrecognized_number(start));
+        }
 
-        let text = &self.input[start..self.pos];
+        let text: String = self.input[start..self.pos]
+            .chars()
+            .filter(|c| *c != '_')
+            .collect();
         if text.contains(['.', 'e', 'E']) {
             text.parse::<f64>()
                 .map(TokenKind::Real)
-                .map_err(|_| Error::Syntax {
-                    message: "invalid floating point literal".to_owned(),
-                    offset: start,
-                })
+                .map_err(|_| self.unrecognized_number(start))
         } else if let Ok(value) = text.parse::<i64>() {
             Ok(TokenKind::Integer(value))
         } else {
             // Integer literals that do not fit in i64 become reals.
             text.parse::<f64>()
                 .map(TokenKind::Real)
-                .map_err(|_| Error::Syntax {
-                    message: "invalid numeric literal".to_owned(),
-                    offset: start,
-                })
+                .map_err(|_| self.unrecognized_number(start))
         }
+    }
+
+    /// Consumes a run of digits, allowing `_` separators only between two
+    /// digits (SQLite 3.46+ numeric literals).
+    fn digit_run(&mut self, is_digit: impl Fn(char) -> bool + Copy) {
+        let mut seen = false;
+        while self.peek().is_some_and(is_digit) {
+            self.bump();
+            seen = true;
+        }
+        if !seen {
+            return;
+        }
+        while self.peek() == Some('_') && self.peek_second().is_some_and(is_digit) {
+            self.bump();
+            while self.peek().is_some_and(is_digit) {
+                self.bump();
+            }
+        }
+    }
+
+    /// Builds the `unrecognized token` error for the span from `start` to the
+    /// current position.
+    fn unrecognized(&self, start: usize) -> Error {
+        Error::Syntax {
+            message: format!("unrecognized token: \"{}\"", &self.input[start..self.pos]),
+            offset: start,
+        }
+    }
+
+    /// Like [`Self::unrecognized`], but first consumes the rest of a malformed
+    /// numeric literal so the reported token is complete.
+    fn unrecognized_number(&mut self, start: usize) -> Error {
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+        {
+            self.bump();
+        }
+        self.unrecognized(start)
     }
 
     fn punct(&mut self, c: char) -> Result<TokenKind> {
@@ -684,7 +700,7 @@ impl Lexer<'_> {
                     Punct::NotEq
                 } else {
                     return Err(Error::Syntax {
-                        message: "unexpected '!'".to_owned(),
+                        message: "unrecognized token: \"!\"".to_owned(),
                         offset: start,
                     });
                 }
@@ -830,7 +846,33 @@ mod tests {
                 }),
                 TokenKind::Parameter(ParameterToken::Named {
                     sigil: '$',
+                    name: "a(1,2)::b".into()
+                }),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn dollar_suffixes_are_part_of_the_parameter_name() {
+        assert_eq!(
+            kinds("$a $a::b $a(b) $a::b(c)"),
+            vec![
+                TokenKind::Parameter(ParameterToken::Named {
+                    sigil: '$',
                     name: "a".into()
+                }),
+                TokenKind::Parameter(ParameterToken::Named {
+                    sigil: '$',
+                    name: "a::b".into()
+                }),
+                TokenKind::Parameter(ParameterToken::Named {
+                    sigil: '$',
+                    name: "a(b)".into()
+                }),
+                TokenKind::Parameter(ParameterToken::Named {
+                    sigil: '$',
+                    name: "a::b(c)".into()
                 }),
                 TokenKind::Eof,
             ]
@@ -882,7 +924,65 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unterminated_comment() {
-        assert!(matches!(tokenize("/* abc"), Err(Error::Syntax { .. })));
+    fn unterminated_comment_runs_to_end_of_input() {
+        // SQLite treats an unterminated block comment as running to EOF.
+        assert_eq!(
+            kinds("1 /* abc"),
+            vec![TokenKind::Integer(1), TokenKind::Eof]
+        );
+        assert_eq!(kinds("/* abc"), vec![TokenKind::Eof]);
+    }
+
+    #[test]
+    fn numeric_underscores() {
+        assert_eq!(
+            kinds("1_000 0x1_f 1_0.5 1e1_0"),
+            vec![
+                TokenKind::Integer(1000),
+                TokenKind::Integer(31),
+                TokenKind::Real(10.5),
+                TokenKind::Real(10_000_000_000.0),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn misplaced_numeric_underscores_are_unrecognized_tokens() {
+        for sql in [
+            "1_", "1__0", "1_.5", "0x_1", "1._5", "1e_5", "1_e5", "0x1f_",
+        ] {
+            match tokenize(sql) {
+                Err(Error::Syntax { message, .. }) => assert!(
+                    message.starts_with("unrecognized token: \""),
+                    "{sql}: unexpected message {message}"
+                ),
+                other => panic!("{sql}: expected a syntax error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_literals_use_the_unrecognized_token_vocabulary() {
+        for (sql, token) in [
+            ("'abc", "'abc"),
+            ("\"abc", "\"abc"),
+            ("[abc", "[abc"),
+            ("x'00", "x'00"),
+            ("x'0'", "x'0'"),
+            ("x'zz'", "x'zz'"),
+            ("0x", "0x"),
+            ("1e", "1e"),
+            ("!", "!"),
+        ] {
+            match tokenize(sql) {
+                Err(Error::Syntax { message, .. }) => assert_eq!(
+                    message,
+                    format!("unrecognized token: \"{token}\""),
+                    "for {sql}"
+                ),
+                other => panic!("{sql}: expected a syntax error, got {other:?}"),
+            }
+        }
     }
 }

@@ -2,6 +2,8 @@
 //!
 //! Parameters are numbered by the parser and then replaced with literals
 //! before execution, so the executor never sees an [`Expr::Parameter`].
+//! Row-valued operators are expanded into scalar expressions in the same
+//! pass, since the evaluator has no row value of its own.
 
 use std::collections::HashMap;
 
@@ -383,4 +385,7 @@ fn bind_expr(expr: &mut Expr, params: &Params) {
             bind_window_spec(window, params);
         }
     }
+    // Row values have no runtime representation; expand the operators
+    // SQLite accepts into scalar comparisons now that parameters are bound.
+    super::values::rewrite_row_root(expr);
 }

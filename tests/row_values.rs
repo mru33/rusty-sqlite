@@ -5,11 +5,13 @@
 //! runs must render identical list-mode output, and statements the oracle
 //! rejects must be rejected here too.
 //!
-//! The evaluator currently only understands a row value on the left of an
-//! `IN (SELECT ...)` predicate. Row comparisons (`=`, `<>`, `<`, `<=`, `>`,
-//! `>=`, `IS`, `BETWEEN`) and row values in an `IN (list)` are reported as
-//! `row value misused` instead of being evaluated, so those cases are not
-//! asserted here yet.
+//! Row comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IS`, `IS NOT`),
+//! row values in `IN (list)` and `BETWEEN` are expanded into scalar
+//! comparisons by `params::bind_parameters`, so they are asserted here too.
+//! A row value on the left of `IN (SELECT ...)` is evaluated directly.
+//! Comparing a row value with a multi-column subquery (for example
+//! `(1,2) = (SELECT 1,2)`) is still unsupported: the scalar subquery
+//! evaluator only returns one column.
 
 use std::{
     fs,
@@ -174,6 +176,57 @@ const MEMBERSHIP_QUERIES: &[&str] = &[
     "SELECT a, b FROM t WHERE (a,b) NOT IN (SELECT id,v FROM u) ORDER BY rowid",
 ];
 
+/// Row comparisons, row `IN` lists and row `BETWEEN`. The parser accepts
+/// them and `params::bind_parameters` expands them into scalar comparisons
+/// before the evaluator runs.
+const COMPARISON_QUERIES: &[&str] = &[
+    "SELECT (1,2) = (1,2)",
+    "SELECT (1,2) = (1,3)",
+    "SELECT (1,NULL) = (1,2)",
+    "SELECT (1,NULL) = (2,2)",
+    "SELECT (1,2) <> (1,3)",
+    "SELECT (1,NULL) <> (1,2)",
+    "SELECT (1,NULL) <> (2,2)",
+    "SELECT (1,2) < (1,3)",
+    "SELECT (1,2) < (2,0)",
+    "SELECT (1,NULL) < (1,2)",
+    "SELECT (1,NULL) < (2,0)",
+    "SELECT (NULL,1) < (2,0)",
+    "SELECT (1,2) <= (1,2)",
+    "SELECT (1,2) <= (1,1)",
+    "SELECT (1,2) <= (0,9)",
+    "SELECT (1,NULL) <= (1,2)",
+    "SELECT (1,NULL) <= (2,2)",
+    "SELECT (1,2) >= (1,2)",
+    "SELECT (1,2) >= (1,3)",
+    "SELECT (1,2) >= (2,0)",
+    "SELECT (1,2) >= (1,NULL)",
+    "SELECT (1,2) > (1,1)",
+    "SELECT (1,2,3) = (1,2,3)",
+    "SELECT (1,2,3) < (1,3,0)",
+    "SELECT (1,2,3) IN ((1,2,3),(4,5,6))",
+    "SELECT (1,2,3) NOT IN ((1,2,3),(4,5,6))",
+    "SELECT (1,2) IS (1,2)",
+    "SELECT (1,NULL) IS (1,NULL)",
+    "SELECT (1,NULL) IS (1,2)",
+    "SELECT (1,NULL) IS NOT (1,2)",
+    "SELECT (1,2) IN ((1,2),(3,4))",
+    "SELECT (1,2) IN ((3,4),(1,2))",
+    "SELECT (1,NULL) IN ((1,2),(3,4))",
+    "SELECT (1,NULL) IN ((3,4),(1,2))",
+    "SELECT (1,2) NOT IN ((1,2),(3,4))",
+    "SELECT (1,NULL) NOT IN ((1,2),(3,4))",
+    "SELECT (1,2) BETWEEN (1,1) AND (1,3)",
+    "SELECT (1,2) NOT BETWEEN (1,1) AND (1,3)",
+    "SELECT (a,b) = (1,2) FROM t ORDER BY rowid",
+    "SELECT (a,b) < (b,a) FROM t ORDER BY rowid",
+    "SELECT (a,b) IN ((1,2),(3,4)) FROM t ORDER BY rowid",
+    "SELECT (a,b) NOT IN ((1,2),(3,4)) FROM t ORDER BY rowid",
+    "SELECT (a,b) BETWEEN (1,1) AND (2,2) FROM t ORDER BY rowid",
+    "SELECT (a,b) IS (1,2) FROM t ORDER BY rowid",
+    "SELECT (a,b) = ('1',2) FROM t ORDER BY rowid",
+];
+
 /// Cases the oracle rejects and our engine must reject too.
 const ERROR_QUERIES: &[&str] = &[
     // A row value compared with a scalar.
@@ -182,6 +235,12 @@ const ERROR_QUERIES: &[&str] = &[
     // Mismatched row widths.
     "SELECT (a,b) = (1,2,3) FROM t",
     "SELECT (a,b) IN ((1,2),3) FROM t",
+    // Nested row values.
+    "SELECT ((1,2),(3,4)) = ((1,2),(3,4))",
+    "SELECT ((1,2),(3,4)) < ((1,2),(3,5))",
+    "SELECT ((1,2),(3,4)) IN (((1,2),(3,4)))",
+    // A bare row value is not an expression.
+    "SELECT (1,2)",
     // Subqueries with the wrong number of columns.
     "SELECT (a,b) IN (SELECT id FROM u) FROM t",
     "SELECT (a,b) NOT IN (SELECT id FROM u) FROM t",
@@ -204,6 +263,26 @@ fn row_membership_matches_reference_sqlite() {
     assert!(
         failures.is_empty(),
         "row value membership mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn row_comparisons_match_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("comparisons");
+    seed(&db);
+
+    let mut failures = Vec::new();
+    run_queries(&db, COMPARISON_QUERIES, &mut failures);
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "row comparison mismatches:\n{}",
         failures.join("\n\n")
     );
 }
