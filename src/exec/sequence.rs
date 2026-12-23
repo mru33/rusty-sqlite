@@ -130,6 +130,39 @@ fn integer_prefix(text: &str) -> i64 {
     })
 }
 
+/// Captures the `sqlite_sequence` rows at statement start.
+///
+/// SQLite initializes every `AutoincInfo` of a statement up front
+/// (`sqlite3AutoincrementBegin`), so a counter first touched by a trigger still
+/// starts from the value stored before the trigger ran.
+pub(crate) fn snapshot(pager: &mut Pager) -> Result<()> {
+    if pager.autoinc_snapshot().is_some() {
+        return Ok(());
+    }
+    let mut rows: Vec<AutoincEntry> = Vec::new();
+    if let Some(sequence_table) = find_table(pager)? {
+        for (rowid, values) in table::scan(pager, sequence_table.root_page)? {
+            let Some(Value::Text(name)) = values.first() else {
+                continue;
+            };
+            // SQLite stops at the first row with a matching name.
+            if rows.iter().any(|entry| entry.table == *name) {
+                continue;
+            }
+            let stored = values.get(1).cloned().unwrap_or(Value::Null);
+            let numeric = numeric_rowid(&stored);
+            rows.push(AutoincEntry {
+                table: name.clone(),
+                counter: numeric,
+                rowid: Some(rowid),
+                original: Some(numeric),
+            });
+        }
+    }
+    pager.set_autoinc_snapshot(rows);
+    Ok(())
+}
+
 /// Reads the sequence row for `table` into the statement's counter map, if it
 /// is not tracked yet.
 ///
@@ -137,6 +170,23 @@ fn integer_prefix(text: &str) -> i64 {
 /// once: later trigger edits to `sqlite_sequence` do not change them.
 pub(crate) fn begin(pager: &mut Pager, table_name: &str) -> Result<()> {
     if pager.autoinc(table_name).is_some() {
+        return Ok(());
+    }
+    let from_snapshot = pager
+        .autoinc_snapshot()
+        .map(|rows| rows.iter().find(|entry| entry.table == table_name).cloned());
+    if let Some(Some(entry)) = from_snapshot {
+        pager.push_autoinc(entry);
+        return Ok(());
+    }
+    if from_snapshot.is_some() {
+        // The statement-start snapshot had no row for this table.
+        pager.push_autoinc(AutoincEntry {
+            table: table_name.to_owned(),
+            counter: 0,
+            rowid: None,
+            original: None,
+        });
         return Ok(());
     }
     let mut entry = AutoincEntry {

@@ -194,11 +194,19 @@ pub(in crate::exec) fn execute_statement(
     // outermost statement's AUTOINCREMENT counters, and only that outermost
     // level writes them back to sqlite_sequence.
     pager.enter_statement();
-    let result = match execute_in_attached(pager, statement) {
+    let prepared = if matches!(
+        statement,
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+    ) {
+        sequence::snapshot(pager)
+    } else {
+        Ok(())
+    };
+    let result = prepared.and_then(|()| match execute_in_attached(pager, statement) {
         Ok(Some(result)) => Ok(result),
         Ok(None) => execute_statement_inner(pager, statement),
         Err(err) => Err(err),
-    };
+    });
     let result = match result {
         Ok(value) => sequence::finish_statement(pager).map(|()| value),
         Err(err) => Err(err),

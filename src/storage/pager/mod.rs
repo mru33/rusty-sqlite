@@ -115,6 +115,9 @@ pub struct Pager {
     /// AUTOINCREMENT counters for the statement currently executing,
     /// shared by trigger programs like SQLite's `AutoincInfo` registers.
     autoinc: Vec<AutoincEntry>,
+    /// `sqlite_sequence` rows as they were when the statement started, so a
+    /// counter first used by a trigger still sees the statement-start value.
+    autoinc_snapshot: Option<Vec<AutoincEntry>>,
     /// Nesting depth of statement execution, so only the outermost statement
     /// writes the AUTOINCREMENT counters back.
     statement_depth: usize,
@@ -1145,12 +1148,12 @@ impl Pager {
 
     /// Leaves one level of statement execution.
     ///
-    /// The outermost level discards the statement's AUTOINCREMENT counters,
-    /// which have been written back (or abandoned) by then.
+    /// Discards the statement's AUTOINCREMENT counters.
     pub fn leave_statement(&mut self) {
         self.statement_depth = self.statement_depth.saturating_sub(1);
         if self.statement_depth == 0 {
             self.autoinc.clear();
+            self.autoinc_snapshot = None;
         }
     }
 
@@ -1179,6 +1182,17 @@ impl Pager {
     /// Removes every AUTOINCREMENT counter, in creation order.
     pub fn take_autoinc(&mut self) -> Vec<AutoincEntry> {
         std::mem::take(&mut self.autoinc)
+    }
+
+    /// The `sqlite_sequence` rows captured when the statement started.
+    #[must_use]
+    pub fn autoinc_snapshot(&self) -> Option<&[AutoincEntry]> {
+        self.autoinc_snapshot.as_deref()
+    }
+
+    /// Records the `sqlite_sequence` rows seen at statement start.
+    pub fn set_autoinc_snapshot(&mut self, rows: Vec<AutoincEntry>) {
+        self.autoinc_snapshot = Some(rows);
     }
 
     /// Whether a view is already being expanded.

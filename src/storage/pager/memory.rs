@@ -132,6 +132,7 @@ impl Pager {
             view_stack: Vec::new(),
             autoinc: Vec::new(),
             statement_depth: 0,
+            autoinc_snapshot: None,
             synchronous: 2,
             // The reported default matches SQLite; every in-memory page is
             // dirty, so the clock never evicts it whatever the limit says.

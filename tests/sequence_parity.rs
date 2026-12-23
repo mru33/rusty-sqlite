@@ -318,6 +318,42 @@ fn update_and_delete_triggers_share_counter() {
     );
 }
 
+/// A counter first used by a trigger starts from the statement-start value,
+/// not from what the trigger had already changed.
+#[test]
+fn trigger_only_table_uses_statement_start_snapshot() {
+    assert_case(
+        "snapshot_raise",
+        &[
+            "CREATE TABLE z(id INTEGER PRIMARY KEY AUTOINCREMENT)",
+            "INSERT INTO z DEFAULT VALUES",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)",
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE sqlite_sequence SET seq=50 WHERE name='z'; INSERT INTO z(id) VALUES(NULL); END",
+            "INSERT INTO t DEFAULT VALUES",
+            "SELECT id FROM z ORDER BY id",
+            "SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid",
+        ],
+    );
+}
+
+/// The sequence rowid is also taken from the statement-start snapshot, even
+/// when the trigger deleted and recreated rows before the first counter use.
+#[test]
+fn trigger_reinsert_uses_statement_start_rowid() {
+    assert_case(
+        "snapshot_rowid",
+        &[
+            "CREATE TABLE z(id INTEGER PRIMARY KEY AUTOINCREMENT)",
+            "INSERT INTO z DEFAULT VALUES",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)",
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN DELETE FROM sqlite_sequence WHERE name='z'; INSERT INTO sqlite_sequence(name,seq) VALUES('q',9); INSERT INTO z(id) VALUES(NULL); END",
+            "INSERT INTO t DEFAULT VALUES",
+            "SELECT id FROM z ORDER BY id",
+            "SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid",
+        ],
+    );
+}
+
 // ---------------------------------------------------------------------------
 // "Never lower" write-back rule
 // ---------------------------------------------------------------------------
