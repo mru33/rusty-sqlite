@@ -516,7 +516,7 @@ use Status::{ImplementedNoop, ImplementedReal, MissingNoop, MissingReal, Unsuppo
 const MATRIX: &[(&str, Status)] = &[
     ("analysis_limit", MissingReal),
     ("application_id", ImplementedReal),
-    ("auto_vacuum", MissingReal), // read works; the setter needs pager support
+    ("auto_vacuum", ImplementedReal),
     ("automatic_index", MissingReal),
     ("busy_timeout", MissingReal),
     ("cache_size", ImplementedReal),
@@ -542,7 +542,7 @@ const MATRIX: &[(&str, Status)] = &[
     ("function_list", ImplementedReal),
     ("hard_heap_limit", MissingReal),
     ("ignore_check_constraints", MissingReal),
-    ("incremental_vacuum", MissingReal),
+    ("incremental_vacuum", ImplementedReal),
     ("index_info", ImplementedReal),
     ("index_list", ImplementedReal),
     ("index_xinfo", ImplementedReal),
@@ -603,9 +603,9 @@ fn pragma_matrix_covers_the_oracle_list() {
     assert_eq!(total, 66, "the oracle reports 66 pragmas");
 
     let count = |status| MATRIX.iter().filter(|(_, it)| *it == status).count();
-    assert_eq!(count(ImplementedReal), 31);
+    assert_eq!(count(ImplementedReal), 33);
     assert_eq!(count(ImplementedNoop), 4);
-    assert_eq!(count(MissingReal), 27);
+    assert_eq!(count(MissingReal), 25);
     assert_eq!(count(MissingNoop), 3);
     assert_eq!(count(Unsupported), 1);
 
@@ -832,11 +832,23 @@ fn auto_vacuum_reads_the_file_header() {
 }
 
 #[test]
-fn auto_vacuum_setter_is_not_applied() {
-    // Blocked on Pager::set_auto_vacuum: the mode is not stored, so the read
-    // still reports none instead of pretending it changed.
+fn auto_vacuum_setter_matches_reference_sqlite() {
     let db = setup("auto_vacuum_setter");
-    assert_eq!(ours(&db, "PRAGMA auto_vacuum=1; PRAGMA auto_vacuum;"), "0");
+    // An empty database stores the mode immediately; invalid values select
+    // NONE, exactly like SQLite.
+    assert_eq!(
+        ours(&db, "PRAGMA auto_vacuum=FULL; PRAGMA auto_vacuum;"),
+        "1"
+    );
+    assert_eq!(
+        ours(&db, "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA auto_vacuum;"),
+        "2"
+    );
+    assert_eq!(
+        ours(&db, "PRAGMA auto_vacuum=NONE; PRAGMA auto_vacuum;"),
+        "0"
+    );
+    assert_eq!(ours(&db, "PRAGMA auto_vacuum=99; PRAGMA auto_vacuum;"), "0");
     cleanup(&db);
 }
 

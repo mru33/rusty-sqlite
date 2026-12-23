@@ -184,7 +184,8 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             None,
         ),
         "default_cache_size" => default_cache_size(pager, pragma),
-        "auto_vacuum" => Ok(auto_vacuum(pager, pragma)),
+        "auto_vacuum" => auto_vacuum(pager, pragma),
+        "incremental_vacuum" => incremental_vacuum(pager, pragma),
         "encoding" => encoding(pager, pragma),
         "journal_mode" => journal_mode(pager, pragma),
         "synchronous" => synchronous(pager, pragma),
@@ -458,20 +459,56 @@ fn atoi(text: &str) -> i32 {
     }
 }
 
-/// `PRAGMA auto_vacuum`: read from header fields 52 and 64. The setter is
-/// blocked on `Pager::set_auto_vacuum`, so it reports nothing rather than
-/// pretending the mode changed.
-fn auto_vacuum(pager: &Pager, pragma: &Pragma) -> QueryResult {
-    if pragma.value.is_some() {
-        return empty();
-    }
-    let header = pager.header();
-    let mode = if header.incremental_vacuum != 0 {
-        2
-    } else {
-        i64::from(header.largest_root_btree != 0)
+/// Parses a `PRAGMA auto_vacuum` argument.
+///
+/// SQLite accepts the keywords and 0/1/2; anything else selects `NONE`.
+fn auto_vacuum_argument(value: &PragmaValue) -> u8 {
+    let mode = |value: i64| match value {
+        1 => 1,
+        2 => 2,
+        _ => 0,
     };
-    result(&["auto_vacuum"], vec![vec![Value::Integer(mode)]])
+    match value {
+        PragmaValue::Integer(value) => mode(*value),
+        PragmaValue::Real(value) => mode(*value as i64),
+        PragmaValue::Name(name) | PragmaValue::Text(name) => {
+            match name.to_ascii_lowercase().as_str() {
+                "full" => 1,
+                "incremental" => 2,
+                "none" => 0,
+                other => mode(other.parse().unwrap_or(0)),
+            }
+        }
+        PragmaValue::Blob(_) => 0,
+    }
+}
+
+/// `PRAGMA auto_vacuum`: read from header fields 52 and 64, or request a mode.
+///
+/// A change that alters the page layout is applied by the next `VACUUM`.
+fn auto_vacuum(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    if let Some(value) = &pragma.value {
+        pager.set_auto_vacuum(auto_vacuum_argument(value))?;
+        return Ok(empty());
+    }
+    Ok(result(
+        &["auto_vacuum"],
+        vec![vec![Value::Integer(i64::from(pager.auto_vacuum_mode()))]],
+    ))
+}
+
+/// `PRAGMA incremental_vacuum(N)`: reclaim up to `N` free pages, or every free
+/// page when the argument is omitted, zero or negative (like SQLite).
+fn incremental_vacuum(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    let max_pages = match &pragma.value {
+        Some(value) => match value.integer() {
+            Ok(value) if value > 0 => Some(u32::try_from(value).unwrap_or(u32::MAX)),
+            _ => None,
+        },
+        None => None,
+    };
+    pager.incremental_vacuum(max_pages)?;
+    Ok(empty())
 }
 
 /// `PRAGMA synchronous`: SQLite maps the argument to a safety level with

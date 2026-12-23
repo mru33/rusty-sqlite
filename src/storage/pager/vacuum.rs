@@ -78,25 +78,48 @@ impl Pager {
         self.header.incremental_vacuum != 0
     }
 
-    /// `PRAGMA auto_vacuum=N` on an empty database: the mode is stored in the
-    /// header immediately. A database that already holds pages can only
-    /// change mode through a VACUUM rebuild, which is not wired yet, so it is
-    /// refused rather than silently mislabelling its page layout.
+    /// The auto-vacuum mode stored in the header: 0 none, 1 full, 2 incremental.
+    #[must_use]
+    pub fn auto_vacuum_mode(&self) -> u8 {
+        if self.header.incremental_vacuum != 0 {
+            2
+        } else {
+            u8::from(self.header.largest_root_btree != 0)
+        }
+    }
+
+    /// `PRAGMA auto_vacuum=N`.
+    ///
+    /// On an empty database the mode is stored in the header immediately.
+    /// Switching between full and incremental only flips the incremental flag,
+    /// so it also applies to a non-empty database at once. Crossing between
+    /// "off" and "auto" needs a page-layout rebuild: like SQLite, the request
+    /// is remembered and applied by the next `VACUUM` instead.
     pub fn set_auto_vacuum(&mut self, mode: u8) -> Result<()> {
         if mode > 2 {
             return Err(Error::Message(format!("unknown auto-vacuum mode: {mode}")));
         }
-        if self.db_size_pages != 1 {
-            return Err(Error::Unsupported(
-                "changing auto_vacuum on a non-empty database",
-            ));
+        let current = self.auto_vacuum_mode();
+        if self.db_size_pages == 1 {
+            let (largest_root, incremental) = match mode {
+                0 => (0, 0),
+                1 => (1, 0),
+                _ => (1, 1),
+            };
+            return self.set_auto_vacuum_fields(largest_root, incremental);
         }
-        let (largest_root, incremental) = match mode {
-            0 => (0, 0),
-            1 => (1, 0),
-            _ => (1, 1),
-        };
-        self.set_auto_vacuum_fields(largest_root, incremental)
+        if current != 0 && mode != 0 {
+            return self
+                .set_auto_vacuum_fields(self.header.largest_root_btree, u32::from(mode == 2));
+        }
+        self.pending_auto_vacuum = Some(mode);
+        Ok(())
+    }
+
+    /// The auto-vacuum mode requested for the next VACUUM, if any.
+    #[must_use]
+    pub fn pending_auto_vacuum(&self) -> Option<u8> {
+        self.pending_auto_vacuum
     }
 
     /// Auto-vacuum maintenance run by [`Pager::commit`] before the pages are
@@ -262,6 +285,7 @@ impl Pager {
         self.cache_stamp = Some((self.header.change_counter, self.header.schema_cookie));
         self.started_writing = false;
         self.pending_page_size = None;
+        self.pending_auto_vacuum = None;
         Ok(())
     }
 }

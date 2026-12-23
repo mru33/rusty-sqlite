@@ -762,6 +762,13 @@ impl<'p> BtreeWriter<'p> {
         // The parent has no separator left. Splicing its only child into the
         // grandparent would leave the subtree one level too shallow, so
         // rebuild the table from its remaining rows instead.
+        //
+        // The emptied leaf still holds the deleted cell on disk (its overflow
+        // chain was already released), so it must be unlinked before the
+        // rebuild scans the tree: otherwise the rebuild would reinsert that
+        // cell and resurrect a freed overflow chain.
+        self.write_cells(parent, self.kind.interior(), &[], Some(survivor))?;
+        self.pager.free_page(path.leaf)?;
         self.rebuild_table()?;
         Ok(true)
     }

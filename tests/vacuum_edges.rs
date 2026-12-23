@@ -825,7 +825,7 @@ fn vacuum_into_writes_the_next_schema_version() {
 }
 
 #[test]
-fn vacuum_refuses_incremental_auto_vacuum_but_into_works() {
+fn vacuum_preserves_incremental_auto_vacuum() {
     if !require_oracle() {
         return;
     }
@@ -840,17 +840,17 @@ fn vacuum_refuses_incremental_auto_vacuum_but_into_works() {
     );
     let mut pager = Pager::open_rw(&db).unwrap();
     assert_eq!(query(&mut pager, "PRAGMA auto_vacuum"), "2");
-    let err = executor::execute(&mut pager, "VACUUM").unwrap_err();
-    assert!(
-        err.to_string().contains("auto_vacuum"),
-        "unexpected error: {err}"
-    );
+    executor::execute(&mut pager, "VACUUM").unwrap();
+    assert_eq!(query(&mut pager, "PRAGMA auto_vacuum"), "2");
     executor::execute(&mut pager, &format!("VACUUM INTO '{}'", target.display())).unwrap();
     drop(pager);
+    assert_eq!(pragma_u32(&db, "auto_vacuum"), 2);
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
     assert_eq!(
         sqlite3(&target, "SELECT a FROM t ORDER BY a;").trim(),
         "1\n3"
     );
+    assert_eq!(pragma_u32(&target, "auto_vacuum"), 2);
     assert_eq!(sqlite3(&target, "PRAGMA integrity_check;").trim(), "ok");
     cleanup(&db);
 }
