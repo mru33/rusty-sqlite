@@ -169,6 +169,16 @@ fn in_and_exists_subqueries_match_the_oracle() {
             "SELECT (1, 2) IN (SELECT a, b FROM u)",
             "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY a",
             "SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY a",
+            // EXISTS ignores the subquery's column count and only needs a row.
+            "SELECT EXISTS (SELECT 1, 2)",
+            "SELECT EXISTS (SELECT 1 FROM u WHERE 0)",
+            "SELECT EXISTS (SELECT * FROM t, u)",
+            "SELECT EXISTS (SELECT 1 FROM u ORDER BY t.a)",
+            "SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u ORDER BY t.a) ORDER BY a",
+            "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u GROUP BY t.a) ORDER BY a",
+            // Row-value IN over a compound subquery.
+            "SELECT (1, 'x') IN (SELECT a, b FROM u UNION ALL SELECT 1, 'x')",
+            "SELECT (1, 'x') IN (SELECT a, b FROM u UNION SELECT 1, 'x')",
         ],
     );
 }
@@ -190,6 +200,17 @@ fn dml_subqueries_match_the_oracle() {
             "CREATE TABLE d(a, b); INSERT INTO d VALUES (1, 'x');\
              INSERT INTO d VALUES (1, 'x') ON CONFLICT DO UPDATE \
                  SET b = (SELECT b FROM u WHERE u.a = excluded.a);\
+             SELECT * FROM d",
+            // Row-value comparisons in DML predicates.
+            "CREATE TABLE d(a, b); INSERT INTO d VALUES (1, 'x'), (3, 'r');\
+             UPDATE d SET b = 'hit' WHERE (a, b) = (SELECT a, b FROM u);\
+             SELECT * FROM d",
+            "CREATE TABLE d(a, b); INSERT INTO d VALUES (1, 'x'), (3, 'r');\
+             DELETE FROM d WHERE (a, b) = (SELECT a, b FROM u);\
+             SELECT * FROM d",
+            // A correlated row-value subquery sees the row being changed.
+            "CREATE TABLE d(a, b); INSERT INTO d VALUES (1, 'x'), (3, 'r');\
+             UPDATE d SET b = (SELECT b FROM u WHERE (a, b) = (d.a, d.b));\
              SELECT * FROM d",
         ],
     );
