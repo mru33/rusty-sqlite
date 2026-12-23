@@ -810,7 +810,10 @@ fn print_list(result: &executor::QueryResult, show_headers: bool, settings: &Set
                 Value::Integer(_) | Value::Real(_) => {
                     out.extend_from_slice(value.to_cli_string().as_bytes());
                 }
-                Value::Text(text) => out.extend_from_slice(&escape_control(text.as_bytes())),
+                Value::Text(text) => {
+                    let bytes = text.as_bytes();
+                    out.extend_from_slice(&escape_control(&bytes[..c_string_len(bytes)]));
+                }
                 Value::Blob(bytes) => out.extend_from_slice(&escape_control(bytes)),
             }
         }
@@ -867,7 +870,10 @@ fn print_delimited(result: &executor::QueryResult, show_headers: bool, settings:
                 Value::Integer(_) | Value::Real(_) => {
                     csv_field(&mut out, value.to_cli_string().as_bytes(), false, separator);
                 }
-                Value::Text(text) => csv_field(&mut out, text.as_bytes(), true, separator),
+                Value::Text(text) => {
+                    let bytes = text.as_bytes();
+                    csv_field(&mut out, &bytes[..c_string_len(bytes)], true, separator);
+                }
                 Value::Blob(bytes) => csv_field(&mut out, bytes, false, separator),
             }
         }
@@ -927,6 +933,7 @@ fn print_quote(result: &executor::QueryResult, show_headers: bool, settings: &Se
 /// with doubled backslashes and `\u00XX` escapes; otherwise only single
 /// quotes are doubled.
 fn quote_text(text: &str) -> String {
+    let text = &text[..text.find('\0').unwrap_or(text.len())];
     if text.chars().any(|c| u32::from(c) <= 0x1f) {
         let mut out = String::from("unistr('");
         for c in text.chars() {

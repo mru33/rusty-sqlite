@@ -578,10 +578,10 @@ fn encoding(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             return Ok(empty());
         };
         if pager.db_size_pages() <= 1 && schema::load(pager)?.is_empty() {
-            // The pager writes the header immediately, while SQLite stages
-            // the encoding until the database is first written: reopening an
-            // otherwise empty file therefore still reports UTF-8 there.
-            pager.set_text_encoding(encoding)?;
+            // SQLite stages the encoding until the database is first
+            // written: reopening an otherwise empty file still reports
+            // UTF-8, while this connection already sees the new one.
+            pager.stage_text_encoding(encoding)?;
         }
         return Ok(empty());
     }

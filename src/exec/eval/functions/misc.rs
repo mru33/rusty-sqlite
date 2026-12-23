@@ -122,7 +122,11 @@ fn quote_value(value: &Value) -> String {
 fn hex_value(value: &Value) -> String {
     let bytes: Vec<u8> = match value {
         Value::Null => return String::new(),
-        Value::Text(text) => text.as_bytes().to_vec(),
+        // Text is hexed as stored, in the database encoding.
+        Value::Text(text) => crate::storage::record::encode_text(
+            text,
+            crate::storage::record::current_text_encoding(),
+        ),
         Value::Blob(blob) => blob.clone(),
         other => other.to_cli_string().into_bytes(),
     };

@@ -66,11 +66,28 @@ checked-in tests, not a fresh test run.
 | In-memory database (`Pager::open_memory`) | done in the library: read/write SQL, transactions and savepoints with no file behind the pager; `VACUUM` refused; the CLI still rejects `:memory:` | tests/memory_db.rs |
 | Fixture-backed databases | done while `fixtures/` is present: differential reads and writes against the oracle, plus an oracle `integrity_check` after read-only tests; each test skips when its fixture is missing | tests/fixture_db.rs, tests/reference_db.rs |
 
+## Text encoding
+
+Databases encoded as UTF-8 or UTF-16le/be are read and written. Text is
+transcoded at the record boundary, and BINARY compares the stored encoding's
+bytes, so `ORDER BY`, `GROUP BY`, `DISTINCT`, comparisons, min/max, windows
+and compound selects match SQLite in a UTF-16 database. `hex(text)` and
+`CAST(text AS BLOB)` likewise return the database-encoding bytes. Embedded
+NULs and malformed UTF-16 follow SQLite, and the CLI stops text output at the
+first NUL like the `sqlite3` shell. `PRAGMA encoding` on an empty database is
+staged: it applies to the current connection but only reaches the file when
+the database is first written, so reopening an otherwise empty file still
+reports UTF-8.
+
 ## Known gaps
 
 - `INTEGER PRIMARY KEY` columns are stored as NULL in records; the value
   lives in the rowid. Reads resolve the alias, writes require an integer.
-- Only UTF-8 databases are supported; other encodings are not decoded.
+- Text that is not valid UTF-8 in a UTF-8 database cannot be represented
+  losslessly: `Value::Text` is a Rust `String`, so reading such a value fails
+  with `Unsupported("non-UTF-8 text")` instead of silently replacing bytes.
+  The file is left untouched (VACUUM copies record bytes directly), and the
+  valid values around it stay readable.
 - File locking is a whole-file lock, not SQLite's byte-range locking
   protocol. rusty-sqlite processes coordinate with each other (shared
   readers, one WAL writer, checkpoint exclusion), but mixing them with a

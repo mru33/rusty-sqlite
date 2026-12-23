@@ -635,3 +635,140 @@ fn encoding_cannot_change_after_objects_exist() {
     let pager = Pager::open(&db).unwrap();
     assert_eq!(pager.header().text_encoding, TextEncoding::Utf8);
 }
+
+/// In a UTF-16 database BINARY compares the stored UTF-16 bytes, which is not
+/// code-point order. Sorting, grouping, DISTINCT, comparisons, min/max,
+/// windows and compound operators must all agree with the oracle.
+#[test]
+fn utf16_binary_collation_matches_oracle() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // U+10000 and U+E000 order one way as UTF-8 and the other way as UTF-16.
+    let values = "(char(65536)), (char(57344)), (char(65533)), (char(128512)), ('a'), ('z'), \
+                  ('a'||char(0)||'b'), ('a'||char(0)||'a'), ('é'), ('漢')";
+    for (pragma, name, _encoding) in ENCODINGS {
+        let db = temp_db(&format!("collation-{name}"));
+        let _ = fs::remove_file(&db);
+        sqlite3(
+            &db,
+            &format!(
+                "PRAGMA encoding='{pragma}';
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT);
+                 INSERT INTO t(s) VALUES {values};
+                 CREATE INDEX ts ON t(s);"
+            ),
+        );
+
+        check_queries(
+            &db,
+            &[
+                "SELECT hex(s) FROM t ORDER BY s, id",
+                "SELECT hex(s) FROM t ORDER BY s DESC, id",
+                "SELECT hex(s), count(*) FROM t GROUP BY s ORDER BY hex(s)",
+                "SELECT DISTINCT hex(s) FROM t ORDER BY 1",
+                "SELECT hex(s) FROM t WHERE s > char(57344) ORDER BY s, id",
+                "SELECT hex(s) FROM t WHERE s = char(65536)",
+                "SELECT hex(s) FROM t WHERE s IS char(57344)",
+                "SELECT hex(s) FROM t WHERE s IN (char(65536), char(57344)) ORDER BY s",
+                "SELECT hex(min(s)), hex(max(s)) FROM t",
+                "SELECT hex(s), row_number() OVER (ORDER BY s), rank() OVER (PARTITION BY 1 ORDER BY s) FROM t ORDER BY s, id",
+                "SELECT hex(s), group_concat(hex(s)) OVER (ORDER BY s ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY s, id",
+                "SELECT hex(s) FROM t UNION SELECT hex(s) FROM t ORDER BY 1",
+                "SELECT hex(s) FROM t UNION ALL SELECT hex(s) FROM t ORDER BY 1",
+                "SELECT hex(s) FROM t INTERSECT SELECT hex(s) FROM t WHERE s > char(100) ORDER BY 1",
+                "SELECT hex(s) FROM t EXCEPT SELECT hex(s) FROM t WHERE s < char(200000) ORDER BY 1",
+                "SELECT hex(s) FROM t WHERE s >= char(57344) AND s <= char(128512) ORDER BY s, id",
+                "SELECT hex(s) FROM t ORDER BY s LIMIT 3",
+            ],
+        );
+        cleanup(&db);
+    }
+}
+
+/// `hex(text)` and `CAST(text AS BLOB)` produce the database-encoding bytes,
+/// while blobs and numbers keep SQLite's own rules.
+#[test]
+fn utf16_hex_and_cast_to_blob_use_database_encoding() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    for (pragma, name, _encoding) in ENCODINGS {
+        let db = temp_db(&format!("hex-cast-{name}"));
+        let _ = fs::remove_file(&db);
+        sqlite3(
+            &db,
+            &format!(
+                "PRAGMA encoding='{pragma}';
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+                 INSERT INTO t(x) VALUES ('A'), ('é漢😀'), (123), (1.5), (x'410042'), (NULL), ('');
+                 CREATE TABLE b(id INTEGER PRIMARY KEY, x BLOB);
+                 INSERT INTO b(x) VALUES (x'410042'), (x'00FF'), (x'');"
+            ),
+        );
+
+        check_queries(
+            &db,
+            &[
+                "SELECT id, typeof(x), hex(x), hex(CAST(x AS BLOB)), length(CAST(x AS BLOB)) FROM t ORDER BY id",
+                "SELECT id, typeof(x), hex(CAST(x AS TEXT)), hex(x), length(CAST(x AS TEXT)) FROM b ORDER BY id",
+                "SELECT hex(x), hex(CAST(x AS BLOB)) FROM t WHERE typeof(x) = 'text' ORDER BY id",
+                "SELECT hex(CAST('AB' AS BLOB)), hex(CAST(char(0) AS BLOB)), hex(CAST(12 AS BLOB)), hex(CAST(1.25 AS BLOB))",
+            ],
+        );
+        cleanup(&db);
+    }
+}
+
+/// `PRAGMA encoding` on an empty database is staged: this connection sees the
+/// new value, but the file only records it once the database is written.
+#[test]
+fn pragma_encoding_is_staged_until_first_write() {
+    let db = temp_db("staged-encoding");
+    let _ = fs::remove_file(&db);
+
+    {
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute(&mut pager, "PRAGMA encoding='UTF-16le'").unwrap();
+        let reported = executor::execute(&mut pager, "PRAGMA encoding").unwrap();
+        assert_eq!(
+            reported.rows,
+            vec![vec![Value::Text("UTF-16le".to_owned())]]
+        );
+    }
+
+    // Nothing was written, so a fresh connection still sees UTF-8.
+    {
+        let mut pager = Pager::open(&db).unwrap();
+        assert_eq!(pager.header().text_encoding, TextEncoding::Utf8);
+        let reported = executor::execute(&mut pager, "PRAGMA encoding").unwrap();
+        assert_eq!(reported.rows, vec![vec![Value::Text("UTF-8".to_owned())]]);
+    }
+
+    // Setting it and then writing the database records it for good.
+    {
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "PRAGMA encoding='UTF-16be';
+             CREATE TABLE t(x);
+             INSERT INTO t VALUES ('é');",
+        )
+        .unwrap();
+    }
+    {
+        let mut pager = Pager::open(&db).unwrap();
+        assert_eq!(pager.header().text_encoding, TextEncoding::Utf16Be);
+        let reported = executor::execute(&mut pager, "PRAGMA encoding").unwrap();
+        assert_eq!(
+            reported.rows,
+            vec![vec![Value::Text("UTF-16be".to_owned())]]
+        );
+        let rows = executor::execute(&mut pager, "SELECT x FROM t").unwrap();
+        assert_eq!(rows.rows, vec![vec![Value::Text("é".to_owned())]]);
+    }
+
+    cleanup(&db);
+}

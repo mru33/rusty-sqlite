@@ -305,6 +305,7 @@ pub(in crate::exec) fn execute_select_scalar(
                 Ok((
                     eval_eval_row(&expr, eval_row, &source, outer, pager)?,
                     *collation,
+                    pager.header().text_encoding,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -367,7 +368,7 @@ pub(in crate::exec) fn execute_select_scalar(
             .iter()
             .map(|meta| meta.collation.unwrap_or_default())
             .collect();
-        rows = dedupe(rows, &collations);
+        rows = dedupe(rows, &collations, pager.header().text_encoding);
     }
     sort_rows_by_keys(&mut rows, &order_terms);
 
@@ -644,7 +645,13 @@ pub(in crate::exec) fn vector_aggregate(
     };
 
     let mut input = vector_input(info, layout, select.filter.as_ref(), bounds)?;
-    let mut aggregate = HashAggregate::new(group_by, aggregates, layout.clone(), group_collations);
+    let mut aggregate = HashAggregate::new(
+        group_by,
+        aggregates,
+        layout.clone(),
+        group_collations,
+        pager.header().text_encoding,
+    );
     while let Some(batch) = input.scan.next_batch(pager)? {
         let batch = match &input.filter {
             Some(filter) => filter.apply(&batch, &input.layout)?,

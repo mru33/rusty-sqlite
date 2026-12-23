@@ -493,6 +493,16 @@ impl Pager {
         self.write_header_u32(56, code)
     }
 
+    /// Stages `PRAGMA encoding` on an empty database: the header reports
+    /// the new encoding for this connection, but it only reaches the file
+    /// when the database is first written, as in SQLite.
+    pub fn stage_text_encoding(&mut self, encoding: TextEncoding) -> Result<()> {
+        self.ensure_writable()?;
+        self.header.text_encoding = encoding;
+        self.pending_text_encoding = Some(encoding);
+        Ok(())
+    }
+
     /// Sets the suggested page cache size stored in the header.
     pub fn set_default_cache_size(&mut self, value: u32) -> Result<()> {
         self.ensure_writable()?;

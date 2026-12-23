@@ -12,7 +12,7 @@ pub(in crate::exec) fn compare_order_keys(
     terms: &[OrderTermKey],
 ) -> Ordering {
     for (index, (_, descending, nulls)) in terms.iter().enumerate() {
-        let (left_value, collation) = &left[index];
+        let (left_value, collation, encoding) = &left[index];
         let right_value = &right[index].0;
         if let Some(nulls) = nulls {
             let left_null = left_value.is_null();
@@ -30,7 +30,7 @@ pub(in crate::exec) fn compare_order_keys(
                 };
             }
         }
-        let ordering = left_value.sort_cmp_with(right_value, *collation);
+        let ordering = left_value.sort_cmp_with_encoding(right_value, *collation, *encoding);
         let ordering = if *descending {
             ordering.reverse()
         } else {
@@ -196,11 +196,15 @@ pub(in crate::exec) fn resolve_order_expr(expr: &Expr, select: &Select) -> Resul
 
 /// Removes duplicate result rows, comparing each column with its collation
 /// and keeping the first row of every equal run.
-pub(in crate::exec) fn dedupe(rows: Vec<KeyedRow>, collations: &[Collation]) -> Vec<KeyedRow> {
+pub(in crate::exec) fn dedupe(
+    rows: Vec<KeyedRow>,
+    collations: &[Collation],
+    encoding: TextEncoding,
+) -> Vec<KeyedRow> {
     let mut out: Vec<KeyedRow> = Vec::new();
     'row: for entry in rows {
         for existing in &out {
-            if values_equal_with(&existing.1, &entry.1, collations) {
+            if values_equal_with(&existing.1, &entry.1, collations, encoding) {
                 continue 'row;
             }
         }

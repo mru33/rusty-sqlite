@@ -36,6 +36,7 @@ pub(in crate::exec) fn execute_compound_output(
         .iter()
         .map(|meta| meta.collation.unwrap_or_default())
         .collect();
+    let encoding = pager.header().text_encoding;
     for (op, part) in compound.ops.iter().zip(&compound.parts[1..]) {
         let next = execute_select_scalar(pager, part, outer)?.result;
         if next.columns.len() != result.columns.len() {
@@ -47,34 +48,34 @@ pub(in crate::exec) fn execute_compound_output(
         result.rows = match op {
             CompoundOp::UnionAll => result.rows.into_iter().chain(next.rows).collect(),
             CompoundOp::Union => {
-                let mut rows = union_values(result.rows, next.rows, &collations);
-                sort_values(&mut rows, &collations);
+                let mut rows = union_values(result.rows, next.rows, &collations, encoding);
+                sort_values(&mut rows, &collations, encoding);
                 rows
             }
             CompoundOp::Intersect => {
-                let right = dedupe_values(next.rows, &collations);
-                let mut rows: Vec<Vec<Value>> = dedupe_values(result.rows, &collations)
+                let right = dedupe_values(next.rows, &collations, encoding);
+                let mut rows: Vec<Vec<Value>> = dedupe_values(result.rows, &collations, encoding)
                     .into_iter()
                     .filter(|row| {
                         right
                             .iter()
-                            .any(|other| values_equal_with(other, row, &collations))
+                            .any(|other| values_equal_with(other, row, &collations, encoding))
                     })
                     .collect();
-                sort_values(&mut rows, &collations);
+                sort_values(&mut rows, &collations, encoding);
                 rows
             }
             CompoundOp::Except => {
-                let right = dedupe_values(next.rows, &collations);
-                let mut rows: Vec<Vec<Value>> = dedupe_values(result.rows, &collations)
+                let right = dedupe_values(next.rows, &collations, encoding);
+                let mut rows: Vec<Vec<Value>> = dedupe_values(result.rows, &collations, encoding)
                     .into_iter()
                     .filter(|row| {
                         !right
                             .iter()
-                            .any(|other| values_equal_with(other, row, &collations))
+                            .any(|other| values_equal_with(other, row, &collations, encoding))
                     })
                     .collect();
-                sort_values(&mut rows, &collations);
+                sort_values(&mut rows, &collations, encoding);
                 rows
             }
         };
@@ -108,7 +109,8 @@ pub(in crate::exec) fn execute_compound_output(
                     }
                 }
                 let collation = collations.get(*index).copied().unwrap_or_default();
-                let ordering = left[*index].sort_cmp_with(&right[*index], collation);
+                let ordering =
+                    left[*index].sort_cmp_with_encoding(&right[*index], collation, encoding);
                 let ordering = if *descending {
                     ordering.reverse()
                 } else {
@@ -133,8 +135,12 @@ pub(in crate::exec) fn execute_compound_output(
 }
 
 /// Sorts compound result rows by every column's collation.
-pub(in crate::exec) fn sort_values(rows: &mut [Vec<Value>], collations: &[Collation]) {
-    rows.sort_by(|left, right| compare_values_with(left, right, collations));
+pub(in crate::exec) fn sort_values(
+    rows: &mut [Vec<Value>],
+    collations: &[Collation],
+    encoding: TextEncoding,
+) {
+    rows.sort_by(|left, right| compare_values_with(left, right, collations, encoding));
 }
 
 /// SQLite's UNION: each side keeps its first row per group of equal rows,
@@ -144,12 +150,13 @@ pub(in crate::exec) fn union_values(
     left: Vec<Vec<Value>>,
     right: Vec<Vec<Value>>,
     collations: &[Collation],
+    encoding: TextEncoding,
 ) -> Vec<Vec<Value>> {
-    let mut rows = dedupe_values(left, collations);
-    for row in dedupe_values(right, collations) {
+    let mut rows = dedupe_values(left, collations, encoding);
+    for row in dedupe_values(right, collations, encoding) {
         match rows
             .iter_mut()
-            .find(|existing| rows_equal(existing, &row, collations))
+            .find(|existing| rows_equal(existing, &row, collations, encoding))
         {
             Some(existing) => *existing = row,
             None => rows.push(row),
@@ -205,18 +212,20 @@ pub(in crate::exec) fn rows_equal(
     left: &[Value],
     right: &[Value],
     collations: &[Collation],
+    encoding: TextEncoding,
 ) -> bool {
-    values_equal_with(left, right, collations)
+    values_equal_with(left, right, collations, encoding)
 }
 
 pub(in crate::exec) fn dedupe_values(
     rows: Vec<Vec<Value>>,
     collations: &[Collation],
+    encoding: TextEncoding,
 ) -> Vec<Vec<Value>> {
     let mut out: Vec<Vec<Value>> = Vec::new();
     'row: for row in rows {
         for existing in &out {
-            if rows_equal(existing, &row, collations) {
+            if rows_equal(existing, &row, collations, encoding) {
                 continue 'row;
             }
         }

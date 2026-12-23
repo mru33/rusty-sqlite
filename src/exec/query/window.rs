@@ -400,6 +400,7 @@ pub(in crate::exec) fn peer_groups(
     order_keys: &[Vec<Value>],
     collations: &[Collation],
     no_order: bool,
+    encoding: TextEncoding,
 ) -> (Vec<(usize, usize)>, Vec<usize>) {
     let n = sorted.len();
     if no_order {
@@ -414,6 +415,7 @@ pub(in crate::exec) fn peer_groups(
                 &order_keys[sorted[position - 1]],
                 &order_keys[sorted[position]],
                 collations,
+                encoding,
             );
         if boundary {
             groups.push((start, position));
@@ -431,6 +433,7 @@ pub(in crate::exec) fn keys_equal_with(
     left: &[Value],
     right: &[Value],
     collations: &[Collation],
+    encoding: TextEncoding,
 ) -> bool {
     left.len() == right.len()
         && left
@@ -438,8 +441,11 @@ pub(in crate::exec) fn keys_equal_with(
             .zip(right)
             .enumerate()
             .all(|(index, (left, right))| {
-                left.sort_cmp_with(right, collations.get(index).copied().unwrap_or_default())
-                    == Ordering::Equal
+                left.sort_cmp_with_encoding(
+                    right,
+                    collations.get(index).copied().unwrap_or_default(),
+                    encoding,
+                ) == Ordering::Equal
             })
 }
 
@@ -448,6 +454,7 @@ pub(in crate::exec) fn compare_window_keys(
     right: &[Value],
     collations: &[Collation],
     terms: &[OrderTerm],
+    encoding: TextEncoding,
 ) -> Ordering {
     for (index, term) in terms.iter().enumerate() {
         let collation = collations.get(index).copied().unwrap_or_default();
@@ -467,7 +474,7 @@ pub(in crate::exec) fn compare_window_keys(
                 };
             }
         }
-        let ordering = left[index].sort_cmp_with(&right[index], collation);
+        let ordering = left[index].sort_cmp_with_encoding(&right[index], collation, encoding);
         let ordering = if term.descending {
             ordering.reverse()
         } else {
@@ -574,10 +581,14 @@ pub(in crate::exec) fn compute_window(
     let mut partitions: Vec<Vec<usize>> = Vec::new();
     let mut partition_reprs: Vec<Vec<Value>> = Vec::new();
     for (index, key) in partition_keys.iter().enumerate() {
-        if let Some(position) = partition_reprs
-            .iter()
-            .position(|repr| keys_equal_with(repr, key, &partition_collations))
-        {
+        if let Some(position) = partition_reprs.iter().position(|repr| {
+            keys_equal_with(
+                repr,
+                key,
+                &partition_collations,
+                pager.header().text_encoding,
+            )
+        }) {
             partitions[position].push(index);
         } else {
             partition_reprs.push(key.clone());

@@ -322,6 +322,31 @@ fn cli_mode_list_escapes_controls_and_keeps_blob_bytes() {
 }
 
 #[test]
+fn cli_text_output_stops_at_nul() {
+    let dir = temp_dir("nul-ref");
+    let db = dir.join("nul.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(a,b);\n\
+         INSERT INTO t VALUES ('a'||char(0)||'b', x'610062');\n",
+    );
+    assert!(success, "stderr: {stderr}");
+
+    for mode in ["list", "tabs", "csv", "quote", "line", "box"] {
+        let input = format!(".mode {mode}\nSELECT a, b FROM t;\n");
+        let (ours_ok, ours, ours_err) = run_cli_bytes(&db, &input);
+        let (ref_ok, reference, ref_err) = run_ref_bytes(&db, &input);
+        assert!(ours_ok, "mode {mode} stderr: {ours_err}");
+        assert!(ref_ok, "mode {mode} stderr: {ref_err}");
+        assert_eq!(ours, reference, "mode {mode}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_mode_quote_uses_unistr_for_controls() {
     let dir = temp_dir("quote-ref");
     let db = dir.join("quote.db");

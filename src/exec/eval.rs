@@ -11,7 +11,10 @@ use crate::{
         BinaryOp, Expr, JoinConstraint, JoinKind, Literal, Query, Select, SelectItem, TableRef,
         TableSource, UnaryOp,
     },
-    storage::record::{Affinity, Collation, Value},
+    storage::{
+        pager::TextEncoding,
+        record::{Affinity, Collation, Value, current_text_encoding},
+    },
 };
 
 pub mod functions;
@@ -141,22 +144,43 @@ pub struct RowContext<'a> {
     pub tables: &'a [TableRow<'a>],
     /// The enclosing query's scope, for correlated subqueries.
     pub outer: Option<&'a RowContext<'a>>,
+    /// Text encoding of the database, which decides how text compares.
+    pub encoding: TextEncoding,
 }
 
 impl<'a> RowContext<'a> {
-    /// A scope with no enclosing query.
+    /// A scope with no enclosing query, using the current statement's
+    /// database encoding.
     #[must_use]
     pub fn new(tables: &'a [TableRow<'a>]) -> Self {
         Self {
             tables,
             outer: None,
+            encoding: current_text_encoding(),
+        }
+    }
+
+    /// A scope with no enclosing query in a database with `encoding`.
+    #[must_use]
+    pub fn with_encoding(tables: &'a [TableRow<'a>], encoding: TextEncoding) -> Self {
+        Self {
+            tables,
+            outer: None,
+            encoding,
         }
     }
 
     /// A scope inside `outer`: a subquery sees its own tables first.
+    ///
+    /// The encoding is inherited from the enclosing scope.
     #[must_use]
     pub fn nested(tables: &'a [TableRow<'a>], outer: Option<&'a RowContext<'a>>) -> Self {
-        Self { tables, outer }
+        let encoding = outer.map_or_else(current_text_encoding, |outer| outer.encoding);
+        Self {
+            tables,
+            outer,
+            encoding,
+        }
     }
 }
 
@@ -292,7 +316,11 @@ pub fn eval_with(
             }
             eval_with(expr, context, hooks)?
         }
-        Expr::Cast { expr, type_name } => cast_value(&eval_with(expr, context, hooks)?, type_name),
+        Expr::Cast { expr, type_name } => cast_value(
+            &eval_with(expr, context, hooks)?,
+            type_name,
+            context.encoding,
+        ),
         Expr::Raise { action, message } => {
             let message = match message {
                 Some(message) => eval_with(message, context, hooks)?.to_cli_string(),
@@ -375,7 +403,9 @@ fn eval_is(
         eval_row_operand(left, context, hooks)?,
         eval_row_operand(right, context, hooks)?,
     ) {
-        (RowOperand::Row(left), RowOperand::Row(right)) => compare_row_values(op, &left, &right),
+        (RowOperand::Row(left), RowOperand::Row(right)) => {
+            compare_row_values(op, &left, &right, context.encoding)
+        }
         (RowOperand::Row(_), _) | (_, RowOperand::Row(_)) => Err(row_value_misused()),
         (RowOperand::Scalar(left_operand), RowOperand::Scalar(right_operand)) => {
             let (left_affinity, right_affinity) =
@@ -388,7 +418,10 @@ fn eval_is(
             let equal = match (&left_value, &right_value) {
                 (Value::Null, Value::Null) => true,
                 (Value::Null, _) | (_, Value::Null) => false,
-                _ => left_value.compare_with(&right_value, collation) == Some(Ordering::Equal),
+                _ => {
+                    left_value.compare_with_encoding(&right_value, collation, context.encoding)
+                        == Some(Ordering::Equal)
+                }
             };
             let equal = if op == BinaryOp::Is { equal } else { !equal };
             Ok(Value::Integer(i64::from(equal)))
@@ -453,7 +486,9 @@ fn eval_comparison(
         eval_row_operand(left, context, hooks)?,
         eval_row_operand(right, context, hooks)?,
     ) {
-        (RowOperand::Row(left), RowOperand::Row(right)) => compare_row_values(op, &left, &right),
+        (RowOperand::Row(left), RowOperand::Row(right)) => {
+            compare_row_values(op, &left, &right, context.encoding)
+        }
         (RowOperand::Row(_), _) | (_, RowOperand::Row(_)) => Err(row_value_misused()),
         (RowOperand::Scalar(left_operand), RowOperand::Scalar(right_operand)) => {
             let (left_affinity, right_affinity) =
@@ -461,7 +496,13 @@ fn eval_comparison(
             let left_value = apply_optional_affinity(left_operand.value, left_affinity);
             let right_value = apply_optional_affinity(right_operand.value, right_affinity);
             let collation = comparison_collation(left, right, context);
-            Ok(apply_binary(op, &left_value, &right_value, collation))
+            Ok(apply_binary(
+                op,
+                &left_value,
+                &right_value,
+                collation,
+                context.encoding,
+            ))
         }
     }
 }
@@ -481,6 +522,7 @@ fn eval_plain_binary(
         &left_value,
         &right_value,
         Collation::default(),
+        context.encoding,
     ))
 }
 
@@ -513,6 +555,7 @@ fn eval_complex(
                 &apply_optional_affinity(value.value.clone(), value_affinity),
                 &apply_optional_affinity(low_operand.value, low_affinity),
                 comparison_collation(expr, low, context),
+                context.encoding,
             );
             let (value_affinity, high_affinity) =
                 affinity_pair(value.affinity, high_operand.affinity);
@@ -521,6 +564,7 @@ fn eval_complex(
                 &apply_optional_affinity(value.value, value_affinity),
                 &apply_optional_affinity(high_operand.value, high_affinity),
                 comparison_collation(expr, high, context),
+                context.encoding,
             );
             let result = and3(&at_least_low, &at_most_high);
             if *not { logical_not(&result) } else { result }
@@ -550,7 +594,7 @@ fn eval_complex(
                     );
                 }
                 let columns = vec![SubqueryColumn::default(); items.len()];
-                let result = in_subquery_result(&lhs_operands, &columns, rows);
+                let result = in_subquery_result(&lhs_operands, &columns, rows, context.encoding);
                 return Ok(if *not { logical_not(&result) } else { result });
             }
             let lhs_operand = eval_operand(expr, context, hooks)?;
@@ -578,7 +622,9 @@ fn eval_complex(
                     saw_null = true;
                     continue;
                 }
-                if lhs.compare_with(&item_value, collation) == Some(Ordering::Equal) {
+                if lhs.compare_with_encoding(&item_value, collation, context.encoding)
+                    == Some(Ordering::Equal)
+                {
                     found = true;
                     break;
                 }
@@ -651,7 +697,7 @@ fn eval_complex(
                     lhs_exprs.len()
                 )));
             }
-            let result = in_subquery_result(&lhs_operands, &columns, rows);
+            let result = in_subquery_result(&lhs_operands, &columns, rows, context.encoding);
             if *not { logical_not(&result) } else { result }
         }
         Expr::InTable {
@@ -677,7 +723,7 @@ fn eval_complex(
                     lhs_exprs.len()
                 )));
             }
-            let result = in_subquery_result(&lhs_operands, &columns, rows);
+            let result = in_subquery_result(&lhs_operands, &columns, rows, context.encoding);
             if *not { logical_not(&result) } else { result }
         }
         Expr::Case {
@@ -691,7 +737,11 @@ fn eval_complex(
                     let when_value = eval_with(when, context, hooks)?;
                     if !base_value.is_null()
                         && !when_value.is_null()
-                        && base_value.compare(&when_value) == Some(Ordering::Equal)
+                        && base_value.compare_with_encoding(
+                            &when_value,
+                            Collation::Binary,
+                            context.encoding,
+                        ) == Some(Ordering::Equal)
                     {
                         return eval_with(then, context, hooks);
                     }
@@ -838,7 +888,12 @@ fn eval_row_operand(
 }
 
 /// Compares two row values with SQLite's lexicographic semantics.
-fn compare_row_values(op: BinaryOp, left: &[Operand], right: &[Operand]) -> Result<Value> {
+fn compare_row_values(
+    op: BinaryOp,
+    left: &[Operand],
+    right: &[Operand],
+    encoding: TextEncoding,
+) -> Result<Value> {
     if left.len() < 2 || left.len() != right.len() {
         return Err(row_value_misused());
     }
@@ -848,7 +903,10 @@ fn compare_row_values(op: BinaryOp, left: &[Operand], right: &[Operand]) -> Resu
             match (&left_value, &right_value) {
                 (Value::Null, Value::Null) => true,
                 (Value::Null, _) | (_, Value::Null) => false,
-                _ => left_value.compare_with(&right_value, collation) == Some(Ordering::Equal),
+                _ => {
+                    left_value.compare_with_encoding(&right_value, collation, encoding)
+                        == Some(Ordering::Equal)
+                }
             }
         });
         let equal = if op == BinaryOp::Is { equal } else { !equal };
@@ -858,7 +916,7 @@ fn compare_row_values(op: BinaryOp, left: &[Operand], right: &[Operand]) -> Resu
     let mut saw_null = false;
     for (left, right) in left.iter().zip(right) {
         let (left_value, right_value, collation) = row_component(left, right);
-        let ordering = left_value.compare_with(&right_value, collation);
+        let ordering = left_value.compare_with_encoding(&right_value, collation, encoding);
         match op {
             BinaryOp::Eq | BinaryOp::NotEq => match ordering {
                 Some(Ordering::Equal) => {}
@@ -915,6 +973,7 @@ fn in_subquery_result(
     lhs_operands: &[Operand],
     rhs_columns: &[SubqueryColumn],
     rows: Vec<Vec<Value>>,
+    encoding: TextEncoding,
 ) -> Value {
     let mut saw_null = false;
     for row in rows {
@@ -927,7 +986,7 @@ fn in_subquery_result(
             let lhs_value = apply_optional_affinity(lhs.value.clone(), lhs_affinity);
             let rhs = apply_optional_affinity(rhs, rhs_affinity);
             let collation = lhs.collation.or(rhs_meta.collation).unwrap_or_default();
-            match lhs_value.compare_with(&rhs, collation) {
+            match lhs_value.compare_with_encoding(&rhs, collation, encoding) {
                 Some(Ordering::Equal) => {}
                 Some(_) => {
                     row_true = false;
@@ -1097,7 +1156,13 @@ pub(crate) fn is_rowid_name(name: &str) -> bool {
         .any(|alias| name.eq_ignore_ascii_case(alias))
 }
 
-fn apply_binary(op: BinaryOp, left: &Value, right: &Value, collation: Collation) -> Value {
+fn apply_binary(
+    op: BinaryOp,
+    left: &Value,
+    right: &Value,
+    collation: Collation,
+    encoding: TextEncoding,
+) -> Value {
     match op {
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
             arithmetic(op, left, right)
@@ -1106,22 +1171,22 @@ fn apply_binary(op: BinaryOp, left: &Value, right: &Value, collation: Collation)
             (Some(left), Some(right)) => Value::Text(left + &right),
             _ => Value::Null,
         },
-        BinaryOp::Eq => comparison(left, right, collation, |ordering| {
+        BinaryOp::Eq => comparison(left, right, collation, encoding, |ordering| {
             ordering == Ordering::Equal
         }),
-        BinaryOp::NotEq => comparison(left, right, collation, |ordering| {
+        BinaryOp::NotEq => comparison(left, right, collation, encoding, |ordering| {
             ordering != Ordering::Equal
         }),
-        BinaryOp::Lt => comparison(left, right, collation, |ordering| {
+        BinaryOp::Lt => comparison(left, right, collation, encoding, |ordering| {
             ordering == Ordering::Less
         }),
-        BinaryOp::LtEq => comparison(left, right, collation, |ordering| {
+        BinaryOp::LtEq => comparison(left, right, collation, encoding, |ordering| {
             ordering != Ordering::Greater
         }),
-        BinaryOp::Gt => comparison(left, right, collation, |ordering| {
+        BinaryOp::Gt => comparison(left, right, collation, encoding, |ordering| {
             ordering == Ordering::Greater
         }),
-        BinaryOp::GtEq => comparison(left, right, collation, |ordering| {
+        BinaryOp::GtEq => comparison(left, right, collation, encoding, |ordering| {
             ordering != Ordering::Less
         }),
         BinaryOp::Is
@@ -1175,9 +1240,10 @@ fn comparison(
     left: &Value,
     right: &Value,
     collation: Collation,
+    encoding: TextEncoding,
     test: impl FnOnce(Ordering) -> bool,
 ) -> Value {
-    left.compare_with(right, collation)
+    left.compare_with_encoding(right, collation, encoding)
         .map_or(Value::Null, |ordering| {
             Value::Integer(i64::from(test(ordering)))
         })
@@ -1836,16 +1902,22 @@ fn scalar_function(name: &str, args: &[Value]) -> Result<Value> {
 }
 
 /// SQLite's CAST expression semantics.
-fn cast_value(value: &Value, type_name: &str) -> Value {
+fn cast_value(value: &Value, type_name: &str, encoding: TextEncoding) -> Value {
     match Affinity::of_type(Some(type_name)) {
         Affinity::Blob => match value {
             Value::Null => Value::Null,
             Value::Blob(bytes) => Value::Blob(bytes.clone()),
-            other => Value::Blob(other.to_cli_string().into_bytes()),
+            other => Value::Blob(crate::storage::record::encode_text(
+                &other.to_cli_string(),
+                encoding,
+            )),
         },
         Affinity::Text => match value {
             Value::Null => Value::Null,
-            Value::Blob(bytes) => Value::Text(String::from_utf8_lossy(bytes).into_owned()),
+            Value::Blob(bytes) => Value::Text(
+                crate::storage::record::decode_text(bytes, encoding)
+                    .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned()),
+            ),
             other => Value::Text(other.to_cli_string()),
         },
         Affinity::Integer => match value {

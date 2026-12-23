@@ -321,6 +321,7 @@ pub(in crate::exec) fn group_indices(
     if group_by.is_empty() {
         return Ok(vec![(0..source.rows.len()).collect()]);
     }
+    let encoding = pager.header().text_encoding;
     let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
     for (index, row) in source.rows.iter().enumerate() {
@@ -337,7 +338,7 @@ pub(in crate::exec) fn group_indices(
         let existing = candidates
             .iter()
             .copied()
-            .find(|&group| values_equal_with(&groups[group].0, &key, group_collations));
+            .find(|&group| values_equal_with(&groups[group].0, &key, group_collations, encoding));
         if let Some(group) = existing {
             groups[group].1.push(index);
         } else {
@@ -345,7 +346,9 @@ pub(in crate::exec) fn group_indices(
             groups.push((key, vec![index]));
         }
     }
-    groups.sort_by(|(left, _), (right, _)| compare_values_with(left, right, group_collations));
+    groups.sort_by(|(left, _), (right, _)| {
+        compare_values_with(left, right, group_collations, encoding)
+    });
     Ok(groups.into_iter().map(|(_, indices)| indices).collect())
 }
 
@@ -427,6 +430,7 @@ pub(in crate::exec) fn extremum_row(
         return Ok(None);
     }
     let want_max = name.eq_ignore_ascii_case("max");
+    let encoding = pager.header().text_encoding;
     let collation = scope_collation(arg, &source.tables, outer);
     let mut best: Option<(usize, Value)> = None;
     for (index, row) in rows.iter().enumerate() {
@@ -440,7 +444,7 @@ pub(in crate::exec) fn extremum_row(
         let replace = match &best {
             None => true,
             Some((_, current)) => {
-                let ordering = value.sort_cmp_with(current, collation);
+                let ordering = value.sort_cmp_with_encoding(current, collation, encoding);
                 if want_max {
                     ordering == Ordering::Greater
                 } else {
@@ -909,6 +913,7 @@ pub(in crate::exec) fn aggregate(
     }
 
     let collation = scope_collation(&args[0], &source.tables, outer);
+    let encoding = pager.header().text_encoding;
 
     if two_argument && args.len() == 2 {
         let mut accumulator = Accumulator::new(name, None)?;
@@ -934,10 +939,9 @@ pub(in crate::exec) fn aggregate(
     if distinct {
         let mut unique: Vec<Value> = Vec::with_capacity(values.len());
         for value in values {
-            if !unique
-                .iter()
-                .any(|seen| seen.sort_cmp_with(&value, collation) == Ordering::Equal)
-            {
+            if !unique.iter().any(|seen| {
+                seen.sort_cmp_with_encoding(&value, collation, encoding) == Ordering::Equal
+            }) {
                 unique.push(value);
             }
         }
@@ -975,6 +979,7 @@ fn filtered_and_ordered_rows<'a>(
     if order_by.is_empty() {
         return Ok(kept);
     }
+    let encoding = pager.header().text_encoding;
     let mut keyed: Vec<(Vec<(Value, Collation)>, &'a SourceRow)> = Vec::with_capacity(kept.len());
     for row in kept {
         let scope = row_scope(&source.tables, row);
@@ -1007,7 +1012,7 @@ fn filtered_and_ordered_rows<'a>(
                     };
                 }
             }
-            let ordering = left_value.sort_cmp_with(right_value, *collation);
+            let ordering = left_value.sort_cmp_with_encoding(right_value, *collation, encoding);
             let ordering = if term.descending {
                 ordering.reverse()
             } else {

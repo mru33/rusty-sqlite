@@ -129,6 +129,9 @@ pub struct Pager {
     journal_mode: Option<String>,
     /// Page size requested by `PRAGMA page_size`, applied by `VACUUM`.
     pending_page_size: Option<u32>,
+    /// Text encoding requested by `PRAGMA encoding` on an empty database.
+    /// SQLite only writes it when the database is first written.
+    pending_text_encoding: Option<TextEncoding>,
     /// Auto-vacuum mode requested by `PRAGMA auto_vacuum`, applied by `VACUUM`
     /// when the change needs a page-layout rebuild.
     pending_auto_vacuum: Option<u8>,
@@ -192,6 +195,8 @@ struct Savepoint {
     header: Header,
     /// Pending foreign key checks at savepoint time.
     pending_foreign_keys: Vec<PendingForeignKeyCheck>,
+    /// Pending text encoding at savepoint time.
+    pending_text_encoding: Option<TextEncoding>,
 }
 
 #[allow(clippy::items_after_test_module)]
@@ -817,6 +822,7 @@ impl Pager {
             db_size_pages: self.db_size_pages,
             header: self.header.clone(),
             pending_foreign_keys: self.pending_foreign_keys.clone(),
+            pending_text_encoding: self.pending_text_encoding,
         });
         self.savepoint_attached(name)?;
         self.savepoint_temp(name)?;
@@ -849,7 +855,7 @@ impl Pager {
     /// Rolls back to a savepoint, keeping it usable.
     pub fn rollback_to(&mut self, name: &str) -> Result<()> {
         let position = self.find_savepoint(name)?;
-        let (cache, dirty, db_size_pages, header, pending_foreign_keys) = {
+        let (cache, dirty, db_size_pages, header, pending_foreign_keys, pending_text_encoding) = {
             let snapshot = &self.savepoints[position];
             (
                 snapshot.cache.clone(),
@@ -857,6 +863,7 @@ impl Pager {
                 snapshot.db_size_pages,
                 snapshot.header.clone(),
                 snapshot.pending_foreign_keys.clone(),
+                snapshot.pending_text_encoding,
             )
         };
         self.cache = cache;
@@ -865,6 +872,7 @@ impl Pager {
         self.db_size_pages = db_size_pages;
         self.header = header;
         self.pending_foreign_keys = pending_foreign_keys;
+        self.pending_text_encoding = pending_text_encoding;
         self.invalidate_schema_cache();
         self.savepoints.truncate(position + 1);
         self.rollback_to_attached(name)?;
@@ -894,6 +902,7 @@ impl Pager {
         self.dirty.clear();
         self.savepoints.clear();
         self.pending_foreign_keys.clear();
+        self.pending_text_encoding = None;
         if !self.started_writing && self.delete_journal().is_err() {
             // A journal we cannot delete would roll back a later commit on
             // reopen; refuse further use.
@@ -1034,6 +1043,15 @@ impl Pager {
         page[32..36].copy_from_slice(&self.header.freelist_trunk.to_be_bytes());
         page[36..40].copy_from_slice(&self.header.freelist_pages.to_be_bytes());
         page[40..44].copy_from_slice(&self.header.schema_cookie.to_be_bytes());
+        if let Some(encoding) = self.pending_text_encoding.take() {
+            self.header.text_encoding = encoding;
+            let code: u32 = match encoding {
+                TextEncoding::Utf8 => 1,
+                TextEncoding::Utf16Le => 2,
+                TextEncoding::Utf16Be => 3,
+            };
+            page[56..60].copy_from_slice(&code.to_be_bytes());
+        }
         // Largest root b-tree page and incremental-vacuum flag: the two
         // auto-vacuum header fields.
         page[52..56].copy_from_slice(&self.header.largest_root_btree.to_be_bytes());

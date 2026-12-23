@@ -546,9 +546,10 @@ pub(in crate::exec) fn validate_recursive_arm(part: &Select) -> Result<()> {
 pub(in crate::exec) fn compare_queue_keys(
     left: &[(Value, Collation, bool)],
     right: &[(Value, Collation, bool)],
+    encoding: TextEncoding,
 ) -> Ordering {
     for ((left, left_collation, descending), (right, _, _)) in left.iter().zip(right) {
-        let ordering = left.sort_cmp_with(right, *left_collation);
+        let ordering = left.sort_cmp_with_encoding(right, *left_collation, encoding);
         let ordering = if *descending {
             ordering.reverse()
         } else {
@@ -628,7 +629,7 @@ pub(in crate::exec) fn materialize_recursive(
         None => 0,
     };
 
-    let mut queue = RecQueue::new(order_terms);
+    let mut queue = RecQueue::new(order_terms, pager.header().text_encoding);
     let mut seen = if cte.union_all {
         None
     } else {
@@ -638,7 +639,11 @@ pub(in crate::exec) fn materialize_recursive(
 
     for row in initial.rows {
         if let Some(seen) = &mut seen
-            && !seen.insert(RowKey::new(row.clone(), &collations))
+            && !seen.insert(RowKey::new(
+                row.clone(),
+                &collations,
+                pager.header().text_encoding,
+            ))
         {
             continue;
         }
@@ -740,7 +745,11 @@ pub(in crate::exec) fn expand_recursive_row(
             )));
         }
         if let Some(seen) = seen
-            && !seen.insert(RowKey::new(new_row.clone(), collations))
+            && !seen.insert(RowKey::new(
+                new_row.clone(),
+                collations,
+                pager.header().text_encoding,
+            ))
         {
             continue;
         }

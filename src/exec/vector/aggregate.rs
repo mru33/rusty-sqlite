@@ -12,7 +12,10 @@ use crate::{
         vector::{ColumnLayout, batch_row_values_into},
     },
     sql::ast::Expr,
-    storage::record::{Collation, Value},
+    storage::{
+        pager::TextEncoding,
+        record::{Collation, Value},
+    },
 };
 
 /// One aggregate call to compute.
@@ -64,6 +67,8 @@ pub struct HashAggregate {
     group_by: Vec<Expr>,
     /// Collation of each GROUP BY term, parallel to `group_by`.
     collations: Vec<Collation>,
+    /// Text encoding used to compare group keys.
+    encoding: TextEncoding,
     aggregates: Vec<AggregateSpec>,
     layout: ColumnLayout,
     groups: Vec<Group>,
@@ -78,10 +83,12 @@ impl HashAggregate {
         aggregates: Vec<AggregateSpec>,
         layout: ColumnLayout,
         collations: Vec<Collation>,
+        encoding: TextEncoding,
     ) -> Self {
         Self {
             group_by,
             collations,
+            encoding,
             aggregates,
             layout,
             groups: Vec::new(),
@@ -110,7 +117,12 @@ impl HashAggregate {
             let hash = hash_values_with(&key, &self.collations);
             let existing = self.buckets.get(&hash).and_then(|candidates| {
                 candidates.iter().copied().find(|&group| {
-                    values_equal_with(&self.groups[group].key, &key, &self.collations)
+                    values_equal_with(
+                        &self.groups[group].key,
+                        &key,
+                        &self.collations,
+                        self.encoding,
+                    )
                 })
             });
             let index = if let Some(group) = existing {
@@ -180,7 +192,9 @@ impl HashAggregate {
         }
         // The scalar path sorts groups by key; the vector path must match.
         let collations = &self.collations;
-        groups.sort_by(|left, right| compare_values_with(&left.key, &right.key, collations));
+        groups.sort_by(|left, right| {
+            compare_values_with(&left.key, &right.key, collations, self.encoding)
+        });
         let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(groups.len()); width];
         for group in groups {
             for (slot, value) in columns.iter_mut().zip(group.key) {

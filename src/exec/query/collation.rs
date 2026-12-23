@@ -20,13 +20,14 @@ pub(in crate::exec) fn compare_values_with(
     left: &[Value],
     right: &[Value],
     collations: &[Collation],
+    encoding: TextEncoding,
 ) -> Ordering {
     left.iter()
         .zip(right)
         .enumerate()
         .find_map(|(index, (left, right))| {
             let collation = collations.get(index).copied().unwrap_or_default();
-            let ordering = left.sort_cmp_with(right, collation);
+            let ordering = left.sort_cmp_with_encoding(right, collation, encoding);
             (ordering != Ordering::Equal).then_some(ordering)
         })
         .unwrap_or_else(|| left.len().cmp(&right.len()))
@@ -37,8 +38,10 @@ pub(in crate::exec) fn values_equal_with(
     left: &[Value],
     right: &[Value],
     collations: &[Collation],
+    encoding: TextEncoding,
 ) -> bool {
-    left.len() == right.len() && compare_values_with(left, right, collations) == Ordering::Equal
+    left.len() == right.len()
+        && compare_values_with(left, right, collations, encoding) == Ordering::Equal
 }
 
 /// Hashes a grouping key so that values equal under `collations` collide.

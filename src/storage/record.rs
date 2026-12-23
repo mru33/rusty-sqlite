@@ -3,7 +3,7 @@
 //! A record is a header of serial types followed by the values' bodies.
 //! See <https://sqlite.org/fileformat2.html#record_format>.
 
-use std::cmp::Ordering;
+use std::{cell::Cell, cmp::Ordering};
 
 use crate::{
     error::{Error, Result},
@@ -11,6 +11,37 @@ use crate::{
 };
 
 use super::varint;
+
+thread_local! {
+    /// Text encoding of the database the current statement runs against.
+    ///
+    /// The executor installs it for the duration of a statement so comparison
+    /// helpers that do not carry a [`crate::exec::eval::RowContext`] still
+    /// compare text as SQLite does. Callers that do have a context use its
+    /// encoding directly.
+    static TEXT_ENCODING: Cell<TextEncoding> = const { Cell::new(TextEncoding::Utf8) };
+}
+
+/// Text encoding of the database the current statement runs against.
+#[must_use]
+pub fn current_text_encoding() -> TextEncoding {
+    TEXT_ENCODING.with(Cell::get)
+}
+
+/// Installs `encoding` until the guard is dropped, restoring the previous one.
+pub fn enter_text_encoding(encoding: TextEncoding) -> TextEncodingGuard {
+    let previous = TEXT_ENCODING.with(|current| current.replace(encoding));
+    TextEncodingGuard(previous)
+}
+
+/// Restores the previous text encoding when dropped.
+pub struct TextEncodingGuard(TextEncoding);
+
+impl Drop for TextEncodingGuard {
+    fn drop(&mut self) {
+        TEXT_ENCODING.with(|current| current.set(self.0));
+    }
+}
 
 /// A SQLite value (one of the five storage classes).
 #[derive(Debug, Clone, PartialEq)]
@@ -519,7 +550,7 @@ impl Value {
     /// Returns `None` when either value is NULL.
     #[must_use]
     pub fn compare_with(&self, other: &Self, collation: Collation) -> Option<Ordering> {
-        self.compare_with_encoding(other, collation, TextEncoding::Utf8)
+        self.compare_with_encoding(other, collation, current_text_encoding())
     }
 
     /// Like [`Value::compare_with`], comparing text as stored in a database
@@ -549,7 +580,7 @@ impl Value {
     /// Total order for sorting with `collation`: NULL and NaN sort first.
     #[must_use]
     pub fn sort_cmp_with(&self, other: &Self, collation: Collation) -> Ordering {
-        self.sort_cmp_with_encoding(other, collation, TextEncoding::Utf8)
+        self.sort_cmp_with_encoding(other, collation, current_text_encoding())
     }
 
     /// Like [`Value::sort_cmp_with`], comparing text as stored in a database

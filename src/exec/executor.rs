@@ -30,7 +30,7 @@ use crate::{
         btree_write::BtreeWriter,
         free,
         keyinfo::{KeyField, KeyInfo},
-        pager::{Pager, PendingForeignKeyCheck},
+        pager::{Pager, PendingForeignKeyCheck, TextEncoding},
         record::{self, Affinity, Collation, Value},
         schema, table,
     },
@@ -148,8 +148,9 @@ impl DatabaseTarget {
     }
 }
 
-/// An ORDER BY key with the collation used to compare it.
-pub(in crate::exec) type SortKey = (Value, Collation);
+/// An ORDER BY key with the collation and database encoding used to
+/// compare it.
+pub(in crate::exec) type SortKey = (Value, Collation, TextEncoding);
 
 /// A projected row paired with its ORDER BY keys.
 pub(in crate::exec) type KeyedRow = (Vec<SortKey>, Vec<Value>);
@@ -466,6 +467,7 @@ impl WindowRun<'_> {
                     &self.order_keys[right],
                     self.order_collations,
                     &self.spec.order_by,
+                    self.pager.header().text_encoding,
                 )
             });
         }
@@ -475,6 +477,7 @@ impl WindowRun<'_> {
             self.order_keys,
             self.order_collations,
             self.spec.order_by.is_empty(),
+            self.pager.header().text_encoding,
         );
         for position in 0..n {
             let row_index = sorted[position];
@@ -858,7 +861,11 @@ impl WindowRun<'_> {
             let mut position = 0;
             while position < sorted.len() {
                 let value = &self.order_keys[sorted[position]][0];
-                let ordering = value.sort_cmp_with(&boundary, collation);
+                let ordering = value.sort_cmp_with_encoding(
+                    &boundary,
+                    collation,
+                    self.pager.header().text_encoding,
+                );
                 let ordering = if descending {
                     ordering.reverse()
                 } else {
@@ -874,7 +881,11 @@ impl WindowRun<'_> {
             let mut position = sorted.len();
             while position > 0 {
                 let value = &self.order_keys[sorted[position - 1]][0];
-                let ordering = value.sort_cmp_with(&boundary, collation);
+                let ordering = value.sort_cmp_with_encoding(
+                    &boundary,
+                    collation,
+                    self.pager.header().text_encoding,
+                );
                 let ordering = if descending {
                     ordering.reverse()
                 } else {
@@ -1400,13 +1411,15 @@ impl RefCount {
 pub(in crate::exec) struct RowKey {
     values: Vec<Value>,
     collations: Vec<Collation>,
+    encoding: TextEncoding,
 }
 
 impl RowKey {
-    fn new(values: Vec<Value>, collations: &[Collation]) -> Self {
+    fn new(values: Vec<Value>, collations: &[Collation], encoding: TextEncoding) -> Self {
         Self {
             values,
             collations: collations.to_vec(),
+            encoding,
         }
     }
 }
@@ -1429,7 +1442,7 @@ impl Ord for RowKey {
     fn cmp(&self, other: &Self) -> Ordering {
         for (index, (left, right)) in self.values.iter().zip(&other.values).enumerate() {
             let collation = self.collations.get(index).copied().unwrap_or_default();
-            let ordering = left.sort_cmp_with(right, collation);
+            let ordering = left.sort_cmp_with_encoding(right, collation, self.encoding);
             if ordering != Ordering::Equal {
                 return ordering;
             }
@@ -1441,13 +1454,14 @@ impl Ord for RowKey {
 /// One queued row of a recursive CTE, ordered by the CTE's ORDER BY terms.
 pub(in crate::exec) struct QueueEntry {
     keys: Vec<(Value, Collation, bool)>,
+    encoding: TextEncoding,
     sequence: u64,
     row: Vec<Value>,
 }
 
 impl Ord for QueueEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        match compare_queue_keys(&self.keys, &other.keys) {
+        match compare_queue_keys(&self.keys, &other.keys, self.encoding) {
             // A max-heap pops the greatest, so reverse the sort order; ties
             // pop the earliest row first, making the queue stable.
             Ordering::Equal => other.sequence.cmp(&self.sequence),
@@ -1476,16 +1490,18 @@ pub(in crate::exec) struct RecQueue {
     fifo: VecDeque<Vec<Value>>,
     ordered: Option<BinaryHeap<QueueEntry>>,
     order_terms: Vec<(usize, bool, Collation)>,
+    encoding: TextEncoding,
     sequence: u64,
 }
 
 impl RecQueue {
-    fn new(order_terms: Vec<(usize, bool, Collation)>) -> Self {
+    fn new(order_terms: Vec<(usize, bool, Collation)>, encoding: TextEncoding) -> Self {
         let ordered = (!order_terms.is_empty()).then(BinaryHeap::new);
         Self {
             fifo: VecDeque::new(),
             ordered,
             order_terms,
+            encoding,
             sequence: 0,
         }
     }
@@ -1505,6 +1521,7 @@ impl RecQueue {
                 .collect();
             heap.push(QueueEntry {
                 keys,
+                encoding: self.encoding,
                 sequence: self.sequence,
                 row,
             });

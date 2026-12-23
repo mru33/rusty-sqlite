@@ -57,6 +57,9 @@ pub(in crate::exec) fn execute_parsed(
 ) -> Result<QueryResult> {
     // `now` must be the same for every date/time function in the statement.
     let _now = eval::functions::date::StatementNowGuard::enter();
+    // Text comparisons and encodings follow the database's encoding for the
+    // whole statement, including nested subqueries and triggers.
+    let _encoding = crate::storage::record::enter_text_encoding(pager.header().text_encoding);
     if is_transaction_control(statement)
         || matches!(
             statement,
@@ -709,6 +712,8 @@ fn execute_on_database(
         pager.sync_temp_transaction()?;
     }
     let result = with_database(pager, target, |sub| {
+        // The target database can have its own text encoding.
+        let _encoding = crate::storage::record::enter_text_encoding(sub.header().text_encoding);
         sub.set_foreign_keys(foreign_keys);
         sub.set_defer_foreign_keys(defer_foreign_keys);
         sub.set_recursive_triggers(recursive_triggers);

@@ -146,6 +146,7 @@ impl Pager {
             journal_mode: None,
             pending_page_size: None,
             pending_auto_vacuum: None,
+            pending_text_encoding: None,
             schema_cache: None,
             table_def_cache: HashMap::new(),
             attached: Vec::new(),
@@ -171,6 +172,7 @@ impl Pager {
             db_size_pages: self.db_size_pages,
             header: self.header.clone(),
             pending_foreign_keys: self.pending_foreign_keys.clone(),
+            pending_text_encoding: self.pending_text_encoding,
         });
     }
 
