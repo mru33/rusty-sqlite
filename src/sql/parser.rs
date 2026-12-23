@@ -1042,6 +1042,14 @@ impl<'a> Parser<'a> {
         while self.eat_punct(Punct::Comma) {
             items.push(self.parse_select_item()?);
         }
+        if items
+            .iter()
+            .any(|item| matches!(item, SelectItem::Wildcard(Some(_))))
+        {
+            return Err(Error::Message(
+                "RETURNING may not use \"TABLE.*\" wildcards".to_owned(),
+            ));
+        }
         Ok(items)
     }
 

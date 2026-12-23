@@ -119,6 +119,13 @@ const SUPPORTED: &[&str] = &[
      UPDATE t AS x SET a=x.a+1; SELECT * FROM t;",
     "CREATE TABLE t(a); INSERT INTO t VALUES(1); \
      DELETE FROM t AS x WHERE x.a=1; SELECT count(*) FROM t;",
+    "CREATE VIEW v AS VALUES(1),(2); SELECT * FROM v;",
+    "WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n*2 FROM c WHERE n < 10) \
+     SELECT * FROM c;",
+    "SELECT group_concat(DISTINCT a ORDER BY a DESC) \
+     FROM (SELECT 1 a UNION ALL SELECT 2 UNION ALL SELECT 1);",
+    "SELECT x, rank() OVER (ORDER BY x NULLS FIRST) \
+     FROM (SELECT NULL x UNION ALL SELECT 1);",
 ];
 
 /// The reference accepts these; ours must parse them and report a clear
@@ -142,6 +149,7 @@ const REJECTED: &[&str] = &[
     "PRAGMA foo=x'00';",
     "CREATE TABLE t(a); SELECT * FROM t INDEXED BY nope;",
     "REINDEX nope;",
+    "CREATE TABLE t(a); INSERT INTO t VALUES(1) RETURNING t.*;",
 ];
 
 #[test]
