@@ -1845,7 +1845,14 @@ pub unsafe extern "C" fn sqlite3_bind_zeroblob(
     let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
         return SQLITE_MISUSE;
     };
-    bind_value(stmt, index, Value::Blob(vec![0; n.max(0) as usize]))
+    let length = n.max(0) as usize;
+    if let Some(max) = limit(unsafe { &*stmt.db }, SQLITE_LIMIT_LENGTH)
+        && max >= 0
+        && length > max as usize
+    {
+        return set_error(stmt, SQLITE_TOOBIG, "string or blob too big");
+    }
+    bind_value(stmt, index, Value::Blob(vec![0; length]))
 }
 
 /// Binds a zero-filled blob with a 64-bit length
@@ -1864,15 +1871,23 @@ pub unsafe extern "C" fn sqlite3_bind_zeroblob64(
     let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
         return SQLITE_MISUSE;
     };
-    let Ok(n) = c_int::try_from(n) else {
+    let Ok(length) = usize::try_from(n) else {
         return crate::SQLITE_TOOBIG;
     };
-    bind_value(stmt, index, Value::Blob(vec![0; n.max(0) as usize]))
+    if let Some(max) = limit(unsafe { &*stmt.db }, SQLITE_LIMIT_LENGTH)
+        && max >= 0
+        && length > max as usize
+    {
+        return set_error(stmt, SQLITE_TOOBIG, "string or blob too big");
+    }
+    bind_value(stmt, index, Value::Blob(vec![0; length]))
 }
 
-/// Binds UTF-8 text with a 64-bit length (`sqlite3_bind_text64`).
+/// Binds text with a 64-bit length and an explicit encoding
+/// (`sqlite3_bind_text64`).
 ///
-/// Only `SQLITE_UTF8` is supported; other encodings return `SQLITE_ERROR`.
+/// UTF-8 is bound directly; UTF-16 (little endian, big endian or native) is
+/// converted to UTF-8 first, as the engine stores text as UTF-8.
 ///
 /// # Safety
 ///
@@ -1886,18 +1901,35 @@ pub unsafe extern "C" fn sqlite3_bind_text64(
     destructor: sqlite3_destructor_type,
     encoding: u8,
 ) -> c_int {
-    if encoding != crate::SQLITE_UTF8 as u8 {
-        // SAFETY: stmt is NULL or valid.
-        let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
-            return SQLITE_MISUSE;
+    if encoding == crate::SQLITE_UTF8 as u8 {
+        let Ok(n) = c_int::try_from(n) else {
+            return crate::SQLITE_TOOBIG;
         };
-        return set_error(stmt, SQLITE_ERROR, "only UTF-8 text is supported");
+        // SAFETY: forwarded contract from the caller.
+        return unsafe { sqlite3_bind_text(stmt, index, text, n, destructor) };
     }
-    let Ok(n) = c_int::try_from(n) else {
+    // SAFETY: stmt is NULL or valid.
+    let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
+        return SQLITE_MISUSE;
+    };
+    if text.is_null() {
+        return bind_value(stmt, index, Value::Null);
+    }
+    let Ok(n) = usize::try_from(n) else {
         return crate::SQLITE_TOOBIG;
     };
-    // SAFETY: forwarded contract from the caller.
-    unsafe { sqlite3_bind_text(stmt, index, text, n, destructor) }
+    let big_endian = match encoding as c_int {
+        crate::SQLITE_UTF16LE => false,
+        crate::SQLITE_UTF16BE => true,
+        crate::SQLITE_UTF16 => cfg!(target_endian = "big"),
+        _ => return set_error(stmt, SQLITE_ERROR, "unsupported text encoding"),
+    };
+    // SAFETY: text points to n readable bytes per the caller contract.
+    let bytes = unsafe { slice::from_raw_parts(text.cast::<u8>(), n) };
+    match utf16_to_utf8(bytes, big_endian) {
+        Some(text) => bind_value(stmt, index, Value::Text(text)),
+        None => set_error(stmt, SQLITE_ERROR, "bound text is not valid UTF-16"),
+    }
 }
 
 /// Binds a blob with a 64-bit length (`sqlite3_bind_blob64`).

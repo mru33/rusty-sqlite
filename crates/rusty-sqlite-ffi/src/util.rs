@@ -585,6 +585,135 @@ pub unsafe extern "C" fn sqlite3_get_table(
     SQLITE_OK
 }
 
+/// Whether a statement expired (`sqlite3_expired`), a deprecated interface.
+///
+/// Statements never expire automatically here, so this returns 0.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_expired(_stmt: *mut sqlite3_stmt) -> c_int {
+    0
+}
+
+/// Aggregate step count (`sqlite3_aggregate_count`), a deprecated interface.
+///
+/// The context does not track a step count, so this returns 0.
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_aggregate_count(
+    _context: *mut crate::value::sqlite3_context,
+) -> c_int {
+    0
+}
+
+/// Deprecated no-op (`sqlite3_global_recover`); returns `SQLITE_OK`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_global_recover() -> c_int {
+    SQLITE_OK
+}
+
+/// Deprecated no-op (`sqlite3_thread_cleanup`).
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_thread_cleanup() {}
+
+/// Deprecated memory alarm (`sqlite3_memory_alarm`).
+///
+/// No alarm is ever fired; returns `SQLITE_OK`.
+///
+/// # Safety
+///
+/// The callback/argument follow SQLite's contract; neither is invoked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_memory_alarm(
+    _callback: Option<unsafe extern "C" fn(*mut c_void, i64, c_int)>,
+    _argument: *mut c_void,
+    _milliseconds: i64,
+) -> c_int {
+    SQLITE_OK
+}
+
+/// Deprecated soft heap limit setter (`sqlite3_soft_heap_limit`).
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_soft_heap_limit(limit: c_int) {
+    crate::memory::sqlite3_soft_heap_limit64(i64::from(limit));
+}
+
+/// Deprecated shared-cache switch (`sqlite3_enable_shared_cache`).
+///
+/// Shared cache is not supported; returns `SQLITE_OK`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_enable_shared_cache(_enabled: c_int) -> c_int {
+    SQLITE_OK
+}
+
+/// Releases per-connection memory (`sqlite3_db_release_memory`).
+///
+/// The engine holds no reclaimable caches, so this returns `SQLITE_OK`.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_release_memory(_db: *mut sqlite3) -> c_int {
+    SQLITE_OK
+}
+
+/// Deprecated profiling callback registration (`sqlite3_profile`).
+///
+/// Profiling is not supported; returns NULL (no previous argument).
+///
+/// # Safety
+///
+/// The callback and argument follow SQLite's contract; neither is invoked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_profile(
+    _db: *mut sqlite3,
+    _callback: Option<unsafe extern "C" fn(*mut c_void, *const c_char, u64)>,
+    _argument: *mut c_void,
+) -> *mut c_void {
+    ptr::null_mut()
+}
+
+/// Deprecated tracing callback registration (`sqlite3_trace`).
+///
+/// Use `sqlite3_trace_v2` instead; this returns NULL (no previous argument).
+///
+/// # Safety
+///
+/// The callback and argument follow SQLite's contract; neither is invoked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_trace(
+    _db: *mut sqlite3,
+    _callback: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+    _argument: *mut c_void,
+) -> *mut c_void {
+    ptr::null_mut()
+}
+
+/// Test-only control interface (`sqlite3_test_control`).
+///
+/// The real function is variadic and only meaningful for SQLite's own test
+/// suite; this shim accepts four machine words and returns 0.
+///
+/// # Safety
+///
+/// Arguments follow SQLite's test-control contract; none are interpreted.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_test_control(
+    _op: c_int,
+    _a1: usize,
+    _a2: usize,
+    _a3: usize,
+    _a4: usize,
+) -> c_int {
+    0
+}
+
 /// Releases a result table from [`sqlite3_get_table`]
 /// (`sqlite3_free_table`).
 ///

@@ -1,7 +1,7 @@
 //! ABI tests for the encoding/text surface: UTF-16 open and prepare
 //! variants, errmsg16 and the UTF-16 column metadata accessors.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::ptr;
 
 use rusty_sqlite_ffi::{
@@ -140,6 +140,70 @@ fn prepare_aliases_and_errmsg16() {
     assert!(!message.is_empty());
     // SAFETY: db is closed once.
     assert_eq!(unsafe { sqlite3_close(db) }, SQLITE_OK);
+}
+
+#[test]
+fn bind_text64_accepts_utf16_and_zeroblob64_honours_the_limit() {
+    let mut db: *mut sqlite3 = ptr::null_mut();
+    let name = utf16(":memory:");
+    // SAFETY: name is UTF-16 and db is writable.
+    assert_eq!(
+        unsafe { sqlite3_open16(name.as_ptr().cast(), &mut db) },
+        SQLITE_OK
+    );
+    let sql = c("SELECT ?1");
+    let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+    // SAFETY: db is live and sql is a C string.
+    assert_eq!(
+        unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) },
+        SQLITE_OK
+    );
+    let text = "héllo";
+    let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_ne_bytes).collect();
+    // SAFETY: units holds the UTF-16 bytes; stmt is live.
+    assert_eq!(
+        unsafe {
+            rusty_sqlite_ffi::sqlite3_bind_text64(
+                stmt,
+                1,
+                units.as_ptr().cast(),
+                units.len() as u64,
+                None,
+                rusty_sqlite_ffi::SQLITE_UTF16 as u8,
+            )
+        },
+        SQLITE_OK
+    );
+    // SAFETY: stmt is live.
+    assert_eq!(unsafe { sqlite3_step(stmt) }, SQLITE_ROW);
+    // SAFETY: stmt has a row and column 0 is text.
+    let bound = unsafe { CStr::from_ptr(rusty_sqlite_ffi::sqlite3_column_text(stmt, 0)) }
+        .to_str()
+        .unwrap();
+    assert_eq!(bound, text);
+    // SAFETY: stmt is finalized once.
+    assert_eq!(unsafe { sqlite3_finalize(stmt) }, SQLITE_OK);
+
+    let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+    // SAFETY: db is live and sql is a C string.
+    assert_eq!(
+        unsafe { sqlite3_prepare_v2(db, c("SELECT ?1").as_ptr(), -1, &mut stmt, ptr::null_mut()) },
+        SQLITE_OK
+    );
+    // SAFETY: db and stmt are live.
+    unsafe {
+        rusty_sqlite_ffi::sqlite3_limit(db, rusty_sqlite_ffi::SQLITE_LIMIT_LENGTH, 16);
+        assert_eq!(
+            rusty_sqlite_ffi::sqlite3_bind_zeroblob64(stmt, 1, 64),
+            rusty_sqlite_ffi::SQLITE_TOOBIG
+        );
+        assert_eq!(
+            rusty_sqlite_ffi::sqlite3_bind_zeroblob64(stmt, 1, 8),
+            SQLITE_OK
+        );
+        assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
 }
 
 #[test]
