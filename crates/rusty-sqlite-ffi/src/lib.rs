@@ -96,9 +96,9 @@ pub use config::{
 };
 pub use db::{
     sqlite3, sqlite3_busy_timeout, sqlite3_changes, sqlite3_changes64, sqlite3_close,
-    sqlite3_errcode, sqlite3_errmsg, sqlite3_errstr, sqlite3_extended_errcode,
-    sqlite3_last_insert_rowid, sqlite3_open, sqlite3_open_v2, sqlite3_set_last_insert_rowid,
-    sqlite3_total_changes, sqlite3_total_changes64,
+    sqlite3_close_v2, sqlite3_db_name, sqlite3_errcode, sqlite3_errmsg, sqlite3_errstr,
+    sqlite3_extended_errcode, sqlite3_last_insert_rowid, sqlite3_next_stmt, sqlite3_open,
+    sqlite3_open_v2, sqlite3_set_last_insert_rowid, sqlite3_total_changes, sqlite3_total_changes64,
 };
 pub use error::{
     SQLITE_ABORT, SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_CONSTRAINT, SQLITE_CORRUPT, SQLITE_DONE,
@@ -136,8 +136,9 @@ pub use stmt::{
     sqlite3_column_int, sqlite3_column_int64, sqlite3_column_name, sqlite3_column_name16,
     sqlite3_column_origin_name, sqlite3_column_table_name, sqlite3_column_text,
     sqlite3_column_text16, sqlite3_column_type, sqlite3_column_value, sqlite3_data_count,
-    sqlite3_expanded_sql, sqlite3_finalize, sqlite3_prepare_v2, sqlite3_reset, sqlite3_sql,
-    sqlite3_step, sqlite3_stmt,
+    sqlite3_db_handle, sqlite3_expanded_sql, sqlite3_finalize, sqlite3_prepare_v2, sqlite3_reset,
+    sqlite3_sql, sqlite3_step, sqlite3_stmt, sqlite3_stmt_busy, sqlite3_stmt_explain,
+    sqlite3_stmt_isexplain, sqlite3_stmt_readonly, sqlite3_stmt_status, sqlite3_transfer_bindings,
 };
 pub use thread::{
     SQLITE_CONFIG_MULTITHREAD, SQLITE_CONFIG_SERIALIZED, SQLITE_CONFIG_SINGLETHREAD,
@@ -199,3 +200,22 @@ pub const SQLITE_OPEN_DELETEONCLOSE: core::ffi::c_int = 0x0000_0008;
 pub const SQLITE_OPEN_MEMORY: core::ffi::c_int = 0x0000_0080;
 /// `sqlite3_open_v2` flag: `file:` URI filenames (not supported yet).
 pub const SQLITE_OPEN_URI: core::ffi::c_int = 0x0000_0040;
+
+/// `sqlite3_stmt_status` counter: full table scans.
+pub const SQLITE_STMTSTATUS_FULLSCAN_STEP: core::ffi::c_int = 1;
+/// `sqlite3_stmt_status` counter: sorts.
+pub const SQLITE_STMTSTATUS_SORT: core::ffi::c_int = 2;
+/// `sqlite3_stmt_status` counter: automatic index inserts.
+pub const SQLITE_STMTSTATUS_AUTOINDEX: core::ffi::c_int = 3;
+/// `sqlite3_stmt_status` counter: virtual machine steps.
+pub const SQLITE_STMTSTATUS_VM_STEP: core::ffi::c_int = 4;
+/// `sqlite3_stmt_status` counter: statement reprepares.
+pub const SQLITE_STMTSTATUS_REPREPARE: core::ffi::c_int = 5;
+/// `sqlite3_stmt_status` counter: times the statement was stepped.
+pub const SQLITE_STMTSTATUS_RUNS: core::ffi::c_int = 6;
+/// `sqlite3_stmt_status` counter: rows rejected by a Bloom filter.
+pub const SQLITE_STMTSTATUS_FILTER_MISS: core::ffi::c_int = 7;
+/// `sqlite3_stmt_status` counter: rows accepted by a Bloom filter.
+pub const SQLITE_STMTSTATUS_FILTER_HIT: core::ffi::c_int = 8;
+/// `sqlite3_stmt_status` counter: memory currently used.
+pub const SQLITE_STMTSTATUS_MEMUSED: core::ffi::c_int = 9;

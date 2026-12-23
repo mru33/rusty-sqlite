@@ -23,7 +23,7 @@ use rusty_sqlite::{
 };
 
 use crate::{
-    SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_TEXT,
+    SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_STMTSTATUS_RUNS, SQLITE_TEXT,
     config::{
         BusyWait, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_SQL_LENGTH, SQLITE_LIMIT_VARIABLE_NUMBER,
         limit, retry_busy,
@@ -85,6 +85,13 @@ pub struct sqlite3_stmt {
     /// Pointer bindings by 1-based parameter index with their destructors.
     /// The engine value model has no pointer type, so the SQL slot holds NULL.
     pointers: Vec<Option<(*mut c_void, sqlite3_destructor_type)>>,
+    /// Doubly linked list of the connection's live statements.
+    pub(crate) next: *mut sqlite3_stmt,
+    pub(crate) prev: *mut sqlite3_stmt,
+    /// Whether the statement only reads the database (`sqlite3_stmt_readonly`).
+    readonly: bool,
+    /// Number of times the statement has been stepped (`sqlite3_stmt_status`).
+    runs: u64,
 }
 
 impl Drop for sqlite3_stmt {
@@ -150,6 +157,10 @@ impl sqlite3_stmt {
             value_cache: Vec::new(),
             column_names16: Vec::new(),
             pointers: vec![None; param_count.max(0) as usize],
+            next: std::ptr::null_mut(),
+            prev: std::ptr::null_mut(),
+            readonly: true,
+            runs: 0,
         }
     }
 
@@ -366,6 +377,25 @@ fn dml_info(statement: &Statement) -> Option<(&str, DmlKind)> {
     }
 }
 
+/// Whether a statement makes no direct changes to the database file
+/// (`sqlite3_stmt_readonly`).
+fn statement_readonly(statement: &Statement) -> bool {
+    match statement {
+        Statement::Select(_)
+        | Statement::Compound(_)
+        | Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::Release(_)
+        | Statement::RollbackTo(_)
+        | Statement::Attach(_)
+        | Statement::Detach(_) => true,
+        Statement::Pragma(pragma) => pragma.value.is_none(),
+        _ => false,
+    }
+}
+
 /// Whether a parsed statement has an explicit `RETURNING` list.
 fn has_returning(statement: &Statement) -> bool {
     match statement {
@@ -570,8 +600,21 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
     statement.track_rows = track_rows;
     statement.dml = dml;
     statement.changes_hint = changes_hint;
-    // SAFETY: pp_stmt is non-null and writable per the caller contract.
-    unsafe { *pp_stmt = Box::into_raw(statement) };
+    statement.readonly = statement_readonly(&parsed);
+    let raw = Box::into_raw(statement);
+    // Link the statement into the connection's registry so sqlite3_close can
+    // refuse to free a connection with live statements and sqlite3_next_stmt
+    // can walk them.
+    // SAFETY: raw is a fresh heap allocation, db_ref is live, and pp_stmt is
+    // writable per the caller contract.
+    unsafe {
+        (*raw).next = db_ref.stmts;
+        if !db_ref.stmts.is_null() {
+            (*db_ref.stmts).prev = raw;
+        }
+        db_ref.stmts = raw;
+        *pp_stmt = raw;
+    }
     SQLITE_OK
 }
 
@@ -609,6 +652,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
     if stmt.done {
         return SQLITE_DONE;
     }
+    stmt.runs = stmt.runs.saturating_add(1);
 
     if !stmt.executed {
         let params = stmt.build_params();
@@ -738,7 +782,28 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
     } else {
         SQLITE_OK
     };
+    let db = statement.db;
+    // Unlink from the connection's statement registry.
+    if !db.is_null() {
+        // SAFETY: the connection outlives its statements per the C contract.
+        let handle = unsafe { &mut *db };
+        if statement.prev.is_null() {
+            handle.stmts = statement.next;
+        } else {
+            // SAFETY: prev is a live statement of the same connection.
+            unsafe { (*statement.prev).next = statement.next };
+        }
+        if !statement.next.is_null() {
+            // SAFETY: next is a live statement of the same connection.
+            unsafe { (*statement.next).prev = statement.prev };
+        }
+    }
     drop(statement);
+    // A connection closed with sqlite3_close_v2 is freed when the last
+    // statement goes away.
+    // SAFETY: db is still live (zombie) or was a normal connection that the
+    // caller has not freed while this statement existed.
+    unsafe { crate::db::finish_zombie(db) };
     code
 }
 
@@ -1716,4 +1781,149 @@ pub unsafe extern "C" fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_in
         }
         None => SQLITE_MISUSE,
     }
+}
+
+/// The connection that prepared a statement (`sqlite3_db_handle`).
+///
+/// Returns NULL for a NULL statement.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_handle(stmt: *mut sqlite3_stmt) -> *mut sqlite3 {
+    if stmt.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: stmt is live per the caller contract.
+    unsafe { (*stmt).db }
+}
+
+/// Whether a statement has been stepped and has not finished or been reset
+/// (`sqlite3_stmt_busy`).
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_busy(stmt: *mut sqlite3_stmt) -> c_int {
+    if stmt.is_null() {
+        return 0;
+    }
+    // SAFETY: stmt is live per the caller contract.
+    let stmt = unsafe { &*stmt };
+    c_int::from(stmt.executed && !stmt.done && !stmt.failed)
+}
+
+/// Whether a statement only reads the database (`sqlite3_stmt_readonly`).
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_readonly(stmt: *mut sqlite3_stmt) -> c_int {
+    if stmt.is_null() {
+        return 1;
+    }
+    // SAFETY: stmt is live per the caller contract.
+    c_int::from(unsafe { &*stmt }.readonly)
+}
+
+/// Whether a statement is running in EXPLAIN mode (`sqlite3_stmt_isexplain`).
+///
+/// Always 0: the engine has no EXPLAIN execution mode.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_isexplain(_stmt: *mut sqlite3_stmt) -> c_int {
+    0
+}
+
+/// Switches a statement into or out of EXPLAIN mode (`sqlite3_stmt_explain`).
+///
+/// Mode 0 (normal) always succeeds. Modes 1 and 2 need EXPLAIN output from
+/// the engine, which it does not provide, so they return `SQLITE_ERROR`.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_explain(stmt: *mut sqlite3_stmt, mode: c_int) -> c_int {
+    if stmt.is_null() {
+        return SQLITE_MISUSE;
+    }
+    if mode == 0 {
+        return SQLITE_OK;
+    }
+    set_error(
+        // SAFETY: stmt is live per the caller contract.
+        unsafe { &mut *stmt },
+        SQLITE_ERROR,
+        "EXPLAIN execution is not supported",
+    )
+}
+
+/// Per-statement counters (`sqlite3_stmt_status`).
+///
+/// Only `SQLITE_STMTSTATUS_RUNS` is tracked (the number of steps); the other
+/// counters return 0. `reset` clears the counter after reading it.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_status(
+    stmt: *mut sqlite3_stmt,
+    op: c_int,
+    reset: c_int,
+) -> c_int {
+    if stmt.is_null() {
+        return 0;
+    }
+    // SAFETY: stmt is live per the caller contract.
+    let stmt = unsafe { &mut *stmt };
+    if op != SQLITE_STMTSTATUS_RUNS {
+        return 0;
+    }
+    let value = c_int::try_from(stmt.runs).unwrap_or(c_int::MAX);
+    if reset != 0 {
+        stmt.runs = 0;
+    }
+    value
+}
+
+/// Moves every parameter binding from one statement to another
+/// (`sqlite3_transfer_bindings`).
+///
+/// Both statements must have the same number of parameters, otherwise
+/// `SQLITE_ERROR` is returned and nothing changes.
+///
+/// # Safety
+///
+/// `from` and `to` must be NULL or live prepared statements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_transfer_bindings(
+    from: *mut sqlite3_stmt,
+    to: *mut sqlite3_stmt,
+) -> c_int {
+    if from.is_null() || to.is_null() || from == to {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: both handles are live and distinct per the caller contract.
+    let (from, to) = unsafe { (&mut *from, &mut *to) };
+    if from.param_count != to.param_count {
+        return SQLITE_ERROR;
+    }
+    for index in 1..=to.param_count {
+        to.clear_pointer(index);
+    }
+    for (index, slot) in from.slots.iter_mut().enumerate() {
+        to.slots[index] = slot.take();
+    }
+    for (index, pointer) in from.pointers.iter_mut().enumerate() {
+        to.pointers[index] = pointer.take();
+    }
+    SQLITE_OK
 }

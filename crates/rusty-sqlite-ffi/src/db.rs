@@ -15,10 +15,12 @@ use crate::{
     SQLITE_OPEN_CREATE, SQLITE_OPEN_MEMORY, SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE,
     SQLITE_OPEN_URI,
     error::{
-        SQLITE_CANTOPEN, SQLITE_MISUSE, SQLITE_OK, code_for, cstring, errstr_bytes, message_for,
+        SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_MISUSE, SQLITE_OK, code_for, cstring, errstr_bytes,
+        message_for,
     },
     func::{CollationEntry, FunctionEntry},
     hooks::{CommitHook, PreupdateHook, RollbackHook, UpdateHook, WalHook},
+    stmt::sqlite3_stmt,
 };
 
 /// A database connection, the C-side `sqlite3` handle.
@@ -75,6 +77,12 @@ pub struct sqlite3 {
     pub(crate) deserialize_buffer: *mut c_void,
     /// Cached NUL-terminated backing path for `sqlite3_db_filename`.
     pub(crate) filename_c: Option<CString>,
+    /// Head of the doubly linked list of prepared statements that have not
+    /// been finalized yet (`sqlite3_next_stmt`, `sqlite3_close`).
+    pub(crate) stmts: *mut sqlite3_stmt,
+    /// Set by `sqlite3_close_v2` while statements are still alive: the
+    /// connection is freed when the last statement is finalized.
+    pub(crate) zombie: bool,
 }
 
 impl Drop for sqlite3 {
@@ -116,6 +124,8 @@ impl sqlite3 {
             wal_autocheckpoint: 1000,
             deserialize_buffer: std::ptr::null_mut(),
             filename_c: None,
+            stmts: std::ptr::null_mut(),
+            zombie: false,
         }
     }
 
@@ -291,10 +301,35 @@ pub unsafe extern "C" fn sqlite3_open_v2(
     code
 }
 
+/// Frees a connection that was marked as a zombie by
+/// [`sqlite3_close_v2`], once its last statement is gone.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+pub(crate) unsafe fn finish_zombie(db: *mut sqlite3) {
+    if db.is_null() {
+        return;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let handle = unsafe { &*db };
+    if !handle.zombie || !handle.stmts.is_null() {
+        return;
+    }
+    let temp_path = handle.temp_path.clone();
+    // SAFETY: the connection is unreachable from C after close_v2 and has no
+    // statements left, so this is the single owning Box.
+    drop(unsafe { Box::from_raw(db) });
+    if let Some(path) = temp_path {
+        remove_temp_files(&path);
+    }
+}
+
 /// Closes a connection and frees it (`sqlite3_close`).
 ///
-/// All statements must already be finalized. Returns `SQLITE_OK` even for a
-/// NULL handle, as SQLite does.
+/// Returns `SQLITE_BUSY` and leaves the connection open when there are
+/// unfinalized statements, like SQLite. Returns `SQLITE_OK` for a NULL
+/// handle.
 ///
 /// # Safety
 ///
@@ -305,14 +340,88 @@ pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
     if db.is_null() {
         return SQLITE_OK;
     }
-    // SAFETY: db came from Box::into_raw and is closed once per contract.
-    let handle = unsafe { Box::from_raw(db) };
+    // SAFETY: db is a live handle per the caller contract.
+    let handle = unsafe { &mut *db };
+    if !handle.stmts.is_null() {
+        handle.set_error(
+            SQLITE_BUSY,
+            "unable to close due to unfinalized statements or unfinished backups",
+        );
+        return SQLITE_BUSY;
+    }
     let temp_path = handle.temp_path.clone();
-    drop(handle);
+    // SAFETY: db came from Box::into_raw, has no live statements, and is
+    // closed once per contract.
+    drop(unsafe { Box::from_raw(db) });
     if let Some(path) = temp_path {
         remove_temp_files(&path);
     }
     SQLITE_OK
+}
+
+/// Closes a connection, deferring the actual free until all statements are
+/// finalized (`sqlite3_close_v2`).
+///
+/// # Safety
+///
+/// `db` must be NULL or a pointer returned by `sqlite3_open*` that has not
+/// been closed yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_close_v2(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return SQLITE_OK;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let handle = unsafe { &mut *db };
+    if !handle.stmts.is_null() {
+        handle.zombie = true;
+        return SQLITE_OK;
+    }
+    // SAFETY: forwarded contract from the caller.
+    unsafe { sqlite3_close(db) }
+}
+
+/// Iterates over the statements of a connection (`sqlite3_next_stmt`).
+///
+/// Passing NULL for `stmt` returns the first statement; passing the previous
+/// result returns the next one; NULL means there are no more.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection, and `stmt` must be NULL or a
+/// statement of that connection that is still alive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_next_stmt(
+    db: *mut sqlite3,
+    stmt: *mut sqlite3_stmt,
+) -> *mut sqlite3_stmt {
+    if db.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let handle = unsafe { &*db };
+    if stmt.is_null() {
+        handle.stmts
+    } else {
+        // SAFETY: stmt is a live statement per the caller contract.
+        unsafe { (*stmt).next }
+    }
+}
+
+/// Name of the database schema at index `n` (`sqlite3_db_name`).
+///
+/// Only `main` exists, so index 0 returns `"main"` and any other index
+/// returns NULL. The returned pointer has static lifetime.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_name(db: *mut sqlite3, n: c_int) -> *const c_char {
+    if db.is_null() || n != 0 {
+        return std::ptr::null();
+    }
+    c"main".as_ptr()
 }
 
 /// The most recent error message for a connection (`sqlite3_errmsg`).
