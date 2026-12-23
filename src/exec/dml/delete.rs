@@ -4,6 +4,7 @@ use super::*;
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
     ensure_writable_target(pager, delete.schema.as_deref(), &delete.table)?;
+    let _changes = eval::DmlGuard::enter();
     if is_view(pager, &delete.table)? {
         execute_delete_view(pager, delete)?;
         return Ok(empty_result());
@@ -87,6 +88,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         };
         delete_index_entries(pager, &indexes, &current, Some(rowid))?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
+        eval::record_row_change();
         parent_foreign_key_actions(pager, &delete.table, &def, &current, None)?;
         if !delete.returning.is_empty() {
             returned.push(eval_returning(
@@ -125,6 +127,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
     root: u32,
     def: &TableDef,
 ) -> Result<()> {
+    let _changes = eval::DmlGuard::enter();
     let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
     let filter = delete.filter.as_ref();
     let collations = column_collations(def)?;
@@ -188,6 +191,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
             continue;
         };
         delete_without_rowid_row(pager, root, def, &indexes, &current)?;
+        eval::record_row_change();
         parent_foreign_key_actions(pager, &delete.table, def, &current, None)?;
         if after {
             trigger::fire(

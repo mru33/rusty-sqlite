@@ -357,6 +357,36 @@ pub(super) fn subtype(name: &str, args: &[Value]) -> Result<Value> {
     }
 }
 
+/// `changes()`: rows changed by the most recent INSERT, UPDATE or DELETE.
+pub(super) fn changes(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [] => Ok(Value::Integer(
+            crate::exec::eval::connection_stats().changes,
+        )),
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `total_changes()`: rows changed since the connection opened.
+pub(super) fn total_changes(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [] => Ok(Value::Integer(
+            crate::exec::eval::connection_stats().total_changes,
+        )),
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `last_insert_rowid()`: the rowid of the most recent insert.
+pub(super) fn last_insert_rowid(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [] => Ok(Value::Integer(
+            crate::exec::eval::connection_stats().last_insert_rowid,
+        )),
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
 /// `load_extension()`: shared-library loading is not supported.
 pub(super) fn load_extension(_name: &str, _args: &[Value]) -> Result<Value> {
     Err(Error::Unsupported("load_extension()"))

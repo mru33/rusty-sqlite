@@ -207,6 +207,9 @@ pub const REGISTRY: &[FunctionDef] = &[
     scalar("unknown", 1, 1, misc::unknown),
     scalar("subtype", 1, 1, misc::subtype),
     scalar("load_extension", 1, 2, misc::load_extension),
+    volatile_scalar("changes", 0, 0, misc::changes),
+    volatile_scalar("total_changes", 0, 0, misc::total_changes),
+    volatile_scalar("last_insert_rowid", 0, 0, misc::last_insert_rowid),
     // json
     scalar("json", 1, 1, json::json),
     scalar("json_valid", 1, 2, json::json_valid),
@@ -220,6 +223,7 @@ pub const REGISTRY: &[FunctionDef] = &[
     scalar("json_pretty", 1, 2, json::json_pretty),
     scalar("json_error_position", 1, 1, json::json_error_position),
     scalar("json_remove", 1, -1, json::json_remove),
+    scalar("json_array_insert", 3, 3, json::json_array_insert),
     scalar("json_set", 1, -1, json::json_edit),
     scalar("json_insert", 1, -1, json::json_edit),
     scalar("json_replace", 1, -1, json::json_edit),
@@ -440,8 +444,6 @@ pub const ORACLE_CORE_FUNCTIONS: &[&str] = &[
 pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &[
     "->",
     "->>",
-    "changes",
-    "json_array_insert",
     "json_group_array",
     "json_group_object",
     "jsonb",
@@ -456,13 +458,11 @@ pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &[
     "jsonb_remove",
     "jsonb_replace",
     "jsonb_set",
-    "last_insert_rowid",
     "median",
     "percentile",
     "percentile_cont",
     "percentile_disc",
     "string_agg",
-    "total_changes",
 ];
 
 #[cfg(test)]

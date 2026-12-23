@@ -223,6 +223,7 @@ pub(in crate::exec) fn execute_insert_without_rowid(
     def: &TableDef,
     table_name: &str,
 ) -> Result<()> {
+    let _changes = eval::DmlGuard::enter();
     let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
         Vec::new()
     } else if insert.columns.is_empty() {
@@ -326,6 +327,7 @@ pub(in crate::exec) fn execute_insert_without_rowid(
         let payload = without_rowid_payload(def, &values);
         BtreeWriter::index_with_key_info(pager, root, table_key.clone()).insert_entry(&payload)?;
         insert_index_entries(pager, &indexes, &values, None)?;
+        eval::record_row_change();
         check_child_foreign_keys(pager, table_name, def, &values, None)?;
 
         if after {

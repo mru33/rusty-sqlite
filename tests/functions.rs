@@ -63,6 +63,25 @@ fn ours(db: &Path, sql: &str) -> String {
     render(&result)
 }
 
+/// Runs a multi-statement script in our engine, rendering each statement's
+/// rows the way the CLI prints them.
+fn ours_all(db: &Path, sql: &str) -> String {
+    let mut pager = Pager::open_or_create(db).expect("failed to open the database");
+    let results = executor::execute_all(&mut pager, sql)
+        .unwrap_or_else(|error| panic!("script failed: {error}\nSQL: {sql}"));
+    results
+        .iter()
+        .map(render)
+        .filter(|rendered| !rendered.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Runs a multi-statement script in the reference CLI.
+fn sqlite3_all(db: &Path, sql: &str) -> String {
+    sqlite3(db, sql)
+}
+
 fn setup(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "rusty-sqlite-functions-{}-{name}",
@@ -204,6 +223,9 @@ const JSON_QUERIES: &[&str] = &[
     "SELECT json_set('[1,2]','$[0]',9), json_set('[1,2]','$[5]',9), json_insert('[1,2]','$[2]',9), json_insert('[1,2]','$[0]',9)",
     "SELECT json_set('{}','$.a.b',1), json_set('{\"a\":{}}','$.a.b',1), json_set('{\"a\":1}','$.a.b',1)",
     "SELECT json_patch('{\"a\":{\"b\":1}}','{\"a\":{\"c\":2}}'), json_patch('[1,2]','[3]')",
+    "SELECT json_array_insert('[1,2,3]','$[1]',9), json_array_insert('[1,2,3]','$[0]',9), json_array_insert('[1,2,3]','$[3]',9), json_array_insert('[1,2,3]','$[5]',9)",
+    "SELECT json_array_insert('[1,2,3]','$[#-1]',9), json_array_insert('{\"a\":[1,2]}','$.a[1]',9), json_array_insert('{}','$.a[0]',1)",
+    "SELECT json_array_insert('[1,2]','$[0]',NULL), json_array_insert(NULL,'$[0]',9), json_array_insert('[1,2]',NULL,9)",
 ];
 
 #[test]
@@ -241,6 +263,44 @@ const AGGREGATE_QUERIES: &[&str] = &[
 #[test]
 fn aggregate_functions_match_reference_sqlite() {
     check_queries("aggregate", EMPTY_SEED, AGGREGATE_QUERIES);
+}
+
+/// The connection counters need several statements in one session, so each
+/// engine runs the whole script against its own copy of the database.
+#[test]
+fn connection_counters_match_reference_sqlite() {
+    const SCRIPT: &str = "
+CREATE TABLE t(x);
+INSERT INTO t VALUES(1),(2),(3);
+SELECT changes(), total_changes();
+UPDATE t SET x=x+1 WHERE x>1;
+SELECT changes(), total_changes();
+DELETE FROM t WHERE x>100;
+SELECT changes(), total_changes();
+INSERT INTO t VALUES(9);
+SELECT last_insert_rowid(), changes(), total_changes();
+INSERT INTO t(rowid,x) VALUES(100,5);
+SELECT last_insert_rowid(), changes(), total_changes();
+CREATE TABLE u(a PRIMARY KEY, b) WITHOUT ROWID;
+INSERT INTO u VALUES('k',1),('j',2);
+SELECT changes(), total_changes();
+UPDATE u SET b=9 WHERE a='k';
+SELECT changes(), total_changes();
+DELETE FROM u WHERE a='j';
+SELECT changes(), total_changes();
+";
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let oracle_db = setup("counters-oracle");
+    let our_db = setup("counters-ours");
+    sqlite3(&oracle_db, EMPTY_SEED);
+    sqlite3(&our_db, EMPTY_SEED);
+    assert_eq!(
+        ours_all(&our_db, SCRIPT),
+        sqlite3_all(&oracle_db, SCRIPT).trim_end()
+    );
 }
 
 /// Functions whose result depends on the build, so there is no oracle value

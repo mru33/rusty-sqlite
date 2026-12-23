@@ -3,7 +3,7 @@
 //! Covers three-valued logic, storage-class comparison, arithmetic
 //! coercion, `LIKE`, `BETWEEN` and `IN`.
 
-use std::cmp::Ordering;
+use std::{cell::Cell, cmp::Ordering};
 
 use crate::{
     error::{Error, Result},
@@ -12,6 +12,89 @@ use crate::{
 };
 
 pub mod functions;
+
+/// Per-connection counters behind `changes()`, `total_changes()` and
+/// `last_insert_rowid()`.
+///
+/// The engine has no connection object, so like the other connection state it
+/// lives in a thread-local: one thread runs one connection at a time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConnectionStats {
+    /// Rows changed by the most recent INSERT, UPDATE or DELETE.
+    pub changes: i64,
+    /// Rows changed since the counters were created.
+    pub total_changes: i64,
+    /// Rowid of the most recent successful insert.
+    pub last_insert_rowid: i64,
+}
+
+thread_local! {
+    static CONNECTION_STATS: Cell<ConnectionStats> = const { Cell::new(ConnectionStats {
+        changes: 0,
+        total_changes: 0,
+        last_insert_rowid: 0,
+    }) };
+    /// Nesting of DML execution; triggers run further DML inside a statement.
+    static DML_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The current connection counters.
+#[must_use]
+pub fn connection_stats() -> ConnectionStats {
+    CONNECTION_STATS.with(Cell::get)
+}
+
+/// Counts one changed row in both `changes` and `total_changes`.
+pub fn record_row_change() {
+    CONNECTION_STATS.with(|stats| {
+        let mut current = stats.get();
+        current.changes += 1;
+        current.total_changes += 1;
+        stats.set(current);
+    });
+}
+
+/// Records the rowid of a successful insert.
+pub fn record_last_insert(rowid: i64) {
+    CONNECTION_STATS.with(|stats| {
+        let mut current = stats.get();
+        current.last_insert_rowid = rowid;
+        stats.set(current);
+    });
+}
+
+/// Resets `changes` when a top-level DML statement starts.
+///
+/// Nested DML (from triggers) must not reset the counter, so only the
+/// outermost statement clears it. The counter is left as-is when the guard is
+/// dropped: `changes()` keeps reporting the last statement's count.
+pub struct DmlGuard;
+
+impl DmlGuard {
+    /// Marks the start of a DML statement.
+    #[must_use]
+    pub fn enter() -> Self {
+        let depth = DML_DEPTH.with(|depth| {
+            let current = depth.get();
+            depth.set(current + 1);
+            current
+        });
+        if depth == 0 {
+            CONNECTION_STATS.with(|stats| {
+                let mut current = stats.get();
+                current.changes = 0;
+                stats.set(current);
+            });
+        }
+        Self
+    }
+}
+
+impl Drop for DmlGuard {
+    fn drop(&mut self) {
+        DML_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 /// One table's slice of the current row.
 pub struct TableRow<'a> {

@@ -891,6 +891,84 @@ pub(super) fn json_edit(name: &str, args: &[Value]) -> Result<Value> {
     Ok(Value::Text(render(&document)))
 }
 
+/// `json_array_insert()`: inserts a value at an array index, shifting the
+/// following elements right.
+pub(super) fn json_array_insert(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value, path, new_value] => {
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            if path.is_null() {
+                return Ok(value.clone());
+            }
+            let path = path.to_cli_string();
+            let mut document = parse_argument(value)?;
+            let steps = parse_path(&path)?;
+            let Some((last, parent)) = steps.split_last() else {
+                return Err(Error::Message(format!("not an array element: '{path}'")));
+            };
+            if !matches!(last, Step::Index(_) | Step::FromEnd(_)) {
+                return Err(Error::Message(format!("not an array element: '{path}'")));
+            }
+            let new_value = json_from_sql(new_value)?;
+            array_insert(&mut document, parent, last, new_value);
+            Ok(Value::Text(render(&document)))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// Walks `parent` (creating missing containers like `json_set` does) and
+/// inserts `value` at `last`.
+fn array_insert(document: &mut Json, parent: &[Step], last: &Step, value: Json) {
+    let Some((step, rest)) = parent.split_first() else {
+        insert_element(document, last, value);
+        return;
+    };
+    match step {
+        Step::Key(key) => {
+            let Json::Object(members) = document else {
+                return;
+            };
+            if let Some(index) = members.iter().position(|(name, _)| name == key) {
+                array_insert(&mut members[index].1, rest, last, value);
+            } else {
+                let mut child = empty_for(rest.first().unwrap_or(last));
+                array_insert(&mut child, rest, last, value);
+                members.push((key.clone(), child));
+            }
+        }
+        Step::Index(index) => {
+            let Json::Array(items) = document else {
+                return;
+            };
+            if let Some(item) = items.get_mut(*index) {
+                array_insert(item, rest, last, value);
+            } else if *index == items.len() {
+                let mut child = empty_for(rest.first().unwrap_or(last));
+                array_insert(&mut child, rest, last, value);
+                items.push(child);
+            }
+        }
+        Step::FromEnd(_) => {}
+    }
+}
+
+/// Inserts at a final index step; an index past the end inserts nothing.
+fn insert_element(document: &mut Json, last: &Step, value: Json) {
+    let Json::Array(items) = document else {
+        return;
+    };
+    match last {
+        Step::Index(index) if *index <= items.len() => items.insert(*index, value),
+        Step::FromEnd(distance) if *distance <= items.len() => {
+            items.insert(items.len() - *distance, value);
+        }
+        _ => {}
+    }
+}
+
 fn empty_for(step: &Step) -> Json {
     match step {
         Step::Key(_) => Json::Object(Vec::new()),
