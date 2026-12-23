@@ -479,7 +479,9 @@ fn json_from_sql(value: &Value) -> Result<Json> {
         Value::Null => Ok(Json::Null),
         Value::Integer(_) | Value::Real(_) => Ok(Json::Number(value.to_cli_string())),
         Value::Text(text) => Ok(Json::String(text.clone())),
-        Value::Blob(_) => Err(Error::Message("JSON cannot hold BLOB values".to_owned())),
+        Value::Blob(bytes) => super::jsonb::decode(bytes)
+            .map(|value| super::jsonb::to_json(&value))
+            .ok_or_else(|| Error::Message("JSON cannot hold BLOB values".to_owned())),
     }
 }
 
@@ -526,7 +528,13 @@ fn type_name(value: &Json) -> &'static str {
 }
 
 fn parse_argument(value: &Value) -> Result<Json> {
-    parse_json(&value.to_cli_string()).map_err(|_| malformed())
+    match value {
+        // A JSONB blob is already a parsed document.
+        Value::Blob(bytes) => super::jsonb::decode(bytes)
+            .map(|value| super::jsonb::to_json(&value))
+            .ok_or_else(malformed),
+        other => parse_json(&other.to_cli_string()).map_err(|_| malformed()),
+    }
 }
 
 /// Renders the JSON array built by `json_group_array`.
@@ -557,6 +565,10 @@ pub(super) fn json(name: &str, args: &[Value]) -> Result<Value> {
         [value] => {
             if value.is_null() {
                 return Ok(Value::Null);
+            }
+            if let Value::Blob(bytes) = value {
+                let document = super::jsonb::decode(bytes).ok_or_else(malformed)?;
+                return Ok(Value::Text(render(&super::jsonb::to_json(&document))));
             }
             let text = value.to_cli_string();
             parse_json(&text).map_err(|_| malformed())?;

@@ -248,6 +248,11 @@ const JSON_QUERIES: &[&str] = &[
     "SELECT hex(jsonb_object('a\"b',1)), hex(jsonb_array('a'||char(10)||'b'))",
     "SELECT hex(jsonb_group_array(x)) FROM (SELECT 'a\"b' AS x UNION ALL SELECT 'c')",
     "SELECT quote(jsonb_extract('{\"a\":\"x\\ny\"}','$.a'))",
+    // JSONB blobs are accepted by the text JSON functions too
+    "SELECT quote(json(x'00')), quote(json_type(x'00')), json_array_length(x'4B13311332')",
+    "SELECT json_extract(jsonb('{\"a\":1,\"b\":[2]}'),'$.b')",
+    "SELECT json_group_array(x) FROM (SELECT x'00' AS x)",
+    "SELECT json_group_array(x) FROM (SELECT jsonb('[1]') AS x)",
     // NB: replacing a larger element with a smaller one can leave a widened
     // header in SQLite's output; this engine always writes the minimal
     // header, so such cases are not compared.

@@ -376,6 +376,23 @@ fn parse_input(value: &Value) -> Result<BVal> {
     }
 }
 
+/// Converts a JSONB element to the JSON tree the text functions use.
+pub(crate) fn to_json(value: &BVal) -> Json {
+    match value {
+        BVal::Null => Json::Null,
+        BVal::Bool(flag) => Json::Bool(*flag),
+        BVal::Number { text, .. } => Json::Number(text.clone()),
+        BVal::Text { .. } => Json::String(text_sql(value).unwrap_or_default()),
+        BVal::Array(items) => Json::Array(items.iter().map(to_json).collect()),
+        BVal::Object(members) => Json::Object(
+            members
+                .iter()
+                .map(|(key, member)| (text_sql(key).unwrap_or_default(), to_json(member)))
+                .collect(),
+        ),
+    }
+}
+
 /// Converts a JSONB element back to a SQL value.
 fn to_sql(value: &BVal) -> Value {
     match value {
