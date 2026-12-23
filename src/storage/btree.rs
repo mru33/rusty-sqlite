@@ -44,6 +44,10 @@ pub struct PageHeader {
     pub n_cells: usize,
     /// Offset of the header within the page (100 on page 1).
     pub header_offset: usize,
+    /// Raw cell content start offset (0 encodes 65536 on 64 KiB pages).
+    content_start: u16,
+    /// Offset of the first freeblock, or 0 when there is none.
+    first_freeblock: usize,
 }
 
 impl PageHeader {
@@ -52,29 +56,158 @@ impl PageHeader {
         let kind = *page
             .get(header_offset)
             .ok_or(Error::InvalidDatabase("page too small for b-tree header"))?;
+        let header_size = match kind {
+            PAGE_INTERIOR_INDEX | PAGE_INTERIOR_TABLE => 12,
+            PAGE_LEAF_INDEX | PAGE_LEAF_TABLE => 8,
+            _ => return Err(Error::InvalidDatabase("invalid b-tree page type")),
+        };
+        let header_end = header_offset
+            .checked_add(header_size)
+            .ok_or(Error::InvalidDatabase("b-tree header overflow"))?;
+        if header_end > page.len() {
+            return Err(Error::InvalidDatabase("page too small for b-tree header"));
+        }
         let n_cells = usize::from(read_be_u16(page, header_offset + 3)?);
+        let pointer_end = header_end
+            .checked_add(n_cells * 2)
+            .ok_or(Error::InvalidDatabase("cell pointer array overflow"))?;
+        if pointer_end > page.len() {
+            return Err(Error::InvalidDatabase(
+                "cell pointer array exceeds the page",
+            ));
+        }
+        let content_start = read_be_u16(page, header_offset + 5)?;
+        let content = if content_start == 0 {
+            // A zero offset means 65536; on smaller pages treat it as the end
+            // of the page rather than rejecting a possibly empty page.
+            if page.len() == 65536 {
+                65536
+            } else {
+                page.len()
+            }
+        } else {
+            usize::from(content_start)
+        };
+        if content > page.len() {
+            return Err(Error::InvalidDatabase(
+                "cell content area starts past the page",
+            ));
+        }
+        if n_cells > 0 && content < pointer_end {
+            return Err(Error::InvalidDatabase(
+                "cell content area overlaps the cell pointer array",
+            ));
+        }
+        let first_freeblock = usize::from(read_be_u16(page, header_offset + 1)?);
+        if first_freeblock != 0 && first_freeblock >= page.len() {
+            return Err(Error::InvalidDatabase("freeblock offset out of range"));
+        }
         Ok(Self {
             kind,
             n_cells,
             header_offset,
+            content_start,
+            first_freeblock,
         })
+    }
+
+    fn header_size(self) -> usize {
+        if matches!(self.kind, PAGE_INTERIOR_INDEX | PAGE_INTERIOR_TABLE) {
+            12
+        } else {
+            8
+        }
+    }
+
+    /// Offset of the first cell in the cell content area.
+    fn cell_first(self) -> usize {
+        self.header_offset + self.header_size() + self.n_cells * 2
+    }
+
+    /// Start of the cell content area, resolving the 64 KiB zero encoding.
+    fn content_area_start(self, page_len: usize) -> usize {
+        if self.content_start == 0 {
+            if page_len == 65536 { 65536 } else { page_len }
+        } else {
+            usize::from(self.content_start)
+        }
     }
 
     pub(crate) fn cell_pointer(self, page: &[u8], index: usize) -> Result<usize> {
         if index >= self.n_cells {
             return Err(Error::InvalidDatabase("cell index out of range"));
         }
-        let header_size = if matches!(self.kind, PAGE_INTERIOR_INDEX | PAGE_INTERIOR_TABLE) {
-            12
-        } else {
-            8
-        };
-        let offset = self.header_offset + header_size + index * 2;
+        let offset = self.header_offset + self.header_size() + index * 2;
         let pointer = usize::from(read_be_u16(page, offset)?);
+        if pointer < self.cell_first() {
+            return Err(Error::InvalidDatabase(
+                "cell pointer overlaps the page header",
+            ));
+        }
         if pointer >= page.len() {
             return Err(Error::InvalidDatabase("cell pointer out of range"));
         }
         Ok(pointer)
+    }
+
+    /// Checks the freeblock chain and that no two cells overlap.
+    ///
+    /// Every check is bounded, so a corrupt page always yields an error
+    /// rather than a panic or an unbounded walk.
+    pub(crate) fn validate(self, page: &[u8], usable: u32) -> Result<()> {
+        let usable_len = usize::try_from(usable)
+            .map_err(|_| Error::InvalidDatabase("usable size does not fit in memory"))?;
+        if usable_len > page.len() || usable_len < 4 {
+            return Err(Error::InvalidDatabase("usable size out of range"));
+        }
+        // Walk the freeblock chain, rejecting cycles and blocks that leave
+        // the usable part of the page.
+        let mut freeblock = self.first_freeblock;
+        let mut seen = HashSet::new();
+        while freeblock != 0 {
+            if freeblock < self.cell_first() || freeblock + 4 > usable_len {
+                return Err(Error::InvalidDatabase("freeblock out of range"));
+            }
+            if !seen.insert(freeblock) {
+                return Err(Error::InvalidDatabase("freeblock chain contains a cycle"));
+            }
+            let next = usize::from(read_be_u16(page, freeblock)?);
+            let size = usize::from(read_be_u16(page, freeblock + 2)?);
+            if size < 4 || freeblock + size > usable_len {
+                return Err(Error::InvalidDatabase("freeblock size out of range"));
+            }
+            if next != 0 && (next <= freeblock || next + 4 > usable_len) {
+                return Err(Error::InvalidDatabase("freeblock chain is not ordered"));
+            }
+            freeblock = next;
+        }
+
+        let content = self.content_area_start(page.len());
+        let mut spans = Vec::with_capacity(self.n_cells);
+        for index in 0..self.n_cells {
+            let pointer = self.cell_pointer(page, index)?;
+            if pointer < content {
+                return Err(Error::InvalidDatabase(
+                    "cell starts before the content area",
+                ));
+            }
+            let cell = &page[pointer..];
+            let len = cell_len(self.kind, cell, usable)?;
+            let end = pointer
+                .checked_add(len)
+                .ok_or(Error::InvalidDatabase("cell too large"))?;
+            if end > usable_len {
+                return Err(Error::InvalidDatabase("cell extends past the usable page"));
+            }
+            spans.push((pointer, end));
+        }
+        spans.sort_unstable();
+        for pair in spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(Error::InvalidDatabase("b-tree cells overlap"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -94,32 +227,87 @@ fn child_at(page: &[u8], header: PageHeader, index: usize) -> Result<u32> {
 /// to overflow pages), for table leaf cells.
 pub(crate) fn local_payload_size(usable: u32, payload_len: usize) -> usize {
     let usable = usable as usize;
-    let max_local = usable - 35;
+    if usable <= 4 {
+        return 0;
+    }
+    let max_local = usable.saturating_sub(35);
     if payload_len <= max_local {
         return payload_len;
     }
-    let min_local = ((usable - 12) * 32 / 255) - 23;
-    let surplus = min_local + ((payload_len - min_local) % (usable - 4));
+    let min_local = ((usable.saturating_sub(12)) * 32 / 255).saturating_sub(23);
+    let surplus = min_local + (payload_len.saturating_sub(min_local) % (usable - 4));
     if surplus <= max_local {
         surplus
     } else {
-        min_local
+        min_local.min(max_local)
     }
 }
 
 /// Like [`local_payload_size`], for index page cells.
 pub(crate) fn index_local_payload_size(usable: u32, payload_len: usize) -> usize {
     let usable = usable as usize;
-    let max_local = ((usable - 12) * 64 / 255) - 23;
+    if usable <= 4 {
+        return 0;
+    }
+    let max_local = ((usable.saturating_sub(12)) * 64 / 255).saturating_sub(23);
     if payload_len <= max_local {
         return payload_len;
     }
-    let min_local = ((usable - 12) * 32 / 255) - 23;
-    let surplus = min_local + ((payload_len - min_local) % (usable - 4));
+    let min_local = ((usable.saturating_sub(12)) * 32 / 255).saturating_sub(23);
+    let surplus = min_local + (payload_len.saturating_sub(min_local) % (usable - 4));
     if surplus <= max_local {
         surplus
     } else {
-        min_local
+        min_local.min(max_local)
+    }
+}
+
+/// Length in bytes of the cell starting at `cell`, including its overflow
+/// pointer when the payload spills. Used to detect overlapping or oversized
+/// cells on a corrupt page.
+fn cell_len(kind: u8, cell: &[u8], usable: u32) -> Result<usize> {
+    let with_payload = |len: u64, prefix: usize| -> Result<usize> {
+        let len = usize::try_from(len)
+            .map_err(|_| Error::InvalidDatabase("payload length does not fit in memory"))?;
+        let local = if matches!(kind, PAGE_LEAF_INDEX | PAGE_INTERIOR_INDEX) {
+            index_local_payload_size(usable, len)
+        } else {
+            local_payload_size(usable, len)
+        };
+        let overflow = if local < len { 4 } else { 0 };
+        prefix
+            .checked_add(local)
+            .and_then(|total| total.checked_add(overflow))
+            .ok_or(Error::InvalidDatabase("cell too large"))
+    };
+    match kind {
+        PAGE_LEAF_TABLE => {
+            let (len, len_len) = varint::read(cell)?;
+            let (_, rowid_len) = varint::read(
+                cell.get(len_len..)
+                    .ok_or(Error::InvalidDatabase("truncated cell"))?,
+            )?;
+            with_payload(len, len_len + rowid_len)
+        }
+        PAGE_INTERIOR_TABLE => {
+            let rest = cell
+                .get(4..)
+                .ok_or(Error::InvalidDatabase("truncated interior cell"))?;
+            let (_, rowid_len) = varint::read(rest)?;
+            Ok(4 + rowid_len)
+        }
+        PAGE_LEAF_INDEX => {
+            let (len, len_len) = varint::read(cell)?;
+            with_payload(len, len_len)
+        }
+        PAGE_INTERIOR_INDEX => {
+            let rest = cell
+                .get(4..)
+                .ok_or(Error::InvalidDatabase("truncated interior cell"))?;
+            let (len, len_len) = varint::read(rest)?;
+            with_payload(len, 4 + len_len)
+        }
+        _ => Err(Error::InvalidDatabase("invalid b-tree page type")),
     }
 }
 
@@ -135,19 +323,28 @@ pub(crate) fn assemble_overflow(
     if local.len() > payload_len {
         return Err(Error::InvalidDatabase("local payload longer than payload"));
     }
+    if usable < 5 {
+        return Err(Error::InvalidDatabase("usable page size too small"));
+    }
     // A payload cannot hold more bytes than every page of the database could
     // store in overflow; reject absurd lengths before growing the buffer.
-    let per_page = u64::from(usable.saturating_sub(4));
+    let per_page = u64::from(usable - 4);
     let max_payload = u64::from(pager.db_size_pages()).saturating_mul(per_page);
-    match u64::try_from(payload_len) {
-        Ok(len) if len <= max_payload => {}
-        _ => {
-            return Err(Error::InvalidDatabase(
-                "payload length exceeds the database",
-            ));
+    if payload_len > local.len() {
+        match u64::try_from(payload_len) {
+            Ok(len) if len <= max_payload => {}
+            _ => {
+                return Err(Error::InvalidDatabase(
+                    "payload length exceeds the database",
+                ));
+            }
         }
     }
-    let mut payload = Vec::with_capacity(payload_len);
+    // Reserve fallibly so a corrupt length can never abort the process.
+    let mut payload = Vec::new();
+    payload
+        .try_reserve(payload_len)
+        .map_err(|_| Error::InvalidDatabase("payload too large to allocate"))?;
     payload.extend_from_slice(local);
     // Only allocate the cycle-detection set when there is overflow to walk.
     let mut visited: Option<HashSet<u32>> = None;
@@ -164,7 +361,13 @@ pub(crate) fn assemble_overflow(
         next = read_be_u32(&page, 0)?;
         let available = usable as usize - 4;
         let take = (payload_len - payload.len()).min(available);
-        payload.extend_from_slice(&page[4..4 + take]);
+        let end = 4_usize
+            .checked_add(take)
+            .ok_or(Error::InvalidDatabase("overflow page chunk too large"))?;
+        let chunk = page
+            .get(4..end)
+            .ok_or(Error::InvalidDatabase("truncated overflow page"))?;
+        payload.extend_from_slice(chunk);
     }
     Ok(payload)
 }
@@ -194,8 +397,11 @@ fn read_table_leaf_cell(pager: &mut Pager, usable: u32, cell: &[u8]) -> Result<(
     let (rowid, rowid_len) = varint::read(&cell[len_len..])?;
     let payload_len =
         usize::try_from(payload_len).map_err(|_| Error::InvalidDatabase("payload too large"))?;
+    let data_offset = len_len
+        .checked_add(rowid_len)
+        .ok_or(Error::InvalidDatabase("cell header too long"))?;
     let data = cell
-        .get(len_len + rowid_len..)
+        .get(data_offset..)
         .ok_or(Error::InvalidDatabase("truncated cell"))?;
     let local = local_payload_size(usable, payload_len);
     let payload = assemble_payload(pager, usable, data, payload_len, local)?;
@@ -288,6 +494,10 @@ struct Cursor<'p> {
     pager: &'p mut Pager,
     stack: Vec<Frame>,
     kind: CursorKind,
+    /// Pages already entered, so a corrupt tree cannot loop forever.
+    visited: HashSet<u32>,
+    /// Depth of the first leaf seen; every other leaf must match it.
+    leaf_depth: Option<usize>,
 }
 
 impl<'p> Cursor<'p> {
@@ -296,6 +506,8 @@ impl<'p> Cursor<'p> {
             pager,
             stack: Vec::new(),
             kind,
+            visited: HashSet::new(),
+            leaf_depth: None,
         };
         cursor.descend(root)?;
         Ok(cursor)
@@ -312,6 +524,8 @@ impl<'p> Cursor<'p> {
             pager,
             stack: Vec::new(),
             kind,
+            visited: HashSet::new(),
+            leaf_depth: None,
         };
         cursor.descend_seek(root, probe, key_info)?;
         Ok(cursor)
@@ -419,21 +633,39 @@ impl<'p> Cursor<'p> {
     fn descend(&mut self, pgno: u32) -> Result<()> {
         let page = self.pager.read_page(pgno)?;
         let header = PageHeader::parse(&page, pgno)?;
-        if header.kind == self.kind.leaf() {
-            self.stack.push(Frame::Leaf {
+        let usable = self.pager.header().usable_size();
+        header.validate(&page, usable)?;
+        let frame = if header.kind == self.kind.leaf() {
+            Frame::Leaf {
                 page,
                 header,
                 cell: 0,
-            });
+            }
         } else if header.kind == self.kind.interior() {
-            self.stack.push(Frame::Interior {
+            Frame::Interior {
                 page,
                 header,
                 next: 0,
-            });
+            }
         } else {
             return Err(Error::InvalidDatabase("mismatched b-tree page kind"));
+        };
+        if !self.visited.insert(pgno) {
+            return Err(Error::InvalidDatabase("b-tree page referenced twice"));
         }
+        if matches!(frame, Frame::Leaf { .. }) {
+            let depth = self.stack.len() + 1;
+            match self.leaf_depth {
+                Some(expected) if expected != depth => {
+                    return Err(Error::InvalidDatabase(
+                        "b-tree leaves are at different depths",
+                    ));
+                }
+                Some(_) => {}
+                None => self.leaf_depth = Some(depth),
+            }
+        }
+        self.stack.push(frame);
         Ok(())
     }
 
@@ -442,11 +674,25 @@ impl<'p> Cursor<'p> {
     fn descend_seek(&mut self, root: u32, probe: &Probe<'_>, key_info: &KeyInfo) -> Result<()> {
         let mut pgno = root;
         loop {
+            if !self.visited.insert(pgno) {
+                return Err(Error::InvalidDatabase("b-tree page referenced twice"));
+            }
             let page = self.pager.read_page(pgno)?;
             let header = PageHeader::parse(&page, pgno)?;
 
             let usable = self.pager.header().usable_size();
+            header.validate(&page, usable)?;
             if header.kind == self.kind.leaf() {
+                let depth = self.stack.len() + 1;
+                match self.leaf_depth {
+                    Some(expected) if expected != depth => {
+                        return Err(Error::InvalidDatabase(
+                            "b-tree leaves are at different depths",
+                        ));
+                    }
+                    Some(_) => {}
+                    None => self.leaf_depth = Some(depth),
+                }
                 let cell = find_cell(
                     &mut *self.pager,
                     usable,
@@ -570,17 +816,27 @@ fn compare_probe(
 /// Returns the largest rowid in a table b-tree, in `O(depth)`.
 pub fn max_rowid(pager: &mut Pager, root: u32) -> Result<Option<i64>> {
     let mut pgno = root;
+    let mut visited = HashSet::new();
     loop {
+        if !visited.insert(pgno) {
+            return Err(Error::InvalidDatabase("b-tree page referenced twice"));
+        }
         let page = pager.read_page(pgno)?;
         let header = PageHeader::parse(&page, pgno)?;
+        let usable = pager.header().usable_size();
+        header.validate(&page, usable)?;
         match header.kind {
             PAGE_LEAF_TABLE => {
                 if header.n_cells == 0 {
                     return Ok(None);
                 }
                 let pointer = header.cell_pointer(&page, header.n_cells - 1)?;
-                let (_, offset) = varint::read(&page[pointer..])?;
-                let (rowid, _) = varint::read(&page[pointer + offset..])?;
+                let cell = &page[pointer..];
+                let (_, offset) = varint::read(cell)?;
+                let rest = cell
+                    .get(offset..)
+                    .ok_or(Error::InvalidDatabase("truncated table cell"))?;
+                let (rowid, _) = varint::read(rest)?;
                 return Ok(Some(rowid.cast_signed()));
             }
             PAGE_INTERIOR_TABLE => pgno = read_be_u32(&page, header.header_offset + 8)?,
@@ -662,5 +918,350 @@ impl<'p> IndexCursor<'p> {
             Ok((_, payload)) => Some(Ok(payload)),
             Err(err) => Some(Err(err)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs, path::PathBuf};
+
+    use crate::{
+        error::Error,
+        storage::{
+            btree_write::{BtreeWriter, TreeKind, create_empty_tree},
+            keyinfo::{KeyField, KeyInfo},
+            pager::Pager,
+            record::{self, Collation, Value},
+        },
+    };
+
+    use super::*;
+
+    fn temp_pager(name: &str) -> (PathBuf, Pager) {
+        let dir =
+            std::env::temp_dir().join(format!("rusty-btree-unit-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.db");
+        let _ = fs::remove_file(&db);
+        let pager = Pager::open_or_create_with(&db, 4096, 0).unwrap();
+        (dir, pager)
+    }
+
+    #[test]
+    fn payload_size_helpers_handle_tiny_usable_sizes() {
+        for usable in 0..=40 {
+            for payload in [0, 1, 7, 100, 1000, usize::MAX] {
+                let _ = local_payload_size(usable, payload);
+                let _ = index_local_payload_size(usable, payload);
+            }
+        }
+        // Ordinary sizes still follow the SQLite formula.
+        assert_eq!(local_payload_size(4096, 100), 100);
+        assert_eq!(index_local_payload_size(4096, 100), 100);
+    }
+
+    #[test]
+    fn parse_rejects_invalid_page_type() {
+        let mut page = vec![0_u8; 512];
+        page[0] = 0x01;
+        assert!(matches!(
+            PageHeader::parse(&page, 2),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_pointer_array_past_the_page() {
+        let mut page = vec![0_u8; 512];
+        page[0] = PAGE_LEAF_TABLE;
+        page[3..5].copy_from_slice(&300_u16.to_be_bytes());
+        assert!(matches!(
+            PageHeader::parse(&page, 2),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn cell_pointer_cannot_point_into_the_header() {
+        let mut page = vec![0_u8; 512];
+        page[0] = PAGE_LEAF_TABLE;
+        page[3..5].copy_from_slice(&1_u16.to_be_bytes());
+        page[5..7].copy_from_slice(&500_u16.to_be_bytes());
+        page[8..10].copy_from_slice(&8_u16.to_be_bytes());
+        let header = PageHeader::parse(&page, 2).unwrap();
+        assert!(matches!(
+            header.cell_pointer(&page, 0),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_overlapping_cells() {
+        let mut page = vec![0_u8; 512];
+        page[0] = PAGE_LEAF_TABLE;
+        page[3..5].copy_from_slice(&2_u16.to_be_bytes());
+        page[5..7].copy_from_slice(&400_u16.to_be_bytes());
+        page[8..10].copy_from_slice(&400_u16.to_be_bytes());
+        page[10..12].copy_from_slice(&401_u16.to_be_bytes());
+        // Two table leaf cells of three bytes each, starting one byte apart.
+        page[400] = 1;
+        page[401] = 1;
+        page[402] = 0x41;
+        page[403] = 0x42;
+        let header = PageHeader::parse(&page, 2).unwrap();
+        assert!(matches!(
+            header.validate(&page, 512),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_freeblock_cycles() {
+        let mut page = vec![0_u8; 512];
+        page[0] = PAGE_LEAF_TABLE;
+        page[1..3].copy_from_slice(&100_u16.to_be_bytes());
+        page[5..7].copy_from_slice(&500_u16.to_be_bytes());
+        // A freeblock whose next pointer is itself.
+        page[100..102].copy_from_slice(&100_u16.to_be_bytes());
+        page[102..104].copy_from_slice(&4_u16.to_be_bytes());
+        let header = PageHeader::parse(&page, 2).unwrap();
+        assert!(matches!(
+            header.validate(&page, 512),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_a_cell_past_the_usable_page() {
+        let mut page = vec![0_u8; 512];
+        page[0] = PAGE_LEAF_TABLE;
+        page[3..5].copy_from_slice(&1_u16.to_be_bytes());
+        page[5..7].copy_from_slice(&400_u16.to_be_bytes());
+        page[8..10].copy_from_slice(&400_u16.to_be_bytes());
+        // A 127-byte local payload plus a rowid cannot fit from offset 400.
+        page[400] = 0x7f;
+        page[401] = 0x01;
+        let header = PageHeader::parse(&page, 2).unwrap();
+        assert!(matches!(
+            header.validate(&page, 512),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn huge_payload_length_is_rejected_without_panicking() {
+        let (dir, mut pager) = temp_pager("huge-payload");
+        let mut cell = varint::encode(u64::MAX);
+        cell.push(1); // rowid
+        cell.extend_from_slice(&[0_u8; 16]);
+        assert!(matches!(
+            read_table_leaf_cell(&mut pager, 512, &cell),
+            Err(Error::InvalidDatabase(_))
+        ));
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overflow_chain_cycles_and_short_chains_are_errors() {
+        let (dir, mut pager) = temp_pager("overflow");
+        let page_no = pager.allocate_page().unwrap();
+        let usable = pager.header().usable_size();
+        let page_size = pager.header().page_size as usize;
+        let mut page = vec![0_u8; page_size];
+        page[0..4].copy_from_slice(&page_no.to_be_bytes());
+        pager.write_page(page_no, &page).unwrap();
+        assert!(matches!(
+            assemble_overflow(&mut pager, usable, &[], page_no, usable as usize),
+            Err(Error::InvalidDatabase(_))
+        ));
+        // A chain that ends before the payload is complete.
+        page[0..4].copy_from_slice(&0_u32.to_be_bytes());
+        pager.write_page(page_no, &page).unwrap();
+        assert!(matches!(
+            assemble_overflow(&mut pager, usable, &[], page_no, usable as usize),
+            Err(Error::InvalidDatabase(_))
+        ));
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn table_seek_matches_the_model() {
+        let (dir, mut pager) = temp_pager("table-seek");
+        let root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        let mut model = BTreeMap::new();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            for rowid in [5_i64, 1, 9, -3, 7, 0] {
+                let payload = vec![rowid as u8; 3];
+                writer.insert_row(rowid, &payload).unwrap();
+                model.insert(rowid, payload);
+            }
+        }
+        for probe in [-10, -3, -2, 0, 1, 6, 7, 9, 10] {
+            let mut cursor = TableCursor::seek(&mut pager, root, probe).unwrap();
+            let mut got = Vec::new();
+            while let Some(row) = cursor.next_row() {
+                got.push(row.unwrap());
+            }
+            let expected: Vec<_> = model.range(probe..).map(|(&k, v)| (k, v.clone())).collect();
+            assert_eq!(got, expected, "probe {probe}");
+        }
+        // Empty trees: both a fresh cursor and a seek find nothing.
+        let empty = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        assert!(
+            TableCursor::new(&mut pager, empty)
+                .unwrap()
+                .next_row()
+                .is_none()
+        );
+        assert!(
+            TableCursor::seek(&mut pager, empty, 3)
+                .unwrap()
+                .next_row()
+                .is_none()
+        );
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn drain_index(
+        pager: &mut Pager,
+        root: u32,
+        probe: &[Value],
+        key_info: &KeyInfo,
+    ) -> Vec<Vec<Value>> {
+        let mut cursor = IndexCursor::seek_with_key_info(pager, root, probe, key_info).unwrap();
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next_row() {
+            rows.push(record::parse(&row.unwrap()).unwrap());
+        }
+        rows
+    }
+
+    #[test]
+    fn index_seek_with_key_info_walks_interior_entries() {
+        let (dir, mut pager) = temp_pager("index-seek");
+        let root = create_empty_tree(&mut pager, TreeKind::Index).unwrap();
+        let key_info = KeyInfo::new(vec![
+            KeyField::new(Collation::Binary, false),
+            KeyField::new(Collation::NoCase, true),
+            KeyField::new(Collation::Binary, false),
+            KeyField::new(Collation::Binary, false),
+        ]);
+        let words = ["alpha", "Beta", "gamma", "DELTA", "beta"];
+        let mut entries = Vec::new();
+        for i in 0..80_i64 {
+            entries.push(vec![
+                Value::Integer(i % 7),
+                Value::Text(words[(i as usize) % words.len()].to_string()),
+                Value::Integer(i),
+                Value::Blob(vec![(i & 0xff) as u8; 120]),
+            ]);
+        }
+        {
+            let mut writer = BtreeWriter::index_with_key_info(&mut pager, root, key_info.clone());
+            for offset in 0..entries.len() {
+                let index = (offset * 37) % entries.len();
+                writer
+                    .insert_entry(&record::encode(&entries[index]))
+                    .unwrap();
+            }
+        }
+        let mut sorted = entries.clone();
+        sorted.sort_by(|a, b| key_info.compare_values(a, b));
+        assert_eq!(drain_index(&mut pager, root, &[], &key_info), sorted);
+        for probe in [
+            vec![],
+            vec![Value::Integer(3)],
+            vec![Value::Integer(3), Value::Text("BETA".to_string())],
+            vec![Value::Integer(10)],
+        ] {
+            let expected: Vec<_> = sorted
+                .iter()
+                .filter(|entry| key_info.compare_values(entry, &probe) != Ordering::Less)
+                .cloned()
+                .collect();
+            assert_eq!(
+                drain_index(&mut pager, root, &probe, &key_info),
+                expected,
+                "probe {probe:?}"
+            );
+        }
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cursor_cycle_is_an_error_and_recovers_after_repair() {
+        let (dir, mut pager) = temp_pager("cursor-cycle");
+        let root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            for rowid in 0..400 {
+                writer.insert_row(rowid, &vec![0_u8; 40]).unwrap();
+            }
+        }
+        let original = pager.read_page(root).unwrap();
+        let header = PageHeader::parse(&original, root).unwrap();
+        assert_eq!(header.kind, PAGE_INTERIOR_TABLE);
+        let pointer = header.cell_pointer(&original, 0).unwrap();
+        let mut corrupt = original.clone();
+        corrupt[pointer..pointer + 4].copy_from_slice(&root.to_be_bytes());
+        pager.write_page(root, &corrupt).unwrap();
+        {
+            let mut cursor = TableCursor::new(&mut pager, root).unwrap();
+            let first = cursor.next_row().expect("a row or an error");
+            assert!(matches!(first, Err(Error::InvalidDatabase(_))));
+        }
+        // Repairing the page makes a fresh cursor work again.
+        pager.write_page(root, &original).unwrap();
+        let mut cursor = TableCursor::new(&mut pager, root).unwrap();
+        let mut count = 0;
+        while let Some(row) = cursor.next_row() {
+            row.unwrap();
+            count += 1;
+        }
+        assert_eq!(count, 400);
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cursor_rejects_a_wrong_page_kind_and_recovers() {
+        let (dir, mut pager) = temp_pager("cursor-kind");
+        let root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(1, b"one").unwrap();
+        }
+        let original = pager.read_page(root).unwrap();
+        let mut corrupt = original.clone();
+        corrupt[0] = PAGE_INTERIOR_INDEX;
+        pager.write_page(root, &corrupt).unwrap();
+        assert!(matches!(
+            TableCursor::new(&mut pager, root),
+            Err(Error::InvalidDatabase(_))
+        ));
+        pager.write_page(root, &original).unwrap();
+        assert!(TableCursor::new(&mut pager, root).is_ok());
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn descend_rejects_leaves_at_different_depths() {
+        let (dir, mut pager) = temp_pager("depth");
+        let root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        let other = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        let mut cursor = Cursor::new(&mut pager, root, CursorKind::Table).unwrap();
+        cursor.leaf_depth = Some(3);
+        assert!(matches!(
+            cursor.descend(other),
+            Err(Error::InvalidDatabase(_))
+        ));
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
     }
 }

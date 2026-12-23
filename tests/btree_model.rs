@@ -6,17 +6,21 @@
 //! cell, which localizes a storage bug to a single operation and seed.
 
 use std::{
+    cmp::Ordering,
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use rusty_sqlite::{
     error::Error,
     storage::{
-        btree::{TableCursor, max_rowid},
+        btree::{IndexCursor, TableCursor, max_rowid},
         btree_write::{BtreeWriter, TreeKind, create_empty_tree},
+        keyinfo::{KeyField, KeyInfo},
         pager::Pager,
+        record::{self, Collation, Value},
     },
 };
 
@@ -379,4 +383,208 @@ fn table_btree_splits_a_leaf_into_three_pages() {
         seen,
         vec![(1, 94), (2, 915), (3, 3167), (4, 1642), (5, 4), (6, 43)]
     );
+}
+
+/// A record with a unique id, repeated keys, mixed case text and a payload
+/// large enough to spill into overflow pages.
+fn random_index_record(rng: &mut Rng, id: i64, wild: bool) -> Vec<Value> {
+    let words = [
+        "Alpha", "alpha", "Beta", "beta", "Gamma", "gamma", "delta", "Delta",
+    ];
+    let word = words[usize::try_from(rng.below(words.len() as u64)).unwrap()];
+    let extra_len = if wild { rng.below(700) } else { rng.below(120) };
+    let mut extra = vec![0_u8; usize::try_from(extra_len).unwrap()];
+    for byte in &mut extra {
+        *byte = (rng.next_u64() & 0xff) as u8;
+    }
+    vec![
+        Value::Integer(rng.range(-20, 20)),
+        Value::Text(word.to_owned()),
+        Value::Integer(id),
+        Value::Blob(extra),
+    ]
+}
+
+/// Checks an index cursor seek against the sorted model suffix.
+#[allow(clippy::too_many_arguments)]
+fn check_index_cursor(
+    pager: &mut Pager,
+    root: u32,
+    model: &[Vec<Value>],
+    probe: &[Value],
+    key_info: &KeyInfo,
+    seed: u64,
+    step: usize,
+) {
+    let mut sorted = model.to_vec();
+    sorted.sort_by(|a, b| key_info.compare_values(a, b));
+    let expected: Vec<Vec<Value>> = sorted
+        .into_iter()
+        .filter(|entry| key_info.compare_values(entry, probe) != Ordering::Less)
+        .collect();
+    let mut actual = Vec::new();
+    {
+        let mut cursor = IndexCursor::seek_with_key_info(pager, root, probe, key_info).unwrap();
+        while let Some(row) = cursor.next_row() {
+            actual.push(record::parse(&row.unwrap()).unwrap());
+        }
+    }
+    assert_eq!(
+        actual, expected,
+        "seed {seed:#018x} step {step}: index cursor differs for probe {probe:?}"
+    );
+}
+
+/// Runs random insert/delete/seek operations on an index b-tree and compares
+/// the cursor against a sorted vector model after every batch.
+fn run_index_model(
+    dir: &Path,
+    page_size: u32,
+    seed: u64,
+    operations: usize,
+    batch: usize,
+    wild: bool,
+) {
+    let db = dir.join(format!("index-model-{page_size}-{seed:#x}.db"));
+    let _ = fs::remove_file(&db);
+    let root = {
+        let mut pager = Pager::open_or_create_with(&db, page_size, 0).unwrap();
+        let root = create_empty_tree(&mut pager, TreeKind::Index).unwrap();
+        pager.set_user_version(root).unwrap();
+        pager.commit().unwrap();
+        root
+    };
+    // Mixed ascending, descending and NOCASE fields.
+    let key_info = KeyInfo::new(vec![
+        KeyField::new(Collation::Binary, false),
+        KeyField::new(Collation::NoCase, true),
+        KeyField::new(Collation::Binary, false),
+    ]);
+    let mut rng = Rng::new(seed);
+    let mut model: Vec<Vec<Value>> = Vec::new();
+    let mut next_id = 0_i64;
+    let mut pager = Pager::open_or_create_with(&db, page_size, 0).unwrap();
+    for step in 0..operations {
+        let op = rng.below(100);
+        if op < 60 || model.is_empty() {
+            let values = random_index_record(&mut rng, next_id, wild);
+            next_id += 1;
+            let payload = record::encode(&values);
+            let mut writer = BtreeWriter::index_with_key_info(&mut pager, root, key_info.clone());
+            writer.insert_entry(&payload).unwrap();
+            model.push(values);
+        } else if op < 85 {
+            let index = usize::try_from(rng.below(model.len() as u64)).unwrap();
+            let values = model.swap_remove(index);
+            let payload = record::encode(&values);
+            let mut writer = BtreeWriter::index_with_key_info(&mut pager, root, key_info.clone());
+            assert!(
+                writer.delete_entry(&payload).unwrap(),
+                "seed {seed:#018x} step {step}: deleting an existing index entry failed"
+            );
+        } else {
+            let probe = if rng.below(2) == 0 {
+                Vec::new()
+            } else {
+                let index = usize::try_from(rng.below(model.len() as u64)).unwrap();
+                let entry = &model[index];
+                let fields = usize::try_from(rng.below(entry.len() as u64 + 1)).unwrap();
+                entry[..fields].to_vec()
+            };
+            check_index_cursor(&mut pager, root, &model, &probe, &key_info, seed, step);
+        }
+        if (step + 1) % batch == 0 {
+            pager.commit().unwrap();
+            check_index_cursor(&mut pager, root, &model, &[], &key_info, seed, step);
+        }
+    }
+    pager.commit().unwrap();
+    check_index_cursor(&mut pager, root, &model, &[], &key_info, seed, operations);
+}
+
+#[test]
+fn index_btree_matches_sorted_model() {
+    let dir = TempDir::new("index");
+    for index in 0..2_u64 {
+        let seed = BASE_SEED ^ index.wrapping_mul(0xa5a5_5a5a_1234_9876);
+        run_index_model(&dir.0, 4096, seed, 300, 30, false);
+    }
+}
+
+#[test]
+fn index_btree_matches_sorted_model_small_pages() {
+    let dir = TempDir::new("index-small");
+    run_index_model(&dir.0, 512, BASE_SEED, 200, 20, true);
+}
+
+/// Finds a table's root page by scanning `sqlite_schema` through the b-tree.
+fn root_page_of(pager: &mut Pager, table: &str) -> u32 {
+    let mut cursor = TableCursor::new(pager, 1).unwrap();
+    while let Some(row) = cursor.next_row() {
+        let (_, payload) = row.unwrap();
+        let values = record::parse(&payload).unwrap();
+        let (Some(Value::Text(name)), Some(Value::Integer(root))) = (values.get(1), values.get(3))
+        else {
+            continue;
+        };
+        if name == table {
+            return u32::try_from(*root).unwrap();
+        }
+    }
+    panic!("table {table} not found in sqlite_schema");
+}
+
+/// Reads the oracle-built fixture databases and compares every row with the
+/// reference engine when it is available.
+#[test]
+fn fixture_tables_match_the_reference() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let oracle = Path::new("no rust/sqlite3");
+    if !oracle.exists() {
+        eprintln!(
+            "skipping: reference sqlite3 not found at {}",
+            oracle.display()
+        );
+        return;
+    }
+    for (file, table) in [("sample.db", "apples"), ("created.db", "people")] {
+        let db = fixtures.join(file);
+        if !db.exists() {
+            eprintln!("skipping: fixture {} does not exist", db.display());
+            continue;
+        }
+        let output = Command::new(oracle)
+            .arg(&db)
+            .arg(format!("SELECT * FROM {table};"))
+            .output()
+            .expect("failed to run the reference sqlite3");
+        assert!(
+            output.status.success(),
+            "sqlite3 failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected = String::from_utf8(output.stdout).unwrap();
+
+        let mut pager = Pager::open(&db).unwrap();
+        let root = root_page_of(&mut pager, table);
+        let mut cursor = TableCursor::new(&mut pager, root).unwrap();
+        let mut actual = String::new();
+        while let Some(row) = cursor.next_row() {
+            let (rowid, payload) = row.unwrap();
+            let mut values = record::parse(&payload).unwrap();
+            // An INTEGER PRIMARY KEY column is stored as NULL in the record;
+            // the rowid is its real value, exactly as SELECT * reports it.
+            if matches!(values.first(), Some(Value::Null)) {
+                values[0] = Value::Integer(rowid);
+            }
+            let line = values
+                .iter()
+                .map(Value::to_cli_string)
+                .collect::<Vec<_>>()
+                .join("|");
+            actual.push_str(&line);
+            actual.push('\n');
+        }
+        assert_eq!(actual, expected, "{file}: {table}");
+    }
 }
