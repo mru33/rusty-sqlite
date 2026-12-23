@@ -359,3 +359,27 @@ fn replace_fills_not_null_from_default() {
         "NOT NULL constraint failed: m.b",
     );
 }
+
+// D10: a BEFORE UPDATE trigger fired by DO UPDATE may rewrite or delete the
+// row; the upsert then reloads unassigned columns or skips the row.
+#[test]
+fn upsert_update_honours_before_trigger_changes() {
+    assert_script(
+        "upsert_before_trigger_rewrites",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);\
+         INSERT INTO t VALUES(1, 10, 100);\
+         CREATE TRIGGER bu BEFORE UPDATE ON t BEGIN UPDATE t SET b = 999 WHERE id = OLD.id; END;\
+         INSERT INTO t VALUES(1, 20, 200) ON CONFLICT(id) DO UPDATE SET a = excluded.a \
+             RETURNING id, a, b;\
+         SELECT * FROM t;",
+    );
+    assert_script(
+        "upsert_before_trigger_deletes",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);\
+         INSERT INTO t VALUES(1, 10, 100);\
+         CREATE TRIGGER bu BEFORE UPDATE ON t BEGIN DELETE FROM t WHERE id = OLD.id; END;\
+         INSERT INTO t VALUES(1, 20, 200) ON CONFLICT(id) DO UPDATE SET a = excluded.a \
+             RETURNING id, a, b;\
+         SELECT * FROM t;",
+    );
+}

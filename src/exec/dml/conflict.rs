@@ -351,6 +351,14 @@ pub(in crate::exec) fn upsert_update(
     compute_generated(def, &mut new_values, Some(new_rowid), false)?;
     check_strict_types(table, def, &new_values)?;
     let resolved = image_values(&new_values, alias_index, new_rowid);
+    let assigned_indices: Vec<usize> = assignments
+        .iter()
+        .filter_map(|(column, _)| {
+            def.columns
+                .iter()
+                .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+        })
+        .collect();
 
     let old_image = RowImage::collated(
         columns.clone(),
@@ -388,6 +396,31 @@ pub(in crate::exec) fn upsert_update(
         return Ok(None);
     }
 
+    // A BEFORE trigger may have deleted the row or changed columns this DO
+    // UPDATE did not assign; skip it or reload those columns.
+    let Some(current) = lookup_aliased(pager, root, &columns, alias_index, existing_rowid, def)?
+    else {
+        return Ok(None);
+    };
+    for (index, value) in current.iter().enumerate() {
+        if Some(index) != alias_index && !assigned_indices.contains(&index) {
+            new_values[index] = value.clone();
+        }
+    }
+    if let Some(index) = alias_index {
+        new_values[index] = Value::Null;
+    }
+    compute_generated(def, &mut new_values, Some(new_rowid), false)?;
+    check_strict_types(table, def, &new_values)?;
+    let resolved = image_values(&new_values, alias_index, new_rowid);
+    let new_image = RowImage::collated(
+        columns.clone(),
+        resolved.clone(),
+        Some(new_rowid),
+        collations.clone(),
+    )
+    .with_alias_index(alias_index);
+
     let mut check_values = new_values.clone();
     if let Some(index) = alias_index {
         check_values[index] = Value::Integer(new_rowid);
@@ -396,22 +429,14 @@ pub(in crate::exec) fn upsert_update(
     if new_rowid != existing_rowid {
         check_rowid_conflict(pager, root, new_rowid, table, alias_index, def)?;
     }
-    delete_index_entries(pager, indexes, &existing_resolved, Some(existing_rowid))?;
+    delete_index_entries(pager, indexes, &current, Some(existing_rowid))?;
     check_index_conflicts(pager, indexes, &resolved, table, def)?;
     insert_index_entries(pager, indexes, &resolved, Some(new_rowid))?;
     BtreeWriter::table(pager, root).delete_row(existing_rowid)?;
     let payload = encode_stored(def, &new_values, pager.header().text_encoding);
     BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;
-    let assigned_indices: Vec<usize> = assignments
-        .iter()
-        .filter_map(|(column, _)| {
-            def.columns
-                .iter()
-                .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
-        })
-        .collect();
     check_child_foreign_keys(pager, table, def, &resolved, Some(&assigned_indices))?;
-    parent_foreign_key_actions(pager, table, def, &existing_resolved, Some(&resolved))?;
+    parent_foreign_key_actions(pager, table, def, &current, Some(&resolved))?;
 
     let returned = if returning.is_empty() {
         None
