@@ -653,7 +653,9 @@ impl Pager {
     /// Opens an explicit transaction.
     pub fn begin(&mut self) -> Result<()> {
         if self.in_transaction {
-            return Err(Error::Unsupported("nested transactions"));
+            return Err(Error::Message(
+                "cannot start a transaction within a transaction".to_owned(),
+            ));
         }
         self.in_transaction = true;
         if self.is_memory() {
@@ -665,7 +667,9 @@ impl Pager {
     /// Commits an explicit transaction.
     pub fn commit_transaction(&mut self) -> Result<()> {
         if !self.in_transaction {
-            return Err(Error::Unsupported("no transaction is active"));
+            return Err(Error::Message(
+                "cannot commit - no transaction is active".to_owned(),
+            ));
         }
         self.commit()?;
         self.in_transaction = false;
@@ -676,7 +680,9 @@ impl Pager {
     /// Discards all changes of the current transaction.
     pub fn rollback(&mut self) -> Result<()> {
         if !self.in_transaction {
-            return Err(Error::Unsupported("no transaction is active"));
+            return Err(Error::Message(
+                "cannot rollback - no transaction is active".to_owned(),
+            ));
         }
         self.discard();
         self.in_transaction = false;
@@ -764,7 +770,7 @@ impl Pager {
                 savepoint.name.eq_ignore_ascii_case(name)
                     && savepoint.name != memory::MEMORY_BASELINE
             })
-            .ok_or_else(|| Error::Constraint(format!("no such savepoint: {name}")))
+            .ok_or_else(|| Error::Message(format!("no such savepoint: {name}")))
     }
 
     /// Throws away staged pages and any journal that has not reached the

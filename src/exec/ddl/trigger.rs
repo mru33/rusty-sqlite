@@ -56,6 +56,12 @@ pub(in crate::exec) fn execute_create_trigger(
         }
         _ => {}
     }
+    if create.body.is_empty() {
+        return Err(Error::Syntax {
+            message: "near \"END\": syntax error".to_owned(),
+            offset: 0,
+        });
+    }
 
     let schema_rowid = max_rowid(pager, 1)?
         .checked_add(1)

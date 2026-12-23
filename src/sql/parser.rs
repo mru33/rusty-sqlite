@@ -1027,7 +1027,7 @@ impl<'a> Parser<'a> {
                 && self.peek_is_keyword(Keyword::On)
                 && self.peek_at_is_word(1, "conflict")
             {
-                return self.syntax("ON CONFLICT clause must be the last one");
+                return self.syntax("near \"ON\": syntax error");
             }
             upserts.push(Upsert { target, action });
         }
@@ -1457,9 +1457,6 @@ impl<'a> Parser<'a> {
         let mut body = Vec::new();
         loop {
             if self.eat_keyword(Keyword::End) {
-                if body.is_empty() {
-                    return self.syntax("near \"END\": syntax error");
-                }
                 break;
             }
             let statement = self.parse_one_statement()?;
@@ -3150,7 +3147,7 @@ impl<'a> Parser<'a> {
 }
 
 fn only_integer_pk() -> Error {
-    Error::Constraint("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY".to_owned())
+    Error::Message("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY".to_owned())
 }
 
 /// Validates a parsed table definition that the grammar alone cannot judge:
@@ -3205,6 +3202,19 @@ fn validate_table_def(name: &str, def: &TableDef) -> Result<()> {
         return Err(Error::Message(format!(
             "generated column loop on \"{column}\""
         )));
+    }
+    for check in &def.checks {
+        let mut names = Vec::new();
+        crate::sql::ast::collect_column_names(check, &mut names);
+        for name in names {
+            if !def
+                .columns
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case(&name))
+            {
+                return Err(Error::NoSuchColumn(name));
+            }
+        }
     }
     Ok(())
 }

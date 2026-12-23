@@ -110,6 +110,8 @@ const SUPPORTED: &[&str] = &[
      CREATE TRIGGER tr AFTER INSERT ON t BEGIN REPLACE INTO t VALUES(9); END; \
      INSERT INTO t VALUES(3); SELECT * FROM t ORDER BY a;",
     "CREATE TABLE t(a); CREATE INDEX i ON t(a); SELECT * FROM t INDEXED BY i;",
+    "REINDEX;",
+    "CREATE TABLE t(a); CREATE INDEX i ON t(a); REINDEX t; REINDEX i; REINDEX main.i;",
     "WITH c AS MATERIALIZED (SELECT 1) SELECT * FROM c;",
     "WITH c AS NOT MATERIALIZED (SELECT 1) SELECT * FROM c;",
     "CREATE TABLE t(a); INSERT INTO t AS x VALUES(1); SELECT * FROM t;",
@@ -127,7 +129,6 @@ const DEFERRED: &[&str] = &[
     "EXPLAIN SELECT 1;",
     "EXPLAIN QUERY PLAN SELECT 1;",
     "ANALYZE;",
-    "REINDEX;",
     "SELECT '{\"a\":1}' -> 'a';",
     "SELECT '{\"a\":1}' ->> 'a';",
     "SELECT 'a' REGEXP 'a';",
@@ -140,6 +141,7 @@ const REJECTED: &[&str] = &[
     "CREATE TABLE t(a); SELECT * FROM t USING(a);",
     "PRAGMA foo=x'00';",
     "CREATE TABLE t(a); SELECT * FROM t INDEXED BY nope;",
+    "REINDEX nope;",
 ];
 
 #[test]
@@ -213,6 +215,64 @@ fn rejected_grammar_is_rejected() {
     assert!(
         failures.is_empty(),
         "grammar not rejected:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+/// Statements whose engine error message must match the reference exactly.
+const MESSAGES: &[&str] = &[
+    "BEGIN; BEGIN;",
+    "COMMIT;",
+    "ROLLBACK;",
+    "ROLLBACK TO nope;",
+    "CREATE TABLE t(a) WITHOUT ROWID;",
+    "CREATE TABLE t(a PRIMARY KEY AUTOINCREMENT);",
+    "CREATE TABLE t(a CHECK (b > 0));",
+    "CREATE TABLE t(a); CREATE TRIGGER tr AFTER INSERT ON t BEGIN END;",
+];
+
+/// The engine message inside the reference CLI's error output.
+fn oracle_error(db: &Path, sql: &str) -> Option<String> {
+    let output = Command::new(SQLITE3).arg(db).arg(sql).output().unwrap();
+    if output.status.success() {
+        return None;
+    }
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.lines()
+        .find_map(|line| {
+            line.split_once("argument: ")
+                .map(|(_, rest)| rest.trim().to_owned())
+        })
+        .or_else(|| Some(text.trim().to_owned()))
+}
+
+#[test]
+fn error_messages_match_reference() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let mut failures = Vec::new();
+    for (index, sql) in MESSAGES.iter().enumerate() {
+        let (oracle_db, ours_db) = setup(&format!("messages-{index}"));
+        let expected = oracle_error(&oracle_db, sql).expect("reference accepted the statement");
+        let actual = ours(&ours_db, sql)
+            .expect_err("ours accepted the statement")
+            .to_string();
+        if actual != expected {
+            failures.push(format!(
+                "sql: {sql}\n  ours:   {actual:?}\n  sqlite: {expected:?}"
+            ));
+        }
+        let _ = fs::remove_dir_all(oracle_db.parent().unwrap());
+    }
+    assert!(
+        failures.is_empty(),
+        "message mismatches:\n{}",
         failures.join("\n\n")
     );
 }

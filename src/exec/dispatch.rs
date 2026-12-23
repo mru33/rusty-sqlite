@@ -327,8 +327,33 @@ pub(in crate::exec) fn execute_statement(
         }
         Statement::Explain { .. } => Err(Error::Unsupported("EXPLAIN")),
         Statement::Analyze { .. } => Err(Error::Unsupported("ANALYZE")),
-        Statement::Reindex { .. } => Err(Error::Unsupported("REINDEX")),
+        Statement::Reindex { schema, name } => {
+            execute_reindex(pager, schema.as_deref(), name.as_deref())?;
+            Ok(empty_result())
+        }
     }
+}
+
+/// `REINDEX`: our b-trees are always consistent, so this validates the target
+/// and does nothing.
+fn execute_reindex(pager: &mut Pager, schema: Option<&str>, name: Option<&str>) -> Result<()> {
+    ensure_writable_schema(pager, schema)?;
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let entries = schema::load(pager)?;
+    if entries
+        .iter()
+        .any(|entry| entry.name.eq_ignore_ascii_case(name))
+    {
+        return Ok(());
+    }
+    if schema.is_none() && Collation::from_name(name).is_some() {
+        return Ok(());
+    }
+    Err(Error::Message(
+        "unable to identify the object to be reindexed".to_owned(),
+    ))
 }
 
 /// Runs `f` against the pager of `target`.
