@@ -361,7 +361,7 @@ fn exit_codes_reflect_errors() {
     // A SQL error after valid statements exits non-zero.
     let (success, _, stderr) = run_cli(&db, "INSERT INTO c VALUES(2);\nSELECT * FROM missing;\n");
     assert!(!success, "a script with an error must exit non-zero");
-    assert!(!stderr.is_empty());
+    assert_ne!(stderr, "");
 
     // A dot-command error exits non-zero too.
     let (success, _, _) = run_cli(&db, ".mode bogus\n");
