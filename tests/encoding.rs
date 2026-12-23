@@ -256,6 +256,33 @@ fn nul_bytes_match_reference_for_order_and_equality() {
     );
 }
 
+/// Empty TEXT, embedded NULs and a long multi-byte TEXT value stored by the
+/// reference engine must decode to the same bytes and type. `length()` and
+/// `substr()` are avoided for the NUL rows: SQLite stops at the first NUL while
+/// this engine keeps going, a known divergence outside the record format.
+#[test]
+fn text_storage_edge_cases_match_reference() {
+    let long: String = "é漢😀a".repeat(150);
+    check(
+        "text-edges",
+        &format!(
+            "CREATE TABLE t(k INTEGER PRIMARY KEY, s TEXT);\
+             INSERT INTO t(s) VALUES\
+                 (''), (CAST(x'00' AS TEXT)), (CAST(x'610062' AS TEXT)),\
+                 ('{long}'), (NULL);"
+        ),
+        &[
+            "SELECT k, typeof(s), hex(s) FROM t ORDER BY k",
+            "SELECT k, typeof(s), length(s) FROM t WHERE k = 1 OR k = 4 OR k = 5 ORDER BY k",
+            "SELECT k, hex(s) FROM t ORDER BY s, k",
+            "SELECT count(*) FROM t WHERE s = ''",
+            "SELECT count(*) FROM t WHERE s IS NULL",
+            "SELECT k FROM t WHERE s = CAST(x'610062' AS TEXT)",
+            "SELECT hex(max(s)), hex(min(s)) FROM t",
+        ],
+    );
+}
+
 /// TEXT and BLOB with the same bytes are distinct types, compare differently
 /// and sort text before blob.
 #[test]

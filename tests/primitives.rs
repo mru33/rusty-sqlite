@@ -251,6 +251,89 @@ fn blob_values_match_reference_sqlite() {
     );
 }
 
+/// One value at every integer storage width (record serial types 1..=6 plus
+/// the 0/1 shortcuts). The reference engine writes the records; every query
+/// must decode the same type and value.
+fn setup_integers() -> PathBuf {
+    let db = setup("integers");
+    sqlite3(
+        &db,
+        "CREATE TABLE i(id INTEGER PRIMARY KEY, a INTEGER);\
+         INSERT INTO i(a) VALUES\
+             (-9223372036854775808), (9223372036854775807),\
+             (-140737488355329), (-140737488355328), (-140737488355327),\
+             (140737488355327), (140737488355328),\
+             (-2147483649), (-2147483648), (2147483647), (2147483648),\
+             (-8388609), (-8388608), (8388607), (8388608),\
+             (-32769), (-32768), (32767), (32768),\
+             (-129), (-128), (127), (128),\
+             (-2), (-1), (0), (1), (2);",
+    );
+    db
+}
+
+const INTEGER_QUERIES: &[&str] = &[
+    "SELECT id, typeof(a), a FROM i ORDER BY id",
+    "SELECT id, a FROM i ORDER BY a, id",
+    "SELECT count(*) FROM i WHERE a = -9223372036854775808",
+    "SELECT count(*) FROM i WHERE a = 9223372036854775807",
+    "SELECT id FROM i WHERE a > 0 ORDER BY id",
+    "SELECT id FROM i WHERE a BETWEEN -32768 AND 32768 ORDER BY id",
+    "SELECT min(a), max(a), count(*), sum(a) FROM i",
+];
+
+#[test]
+fn integer_storage_widths_match_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup_integers();
+    let mut failures = Vec::new();
+    for query in INTEGER_QUERIES {
+        check(&db, query, &mut failures);
+    }
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "integer width mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+/// Integers spanning every storage width written by our encode path must be
+/// read back identically by the reference engine.
+#[test]
+fn integers_written_by_us_are_read_back_by_reference() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let reference = setup("int_write_ref");
+    let ours_db = setup("int_write_ours");
+    let seed = "CREATE TABLE w(id INTEGER PRIMARY KEY, a INTEGER);";
+    for db in [&reference, &ours_db] {
+        sqlite3(db, seed);
+    }
+    let values = "(0), (1), (-1), (127), (128), (-129), (32768), (-32769),\
+         (8388608), (-8388609), (2147483648), (-2147483649),\
+         (140737488355328), (-140737488355329),\
+         (9223372036854775807), (-9223372036854775808)";
+    sqlite3(&reference, &format!("INSERT INTO w(a) VALUES {values};"));
+    {
+        let mut pager = Pager::open_rw(&ours_db).expect("failed to open the database for writing");
+        executor::execute_all(&mut pager, &format!("INSERT INTO w(a) VALUES {values};"))
+            .expect("inserting integers failed");
+    }
+
+    let query = "SELECT id, typeof(a), a, quote(a) FROM w ORDER BY id";
+    let expected = sqlite3(&reference, query);
+    let actual = sqlite3(&ours_db, query);
+    let _ = fs::remove_dir_all(reference.parent().unwrap());
+    let _ = fs::remove_dir_all(ours_db.parent().unwrap());
+    assert_eq!(actual.trim_end(), expected.trim_end());
+}
+
 /// BLOBs inserted through our write path must be stored byte for byte, as
 /// read back by the reference engine.
 #[test]

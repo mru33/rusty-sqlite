@@ -519,7 +519,9 @@ pub fn field_count(payload: &[u8]) -> Result<usize> {
     let mut header = varint_len;
     let mut count = 0;
     while header < header_size {
-        let (_, len) = varint::read(&payload[header..])?;
+        // Restrict the serial-type varint to the header, exactly like `parse`:
+        // it must never consume the first body byte.
+        let (_, len) = varint::read(&payload[header..header_size])?;
         header += len;
         count += 1;
     }
@@ -940,5 +942,370 @@ mod tests {
             Value::Blob(vec![0, 1, 2]),
         ];
         assert_eq!(parse(&encode(&values)).unwrap(), values);
+    }
+
+    /// Deterministic xorshift64 PRNG: property tests need no dependency and
+    /// reproduce exactly on every run.
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut value = *state;
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        *state = value;
+        value
+    }
+
+    /// One value per integer width boundary (serial types 1..=6, 8 and 9).
+    const INTEGER_BOUNDARIES: &[i64] = &[
+        i64::MIN,
+        i64::MIN + 1,
+        -(1i64 << 47) - 1,
+        -(1i64 << 47),
+        -(1i64 << 47) + 1,
+        (1i64 << 47) - 1,
+        1i64 << 47,
+        (1i64 << 47) + 1,
+        i32::MIN as i64 - 1,
+        i32::MIN as i64,
+        i32::MIN as i64 + 1,
+        i32::MAX as i64 - 1,
+        i32::MAX as i64,
+        i32::MAX as i64 + 1,
+        -8_388_609,
+        -8_388_608,
+        8_388_607,
+        8_388_608,
+        -32_769,
+        -32_768,
+        32_767,
+        32_768,
+        -129,
+        -128,
+        127,
+        128,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+
+    fn random_integer(state: &mut u64) -> i64 {
+        if xorshift(state) & 1 == 0 {
+            let index = (xorshift(state) as usize) % INTEGER_BOUNDARIES.len();
+            INTEGER_BOUNDARIES[index]
+        } else {
+            xorshift(state) as i64
+        }
+    }
+
+    fn random_text(state: &mut u64) -> String {
+        const CHARS: &[char] = &[
+            'a', 'Z', '0', ' ', '\0', '\u{7f}', 'é', '漢', '😀', '\u{301}',
+        ];
+        let len = (xorshift(state) % 12) as usize;
+        (0..len)
+            .map(|_| CHARS[(xorshift(state) as usize) % CHARS.len()])
+            .collect()
+    }
+
+    fn random_blob(state: &mut u64) -> Vec<u8> {
+        let len = (xorshift(state) % 16) as usize;
+        (0..len).map(|_| xorshift(state) as u8).collect()
+    }
+
+    /// Random value of every storage class. NaN reals are excluded because
+    /// they intentionally decode as NULL; they have their own test.
+    fn random_value(state: &mut u64) -> Value {
+        match xorshift(state) % 5 {
+            0 => Value::Null,
+            1 => Value::Integer(random_integer(state)),
+            2 => {
+                let real = f64::from_bits(xorshift(state));
+                Value::Real(if real.is_nan() { 0.5 } else { real })
+            }
+            3 => Value::Text(random_text(state)),
+            _ => Value::Blob(random_blob(state)),
+        }
+    }
+
+    #[test]
+    fn integer_boundaries_use_the_smallest_width_and_round_trip() {
+        for &value in INTEGER_BOUNDARIES {
+            let payload = encode(&[Value::Integer(value)]);
+            assert_eq!(
+                parse(&payload).unwrap(),
+                vec![Value::Integer(value)],
+                "{value}"
+            );
+            // Integer serial types are always one byte here, so payload[1] is
+            // the serial type and the rest is the body.
+            let expected_width = match value {
+                0 | 1 => 0,
+                v if (-128..=127).contains(&v) => 1,
+                v if (-32_768..=32_767).contains(&v) => 2,
+                v if (-8_388_608..=8_388_607).contains(&v) => 3,
+                v if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v) => 4,
+                v if (-(1i64 << 47)..(1i64 << 47)).contains(&v) => 6,
+                _ => 8,
+            };
+            assert_eq!(payload.len(), 2 + expected_width, "{value}");
+        }
+    }
+
+    #[test]
+    fn extreme_integers_encode_as_eight_byte_two_s_complement() {
+        let payload = encode(&[Value::Integer(i64::MIN)]);
+        assert_eq!(&payload[2..], &i64::MIN.to_be_bytes());
+        let payload = encode(&[Value::Integer(i64::MAX)]);
+        assert_eq!(&payload[2..], &i64::MAX.to_be_bytes());
+    }
+
+    #[test]
+    fn real_edge_cases_round_trip_and_nan_reads_as_null() {
+        let reals = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            std::f64::consts::PI,
+            1.0e308,
+            5.0e-324,
+        ];
+        for real in reals {
+            let payload = encode(&[Value::Real(real)]);
+            assert_eq!(parse(&payload).unwrap(), vec![Value::Real(real)], "{real}");
+        }
+        // Every NaN bit pattern (quiet, signaling, negative) reads as NULL,
+        // like SQLite.
+        for bits in [
+            f64::NAN.to_bits(),
+            (-f64::NAN).to_bits(),
+            0x7ff0_0000_0000_0001,
+            0xfff8_0000_0000_0000,
+        ] {
+            let mut payload = vec![0x02, 0x07];
+            payload.extend_from_slice(&bits.to_be_bytes());
+            assert_eq!(parse(&payload).unwrap(), vec![Value::Null], "{bits:#x}");
+        }
+    }
+
+    #[test]
+    fn text_and_blob_edge_cases_round_trip() {
+        let values = vec![
+            Value::Text(String::new()),
+            Value::Blob(Vec::new()),
+            Value::Text("a\0b".to_owned()),
+            Value::Text("\0".to_owned()),
+            Value::Text("é漢😀".to_owned()),
+            Value::Blob(vec![0]),
+            Value::Blob(vec![0xff; 3]),
+        ];
+        let payload = encode(&values);
+        assert_eq!(parse(&payload).unwrap(), values);
+        // Empty text is serial 13 and the empty blob serial 12; both have no
+        // body bytes.
+        assert_eq!(encode(&[Value::Text(String::new())]), vec![0x02, 13]);
+        assert_eq!(encode(&[Value::Blob(Vec::new())]), vec![0x02, 12]);
+    }
+
+    #[test]
+    fn large_payloads_round_trip() {
+        // Big enough that the field serial types and the header size itself
+        // need multi-byte varints.
+        let text = "ab\0é".repeat(40_000);
+        let blob: Vec<u8> = (0..100_000).map(|index| (index % 251) as u8).collect();
+        let values = vec![Value::Text(text), Value::Blob(blob), Value::Null];
+        let payload = encode(&values);
+        assert_ne!(payload[1] & 0x80, 0, "serial type should be multi-byte");
+        assert_eq!(parse(&payload).unwrap(), values);
+        assert_eq!(field_count(&payload).unwrap(), 3);
+
+        // Enough fields that the header size itself needs a multi-byte varint.
+        let many = vec![Value::Null; 200];
+        let payload = encode(&many);
+        assert_ne!(payload[0] & 0x80, 0, "header size should be multi-byte");
+        assert_eq!(parse(&payload).unwrap(), many);
+        assert_eq!(field_count(&payload).unwrap(), 200);
+    }
+
+    #[test]
+    fn invalid_utf8_text_is_a_clear_error() {
+        // serial = 13 + 2 * len for TEXT; each body is invalid UTF-8.
+        for body in [vec![0x80], vec![0xc3, 0x28], vec![0xed, 0xa0, 0x80]] {
+            let serial = 13 + 2 * body.len() as u64;
+            let mut payload = vec![0x02, u8::try_from(serial).unwrap()];
+            payload.extend_from_slice(&body);
+            match parse(&payload) {
+                Err(Error::Unsupported(what)) => assert_eq!(what, "non-UTF-8 text"),
+                other => panic!("expected an Unsupported error, got {other:?}"),
+            }
+            let targets = [FieldTarget { field: 0, out: 0 }];
+            let mut out = [Value::Null];
+            assert!(matches!(
+                decode_projected(&payload, &targets, &mut out),
+                Err(Error::Unsupported("non-UTF-8 text"))
+            ));
+            // field_count only walks the header, so it still counts the field.
+            assert_eq!(field_count(&payload).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn malformed_headers_are_rejected() {
+        // Header size 0 is impossible: the size varint itself is one byte.
+        assert!(matches!(parse(&[0x00]), Err(Error::InvalidDatabase(_))));
+        // Header size beyond the payload.
+        assert!(matches!(
+            parse(&[0x05, 0x00]),
+            Err(Error::InvalidDatabase(_))
+        ));
+        // Header claims a body byte the payload does not have.
+        assert!(matches!(
+            parse(&[0x02, 0x04]),
+            Err(Error::InvalidDatabase(_))
+        ));
+        // Empty payload: not even the header size can be read.
+        assert!(matches!(parse(&[]), Err(Error::InvalidDatabase(_))));
+        // A header with no fields is a valid empty record.
+        assert_eq!(parse(&[0x01]).unwrap(), Vec::new());
+        assert_eq!(field_count(&[0x01]).unwrap(), 0);
+    }
+
+    #[test]
+    fn field_count_does_not_read_past_the_header() {
+        // Header size 2, then a two-byte serial-type varint that would
+        // otherwise consume the first body byte.
+        let payload = [0x02, 0x80, 0x01, 0x2a];
+        assert!(matches!(parse(&payload), Err(Error::InvalidDatabase(_))));
+        assert!(matches!(
+            field_count(&payload),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn random_records_round_trip() {
+        let mut state = 0x0123_4567_89ab_cdef;
+        for _ in 0..1000 {
+            let len = (xorshift(&mut state) % 16) as usize;
+            let values: Vec<Value> = (0..len).map(|_| random_value(&mut state)).collect();
+            let payload = encode(&values);
+            assert_eq!(parse(&payload).unwrap(), values);
+            assert_eq!(field_count(&payload).unwrap(), values.len());
+
+            let targets: Vec<FieldTarget> = (0..values.len())
+                .map(|field| FieldTarget { field, out: field })
+                .collect();
+            let mut out = vec![Value::Null; values.len()];
+            decode_projected(&payload, &targets, &mut out).unwrap();
+            assert_eq!(out, values);
+        }
+    }
+
+    /// The state `decode_projected` must leave behind: fields are visited in
+    /// record order, so for a shared output slot the later field wins, and
+    /// absent fields leave the slot untouched.
+    fn expected_projection(
+        values: &[Value],
+        targets: &[FieldTarget],
+        out_len: usize,
+    ) -> Vec<Value> {
+        let mut out = vec![Value::Null; out_len];
+        for (field, value) in values.iter().enumerate() {
+            for target in targets.iter().filter(|target| target.field == field) {
+                out[target.out] = value.clone();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn projected_decode_matches_full_decode_for_random_targets() {
+        let mut state = 0xdead_beef_cafe_f00d;
+        for _ in 0..500 {
+            let len = (xorshift(&mut state) % 10) as usize;
+            let values: Vec<Value> = (0..len).map(|_| random_value(&mut state)).collect();
+            let payload = encode(&values);
+            let out_len = 1 + (xorshift(&mut state) % 8) as usize;
+            let target_count = (xorshift(&mut state) % 10) as usize;
+            // Fields may be absent (>= len), repeated, and share slots.
+            let mut targets: Vec<FieldTarget> = (0..target_count)
+                .map(|_| FieldTarget {
+                    field: (xorshift(&mut state) % (len as u64 + 3)) as usize,
+                    out: (xorshift(&mut state) % out_len as u64) as usize,
+                })
+                .collect();
+            let expected = expected_projection(&values, &targets, out_len);
+
+            // Sorted targets take the cursor fast path.
+            targets.sort_by_key(|target| target.field);
+            let mut out = vec![Value::Null; out_len];
+            decode_projected(&payload, &targets, &mut out).unwrap();
+            assert_eq!(out, expected, "sorted {targets:?}");
+
+            // Shuffled targets take the rescanning path. The expected result
+            // is unchanged because a shared slot is decided by field order.
+            for index in (1..targets.len()).rev() {
+                let swap = (xorshift(&mut state) % (index as u64 + 1)) as usize;
+                targets.swap(index, swap);
+            }
+            let mut out = vec![Value::Null; out_len];
+            decode_projected(&payload, &targets, &mut out).unwrap();
+            assert_eq!(out, expected, "shuffled {targets:?}");
+        }
+    }
+
+    #[test]
+    fn projected_decode_handles_duplicate_and_unsorted_targets() {
+        let values = vec![
+            Value::Text("zero".into()),
+            Value::Real(2.5),
+            Value::Integer(-7),
+            Value::Blob(vec![1, 2, 3]),
+        ];
+        let payload = encode(&values);
+
+        // The same field twice, into two slots.
+        let targets = [
+            FieldTarget { field: 2, out: 0 },
+            FieldTarget { field: 2, out: 1 },
+        ];
+        let mut out = vec![Value::Null; 2];
+        decode_projected(&payload, &targets, &mut out).unwrap();
+        assert_eq!(out, vec![Value::Integer(-7), Value::Integer(-7)]);
+
+        // Unsorted targets, two fields sharing one output slot: the later
+        // field wins because fields are visited in record order.
+        let targets = [
+            FieldTarget { field: 3, out: 0 },
+            FieldTarget { field: 1, out: 0 },
+            FieldTarget { field: 0, out: 1 },
+        ];
+        let mut out = vec![Value::Null; 2];
+        decode_projected(&payload, &targets, &mut out).unwrap();
+        // fields are visited 0, 1, 3: the last write to slot 0 is field 3.
+        assert_eq!(out, vec![values[3].clone(), values[0].clone()]);
+    }
+
+    #[test]
+    fn projected_decode_leaves_absent_fields_untouched() {
+        let payload = encode(&[Value::Integer(5)]);
+        let targets = [
+            FieldTarget { field: 0, out: 0 },
+            FieldTarget { field: 5, out: 1 },
+        ];
+        let sentinel = Value::Text("sentinel".into());
+        let mut out = vec![sentinel.clone(), sentinel];
+        decode_projected(&payload, &targets, &mut out).unwrap();
+        assert_eq!(out, vec![Value::Integer(5), Value::Text("sentinel".into())]);
     }
 }

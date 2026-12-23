@@ -148,4 +148,104 @@ mod tests {
         assert_eq!(&out[..6], b"prefix");
         assert_eq!(read(&out[6..]).unwrap(), (300, 2));
     }
+
+    /// Deterministic xorshift64 PRNG: property tests need no dependency and
+    /// reproduce exactly on every run.
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut value = *state;
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        *state = value;
+        value
+    }
+
+    #[test]
+    fn encoded_len_matches_the_byte_boundaries() {
+        assert_eq!(encoded_len(0), 1);
+        assert_eq!(encoded_len(0x7f), 1);
+        assert_eq!(encoded_len(0x80), 2);
+        // A k-byte varint (k < 9) carries 7*k bits, so it spans
+        // 2^(7*(k-1)) ..= 2^(7*k) - 1.
+        for width in 2..=8u32 {
+            let min = 1u64 << (7 * (width - 1));
+            let max = (1u64 << (7 * width)) - 1;
+            assert_eq!(encoded_len(min), width as usize, "min of {width}");
+            assert_eq!(encoded_len(max), width as usize, "max of {width}");
+            assert_eq!(encoded_len(min - 1), width as usize - 1, "below {width}");
+            assert_eq!(encoded_len(max + 1), width as usize + 1, "above {width}");
+        }
+        // The ninth byte carries a full 8 bits, so everything above
+        // 2^56 - 1 needs nine bytes.
+        assert_eq!(encoded_len(1 << 56), 9);
+        assert_eq!(encoded_len(u64::MAX), 9);
+    }
+
+    #[test]
+    fn every_short_value_round_trips() {
+        for value in 0..=2000u64 {
+            let encoded = encode(value);
+            assert_eq!(encoded.len(), encoded_len(value), "{value}");
+            assert_eq!(read(&encoded).unwrap(), (value, encoded.len()), "{value}");
+        }
+    }
+
+    #[test]
+    fn random_values_round_trip() {
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..10_000 {
+            let value = xorshift(&mut state);
+            let encoded = encode(value);
+            assert_eq!(encoded.len(), encoded_len(value), "{value}");
+            assert_eq!(read(&encoded).unwrap(), (value, encoded.len()), "{value}");
+            let mut appended = Vec::new();
+            encode_into(value, &mut appended);
+            assert_eq!(appended, encoded, "{value}");
+        }
+    }
+
+    #[test]
+    fn accepts_non_canonical_padding() {
+        // Redundant leading 0x80 groups decode to the same value; SQLite's
+        // reader accepts them too.
+        assert_eq!(read(&[0x80, 0x00]).unwrap(), (0, 2));
+        assert_eq!(read(&[0x80, 0x81, 0x00]).unwrap(), (128, 3));
+        assert_eq!(read(&[0x80, 0x80, 0x01]).unwrap(), (1, 3));
+    }
+
+    #[test]
+    fn truncated_nine_byte_varint_errors_at_every_prefix() {
+        let encoded = encode(u64::MAX);
+        assert_eq!(encoded.len(), 9);
+        for len in 0..encoded.len() {
+            assert!(
+                matches!(read(&encoded[..len]), Err(Error::InvalidDatabase(_))),
+                "prefix of length {len} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn read_stops_at_the_first_terminal_byte() {
+        let mut buf = encode(300);
+        let consumed = buf.len();
+        buf.extend_from_slice(&[0xff, 0xff, 0xff]);
+        assert_eq!(read(&buf).unwrap(), (300, consumed));
+    }
+
+    #[test]
+    fn concatenated_varints_decode_in_sequence() {
+        let values = [0, 127, 128, u64::MAX, (1 << 56) - 1, 1 << 56, 42];
+        let mut buf = Vec::new();
+        for value in values {
+            encode_into(value, &mut buf);
+        }
+        let mut offset = 0;
+        for value in values {
+            let (decoded, len) = read(&buf[offset..]).unwrap();
+            assert_eq!(decoded, value);
+            offset += len;
+        }
+        assert_eq!(offset, buf.len());
+    }
 }
