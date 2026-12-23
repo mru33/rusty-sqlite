@@ -1,0 +1,32 @@
+name: rusty-sqlite
+
+services:
+  rusty:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        UID: ${HOST_UID:-1000}
+        GID: ${HOST_GID:-1000}
+    image: rusty-sqlite:dev
+    working_dir: /work
+    environment:
+      CARGO_HOME: /usr/local/cargo
+      RUSTUP_HOME: /usr/local/rustup
+      CARGO_TERM_COLOR: always
+    volumes:
+      # The checkout itself; edits on the host are visible immediately.
+      - .:/work
+      # Build caches. Named volumes survive `docker compose down` and keep
+      # rebuilds of this dependency-free crate fast.
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-git:/usr/local/cargo/git
+      # scripts/bench.sh looks for ./target/release/rusty-sqlite, so the cache
+      # lives at the normal target/ location rather than a custom dir.
+      - target-cache:/work/target
+    command: ["bash"]
+
+volumes:
+  cargo-registry:
+  cargo-git:
+  target-cache:

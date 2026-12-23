@@ -1,0 +1,10 @@
+# Keep the build context small: the source is bind-mounted at run time anyway.
+.git/
+target/
+no rust/
+tmp/
+fixtures/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
