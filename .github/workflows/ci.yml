@@ -16,8 +16,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # This repository uses SHA-256 object ids, and a shallow checkout tries
+      # to fetch the commit by its id, which the remote cannot resolve
+      # ("couldn't find remote ref <sha>"). A full fetch goes through the refs
+      # instead.
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust (stable, rustfmt + clippy)
         uses: dtolnay/rust-toolchain@stable
@@ -70,6 +76,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust (stable, rustfmt + clippy)
         uses: dtolnay/rust-toolchain@stable
