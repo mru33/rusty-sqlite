@@ -211,6 +211,38 @@ fn json_functions_match_reference_sqlite() {
     check_queries("json", EMPTY_SEED, JSON_QUERIES);
 }
 
+/// Aggregate functions added after the first scalar batch.
+const AGGREGATE_QUERIES: &[&str] = &[
+    // string_agg is group_concat with a mandatory separator
+    "SELECT string_agg(x,'-') FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT NULL UNION ALL SELECT 3)",
+    "SELECT quote(string_agg(x,'-')) FROM (SELECT x FROM (SELECT 1 AS x) WHERE 0)",
+    "SELECT string_agg(x,'') FROM (SELECT 'a' AS x UNION ALL SELECT 'b')",
+    // median
+    "SELECT median(x) FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3)",
+    "SELECT median(x) FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4)",
+    "SELECT median(x) FROM (SELECT 4 AS x UNION ALL SELECT 1 UNION ALL SELECT NULL UNION ALL SELECT 3)",
+    "SELECT quote(median(x)) FROM (SELECT 1 AS x WHERE 0)",
+    "SELECT median(-2.5), median(7), median(NULL)",
+    // percentile family
+    "SELECT percentile(x,0), percentile(x,25), percentile(x,50), percentile(x,100) FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4)",
+    "SELECT percentile_cont(x,0), percentile_cont(x,0.25), percentile_cont(x,0.5), percentile_cont(x,1) FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4)",
+    "SELECT percentile_disc(x,0), percentile_disc(x,0.25), percentile_disc(x,0.5), percentile_disc(x,1) FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4)",
+    "SELECT quote(percentile(x,50)), quote(percentile_cont(x,0.5)), quote(percentile_disc(x,0.5)) FROM (SELECT x FROM (SELECT 1 AS x) WHERE 0)",
+    "SELECT percentile(x,'50'), percentile_cont(x,'0.5'), percentile_disc(x,0.5) FROM (SELECT 1 AS x UNION ALL SELECT 2)",
+    // json aggregates
+    "SELECT json_group_array(x) FROM (SELECT 1 AS x UNION ALL SELECT 'a' UNION ALL SELECT NULL UNION ALL SELECT 2.5)",
+    "SELECT json_group_array(x) FROM (SELECT 1 AS x WHERE 0)",
+    "SELECT json_group_object(k,v) FROM (SELECT 'a' AS k, 1 AS v UNION ALL SELECT 'b', 'x' UNION ALL SELECT 'a', 2)",
+    "SELECT json_group_object(k,v) FROM (SELECT 1 AS k, 1 AS v)",
+    "SELECT json_group_object(k,v) FROM (SELECT 'a' AS k, NULL AS v)",
+    "SELECT json_group_object(k,v) FROM (SELECT NULL AS k, 1 AS v)",
+];
+
+#[test]
+fn aggregate_functions_match_reference_sqlite() {
+    check_queries("aggregate", EMPTY_SEED, AGGREGATE_QUERIES);
+}
+
 /// Functions whose result depends on the build, so there is no oracle value
 /// to compare: they must be consistent with this engine's own state instead.
 #[test]

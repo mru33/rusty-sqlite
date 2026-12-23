@@ -417,7 +417,9 @@ fn in_subquery_result(
 #[must_use]
 pub fn is_aggregate(name: &str, arg_count: usize) -> bool {
     match name.to_ascii_lowercase().as_str() {
-        "count" | "sum" | "total" | "avg" | "group_concat" => true,
+        "count" | "sum" | "total" | "avg" | "group_concat" | "string_agg" | "median"
+        | "percentile" | "percentile_cont" | "percentile_disc" | "json_group_array"
+        | "json_group_object" => true,
         "min" | "max" => arg_count <= 1,
         _ => false,
     }

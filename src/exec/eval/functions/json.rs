@@ -528,6 +528,24 @@ fn parse_argument(value: &Value) -> Result<Json> {
     parse_json(&value.to_cli_string()).map_err(|_| malformed())
 }
 
+/// Renders the JSON array built by `json_group_array`.
+pub(crate) fn group_array(items: &[Value]) -> Result<Value> {
+    let mut values = Vec::with_capacity(items.len());
+    for item in items {
+        values.push(json_from_sql(item)?);
+    }
+    Ok(Value::Text(render(&Json::Array(values))))
+}
+
+/// Renders the JSON object built by `json_group_object`.
+pub(crate) fn group_object(pairs: &[(Value, Value)]) -> Result<Value> {
+    let mut members = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        members.push((key.to_cli_string(), json_from_sql(value)?));
+    }
+    Ok(Value::Text(render(&Json::Object(members))))
+}
+
 // ---------------------------------------------------------------------------
 // Functions
 // ---------------------------------------------------------------------------
