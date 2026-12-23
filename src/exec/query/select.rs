@@ -133,13 +133,17 @@ pub(in crate::exec) fn execute_select_scalar(
         .iter()
         .map(|(expr, _)| scope_collation(expr, &source.tables, outer))
         .collect();
+    let group_collations: Vec<Collation> = group_by
+        .iter()
+        .map(|expr| scope_collation(expr, &source.tables, outer))
+        .collect();
 
     // The rows windows run over: one per group for an aggregate query, one
     // per source row otherwise.
     let aggregate_query = is_aggregate_query(select, &order_terms);
     let mut eval_rows: Vec<EvalRow> = Vec::new();
     if aggregate_query {
-        for group in group_indices(&source, &group_by, outer, pager)? {
+        for group in group_indices(&source, &group_by, &group_collations, outer, pager)? {
             if let Some(having) = &having {
                 let group_rows: Vec<&SourceRow> =
                     group.iter().map(|&index| &source.rows[index]).collect();
@@ -242,10 +246,16 @@ pub(in crate::exec) fn execute_select_scalar(
             }
         }
     }
-    sort_rows_by_keys(&mut rows, &order_terms);
+    // DISTINCT keeps the first row of each group of equal result rows and
+    // ORDER BY then sorts those representatives, as SQLite does.
     if select.distinct {
-        rows = dedupe(rows);
+        let collations: Vec<Collation> = column_metas
+            .iter()
+            .map(|meta| meta.collation.unwrap_or_default())
+            .collect();
+        rows = dedupe(rows, &collations);
     }
+    sort_rows_by_keys(&mut rows, &order_terms);
 
     let rows = rows
         .into_iter()
@@ -456,6 +466,10 @@ pub(in crate::exec) fn vector_aggregate(
 
     let table = layout.table_row(&[]);
     let context = RowContext::new(std::slice::from_ref(&table));
+    let group_collations: Vec<Collation> = group_by
+        .iter()
+        .map(|expr| eval::sort_collation(expr, &context))
+        .collect();
     let mut synthetic = ColumnLayout {
         table: info.name.clone(),
         columns: Vec::new(),
@@ -464,9 +478,7 @@ pub(in crate::exec) fn vector_aggregate(
     };
     for (index, expression) in group_by.iter().enumerate() {
         synthetic.columns.push(group_column_name(index));
-        synthetic
-            .collations
-            .push(eval::sort_collation(expression, &context));
+        synthetic.collations.push(group_collations[index]);
         synthetic
             .affinities
             .push(eval::expression_affinity(expression, &context).unwrap_or(Affinity::Blob));
@@ -493,7 +505,7 @@ pub(in crate::exec) fn vector_aggregate(
     };
 
     let mut input = vector_input(info, layout, select.filter.as_ref(), bounds)?;
-    let mut aggregate = HashAggregate::new(group_by, aggregates, layout.clone());
+    let mut aggregate = HashAggregate::new(group_by, aggregates, layout.clone(), group_collations);
     while let Some(batch) = input.scan.next_batch(pager)? {
         let batch = match &input.filter {
             Some(filter) => filter.apply(&batch, &input.layout)?,

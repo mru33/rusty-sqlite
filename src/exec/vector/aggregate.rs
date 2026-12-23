@@ -8,11 +8,11 @@ use crate::{
         accumulator::Accumulator,
         batch::Batch,
         eval::{self, RowContext},
-        values::{hash_values, values_equal},
+        executor::{compare_values_with, hash_values_with, values_equal_with},
         vector::{ColumnLayout, batch_row_values},
     },
     sql::ast::Expr,
-    storage::record::Value,
+    storage::record::{Collation, Value},
 };
 
 /// One aggregate call to compute.
@@ -62,6 +62,8 @@ struct Group {
 /// Groups rows by a key and folds aggregate arguments into accumulators.
 pub struct HashAggregate {
     group_by: Vec<Expr>,
+    /// Collation of each GROUP BY term, parallel to `group_by`.
+    collations: Vec<Collation>,
     aggregates: Vec<AggregateSpec>,
     layout: ColumnLayout,
     groups: Vec<Group>,
@@ -71,9 +73,15 @@ pub struct HashAggregate {
 impl HashAggregate {
     /// Creates an aggregation.
     #[must_use]
-    pub fn new(group_by: Vec<Expr>, aggregates: Vec<AggregateSpec>, layout: ColumnLayout) -> Self {
+    pub fn new(
+        group_by: Vec<Expr>,
+        aggregates: Vec<AggregateSpec>,
+        layout: ColumnLayout,
+        collations: Vec<Collation>,
+    ) -> Self {
         Self {
             group_by,
+            collations,
             aggregates,
             layout,
             groups: Vec::new(),
@@ -98,12 +106,11 @@ impl HashAggregate {
                 .iter()
                 .map(|expr| eval::eval(expr, &context))
                 .collect::<Result<Vec<_>>>()?;
-            let hash = hash_values(&key);
+            let hash = hash_values_with(&key, &self.collations);
             let existing = self.buckets.get(&hash).and_then(|candidates| {
-                candidates
-                    .iter()
-                    .copied()
-                    .find(|&group| values_equal(&self.groups[group].key, &key))
+                candidates.iter().copied().find(|&group| {
+                    values_equal_with(&self.groups[group].key, &key, &self.collations)
+                })
             });
             let index = if let Some(group) = existing {
                 group
@@ -171,7 +178,8 @@ impl HashAggregate {
             return Ok(Batch::from_columns(vec![Vec::new(); width]));
         }
         // The scalar path sorts groups by key; the vector path must match.
-        groups.sort_by(|left, right| compare_keys(&left.key, &right.key));
+        let collations = &self.collations;
+        groups.sort_by(|left, right| compare_values_with(&left.key, &right.key, collations));
         let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(groups.len()); width];
         for group in groups {
             for (slot, value) in columns.iter_mut().zip(group.key) {
@@ -184,17 +192,6 @@ impl HashAggregate {
         }
         Ok(Batch::from_columns(columns))
     }
-}
-
-/// Lexicographic comparison of two GROUP BY keys, like SQLite's sorter.
-fn compare_keys(left: &[Value], right: &[Value]) -> std::cmp::Ordering {
-    left.iter()
-        .zip(right)
-        .find_map(|(left, right)| match left.sort_cmp(right) {
-            std::cmp::Ordering::Equal => None,
-            ordering => Some(ordering),
-        })
-        .unwrap_or(std::cmp::Ordering::Equal)
 }
 
 impl AggregateSpec {

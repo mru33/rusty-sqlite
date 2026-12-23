@@ -91,7 +91,20 @@ pub(in crate::exec) fn order_column_expr(
             }
             if target == 0 {
                 return match table.merged.get(index).and_then(Option::as_ref) {
-                    Some(merge) => Ok(merge_to_expr(tables, merge)),
+                    Some(merge) => {
+                        // The merged expression (a COALESCE) carries no
+                        // collation of its own: restore the column's.
+                        let expr = merge_to_expr(tables, merge);
+                        let collation = table.collations.get(index).copied().unwrap_or_default();
+                        Ok(if collation == Collation::Binary {
+                            expr
+                        } else {
+                            Expr::Collate {
+                                expr: Box::new(expr),
+                                collation: collation.name().to_owned(),
+                            }
+                        })
+                    }
                     None => Ok(Expr::Column {
                         table: Some(table.name.clone()),
                         name: table.columns[index].clone(),
@@ -148,17 +161,13 @@ pub(in crate::exec) fn resolve_order_expr(expr: &Expr, select: &Select) -> Resul
     Ok(expr.clone())
 }
 
-pub(in crate::exec) fn dedupe(rows: Vec<KeyedRow>) -> Vec<KeyedRow> {
+/// Removes duplicate result rows, comparing each column with its collation
+/// and keeping the first row of every equal run.
+pub(in crate::exec) fn dedupe(rows: Vec<KeyedRow>, collations: &[Collation]) -> Vec<KeyedRow> {
     let mut out: Vec<KeyedRow> = Vec::new();
     'row: for entry in rows {
         for existing in &out {
-            if existing.1.len() == entry.1.len()
-                && existing
-                    .1
-                    .iter()
-                    .zip(&entry.1)
-                    .all(|(a, b)| a.sort_cmp(b) == Ordering::Equal)
-            {
+            if values_equal_with(&existing.1, &entry.1, collations) {
                 continue 'row;
             }
         }

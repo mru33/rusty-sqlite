@@ -13,13 +13,29 @@ pub(in crate::exec) fn execute_compound_with_outer(
     compound: &Compound,
     outer: Option<&RowContext<'_>>,
 ) -> Result<QueryResult> {
+    Ok(execute_compound_output(pager, compound, outer)?.0)
+}
+
+/// Runs a compound SELECT, also returning the metadata of its result columns
+/// (taken from the leftmost SELECT, as SQLite does).
+pub(in crate::exec) fn execute_compound_output(
+    pager: &mut Pager,
+    compound: &Compound,
+    outer: Option<&RowContext<'_>>,
+) -> Result<(QueryResult, Vec<ColumnMeta>)> {
     let mut compound = compound.clone();
     normalize_compound(pager, &mut compound)?;
     let compound = &compound;
 
-    let mut result = execute_select_with_outer(pager, &compound.parts[0], outer)?;
+    let first = execute_select_scalar(pager, &compound.parts[0], outer)?;
+    let mut result = first.result;
+    let column_metas = first.columns;
+    let collations: Vec<Collation> = column_metas
+        .iter()
+        .map(|meta| meta.collation.unwrap_or_default())
+        .collect();
     for (op, part) in compound.ops.iter().zip(&compound.parts[1..]) {
-        let next = execute_select_with_outer(pager, part, outer)?;
+        let next = execute_select_scalar(pager, part, outer)?.result;
         if next.columns.len() != result.columns.len() {
             return Err(Error::Constraint(format!(
                 "SELECTs to the left and right of {} do not have the same number of result columns",
@@ -28,20 +44,36 @@ pub(in crate::exec) fn execute_compound_with_outer(
         }
         result.rows = match op {
             CompoundOp::UnionAll => result.rows.into_iter().chain(next.rows).collect(),
-            CompoundOp::Union => dedupe_values(result.rows.into_iter().chain(next.rows).collect()),
+            CompoundOp::Union => {
+                let mut rows = union_values(result.rows, next.rows, &collations);
+                sort_values(&mut rows, &collations);
+                rows
+            }
             CompoundOp::Intersect => {
-                let right = dedupe_values(next.rows);
-                dedupe_values(result.rows)
+                let right = dedupe_values(next.rows, &collations);
+                let mut rows: Vec<Vec<Value>> = dedupe_values(result.rows, &collations)
                     .into_iter()
-                    .filter(|row| right.iter().any(|other| rows_equal(other, row)))
-                    .collect()
+                    .filter(|row| {
+                        right
+                            .iter()
+                            .any(|other| values_equal_with(other, row, &collations))
+                    })
+                    .collect();
+                sort_values(&mut rows, &collations);
+                rows
             }
             CompoundOp::Except => {
-                let right = dedupe_values(next.rows);
-                dedupe_values(result.rows)
+                let right = dedupe_values(next.rows, &collations);
+                let mut rows: Vec<Vec<Value>> = dedupe_values(result.rows, &collations)
                     .into_iter()
-                    .filter(|row| !right.iter().any(|other| rows_equal(other, row)))
-                    .collect()
+                    .filter(|row| {
+                        !right
+                            .iter()
+                            .any(|other| values_equal_with(other, row, &collations))
+                    })
+                    .collect();
+                sort_values(&mut rows, &collations);
+                rows
             }
         };
     }
@@ -56,7 +88,8 @@ pub(in crate::exec) fn execute_compound_with_outer(
         }
         result.rows.sort_by(|left, right| {
             for (index, descending) in &terms {
-                let ordering = left[*index].sort_cmp(&right[*index]);
+                let collation = collations.get(*index).copied().unwrap_or_default();
+                let ordering = left[*index].sort_cmp_with(&right[*index], collation);
                 let ordering = if *descending {
                     ordering.reverse()
                 } else {
@@ -77,7 +110,33 @@ pub(in crate::exec) fn execute_compound_with_outer(
         .skip(offset)
         .take(limit.unwrap_or(usize::MAX))
         .collect();
-    Ok(result)
+    Ok((result, column_metas))
+}
+
+/// Sorts compound result rows by every column's collation.
+pub(in crate::exec) fn sort_values(rows: &mut [Vec<Value>], collations: &[Collation]) {
+    rows.sort_by(|left, right| compare_values_with(left, right, collations));
+}
+
+/// SQLite's UNION: each side keeps its first row per group of equal rows,
+/// and the right side replaces the left side's representative. This is what
+/// a merge of the two sorted runs produces when ties prefer the right run.
+pub(in crate::exec) fn union_values(
+    left: Vec<Vec<Value>>,
+    right: Vec<Vec<Value>>,
+    collations: &[Collation],
+) -> Vec<Vec<Value>> {
+    let mut rows = dedupe_values(left, collations);
+    for row in dedupe_values(right, collations) {
+        match rows
+            .iter_mut()
+            .find(|existing| rows_equal(existing, &row, collations))
+        {
+            Some(existing) => *existing = row,
+            None => rows.push(row),
+        }
+    }
+    rows
 }
 
 pub(in crate::exec) fn compound_op_name(op: CompoundOp) -> &'static str {
@@ -123,19 +182,22 @@ pub(in crate::exec) fn compound_limits(
     Ok((limit, offset))
 }
 
-pub(in crate::exec) fn rows_equal(left: &[Value], right: &[Value]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(a, b)| a.sort_cmp(b) == Ordering::Equal)
+pub(in crate::exec) fn rows_equal(
+    left: &[Value],
+    right: &[Value],
+    collations: &[Collation],
+) -> bool {
+    values_equal_with(left, right, collations)
 }
 
-pub(in crate::exec) fn dedupe_values(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+pub(in crate::exec) fn dedupe_values(
+    rows: Vec<Vec<Value>>,
+    collations: &[Collation],
+) -> Vec<Vec<Value>> {
     let mut out: Vec<Vec<Value>> = Vec::new();
     'row: for row in rows {
         for existing in &out {
-            if rows_equal(existing, &row) {
+            if rows_equal(existing, &row, collations) {
                 continue 'row;
             }
         }

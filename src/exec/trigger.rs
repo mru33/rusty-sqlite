@@ -218,11 +218,7 @@ fn is_rowid_name(name: &str) -> bool {
 }
 
 fn collation_name(collation: Collation) -> &'static str {
-    match collation {
-        Collation::Binary => "BINARY",
-        Collation::NoCase => "NOCASE",
-        Collation::RTrim => "RTRIM",
-    }
+    collation.name()
 }
 
 /// A substituted pseudo-column value, keeping its declared collation and

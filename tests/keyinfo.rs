@@ -339,11 +339,7 @@ fn random_cell(state: &mut u64) -> Cell {
 const COLUMNS: [&str; 3] = ["a", "b", "c"];
 
 fn collation_sql(collation: Collation) -> &'static str {
-    match collation {
-        Collation::Binary => "BINARY",
-        Collation::NoCase => "NOCASE",
-        Collation::RTrim => "RTRIM",
-    }
+    collation.name()
 }
 
 fn random_spec(state: &mut u64) -> Vec<(Collation, bool)> {

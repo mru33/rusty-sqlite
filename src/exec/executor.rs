@@ -50,8 +50,6 @@ use super::trigger::{self, Event as TriggerEvent, Outcome as TriggerOutcome, Row
 
 use super::vacuum;
 
-use super::values::{hash_values, values_equal};
-
 use super::vector::{
     BatchSource, ColumnLayout, DEFAULT_BATCH_ROWS,
     aggregate::{AggregateSpec, HashAggregate, aggregate_column_name, group_column_name},
@@ -283,8 +281,14 @@ impl SubqueryHooks for ExecutorHooks<'_> {
                 (columns, output.result.rows)
             }
             Query::Compound(compound) => {
-                let result = execute_compound_with_outer(self.pager, compound, Some(context))?;
-                let columns = vec![eval::SubqueryColumn::default(); result.columns.len()];
+                let (result, metas) = execute_compound_output(self.pager, compound, Some(context))?;
+                let columns = metas
+                    .iter()
+                    .map(|meta| eval::SubqueryColumn {
+                        affinity: meta.affinity,
+                        collation: meta.collation,
+                    })
+                    .collect();
                 (columns, result.rows)
             }
         };

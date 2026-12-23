@@ -268,12 +268,12 @@ pub(in crate::exec) fn frame_contains_aggregate(frame: &FrameSpec) -> bool {
 ///
 /// SQLite sorts the groups by their keys (a sorter, not a hash table), so the
 /// output order is the key order, not the order the rows first produced a
-/// key. Keys compare with the BINARY collation here, which is the collation
-/// grouping equality uses. Without GROUP BY there is a single group, even
-/// when it is empty.
+/// key. Each key term compares with the collation of its expression.
+/// Without GROUP BY there is a single group, even when it is empty.
 pub(in crate::exec) fn group_indices(
     source: &Source,
     group_by: &[Expr],
+    group_collations: &[Collation],
     outer: Option<&RowContext<'_>>,
     pager: &mut Pager,
 ) -> Result<Vec<Vec<usize>>> {
@@ -291,12 +291,12 @@ pub(in crate::exec) fn group_indices(
             .map(|expr| eval::eval_with(expr, &context, &mut hooks))
             .collect::<Result<Vec<_>>>()?;
 
-        let hash = hash_values(&key);
+        let hash = hash_values_with(&key, group_collations);
         let candidates = buckets.entry(hash).or_default();
         let existing = candidates
             .iter()
             .copied()
-            .find(|&group| values_equal(&groups[group].0, &key));
+            .find(|&group| values_equal_with(&groups[group].0, &key, group_collations));
         if let Some(group) = existing {
             groups[group].1.push(index);
         } else {
@@ -304,19 +304,8 @@ pub(in crate::exec) fn group_indices(
             groups.push((key, vec![index]));
         }
     }
-    groups.sort_by(|(left, _), (right, _)| compare_group_keys(left, right));
+    groups.sort_by(|(left, _), (right, _)| compare_values_with(left, right, group_collations));
     Ok(groups.into_iter().map(|(_, indices)| indices).collect())
-}
-
-/// Lexicographic comparison of two GROUP BY keys, like SQLite's sorter.
-fn compare_group_keys(left: &[Value], right: &[Value]) -> Ordering {
-    left.iter()
-        .zip(right)
-        .find_map(|(left, right)| match left.sort_cmp(right) {
-            Ordering::Equal => None,
-            ordering => Some(ordering),
-        })
-        .unwrap_or(Ordering::Equal)
 }
 
 /// Evaluates an expression that may contain aggregate functions over a
@@ -756,7 +745,7 @@ pub(in crate::exec) fn aggregate(
         for value in values {
             if !unique
                 .iter()
-                .any(|seen| seen.sort_cmp(&value) == Ordering::Equal)
+                .any(|seen| seen.sort_cmp_with(&value, collation) == Ordering::Equal)
             {
                 unique.push(value);
             }
