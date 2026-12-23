@@ -7,7 +7,7 @@
 # bind-mounted at /work by docker-compose.yml, so rebuilds are only needed when
 # the toolchain or system packages change.
 
-FROM rust:1-slim-bookworm
+FROM rust:1-slim-trixie
 
 # Match the host user so files written through the bind mount stay owned by
 # the invoking user. The wrapper scripts pass these in from `id -u`/`id -g`.
