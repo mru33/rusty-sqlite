@@ -463,13 +463,53 @@ fn execute_in_attached(pager: &mut Pager, statement: &Statement) -> Result<Optio
     let Some(index) = attached_target_of(pager, statement)? else {
         return Ok(None);
     };
+    // INSERT ... SELECT: SQLite resolves the source query against the whole
+    // connection (main first), not against the target database, so evaluate it
+    // here and insert its rows into the attached database.
+    if let Statement::Insert(insert) = statement
+        && let InsertSource::Select(query) = &insert.source
+    {
+        let rows = execute_query(pager, query)?.rows;
+        let values: Vec<Vec<Expr>> = rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| Expr::Literal(literal_value(value)))
+                    .collect()
+            })
+            .collect();
+        let mut inner = insert.clone();
+        inner.schema = None;
+        inner.source = InsertSource::Values(values);
+        return execute_on_attached(pager, index, &Statement::Insert(inner)).map(Some);
+    }
+    execute_on_attached(pager, index, statement).map(Some)
+}
+
+/// The AST literal for a stored value.
+fn literal_value(value: Value) -> Literal {
+    match value {
+        Value::Null => Literal::Null,
+        Value::Integer(value) => Literal::Integer(value),
+        Value::Real(value) => Literal::Real(value),
+        Value::Text(value) => Literal::Text(value),
+        Value::Blob(value) => Literal::Blob(value),
+    }
+}
+
+/// Runs `statement` on the attached database at `index`.
+fn execute_on_attached(
+    pager: &mut Pager,
+    index: usize,
+    statement: &Statement,
+) -> Result<QueryResult> {
     let inner = without_schema(statement);
     let foreign_keys = pager.foreign_keys();
     let defer_foreign_keys = pager.defer_foreign_keys();
     let recursive_triggers = pager.recursive_triggers();
     let in_transaction = pager.in_transaction();
     let Some(sub) = pager.attached_mut(index) else {
-        return Ok(None);
+        return Err(Error::TableNotFound(String::new()));
     };
     sub.set_foreign_keys(foreign_keys);
     sub.set_defer_foreign_keys(defer_foreign_keys);
@@ -490,7 +530,7 @@ fn execute_in_attached(pager: &mut Pager, statement: &Statement) -> Result<Optio
     if result.is_err() && owns_transaction {
         let _ = sub.rollback();
     }
-    result.map(Some)
+    result
 }
 
 /// The attach-order index of the database a statement targets, if any.

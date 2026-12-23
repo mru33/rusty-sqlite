@@ -152,6 +152,25 @@ fn assert_error_matches_oracle(tag: &str, script: impl Fn(&Fixtures) -> String) 
 }
 
 #[test]
+fn insert_select_across_schemas() {
+    assert_write_matches_oracle("insert-select", |fixtures| {
+        let aux = fixtures.aux.display();
+        let aux2 = fixtures.aux2.display();
+        format!(
+            "ATTACH '{aux}' AS aux; ATTACH '{aux2}' AS aux2; \
+             INSERT INTO aux.t SELECT a + 1000 FROM main.t; \
+             INSERT INTO aux.t SELECT a FROM aux2.t; \
+             INSERT INTO aux.t SELECT max(a) FROM t; \
+             INSERT INTO aux.t SELECT 7 RETURNING a; \
+             INSERT INTO aux.t SELECT a FROM aux.t WHERE a > 100 ORDER BY a; \
+             SELECT * FROM aux.t ORDER BY a; \
+             SELECT * FROM main.t ORDER BY a; \
+             SELECT * FROM aux2.t ORDER BY a;"
+        )
+    });
+}
+
+#[test]
 fn multi_database_transactions() {
     assert_write_matches_oracle("txn", |fixtures| {
         let aux = fixtures.aux.display();
@@ -204,6 +223,38 @@ fn savepoints_across_databases() {
              ROLLBACK TO sp_outer; \
              RELEASE sp_outer; \
              SELECT * FROM aux.t ORDER BY a;"
+        )
+    });
+}
+
+#[test]
+fn attaching_after_a_savepoint_mirrors_it() {
+    assert_write_matches_oracle("late-attach", |fixtures| {
+        let aux = fixtures.aux.display();
+        let aux2 = fixtures.aux2.display();
+        format!(
+            "ATTACH '{aux}' AS aux; BEGIN; \
+             INSERT INTO aux.t VALUES (500); \
+             SAVEPOINT s; \
+             ATTACH '{aux2}' AS late; \
+             INSERT INTO late.t VALUES (501); \
+             ROLLBACK TO s; \
+             SELECT * FROM late.t ORDER BY a; \
+             SELECT * FROM aux.t ORDER BY a; \
+             RELEASE s; \
+             COMMIT; \
+             SELECT * FROM aux.t ORDER BY a;"
+        )
+    });
+}
+
+#[test]
+fn detach_after_rollback() {
+    assert_write_matches_oracle("detach-rollback", |fixtures| {
+        let aux = fixtures.aux.display();
+        format!(
+            "ATTACH '{aux}' AS aux; BEGIN; INSERT INTO aux.t VALUES (1); ROLLBACK; \
+             DETACH aux; PRAGMA database_list;"
         )
     });
 }
@@ -263,6 +314,14 @@ fn memory_and_empty_attach() {
          ATTACH '' AS scratch; \
          CREATE TABLE scratch.y(z); \
          INSERT INTO scratch.y VALUES (7); \
+         SELECT * FROM scratch.y; \
+         BEGIN; \
+         INSERT INTO scratch.y VALUES (8); \
+         ROLLBACK; \
+         SELECT * FROM scratch.y; \
+         BEGIN; \
+         INSERT INTO scratch.y VALUES (9); \
+         COMMIT; \
          SELECT * FROM scratch.y; \
          DETACH mem; \
          PRAGMA database_list;"
@@ -335,6 +394,91 @@ fn attaching_a_locked_database_reports_busy() {
     drop(pager);
     drop(holder);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn attached_database_with_a_different_page_size() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let fixtures = fixtures("pagesize");
+    // Rebuild aux with 512-byte pages so its journal differs from main's.
+    oracle_ok(
+        &fixtures.aux,
+        "PRAGMA page_size=512; VACUUM; CREATE TABLE small(s); INSERT INTO small VALUES (1);",
+    );
+    let mut pager = Pager::open_rw(&fixtures.main).unwrap();
+    executor::execute_all(
+        &mut pager,
+        &format!(
+            "ATTACH '{}' AS aux; BEGIN; INSERT INTO aux.small VALUES (2); \
+             INSERT INTO t VALUES (3); COMMIT;",
+            fixtures.aux.display()
+        ),
+    )
+    .unwrap();
+    drop(pager);
+    assert_eq!(oracle_ok(&fixtures.aux, "PRAGMA page_size;").trim(), "512");
+    assert_eq!(
+        oracle_ok(&fixtures.aux, "SELECT group_concat(s) FROM small;").trim(),
+        "1,2"
+    );
+    assert_eq!(
+        oracle_ok(&fixtures.main, "PRAGMA integrity_check;").trim(),
+        "ok"
+    );
+}
+
+#[test]
+fn writable_attach_from_a_read_only_main_database() {
+    let fixtures_no_oracle = std::env::temp_dir().join(format!(
+        "rusty-sqlite-attach-ro-main-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&fixtures_no_oracle);
+    fs::create_dir_all(&fixtures_no_oracle).unwrap();
+    let main = fixtures_no_oracle.join("main.db");
+    let aux = fixtures_no_oracle.join("aux.db");
+    {
+        let mut pager = Pager::open_or_create(&main).unwrap();
+        executor::execute(&mut pager, "CREATE TABLE m(x)").unwrap();
+        executor::execute_all(
+            &mut pager,
+            &format!(
+                "ATTACH '{}' AS aux; CREATE TABLE aux.a(y); INSERT INTO aux.a VALUES (1);",
+                aux.display()
+            ),
+        )
+        .unwrap();
+        executor::execute(&mut pager, "DETACH aux").unwrap();
+    }
+
+    let mut reader = Pager::open(&main).unwrap();
+    assert!(!reader.is_writable());
+    executor::execute_all(
+        &mut reader,
+        &format!(
+            "ATTACH '{}' AS aux; INSERT INTO aux.a VALUES (2);",
+            aux.display()
+        ),
+    )
+    .unwrap();
+    drop(reader);
+
+    let mut reopened = Pager::open_rw(&aux).unwrap();
+    let rows = executor::execute(&mut reopened, "SELECT y FROM a ORDER BY y")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![
+            vec![rusty_sqlite::storage::record::Value::Integer(1)],
+            vec![rusty_sqlite::storage::record::Value::Integer(2)],
+        ]
+    );
+    drop(reopened);
+    let _ = fs::remove_dir_all(&fixtures_no_oracle);
 }
 
 #[test]
