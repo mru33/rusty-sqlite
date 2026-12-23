@@ -73,7 +73,17 @@ impl ColumnLayout {
 /// The logical values of one batch row.
 #[must_use]
 pub fn batch_row_values(batch: &Batch, logical: usize) -> Vec<Value> {
-    (0..batch.width())
-        .map(|column| batch.value(column, logical).cloned().unwrap_or(Value::Null))
-        .collect()
+    let mut values = Vec::with_capacity(batch.width());
+    batch_row_values_into(batch, logical, &mut values);
+    values
+}
+
+/// Fills `out` with the logical values of one batch row, reusing its
+/// allocation across rows.
+pub fn batch_row_values_into(batch: &Batch, logical: usize, out: &mut Vec<Value>) {
+    out.clear();
+    out.extend(
+        (0..batch.width())
+            .map(|column| batch.value(column, logical).cloned().unwrap_or(Value::Null)),
+    );
 }

@@ -9,7 +9,7 @@ use crate::{
         batch::Batch,
         eval::{self, RowContext},
         executor::{compare_values_with, hash_values_with, values_equal_with},
-        vector::{ColumnLayout, batch_row_values},
+        vector::{ColumnLayout, batch_row_values_into},
     },
     sql::ast::Expr,
     storage::record::{Collation, Value},
@@ -97,8 +97,9 @@ impl HashAggregate {
 
     /// Folds one batch into the groups.
     pub fn push(&mut self, batch: &Batch) -> Result<()> {
+        let mut values = Vec::with_capacity(batch.width());
         for logical in 0..batch.len() {
-            let values = batch_row_values(batch, logical);
+            batch_row_values_into(batch, logical, &mut values);
             let table = self.layout.table_row(&values);
             let context = RowContext::new(std::slice::from_ref(&table));
             let key = self
