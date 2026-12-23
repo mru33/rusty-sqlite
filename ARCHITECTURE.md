@@ -78,8 +78,13 @@ core, with `header.rs`, `cache.rs`, `journal.rs`, `wal_index.rs`, `locks.rs`,
   frames up to the last commit (checksum chain, salts, database-size field).
   `Wal::append` writes frames from `commit_wal`, then auto-checkpoints past
   `AUTO_CHECKPOINT_FRAMES`. `Pager::checkpoint` copies committed frames into
-  the main file and restarts the log. A `-shm` index is never maintained: a
-  database with one is refused rather than corrupted.
+  the main file and restarts the log. The `-shm` WAL index is read and written
+  under whole-file locks on the `-shm` file, so several rusty-sqlite processes
+  never see a torn index. A writer marks the index as its own in the header's
+  unused field; the stored checksum deliberately does not match what SQLite
+  would compute, so a `sqlite3` process refuses to trust our index. A
+  mismatched index is recovered only when it carries that marker, otherwise
+  it is refused as possibly SQLite's.
 - *Transactions and savepoints*: `begin`/`commit_transaction`/`rollback`;
   `savepoint`/`release`/`rollback_to` snapshot the cache (shared `Rc`s), dirty
   set, database size, header and pending foreign-key checks. Executor-level
@@ -100,9 +105,13 @@ core, with `header.rs`, `cache.rs`, `journal.rs`, `wal_index.rs`, `locks.rs`,
   by snapshotting the cache, with a hidden baseline savepoint recording the
   state a `ROLLBACK` returns to. `VACUUM` is refused. The library supports it;
   the CLI still rejects `:memory:`.
-- *VFS and locks* (`src/storage/vfs/`): `StdVfs` wraps the standard file API and
-  `locking` coordinates SQLite's lock states in process over whole-file
-  advisory locks.
+- *VFS and locks* (`src/storage/vfs/`): `StdVfs` wraps the standard file API
+  and `locking` coordinates SQLite's lock states in process, while the pager
+  uses whole-file advisory locks across processes: exclusive on the database
+  for rollback-journal writers, shared for readers, and exclusive on the WAL
+  for WAL writers. In WAL mode a writer therefore excludes other writers but
+  not readers; a checkpoint is the one WAL operation that upgrades to an
+  exclusive database lock.
 
 **B-tree reads (`src/storage/btree.rs`).** `PageHeader` parses the 8/12-byte
 page header (offset 100 on page 1) and cell pointers. `Cursor` descends with a
@@ -213,14 +222,38 @@ dot-commands.
 - **Oracle-validated writes.** The reference `sqlite3` in `no rust/` is the
   judge for read and write behavior; differential tests skip cleanly when it is
   absent.
-- **One writer per file.** Locks are whole-file (`File::lock`/`lock_shared`),
-  not SQLite's byte-range protocol, so mixing our writers with a `sqlite3`
-  process on the same file is unsafe. WAL writing is single-process and never
-  maintains `-shm`.
+- **One writer per file, many readers.** Locks are whole-file
+  (`File::lock`/`lock_shared`), not SQLite's byte-range protocol. Several
+  rusty-sqlite processes coordinate through them: readers share the database,
+  one WAL writer holds the log, and a checkpoint waits for readers. Mixing
+  with a `sqlite3` process on the same file is still unsafe, because whole-file
+  and byte-range locks do not interact.
 - **No unsafe, no dependencies.** Enforced by the crate lints and
   `scripts/check-no-deps.sh`.
 - **Robustness.** Arbitrary input must return an error, not panic or corrupt
   the file (fuzz suites below).
+
+## Locking and interoperability policy
+
+Rust's standard library exposes only whole-file advisory locks
+(`File::lock`/`lock_shared`), while SQLite coordinates through byte-range
+locks at fixed offsets (`fcntl` on Unix, `LockFileEx` on Windows). On Unix the
+two families do not interact at all. Reaching SQLite's protocol from safe Rust
+is impossible: it needs `unsafe` FFI or a dependency, both excluded by the
+crate's `unsafe_code = "forbid"` and zero-dependency rule.
+
+The decision is therefore:
+
+1. Coordinate rusty-sqlite processes with whole-file locks, using separate
+   files for independent lock domains: the database file (shared readers,
+   exclusive checkpoint/rollback writer), the WAL file (one writer), and the
+   `-shm` file (read-modify-write of the index).
+2. Never claim interoperability with a live `sqlite3` process. A `-shm` index
+   is only taken over when it carries rusty-sqlite's ownership marker; an
+   unmarked index is refused for writing even when it matches the log.
+3. Document the gap instead of hiding it. Full interop would need an audited
+   `unsafe` VFS implementing SQLite's exact byte-range and shared-memory lock
+   protocol, or a third-party crate for the same.
 
 ## Extending the engine
 

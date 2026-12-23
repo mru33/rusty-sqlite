@@ -8,7 +8,7 @@
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    io::{Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -50,6 +50,14 @@ const WALINDEX_PAGE_SIZE: usize = HASHTABLE_NSLOT * 2 + HASHTABLE_NPAGE as usize
 const WAL_NREADER: usize = 5;
 /// Marker for an unused reader slot.
 const READMARK_NOT_USED: u32 = 0xffff_ffff;
+/// Ownership marker stored in the WAL-index header's unused field.
+///
+/// SQLite leaves bytes 4..8 of each header copy zero. rusty-sqlite writes
+/// this marker instead, so a `-shm` file can be recognized as ours across
+/// processes and crashes. The stored checksum is computed with the marker
+/// treated as zero, which means a real `sqlite3` process sees a checksum
+/// mismatch and refuses to trust our index instead of silently sharing it.
+pub const WALINDEX_OWNER_MAGIC: u32 = 0x5253_5157;
 
 fn ne_u16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_ne_bytes([bytes[offset], bytes[offset + 1]])
@@ -102,6 +110,8 @@ fn native_salt(salt: [u32; 2]) -> [u32; 2] {
 pub struct WalIndexHeader {
     /// WAL-index format version.
     pub version: u32,
+    /// Ownership marker; see [`WALINDEX_OWNER_MAGIC`].
+    pub owner: u32,
     /// Counter bumped on every header update.
     pub change: u32,
     /// Whether the header has been initialized.
@@ -126,6 +136,7 @@ impl WalIndexHeader {
     fn decode(bytes: &[u8]) -> Self {
         Self {
             version: ne_u32(bytes, 0),
+            owner: ne_u32(bytes, 4),
             change: ne_u32(bytes, 8),
             is_init: bytes[12] != 0,
             big_end_cksum: bytes[13] != 0,
@@ -141,6 +152,7 @@ impl WalIndexHeader {
     fn encode(&self) -> [u8; 48] {
         let mut bytes = [0u8; 48];
         put_ne_u32(&mut bytes, 0, self.version);
+        put_ne_u32(&mut bytes, 4, self.owner);
         put_ne_u32(&mut bytes, 8, self.change);
         bytes[12] = u8::from(self.is_init);
         bytes[13] = u8::from(self.big_end_cksum);
@@ -151,11 +163,26 @@ impl WalIndexHeader {
         put_ne_u32(&mut bytes, 28, self.frame_checksum[1]);
         put_ne_u32(&mut bytes, 32, self.salt[0]);
         put_ne_u32(&mut bytes, 36, self.salt[1]);
-        let checksum = native_checksum(&bytes[0..40]);
+        let checksum = native_checksum(&checksum_input(&bytes));
         put_ne_u32(&mut bytes, 40, checksum[0]);
         put_ne_u32(&mut bytes, 44, checksum[1]);
         bytes
     }
+}
+
+/// The bytes covered by a WAL-index header checksum.
+///
+/// For an ordinary (SQLite) header this is the first 40 bytes verbatim. For
+/// a header owned by rusty-sqlite the ownership marker is treated as zero,
+/// so the checksum deliberately differs from the one SQLite would compute
+/// and SQLite rejects the header as invalid.
+fn checksum_input(header: &[u8; 48]) -> [u8; 40] {
+    let mut input = [0u8; 40];
+    input.copy_from_slice(&header[0..40]);
+    if ne_u32(header, 4) == WALINDEX_OWNER_MAGIC {
+        input[4..8].fill(0);
+    }
+    input
 }
 
 /// An in-memory image of SQLite's WAL-index (`-shm`) file.
@@ -168,6 +195,8 @@ impl WalIndexHeader {
 #[derive(Clone, Debug)]
 pub struct WalIndex {
     page_size: u32,
+    /// Ownership marker copied from (and written to) the header.
+    owner: u32,
     data: Vec<u8>,
 }
 
@@ -177,6 +206,7 @@ impl WalIndex {
     pub fn new(page_size: u32) -> Self {
         Self {
             page_size,
+            owner: 0,
             data: vec![0; WALINDEX_PAGE_SIZE],
         }
     }
@@ -187,19 +217,45 @@ impl WalIndex {
         let pages = bytes.len().div_ceil(WALINDEX_PAGE_SIZE).max(1);
         let mut data = vec![0; pages * WALINDEX_PAGE_SIZE];
         data[..bytes.len()].copy_from_slice(bytes);
-        Self { page_size, data }
-    }
-
-    /// Reads the `-shm` file next to `database`, if it exists.
-    pub fn read(database: &Path, page_size: u32) -> Result<Option<Self>> {
-        match std::fs::read(shm_path(database)) {
-            Ok(bytes) => Ok(Some(Self::from_bytes(page_size, &bytes))),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.into()),
+        let owner = if bytes.len() >= 8 {
+            ne_u32(bytes, 4)
+        } else {
+            0
+        };
+        Self {
+            page_size,
+            owner,
+            data,
         }
     }
 
+    /// Reads the `-shm` file next to `database`, if it exists.
+    ///
+    /// A shared whole-file lock is held while the bytes are read, so a
+    /// concurrent rusty-sqlite writer's read-modify-write never yields a
+    /// torn snapshot. The lock is released before returning; the caller
+    /// validates the copy against the WAL.
+    pub fn read(database: &Path, page_size: u32) -> Result<Option<Self>> {
+        let path = shm_path(database);
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        file.lock_shared()?;
+        let mut bytes = Vec::new();
+        let read = file.read_to_end(&mut bytes);
+        let unlocked = file.unlock();
+        read?;
+        unlocked?;
+        Ok(Some(Self::from_bytes(page_size, &bytes)))
+    }
+
     /// Writes the index to the `-shm` file next to `database`.
+    ///
+    /// An exclusive whole-file lock serializes writers across processes.
+    /// The operating system drops it if the process dies, so a crash cannot
+    /// leave the index permanently locked.
     pub fn write(&self, database: &Path) -> Result<()> {
         let mut file = OpenOptions::new()
             .create(true)
@@ -207,11 +263,40 @@ impl WalIndex {
             .read(true)
             .write(true)
             .open(shm_path(database))?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&self.data)?;
-        file.set_len(self.data.len() as u64)?;
-        file.sync_all()?;
+        file.lock()?;
+        // The index is volatile shared state: it is recovered from the WAL
+        // after a crash, so there is no need to fsync it.
+        let written = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(&self.data))
+            .and_then(|()| file.set_len(self.data.len() as u64));
+        let unlocked = file.unlock();
+        written?;
+        unlocked?;
         Ok(())
+    }
+
+    /// The ownership marker in the header (`0` for a plain SQLite index).
+    #[must_use]
+    pub fn owner(&self) -> u32 {
+        self.owner
+    }
+
+    /// Marks the index as rusty-sqlite's own.
+    ///
+    /// The two header copies are rewritten with the ownership marker and the
+    /// checksum that goes with it. A header that is not yet initialized just
+    /// records the marker for the next [`Self::set_from_wal`].
+    pub fn claim(&mut self) {
+        self.owner = WALINDEX_OWNER_MAGIC;
+        if self.data.len() < WALINDEX_HEADER_SIZE {
+            return;
+        }
+        let mut header = WalIndexHeader::decode(&self.data[0..48]);
+        header.owner = WALINDEX_OWNER_MAGIC;
+        let bytes = header.encode();
+        self.data[0..48].copy_from_slice(&bytes);
+        self.data[48..96].copy_from_slice(&bytes);
     }
 
     /// The raw bytes of the index.
@@ -243,7 +328,8 @@ impl WalIndex {
         if first != second || !first.is_init || first.version != WALINDEX_VERSION {
             return None;
         }
-        if native_checksum(&self.data[0..40]) != first.checksum {
+        let header_bytes: [u8; 48] = self.data[0..48].try_into().ok()?;
+        if native_checksum(&checksum_input(&header_bytes)) != first.checksum {
             return None;
         }
         let page_size = first.page_size;
@@ -280,6 +366,19 @@ impl WalIndex {
             return header.n_page == 0;
         }
         header.n_page == wal.db_size && header.frame_checksum == wal.commit_checksum
+    }
+
+    /// Whether this index describes an earlier or equal commit of the same
+    /// WAL generation as `wal`, so new frames can be appended incrementally.
+    #[must_use]
+    pub fn is_prefix_of(&self, wal: &Wal) -> bool {
+        let Some(header) = self.header() else {
+            return false;
+        };
+        header.page_size == wal.page_size
+            && header.big_end_cksum == wal.big_endian
+            && header.salt == native_salt(wal.salt)
+            && header.mx_frame <= wal.mx_frame
     }
 
     /// Number of frames the index covers.
@@ -331,6 +430,7 @@ impl WalIndex {
         .wrapping_add(1);
         let header = WalIndexHeader {
             version: WALINDEX_VERSION,
+            owner: self.owner,
             change,
             is_init: true,
             big_end_cksum: wal.big_endian,
@@ -811,6 +911,11 @@ impl Wal {
     #[must_use]
     pub fn index(&self) -> Option<&WalIndex> {
         self.index.as_ref()
+    }
+
+    /// Replaces the attached `-shm` index snapshot.
+    pub fn set_index(&mut self, index: Option<WalIndex>) {
+        self.index = index;
     }
 
     /// The committed image of a page, if the WAL holds it.
@@ -1626,5 +1731,28 @@ mod tests {
         index.reset_checkpoint_info(0);
         assert_eq!(index.n_backfill(), 0);
         assert_eq!(index.read_mark(1), READMARK_NOT_USED);
+    }
+
+    #[test]
+    fn ownership_marker_is_valid_for_us_but_not_for_sqlite() {
+        let database =
+            std::env::temp_dir().join(format!("rusty-wal-index-owner-{}.db", std::process::id()));
+        let wal = index_wal(&database, 1024, &[(&[(1, 0)], 1)]);
+        let mut index = WalIndex::recovered(&wal);
+
+        // A plain index carries SQLite's checksum verbatim.
+        let header = index.header().unwrap();
+        assert_eq!(header.owner, 0);
+        assert_eq!(native_checksum(&index.data[0..40]), header.checksum);
+
+        index.claim();
+        let header = index.header().unwrap();
+        assert_eq!(header.owner, WALINDEX_OWNER_MAGIC);
+        // SQLite computes the checksum over the marker as stored; we compute
+        // it with the marker zeroed, so SQLite rejects our header.
+        assert_ne!(native_checksum(&index.data[0..40]), header.checksum);
+
+        let _ = std::fs::remove_file(wal_path(&database));
+        let _ = std::fs::remove_file(&database);
     }
 }

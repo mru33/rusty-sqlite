@@ -24,7 +24,7 @@
 //! The best safe fallback is therefore split in two:
 //!
 //! * **Cross-process** safety uses the whole-file locks from
-//!   [`StdVfs`](super::StdVfs). That interoperates with other writers that
+//!   [`StdVfs`](super::StdVfs). That interoperates with other processes that
 //!   also take whole-file locks, but *not* with the byte-range protocol of a
 //!   real `sqlite3` process. Mixing rusty-sqlite and `sqlite3` on the same
 //!   file is therefore **not** guaranteed safe.
@@ -33,15 +33,32 @@
 //!   registry. This gives SQLite-compatible upgrade/downgrade and busy
 //!   handling between connections of this engine in one process.
 //!
+//! # Multi-process WAL
+//!
+//! The pager gains the granularity it can from separate files. A WAL writer
+//! holds an exclusive whole-file lock on the `-wal` file for its lifetime,
+//! while every connection (reader or writer) holds a shared lock on the
+//! database file. Readers therefore keep working from their snapshots while
+//! one writer appends. A checkpoint is the only WAL operation that writes the
+//! main database, so it upgrades to an exclusive database lock and reports
+//! `database is locked` while readers are open.
+//!
+//! The `-shm` WAL index is read under a shared and written under an exclusive
+//! whole-file lock on the `-shm` file itself. Our index headers carry an
+//! ownership marker whose checksum SQLite will reject, so a `sqlite3` process
+//! does not trust them; a mismatched index without the marker is refused
+//! rather than repaired because it may be a live SQLite index.
+//!
 //! # Policy
 //!
 //! The project keeps the safe whole-file fallback: in-process coordination is
 //! SQLite-compatible, cross-process coordination is whole-file only, and
 //! mixing rusty-sqlite with `sqlite3` on the same file is **unsupported**.
 //! True byte-range interoperability requires either an audited `unsafe` VFS
-//! (FFI to `fcntl`/`LockFileEx`) or a third-party crate. Until the project
-//! explicitly relaxes its `unsafe`/zero-dependency rules, this limitation is
-//! deliberate, not a missing implementation.
+//! (FFI to `fcntl`/`LockFileEx`) or a third-party crate, plus SQLite's exact
+//! shared-memory locking protocol. Until the project explicitly relaxes its
+//! `unsafe`/zero-dependency rules, this limitation is deliberate, not a
+//! missing implementation.
 
 use std::{
     collections::{HashMap, HashSet},

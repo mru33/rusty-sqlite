@@ -9,7 +9,9 @@
 use std::{
     ffi::OsString,
     fs,
+    io::Write,
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -48,6 +50,23 @@ fn cleanup(path: &Path) {
     if let Some(dir) = path.parent() {
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+/// A CLI process reading SQL from stdin, kept alive until the test ends it.
+fn spawn_cli(path: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn the CLI")
+}
+
+fn send_sql(child: &mut Child, sql: &str) {
+    let stdin = child.stdin.as_mut().expect("stdin is piped");
+    stdin.write_all(sql.as_bytes()).unwrap();
+    stdin.flush().unwrap();
 }
 
 /// A tiny deterministic PRNG so seeded sequences are reproducible without a
@@ -345,6 +364,45 @@ fn hot_journal_is_safe_across_reopen() {
     );
 
     drop(recovered);
+    cleanup(&path);
+}
+
+#[test]
+fn killed_writer_leaves_a_hot_journal_for_the_next_process() {
+    let path = temp_path("crash-journal");
+    {
+        let mut pager = Pager::open_or_create(&path).unwrap();
+        executor::execute(&mut pager, "CREATE TABLE t(x INTEGER)").unwrap();
+        executor::execute(&mut pager, "INSERT INTO t VALUES (1)").unwrap();
+    }
+
+    let mut child = spawn_cli(&path);
+    send_sql(&mut child, "BEGIN;\nINSERT INTO t VALUES (2);\n");
+
+    // The uncommitted insert journals the original pages before touching the
+    // database. Wait until the journal is durable enough to be a hot journal.
+    let journal = journal_path(&path);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if fs::metadata(&journal).is_ok_and(|metadata| metadata.len() > 512) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no hot journal appeared");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // SIGKILL: no destructor, no rollback; only the next process can recover.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(journal.exists(), "the killed writer must leave its journal");
+
+    let mut pager = Pager::open_rw(&path).unwrap();
+    let rows = executor::execute(&mut pager, "SELECT x FROM t ORDER BY x")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Value::Integer(1)]]);
+    assert!(!journal.exists(), "recovery should delete the journal");
+    drop(pager);
     cleanup(&path);
 }
 

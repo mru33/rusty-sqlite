@@ -55,7 +55,7 @@ checked-in tests, not a fresh test run.
 | Read SQLite database files | done: header, records, table and index b-trees, overflow pages |
 | Write SQLite database files | done: INSERT/UPDATE/DELETE with page splits, merges and overflow |
 | Rollback journal | done: commit, rollback, savepoints and hot-journal recovery |
-| Write-ahead log | done: read, append, checkpoint (single process); `-shm` coordination refused |
+| Write-ahead log | done: read, append, checkpoint, concurrent readers with one writer, and cross-process `-shm` index coordination among rusty-sqlite processes |
 | Freelist reuse | done |
 | Create new database files | done |
 
@@ -72,10 +72,15 @@ checked-in tests, not a fresh test run.
   lives in the rowid. Reads resolve the alias, writes require an integer.
 - Only UTF-8 databases are supported; other encodings are not decoded.
 - File locking is a whole-file lock, not SQLite's byte-range locking
-  protocol, so mixing our writers with `sqlite3` processes is not safe.
-- WAL databases can be read and written by us when no `-shm` file exists;
-  we never maintain the WAL-index. `PRAGMA journal_mode` can switch a
-  database into and out of WAL, checkpointing on the way out.
+  protocol. rusty-sqlite processes coordinate with each other (shared
+  readers, one WAL writer, checkpoint exclusion), but mixing them with a
+  `sqlite3` process on the same file is not safe. We refuse a `-shm` index we
+  cannot recognize as ours and matching the log; full interoperability would
+  need byte-range locks via `fcntl`/`LockFileEx` (unsafe FFI or a crate) and
+  SQLite's exact shared-memory protocol.
+- WAL databases can be read and written by us with `-shm` coordination among
+  rusty-sqlite processes. `PRAGMA journal_mode` can switch a database into
+  and out of WAL, checkpointing on the way out.
 - Several `PRAGMA` settings only configure other layers (the planner,
   result formatting, heap limits); they are stored and reported but not
   acted on yet. `mmap_size` is a hint: we never map the file.

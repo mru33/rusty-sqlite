@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs::File,
     path::Path,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -19,6 +19,7 @@ use super::{
     Pager,
     header::{Header, clamp_database_size, initialize_database, read_header},
     journal::{JOURNAL_SECTOR_SIZE, journal_path, recover_hot_journal},
+    wal_index::prepare_wal_index,
 };
 
 impl Drop for Pager {
@@ -27,6 +28,9 @@ impl Drop for Pager {
             // Discard uncommitted work. If a commit was interrupted, keep
             // the journal so the next open rolls the database back.
             let _ = self.delete_journal();
+        }
+        if let Some(lock) = &self.wal_lock {
+            let _ = StdVfs.unlock(lock);
         }
         let _ = StdVfs.unlock(&self.file);
     }
@@ -44,10 +48,9 @@ impl Pager {
 
     /// Opens a database read-only with an explicit lock configuration.
     ///
-    /// The busy timeout applies while the file lock is acquired. Note that
-    /// the pager keeps its file lock for its whole lifetime, which matches
-    /// SQLite's exclusive locking mode; per-transaction lock downgrade is not
-    /// wired into the pager yet.
+    /// The busy timeout applies while the file lock is acquired. A reader
+    /// keeps a shared database lock for its whole lifetime: that excludes a
+    /// checkpoint (which needs the exclusive lock) but not a WAL writer.
     pub fn open_with_config(path: impl AsRef<Path>, config: LockConfig) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let vfs = StdVfs;
@@ -102,6 +105,9 @@ impl Pager {
             original_pages: db_size_pages,
             db_size_pages,
             writable: false,
+            db_lock: level,
+            wal_lock: None,
+            lock_config: config,
             wal,
             started_writing: false,
             poisoned: false,
@@ -176,10 +182,10 @@ impl Pager {
 
     /// Opens a database file for reading and writing.
     ///
-    /// Takes an exclusive file lock and rolls back a hot journal left by a
-    /// previous crash before reading the header. When a write-ahead log
-    /// exists, writes are appended to it and the main database is left
-    /// alone (a checkpoint is the only operation that copies it back).
+    /// Rolls back a hot journal left by a previous crash before reading the
+    /// header. When a write-ahead log exists, writes are appended to it and
+    /// the main database is left alone (a checkpoint is the only operation
+    /// that copies it back).
     pub fn open_rw(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_rw_with_config(path, LockConfig::default())
     }
@@ -187,21 +193,39 @@ impl Pager {
     /// Opens a database file for reading and writing with an explicit lock
     /// configuration.
     ///
-    /// The busy timeout applies while the exclusive file lock is acquired.
+    /// In rollback-journal mode the connection holds an exclusive lock on the
+    /// database file. In WAL mode it holds an exclusive lock on the WAL file
+    /// (serializing writers) and only a shared lock on the database file, so
+    /// readers in other processes keep running against their WAL snapshots.
+    /// The locks are taken in that order, WAL first, so a writer waiting for
+    /// the WAL never holds the database lock that a checkpoint needs.
+    ///
+    /// The busy timeout applies while each lock is acquired.
     pub fn open_rw_with_config(path: impl AsRef<Path>, config: LockConfig) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let has_wal = std::fs::metadata(wal::wal_path(&path)).is_ok();
-        // Updating the WAL-index in a -shm file correctly is out of scope;
-        // refuse rather than corrupt SQLite's shared state.
-        if has_wal && std::fs::metadata(wal::shm_path(&path)).is_ok() {
-            return Err(Error::Unsupported(
-                "writing to a WAL database with a shared-memory index",
-            ));
-        }
 
         let vfs = StdVfs;
+        // WAL first: only one writer may hold it, and a waiting writer must
+        // not hold the database lock a checkpoint needs to upgrade.
+        let wal_lock = if has_wal {
+            let lock = vfs.open(&wal::wal_path(&path), OpenFlags::READ_WRITE)?;
+            acquire_file_lock(vfs, &lock, FileLock::Exclusive, config)?;
+            Some(lock)
+        } else {
+            None
+        };
+
+        // WAL writers and readers only need SHARED on the database file:
+        // the WAL, not the main file, is where writes land, and a checkpoint
+        // is the only operation that needs EXCLUSIVE.
+        let db_level = if has_wal && config.locking_mode() == LockingMode::Normal {
+            FileLock::Shared
+        } else {
+            FileLock::Exclusive
+        };
         let mut file = vfs.open(&path, OpenFlags::READ_WRITE)?;
-        acquire_file_lock(vfs, &file, FileLock::Exclusive, config)?;
+        acquire_file_lock(vfs, &file, db_level, config)?;
         if !has_wal {
             recover_hot_journal(&mut file, &path)?;
         }
@@ -234,6 +258,11 @@ impl Pager {
         if wal.is_none() {
             clamp_database_size(&mut header, &file)?;
         }
+        if let Some(log) = &mut wal {
+            // A writer owns the WAL lock here, so the index can be adopted,
+            // recovered or created without another writer racing it.
+            prepare_wal_index(log, &path)?;
+        }
 
         let db_size_pages = header.database_size_pages;
         let cache_stamp = Some((header.change_counter, header.schema_cookie));
@@ -250,6 +279,9 @@ impl Pager {
             original_pages: db_size_pages,
             db_size_pages,
             writable: true,
+            db_lock: db_level,
+            wal_lock,
+            lock_config: config,
             wal,
             started_writing: false,
             poisoned: false,
@@ -272,6 +304,57 @@ impl Pager {
             attached: Vec::new(),
             settings: super::header::PragmaSettings::default(),
         })
+    }
+}
+
+impl Pager {
+    /// Upgrades the database lock to EXCLUSIVE for a checkpoint.
+    ///
+    /// A checkpoint writes the main database file, which readers may have
+    /// open, so it needs the exclusive lock. The shared lock is dropped
+    /// first (a failed `flock` upgrade is not guaranteed to keep it), then
+    /// the exclusive lock is retried within the busy timeout. With no busy
+    /// timeout configured the attempt is immediate, like SQLite's default,
+    /// and reports `database is locked` when readers are active.
+    ///
+    /// This is only called while the WAL writer lock is held, so no other
+    /// writer can slip in while the database lock is momentarily dropped.
+    pub(super) fn begin_checkpoint(&mut self) -> Result<()> {
+        if self.db_lock == FileLock::Exclusive {
+            return Ok(());
+        }
+        StdVfs.unlock(&self.file)?;
+        let mut config = self.lock_config;
+        if config.busy_timeout().is_none() {
+            config.set_busy_timeout(Some(Duration::ZERO));
+        }
+        match acquire_file_lock(StdVfs, &self.file, FileLock::Exclusive, config) {
+            Ok(()) => {
+                self.db_lock = FileLock::Exclusive;
+                Ok(())
+            }
+            Err(err) => {
+                // Readers are compatible with SHARED, so restoring it cannot
+                // block behind the very holders that refused the upgrade.
+                StdVfs.lock(&self.file, FileLock::Shared)?;
+                self.db_lock = FileLock::Shared;
+                Err(err)
+            }
+        }
+    }
+
+    /// Drops back to the connection's normal database lock after a
+    /// checkpoint.
+    pub(super) fn end_checkpoint(&mut self) -> Result<()> {
+        if self.db_lock != FileLock::Exclusive
+            || self.lock_config.locking_mode() == LockingMode::Exclusive
+        {
+            return Ok(());
+        }
+        StdVfs.unlock(&self.file)?;
+        StdVfs.lock(&self.file, FileLock::Shared)?;
+        self.db_lock = FileLock::Shared;
+        Ok(())
     }
 }
 

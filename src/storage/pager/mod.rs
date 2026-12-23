@@ -43,7 +43,12 @@ use crate::{
     sql::ast::TableDef,
 };
 
-use super::{record::Value, schema::SchemaEntry, wal::Wal};
+use super::{
+    record::Value,
+    schema::SchemaEntry,
+    vfs::{FileLock, LockConfig},
+    wal::Wal,
+};
 
 use self::{
     header::{be_u32, read_header},
@@ -71,6 +76,13 @@ pub struct Pager {
     /// Current database size, in pages.
     db_size_pages: u32,
     writable: bool,
+    /// Whole-file lock currently held on the database file.
+    db_lock: FileLock,
+    /// Exclusive writer lock on the WAL, held by read-write WAL
+    /// connections. Dropping the handle releases it.
+    wal_lock: Option<File>,
+    /// Busy timeout and locking mode captured at open.
+    lock_config: LockConfig,
     /// Committed pages from a write-ahead log, when one exists.
     wal: Option<Wal>,
     /// Set once commit starts writing the database file, so a failed commit

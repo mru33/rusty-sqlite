@@ -17,7 +17,10 @@ use std::{
     rc::Rc,
 };
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    storage::vfs::{FileLock, LockConfig},
+};
 
 use super::{Header, MAGIC, Pager, Savepoint};
 
@@ -111,6 +114,9 @@ impl Pager {
             original_pages: 1,
             db_size_pages: 1,
             writable: true,
+            db_lock: FileLock::Shared,
+            wal_lock: None,
+            lock_config: LockConfig::default(),
             wal: None,
             started_writing: false,
             poisoned: false,
