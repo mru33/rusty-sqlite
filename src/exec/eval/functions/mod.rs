@@ -242,8 +242,15 @@ pub const REGISTRY: &[FunctionDef] = &[
     aggregate("avg", 1, 1),
     aggregate("count", 0, 1),
     aggregate("group_concat", 1, 2),
+    aggregate("string_agg", 2, 2),
     aggregate("sum", 1, 1),
     aggregate("total", 1, 1),
+    aggregate("median", 1, 1),
+    aggregate("percentile", 2, 2),
+    aggregate("percentile_cont", 2, 2),
+    aggregate("percentile_disc", 2, 2),
+    aggregate("json_group_array", 1, 1),
+    aggregate("json_group_object", 2, 2),
     // window functions handled by the executor
     window("cume_dist", 0, 0),
     window("dense_rank", 0, 0),
@@ -444,8 +451,6 @@ pub const ORACLE_CORE_FUNCTIONS: &[&str] = &[
 pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &[
     "->",
     "->>",
-    "json_group_array",
-    "json_group_object",
     "jsonb",
     "jsonb_array",
     "jsonb_array_insert",
@@ -458,11 +463,6 @@ pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &[
     "jsonb_remove",
     "jsonb_replace",
     "jsonb_set",
-    "median",
-    "percentile",
-    "percentile_cont",
-    "percentile_disc",
-    "string_agg",
 ];
 
 #[cfg(test)]
