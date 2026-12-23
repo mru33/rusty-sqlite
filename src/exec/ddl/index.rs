@@ -200,9 +200,6 @@ pub(in crate::exec) fn index_key_exists(
 
 pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
     ensure_writable_schema(pager, create.schema.as_deref())?;
-    if create.unique {
-        return Err(Error::Unsupported("UNIQUE indexes"));
-    }
     if create.table.eq_ignore_ascii_case("sqlite_master")
         || create.table.eq_ignore_ascii_case("sqlite_schema")
     {
@@ -228,6 +225,9 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
             "table {} may not be indexed",
             internal.name
         )));
+    }
+    if create.unique {
+        return Err(Error::Unsupported("UNIQUE indexes"));
     }
     let entries = schema::load(pager)?;
     if create.name.to_ascii_lowercase().starts_with("sqlite_") {
