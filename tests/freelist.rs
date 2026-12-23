@@ -285,6 +285,10 @@ fn deleting_overflow_rows_keeps_freed_pages_out_of_the_tree() {
     integrity_ok(&mut pager);
     assert_eq!(select(&mut pager, "SELECT count(*) FROM t"), "50");
     drop(pager);
+    if oracle_available() {
+        assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+        assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "50");
+    }
     cleanup(&db);
 }
 
