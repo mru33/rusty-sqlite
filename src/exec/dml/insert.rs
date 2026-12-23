@@ -63,14 +63,15 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     }
 
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
-    let target_indices: Vec<InsertTarget> = if matches!(insert.source, InsertSource::DefaultValues)
-    {
-        Vec::new()
-    } else if insert.columns.is_empty() {
-        (0..def.columns.len())
-            .filter(|&index| !def.is_generated(index))
-            .map(InsertTarget::Column)
-            .collect()
+    let target_indices: Vec<InsertTarget> = if insert.columns.is_empty() {
+        if matches!(insert.source, InsertSource::DefaultValues) {
+            Vec::new()
+        } else {
+            (0..def.columns.len())
+                .filter(|&index| !def.is_generated(index))
+                .map(InsertTarget::Column)
+                .collect()
+        }
     } else {
         insert
             .columns
@@ -101,6 +102,15 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             })
             .collect::<Result<_>>()?
     };
+    // A column list makes DEFAULT VALUES a width error: there are no values.
+    if matches!(insert.source, InsertSource::DefaultValues) && !insert.columns.is_empty() {
+        return Err(width_error(
+            &insert_target_name(insert),
+            insert.columns.len(),
+            0,
+            true,
+        ));
+    }
     let affinities = column_affinities(&def);
     let collations = column_collations(&def)?;
     let columns: Vec<String> = def
@@ -488,28 +498,48 @@ pub(in crate::exec) fn execute_insert_view(
     if !trigger::has(pager, &insert.table, TriggerTiming::InsteadOf, &event)? {
         return Err(cannot_modify_view(&insert.table));
     }
+    if !insert.upserts.is_empty() {
+        return Err(Error::Message("cannot UPSERT a view".to_owned()));
+    }
     let (columns, collations, affinities) = view_column_meta(pager, &insert.table)?;
-    let target_indices: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
-        Vec::new()
-    } else if insert.columns.is_empty() {
-        (0..columns.len()).collect()
+    let target_indices: Vec<InsertTarget> = if insert.columns.is_empty() {
+        if matches!(insert.source, InsertSource::DefaultValues) {
+            Vec::new()
+        } else {
+            (0..columns.len()).map(InsertTarget::Column).collect()
+        }
     } else {
         insert
             .columns
             .iter()
             .map(|name| {
-                columns
+                if let Some(index) = columns
                     .iter()
                     .position(|column| column.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| {
-                        Error::Message(format!(
-                            "table {} has no column named {name}",
-                            insert_target_name(insert)
-                        ))
-                    })
+                {
+                    return Ok(InsertTarget::Column(index));
+                }
+                if eval::is_rowid_name(name) {
+                    // A view has no rowid, but the value is still accepted
+                    // and type-checked, then dropped.
+                    return Ok(InsertTarget::Rowid);
+                }
+                Err(Error::Message(format!(
+                    "table {} has no column named {name}",
+                    insert_target_name(insert)
+                )))
             })
             .collect::<Result<_>>()?
     };
+    // A column list makes DEFAULT VALUES a width error: there are no values.
+    if matches!(insert.source, InsertSource::DefaultValues) && !insert.columns.is_empty() {
+        return Err(width_error(
+            &insert_target_name(insert),
+            insert.columns.len(),
+            0,
+            true,
+        ));
+    }
 
     let input_rows: Vec<Vec<Value>> = match &insert.source {
         InsertSource::Values(rows) => {
@@ -549,8 +579,14 @@ pub(in crate::exec) fn execute_insert_view(
             ));
         }
         let mut values = vec![Value::Null; columns.len()];
-        for (value, &index) in row.iter().zip(&target_indices) {
-            values[index] = value.clone();
+        for (value, target) in row.iter().zip(&target_indices) {
+            match *target {
+                InsertTarget::Rowid => match value.apply_affinity(Affinity::Integer) {
+                    Value::Null | Value::Integer(_) => {}
+                    _ => return Err(Error::Message("datatype mismatch".to_owned())),
+                },
+                InsertTarget::Column(index) => values[index] = value.clone(),
+            }
         }
         let new_image =
             RowImage::collated(columns.clone(), values.clone(), None, collations.clone());

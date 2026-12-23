@@ -205,6 +205,32 @@ fn assert_error(name: &str, sql: &str, needle: &str) {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Like [`assert_error`], but each entry is a complete statement so trigger
+/// bodies may contain semicolons.
+fn assert_statements_error(name: &str, statements: &[&str], needle: &str) {
+    let dir = temp_dir(name);
+    let mut pager = Pager::open_or_create(dir.join("ours.db")).expect("open");
+    let mut actual = String::new();
+    for statement in statements {
+        if let Err(err) = executor::execute(&mut pager, statement) {
+            actual = err.to_string();
+        }
+    }
+    assert!(
+        actual.contains(needle),
+        "expected {needle:?}, got {actual:?} for {name}"
+    );
+    if oracle_available() {
+        let script = statements.join(";\n") + ";\n";
+        let expected = sqlite3_error(&dir.join("ref.db"), &script);
+        assert!(
+            expected.contains(needle),
+            "reference did not report {needle:?}: {expected:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 // D1: every spelling of the rowid (`rowid`, `_rowid_`, `oid`, any case) is a
 // valid conflict target, with or without an INTEGER PRIMARY KEY alias.
 #[test]
@@ -478,5 +504,54 @@ fn replace_deletes_every_conflicting_index() {
             "SELECT * FROM t ORDER BY id",
             "SELECT group_concat(x, ',') FROM log",
         ],
+    );
+}
+
+// D13: DEFAULT VALUES cannot carry a column list; the width error comes
+// after the column names are resolved.
+#[test]
+fn default_values_with_column_list() {
+    assert_error(
+        "default_values_columns",
+        "CREATE TABLE t(a DEFAULT 7, b DEFAULT 9);\
+         INSERT INTO t(a) DEFAULT VALUES;",
+        "0 values for 1 columns",
+    );
+    assert_error(
+        "default_values_bad_column",
+        "CREATE TABLE t(a DEFAULT 7, b DEFAULT 9);\
+         INSERT INTO t(nope) DEFAULT VALUES;",
+        "table t has no column named nope",
+    );
+    assert_script(
+        "default_values_plain",
+        "CREATE TABLE t(a DEFAULT 7, b DEFAULT 9);\
+         INSERT INTO t DEFAULT VALUES RETURNING *;\
+         SELECT * FROM t;",
+    );
+}
+
+// D14: a view accepts the rowid pseudo-column in an INSERT column list (it is
+// type-checked, then dropped) but rejects UPSERT.
+#[test]
+fn view_insert_modifiers() {
+    assert_script(
+        "view_rowid_insert",
+        "CREATE TABLE t(a PRIMARY KEY, b);\
+         CREATE VIEW v AS SELECT a, b FROM t;\
+         CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES(NEW.a, NEW.b); END;\
+         INSERT INTO v(rowid, a, b) VALUES(5, 1, 2);\
+         INSERT INTO v(_rowid_, a, b) VALUES(NULL, 3, 4);\
+         SELECT * FROM t ORDER BY a;",
+    );
+    assert_statements_error(
+        "view_upsert",
+        &[
+            "CREATE TABLE t(a PRIMARY KEY, b)",
+            "CREATE VIEW v AS SELECT a, b FROM t",
+            "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES(NEW.a, NEW.b); END",
+            "INSERT INTO v VALUES(1, 10) ON CONFLICT DO NOTHING",
+        ],
+        "cannot UPSERT a view",
     );
 }
