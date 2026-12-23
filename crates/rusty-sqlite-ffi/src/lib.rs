@@ -67,6 +67,7 @@ mod serialize;
 mod stmt;
 mod str;
 mod thread;
+mod util;
 mod value;
 mod version;
 
@@ -137,9 +138,10 @@ pub use stmt::{
     sqlite3_column_int, sqlite3_column_int64, sqlite3_column_name, sqlite3_column_name16,
     sqlite3_column_origin_name, sqlite3_column_table_name, sqlite3_column_text,
     sqlite3_column_text16, sqlite3_column_type, sqlite3_column_value, sqlite3_data_count,
-    sqlite3_db_handle, sqlite3_expanded_sql, sqlite3_finalize, sqlite3_prepare_v2, sqlite3_reset,
-    sqlite3_sql, sqlite3_step, sqlite3_stmt, sqlite3_stmt_busy, sqlite3_stmt_explain,
-    sqlite3_stmt_isexplain, sqlite3_stmt_readonly, sqlite3_stmt_status, sqlite3_transfer_bindings,
+    sqlite3_db_handle, sqlite3_expanded_sql, sqlite3_finalize, sqlite3_normalized_sql,
+    sqlite3_prepare_v2, sqlite3_reset, sqlite3_sql, sqlite3_step, sqlite3_stmt, sqlite3_stmt_busy,
+    sqlite3_stmt_explain, sqlite3_stmt_isexplain, sqlite3_stmt_readonly, sqlite3_stmt_status,
+    sqlite3_transfer_bindings,
 };
 pub use str::*;
 pub use thread::{
@@ -149,6 +151,7 @@ pub use thread::{
     sqlite3_mutex_free, sqlite3_mutex_held, sqlite3_mutex_leave, sqlite3_mutex_notheld,
     sqlite3_mutex_try, sqlite3_os_end, sqlite3_os_init, sqlite3_shutdown, sqlite3_threadsafe,
 };
+pub use util::*;
 pub use value::*;
 pub use version::{
     sqlite3_compileoption_get, sqlite3_compileoption_used, sqlite3_libversion,

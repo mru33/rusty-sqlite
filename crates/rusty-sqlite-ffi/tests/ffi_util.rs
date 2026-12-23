@@ -1,0 +1,174 @@
+//! ABI tests for lexical utilities: completeness, keywords, get_table,
+//! sleep, randomness and the version data symbol.
+
+use std::ffi::{CStr, CString};
+use std::ptr;
+
+use rusty_sqlite_ffi::{
+    SQLITE_EMPTY, SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK, sqlite3, sqlite3_complete,
+    sqlite3_finalize, sqlite3_free, sqlite3_free_table, sqlite3_get_table, sqlite3_incomplete,
+    sqlite3_keyword_check, sqlite3_keyword_count, sqlite3_keyword_name, sqlite3_normalized_sql,
+    sqlite3_open, sqlite3_prepare_v2, sqlite3_randomness, sqlite3_sleep, sqlite3_stmt,
+    sqlite3_version,
+};
+
+fn c(text: &str) -> CString {
+    CString::new(text).unwrap()
+}
+
+unsafe fn open_memory() -> *mut sqlite3 {
+    let mut db: *mut sqlite3 = ptr::null_mut();
+    let name = c(":memory:");
+    // SAFETY: name is a valid C string and db is writable.
+    assert_eq!(unsafe { sqlite3_open(name.as_ptr(), &mut db) }, SQLITE_OK);
+    db
+}
+
+#[test]
+fn completeness() {
+    // SAFETY: every argument is a valid C string.
+    unsafe {
+        assert_eq!(sqlite3_complete(c("SELECT 1;").as_ptr()), 1);
+        assert_eq!(sqlite3_complete(c("SELECT 1").as_ptr()), 0);
+        assert_eq!(sqlite3_complete(c("SELECT ';'; -- trailing").as_ptr()), 1);
+        assert_eq!(sqlite3_complete(c("SELECT 'unterminated;").as_ptr()), 0);
+        assert_eq!(
+            sqlite3_complete(c("CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1;").as_ptr()),
+            0
+        );
+        assert_eq!(
+            sqlite3_complete(c("CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1; END;").as_ptr()),
+            1
+        );
+
+        assert_eq!(sqlite3_incomplete(ptr::null()), i64::from(SQLITE_MISUSE));
+        assert_eq!(
+            sqlite3_incomplete(c("  -- only a comment").as_ptr()),
+            SQLITE_EMPTY
+        );
+        assert_eq!(sqlite3_incomplete(c("SELECT 1;").as_ptr()), 0);
+        assert_eq!(
+            sqlite3_incomplete(c("SELECT 1").as_ptr()),
+            i64::from(SQLITE_ERROR)
+        );
+    }
+}
+
+#[test]
+fn keywords() {
+    // SAFETY: the output pointer is writable and the text is a valid string.
+    unsafe {
+        assert_eq!(sqlite3_keyword_count(), 147);
+        let mut name: *const std::ffi::c_char = ptr::null();
+        assert_eq!(sqlite3_keyword_name(0, &mut name), SQLITE_OK);
+        assert_eq!(CStr::from_ptr(name).to_str().unwrap(), "ABORT");
+        assert_eq!(sqlite3_keyword_name(146, &mut name), SQLITE_OK);
+        assert_eq!(CStr::from_ptr(name).to_str().unwrap(), "WITHOUT");
+        assert_eq!(sqlite3_keyword_name(147, &mut name), SQLITE_ERROR);
+
+        assert_eq!(sqlite3_keyword_check(c("select").as_ptr(), -1), 1);
+        assert_eq!(sqlite3_keyword_check(c("SeLeCt").as_ptr(), 6), 1);
+        assert_eq!(sqlite3_keyword_check(c("selectx").as_ptr(), -1), 0);
+        assert_eq!(sqlite3_keyword_check(c("sele").as_ptr(), 4), 0);
+    }
+}
+
+#[test]
+fn version_symbol_and_misc() {
+    assert_eq!(&sqlite3_version, b"3.55.0\0");
+    assert_eq!(sqlite3_sleep(1), 0);
+    let mut bytes = [0u8; 32];
+    // SAFETY: bytes is a writable 32-byte buffer.
+    unsafe { sqlite3_randomness(32, bytes.as_mut_ptr().cast()) };
+    assert!(bytes.iter().any(|byte| *byte != 0));
+}
+
+#[test]
+fn get_table_returns_names_and_rows() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+        let sql = c("CREATE TABLE t(a,b); INSERT INTO t VALUES(1,'x'),(2,NULL)");
+        assert_eq!(
+            rusty_sqlite_ffi::sqlite3_exec(
+                db,
+                sql.as_ptr(),
+                None,
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            SQLITE_OK
+        );
+        let query = c("SELECT a,b FROM t ORDER BY a");
+        let mut az: *mut *mut std::ffi::c_char = ptr::null_mut();
+        let mut rows = 0;
+        let mut columns = 0;
+        assert_eq!(
+            sqlite3_get_table(
+                db,
+                query.as_ptr(),
+                &mut az,
+                &mut rows,
+                &mut columns,
+                ptr::null_mut()
+            ),
+            SQLITE_OK
+        );
+        assert_eq!((rows, columns), (2, 2));
+        let text = |index: usize| {
+            let pointer = *az.add(index);
+            if pointer.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(pointer).to_str().unwrap().to_owned())
+            }
+        };
+        assert_eq!(text(0).as_deref(), Some("a"));
+        assert_eq!(text(1).as_deref(), Some("b"));
+        assert_eq!(text(2).as_deref(), Some("1"));
+        assert_eq!(text(3).as_deref(), Some("x"));
+        assert_eq!(text(4).as_deref(), Some("2"));
+        assert_eq!(text(5), None);
+        sqlite3_free_table(az);
+
+        let mut error: *mut std::ffi::c_char = ptr::null_mut();
+        let bad = c("SELECT * FROM missing");
+        assert_ne!(
+            sqlite3_get_table(
+                db,
+                bad.as_ptr(),
+                &mut az,
+                &mut rows,
+                &mut columns,
+                &mut error
+            ),
+            SQLITE_OK
+        );
+        assert!(!error.is_null());
+        sqlite3_free(error.cast());
+        assert_eq!(rusty_sqlite_ffi::sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn normalized_sql_replaces_literals() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+        let sql = c("SELECT 1, 'x' FROM t; -- comment");
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK
+        );
+        let normalized = sqlite3_normalized_sql(stmt);
+        assert!(!normalized.is_null());
+        assert_eq!(
+            CStr::from_ptr(normalized).to_str().unwrap(),
+            "SELECT?,?FROM t;"
+        );
+        assert_eq!(sqlite3_normalized_sql(ptr::null_mut()), ptr::null());
+        assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+        assert_eq!(rusty_sqlite_ffi::sqlite3_close(db), SQLITE_OK);
+    }
+}

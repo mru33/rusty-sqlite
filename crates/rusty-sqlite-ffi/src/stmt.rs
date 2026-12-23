@@ -92,6 +92,8 @@ pub struct sqlite3_stmt {
     readonly: bool,
     /// Number of times the statement has been stepped (`sqlite3_stmt_status`).
     runs: u64,
+    /// Cached normalized SQL (`sqlite3_normalized_sql`).
+    normalized: Option<CString>,
 }
 
 impl Drop for sqlite3_stmt {
@@ -161,6 +163,7 @@ impl sqlite3_stmt {
             prev: std::ptr::null_mut(),
             readonly: true,
             runs: 0,
+            normalized: None,
         }
     }
 
@@ -1781,6 +1784,69 @@ pub unsafe extern "C" fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_in
         }
         None => SQLITE_MISUSE,
     }
+}
+
+/// Builds the normalized form of a SQL statement.
+///
+/// Comments and redundant whitespace are removed, a single space is kept
+/// where two tokens would otherwise merge, and every literal or parameter is
+/// replaced by `?`. Token spelling is otherwise preserved, matching the
+/// documented minimum of `sqlite3_normalized_sql` (the exact normalization is
+/// unspecified by SQLite).
+fn normalize_sql(sql: &str) -> String {
+    let Ok(tokens) = lexer::tokenize(sql) else {
+        return sql.to_owned();
+    };
+    let mut out = String::new();
+    for token in tokens {
+        let text = match &token.kind {
+            TokenKind::Eof => break,
+            TokenKind::String(_)
+            | TokenKind::Blob(_)
+            | TokenKind::Integer(_)
+            | TokenKind::Real(_)
+            | TokenKind::Parameter(_) => "?".to_owned(),
+            _ => sql
+                .get(token.start..token.end)
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        let needs_space = out
+            .chars()
+            .next_back()
+            .zip(text.chars().next())
+            .is_some_and(|(left, right)| {
+                (left.is_alphanumeric() || left == '_') && (right.is_alphanumeric() || right == '_')
+            });
+        if needs_space {
+            out.push(' ');
+        }
+        out.push_str(&text);
+    }
+    out
+}
+
+/// Normalized SQL text for a statement (`sqlite3_normalized_sql`).
+///
+/// The returned pointer is managed by the statement and stays valid until it
+/// is finalized. Returns NULL for a NULL statement.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_normalized_sql(stmt: *mut sqlite3_stmt) -> *const c_char {
+    if stmt.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: stmt is live per the caller contract.
+    let stmt = unsafe { &mut *stmt };
+    if stmt.normalized.is_none() {
+        stmt.normalized = Some(CString::new(normalize_sql(&stmt.sql)).unwrap_or_default());
+    }
+    stmt.normalized
+        .as_ref()
+        .map_or(std::ptr::null(), |sql| sql.as_ptr())
 }
 
 /// The connection that prepared a statement (`sqlite3_db_handle`).
