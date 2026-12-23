@@ -5,11 +5,16 @@ use std::{
     collections::HashMap,
     ffi::{CStr, CString},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use rusty_sqlite::storage::pager::Pager;
+
+use crate::value::utf16_native_nul;
 
 use crate::{
     SQLITE_OPEN_CREATE, SQLITE_OPEN_MEMORY, SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE,
@@ -83,6 +88,8 @@ pub struct sqlite3 {
     /// Set by `sqlite3_close_v2` while statements are still alive: the
     /// connection is freed when the last statement is finalized.
     pub(crate) zombie: bool,
+    /// Cached UTF-16 form of `last_error` for `sqlite3_errmsg16`.
+    pub(crate) last_error16: Option<Vec<u8>>,
 }
 
 impl Drop for sqlite3 {
@@ -126,12 +133,14 @@ impl sqlite3 {
             filename_c: None,
             stmts: std::ptr::null_mut(),
             zombie: false,
+            last_error16: None,
         }
     }
 
     pub(crate) fn set_error(&mut self, code: c_int, message: impl AsRef<str>) {
         self.last_code = code;
         self.last_error = cstring(message);
+        self.last_error16 = None;
     }
 
     /// The file backing this connection: the database path, or the private
@@ -301,6 +310,66 @@ pub unsafe extern "C" fn sqlite3_open_v2(
     code
 }
 
+/// Opens a connection from a UTF-16 filename (`sqlite3_open16`).
+///
+/// Like `sqlite3_open`, it always requests a read/write connection that is
+/// created when missing; there is no flags or VFS argument in this API.
+///
+/// # Safety
+///
+/// `filename` must be NULL or a NUL-terminated UTF-16 string in native byte
+/// order, and `pp_db` must be NULL or writable for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_open16(
+    filename: *const c_void,
+    pp_db: *mut *mut sqlite3,
+) -> c_int {
+    if pp_db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    if filename.is_null() {
+        // SAFETY: pp_db is writable per the guard above.
+        return unsafe { sqlite3_open(std::ptr::null(), pp_db) };
+    }
+    let mut units = Vec::new();
+    let mut index = 0usize;
+    // SAFETY: filename is a NUL-terminated UTF-16 string per the contract.
+    loop {
+        let unit = unsafe { filename.cast::<u16>().add(index).read() };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+        index += 1;
+    }
+    let Some(name) = String::from_utf16(&units).ok() else {
+        // SAFETY: pp_db is writable and sqlite3_open accepts a NULL filename.
+        let code = unsafe { sqlite3_open(std::ptr::null(), pp_db) };
+        if !pp_db.is_null() {
+            // SAFETY: the connection was just created (or is NULL on failure).
+            let handle = unsafe { *pp_db };
+            if !handle.is_null() {
+                unsafe { (*handle).set_error(SQLITE_CANTOPEN, "filename is not valid UTF-16") };
+            }
+        }
+        return if code == SQLITE_OK {
+            SQLITE_CANTOPEN
+        } else {
+            code
+        };
+    };
+    let name = CString::new(name).unwrap_or_default();
+    // SAFETY: name is a valid C string and pp_db is writable.
+    unsafe {
+        sqlite3_open_v2(
+            name.as_ptr(),
+            pp_db,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+            std::ptr::null(),
+        )
+    }
+}
+
 /// Frees a connection that was marked as a zombie by
 /// [`sqlite3_close_v2`], once its last statement is gone.
 ///
@@ -439,6 +508,36 @@ pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
     }
     // SAFETY: db is a live handle per the caller contract.
     unsafe { &*db }.last_error.as_ptr()
+}
+
+/// Cached UTF-16 "out of memory" for a NULL connection.
+static NULL_ERRMSG16: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// The most recent error message as UTF-16 (`sqlite3_errmsg16`).
+///
+/// The pointer is owned by the connection and valid until the next error.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_errmsg16(db: *mut sqlite3) -> *const c_void {
+    if db.is_null() {
+        return NULL_ERRMSG16
+            .get_or_init(|| utf16_native_nul("out of memory"))
+            .as_ptr()
+            .cast();
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let handle = unsafe { &mut *db };
+    if handle.last_error16.is_none() {
+        let text = handle.last_error.to_string_lossy();
+        handle.last_error16 = Some(utf16_native_nul(&text));
+    }
+    handle
+        .last_error16
+        .as_ref()
+        .map_or(std::ptr::null(), |bytes| bytes.as_ptr().cast())
 }
 
 /// The primary result code of the most recent error (`sqlite3_errcode`).

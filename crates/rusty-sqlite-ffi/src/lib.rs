@@ -102,6 +102,7 @@ pub use db::{
     sqlite3_extended_errcode, sqlite3_last_insert_rowid, sqlite3_next_stmt, sqlite3_open,
     sqlite3_open_v2, sqlite3_set_last_insert_rowid, sqlite3_total_changes, sqlite3_total_changes64,
 };
+pub use db::{sqlite3_errmsg16, sqlite3_open16};
 pub use error::{
     SQLITE_ABORT, SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_CONSTRAINT, SQLITE_CORRUPT, SQLITE_DONE,
     SQLITE_ERROR, SQLITE_FULL, SQLITE_INTERRUPT, SQLITE_IOERR, SQLITE_LOCKED, SQLITE_MISUSE,
@@ -113,6 +114,7 @@ pub use func::{
     XCompare, XDestroy, XFinal, XFunc, XStep, sqlite3_create_collation,
     sqlite3_create_collation_v2, sqlite3_create_function, sqlite3_create_function_v2,
 };
+pub use func::{sqlite3_create_collation16, sqlite3_create_function16};
 pub use hooks::{
     CommitCallback, PreupdateCallback, RollbackCallback, UpdateCallback, WalCallback,
     sqlite3_commit_hook, sqlite3_preupdate_hook, sqlite3_rollback_hook, sqlite3_update_hook,
@@ -142,6 +144,11 @@ pub use stmt::{
     sqlite3_prepare_v2, sqlite3_reset, sqlite3_sql, sqlite3_step, sqlite3_stmt, sqlite3_stmt_busy,
     sqlite3_stmt_explain, sqlite3_stmt_isexplain, sqlite3_stmt_readonly, sqlite3_stmt_status,
     sqlite3_transfer_bindings,
+};
+pub use stmt::{
+    sqlite3_column_database_name16, sqlite3_column_decltype16, sqlite3_column_origin_name16,
+    sqlite3_column_table_name16, sqlite3_prepare, sqlite3_prepare_v3, sqlite3_prepare16,
+    sqlite3_prepare16_v2, sqlite3_prepare16_v3,
 };
 pub use str::*;
 pub use thread::{

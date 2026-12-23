@@ -32,6 +32,22 @@ impl sqlite3_str {
         &self.content[..self.content.len() - 1]
     }
 
+    /// The recorded error code.
+    pub(crate) fn errcode(&self) -> c_int {
+        self.errcode
+    }
+
+    /// The current content, without the trailing NUL.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.as_bytes()
+    }
+
+    /// Empties the string.
+    pub(crate) fn reset(&mut self) {
+        self.content.clear();
+        self.content.push(0);
+    }
+
     fn push_bytes(&mut self, bytes: &[u8]) {
         let nul = self.content.pop();
         self.content.extend_from_slice(bytes);

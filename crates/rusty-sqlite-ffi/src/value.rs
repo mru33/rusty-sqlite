@@ -18,6 +18,8 @@ use crate::{
 /// An opaque SQL value, the C-side `sqlite3_value`.
 pub struct sqlite3_value {
     pub(crate) value: Value,
+    /// Whether the value came from a bound parameter rather than SQL text.
+    pub(crate) from_bind: bool,
     text_cache: Option<Vec<u8>>,
     text16_cache: Option<Vec<u8>>,
     text16le_cache: Option<Vec<u8>>,
@@ -29,6 +31,7 @@ impl sqlite3_value {
     pub(crate) fn new(value: Value) -> Self {
         Self {
             value,
+            from_bind: false,
             text_cache: None,
             text16_cache: None,
             text16le_cache: None,
@@ -469,6 +472,47 @@ pub unsafe extern "C" fn sqlite3_value_subtype(value: *mut sqlite3_value) -> u32
     0
 }
 
+/// Text encoding of a value (`sqlite3_value_encoding`).
+///
+/// Values are stored as UTF-8 here, so this always returns `SQLITE_UTF8`.
+///
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_encoding(value: *mut sqlite3_value) -> c_int {
+    let _ = value;
+    crate::SQLITE_UTF8
+}
+
+/// Whether a value came from a bound parameter (`sqlite3_value_frombind`).
+///
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_frombind(value: *mut sqlite3_value) -> c_int {
+    if value.is_null() {
+        return 0;
+    }
+    // SAFETY: value is live per the caller contract.
+    c_int::from(unsafe { &*value }.from_bind)
+}
+
+/// Whether a value is unchanged in an UPDATE of a virtual table
+/// (`sqlite3_value_nochange`).
+///
+/// Virtual tables are not supported, so this is always 0.
+///
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_nochange(value: *mut sqlite3_value) -> c_int {
+    let _ = value;
+    0
+}
+
 /// Duplicates a value (`sqlite3_value_dup`).
 ///
 /// The result is owned by the caller and must be freed with
@@ -843,6 +887,77 @@ pub unsafe extern "C" fn sqlite3_result_error(
     };
     context.error = Some(String::from_utf8_lossy(bytes).into_owned());
     context.result = Value::Null;
+}
+
+/// Sets an error result from UTF-16 text (`sqlite3_result_error16`).
+///
+/// # Safety
+///
+/// `context` must be NULL or live and `message` must be NULL or point to at
+/// least `n` readable bytes (or a NUL-terminated UTF-16 string when `n` is
+/// negative).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_error16(
+    context: *mut sqlite3_context,
+    message: *const c_void,
+    n: c_int,
+) {
+    let Some(context) = (unsafe { context_mut(context) }) else {
+        return;
+    };
+    if message.is_null() {
+        context.error = Some(String::new());
+        return;
+    }
+    // SAFETY: message points to readable bytes per the caller contract.
+    let bytes = unsafe { utf16_arg(message, n) };
+    let text = utf16_to_utf8(bytes, native_big_endian()).unwrap_or_default();
+    context.error = Some(text);
+    context.result = Value::Null;
+}
+
+/// Sets a result from a dynamic string (`sqlite3_result_str`).
+///
+/// `flags` is `SQLITE_COPY` (0, the string is left intact), `SQLITE_XFER`
+/// (1, the string is reset to empty) or `SQLITE_FINISH` (2, the string is
+/// freed). A string that recorded an error reports it as the result error.
+///
+/// # Safety
+///
+/// `context` must be NULL or live and `string` must be NULL or a live
+/// `sqlite3_str`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_str(
+    context: *mut sqlite3_context,
+    string: *mut crate::str::sqlite3_str,
+    flags: c_int,
+) {
+    let Some(context) = (unsafe { context_mut(context) }) else {
+        return;
+    };
+    if string.is_null() {
+        context.result = Value::Null;
+        return;
+    }
+    // SAFETY: string is live per the caller contract.
+    let string_ref = unsafe { &mut *string };
+    if string_ref.errcode() != crate::error::SQLITE_OK {
+        let code = string_ref.errcode();
+        context.error = Some("string too large or out of memory".to_owned());
+        context.error_code = code;
+        context.result = Value::Null;
+    } else {
+        let bytes = string_ref.bytes().to_vec();
+        context.result = Value::Text(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    match flags {
+        1 => string_ref.reset(),
+        2 => {
+            // SAFETY: the handle is freed exactly once by SQLITE_FINISH.
+            drop(unsafe { Box::from_raw(string) });
+        }
+        _ => {}
+    }
 }
 
 /// Overrides the result code of an error result (`sqlite3_result_error_code`).
