@@ -31,7 +31,7 @@ pub(in crate::exec) fn load_indexes(
                 .iter()
                 .map(|column| (column.column, column.collation.clone(), column.descending))
                 .collect();
-            let (key_info, pk_suffix) = index_key_info(def, &terms)?;
+            let (key_info, pk_suffix) = index_key_info(def, &terms, pager.header().text_encoding)?;
             indexes.push(IndexInfo {
                 root: entry.root_page,
                 column_indices,
@@ -56,7 +56,7 @@ pub(in crate::exec) fn load_indexes(
             column_indices.push(index);
             terms.push((index, term.collation.clone(), term.descending));
         }
-        let (key_info, pk_suffix) = index_key_info(def, &terms)?;
+        let (key_info, pk_suffix) = index_key_info(def, &terms, pager.header().text_encoding)?;
         indexes.push(IndexInfo {
             root: entry.root_page,
             column_indices,
@@ -124,7 +124,10 @@ pub(in crate::exec) fn insert_index_entries(
     rowid: Option<i64>,
 ) -> Result<()> {
     for index in indexes {
-        let payload = record::encode(&index_record_for(index, values, rowid));
+        let payload = record::encode_with(
+            &index_record_for(index, values, rowid),
+            pager.header().text_encoding,
+        );
         BtreeWriter::index_with_key_info(pager, index.root, index.key_info.clone())
             .insert_entry(&payload)?;
     }
@@ -138,7 +141,10 @@ pub(in crate::exec) fn delete_index_entries(
     rowid: Option<i64>,
 ) -> Result<()> {
     for index in indexes {
-        let payload = record::encode(&index_record_for(index, values, rowid));
+        let payload = record::encode_with(
+            &index_record_for(index, values, rowid),
+            pager.header().text_encoding,
+        );
         if !BtreeWriter::index_with_key_info(pager, index.root, index.key_info.clone())
             .delete_entry(&payload)?
         {
@@ -168,9 +174,10 @@ pub(in crate::exec) fn key_exists(
     key: &[Value],
     key_info: &KeyInfo,
 ) -> Result<bool> {
+    let encoding = pager.header().text_encoding;
     let mut cursor = IndexCursor::seek_with_key_info(pager, root, key, key_info)?;
     while let Some(entry) = cursor.next_row() {
-        let values = record::parse(&entry?)?;
+        let values = record::parse_with(&entry?, encoding)?;
         match key_info.compare_prefix(key, &values) {
             Ordering::Equal => return Ok(true),
             // The key sorts after this entry: keep scanning.
@@ -230,7 +237,8 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
         column_indices.push(index);
         terms.push((index, term.collation.clone(), term.descending));
     }
-    let (key_info, pk_suffix) = index_key_info(&def, &terms)?;
+    let encoding = pager.header().text_encoding;
+    let (key_info, pk_suffix) = index_key_info(&def, &terms, encoding)?;
 
     let index_root = btree_write::create_empty_tree(pager, btree_write::TreeKind::Index)?;
     if def.without_rowid {
@@ -241,11 +249,12 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
                 .collect();
             entry.extend(pk_suffix.iter().map(|&index| values[index].clone()));
             BtreeWriter::index_with_key_info(pager, index_root, key_info.clone())
-                .insert_entry(&record::encode(&entry))?;
+                .insert_entry(&record::encode_with(&entry, encoding))?;
         }
     } else {
         for (rowid, values) in load_rows_with_alias(pager, table_root, &def)?.1 {
-            let payload = record::encode(&index_record(&column_indices, &values, rowid));
+            let payload =
+                record::encode_with(&index_record(&column_indices, &values, rowid), encoding);
             BtreeWriter::index_with_key_info(pager, index_root, key_info.clone())
                 .insert_entry(&payload)?;
         }
@@ -254,13 +263,16 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
     let schema_rowid = max_rowid(pager, 1)?
         .checked_add(1)
         .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
-    let payload = record::encode(&[
-        Value::Text("index".to_owned()),
-        Value::Text(create.name.clone()),
-        Value::Text(create.table.clone()),
-        Value::Integer(i64::from(index_root)),
-        Value::Text(create.sql.clone()),
-    ]);
+    let payload = record::encode_with(
+        &[
+            Value::Text("index".to_owned()),
+            Value::Text(create.name.clone()),
+            Value::Text(create.table.clone()),
+            Value::Integer(i64::from(index_root)),
+            Value::Text(create.sql.clone()),
+        ],
+        encoding,
+    );
     BtreeWriter::table(pager, 1).insert_row(schema_rowid, &payload)?;
     pager.bump_schema_cookie();
     finish(pager)
@@ -304,10 +316,11 @@ pub(in crate::exec) fn execute_drop_index(pager: &mut Pager, drop_index: &DropIn
     }
 
     free::free_children(pager, 1)?;
+    let encoding = pager.header().text_encoding;
     let mut writer = BtreeWriter::table(pager, 1);
     writer.reset()?;
     for (rowid, values) in kept {
-        writer.insert_row(rowid, &record::encode(&values))?;
+        writer.insert_row(rowid, &record::encode_with(&values, encoding))?;
     }
     pager.bump_schema_cookie();
     finish(pager)

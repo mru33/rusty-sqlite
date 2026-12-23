@@ -6,7 +6,10 @@
 
 use std::cmp::Ordering;
 
-use super::record::{self, Collation, Value};
+use super::{
+    pager::TextEncoding,
+    record::{self, Collation, Value},
+};
 
 /// Comparison rules of one key field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,6 +41,8 @@ impl KeyField {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KeyInfo {
     fields: Vec<KeyField>,
+    /// Text encoding of the records this key is compared in.
+    encoding: TextEncoding,
 }
 
 impl KeyInfo {
@@ -50,7 +55,23 @@ impl KeyInfo {
     /// Creates a key from its field rules.
     #[must_use]
     pub fn new(fields: Vec<KeyField>) -> Self {
-        Self { fields }
+        Self {
+            fields,
+            encoding: TextEncoding::Utf8,
+        }
+    }
+
+    /// Sets the text encoding the compared records are stored in.
+    #[must_use]
+    pub fn with_encoding(mut self, encoding: TextEncoding) -> Self {
+        self.encoding = encoding;
+        self
+    }
+
+    /// The text encoding the compared records are stored in.
+    #[must_use]
+    pub fn encoding(&self) -> TextEncoding {
+        self.encoding
     }
 
     /// Number of described fields.
@@ -88,7 +109,8 @@ impl KeyInfo {
                 collation,
                 descending,
             } = self.field(index);
-            let mut ordering = left[index].sort_cmp_with(&right[index], collation);
+            let mut ordering =
+                left[index].sort_cmp_with_encoding(&right[index], collation, self.encoding);
             if descending {
                 ordering = ordering.reverse();
             }
@@ -102,7 +124,10 @@ impl KeyInfo {
     /// Compares two encoded records.
     #[must_use]
     pub fn compare_records(&self, left: &[u8], right: &[u8]) -> Ordering {
-        match (record::parse(left), record::parse(right)) {
+        match (
+            record::parse_with(left, self.encoding),
+            record::parse_with(right, self.encoding),
+        ) {
             (Ok(left), Ok(right)) => self.compare_values(&left, &right),
             // Overflow-truncated records fall back to a byte comparison.
             _ => left.cmp(right),
@@ -118,7 +143,8 @@ impl KeyInfo {
     pub fn matches_prefix(&self, prefix: &[Value], cell: &[Value]) -> bool {
         prefix.iter().enumerate().all(|(index, value)| {
             cell.get(index).is_some_and(|cell| {
-                value.compare_with(cell, self.field(index).collation) == Some(Ordering::Equal)
+                value.compare_with_encoding(cell, self.field(index).collation, self.encoding)
+                    == Some(Ordering::Equal)
             })
         })
     }
@@ -135,7 +161,7 @@ impl KeyInfo {
                 collation,
                 descending,
             } = self.field(index);
-            let mut ordering = value.sort_cmp_with(cell, collation);
+            let mut ordering = value.sort_cmp_with_encoding(cell, collation, self.encoding);
             if descending {
                 ordering = ordering.reverse();
             }

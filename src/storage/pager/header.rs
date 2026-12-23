@@ -138,9 +138,10 @@ impl Default for PragmaSettings {
 pub const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// Text encoding of the database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextEncoding {
     /// UTF-8.
+    #[default]
     Utf8,
     /// UTF-16 little endian.
     Utf16Le,

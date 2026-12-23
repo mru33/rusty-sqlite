@@ -218,7 +218,8 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 }
             }
             let Some((source, conflict_rowid, conflict_values)) = hit else {
-                BtreeWriter::table(pager, root).insert_row(rowid, &encode_stored(&def, &values))?;
+                let payload = encode_stored(&def, &values, pager.header().text_encoding);
+                BtreeWriter::table(pager, root).insert_row(rowid, &payload)?;
                 insert_index_entries(pager, &indexes, &resolved, Some(rowid))?;
                 if explicit_rowid.is_none() && !allocator.auto {
                     allocator.commit(rowid);

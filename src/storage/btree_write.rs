@@ -141,8 +141,9 @@ fn compare_keys(
             )?;
             // Index keys are always compared as complete records; there is
             // no raw-byte fallback for malformed or truncated payloads.
-            let left = record::parse(&left)?;
-            let right = record::parse(&right)?;
+            let encoding = pager.header().text_encoding;
+            let left = record::parse_with(&left, encoding)?;
+            let right = record::parse_with(&right, encoding)?;
             Ok(key_info.compare_values(&left, &right))
         }
         _ => Err(Error::InvalidDatabase(
@@ -326,7 +327,8 @@ impl<'p> BtreeWriter<'p> {
     /// Prefer [`Self::index_with_key_info`] when the index has collations or
     /// descending columns.
     pub fn index(pager: &'p mut Pager, root: u32) -> Self {
-        Self::index_with_key_info(pager, root, KeyInfo::empty())
+        let encoding = pager.header().text_encoding;
+        Self::index_with_key_info(pager, root, KeyInfo::empty().with_encoding(encoding))
     }
 
     /// Creates a writer for an index b-tree with the index's key rules.

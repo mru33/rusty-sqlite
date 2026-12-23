@@ -68,10 +68,11 @@ where
         transform(values)?;
     }
     free::free_children(pager, 1)?;
+    let encoding = pager.header().text_encoding;
     let mut writer = BtreeWriter::table(pager, 1);
     writer.reset()?;
     for (rowid, values) in rows {
-        writer.insert_row(rowid, &record::encode(&values))?;
+        writer.insert_row(rowid, &record::encode_with(&values, encoding))?;
     }
     Ok(())
 }
@@ -651,13 +652,14 @@ pub(in crate::exec) fn alter_drop_column(
         rewritten_rows.push((rowid, values));
     }
     free::free_children(pager, entry.root_page)?;
+    let encoding = pager.header().text_encoding;
     {
         let mut writer = BtreeWriter::table(pager, entry.root_page);
         writer.reset()?;
         for (rowid, values) in rewritten_rows {
             let payload = match &rewritten_def {
-                Some(new_def) => encode_stored(new_def, &values),
-                None => record::encode(&values),
+                Some(new_def) => encode_stored(new_def, &values, encoding),
+                None => record::encode_with(&values, encoding),
             };
             writer.insert_row(rowid, &payload)?;
         }

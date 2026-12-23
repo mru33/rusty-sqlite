@@ -105,7 +105,8 @@ fn quote_value(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_owned(),
         Value::Integer(_) | Value::Real(_) => value.to_cli_string(),
-        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        // SQLite renders text as a C string: the part before any NUL.
+        Value::Text(text) => format!("'{}'", super::super::c_text(text).replace('\'', "''")),
         Value::Blob(blob) => {
             let mut out = String::from("X'");
             for byte in blob {

@@ -39,10 +39,11 @@ pub(in crate::exec) fn execute_drop_view(pager: &mut Pager, drop_view: &DropView
     }
 
     free::free_children(pager, 1)?;
+    let encoding = pager.header().text_encoding;
     let mut writer = BtreeWriter::table(pager, 1);
     writer.reset()?;
     for (rowid, values) in kept {
-        writer.insert_row(rowid, &record::encode(&values))?;
+        writer.insert_row(rowid, &record::encode_with(&values, encoding))?;
     }
     pager.bump_schema_cookie();
     finish(pager)
@@ -74,13 +75,16 @@ pub(in crate::exec) fn execute_create_view(pager: &mut Pager, create: &CreateVie
     let schema_rowid = max_rowid(pager, 1)?
         .checked_add(1)
         .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
-    let payload = record::encode(&[
-        Value::Text("view".to_owned()),
-        Value::Text(create.name.clone()),
-        Value::Text(create.name.clone()),
-        Value::Integer(0),
-        Value::Text(create.sql.clone()),
-    ]);
+    let payload = record::encode_with(
+        &[
+            Value::Text("view".to_owned()),
+            Value::Text(create.name.clone()),
+            Value::Text(create.name.clone()),
+            Value::Integer(0),
+            Value::Text(create.sql.clone()),
+        ],
+        pager.header().text_encoding,
+    );
     BtreeWriter::table(pager, 1).insert_row(schema_rowid, &payload)?;
     pager.bump_schema_cookie();
     finish(pager)

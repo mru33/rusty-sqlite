@@ -5,11 +5,7 @@ use std::{collections::HashSet, rc::Rc};
 use crate::{
     error::{Error, Result},
     sql::{ast::Statement, parser},
-    storage::{
-        pager::{Pager, TextEncoding},
-        record::Value,
-        table,
-    },
+    storage::{pager::Pager, record::Value, table},
 };
 
 /// One row of `sqlite_schema`.
@@ -42,20 +38,18 @@ pub fn load(pager: &mut Pager) -> Result<Rc<Vec<SchemaEntry>>> {
 /// that later code would have to defend against.
 pub fn load_uncached(pager: &mut Pager) -> Result<Vec<SchemaEntry>> {
     let page_count = pager.db_size_pages();
-    // UTF-16 schema text is decoded as UTF-8 and is already unreadable, so
-    // parsing it would only produce noise; an unsupported encoding keeps the
-    // existing "table not found" behaviour. Structural checks still apply.
-    let utf8 = pager.header().text_encoding == TextEncoding::Utf8;
+    // The record layer transcodes TEXT from the database encoding, so schema
+    // rows are UTF-8 here whatever the file encoding is.
     let mut entries = Vec::new();
     for (_rowid, values) in table::scan(pager, 1)? {
-        entries.push(entry_from_row(&values, page_count, utf8)?);
+        entries.push(entry_from_row(&values, page_count)?);
     }
     validate_names(&entries)?;
     Ok(entries)
 }
 
 /// Validates one `sqlite_schema` record and turns it into a [`SchemaEntry`].
-fn entry_from_row(values: &[Value], page_count: u32, utf8: bool) -> Result<SchemaEntry> {
+fn entry_from_row(values: &[Value], page_count: u32) -> Result<SchemaEntry> {
     let [
         kind_value,
         name_value,
@@ -80,7 +74,6 @@ fn entry_from_row(values: &[Value], page_count: u32, utf8: bool) -> Result<Schem
     let root_page = match root_value {
         Value::Integer(page) => u32::try_from(*page)
             .map_err(|_| Error::InvalidDatabase("sqlite_schema rootpage is out of range"))?,
-        Value::Null if !utf8 => 0,
         _ => {
             return Err(Error::InvalidDatabase(
                 "sqlite_schema rootpage is not an integer",
@@ -92,22 +85,6 @@ fn entry_from_row(values: &[Value], page_count: u32, utf8: bool) -> Result<Schem
         Value::Null => None,
         _ => return Err(Error::InvalidDatabase("sqlite_schema SQL is not text")),
     };
-
-    if !utf8 {
-        // Unknown (mis-decoded) object types: only keep the bounds sane.
-        if root_page > page_count {
-            return Err(Error::InvalidDatabase(
-                "sqlite_schema rootpage is out of bounds",
-            ));
-        }
-        return Ok(SchemaEntry {
-            kind,
-            name,
-            table_name,
-            root_page,
-            sql,
-        });
-    }
 
     match kind.as_str() {
         "table" | "index" => {
@@ -217,7 +194,7 @@ mod tests {
     }
 
     fn parse(values: &[Value], page_count: u32) -> Result<SchemaEntry> {
-        entry_from_row(values, page_count, true)
+        entry_from_row(values, page_count)
     }
 
     #[test]
@@ -390,29 +367,5 @@ mod tests {
         // A trigger may share a name with a table.
         assert!(validate_names(&[table("t"), trigger("t")]).is_ok());
         assert!(validate_names(&[table("t"), table("u")]).is_ok());
-    }
-
-    #[test]
-    fn non_utf8_schemas_only_get_structural_checks() {
-        // A mis-decoded UTF-16 schema row: unknown type text, but a valid
-        // rootpage. It must load so the table lookup can report "no such
-        // table" instead of a confusing parse error.
-        let values = vec![
-            Value::Text("t\0a\0b\0l\0e\0".to_owned()),
-            Value::Text("t\0".to_owned()),
-            Value::Text("t\0".to_owned()),
-            Value::Integer(2),
-            Value::Text("C\0R\0E\0A\0T\0E\0".to_owned()),
-        ];
-        let entry = entry_from_row(&values, 4, false).unwrap();
-        assert_eq!(entry.root_page, 2);
-        // But a rootpage past the end is still rejected.
-        let mut bad = values.clone();
-        bad[3] = Value::Integer(99);
-        assert!(entry_from_row(&bad, 4, false).is_err());
-        // And so is a non-integer rootpage.
-        let mut bad = values;
-        bad[3] = Value::Text("2".to_owned());
-        assert!(entry_from_row(&bad, 4, false).is_err());
     }
 }

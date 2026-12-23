@@ -295,7 +295,8 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
 
         insert_index_entries(pager, &indexes, &resolved, Some(new_rowid))?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
-        BtreeWriter::table(pager, root).insert_row(new_rowid, &encode_stored(&def, &new_values))?;
+        let payload = encode_stored(&def, &new_values, pager.header().text_encoding);
+        BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;
         check_child_foreign_keys(
             pager,
             &update.table,
@@ -356,7 +357,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
     let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &update.table, TriggerTiming::After, &event)?;
 
-    let key_info = without_rowid_key_info(def)?;
+    let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
     let pk_columns = without_rowid_pk_columns(def);
 
     // WHERE is evaluated once against the snapshot; the primary keys it

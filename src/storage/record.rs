@@ -5,7 +5,10 @@
 
 use std::cmp::Ordering;
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    storage::pager::TextEncoding,
+};
 
 use super::varint;
 
@@ -86,6 +89,28 @@ impl Collation {
             Self::NoCase => nocase_compare(left, right),
             Self::Decimal => decimal_compare(left, right),
             Self::Uint => uint_compare(left, right),
+        }
+    }
+
+    /// Compares two text values the way SQLite does in a database using
+    /// `encoding`.
+    ///
+    /// BINARY is a raw byte comparison of the text in the database encoding,
+    /// so in a UTF-16 database it orders by UTF-16 bytes (which is not code
+    /// point order). NOCASE and RTRIM work on the UTF-8 form.
+    #[must_use]
+    pub fn compare_text(self, left: &str, right: &str, encoding: TextEncoding) -> Ordering {
+        match (self, encoding) {
+            (Self::Binary, TextEncoding::Utf8) => left.as_bytes().cmp(right.as_bytes()),
+            (Self::Binary, _) => encode_text(left, encoding).cmp(&encode_text(right, encoding)),
+            (Self::RTrim, _) => {
+                trim_end_spaces(left.as_bytes()).cmp(trim_end_spaces(right.as_bytes()))
+            }
+            (Self::NoCase, _) => nocase_compare(left.as_bytes(), right.as_bytes()),
+            // The decimal and uint collations parse ASCII text; they work on
+            // the UTF-8 form whatever the database encoding.
+            (Self::Decimal, _) => decimal_compare(left.as_bytes(), right.as_bytes()),
+            (Self::Uint, _) => uint_compare(left.as_bytes(), right.as_bytes()),
         }
     }
 }
@@ -494,6 +519,18 @@ impl Value {
     /// Returns `None` when either value is NULL.
     #[must_use]
     pub fn compare_with(&self, other: &Self, collation: Collation) -> Option<Ordering> {
+        self.compare_with_encoding(other, collation, TextEncoding::Utf8)
+    }
+
+    /// Like [`Value::compare_with`], comparing text as stored in a database
+    /// with `encoding`.
+    #[must_use]
+    pub fn compare_with_encoding(
+        &self,
+        other: &Self,
+        collation: Collation,
+        encoding: TextEncoding,
+    ) -> Option<Ordering> {
         if self.is_nan() || other.is_nan() {
             // SQLite treats NaN like NULL.
             return None;
@@ -502,7 +539,7 @@ impl Value {
             (Self::Null, _) | (_, Self::Null) => None,
             _ if self.class() != other.class() => Some(self.class().cmp(&other.class())),
             (Self::Text(left), Self::Text(right)) => {
-                Some(collation.compare(left.as_bytes(), right.as_bytes()))
+                Some(collation.compare_text(left, right, encoding))
             }
             (Self::Blob(left), Self::Blob(right)) => Some(left.cmp(right)),
             _ => Some(compare_numbers(self, other)),
@@ -512,6 +549,18 @@ impl Value {
     /// Total order for sorting with `collation`: NULL and NaN sort first.
     #[must_use]
     pub fn sort_cmp_with(&self, other: &Self, collation: Collation) -> Ordering {
+        self.sort_cmp_with_encoding(other, collation, TextEncoding::Utf8)
+    }
+
+    /// Like [`Value::sort_cmp_with`], comparing text as stored in a database
+    /// with `encoding`.
+    #[must_use]
+    pub fn sort_cmp_with_encoding(
+        &self,
+        other: &Self,
+        collation: Collation,
+        encoding: TextEncoding,
+    ) -> Ordering {
         let self_null = self.is_null() || self.is_nan();
         let other_null = other.is_null() || other.is_nan();
         match (self_null, other_null) {
@@ -519,7 +568,7 @@ impl Value {
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
             (false, false) => self
-                .compare_with(other, collation)
+                .compare_with_encoding(other, collation, encoding)
                 .unwrap_or(Ordering::Equal),
         }
     }
@@ -747,8 +796,14 @@ fn format_real(value: f64) -> String {
     out
 }
 
-/// Parses a record payload into its values.
+/// Parses a record payload into its values, assuming UTF-8 text.
 pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
+    parse_with(payload, TextEncoding::Utf8)
+}
+
+/// Parses a record payload into its values, decoding TEXT fields from
+/// `encoding` into UTF-8.
+pub fn parse_with(payload: &[u8], encoding: TextEncoding) -> Result<Vec<Value>> {
     let (header_size, varint_len) = varint::read(payload)?;
     let header_size = usize::try_from(header_size)
         .map_err(|_| Error::InvalidDatabase("record header too large"))?;
@@ -770,7 +825,7 @@ pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
         let value = payload
             .get(body..end)
             .ok_or(Error::InvalidDatabase("record body truncated"))?;
-        values.push(decode(serial_type, value)?);
+        values.push(decode(serial_type, value, encoding)?);
         body = end;
     }
     Ok(values)
@@ -805,13 +860,24 @@ pub struct FieldTarget {
     pub out: usize,
 }
 
-/// Decodes only the requested fields of a record payload.
+/// Decodes only the requested fields of a record payload, assuming UTF-8
+/// text.
 ///
 /// The header and body are walked in lockstep; skipped fields only advance
 /// the body offset, so their values are never copied. Requested values are
 /// written to `out[target.out]`; the caller should pre-fill `out` with NULL
 /// for fields that may be absent from the record.
 pub fn decode_projected(payload: &[u8], targets: &[FieldTarget], out: &mut [Value]) -> Result<()> {
+    decode_projected_with(payload, targets, out, TextEncoding::Utf8)
+}
+
+/// Like [`decode_projected`], decoding TEXT fields from `encoding`.
+pub fn decode_projected_with(
+    payload: &[u8],
+    targets: &[FieldTarget],
+    out: &mut [Value],
+    encoding: TextEncoding,
+) -> Result<()> {
     let (header_size, varint_len) = varint::read(payload)?;
     let header_size = usize::try_from(header_size)
         .map_err(|_| Error::InvalidDatabase("record header too large"))?;
@@ -852,13 +918,20 @@ pub fn decode_projected(payload: &[u8], targets: &[FieldTarget], out: &mut [Valu
             while cursor < targets.len() && targets[cursor].field == field {
                 cursor += 1;
             }
-            assign_targets(targets[start..cursor].iter(), out, serial_type, bytes)?;
+            assign_targets(
+                targets[start..cursor].iter(),
+                out,
+                serial_type,
+                bytes,
+                encoding,
+            )?;
         } else {
             assign_targets(
                 targets.iter().filter(|target| target.field == field),
                 out,
                 serial_type,
                 bytes,
+                encoding,
             )?;
         }
         body = end;
@@ -873,6 +946,7 @@ fn assign_targets<'a>(
     out: &mut [Value],
     serial_type: u64,
     bytes: &[u8],
+    encoding: TextEncoding,
 ) -> Result<()> {
     let mut decoded: Option<Value> = None;
     for target in targets {
@@ -882,7 +956,7 @@ fn assign_targets<'a>(
         *slot = if let Some(value) = &decoded {
             value.clone()
         } else {
-            let value = decode(serial_type, bytes)?;
+            let value = decode(serial_type, bytes, encoding)?;
             decoded = Some(value.clone());
             value
         };
@@ -890,15 +964,20 @@ fn assign_targets<'a>(
     Ok(())
 }
 
-/// Encodes values into a record payload.
+/// Encodes values into a record payload, storing TEXT as UTF-8.
 pub fn encode(values: &[Value]) -> Vec<u8> {
+    encode_with(values, TextEncoding::Utf8)
+}
+
+/// Encodes values into a record payload, storing TEXT in `encoding`.
+pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
     // Size the header and body first so the output is allocated once. The
     // serial type of a value is cheap to recompute when writing, so no
     // intermediate vectors are needed.
     let mut serial_bytes = 0usize;
     let mut body_len = 0usize;
     for value in values {
-        let serial_type = serial_type(value);
+        let serial_type = serial_type(value, encoding);
         serial_bytes += varint::encoded_len(serial_type);
         body_len += serial_size(serial_type);
     }
@@ -916,10 +995,10 @@ pub fn encode(values: &[Value]) -> Vec<u8> {
     let mut out = Vec::with_capacity(header_size + body_len);
     varint::encode_into(header_size as u64, &mut out);
     for value in values {
-        varint::encode_into(serial_type(value), &mut out);
+        varint::encode_into(serial_type(value, encoding), &mut out);
     }
     for value in values {
-        encode_body(value, &mut out);
+        encode_body(value, encoding, &mut out);
     }
     out
 }
@@ -949,17 +1028,17 @@ fn integer_width(serial_type: u64) -> usize {
     }
 }
 
-fn serial_type(value: &Value) -> u64 {
+fn serial_type(value: &Value, encoding: TextEncoding) -> u64 {
     match value {
         Value::Null => 0,
         Value::Integer(value) => integer_serial(*value),
         Value::Real(_) => 7,
-        Value::Text(text) => 13 + 2 * text.len() as u64,
+        Value::Text(text) => 13 + 2 * encoded_text_len(text, encoding) as u64,
         Value::Blob(blob) => 12 + 2 * blob.len() as u64,
     }
 }
 
-fn encode_body(value: &Value, body: &mut Vec<u8>) {
+fn encode_body(value: &Value, encoding: TextEncoding, body: &mut Vec<u8>) {
     match value {
         Value::Null => {}
         Value::Integer(value) => {
@@ -968,8 +1047,78 @@ fn encode_body(value: &Value, body: &mut Vec<u8>) {
             body.extend_from_slice(&bytes[8 - width..]);
         }
         Value::Real(value) => body.extend_from_slice(&value.to_be_bytes()),
-        Value::Text(text) => body.extend_from_slice(text.as_bytes()),
+        Value::Text(text) => body.extend_from_slice(&encode_text(text, encoding)),
         Value::Blob(blob) => body.extend_from_slice(blob),
+    }
+}
+
+/// Byte length of `text` once stored in `encoding`.
+fn encoded_text_len(text: &str, encoding: TextEncoding) -> usize {
+    match encoding {
+        TextEncoding::Utf8 => text.len(),
+        // Every char is one or two UTF-16 code units.
+        TextEncoding::Utf16Le | TextEncoding::Utf16Be => text.encode_utf16().count() * 2,
+    }
+}
+
+/// Decodes TEXT stored in `encoding` to UTF-8.
+///
+/// UTF-16 follows SQLite's lenient conversion: unpaired surrogates become
+/// U+FFFD and a trailing odd byte is ignored. UTF-8 stays strict and reports
+/// invalid text as [`Error::Unsupported`].
+pub fn decode_text(bytes: &[u8], encoding: TextEncoding) -> Result<String> {
+    match encoding {
+        TextEncoding::Utf8 => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| Error::Unsupported("non-UTF-8 text")),
+        TextEncoding::Utf16Le => Ok(decode_utf16(bytes, u16::from_le_bytes)),
+        TextEncoding::Utf16Be => Ok(decode_utf16(bytes, u16::from_be_bytes)),
+    }
+}
+
+/// Converts UTF-16 bytes to UTF-8 the way SQLite does.
+fn decode_utf16(bytes: &[u8], unit: impl Fn([u8; 2]) -> u16) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().copied().map(unit).collect();
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        index += 1;
+        let code = if (0xD800..=0xDFFF).contains(&unit) {
+            // SQLite combines any surrogate with the following unit without
+            // checking that it is the matching half of a pair; a surrogate
+            // with nothing after it becomes the replacement character.
+            units.get(index).map(|next| {
+                index += 1;
+                0x1_0000 + (u32::from(unit & 0x3FF) << 10) + u32::from(next & 0x3FF)
+            })
+        } else {
+            Some(u32::from(unit))
+        };
+        out.push(code.and_then(char::from_u32).unwrap_or('\u{FFFD}'));
+    }
+    out
+}
+
+/// Encodes UTF-8 text for storage in `encoding`.
+#[must_use]
+pub fn encode_text(text: &str, encoding: TextEncoding) -> Vec<u8> {
+    match encoding {
+        TextEncoding::Utf8 => text.as_bytes().to_vec(),
+        TextEncoding::Utf16Le => {
+            let mut out = Vec::with_capacity(text.len() * 2);
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        }
+        TextEncoding::Utf16Be => {
+            let mut out = Vec::with_capacity(text.len() * 2);
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_be_bytes());
+            }
+            out
+        }
     }
 }
 
@@ -1004,7 +1153,7 @@ fn serial_size(serial_type: u64) -> usize {
     }
 }
 
-fn decode(serial_type: u64, body: &[u8]) -> Result<Value> {
+fn decode(serial_type: u64, body: &[u8], encoding: TextEncoding) -> Result<Value> {
     Ok(match serial_type {
         0 | 10 | 11 => Value::Null,
         1..=6 => Value::Integer(read_signed_be(body)),
@@ -1023,11 +1172,7 @@ fn decode(serial_type: u64, body: &[u8]) -> Result<Value> {
         8 => Value::Integer(0),
         9 => Value::Integer(1),
         n if n % 2 == 0 => Value::Blob(body.to_vec()),
-        _ => Value::Text(
-            std::str::from_utf8(body)
-                .map_err(|_| Error::Unsupported("non-UTF-8 text"))?
-                .to_owned(),
-        ),
+        _ => Value::Text(decode_text(body, encoding)?),
     })
 }
 
@@ -1383,6 +1528,130 @@ mod tests {
         // body bytes.
         assert_eq!(encode(&[Value::Text(String::new())]), vec![0x02, 13]);
         assert_eq!(encode(&[Value::Blob(Vec::new())]), vec![0x02, 12]);
+    }
+
+    #[test]
+    fn utf16_text_decodes_like_sqlite() {
+        // BMP text in both byte orders.
+        assert_eq!(decode_text(b"h\0i\0", TextEncoding::Utf16Le).unwrap(), "hi");
+        assert_eq!(
+            decode_text(&[0x00, 0x68, 0x00, 0x69], TextEncoding::Utf16Be).unwrap(),
+            "hi"
+        );
+        // Surrogate pairs become one char.
+        assert_eq!(
+            decode_text(&[0x3D, 0xD8, 0x00, 0xDE], TextEncoding::Utf16Le).unwrap(),
+            "😀"
+        );
+        assert_eq!(
+            decode_text(&[0xD8, 0x3D, 0xDE, 0x00], TextEncoding::Utf16Be).unwrap(),
+            "😀"
+        );
+        // Embedded NUL code units are preserved.
+        assert_eq!(
+            decode_text(&[0x61, 0x00, 0x00, 0x00, 0x62, 0x00], TextEncoding::Utf16Le).unwrap(),
+            "a\0b"
+        );
+        // A surrogate with nothing after it becomes U+FFFD, but SQLite
+        // blindly combines any surrogate with the next unit when there is
+        // one (even a normal character or another surrogate).
+        assert_eq!(
+            decode_text(&[0x3D, 0xD8], TextEncoding::Utf16Le).unwrap(),
+            "\u{FFFD}"
+        );
+        assert_eq!(
+            decode_text(&[0x00, 0xDE], TextEncoding::Utf16Le).unwrap(),
+            "\u{FFFD}"
+        );
+        assert_eq!(
+            decode_text(&[0x3D, 0xD8, 0x42, 0x00], TextEncoding::Utf16Le).unwrap(),
+            "\u{1F442}"
+        );
+        assert_eq!(
+            decode_text(&[0x3D, 0xD8, 0x3D, 0xD8, 0x00, 0xDE], TextEncoding::Utf16Le).unwrap(),
+            "\u{1F43D}\u{FFFD}"
+        );
+        // A trailing odd byte is ignored.
+        assert_eq!(
+            decode_text(&[0x41, 0x00, 0x42], TextEncoding::Utf16Le).unwrap(),
+            "A"
+        );
+    }
+
+    #[test]
+    fn text_encodes_and_round_trips_in_every_encoding() {
+        for encoding in [
+            TextEncoding::Utf8,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ] {
+            for text in ["", "a", "héllo", "😀", "漢字", "a\0b", "\u{FFFD}"] {
+                let bytes = encode_text(text, encoding);
+                assert_eq!(
+                    decode_text(&bytes, encoding).unwrap(),
+                    text,
+                    "{encoding:?} {text:?}"
+                );
+            }
+        }
+        assert_eq!(encode_text("A", TextEncoding::Utf16Le), vec![0x41, 0x00]);
+        assert_eq!(encode_text("A", TextEncoding::Utf16Be), vec![0x00, 0x41]);
+        assert_eq!(
+            encode_text("😀", TextEncoding::Utf16Le),
+            vec![0x3D, 0xD8, 0x00, 0xDE]
+        );
+    }
+
+    #[test]
+    fn records_round_trip_in_every_encoding() {
+        let values = vec![
+            Value::Text("héllo".into()),
+            Value::Blob(vec![0, 0xff]),
+            Value::Text("a\0b".into()),
+            Value::Integer(-5),
+            Value::Null,
+        ];
+        for encoding in [
+            TextEncoding::Utf8,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ] {
+            let payload = encode_with(&values, encoding);
+            assert_eq!(parse_with(&payload, encoding).unwrap(), values);
+            let targets: Vec<FieldTarget> = (0..values.len())
+                .map(|field| FieldTarget { field, out: field })
+                .collect();
+            let mut out = vec![Value::Null; values.len()];
+            decode_projected_with(&payload, &targets, &mut out, encoding).unwrap();
+            assert_eq!(out, values);
+        }
+    }
+
+    #[test]
+    fn binary_collation_compares_raw_utf16_bytes() {
+        // In a UTF-16 database BINARY compares the stored bytes, so "😀"
+        // (D83D DE00) sorts before 'z' (007A) in little endian.
+        assert_eq!(
+            Collation::Binary.compare_text("😀", "z", TextEncoding::Utf16Le),
+            Ordering::Less
+        );
+        assert_eq!(
+            Collation::Binary.compare_text("😀", "z", TextEncoding::Utf16Be),
+            Ordering::Greater
+        );
+        // UTF-8 and the other collations keep their usual order.
+        assert_eq!(
+            Collation::Binary.compare_text("😀", "z", TextEncoding::Utf8),
+            Ordering::Greater
+        );
+        assert_eq!(
+            Collation::NoCase.compare_text("AbC", "aBc", TextEncoding::Utf16Le),
+            Ordering::Equal
+        );
+        assert_eq!(
+            Collation::RTrim.compare_text("a ", "a", TextEncoding::Utf16Le),
+            Ordering::Equal
+        );
     }
 
     #[test]
