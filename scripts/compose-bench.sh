@@ -13,8 +13,14 @@ HOST_UID="${HOST_UID:-$(id -u)}"
 HOST_GID="${HOST_GID:-$(id -g)}"
 export HOST_UID HOST_GID
 
-exec docker compose run --rm rusty bash -lc '
+# Reuse the existing image; only build when it is missing.
+if ! docker image inspect rusty-sqlite:dev >/dev/null 2>&1; then
+  docker compose build
+fi
+
+exec docker compose run --rm rusty bash -c '
   set -euo pipefail
+  export PATH=/usr/local/cargo/bin:$PATH
   if [ ! -x "no rust/sqlite3" ]; then
     echo "no rust/sqlite3 is missing; fetching the reference SQLite first..." >&2
     scripts/fetch-sqlite.sh
