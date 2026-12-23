@@ -9,7 +9,8 @@ use rusty_sqlite_ffi::{
     sqlite3_finalize, sqlite3_free, sqlite3_free_table, sqlite3_get_table, sqlite3_incomplete,
     sqlite3_keyword_check, sqlite3_keyword_count, sqlite3_keyword_name, sqlite3_normalized_sql,
     sqlite3_open, sqlite3_prepare_v2, sqlite3_randomness, sqlite3_sleep, sqlite3_stmt,
-    sqlite3_table_column_metadata, sqlite3_version,
+    sqlite3_table_column_metadata, sqlite3_uri_boolean, sqlite3_uri_int64, sqlite3_uri_key,
+    sqlite3_uri_parameter, sqlite3_version,
 };
 
 fn c(text: &str) -> CString {
@@ -147,6 +148,54 @@ fn get_table_returns_names_and_rows() {
         assert!(!error.is_null());
         sqlite3_free(error.cast());
         assert_eq!(rusty_sqlite_ffi::sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn uri_parameters_are_parsed() {
+    let uri = c("file:test.db?mode=ro&cache=shared&flag&x=0&n=42");
+    // SAFETY: every argument is a valid C string.
+    unsafe {
+        let text = |name: &str| {
+            let pointer = sqlite3_uri_parameter(uri.as_ptr(), c(name).as_ptr());
+            if pointer.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(pointer).to_str().unwrap().to_owned())
+            }
+        };
+        assert_eq!(text("mode").as_deref(), Some("ro"));
+        assert_eq!(text("flag").as_deref(), Some(""));
+        assert_eq!(text("missing"), None);
+
+        assert_eq!(sqlite3_uri_boolean(uri.as_ptr(), c("x").as_ptr(), 1), 0);
+        assert_eq!(sqlite3_uri_boolean(uri.as_ptr(), c("mode").as_ptr(), 1), 1);
+        assert_eq!(sqlite3_uri_boolean(uri.as_ptr(), c("n").as_ptr(), 0), 1);
+        assert_eq!(sqlite3_uri_int64(uri.as_ptr(), c("n").as_ptr(), 7), 42);
+        assert_eq!(sqlite3_uri_int64(uri.as_ptr(), c("missing").as_ptr(), 7), 7);
+        assert_eq!(sqlite3_uri_int64(uri.as_ptr(), c("mode").as_ptr(), 7), 7);
+
+        let key = |index: i32| {
+            let pointer = sqlite3_uri_key(uri.as_ptr(), index);
+            if pointer.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(pointer).to_str().unwrap().to_owned())
+            }
+        };
+        assert_eq!(key(0).as_deref(), Some("mode"));
+        assert_eq!(key(2).as_deref(), Some("flag"));
+        assert_eq!(key(3).as_deref(), Some("x"));
+        assert_eq!(key(5), None);
+        assert_eq!(key(-1), None);
+
+        // Non-URI filenames have no parameters.
+        let plain = c("test.db");
+        assert!(sqlite3_uri_parameter(plain.as_ptr(), c("mode").as_ptr()).is_null());
+        assert_eq!(
+            sqlite3_uri_boolean(plain.as_ptr(), c("mode").as_ptr(), 1),
+            1
+        );
     }
 }
 

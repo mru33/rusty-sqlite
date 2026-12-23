@@ -337,6 +337,145 @@ pub unsafe extern "C" fn sqlite3_keyword_name(n: c_int, name: *mut *const c_char
     SQLITE_OK
 }
 
+/// Cached NUL-terminated strings handed out by the `sqlite3_uri_*` family.
+///
+/// Entries are never removed, so returned pointers stay valid for the life of
+/// the process (longer than SQLite's "as long as the filename" contract).
+static URI_STRINGS: std::sync::Mutex<Vec<std::ffi::CString>> = std::sync::Mutex::new(Vec::new());
+
+/// Copies `value` into the URI cache and returns a stable pointer to it.
+fn cache_uri_string(value: &str) -> *const c_char {
+    let owned = std::ffi::CString::new(value).unwrap_or_default();
+    let mut cache = URI_STRINGS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache.push(owned);
+    cache.last().map_or(ptr::null(), |text| text.as_ptr())
+}
+
+/// The query string of a `file:` URI.
+fn uri_query(uri: &str) -> Option<&str> {
+    let rest = uri.strip_prefix("file:")?;
+    rest.split_once('?').map(|(_, query)| query)
+}
+
+/// Iterates the (name, value) pairs of a URI query.
+fn uri_pairs(uri: &str) -> impl Iterator<Item = (&str, &str)> {
+    uri_query(uri)
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+}
+
+/// Value of a URI query parameter (`sqlite3_uri_parameter`).
+///
+/// Returns NULL when the filename has no `file:` URI form or the parameter is
+/// absent. A parameter without `=` yields an empty string.
+///
+/// # Safety
+///
+/// `filename` must be NULL or a valid C string and `name` must be NULL or a
+/// valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_uri_parameter(
+    filename: *const c_char,
+    name: *const c_char,
+) -> *const c_char {
+    if filename.is_null() || name.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: both pointers are valid C strings per the caller contract.
+    let (filename, name) = unsafe {
+        (
+            std::ffi::CStr::from_ptr(filename).to_string_lossy(),
+            std::ffi::CStr::from_ptr(name).to_string_lossy(),
+        )
+    };
+    uri_pairs(&filename)
+        .find(|(key, _)| *key == name)
+        .map_or(ptr::null(), |(_, value)| cache_uri_string(value))
+}
+
+/// Boolean value of a URI query parameter (`sqlite3_uri_boolean`).
+///
+/// `yes`/`true`/`on` (any case) and values starting with a non-zero digit are
+/// true; `no`/`false`/`off` and values starting with `0` are false; anything
+/// else (or an absent parameter) yields `default`.
+///
+/// # Safety
+///
+/// See [`sqlite3_uri_parameter`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_uri_boolean(
+    filename: *const c_char,
+    name: *const c_char,
+    default: c_int,
+) -> c_int {
+    // SAFETY: forwarded contract from the caller.
+    let value = unsafe { sqlite3_uri_parameter(filename, name) };
+    if value.is_null() {
+        return c_int::from(default != 0);
+    }
+    // SAFETY: the cached value is NUL-terminated.
+    let value = unsafe { std::ffi::CStr::from_ptr(value) }.to_string_lossy();
+    let lower = value.to_ascii_lowercase();
+    if matches!(lower.as_str(), "yes" | "true" | "on") {
+        return 1;
+    }
+    if matches!(lower.as_str(), "no" | "false" | "off") {
+        return 0;
+    }
+    match lower.as_bytes().first() {
+        Some(byte) if byte.is_ascii_digit() => c_int::from(*byte != b'0'),
+        _ => c_int::from(default != 0),
+    }
+}
+
+/// 64-bit integer value of a URI query parameter (`sqlite3_uri_int64`).
+///
+/// Returns `default` when the parameter is absent or is not an integer.
+///
+/// # Safety
+///
+/// See [`sqlite3_uri_parameter`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_uri_int64(
+    filename: *const c_char,
+    name: *const c_char,
+    default: i64,
+) -> i64 {
+    // SAFETY: forwarded contract from the caller.
+    let value = unsafe { sqlite3_uri_parameter(filename, name) };
+    if value.is_null() {
+        return default;
+    }
+    // SAFETY: the cached value is NUL-terminated.
+    unsafe { std::ffi::CStr::from_ptr(value) }
+        .to_str()
+        .ok()
+        .and_then(|text| text.parse::<i64>().ok())
+        .unwrap_or(default)
+}
+
+/// Name of the `n`-th URI query parameter (`sqlite3_uri_key`).
+///
+/// `n` is zero-based; out-of-range indexes return NULL.
+///
+/// # Safety
+///
+/// `filename` must be NULL or a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_uri_key(filename: *const c_char, n: c_int) -> *const c_char {
+    if filename.is_null() || n < 0 {
+        return ptr::null();
+    }
+    // SAFETY: filename is a valid C string per the caller contract.
+    let filename = unsafe { std::ffi::CStr::from_ptr(filename) }.to_string_lossy();
+    uri_pairs(&filename)
+        .nth(n as usize)
+        .map_or(ptr::null(), |(key, _)| cache_uri_string(key))
+}
+
 /// Whether the `n` bytes at `text` are a SQL keyword
 /// (`sqlite3_keyword_check`).
 ///
