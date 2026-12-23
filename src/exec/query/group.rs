@@ -334,6 +334,7 @@ pub(in crate::exec) fn eval_group(
             affinities: &table.affinities,
             rowid: None,
             hidden: &table.hidden,
+            has_rowid: false,
             merged: Vec::new(),
         })
         .collect();

@@ -62,12 +62,9 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - DML subqueries are eager: UPDATE/DELETE/INSERT/RETURNING/upsert lose affinity and collation, reject multi-column `IN`, cannot correlate.
 
 ### Joins
-- `USING` / `NATURAL` equality ignores affinity.
-- Index-probe path does not preserve ON semantics (affinity, collation, probe for an expression referencing the right table).
-- `RIGHT ... USING` overwrites the left column's collation/affinity metadata.
-- `rowid` on NULL-extended rows errors instead of returning NULL.
-- Missing "ambiguous reference to X in USING()" check for RIGHT/FULL.
-- `ORDER BY` ordinal into `*` loses the merged column's collation.
+- None documented; `tests/joins.rs` and `tests/join_parity.rs` cover the
+  `USING`/`NATURAL` affinity and collation rules, index probes, NULL-extended
+  rowids, `RIGHT`/`FULL` merged metadata and ambiguity errors.
 
 ### Triggers
 - Runaway recursive triggers abort with a stack overflow instead of "triggers nested too deep".

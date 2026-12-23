@@ -134,12 +134,15 @@ pub(in crate::exec) fn join_with_lookup(
         }
     }
 
-    left.tables.push(SourceTable::new(
-        info.name.clone(),
-        info.columns.clone(),
-        info.collations.clone(),
-        info.affinities.clone(),
-    ));
+    left.tables.push(
+        SourceTable::new(
+            info.name.clone(),
+            info.columns.clone(),
+            info.collations.clone(),
+            info.affinities.clone(),
+        )
+        .with_rowid(!info.without_rowid),
+    );
     left.rows = rows;
     Ok(left)
 }
@@ -308,6 +311,9 @@ pub(in crate::exec) fn using_pairs(
     let check_ambiguous = matches!(table_ref.join, JoinKind::Right | JoinKind::Full);
     let mut push = |left: usize, right: usize| {
         let (table, column) = locate_column(left_tables, left);
+        // A `USING` comparison uses the left column's declared rules, even
+        // when that column's visible value was merged from a previous RIGHT
+        // join (whose output has its own collation).
         let collation = left_tables[table]
             .collations
             .get(column)
@@ -390,19 +396,28 @@ pub(in crate::exec) fn apply_merges(
         let (right_table, right_column) = locate_column(tables, pair.right);
         tables[right_table].hidden[right_column] = true;
         let existing = tables[left_table].merged[left_column].clone();
+        let left_collation = tables[left_table].collations.get(left_column).copied();
+        let left_affinity = tables[left_table].affinities.get(left_column).copied();
+        let right_collation = tables[right_table].collations.get(right_column).copied();
+        let right_affinity = tables[right_table].affinities.get(right_column).copied();
+        let right_merge = MergeExpr::Column {
+            index: pair.right,
+            collation: right_collation,
+            affinity: right_affinity,
+        };
         let merged = match kind {
-            JoinKind::Right => {
-                // The merged value comes from the right column, so its
-                // comparison rules do too.
-                let collation = tables[right_table].collations[right_column];
-                let affinity = tables[right_table].affinities[right_column];
-                tables[left_table].collations[left_column] = collation;
-                tables[left_table].affinities[left_column] = affinity;
-                Some(MergeExpr::Column(pair.right))
-            }
+            // The merged value comes from the right column, so its
+            // comparison rules do too. The left column itself keeps its own
+            // metadata: `ln.k` still uses NOCASE while the merged `k` uses
+            // the right column's rules.
+            JoinKind::Right => Some(right_merge),
             JoinKind::Full => Some(MergeExpr::Coalesce(
-                Box::new(existing.unwrap_or(MergeExpr::Column(pair.left))),
-                Box::new(MergeExpr::Column(pair.right)),
+                Box::new(existing.unwrap_or(MergeExpr::Column {
+                    index: pair.left,
+                    collation: left_collation,
+                    affinity: left_affinity,
+                })),
+                Box::new(right_merge),
             )),
             JoinKind::Plain | JoinKind::Inner | JoinKind::Left | JoinKind::Cross => existing,
         };
@@ -423,15 +438,20 @@ pub(in crate::exec) fn pairs_match(
     pairs.iter().all(|pair| {
         let (left_table, left_column) = locate_column(tables, pair.left);
         let (right_table, right_column) = locate_column(tables, pair.right);
-        let (left_affinity, right_affinity) = eval::affinity_pair(
-            tables[left_table].affinities.get(left_column).copied(),
-            tables[right_table].affinities.get(right_column).copied(),
+        // Like the collation, `USING` affinity comes from the left column
+        // itself rather than from a value merged into it. Both operands also
+        // keep their own affinity: a value merged in from a RIGHT join may
+        // not conform to the left column's declared affinity yet.
+        let declared_left = tables[left_table].affinities.get(left_column).copied();
+        let declared_right = tables[right_table].affinities.get(right_column).copied();
+        let (left_cross, right_cross) = eval::affinity_pair(declared_left, declared_right);
+        let left = eval::apply_optional_affinity(
+            visible_value(tables, values, pair.left),
+            left_cross.or(declared_left),
         );
-        let left =
-            eval::apply_optional_affinity(visible_value(tables, values, pair.left), left_affinity);
         let right = eval::apply_optional_affinity(
             values.get(pair.right).cloned().unwrap_or(Value::Null),
-            right_affinity,
+            right_cross.or(declared_right),
         );
         left.compare_with(&right, pair.collation) == Some(Ordering::Equal)
     })

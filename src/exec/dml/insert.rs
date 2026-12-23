@@ -363,6 +363,7 @@ pub(in crate::exec) fn eval_returning(
         affinities,
         rowid,
         hidden: &[],
+        has_rowid: false,
         merged: Vec::new(),
     }];
     let context = RowContext::new(&scope);

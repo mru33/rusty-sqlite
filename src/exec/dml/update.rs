@@ -47,6 +47,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     affinities: &affinities,
                     rowid: Some(rowid),
                     hidden: &[],
+                    has_rowid: false,
                     merged: Vec::new(),
                 }];
                 let context = RowContext::new(&scope);
@@ -73,6 +74,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             affinities: &affinities,
             rowid: Some(rowid),
             hidden: &[],
+            has_rowid: false,
             merged: Vec::new(),
         }];
         let context = RowContext::new(&scope);
@@ -377,6 +379,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
                     affinities: &affinities,
                     rowid: None,
                     hidden: &[],
+                    has_rowid: false,
                     merged: Vec::new(),
                 }];
                 let context = RowContext::new(&scope);
@@ -407,6 +410,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
                 affinities: &affinities,
                 rowid: None,
                 hidden: &[],
+                has_rowid: false,
                 merged: Vec::new(),
             }];
             let context = RowContext::new(&scope);
@@ -566,6 +570,7 @@ pub(in crate::exec) fn execute_update_view(pager: &mut Pager, update: &Update) -
                 affinities: &affinities,
                 rowid: None,
                 hidden: &[],
+                has_rowid: false,
                 merged: Vec::new(),
             }];
             let context = RowContext::new(&scope);

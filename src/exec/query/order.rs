@@ -37,7 +37,18 @@ pub(in crate::exec) fn metadata_scope(tables: &[SourceTable]) -> Vec<TableRow<'_
             affinities: &table.affinities,
             rowid: None,
             hidden: &table.hidden,
-            merged: Vec::new(),
+            has_rowid: table.has_rowid,
+            merged: table
+                .merged
+                .iter()
+                .map(|merge| {
+                    merge.as_ref().map(|merge| eval::MergedValue {
+                        value: Value::Null,
+                        collation: merge.collation(),
+                        affinity: merge.affinity(),
+                    })
+                })
+                .collect(),
         })
         .collect()
 }
@@ -93,9 +104,9 @@ pub(in crate::exec) fn order_column_expr(
                 return match table.merged.get(index).and_then(Option::as_ref) {
                     Some(merge) => {
                         // The merged expression (a COALESCE) carries no
-                        // collation of its own: restore the column's.
+                        // collation of its own: restore the merged column's.
                         let expr = merge_to_expr(tables, merge);
-                        let collation = table.collations.get(index).copied().unwrap_or_default();
+                        let collation = merge.collation().unwrap_or_default();
                         Ok(if collation == Collation::Binary {
                             expr
                         } else {
@@ -120,7 +131,7 @@ pub(in crate::exec) fn order_column_expr(
 /// Turns a merge back into an expression that computes the same value.
 pub(in crate::exec) fn merge_to_expr(tables: &[SourceTable], merge: &MergeExpr) -> Expr {
     match merge {
-        MergeExpr::Column(global) => {
+        MergeExpr::Column { index: global, .. } => {
             let (table, column) = locate_column(tables, *global);
             Expr::Column {
                 table: Some(tables[table].name.clone()),

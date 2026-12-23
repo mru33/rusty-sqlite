@@ -149,6 +149,7 @@ pub(in crate::exec) fn compute_generated(
                 affinities: &affinities,
                 rowid,
                 hidden: &[],
+                has_rowid: false,
                 merged: Vec::new(),
             }];
             eval::eval(&generated.expr, &RowContext::new(&scope))?
@@ -257,6 +258,7 @@ pub(in crate::exec) fn check_constraints(
         affinities: &affinities,
         rowid,
         hidden: &[],
+        has_rowid: false,
         merged: Vec::new(),
     }];
     let context = RowContext::new(&scope);
