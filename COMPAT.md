@@ -30,7 +30,7 @@ sqllogictest test.
 | Savepoints | done: SAVEPOINT/RELEASE/ROLLBACK TO | tests/write_path.rs |
 | Subqueries | done: uncorrelated and correlated scalar/IN/EXISTS in `SELECT`; DML subqueries are still eager (see gaps) | tests/sql_differential.rs |
 | Views | done: CREATE/DROP VIEW, column lists; `TEMP` views rejected | tests/sql_differential.rs |
-| CTEs | done: non-recursive `WITH`; `RECURSIVE` rejected | tests/sql_differential.rs |
+| CTEs | done: `WITH`, compound bodies, recursive CTEs (queue, `UNION`/`UNION ALL`, `ORDER BY`, `LIMIT`/`OFFSET`) | tests/recursive.rs |
 | Derived tables | done: `FROM (SELECT ...)` | tests/sql_differential.rs |
 | `LIKE ... ESCAPE` | done | tests/sql_differential.rs |
 | Multi-statement input | done | tests/cli.rs |
@@ -85,8 +85,8 @@ sqllogictest test.
 - `GENERATED` columns and `STRICT` tables are enforced; `date('now')` in a
   generated column is accepted at CREATE but not re-checked at INSERT, and
   `) STRICT WITHOUT ROWID` without a comma is accepted by our parser.
-- Not implemented: `ATTACH`/`DETACH`, recursive CTEs, `TEMP` tables, and
-  partial or expression indexes (rejected at parse time).
+- Not implemented: `ATTACH`/`DETACH`, `TEMP` tables, and partial or
+  expression indexes (rejected at parse time).
 - Auto-vacuum databases are not supported: pointer-map pages are not
   maintained.
 

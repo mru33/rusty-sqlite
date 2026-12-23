@@ -445,10 +445,7 @@ impl<'a> Parser<'a> {
             }
             self.expect_keyword(Keyword::As)?;
             self.expect_punct(Punct::LParen)?;
-            let body = Box::new(match self.parse_subquery_body()? {
-                Query::Select(select) => select,
-                Query::Compound(_) => return self.syntax("compound subqueries are not supported"),
-            });
+            let body = Box::new(self.parse_subquery_body()?);
             self.expect_punct(Punct::RParen)?;
             ctes.push(Cte {
                 name,

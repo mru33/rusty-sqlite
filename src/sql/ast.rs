@@ -667,6 +667,28 @@ pub enum JoinConstraint {
     Using(Vec<String>),
 }
 
+/// A recursive common table expression, split into its setup and recursive
+/// arms by the CTE resolver.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecursiveCte {
+    /// CTE name.
+    pub name: String,
+    /// Explicit column names; empty when none were written.
+    pub columns: Vec<String>,
+    /// The non-recursive arms, run once to seed the queue.
+    pub initial: Box<Query>,
+    /// The recursive arms, run for every queued row.
+    pub term: Box<Query>,
+    /// Whether the arms are combined with `UNION ALL` (no deduplication).
+    pub union_all: bool,
+    /// `ORDER BY` ordering the queue rather than the result.
+    pub order_by: Vec<OrderTerm>,
+    /// Optional `LIMIT` on the rows the CTE outputs.
+    pub limit: Option<Expr>,
+    /// Optional `OFFSET` on the rows the CTE outputs.
+    pub offset: Option<Expr>,
+}
+
 /// What a FROM item reads from.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TableSource {
@@ -674,6 +696,10 @@ pub enum TableSource {
     Table(String),
     /// A parenthesized subquery: `(SELECT ...)`.
     Subquery(Box<Query>),
+    /// A recursive CTE reference, materialized by the executor.
+    RecursiveCte(Box<RecursiveCte>),
+    /// A reference to the recursive table inside its own recursive arm.
+    CteRef(String),
 }
 
 /// A table in the FROM clause.
@@ -702,7 +728,9 @@ impl TableRef {
     pub fn table_name(&self) -> Option<&str> {
         match &self.source {
             TableSource::Table(name) => Some(name),
-            TableSource::Subquery(_) => None,
+            TableSource::Subquery(_) | TableSource::RecursiveCte(_) | TableSource::CteRef(_) => {
+                None
+            }
         }
     }
 
@@ -742,13 +770,14 @@ pub struct Cte {
     /// Explicit column names; empty when none were written.
     pub columns: Vec<String>,
     /// The CTE's query.
-    pub body: Box<Select>,
+    pub body: Box<Query>,
 }
 
 /// A `WITH` clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct With {
-    /// Whether `RECURSIVE` was written (recursion is not implemented).
+    /// Whether `RECURSIVE` was written. SQLite accepts recursive CTEs either
+    /// way, so this does not change how the bodies are resolved.
     pub recursive: bool,
     /// The CTEs, in declaration order.
     pub ctes: Vec<Cte>,

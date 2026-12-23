@@ -460,7 +460,7 @@ fn substitute_select(
     // FROM loop below picks it up. Inside its own body it is not visible.
     if let Some(with) = &mut select.with {
         for cte in &mut with.ctes {
-            *cte.body = substitute_select(&cte.body, old, new, scope)?;
+            *cte.body = substitute_query(&cte.body, old, new, scope)?;
         }
     }
     let mut local = scope.to_vec();
@@ -531,7 +531,7 @@ fn substitute_compound(
     // See substitute_select: CTE names only matter through FROM.
     if let Some(with) = &mut compound.with {
         for cte in &mut with.ctes {
-            *cte.body = substitute_select(&cte.body, old, new, scope)?;
+            *cte.body = substitute_query(&cte.body, old, new, scope)?;
         }
     }
     compound.parts = compound

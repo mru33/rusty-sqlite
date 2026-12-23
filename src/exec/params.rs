@@ -153,13 +153,27 @@ fn bind_select_item(item: &mut SelectItem, params: &Params) {
 
 fn bind_with(with: &mut With, params: &Params) {
     for cte in &mut with.ctes {
-        bind_select(&mut cte.body, params);
+        bind_query(&mut cte.body, params);
     }
 }
 
 fn bind_table_ref(table: &mut TableRef, params: &Params) {
-    if let TableSource::Subquery(query) = &mut table.source {
-        bind_query(query, params);
+    match &mut table.source {
+        TableSource::Subquery(query) => bind_query(query, params),
+        TableSource::RecursiveCte(cte) => {
+            bind_query(&mut cte.initial, params);
+            bind_query(&mut cte.term, params);
+            for term in &mut cte.order_by {
+                bind_expr(&mut term.expr, params);
+            }
+            if let Some(limit) = &mut cte.limit {
+                bind_expr(limit, params);
+            }
+            if let Some(offset) = &mut cte.offset {
+                bind_expr(offset, params);
+            }
+        }
+        TableSource::Table(_) | TableSource::CteRef(_) => {}
     }
     if let JoinConstraint::On(expr) = &mut table.constraint {
         bind_expr(expr, params);
