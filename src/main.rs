@@ -319,6 +319,8 @@ struct Settings {
     /// `.prompt` strings for the interactive REPL.
     prompt_main: String,
     prompt_continue: String,
+    /// `.dbconfig` connection settings and their current values.
+    dbconfig: Vec<(String, bool)>,
     /// The pager's data version: starts at 1 and grows with each committed
     /// change, as `SQLITE_FCNTL_DATA_VERSION` reports it (`.dbinfo`).
     data_version: u32,
@@ -347,9 +349,42 @@ impl Default for Settings {
             limits: default_limits(),
             prompt_main: "rusty> ".to_owned(),
             prompt_continue: "   ...> ".to_owned(),
+            dbconfig: default_dbconfig(),
             data_version: 1,
         }
     }
+}
+
+/// The `SQLITE_DBCONFIG_*` names and defaults shown by `.dbconfig`, in the
+/// order the reference shell prints them.
+fn default_dbconfig() -> Vec<(String, bool)> {
+    const SETTINGS: &[(&str, bool)] = &[
+        ("attach_create", true),
+        ("attach_write", true),
+        ("comments", true),
+        ("defensive", true),
+        ("dqs_ddl", false),
+        ("dqs_dml", false),
+        ("enable_fkey", false),
+        ("enable_qpsg", false),
+        ("enable_trigger", true),
+        ("enable_view", true),
+        ("fts3_tokenizer", false),
+        ("legacy_alter_table", false),
+        ("legacy_file_format", false),
+        ("load_extension", true),
+        ("no_ckpt_on_close", false),
+        ("reset_database", false),
+        ("reverse_scanorder", false),
+        ("stmt_scanstatus", false),
+        ("trigger_eqp", false),
+        ("trusted_schema", false),
+        ("writable_schema", false),
+    ];
+    SETTINGS
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), *value))
+        .collect()
 }
 
 /// The `SQLITE_LIMIT_*` names and defaults shown by `.limit`, in the order the
@@ -1791,6 +1826,7 @@ const DOT_COMMANDS: &[&str] = &[
     "clone",
     "crlf",
     "databases",
+    "dbconfig",
     "dbinfo",
     "dbtotxt",
     "dump",
@@ -2182,6 +2218,7 @@ fn dot_command_extra(
             DotResult::Continue
         }
         "databases" => dot_databases(pager, settings, args),
+        "dbconfig" => dot_dbconfig(settings, args),
         "dbinfo" => dot_dbinfo(pager, settings, args),
         "dbtotxt" => dot_dbtotxt(pager, settings),
         "import" => dot_import(pager, settings, args),
@@ -3558,6 +3595,38 @@ fn recover_table_rows(pager: &mut Pager, entry: &schema::SchemaEntry) -> rusty_s
         );
     }
     Ok(())
+}
+
+/// `.dbconfig ?NAME? ?VALUE?`: list or change connection settings.
+fn dot_dbconfig(settings: &mut Settings, args: &[String]) -> DotResult {
+    let width = settings
+        .dbconfig
+        .iter()
+        .map(|(name, _)| name.len())
+        .max()
+        .unwrap_or(0);
+    if args.len() == 1 {
+        for (name, value) in &settings.dbconfig {
+            outln!(" {name:>width$} {}", on_off(*value));
+        }
+        return DotResult::Continue;
+    }
+    let name = &args[1];
+    let Some(slot) = settings
+        .dbconfig
+        .iter_mut()
+        .find(|(known, _)| known == name)
+    else {
+        eprintln!("argv[2]: .dbconfig {name}");
+        eprintln!("argv[2]:           ^--- unknown dbconfig");
+        eprintln!("argv[2]: Enter \".dbconfig\" with no arguments for a list");
+        return DotResult::Error;
+    };
+    if let Some(value) = args.get(2) {
+        slot.1 = boolean_value(value);
+    }
+    outln!(" {name:>width$} {}", on_off(slot.1));
+    DotResult::Continue
 }
 
 /// `.dbtotxt`: a hex dump of every non-zero 16-byte chunk of the database,

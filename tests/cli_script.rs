@@ -786,3 +786,19 @@ fn dot_recover_matches_reference() {
     assert_eq!(our_err, ref_err);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dot_dbconfig_matches_reference() {
+    let script = ".dbconfig\n\
+         .dbconfig defensive on\n\
+         .dbconfig defensive\n\
+         .dbconfig writable_schema 1\n\
+         .dbconfig\n";
+    assert_script_matches_reference("dot-batch3-dbconfig", SCRIPT_SETUP, script);
+    // An unknown setting is an error but prints nothing on stdout.
+    assert_script_matches_reference_any_status(
+        "dot-batch3-dbconfig-bad",
+        SCRIPT_SETUP,
+        ".dbconfig bogus\n",
+    );
+}
