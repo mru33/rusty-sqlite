@@ -55,11 +55,10 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 ## Known correctness gaps
 
 ### Subqueries
-- Select aliases are not visible inside subqueries in WHERE / GROUP BY / HAVING / ORDER BY.
-- Multi-column `IN` subquery is only rejected when a row is returned.
-- Output column names change because subqueries are rewritten before naming.
-- Eager subquery execution breaks SQLite's laziness (`1 OR (SELECT 1,2)`).
-- DML subqueries are eager: UPDATE/DELETE/INSERT/RETURNING/upsert lose affinity and collation, reject multi-column `IN`, cannot correlate.
+- Select aliases inside subqueries are skipped when a nested query reuses the outer table name.
+- Output column names for subquery expressions use a normalized `(SELECT ...)` form, not the original SQL text (needs source spans).
+- Column references inside a subquery are only checked when a row is produced; SQLite resolves them up front.
+- No subquery/expression depth limit: deeply nested input overflows the parser stack (SQLite errors at its 1000 limit).
 
 ### Joins
 - `USING` / `NATURAL` equality ignores affinity.
@@ -135,8 +134,7 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - `rowid` pseudo-column has no INTEGER affinity (`WHERE rowid = '1'` misses).
 - Join equality probe evaluates its operand without the right table and without comparison affinity.
 - Views inherit the enclosing query scope (SQLite resolves a view body on its own).
-- GROUP BY / ORDER BY inside a subquery resolve outer columns (SQLite rejects).
-- Subquery memo cache is discarded by any top-level FROM subquery; its Debug key is rebuilt per row.
+- Subquery memo cache key is rebuilt from the AST's Debug form on every evaluation.
 
 ### Collations
 - Not applied to GROUP BY, DISTINCT, compound operators or executor-level index ordering (KeyInfo is threaded through the b-tree but not built by the executor).

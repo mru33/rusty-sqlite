@@ -331,7 +331,12 @@ fn select_scope_columns(pager: &mut Pager, select: &Select) -> Vec<(String, Vec<
         let Some(columns) = table_ref_column_names(pager, table) else {
             return Vec::new();
         };
-        scope.push((table.display_name().to_owned(), columns));
+        let name = table.display_name();
+        if name.is_empty() {
+            // An unaliased derived table has no name to qualify with.
+            return Vec::new();
+        }
+        scope.push((name.to_owned(), columns));
     }
     scope
 }
@@ -768,7 +773,10 @@ fn select_from_names(pager: &mut Pager, select: &Select) -> Option<HashSet<Strin
     // Table names share the set: a qualified reference into the alias
     // expression must not be captured by a nested table of the same name.
     for table in &select.from {
-        names.insert(table.display_name().to_ascii_lowercase());
+        let name = table.display_name();
+        if !name.is_empty() {
+            names.insert(name.to_ascii_lowercase());
+        }
     }
     Some(names)
 }
