@@ -218,6 +218,9 @@ pub(in crate::exec) struct EvalRow {
     row: Option<usize>,
     /// Source row indexes for a grouped row.
     group: Option<Vec<usize>>,
+    /// Index into `group` of the row bare columns read from: the row of the
+    /// query's `min()`/`max()` extremum when there is one.
+    bare_row: Option<usize>,
 }
 
 impl EvalRow {
@@ -592,7 +595,14 @@ impl WindowRun<'_> {
         let count_star = lower == "count"
             && (self.args.is_empty()
                 || matches!(&self.args[0], Expr::Column { table: None, name } if name == "*"));
-        let mut values = Vec::with_capacity(frame.len());
+        // min()/max() compare with the collation of their argument, exactly
+        // like the non-window aggregate.
+        let collation = if matches!(lower.as_str(), "min" | "max") {
+            scope_collation(&self.args[0], &self.source.tables, self.outer)
+        } else {
+            Collation::default()
+        };
+        let mut accumulator = Accumulator::new(self.name, None)?.with_collation(collation);
         for &position in frame {
             let eval_row = &self.eval_rows[sorted[position]];
             if let Some(filter) = self.filter
@@ -607,35 +617,32 @@ impl WindowRun<'_> {
                 continue;
             }
             if count_star {
-                values.push(Value::Integer(1));
-            } else {
-                values.push(eval_eval_row(
-                    &self.args[0],
+                accumulator.step(&Value::Integer(1));
+                continue;
+            }
+            let value = eval_eval_row(
+                &self.args[0],
+                eval_row,
+                self.source,
+                self.outer,
+                &mut *self.pager,
+            )?;
+            if self.args.len() == 2 {
+                // `group_concat(x, sep)` uses the separator of the row being
+                // appended, not one separator for the whole frame.
+                let separator = eval_eval_row(
+                    &self.args[1],
                     eval_row,
                     self.source,
                     self.outer,
                     &mut *self.pager,
-                )?);
+                )?;
+                accumulator.step_concat(&value, Some(&separator));
+            } else {
+                accumulator.step(&value);
             }
         }
-        let separator = if self.args.len() == 2 {
-            match frame.first() {
-                Some(&position) => Some(
-                    eval_eval_row(
-                        &self.args[1],
-                        &self.eval_rows[sorted[position]],
-                        self.source,
-                        self.outer,
-                        &mut *self.pager,
-                    )?
-                    .to_cli_string(),
-                ),
-                None => Some(",".to_owned()),
-            }
-        } else {
-            None
-        };
-        aggregate_values(self.name, &values, separator)
+        accumulator.finish()
     }
 
     #[allow(clippy::too_many_lines)]

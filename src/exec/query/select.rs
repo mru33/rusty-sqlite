@@ -140,20 +140,45 @@ pub(in crate::exec) fn execute_select_scalar(
 
     // The rows windows run over: one per group for an aggregate query, one
     // per source row otherwise.
-    let aggregate_query = is_aggregate_query(select, &order_terms);
+    let aggregate_query = is_aggregate_query(select);
+    // An aggregate in ORDER BY only belongs to an aggregate query; otherwise
+    // SQLite reports it as misuse instead of aggregating the whole table.
+    if !aggregate_query {
+        for (expr, _) in &order_terms {
+            if let Some(name) = find_aggregate(expr) {
+                return Err(Error::Message(format!("misuse of aggregate: {name}()")));
+            }
+        }
+    }
+    // Bare columns in a grouped query follow the row of the query's last
+    // min()/max() extremum, when there is one.
+    let extrema = query_extrema(select, &order_terms);
+    let extremum = extrema.last();
     let mut eval_rows: Vec<EvalRow> = Vec::new();
     if aggregate_query {
         for group in group_indices(&source, &group_by, &group_collations, outer, pager)? {
-            if let Some(having) = &having {
-                let group_rows: Vec<&SourceRow> =
-                    group.iter().map(|&index| &source.rows[index]).collect();
-                if !eval::is_truthy(&eval_group(having, &group_rows, &source, outer, pager)?) {
-                    continue;
-                }
+            let group_rows: Vec<&SourceRow> =
+                group.iter().map(|&index| &source.rows[index]).collect();
+            let bare_row = match extremum {
+                Some(extremum) => extremum_row(*extremum, &group_rows, &source, outer, pager)?,
+                None => None,
+            };
+            if let Some(having) = &having
+                && !eval::is_truthy(&eval_group(
+                    having,
+                    &group_rows,
+                    &source,
+                    outer,
+                    pager,
+                    bare_row,
+                )?)
+            {
+                continue;
             }
             eval_rows.push(EvalRow {
                 row: None,
                 group: Some(group),
+                bare_row,
             });
         }
     } else {
@@ -161,6 +186,7 @@ pub(in crate::exec) fn execute_select_scalar(
             eval_rows.push(EvalRow {
                 row: Some(index),
                 group: None,
+                bare_row: None,
             });
         }
     }
@@ -362,7 +388,7 @@ pub(in crate::exec) fn try_vector_select(
         return Ok(None);
     }
 
-    let aggregate_query = is_aggregate_query(select, &[]);
+    let aggregate_query = is_aggregate_query(select);
     if aggregate_query {
         return vector_aggregate(pager, select, &info, &layout, bounds);
     }

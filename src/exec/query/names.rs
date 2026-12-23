@@ -297,6 +297,32 @@ pub(in crate::exec) fn visit_expr(expr: &Expr, visit: &mut impl FnMut(Option<&st
     }
 }
 
+/// Replaces select-list aliases inside a window specification.
+fn resolve_window_aliases(window: &WindowSpec, select: &Select) -> Result<WindowSpec> {
+    let mut window = window.clone();
+    window.partition_by = window
+        .partition_by
+        .iter()
+        .map(|expr| resolve_aliases(expr, select))
+        .collect::<Result<_>>()?;
+    for term in &mut window.order_by {
+        term.expr = resolve_aliases(&term.expr, select)?;
+    }
+    if let Some(frame) = &mut window.frame {
+        for bound in [&mut frame.start, &mut frame.end] {
+            match bound {
+                FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                    **expr = resolve_aliases(expr, select)?;
+                }
+                FrameBound::UnboundedPreceding
+                | FrameBound::CurrentRow
+                | FrameBound::UnboundedFollowing => {}
+            }
+        }
+    }
+    Ok(window)
+}
+
 /// Replaces references to select-list aliases with their expressions.
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn resolve_aliases(expr: &Expr, select: &Select) -> Result<Expr> {
@@ -423,10 +449,21 @@ pub(in crate::exec) fn resolve_aliases(expr: &Expr, select: &Select) -> Result<E
             Some(inner) => Expr::Parenthesized(Box::new(resolve_aliases(inner, select)?)),
             None => Expr::Subquery(query.clone()),
         },
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => Expr::Window {
+            function: Box::new(resolve_aliases(function, select)?),
+            filter: filter
+                .as_ref()
+                .map(|filter| resolve_aliases(filter, select).map(Box::new))
+                .transpose()?,
+            window: resolve_window_aliases(window, select)?,
+        },
         Expr::Column { table: Some(_), .. }
         | Expr::Exists { .. }
         | Expr::Row(_)
-        | Expr::Window { .. }
         | Expr::TriggerValue { .. }
         | Expr::Parameter(_)
         | Expr::Literal(_) => expr.clone(),

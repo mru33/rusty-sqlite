@@ -466,7 +466,7 @@ pub(in crate::exec) fn build_cte_expansion(
 }
 
 pub(in crate::exec) fn validate_recursive_arm(part: &Select) -> Result<()> {
-    if !part.group_by.is_empty() || is_aggregate_query(part, &[]) {
+    if !part.group_by.is_empty() || is_aggregate_query(part) {
         return Err(Error::Message(
             "recursive aggregate queries not supported".to_owned(),
         ));

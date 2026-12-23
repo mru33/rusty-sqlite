@@ -29,7 +29,7 @@ pub(in crate::exec) fn outer_cap_applies(select: &Select) -> bool {
         && select.order_by.is_empty()
         && !select.distinct
         && select.window_defs.is_empty()
-        && !is_aggregate_query(select, &[])
+        && !is_aggregate_query(select)
         && !select
             .items
             .iter()
