@@ -30,17 +30,16 @@ mod wal_index;
 pub use attach::{AttachedDatabase, MAX_ATTACHED};
 pub use header::{Header, MAGIC, TextEncoding};
 
+use crate::{
+    error::{Error, Result},
+    sql::ast::TableDef,
+};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs::File,
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     rc::Rc,
-};
-
-use crate::{
-    error::{Error, Result},
-    sql::ast::TableDef,
 };
 
 use super::{
@@ -695,6 +694,7 @@ impl Pager {
         if self.is_memory() {
             self.push_memory_baseline();
         }
+        self.begin_attached()?;
         Ok(())
     }
 
@@ -714,6 +714,7 @@ impl Pager {
         if !self.in_transaction {
             return Err(Error::Unsupported("no transaction is active"));
         }
+        self.rollback_attached()?;
         self.discard();
         self.in_transaction = false;
         self.reset_foreign_key_state();
@@ -747,6 +748,7 @@ impl Pager {
             header: self.header.clone(),
             pending_foreign_keys: self.pending_foreign_keys.clone(),
         });
+        self.savepoint_attached(name)?;
         Ok(())
     }
 
@@ -756,6 +758,7 @@ impl Pager {
     pub fn release(&mut self, name: &str) -> Result<()> {
         let position = self.find_savepoint(name)?;
         let started_transaction = self.savepoints[position].started_transaction;
+        self.release_attached(name)?;
         self.savepoints.truncate(position);
         // An in-memory database keeps a hidden baseline savepoint, so the
         // list is not empty when the last user savepoint is released.
@@ -792,6 +795,7 @@ impl Pager {
         self.pending_foreign_keys = pending_foreign_keys;
         self.invalidate_schema_cache();
         self.savepoints.truncate(position + 1);
+        self.rollback_to_attached(name)?;
         Ok(())
     }
 
@@ -846,6 +850,14 @@ impl Pager {
 
     /// Commits all staged pages, updating the database header.
     pub fn commit(&mut self) -> Result<()> {
+        if !self.attached.is_empty() {
+            return self.commit_multi();
+        }
+        self.commit_single()
+    }
+
+    /// Commits this database alone, without attached databases.
+    fn commit_single(&mut self) -> Result<()> {
         if self.poisoned {
             return Err(Error::Unsupported(
                 "pager needs crash recovery; reopen the database",

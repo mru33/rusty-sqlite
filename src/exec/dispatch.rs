@@ -190,6 +190,9 @@ pub(in crate::exec) fn execute_statement(
     pager: &mut Pager,
     statement: &Statement,
 ) -> Result<QueryResult> {
+    if let Some(result) = execute_in_attached(pager, statement)? {
+        return Ok(result);
+    }
     match statement {
         Statement::Select(select) => execute_select(pager, select),
         Statement::Compound(compound) => execute_compound(pager, compound),
@@ -269,6 +272,11 @@ pub(in crate::exec) fn execute_statement(
         }
         Statement::Commit => {
             check_commit_foreign_keys(pager)?;
+            for index in 0..pager.attached_databases().len() {
+                if let Some(sub) = pager.attached_mut(index) {
+                    check_commit_foreign_keys(sub)?;
+                }
+            }
             pager.commit_transaction()?;
             Ok(QueryResult {
                 columns: Vec::new(),
@@ -447,21 +455,174 @@ pub(in crate::exec) fn ensure_writable_schema(
     Err(Error::Message(format!("unknown database {schema_name}")))
 }
 
-/// Runs `ATTACH`: evaluates the file expression and opens it read-only.
+/// Runs a statement on an attached database when it targets one.
+///
+/// The schema qualifier is removed first: inside the attached pager its
+/// database is the main one. Connection-wide settings (foreign keys,
+/// recursive triggers) are copied across because each attached database is a
+/// separate pager.
+fn execute_in_attached(pager: &mut Pager, statement: &Statement) -> Result<Option<QueryResult>> {
+    let Some(index) = attached_target_of(pager, statement)? else {
+        return Ok(None);
+    };
+    // INSERT ... SELECT: SQLite resolves the source query against the whole
+    // connection (main first), not against the target database, so evaluate it
+    // here and insert its rows into the attached database.
+    if let Statement::Insert(insert) = statement
+        && let InsertSource::Select(query) = &insert.source
+    {
+        let rows = execute_query(pager, query)?.rows;
+        let values: Vec<Vec<Expr>> = rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| Expr::Literal(literal_value(value)))
+                    .collect()
+            })
+            .collect();
+        let mut inner = insert.clone();
+        inner.schema = None;
+        inner.source = InsertSource::Values(values);
+        return execute_on_attached(pager, index, &Statement::Insert(inner)).map(Some);
+    }
+    execute_on_attached(pager, index, statement).map(Some)
+}
+
+/// The AST literal for a stored value.
+fn literal_value(value: Value) -> Literal {
+    match value {
+        Value::Null => Literal::Null,
+        Value::Integer(value) => Literal::Integer(value),
+        Value::Real(value) => Literal::Real(value),
+        Value::Text(value) => Literal::Text(value),
+        Value::Blob(value) => Literal::Blob(value),
+    }
+}
+
+/// Runs `statement` on the attached database at `index`.
+fn execute_on_attached(
+    pager: &mut Pager,
+    index: usize,
+    statement: &Statement,
+) -> Result<QueryResult> {
+    let inner = without_schema(statement);
+    let foreign_keys = pager.foreign_keys();
+    let defer_foreign_keys = pager.defer_foreign_keys();
+    let recursive_triggers = pager.recursive_triggers();
+    let in_transaction = pager.in_transaction();
+    let Some(sub) = pager.attached_mut(index) else {
+        return Err(Error::TableNotFound(String::new()));
+    };
+    sub.set_foreign_keys(foreign_keys);
+    sub.set_defer_foreign_keys(defer_foreign_keys);
+    sub.set_recursive_triggers(recursive_triggers);
+    // A read-only main database never opens a transaction, so a writable
+    // attached database runs the statement in its own.
+    let owns_transaction = !in_transaction && sub.is_writable() && may_write(&inner);
+    if owns_transaction {
+        sub.begin()?;
+    }
+    let result = execute_statement(sub, &inner).and_then(|value| {
+        finish_statement_foreign_keys(sub)?;
+        if owns_transaction {
+            sub.commit_transaction()?;
+        }
+        Ok(value)
+    });
+    if result.is_err() && owns_transaction {
+        let _ = sub.rollback();
+    }
+    result
+}
+
+/// The attach-order index of the database a statement targets, if any.
+///
+/// A qualified name routes to the named database. Unqualified DML routes to
+/// the first attached database that holds the table, but only when main does
+/// not (SQLite searches main first). DDL without a qualifier always stays in
+/// main.
+fn attached_target_of(pager: &mut Pager, statement: &Statement) -> Result<Option<usize>> {
+    let (schema, table, is_dml) = match statement {
+        Statement::Insert(insert) => (insert.schema.as_deref(), Some(insert.table.as_str()), true),
+        Statement::Update(update) => (update.schema.as_deref(), Some(update.table.as_str()), true),
+        Statement::Delete(delete) => (delete.schema.as_deref(), Some(delete.table.as_str()), true),
+        Statement::CreateTable(create) => (create.schema.as_deref(), None, false),
+        Statement::CreateIndex(create) => (create.schema.as_deref(), None, false),
+        Statement::CreateView(create) => (create.schema.as_deref(), None, false),
+        Statement::CreateTrigger(create) => (create.schema.as_deref(), None, false),
+        Statement::DropTable(drop) => (drop.schema.as_deref(), None, false),
+        Statement::DropIndex(drop) => (drop.schema.as_deref(), None, false),
+        Statement::DropView(drop) => (drop.schema.as_deref(), None, false),
+        Statement::DropTrigger(drop) => (drop.schema.as_deref(), None, false),
+        Statement::AlterTable(alter) => (alter.schema.as_deref(), None, false),
+        _ => return Ok(None),
+    };
+    if let Some(schema) = schema {
+        if schema.eq_ignore_ascii_case("main") || schema.eq_ignore_ascii_case("temp") {
+            return Ok(None);
+        }
+        return Ok(pager.attached_index(schema));
+    }
+    if !is_dml {
+        return Ok(None);
+    }
+    let Some(table) = table else {
+        return Ok(None);
+    };
+    if schema_has_object(pager, table)? {
+        return Ok(None);
+    }
+    for index in 0..pager.attached_databases().len() {
+        if let Some(sub) = pager.attached_mut(index)
+            && schema_has_object(sub, table)?
+        {
+            return Ok(Some(index));
+        }
+    }
+    Ok(None)
+}
+
+/// A copy of `statement` with every database qualifier on its primary object
+/// removed.
+fn without_schema(statement: &Statement) -> Statement {
+    let mut statement = statement.clone();
+    match &mut statement {
+        Statement::Insert(insert) => insert.schema = None,
+        Statement::Update(update) => update.schema = None,
+        Statement::Delete(delete) => delete.schema = None,
+        Statement::CreateTable(create) => create.schema = None,
+        Statement::CreateIndex(create) => create.schema = None,
+        Statement::CreateView(create) => create.schema = None,
+        Statement::CreateTrigger(create) => {
+            create.schema = None;
+            create.table_schema = None;
+        }
+        Statement::DropTable(drop) => drop.schema = None,
+        Statement::DropIndex(drop) => drop.schema = None,
+        Statement::DropView(drop) => drop.schema = None,
+        Statement::DropTrigger(drop) => drop.schema = None,
+        Statement::AlterTable(alter) => alter.schema = None,
+        _ => {}
+    }
+    statement
+}
+
+/// Runs `ATTACH`: evaluates the file expression and opens the database.
 pub(in crate::exec) fn execute_attach(
     pager: &mut Pager,
     attach: &crate::sql::ast::Attach,
 ) -> Result<()> {
     let value = eval_constant(&attach.expr)?;
     let path = match value {
-        Value::Null => return Err(Error::Unsupported("temporary database")),
+        // A NULL or empty filename is SQLite's temporary database.
+        Value::Null => return pager.attach_memory(&attach.name),
         Value::Text(text) => text,
         Value::Integer(integer) => integer.to_string(),
         Value::Real(real) => real.to_string(),
         Value::Blob(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
     };
-    if path.is_empty() {
-        return Err(Error::Unsupported("temporary database"));
+    if path.is_empty() || path.eq_ignore_ascii_case(":memory:") {
+        return pager.attach_memory(&attach.name);
     }
     pager.attach(&attach.name, &path)
 }
