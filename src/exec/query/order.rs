@@ -77,11 +77,10 @@ pub(in crate::exec) fn resolve_order_term(
         let mut position = 0usize;
         for item in &select.items {
             match item {
-                SelectItem::Wildcard(_) => {
-                    let width = visible_column_count(&source.tables);
+                SelectItem::Wildcard(qualifier) => {
+                    let width = wildcard_columns(&source.tables, qualifier.as_deref())?.len();
                     if index > position && index <= position + width {
-                        let target = index - 1 - position;
-                        return order_column_expr(&source.tables, target);
+                        return order_column_expr(&source.tables, index - 1 - position);
                     }
                     position += width;
                 }

@@ -31,38 +31,72 @@ pub(in crate::exec) fn row_scope<'a>(
 }
 
 /// Number of columns visible to `*`.
-pub(in crate::exec) fn visible_column_count(tables: &[SourceTable]) -> usize {
-    tables
-        .iter()
-        .map(|table| {
-            table
-                .columns
+/// The `(table, column)` pairs a wildcard expands to, honouring a
+/// `table.*` qualifier.
+pub(in crate::exec) fn wildcard_columns(
+    tables: &[SourceTable],
+    qualifier: Option<&str>,
+) -> Result<Vec<(usize, usize)>> {
+    let table_indices: Vec<usize> = match qualifier {
+        None => (0..tables.len()).collect(),
+        Some(name) => {
+            let indices: Vec<usize> = tables
                 .iter()
                 .enumerate()
-                .filter(|(index, _)| table.is_visible(*index))
-                .count()
-        })
-        .sum()
+                .filter(|(_, table)| table.name.eq_ignore_ascii_case(name))
+                .map(|(index, _)| index)
+                .collect();
+            if indices.is_empty() {
+                return Err(Error::TableNotFound(name.to_owned()));
+            }
+            indices
+        }
+    };
+    let mut columns = Vec::new();
+    for index in table_indices {
+        let table = &tables[index];
+        for column in 0..table.columns.len() {
+            if table.is_visible(column) {
+                columns.push((index, column));
+            }
+        }
+    }
+    Ok(columns)
 }
 
-/// Values of the columns `*` expands to, with merged join columns applied.
-pub(in crate::exec) fn visible_row_values(source: &Source, row: &SourceRow) -> Vec<Value> {
-    let mut values = Vec::with_capacity(visible_column_count(&source.tables));
-    let mut offset = 0;
-    for table in &source.tables {
-        for index in 0..table.columns.len() {
-            if !table.is_visible(index) {
-                continue;
-            }
-            let global = offset + index;
-            values.push(match table.merged.get(index).and_then(Option::as_ref) {
+/// Values of the columns a (possibly qualified) wildcard expands to.
+pub(in crate::exec) fn visible_row_values_for(
+    source: &Source,
+    row: &SourceRow,
+    qualifier: Option<&str>,
+) -> Result<Vec<Value>> {
+    let columns = wildcard_columns(&source.tables, qualifier)?;
+    let offsets = table_offsets(&source.tables);
+    Ok(columns
+        .into_iter()
+        .map(|(table, index)| {
+            let global = offsets[table] + index;
+            match source.tables[table]
+                .merged
+                .get(index)
+                .and_then(Option::as_ref)
+            {
                 Some(merge) => merge.eval(&row.values),
                 None => row.values.get(global).cloned().unwrap_or(Value::Null),
-            });
-        }
+            }
+        })
+        .collect())
+}
+
+/// Byte offsets of each table's first column in a joined row.
+pub(in crate::exec) fn table_offsets(tables: &[SourceTable]) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(tables.len());
+    let mut offset = 0;
+    for table in tables {
+        offsets.push(offset);
         offset += table.columns.len();
     }
-    values
+    offsets
 }
 
 /// Whether a column reference in `query` could resolve against `context`,
@@ -537,22 +571,15 @@ pub(in crate::exec) fn output_columns(source: &Source, select: &Select) -> Resul
     let mut columns = Vec::new();
     for item in &select.items {
         match item {
-            SelectItem::Wildcard(_) => {
-                if source.tables.is_empty() {
+            SelectItem::Wildcard(qualifier) => {
+                if source.tables.is_empty() && qualifier.is_none() {
                     return Err(Error::Syntax {
                         message: "no tables specified".to_owned(),
                         offset: 0,
                     });
                 }
-                for table in &source.tables {
-                    columns.extend(
-                        table
-                            .columns
-                            .iter()
-                            .enumerate()
-                            .filter(|(index, _)| table.is_visible(*index))
-                            .map(|(_, column)| column.clone()),
-                    );
+                for (table, column) in wildcard_columns(&source.tables, qualifier.as_deref())? {
+                    columns.push(source.tables[table].columns[column].clone());
                 }
             }
             SelectItem::Expr { expr, alias } => {
@@ -574,16 +601,16 @@ pub(in crate::exec) fn output_column_metas(
     let mut metas = Vec::new();
     for item in &select.items {
         match item {
-            SelectItem::Wildcard(_) => {
-                for table in &source.tables {
-                    for index in 0..table.columns.len() {
-                        if table.is_visible(index) {
-                            metas.push(ColumnMeta {
-                                affinity: table.affinities.get(index).copied(),
-                                collation: table.collations.get(index).copied(),
-                            });
-                        }
-                    }
+            SelectItem::Wildcard(qualifier) => {
+                let Ok(columns) = wildcard_columns(&source.tables, qualifier.as_deref()) else {
+                    continue;
+                };
+                for (table, index) in columns {
+                    let table = &source.tables[table];
+                    metas.push(ColumnMeta {
+                        affinity: table.affinities.get(index).copied(),
+                        collation: table.collations.get(index).copied(),
+                    });
                 }
             }
             SelectItem::Expr { expr, .. } => metas.push(ColumnMeta {

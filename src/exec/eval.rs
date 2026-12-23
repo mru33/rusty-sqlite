@@ -1145,7 +1145,7 @@ fn glob_match(text: &[char], pattern: &[char]) -> bool {
     let mut star = None;
     let mut mark = 0;
     while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+        if p < pattern.len() && pattern[p] == '?' {
             t += 1;
             p += 1;
         } else if p < pattern.len() && pattern[p] == '*' {
@@ -1171,6 +1171,9 @@ fn glob_match(text: &[char], pattern: &[char]) -> bool {
             } else {
                 return false;
             }
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            t += 1;
+            p += 1;
         } else if let Some(s) = star {
             p = s + 1;
             mark += 1;

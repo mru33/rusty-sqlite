@@ -236,19 +236,26 @@ pub(in crate::exec) fn execute_select_scalar(
         let mut projected = Vec::new();
         for (item, windows) in select.items.iter().zip(&item_windows) {
             match item {
-                SelectItem::Wildcard(_) => {
+                SelectItem::Wildcard(qualifier) => {
+                    let qualifier = qualifier.as_deref();
                     if let Some(group) = &eval_row.group {
                         if let Some(&index) = group.first() {
-                            projected.extend(visible_row_values(&source, &source.rows[index]));
+                            projected.extend(visible_row_values_for(
+                                &source,
+                                &source.rows[index],
+                                qualifier,
+                            )?);
                         } else {
-                            projected.extend(std::iter::repeat_n(
-                                Value::Null,
-                                visible_column_count(&source.tables),
-                            ));
+                            let width = wildcard_columns(&source.tables, qualifier)?.len();
+                            projected.extend(std::iter::repeat_n(Value::Null, width));
                         }
                     } else {
                         let index = eval_row.row.expect("plain rows have a source row");
-                        projected.extend(visible_row_values(&source, &source.rows[index]));
+                        projected.extend(visible_row_values_for(
+                            &source,
+                            &source.rows[index],
+                            qualifier,
+                        )?);
                     }
                 }
                 SelectItem::Expr { expr, .. } => {
@@ -353,7 +360,9 @@ pub(in crate::exec) fn try_vector_select(
     }
 
     if !select.items.iter().all(|item| match item {
-        SelectItem::Wildcard(_) => true,
+        SelectItem::Wildcard(qualifier) => qualifier
+            .as_deref()
+            .is_none_or(|qualifier| qualifier.eq_ignore_ascii_case(&info.name)),
         SelectItem::Expr { expr, .. } => vector_expr_supported(expr, &info),
     }) || select
         .filter
@@ -558,7 +567,12 @@ pub(in crate::exec) fn vector_item_expressions(
     let mut expressions = Vec::new();
     for item in &select.items {
         match item {
-            SelectItem::Wildcard(_) => {
+            SelectItem::Wildcard(qualifier) => {
+                if let Some(qualifier) = qualifier
+                    && !qualifier.eq_ignore_ascii_case(&info.name)
+                {
+                    return None;
+                }
                 if aggregate {
                     // A grouped wildcard reads bare columns from an
                     // arbitrary row: keep the old path.

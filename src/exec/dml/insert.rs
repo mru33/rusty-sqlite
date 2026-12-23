@@ -370,7 +370,14 @@ pub(in crate::exec) fn eval_returning(
     let mut out = Vec::new();
     for item in items {
         match item {
-            SelectItem::Wildcard(_) => out.extend(values.iter().cloned()),
+            SelectItem::Wildcard(qualifier) => {
+                if let Some(qualifier) = qualifier
+                    && !qualifier.eq_ignore_ascii_case(table)
+                {
+                    return Err(Error::TableNotFound(qualifier.clone()));
+                }
+                out.extend(values.iter().cloned());
+            }
             SelectItem::Expr { expr, .. } => {
                 let mut hooks = ExecutorHooks { pager: &mut *pager };
                 out.push(eval::eval_with(expr, &context, &mut hooks)?);
