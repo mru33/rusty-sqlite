@@ -50,6 +50,10 @@ pub enum Accumulator {
     JsonGroupArray(Vec<Value>),
     /// `json_group_object(...)`.
     JsonGroupObject(Vec<(Value, Value)>),
+    /// `jsonb_group_array(...)`.
+    JsonbGroupArray(Vec<Value>),
+    /// `jsonb_group_object(...)`.
+    JsonbGroupObject(Vec<(Value, Value)>),
 }
 
 /// Which percentile-family function an accumulator implements.
@@ -383,6 +387,8 @@ impl Accumulator {
             "percentile_disc" => Self::Percentile(PercentileState::new(PercentileKind::Discrete)),
             "json_group_array" => Self::JsonGroupArray(Vec::new()),
             "json_group_object" => Self::JsonGroupObject(Vec::new()),
+            "jsonb_group_array" => Self::JsonbGroupArray(Vec::new()),
+            "jsonb_group_object" => Self::JsonbGroupObject(Vec::new()),
             _ => return Err(Error::Function(name.to_owned())),
         })
     }
@@ -438,10 +444,12 @@ impl Accumulator {
                 }
             }
             Self::Percentile(state) => state.step(value, None),
-            Self::JsonGroupArray(items) => items.push(value.clone()),
+            Self::JsonGroupArray(items) | Self::JsonbGroupArray(items) => {
+                items.push(value.clone());
+            }
             // `json_group_object` needs a key and a value; its arity is
             // checked before the accumulator is built.
-            Self::JsonGroupObject(_) => {}
+            Self::JsonGroupObject(_) | Self::JsonbGroupObject(_) => {}
         }
     }
 
@@ -462,6 +470,9 @@ impl Accumulator {
             }
             Self::Percentile(state) => state.step(first, Some(second)),
             Self::JsonGroupObject(pairs) if !first.is_null() => {
+                pairs.push((first.clone(), second.clone()));
+            }
+            Self::JsonbGroupObject(pairs) if !first.is_null() => {
                 pairs.push((first.clone(), second.clone()));
             }
             _ => {}
@@ -487,6 +498,12 @@ impl Accumulator {
             Self::JsonGroupArray(items) => crate::exec::eval::functions::json::group_array(&items)?,
             Self::JsonGroupObject(pairs) => {
                 crate::exec::eval::functions::json::group_object(&pairs)?
+            }
+            Self::JsonbGroupArray(items) => {
+                crate::exec::eval::functions::jsonb::group_array(&items)?
+            }
+            Self::JsonbGroupObject(pairs) => {
+                crate::exec::eval::functions::jsonb::group_object(&pairs)?
             }
         })
     }
@@ -818,6 +835,39 @@ mod tests {
         assert_eq!(
             fold_pair("json_group_object", &[]).unwrap(),
             Value::Text("{}".into())
+        );
+    }
+
+    #[test]
+    fn jsonb_group_aggregates() {
+        // Expected bytes were taken from SQLite 3.55.0.
+        let items = [
+            Value::Integer(1),
+            Value::Text("a".into()),
+            Value::Null,
+            Value::Real(2.5),
+        ];
+        assert_eq!(
+            fold("jsonb_group_array", &items).unwrap(),
+            Value::Blob(vec![
+                0x9B, 0x13, 0x31, 0x17, 0x61, 0x00, 0x35, 0x32, 0x2E, 0x35
+            ])
+        );
+        assert_eq!(
+            fold("jsonb_group_array", &[]).unwrap(),
+            Value::Blob(vec![0x0B])
+        );
+        let pairs = [
+            (Value::Text("a".into()), Value::Integer(1)),
+            (Value::Text("b".into()), Value::Text("x".into())),
+        ];
+        assert_eq!(
+            fold_pair("jsonb_group_object", &pairs).unwrap(),
+            Value::Blob(vec![0x8C, 0x17, 0x61, 0x13, 0x31, 0x17, 0x62, 0x17, 0x78])
+        );
+        assert_eq!(
+            fold_pair("jsonb_group_object", &[]).unwrap(),
+            Value::Blob(vec![0x0C])
         );
     }
 

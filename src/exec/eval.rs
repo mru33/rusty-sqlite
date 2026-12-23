@@ -502,7 +502,7 @@ pub fn is_aggregate(name: &str, arg_count: usize) -> bool {
     match name.to_ascii_lowercase().as_str() {
         "count" | "sum" | "total" | "avg" | "group_concat" | "string_agg" | "median"
         | "percentile" | "percentile_cont" | "percentile_disc" | "json_group_array"
-        | "json_group_object" => true,
+        | "json_group_object" | "jsonb_group_array" | "jsonb_group_object" => true,
         "min" | "max" => arg_count <= 1,
         _ => false,
     }

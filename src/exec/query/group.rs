@@ -733,6 +733,7 @@ pub(in crate::exec) fn aggregate(
             | "percentile_cont"
             | "percentile_disc"
             | "json_group_object"
+            | "jsonb_group_object"
     );
     if args.len() != 1 && !(two_argument && args.len() == 2) {
         return Err(Error::Function(name.to_owned()));

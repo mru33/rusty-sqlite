@@ -4,8 +4,9 @@
 //! original text of numbers, then rendered back as compact JSON.
 //!
 //! Subtypes are not modelled by [`Value`], so a JSON value produced by another
-//! JSON function is treated as ordinary text when passed back in; the
-//! `jsonb_*` variants and the `->`/`->>` operators are other lanes.
+//! JSON function is treated as ordinary text when passed back in. The
+//! `jsonb_*` variants live in [`super::jsonb`]; the `->`/`->>` operators need
+//! parser support and are not implemented yet.
 
 use std::fmt::Write as _;
 
@@ -17,7 +18,7 @@ type Parse<T> = std::result::Result<T, usize>;
 
 /// A parsed JSON value.
 #[derive(Clone, Debug)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     /// Numbers keep their source text so `json('1e2')` stays `1e2`.
@@ -31,7 +32,7 @@ fn malformed() -> Error {
     Error::Message("malformed JSON".to_owned())
 }
 
-fn bad_path(path: &str) -> Error {
+pub(crate) fn bad_path(path: &str) -> Error {
     Error::Message(format!("bad JSON path: '{path}'"))
 }
 
@@ -44,7 +45,7 @@ struct JsonParser {
     index: usize,
 }
 
-fn parse_json(text: &str) -> Parse<Json> {
+pub(crate) fn parse_json(text: &str) -> Parse<Json> {
     let mut parser = JsonParser {
         chars: text.chars().collect(),
         index: 0,
@@ -378,14 +379,14 @@ fn minify(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-enum Step {
+pub(crate) enum Step {
     Key(String),
     Index(usize),
     /// `[#-N]`: N from the end.
     FromEnd(usize),
 }
 
-fn parse_path(path: &str) -> Result<Vec<Step>> {
+pub(crate) fn parse_path(path: &str) -> Result<Vec<Step>> {
     let chars: Vec<char> = path.chars().collect();
     if chars.first() != Some(&'$') {
         return Err(bad_path(path));

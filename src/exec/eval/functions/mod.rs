@@ -14,6 +14,7 @@ use crate::storage::record::Value;
 
 pub mod date;
 pub mod json;
+pub mod jsonb;
 pub mod math;
 pub mod misc;
 pub mod string;
@@ -227,6 +228,16 @@ pub const REGISTRY: &[FunctionDef] = &[
     scalar("json_set", 1, -1, json::json_edit),
     scalar("json_insert", 1, -1, json::json_edit),
     scalar("json_replace", 1, -1, json::json_edit),
+    scalar("jsonb", 1, 1, jsonb::jsonb),
+    scalar("jsonb_array", 0, -1, jsonb::jsonb_array),
+    scalar("jsonb_object", 0, -1, jsonb::jsonb_object),
+    scalar("jsonb_extract", 1, -1, jsonb::jsonb_extract),
+    scalar("jsonb_set", 1, -1, jsonb::jsonb_edit),
+    scalar("jsonb_insert", 1, -1, jsonb::jsonb_edit),
+    scalar("jsonb_replace", 1, -1, jsonb::jsonb_edit),
+    scalar("jsonb_remove", 1, -1, jsonb::jsonb_remove),
+    scalar("jsonb_patch", 2, 2, jsonb::jsonb_patch),
+    scalar("jsonb_array_insert", 3, 3, jsonb::jsonb_array_insert),
     // date/time
     scalar("date", 0, -1, date::call),
     scalar("time", 0, -1, date::call),
@@ -251,6 +262,8 @@ pub const REGISTRY: &[FunctionDef] = &[
     aggregate("percentile_disc", 2, 2),
     aggregate("json_group_array", 1, 1),
     aggregate("json_group_object", 2, 2),
+    aggregate("jsonb_group_array", 1, 1),
+    aggregate("jsonb_group_object", 2, 2),
     // window functions handled by the executor
     window("cume_dist", 0, 0),
     window("dense_rank", 0, 0),
@@ -448,22 +461,7 @@ pub const ORACLE_CORE_FUNCTIONS: &[&str] = &[
 /// Machine-readable: the parity script reads this list. Every name is checked
 /// against [`ORACLE_CORE_FUNCTIONS`] and [`REGISTRY`] by the unit tests, so add
 /// or remove entries here only.
-pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &[
-    "->",
-    "->>",
-    "jsonb",
-    "jsonb_array",
-    "jsonb_array_insert",
-    "jsonb_extract",
-    "jsonb_group_array",
-    "jsonb_group_object",
-    "jsonb_insert",
-    "jsonb_object",
-    "jsonb_patch",
-    "jsonb_remove",
-    "jsonb_replace",
-    "jsonb_set",
-];
+pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &["->", "->>"];
 
 #[cfg(test)]
 mod tests {

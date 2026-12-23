@@ -226,6 +226,32 @@ const JSON_QUERIES: &[&str] = &[
     "SELECT json_array_insert('[1,2,3]','$[1]',9), json_array_insert('[1,2,3]','$[0]',9), json_array_insert('[1,2,3]','$[3]',9), json_array_insert('[1,2,3]','$[5]',9)",
     "SELECT json_array_insert('[1,2,3]','$[#-1]',9), json_array_insert('{\"a\":[1,2]}','$.a[1]',9), json_array_insert('{}','$.a[0]',1)",
     "SELECT json_array_insert('[1,2]','$[0]',NULL), json_array_insert(NULL,'$[0]',9), json_array_insert('[1,2]',NULL,9)",
+    // JSONB: compare the encoded bytes
+    "SELECT hex(jsonb('{\"a\":1,\"b\":[true,null,\"x\"]}'))",
+    "SELECT hex(jsonb('[1,2.5,-3,1e2]'))",
+    "SELECT hex(jsonb('\"abc\"')), hex(jsonb('\"a\\nb\"')), hex(jsonb('null')), hex(jsonb('true'))",
+    "SELECT quote(jsonb_extract('{\"a\":1,\"b\":[2,3]}','$.a')), typeof(jsonb_extract('{\"a\":1}','$.a'))",
+    "SELECT hex(jsonb_extract('{\"a\":1,\"b\":[2,3]}','$.b')), hex(jsonb_extract('{\"a\":1,\"b\":[2,3]}','$.b[0]'))",
+    "SELECT hex(jsonb_array(1,'a',NULL)), hex(jsonb_object('a',1))",
+    "SELECT hex(jsonb_set('{\"a\":1}','$.a',2)), hex(jsonb_set('{\"a\":1}','$.b',2))",
+    "SELECT hex(jsonb_insert('{\"a\":1}','$.a',2)), hex(jsonb_replace('{\"a\":1}','$.a',2))",
+    "SELECT hex(jsonb_remove('{\"a\":1,\"b\":2}','$.a'))",
+    "SELECT hex(jsonb_patch('{\"a\":1}','{\"a\":2,\"b\":3}'))",
+    "SELECT hex(jsonb_array_insert('[1,2]','$[1]',9))",
+    "SELECT hex(jsonb_group_array(x)) FROM (SELECT 1 AS x UNION ALL SELECT 'a' UNION ALL SELECT NULL UNION ALL SELECT 2.5)",
+    "SELECT hex(jsonb_group_object(k,v)) FROM (SELECT 'a' AS k, 1 AS v UNION ALL SELECT 'b','x')",
+    "SELECT hex(jsonb_extract('{\"a\":1,\"b\":[2,3]}','$.a','$.b','$.x')), hex(jsonb_extract('{\"a\":1}','$'))",
+    "SELECT hex(jsonb_set('{\"a\":1}','$.a.b',2)), hex(jsonb_set('{}','$.a[0]',1))",
+    "SELECT hex(jsonb_remove('{\"a\":1,\"b\":2,\"c\":3}','$.a','$.c'))",
+    "SELECT hex(jsonb_insert('[1,3]','$[1]',2)), hex(jsonb_insert('{\"a\":1}','$.b',2))",
+    "SELECT hex(jsonb_array_insert('[1,2,3]','$[#-1]',9)), hex(jsonb_array_insert('{}','$.a[0]',1))",
+    "SELECT hex(jsonb_object('a\"b',1)), hex(jsonb_array('a'||char(10)||'b'))",
+    "SELECT hex(jsonb_group_array(x)) FROM (SELECT 'a\"b' AS x UNION ALL SELECT 'c')",
+    "SELECT quote(jsonb_extract('{\"a\":\"x\\ny\"}','$.a'))",
+    // NB: replacing a larger element with a smaller one can leave a widened
+    // header in SQLite's output; this engine always writes the minimal
+    // header, so such cases are not compared.
+    "SELECT hex(jsonb_patch('{\"a\":{\"b\":1}}','{\"a\":{\"c\":2}}'))",
 ];
 
 #[test]
