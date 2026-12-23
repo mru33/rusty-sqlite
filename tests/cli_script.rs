@@ -693,3 +693,68 @@ fn dot_save_backup_clone_and_restore_round_trip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dot_dbtotxt_matches_reference() {
+    if !reference_available() {
+        eprintln!("skipping dot-dbtotxt: reference sqlite3 not found");
+        return;
+    }
+    let dir = temp_dir("dot-dbtotxt");
+    let db = dir.join("s.db");
+    let (ok, _, err) = run_ref(&db, SCRIPT_SETUP);
+    assert!(ok, "setup: {err}");
+    let (_, reference, ref_err) = run_ref(&db, ".dbtotxt\n");
+    let (_, ours, our_err) = run_cli(&db, ".dbtotxt\n");
+    assert_eq!(ours, reference);
+    assert_eq!(our_err, ref_err);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dot_import_matches_reference() {
+    if !reference_available() {
+        eprintln!("skipping dot-import: reference sqlite3 not found");
+        return;
+    }
+    let dir = temp_dir("dot-import");
+    let csv = dir.join("data.csv");
+    std::fs::write(&csv, "1,one\n2,two\n3,\"a,b\"\n").unwrap();
+
+    // Import into an existing table: rows, quoting and column-count warnings.
+    let ours_db = dir.join("ours.db");
+    let ref_db = dir.join("ref.db");
+    let (ok, _, err) = run_cli(&ours_db, "CREATE TABLE t(a,b);\n");
+    assert!(ok, "ours setup: {err}");
+    let (ok, _, err) = run_ref(&ref_db, "CREATE TABLE t(a,b);\n");
+    assert!(ok, "ref setup: {err}");
+    let script = format!(
+        ".mode csv\n.import {} t\n.mode quote\nSELECT * FROM t ORDER BY a;\n",
+        csv.display()
+    );
+    let (_, ours, ours_err) = run_cli(&ours_db, &script);
+    let (_, reference, ref_err) = run_ref(&ref_db, &script);
+    assert_eq!(ours, reference);
+    assert_eq!(ours_err, ref_err);
+
+    // Import into a missing table: the first row becomes the columns.
+    let ours_new = dir.join("ours-new.db");
+    let ref_new = dir.join("ref-new.db");
+    let script = format!(
+        ".mode csv\n.import {} newtab\n.mode quote\nSELECT * FROM newtab;\n",
+        csv.display()
+    );
+    let (_, ours, ours_err) = run_cli(&ours_new, &script);
+    let (_, reference, ref_err) = run_ref(&ref_new, &script);
+    assert_eq!(ours, reference);
+    assert_eq!(ours_err, ref_err);
+
+    // A missing file is an error (the exact message prefix differs between
+    // command-line arguments and script lines, so only the status is checked).
+    let (ours_ok, _, _) = run_cli(&ours_db, ".import nope.csv t\n");
+    let (ref_ok, _, _) = run_ref(&ref_db, ".import nope.csv t\n");
+    assert_eq!(ours_ok, ref_ok);
+    assert!(!ours_ok);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

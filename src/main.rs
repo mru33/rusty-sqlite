@@ -1788,6 +1788,7 @@ const DOT_COMMANDS: &[&str] = &[
     "crlf",
     "databases",
     "dbinfo",
+    "dbtotxt",
     "dump",
     "echo",
     "eqp",
@@ -1796,6 +1797,7 @@ const DOT_COMMANDS: &[&str] = &[
     "fullschema",
     "headers",
     "help",
+    "import",
     "indexes",
     "limit",
     "log",
@@ -2176,6 +2178,8 @@ fn dot_command_extra(
         }
         "databases" => dot_databases(pager, settings, args),
         "dbinfo" => dot_dbinfo(pager, settings, args),
+        "dbtotxt" => dot_dbtotxt(pager, settings),
+        "import" => dot_import(pager, settings, args),
         "cd" => dot_cd(args),
         "shell" | "system" => dot_shell(args),
         // The reference shell on this platform never reports CRLF as on; the
@@ -3411,6 +3415,178 @@ fn dot_fullschema(pager: &mut Pager, args: &[String]) -> DotResult {
         }
     }
     DotResult::Continue
+}
+
+/// `.dbtotxt`: a hex dump of every non-zero 16-byte chunk of the database,
+/// in the reference shell's line-oriented format.
+fn dot_dbtotxt(pager: &mut Pager, settings: &Settings) -> DotResult {
+    let path = settings.db_filename.clone();
+    if path.is_empty() {
+        eprintln!("Error: no database file");
+        return DotResult::Error;
+    }
+    let name = std::path::Path::new(&path).file_name().map_or_else(
+        || path.clone(),
+        |file_name| file_name.to_string_lossy().into_owned(),
+    );
+    let page_size = pager.header().page_size as usize;
+    let page_count = pager.db_size_pages();
+    outln!(
+        "| size {} pagesize {page_size} filename {name}",
+        u64::from(page_count) * page_size as u64
+    );
+    for page_number in 1..=page_count {
+        let Ok(page) = pager.read_page(page_number) else {
+            continue;
+        };
+        let mut labelled = false;
+        let mut offset = 0;
+        while offset < page.len() {
+            let end = (offset + 16).min(page.len());
+            let chunk = &page[offset..end];
+            if chunk.iter().any(|byte| *byte != 0) {
+                if !labelled {
+                    outln!(
+                        "| page {page_number} offset {}",
+                        (page_number as usize - 1) * page_size
+                    );
+                    labelled = true;
+                }
+                let mut hex = String::new();
+                for byte in chunk {
+                    let _ = write!(hex, "{byte:02x} ");
+                }
+                for _ in chunk.len()..16 {
+                    hex.push_str("   ");
+                }
+                let ascii: String = chunk
+                    .iter()
+                    .map(|byte| match byte {
+                        b' '..=b'~' if !matches!(byte, b'{' | b'}' | b'"' | b'\\') => {
+                            char::from(*byte)
+                        }
+                        _ => '.',
+                    })
+                    .collect();
+                outln!("| {offset:6}: {hex}  {ascii}");
+            }
+            offset = end;
+        }
+    }
+    outln!("| end {name}");
+    DotResult::Continue
+}
+
+/// `.import FILE TABLE`: reads FILE and inserts its rows into TABLE. A missing
+/// TABLE is created from the first row, which becomes its column names.
+fn dot_import(pager: &mut Pager, settings: &Settings, args: &[String]) -> DotResult {
+    if args.len() < 3 {
+        eprintln!("argv[2]: Missing TABLE argument\n");
+        return DotResult::Error;
+    }
+    let file = &args[1];
+    let table = &args[2];
+    let Ok(content) = std::fs::read(file) else {
+        eprintln!("argv[2]: cannot open \"{file}\"");
+        return DotResult::Error;
+    };
+    let text = String::from_utf8_lossy(&content);
+    let rows = parse_import_rows(&text, &settings.col_separator);
+    let quoted = quote_identifier(table);
+
+    let mut columns = match executor::execute(pager, &format!("SELECT * FROM {quoted} LIMIT 0")) {
+        Ok(result) => result.columns.len(),
+        Err(_) => 0,
+    };
+    let mut first_data_row = 0;
+    if columns == 0 {
+        let Some(first) = rows.first() else {
+            return DotResult::Continue;
+        };
+        let names: Vec<String> = first.iter().map(|name| quote_identifier(name)).collect();
+        if let Err(err) = executor::execute(
+            pager,
+            &format!("CREATE TABLE {quoted}({})", names.join(", ")),
+        ) {
+            eprintln!("{err}");
+            return DotResult::Error;
+        }
+        columns = first.len();
+        first_data_row = 1;
+    }
+
+    let placeholders = vec!["?"; columns].join(",");
+    let insert = format!("INSERT INTO {quoted} VALUES({placeholders})");
+    for (line, row) in rows.iter().enumerate().skip(first_data_row) {
+        let number = line + 1;
+        if row.len() > columns {
+            eprintln!(
+                "{file}:{number}: expected {columns} columns but found {} - extras ignored",
+                row.len()
+            );
+        } else if row.len() < columns {
+            eprintln!(
+                "{file}:{number}: expected {columns} columns but found {} - filling the rest with NULL",
+                row.len()
+            );
+        }
+        let mut params = Params::new();
+        for index in 0..columns {
+            match row.get(index) {
+                Some(value) => params.push(Value::Text(value.clone())),
+                None => params.push(Value::Null),
+            }
+        }
+        if let Err(err) = executor::execute_with_params(pager, &insert, &params) {
+            eprintln!("{err}");
+            return DotResult::Error;
+        }
+    }
+    DotResult::Continue
+}
+
+/// Splits import data into rows and fields, honouring CSV double quotes and
+/// embedded newlines. `separator` is the current column separator.
+fn parse_import_rows(content: &str, separator: &str) -> Vec<Vec<String>> {
+    let separator = separator.chars().next().unwrap_or(',');
+    let mut rows = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = content.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                field.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() => quoted = true,
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            c if c == separator => row.push(std::mem::take(&mut field)),
+            c => field.push(c),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows.retain(|row| !(row.len() == 1 && row[0].is_empty()));
+    rows
 }
 
 /// `.vfslist`: the VFS stack. This engine has a single built-in VFS.
