@@ -446,3 +446,37 @@ fn replace_rechecks_after_triggers() {
         ],
     );
 }
+
+// D12: a REPLACE row conflicting on two indexes deletes both rows, in the
+// order SQLite checks the constraints, without an early abort.
+#[test]
+fn replace_deletes_every_conflicting_index() {
+    assert_statements(
+        "replace_two_index_deletes",
+        &[
+            "PRAGMA recursive_triggers = ON",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, u UNIQUE, v UNIQUE)",
+            "CREATE TABLE log(x)",
+            "CREATE TRIGGER bd BEFORE DELETE ON t BEGIN \
+             INSERT INTO log VALUES(OLD.id || ':' || OLD.u || ':' || OLD.v); END",
+            "INSERT INTO t VALUES(1, 1, 1), (2, 2, 2)",
+            "INSERT OR REPLACE INTO t VALUES(3, 1, 2)",
+            "SELECT * FROM t ORDER BY id",
+            "SELECT group_concat(x, ',') FROM log",
+        ],
+    );
+    assert_statements(
+        "update_replace_two_index_deletes",
+        &[
+            "PRAGMA recursive_triggers = ON",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, u UNIQUE, v UNIQUE)",
+            "CREATE TABLE log(x)",
+            "CREATE TRIGGER bd BEFORE DELETE ON t BEGIN \
+             INSERT INTO log VALUES(OLD.id || ':' || OLD.u || ':' || OLD.v); END",
+            "INSERT INTO t VALUES(1, 1, 1), (2, 2, 2), (3, 3, 3)",
+            "UPDATE OR REPLACE t SET u = 1, v = 2 WHERE id = 3",
+            "SELECT * FROM t ORDER BY id",
+            "SELECT group_concat(x, ',') FROM log",
+        ],
+    );
+}

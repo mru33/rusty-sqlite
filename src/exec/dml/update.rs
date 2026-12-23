@@ -318,10 +318,11 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
 
         delete_index_entries(pager, &indexes, &current, Some(rowid))?;
         let mut conflicted = false;
+        let mut replaced_indexes: Vec<usize> = Vec::new();
         loop {
             let mut hit = None;
             for position in (0..indexes.len()).rev() {
-                if !indexes[position].unique {
+                if !indexes[position].unique || replaced_indexes.contains(&position) {
                     continue;
                 }
                 let source = ConflictSource::Index(position);
@@ -335,15 +336,6 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             let Some((position, conflict_rowid, conflict_values)) = hit else {
                 break;
             };
-            if replaced && replace_recheck {
-                let message = ConflictSource::Index(position).message(
-                    &update.table,
-                    &def,
-                    &indexes,
-                    alias_index,
-                );
-                return Err(Error::Constraint(message));
-            }
             match action {
                 ConflictAction::Ignore => {
                     insert_index_entries(pager, &indexes, &current, Some(rowid))?;
@@ -374,7 +366,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                         );
                         return Err(Error::Constraint(message));
                     }
-                    replaced = true;
+                    replaced_indexes.push(position);
                 }
                 other => {
                     // FAIL keeps this row unchanged, so restore the index
@@ -397,8 +389,22 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             continue;
         }
 
-        if replaced && replace_recheck && new_rowid != rowid {
-            check_rowid_conflict(pager, root, new_rowid, &update.table, alias_index, &def)?;
+        if (replaced || !replaced_indexes.is_empty()) && replace_recheck {
+            if new_rowid != rowid {
+                check_rowid_conflict(pager, root, new_rowid, &update.table, alias_index, &def)?;
+            }
+            for position in (0..indexes.len()).rev() {
+                if !indexes[position].unique {
+                    continue;
+                }
+                let source = ConflictSource::Index(position);
+                if source_conflict(pager, root, source, &indexes, &resolved, new_rowid, &def)?
+                    .is_some()
+                {
+                    let message = source.message(&update.table, &def, &indexes, alias_index);
+                    return Err(Error::Constraint(message));
+                }
+            }
         }
 
         insert_index_entries(pager, &indexes, &resolved, Some(new_rowid))?;

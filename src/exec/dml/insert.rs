@@ -265,8 +265,9 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         let mut inserted = false;
         // After a REPLACE delete fires DELETE triggers (or foreign key
         // actions), SQLite rechecks every uniqueness constraint with ABORT:
-        // a trigger may have inserted a row that conflicts again.
-        let replace_recheck = pager.recursive_triggers()
+        // a trigger may have inserted a row that conflicts again. Each
+        // constraint is resolved at most once per pass, though.
+        let replace_recheck = (pager.recursive_triggers()
             && (trigger::has(
                 pager,
                 &table_name,
@@ -277,11 +278,15 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 &table_name,
                 TriggerTiming::After,
                 &TriggerEvent::Delete,
-            )?);
-        let mut replaced = false;
+            )?))
+            || pager.foreign_keys();
+        let mut replaced: Vec<ConflictSource> = Vec::new();
         loop {
             let mut hit = None;
             for source in &sources {
+                if replaced.contains(source) {
+                    continue;
+                }
                 if let Some((conflict_rowid, conflict_values)) =
                     source_conflict(pager, root, *source, &indexes, &resolved, rowid, &def)?
                 {
@@ -290,6 +295,16 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 }
             }
             let Some((source, conflict_rowid, conflict_values)) = hit else {
+                if !replaced.is_empty() && replace_recheck {
+                    for source in &sources {
+                        if let Some(_conflict) =
+                            source_conflict(pager, root, *source, &indexes, &resolved, rowid, &def)?
+                        {
+                            let message = source.message(&table_name, &def, &indexes, alias_index);
+                            return Err(Error::Constraint(message));
+                        }
+                    }
+                }
                 let payload = encode_stored(&def, &values, pager.header().text_encoding);
                 BtreeWriter::table(pager, root).insert_row(rowid, &payload)?;
                 insert_index_entries(pager, &indexes, &resolved, Some(rowid))?;
@@ -299,11 +314,6 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 inserted = true;
                 break;
             };
-
-            if replaced && replace_recheck {
-                let message = source.message(&table_name, &def, &indexes, alias_index);
-                return Err(Error::Constraint(message));
-            }
 
             if let Some(upsert) = matching_upsert(&insert.upserts, &targets, source) {
                 match &upsert.action {
@@ -356,13 +366,11 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                         let message = source.message(&table_name, &def, &indexes, alias_index);
                         return Err(Error::Constraint(message));
                     }
-                    replaced = true;
+                    replaced.push(source);
                     if fire {
                         // AFTER DELETE triggers may have inserted rows.
                         allocator.refresh(pager, root)?;
                     }
-                    // Another constraint may now be free; re-check from the
-                    // start so the delete order stays rowid then newest index.
                 }
                 other => {
                     let message = source.message(&table_name, &def, &indexes, alias_index);
