@@ -127,6 +127,11 @@ pub fn eval_with(
         }
         Expr::Binary { left, op, right } => match op {
             BinaryOp::And => {
+                // SQLite folds a constant right operand before evaluating the
+                // left one, so `x AND 0` is 0 even when `x` would fail.
+                if integer_constant(right) == Some(0) {
+                    return Ok(Value::Integer(0));
+                }
                 let left = eval_with(left, context, hooks)?;
                 if is_false(&left) {
                     return Ok(Value::Integer(0));
@@ -135,6 +140,10 @@ pub fn eval_with(
                 and3(&left, &right)
             }
             BinaryOp::Or => {
+                // Likewise `x OR 1` is 1 without evaluating `x`.
+                if integer_constant(right).is_some_and(|value| value != 0) {
+                    return Ok(Value::Integer(1));
+                }
                 let left = eval_with(left, context, hooks)?;
                 if truthy(&left) {
                     return Ok(Value::Integer(1));
@@ -143,42 +152,67 @@ pub fn eval_with(
                 or3(&left, &right)
             }
             BinaryOp::Is | BinaryOp::IsNot => {
-                let left_operand = eval_operand(left, context, hooks)?;
-                let right_operand = eval_operand(right, context, hooks)?;
-                let (left_affinity, right_affinity) =
-                    affinity_pair(left_operand.affinity, right_operand.affinity);
-                let left_value = apply_optional_affinity(left_operand.value, left_affinity);
-                let right_value = apply_optional_affinity(right_operand.value, right_affinity);
-                // A subquery result column's collation only participates in
-                // IN, never in a plain comparison.
-                let collation = comparison_collation(left, right, context);
-                let equal = match (&left_value, &right_value) {
-                    (Value::Null, Value::Null) => true,
-                    (Value::Null, _) | (_, Value::Null) => false,
-                    _ => left_value.compare_with(&right_value, collation) == Some(Ordering::Equal),
-                };
-                let equal = if *op == BinaryOp::Is { equal } else { !equal };
-                Value::Integer(i64::from(equal))
+                match (
+                    eval_row_operand(left, context, hooks)?,
+                    eval_row_operand(right, context, hooks)?,
+                ) {
+                    (RowOperand::Row(left), RowOperand::Row(right)) => {
+                        compare_row_values(*op, &left, &right)?
+                    }
+                    (RowOperand::Row(_), _) | (_, RowOperand::Row(_)) => {
+                        return Err(row_value_misused());
+                    }
+                    (RowOperand::Scalar(left_operand), RowOperand::Scalar(right_operand)) => {
+                        let (left_affinity, right_affinity) =
+                            affinity_pair(left_operand.affinity, right_operand.affinity);
+                        let left_value = apply_optional_affinity(left_operand.value, left_affinity);
+                        let right_value =
+                            apply_optional_affinity(right_operand.value, right_affinity);
+                        // A subquery result column's collation only participates in
+                        // IN, never in a plain comparison.
+                        let collation = comparison_collation(left, right, context);
+                        let equal = match (&left_value, &right_value) {
+                            (Value::Null, Value::Null) => true,
+                            (Value::Null, _) | (_, Value::Null) => false,
+                            _ => {
+                                left_value.compare_with(&right_value, collation)
+                                    == Some(Ordering::Equal)
+                            }
+                        };
+                        let equal = if *op == BinaryOp::Is { equal } else { !equal };
+                        Value::Integer(i64::from(equal))
+                    }
+                }
             }
             BinaryOp::Glob => {
                 return Err(Error::Unsupported("GLOB"));
             }
+            _ if is_comparison(*op) => {
+                match (
+                    eval_row_operand(left, context, hooks)?,
+                    eval_row_operand(right, context, hooks)?,
+                ) {
+                    (RowOperand::Row(left), RowOperand::Row(right)) => {
+                        compare_row_values(*op, &left, &right)?
+                    }
+                    (RowOperand::Row(_), _) | (_, RowOperand::Row(_)) => {
+                        return Err(row_value_misused());
+                    }
+                    (RowOperand::Scalar(left_operand), RowOperand::Scalar(right_operand)) => {
+                        let (left_affinity, right_affinity) =
+                            affinity_pair(left_operand.affinity, right_operand.affinity);
+                        let left_value = apply_optional_affinity(left_operand.value, left_affinity);
+                        let right_value =
+                            apply_optional_affinity(right_operand.value, right_affinity);
+                        let collation = comparison_collation(left, right, context);
+                        apply_binary(*op, &left_value, &right_value, collation)
+                    }
+                }
+            }
             _ => {
-                let left_operand = eval_operand(left, context, hooks)?;
-                let right_operand = eval_operand(right, context, hooks)?;
-                let (left_affinity, right_affinity) = if is_comparison(*op) {
-                    affinity_pair(left_operand.affinity, right_operand.affinity)
-                } else {
-                    (None, None)
-                };
-                let left_value = apply_optional_affinity(left_operand.value, left_affinity);
-                let right_value = apply_optional_affinity(right_operand.value, right_affinity);
-                let collation = if is_comparison(*op) {
-                    comparison_collation(left, right, context)
-                } else {
-                    Collation::default()
-                };
-                apply_binary(*op, &left_value, &right_value, collation)
+                let left_value = eval_with(left, context, hooks)?;
+                let right_value = eval_with(right, context, hooks)?;
+                apply_binary(*op, &left_value, &right_value, Collation::default())
             }
         },
         Expr::Between {
@@ -368,6 +402,148 @@ pub fn eval_with(
             )));
         }
     })
+}
+
+/// The integer value of a constant integer literal, ignoring parentheses.
+///
+/// SQLite's AND/OR code generation only folds integer literals this way.
+fn integer_constant(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Parenthesized(inner) => integer_constant(inner),
+        Expr::Literal(Literal::Integer(value))
+        | Expr::TriggerValue {
+            literal: Literal::Integer(value),
+            ..
+        } => Some(*value),
+        _ => None,
+    }
+}
+
+fn row_value_misused() -> Error {
+    Error::Message("row value misused".to_owned())
+}
+
+/// One side of a comparison: a scalar operand or a row value.
+enum RowOperand {
+    Scalar(Operand),
+    Row(Vec<Operand>),
+}
+
+/// Evaluates a comparison operand, treating a multi-column subquery as a row
+/// value. Row components from a subquery drop its result-column collation,
+/// which SQLite ignores outside `IN`, but keep its affinity.
+fn eval_row_operand(
+    expr: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<RowOperand> {
+    match expr {
+        Expr::Parenthesized(inner) => eval_row_operand(inner, context, hooks),
+        Expr::Row(items) => Ok(RowOperand::Row(
+            items
+                .iter()
+                .map(|item| eval_operand(item, context, hooks))
+                .collect::<Result<_>>()?,
+        )),
+        Expr::Subquery(query) => {
+            let (columns, rows) = hooks.run(query, context, true)?;
+            if columns.len() > 1 {
+                let row = rows.into_iter().next().unwrap_or_default();
+                let operands = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(index, meta)| Operand {
+                        value: row.get(index).cloned().unwrap_or(Value::Null),
+                        affinity: meta.affinity,
+                        collation: None,
+                    })
+                    .collect();
+                Ok(RowOperand::Row(operands))
+            } else {
+                let meta = columns.first().copied().unwrap_or_default();
+                Ok(RowOperand::Scalar(Operand {
+                    value: rows
+                        .into_iter()
+                        .next()
+                        .and_then(|row| row.into_iter().next())
+                        .unwrap_or(Value::Null),
+                    affinity: meta.affinity,
+                    collation: meta.collation,
+                }))
+            }
+        }
+        _ => Ok(RowOperand::Scalar(eval_operand(expr, context, hooks)?)),
+    }
+}
+
+/// Compares two row values with SQLite's lexicographic semantics.
+fn compare_row_values(op: BinaryOp, left: &[Operand], right: &[Operand]) -> Result<Value> {
+    if left.len() < 2 || left.len() != right.len() {
+        return Err(row_value_misused());
+    }
+    if matches!(op, BinaryOp::Is | BinaryOp::IsNot) {
+        let equal = left.iter().zip(right).all(|(left, right)| {
+            let (left_value, right_value, collation) = row_component(left, right);
+            match (&left_value, &right_value) {
+                (Value::Null, Value::Null) => true,
+                (Value::Null, _) | (_, Value::Null) => false,
+                _ => left_value.compare_with(&right_value, collation) == Some(Ordering::Equal),
+            }
+        });
+        let equal = if op == BinaryOp::Is { equal } else { !equal };
+        return Ok(Value::Integer(i64::from(equal)));
+    }
+
+    let mut saw_null = false;
+    for (left, right) in left.iter().zip(right) {
+        let (left_value, right_value, collation) = row_component(left, right);
+        let ordering = left_value.compare_with(&right_value, collation);
+        match op {
+            BinaryOp::Eq | BinaryOp::NotEq => match ordering {
+                Some(Ordering::Equal) => {}
+                Some(_) => {
+                    return Ok(Value::Integer(i64::from(op != BinaryOp::Eq)));
+                }
+                None => saw_null = true,
+            },
+            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => match ordering {
+                None => return Ok(Value::Null),
+                Some(Ordering::Equal) => {}
+                Some(ordering) => {
+                    let result = match op {
+                        BinaryOp::Lt | BinaryOp::LtEq => ordering == Ordering::Less,
+                        _ => ordering == Ordering::Greater,
+                    };
+                    return Ok(Value::Integer(i64::from(result)));
+                }
+            },
+            _ => return Err(row_value_misused()),
+        }
+    }
+    Ok(match op {
+        BinaryOp::Eq | BinaryOp::NotEq => {
+            if saw_null {
+                Value::Null
+            } else if op == BinaryOp::Eq {
+                Value::Integer(1)
+            } else {
+                Value::Integer(0)
+            }
+        }
+        BinaryOp::LtEq | BinaryOp::GtEq => Value::Integer(1),
+        _ => Value::Integer(0),
+    })
+}
+
+/// One row component with its affinity applied and the collation SQLite uses:
+/// the left expression's, else the right expression's.
+fn row_component(left: &Operand, right: &Operand) -> (Value, Value, Collation) {
+    let (left_affinity, right_affinity) = affinity_pair(left.affinity, right.affinity);
+    (
+        apply_optional_affinity(left.value.clone(), left_affinity),
+        apply_optional_affinity(right.value.clone(), right_affinity),
+        left.collation.or(right.collation).unwrap_or_default(),
+    )
 }
 
 /// SQLite's three-valued `row IN (subquery)` result.
