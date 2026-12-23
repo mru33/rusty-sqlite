@@ -205,13 +205,19 @@ pub(in crate::exec) fn replace_delete_row(
     columns: &[String],
     rowid: i64,
     values: &[Value],
+    collations: &[Collation],
     alias_index: Option<usize>,
     fire: bool,
 ) -> Result<bool> {
     // Rows read straight from the table store the rowid alias as NULL.
     let resolved = image_values(values, alias_index, rowid);
-    let old_image = RowImage::new(columns.to_vec(), resolved.clone(), Some(rowid))
-        .with_alias_index(alias_index);
+    let old_image = RowImage::collated(
+        columns.to_vec(),
+        resolved.clone(),
+        Some(rowid),
+        collations.to_vec(),
+    )
+    .with_alias_index(alias_index);
     let event = TriggerEvent::Delete;
     if fire
         && matches!(

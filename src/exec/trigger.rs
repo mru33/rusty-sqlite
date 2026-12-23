@@ -5,7 +5,8 @@ use crate::{
     sql::{
         ast::{
             Compound, CreateTrigger, Expr, Literal, Query, RaiseAction, Select, SelectItem,
-            Statement, TableSource, TriggerEvent, TriggerTiming, UpsertAction, WindowSpec,
+            Statement, TableRef, TableSource, TriggerEvent, TriggerTiming, UpsertAction,
+            WindowSpec,
         },
         parser,
     },
@@ -40,18 +41,6 @@ pub(super) struct RowImage {
 }
 
 impl RowImage {
-    /// An image whose columns all use `BINARY`.
-    pub(super) fn new(columns: Vec<String>, values: Vec<Value>, rowid: Option<i64>) -> Self {
-        let collations = vec![Collation::Binary; columns.len()];
-        Self {
-            columns,
-            values,
-            rowid,
-            collations,
-            alias_index: None,
-        }
-    }
-
     /// An image carrying each column's declared collation.
     pub(super) fn collated(
         columns: Vec<String>,
@@ -73,6 +62,189 @@ impl RowImage {
         self.alias_index = alias_index;
         self
     }
+}
+
+/// One name visible while substituting OLD/NEW.
+#[derive(Clone)]
+struct ScopeName {
+    name: String,
+    /// Output columns of the relation, when they can be determined.
+    columns: Option<Vec<String>>,
+    /// Whether this is a FROM relation, which can shadow OLD/NEW. CTE
+    /// definitions are visible to nested queries but never shadow by
+    /// themselves: only a CTE used in FROM does.
+    shadows: bool,
+}
+
+impl ScopeName {
+    fn relation(name: String, columns: Option<Vec<String>>) -> Self {
+        Self {
+            name,
+            columns,
+            shadows: true,
+        }
+    }
+
+    fn cte(name: String, columns: Vec<String>) -> Self {
+        Self {
+            name,
+            columns: Some(columns),
+            shadows: false,
+        }
+    }
+
+    fn has_column(&self, column: &str) -> bool {
+        match &self.columns {
+            Some(columns) => columns
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(column)),
+            // Unknown columns keep the old conservative shadowing.
+            None => true,
+        }
+    }
+}
+
+/// The scope nested queries see: FROM relations of an enclosing query do not
+/// shadow OLD/NEW inside a subquery, but CTE definitions stay visible.
+fn inner_scope(scope: &[ScopeName]) -> Vec<ScopeName> {
+    scope
+        .iter()
+        .filter(|entry| !entry.shadows)
+        .cloned()
+        .collect()
+}
+
+/// The FROM name of a table reference: alias, else table name.
+fn relation_name(table: &TableRef) -> Option<String> {
+    table
+        .alias
+        .clone()
+        .or_else(|| table.table_name().map(str::to_owned))
+}
+
+/// Columns a FROM relation exposes, when they can be determined.
+fn relation_columns(
+    pager: &mut Pager,
+    table: &TableRef,
+    scope: &[ScopeName],
+) -> Result<Option<Vec<String>>> {
+    if !table.column_aliases.is_empty() {
+        return Ok(Some(table.column_aliases.clone()));
+    }
+    match &table.source {
+        TableSource::Table(name) => {
+            if let Some(cte) = scope
+                .iter()
+                .rev()
+                .find(|entry| !entry.shadows && entry.name.eq_ignore_ascii_case(name))
+            {
+                return Ok(cte.columns.clone());
+            }
+            if let Some(def) = pager.table_def(name)? {
+                return Ok(Some(def.columns.iter().map(|c| c.name.clone()).collect()));
+            }
+            let entries = schema::load(pager)?;
+            if entries
+                .iter()
+                .any(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(name))
+            {
+                return Ok(Some(executor::view_column_meta(pager, name)?.0));
+            }
+            Ok(None)
+        }
+        TableSource::Subquery(query) => Ok(Some(query_output_names(pager, query, scope)?)),
+        TableSource::RecursiveCte(cte) => {
+            if cte.columns.is_empty() {
+                Ok(Some(query_output_names(pager, &cte.initial, scope)?))
+            } else {
+                Ok(Some(cte.columns.clone()))
+            }
+        }
+        TableSource::CteRef(name) => Ok(scope
+            .iter()
+            .rev()
+            .find(|entry| !entry.shadows && entry.name.eq_ignore_ascii_case(name))
+            .and_then(|entry| entry.columns.clone())),
+    }
+}
+
+/// A select's scope: inherited names, its CTEs, then its FROM relations.
+fn select_local_scope(
+    pager: &mut Pager,
+    select: &Select,
+    scope: &[ScopeName],
+) -> Result<Vec<ScopeName>> {
+    let mut local = scope.to_vec();
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            let columns = if cte.columns.is_empty() {
+                query_output_names(pager, &cte.body, &local)?
+            } else {
+                cte.columns.clone()
+            };
+            local.push(ScopeName::cte(cte.name.clone(), columns));
+        }
+    }
+    for table in &select.from {
+        let columns = relation_columns(pager, table, &local)?;
+        if let Some(name) = relation_name(table) {
+            local.push(ScopeName::relation(name, columns));
+        }
+    }
+    Ok(local)
+}
+
+/// Output column names of a query, used when a relation is a subquery or CTE.
+fn query_output_names(
+    pager: &mut Pager,
+    query: &Query,
+    scope: &[ScopeName],
+) -> Result<Vec<String>> {
+    match query {
+        Query::Select(select) => {
+            let local = select_local_scope(pager, select, &inner_scope(scope))?;
+            let mut out = Vec::new();
+            for item in &select.items {
+                match item {
+                    SelectItem::Wildcard => {
+                        for table in &select.from {
+                            let Some(name) = relation_name(table) else {
+                                continue;
+                            };
+                            if let Some(entry) = local.iter().rev().find(|entry| {
+                                entry.shadows && entry.name.eq_ignore_ascii_case(&name)
+                            }) {
+                                out.extend(entry.columns.clone().unwrap_or_default());
+                            }
+                        }
+                    }
+                    SelectItem::Expr { expr, alias } => {
+                        out.push(alias.clone().unwrap_or_else(|| executor::output_name(expr)));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Query::Compound(compound) => match compound.parts.first() {
+            Some(first) => query_output_names(pager, &Query::Select(first.clone()), scope),
+            None => Ok(Vec::new()),
+        },
+    }
+}
+
+/// Columns of a named table or view, when it exists.
+fn table_columns_by_name(pager: &mut Pager, name: &str) -> Result<Option<Vec<String>>> {
+    if let Some(def) = pager.table_def(name)? {
+        return Ok(Some(def.columns.iter().map(|c| c.name.clone()).collect()));
+    }
+    let entries = schema::load(pager)?;
+    if entries
+        .iter()
+        .any(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(name))
+    {
+        return Ok(Some(executor::view_column_meta(pager, name)?.0));
+    }
+    Ok(None)
 }
 
 /// The row change that is firing triggers.
@@ -153,7 +325,7 @@ pub(super) fn fire(
         }
 
         if let Some(when) = &trigger.when {
-            let when = substitute_expr(when, old, new, &[])?;
+            let when = substitute_expr(pager, when, old, new, &[])?;
             let context = RowContext::new(&[]);
             // Resolving a subquery can itself raise, so both steps share
             // the IGNORE handling.
@@ -195,10 +367,26 @@ fn run_body(
     new: Option<&RowImage>,
 ) -> Result<()> {
     for statement in body {
-        let statement = substitute_statement(statement, old, new, &[])?;
+        // The parser already refuses RETURNING in a trigger body; keep the
+        // executor honest too for programs built some other way.
+        if has_returning(statement) {
+            return Err(Error::Message(
+                "cannot use RETURNING in a trigger".to_owned(),
+            ));
+        }
+        let statement = substitute_statement(pager, statement, old, new, &[])?;
         executor::execute_statement(pager, &statement)?;
     }
     Ok(())
+}
+
+fn has_returning(statement: &Statement) -> bool {
+    match statement {
+        Statement::Insert(insert) => !insert.returning.is_empty(),
+        Statement::Update(update) => !update.returning.is_empty(),
+        Statement::Delete(delete) => !delete.returning.is_empty(),
+        _ => false,
+    }
 }
 
 fn value_to_literal(value: Value) -> Literal {
@@ -246,12 +434,16 @@ fn resolve_pseudo(
     name: &str,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-    scope: &[String],
+    scope: &[ScopeName],
 ) -> Result<Expr> {
-    if scope
-        .iter()
-        .any(|relation| relation.eq_ignore_ascii_case(qualifier))
-    {
+    // A FROM relation of the same name shadows the pseudo-table, but only
+    // when it actually has the column; otherwise resolution falls through to
+    // NEW/OLD, exactly like SQLite's column search.
+    if scope.iter().any(|relation| {
+        relation.shadows
+            && relation.name.eq_ignore_ascii_case(qualifier)
+            && relation.has_column(name)
+    }) {
         return Ok(Expr::Column {
             table: Some(qualifier.to_owned()),
             name: name.to_owned(),
@@ -290,10 +482,11 @@ fn resolve_pseudo(
 
 #[allow(clippy::too_many_lines)]
 fn substitute_expr(
+    pager: &mut Pager,
     expr: &Expr,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-    scope: &[String],
+    scope: &[ScopeName],
 ) -> Result<Expr> {
     Ok(match expr {
         Expr::Column {
@@ -319,12 +512,12 @@ fn substitute_expr(
         },
         Expr::Unary { op, expr } => Expr::Unary {
             op: *op,
-            expr: Box::new(substitute_expr(expr, old, new, scope)?),
+            expr: Box::new(substitute_expr(pager, expr, old, new, scope)?),
         },
         Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(substitute_expr(left, old, new, scope)?),
+            left: Box::new(substitute_expr(pager, left, old, new, scope)?),
             op: *op,
-            right: Box::new(substitute_expr(right, old, new, scope)?),
+            right: Box::new(substitute_expr(pager, right, old, new, scope)?),
         },
         Expr::Between {
             expr,
@@ -332,16 +525,16 @@ fn substitute_expr(
             high,
             not,
         } => Expr::Between {
-            expr: Box::new(substitute_expr(expr, old, new, scope)?),
-            low: Box::new(substitute_expr(low, old, new, scope)?),
-            high: Box::new(substitute_expr(high, old, new, scope)?),
+            expr: Box::new(substitute_expr(pager, expr, old, new, scope)?),
+            low: Box::new(substitute_expr(pager, low, old, new, scope)?),
+            high: Box::new(substitute_expr(pager, high, old, new, scope)?),
             not: *not,
         },
         Expr::InList { expr, list, not } => Expr::InList {
-            expr: Box::new(substitute_expr(expr, old, new, scope)?),
+            expr: Box::new(substitute_expr(pager, expr, old, new, scope)?),
             list: list
                 .iter()
-                .map(|item| substitute_expr(item, old, new, scope))
+                .map(|item| substitute_expr(pager, item, old, new, scope))
                 .collect::<Result<_>>()?,
             not: *not,
         },
@@ -353,7 +546,7 @@ fn substitute_expr(
             name: name.clone(),
             args: args
                 .iter()
-                .map(|arg| substitute_expr(arg, old, new, scope))
+                .map(|arg| substitute_expr(pager, arg, old, new, scope))
                 .collect::<Result<_>>()?,
             distinct: *distinct,
         },
@@ -362,18 +555,18 @@ fn substitute_expr(
             pattern,
             escape,
         } => Expr::Like {
-            expr: Box::new(substitute_expr(expr, old, new, scope)?),
-            pattern: Box::new(substitute_expr(pattern, old, new, scope)?),
+            expr: Box::new(substitute_expr(pager, expr, old, new, scope)?),
+            pattern: Box::new(substitute_expr(pager, pattern, old, new, scope)?),
             escape: escape
                 .as_ref()
-                .map(|escape| substitute_expr(escape, old, new, scope).map(Box::new))
+                .map(|escape| substitute_expr(pager, escape, old, new, scope).map(Box::new))
                 .transpose()?,
         },
         Expr::Subquery(query) => {
-            Expr::Subquery(Box::new(substitute_query(query, old, new, scope)?))
+            Expr::Subquery(Box::new(substitute_query(pager, query, old, new, scope)?))
         }
         Expr::Exists { subquery, not } => Expr::Exists {
-            subquery: Box::new(substitute_query(subquery, old, new, scope)?),
+            subquery: Box::new(substitute_query(pager, subquery, old, new, scope)?),
             not: *not,
         },
         Expr::InSubquery {
@@ -381,25 +574,25 @@ fn substitute_expr(
             subquery,
             not,
         } => Expr::InSubquery {
-            expr: Box::new(substitute_expr(expr, old, new, scope)?),
-            subquery: Box::new(substitute_query(subquery, old, new, scope)?),
+            expr: Box::new(substitute_expr(pager, expr, old, new, scope)?),
+            subquery: Box::new(substitute_query(pager, subquery, old, new, scope)?),
             not: *not,
         },
         Expr::Row(items) => Expr::Row(
             items
                 .iter()
-                .map(|item| substitute_expr(item, old, new, scope))
+                .map(|item| substitute_expr(pager, item, old, new, scope))
                 .collect::<Result<_>>()?,
         ),
         Expr::Parenthesized(expr) => {
-            Expr::Parenthesized(Box::new(substitute_expr(expr, old, new, scope)?))
+            Expr::Parenthesized(Box::new(substitute_expr(pager, expr, old, new, scope)?))
         }
         Expr::Collate { expr, collation } => Expr::Collate {
-            expr: Box::new(substitute_expr(expr, old, new, scope)?),
+            expr: Box::new(substitute_expr(pager, expr, old, new, scope)?),
             collation: collation.clone(),
         },
         Expr::Cast { expr, type_name } => Expr::Cast {
-            expr: Box::new(substitute_expr(expr, old, new, scope)?),
+            expr: Box::new(substitute_expr(pager, expr, old, new, scope)?),
             type_name: type_name.clone(),
         },
         Expr::Case {
@@ -409,27 +602,27 @@ fn substitute_expr(
         } => Expr::Case {
             base: base
                 .as_ref()
-                .map(|base| substitute_expr(base, old, new, scope).map(Box::new))
+                .map(|base| substitute_expr(pager, base, old, new, scope).map(Box::new))
                 .transpose()?,
             whens: whens
                 .iter()
                 .map(|(when, then)| {
                     Ok((
-                        substitute_expr(when, old, new, scope)?,
-                        substitute_expr(then, old, new, scope)?,
+                        substitute_expr(pager, when, old, new, scope)?,
+                        substitute_expr(pager, then, old, new, scope)?,
                     ))
                 })
                 .collect::<Result<_>>()?,
             else_expr: else_expr
                 .as_ref()
-                .map(|expr| substitute_expr(expr, old, new, scope).map(Box::new))
+                .map(|expr| substitute_expr(pager, expr, old, new, scope).map(Box::new))
                 .transpose()?,
         },
         Expr::Raise { action, message } => Expr::Raise {
             action: *action,
             message: message
                 .as_ref()
-                .map(|message| substitute_expr(message, old, new, scope).map(Box::new))
+                .map(|message| substitute_expr(pager, message, old, new, scope).map(Box::new))
                 .transpose()?,
         },
         Expr::Window {
@@ -437,12 +630,12 @@ fn substitute_expr(
             filter,
             window,
         } => Expr::Window {
-            function: Box::new(substitute_expr(function, old, new, scope)?),
+            function: Box::new(substitute_expr(pager, function, old, new, scope)?),
             filter: filter
                 .as_ref()
-                .map(|filter| substitute_expr(filter, old, new, scope).map(Box::new))
+                .map(|filter| substitute_expr(pager, filter, old, new, scope).map(Box::new))
                 .transpose()?,
-            window: substitute_window(window, old, new, scope)?,
+            window: substitute_window(pager, window, old, new, scope)?,
         },
     })
 }
@@ -453,137 +646,145 @@ fn substitute_expr(
 /// Frame offsets are left as written because SQLite rejects OLD/NEW there
 /// with "frame starting offset must be a non-negative integer".
 fn substitute_window(
+    pager: &mut Pager,
     window: &WindowSpec,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-    scope: &[String],
+    scope: &[ScopeName],
 ) -> Result<WindowSpec> {
     let mut window = window.clone();
     for expr in &mut window.partition_by {
-        *expr = substitute_expr(expr, old, new, scope)?;
+        *expr = substitute_expr(pager, expr, old, new, scope)?;
     }
     for term in &mut window.order_by {
-        term.expr = substitute_expr(&term.expr, old, new, scope)?;
+        term.expr = substitute_expr(pager, &term.expr, old, new, scope)?;
     }
     Ok(window)
 }
 
 #[allow(clippy::too_many_lines)]
 fn substitute_select(
+    pager: &mut Pager,
     select: &Select,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-    scope: &[String],
+    scope: &[ScopeName],
 ) -> Result<Select> {
     let mut select = select.clone();
-    // A CTE name only shadows NEW/OLD when it is used in FROM, where the
-    // FROM loop below picks it up. Inside its own body it is not visible.
+    // CTE bodies are separate query scopes: enclosing FROM names do not
+    // shadow OLD/NEW there, though inherited CTE definitions remain visible.
     if let Some(with) = &mut select.with {
+        let body_scope = inner_scope(scope);
         for cte in &mut with.ctes {
-            *cte.body = substitute_query(&cte.body, old, new, scope)?;
+            *cte.body = substitute_query(pager, &cte.body, old, new, &body_scope)?;
         }
     }
-    let mut local = scope.to_vec();
-    for table in &select.from {
-        if let Some(alias) = &table.alias {
-            local.push(alias.clone());
-        } else if let Some(name) = table.table_name() {
-            local.push(name.to_owned());
-        }
-    }
+    let local = select_local_scope(pager, &select, &inner_scope(scope))?;
     for item in &mut select.items {
         if let SelectItem::Expr { expr, .. } = item {
-            *expr = substitute_expr(expr, old, new, &local)?;
+            *expr = substitute_expr(pager, expr, old, new, &local)?;
         }
     }
     for table in &mut select.from {
         if let Some(on) = &mut table.on {
-            *on = substitute_expr(on, old, new, &local)?;
+            *on = substitute_expr(pager, on, old, new, &local)?;
         }
         if let TableSource::Subquery(subquery) = &mut table.source {
-            // A FROM subquery cannot see its siblings (no LATERAL), only the
-            // enclosing scopes.
-            **subquery = substitute_query(subquery, old, new, scope)?;
+            // A FROM subquery cannot see its siblings (no LATERAL), and
+            // OLD/NEW shadowing starts over inside it.
+            **subquery = substitute_query(pager, subquery, old, new, &inner_scope(&local))?;
         }
     }
     if let Some(filter) = &mut select.filter {
-        *filter = substitute_expr(filter, old, new, &local)?;
+        *filter = substitute_expr(pager, filter, old, new, &local)?;
     }
     for group in &mut select.group_by {
-        *group = substitute_expr(group, old, new, &local)?;
+        *group = substitute_expr(pager, group, old, new, &local)?;
     }
     if let Some(having) = &mut select.having {
-        *having = substitute_expr(having, old, new, &local)?;
+        *having = substitute_expr(pager, having, old, new, &local)?;
     }
     for def in &mut select.window_defs {
-        def.spec = substitute_window(&def.spec, old, new, &local)?;
+        def.spec = substitute_window(pager, &def.spec, old, new, &local)?;
     }
     for term in &mut select.order_by {
-        term.expr = substitute_expr(&term.expr, old, new, &local)?;
+        term.expr = substitute_expr(pager, &term.expr, old, new, &local)?;
     }
     if let Some(limit) = &mut select.limit {
-        *limit = substitute_expr(limit, old, new, &local)?;
+        *limit = substitute_expr(pager, limit, old, new, &local)?;
     }
     if let Some(offset) = &mut select.offset {
-        *offset = substitute_expr(offset, old, new, &local)?;
+        *offset = substitute_expr(pager, offset, old, new, &local)?;
     }
     Ok(select)
 }
 
 fn substitute_query(
+    pager: &mut Pager,
     query: &Query,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-    scope: &[String],
+    scope: &[ScopeName],
 ) -> Result<Query> {
     Ok(match query {
-        Query::Select(select) => Query::Select(substitute_select(select, old, new, scope)?),
+        Query::Select(select) => Query::Select(substitute_select(pager, select, old, new, scope)?),
         Query::Compound(compound) => {
-            Query::Compound(substitute_compound(compound, old, new, scope)?)
+            Query::Compound(substitute_compound(pager, compound, old, new, scope)?)
         }
     })
 }
 
 fn substitute_compound(
+    pager: &mut Pager,
     compound: &Compound,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-    scope: &[String],
+    scope: &[ScopeName],
 ) -> Result<Compound> {
     let mut compound = compound.clone();
-    // See substitute_select: CTE names only matter through FROM.
+    // See substitute_select: CTE bodies start a new query scope.
+    let mut part_scope = inner_scope(scope);
     if let Some(with) = &mut compound.with {
         for cte in &mut with.ctes {
-            *cte.body = substitute_query(&cte.body, old, new, scope)?;
+            *cte.body = substitute_query(pager, &cte.body, old, new, &part_scope)?;
+            let columns = if cte.columns.is_empty() {
+                query_output_names(pager, &cte.body, &part_scope)?
+            } else {
+                cte.columns.clone()
+            };
+            part_scope.push(ScopeName::cte(cte.name.clone(), columns));
         }
     }
     compound.parts = compound
         .parts
         .iter()
-        .map(|part| substitute_select(part, old, new, scope))
+        .map(|part| substitute_select(pager, part, old, new, &part_scope))
         .collect::<Result<_>>()?;
     for term in &mut compound.order_by {
-        term.expr = substitute_expr(&term.expr, old, new, scope)?;
+        term.expr = substitute_expr(pager, &term.expr, old, new, &part_scope)?;
     }
     if let Some(limit) = &mut compound.limit {
-        *limit = substitute_expr(limit, old, new, scope)?;
+        *limit = substitute_expr(pager, limit, old, new, &part_scope)?;
     }
     if let Some(offset) = &mut compound.offset {
-        *offset = substitute_expr(offset, old, new, scope)?;
+        *offset = substitute_expr(pager, offset, old, new, &part_scope)?;
     }
     Ok(compound)
 }
 
 fn substitute_statement(
+    pager: &mut Pager,
     statement: &Statement,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-    scope: &[String],
+    scope: &[ScopeName],
 ) -> Result<Statement> {
     Ok(match statement {
-        Statement::Select(select) => Statement::Select(substitute_select(select, old, new, scope)?),
+        Statement::Select(select) => {
+            Statement::Select(substitute_select(pager, select, old, new, scope)?)
+        }
         Statement::Compound(compound) => {
-            Statement::Compound(substitute_compound(compound, old, new, scope)?)
+            Statement::Compound(substitute_compound(pager, compound, old, new, scope)?)
         }
         Statement::Insert(insert) => {
             let mut insert = insert.clone();
@@ -591,24 +792,27 @@ fn substitute_statement(
                 crate::sql::ast::InsertSource::Values(rows) => {
                     for row in rows {
                         for expr in row {
-                            *expr = substitute_expr(expr, old, new, scope)?;
+                            *expr = substitute_expr(pager, expr, old, new, scope)?;
                         }
                     }
                 }
                 crate::sql::ast::InsertSource::Select(query) => {
-                    **query = substitute_query(query, old, new, scope)?;
+                    **query = substitute_query(pager, query, old, new, scope)?;
                 }
                 crate::sql::ast::InsertSource::DefaultValues => {}
             }
             let mut local = scope.to_vec();
-            local.push(insert.table.clone());
+            local.push(ScopeName::relation(
+                insert.table.clone(),
+                table_columns_by_name(pager, &insert.table)?,
+            ));
             for upsert in &mut insert.upserts {
                 if let Some(filter) = upsert
                     .target
                     .as_mut()
                     .and_then(|target| target.filter.as_mut())
                 {
-                    *filter = substitute_expr(filter, old, new, &local)?;
+                    *filter = substitute_expr(pager, filter, old, new, &local)?;
                 }
                 if let UpsertAction::DoUpdate {
                     assignments,
@@ -616,10 +820,10 @@ fn substitute_statement(
                 } = &mut upsert.action
                 {
                     for (_, expr) in assignments {
-                        *expr = substitute_expr(expr, old, new, &local)?;
+                        *expr = substitute_expr(pager, expr, old, new, &local)?;
                     }
                     if let Some(filter) = filter {
-                        *filter = substitute_expr(filter, old, new, &local)?;
+                        *filter = substitute_expr(pager, filter, old, new, &local)?;
                     }
                 }
             }
@@ -628,21 +832,27 @@ fn substitute_statement(
         Statement::Update(update) => {
             let mut update = update.clone();
             let mut local = scope.to_vec();
-            local.push(update.table.clone());
+            local.push(ScopeName::relation(
+                update.table.clone(),
+                table_columns_by_name(pager, &update.table)?,
+            ));
             for (_, expr) in &mut update.assignments {
-                *expr = substitute_expr(expr, old, new, &local)?;
+                *expr = substitute_expr(pager, expr, old, new, &local)?;
             }
             if let Some(filter) = &mut update.filter {
-                *filter = substitute_expr(filter, old, new, &local)?;
+                *filter = substitute_expr(pager, filter, old, new, &local)?;
             }
             Statement::Update(update)
         }
         Statement::Delete(delete) => {
             let mut delete = delete.clone();
             let mut local = scope.to_vec();
-            local.push(delete.table.clone());
+            local.push(ScopeName::relation(
+                delete.table.clone(),
+                table_columns_by_name(pager, &delete.table)?,
+            ));
             if let Some(filter) = &mut delete.filter {
-                *filter = substitute_expr(filter, old, new, &local)?;
+                *filter = substitute_expr(pager, filter, old, new, &local)?;
             }
             Statement::Delete(delete)
         }

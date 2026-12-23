@@ -6,8 +6,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
     ensure_writable_target(pager, delete.schema.as_deref(), &delete.table)?;
     let _changes = eval::DmlGuard::enter();
     if is_view(pager, &delete.table)? {
-        execute_delete_view(pager, delete)?;
-        return Ok(empty_result());
+        return execute_delete_view(pager, delete);
     }
     let (root, def, _) = load_table_for_write(pager, &delete.table)?;
     if def.without_rowid {
@@ -209,19 +208,23 @@ pub(in crate::exec) fn execute_delete_without_rowid(
     finish(pager)
 }
 
-pub(in crate::exec) fn execute_delete_view(pager: &mut Pager, delete: &Delete) -> Result<()> {
+pub(in crate::exec) fn execute_delete_view(
+    pager: &mut Pager,
+    delete: &Delete,
+) -> Result<QueryResult> {
     let event = TriggerEvent::Delete;
     if !trigger::has(pager, &delete.table, TriggerTiming::InsteadOf, &event)? {
         return Err(cannot_modify_view(&delete.table));
     }
-    let columns = view_columns(pager, &delete.table)?;
+    let (columns, collations, affinities) = view_column_meta(pager, &delete.table)?;
     let rows = execute_select(
         pager,
         &view_select(&delete.table, delete.filter.as_ref(), false),
     )?
     .rows;
+    let mut returned = Vec::new();
     for row in rows {
-        let old_image = RowImage::new(columns.clone(), row, None);
+        let old_image = RowImage::collated(columns.clone(), row.clone(), None, collations.clone());
         trigger::fire(
             pager,
             &delete.table,
@@ -230,6 +233,22 @@ pub(in crate::exec) fn execute_delete_view(pager: &mut Pager, delete: &Delete) -
             Some(&old_image),
             None,
         )?;
+        if !delete.returning.is_empty() {
+            returned.push(eval_returning(
+                pager,
+                &delete.returning,
+                &delete.table,
+                &columns,
+                &row,
+                None,
+                &collations,
+                &affinities,
+            )?);
+        }
     }
-    finish(pager)
+    finish(pager)?;
+    Ok(QueryResult {
+        columns: returning_columns(&delete.returning, &columns),
+        rows: returned,
+    })
 }

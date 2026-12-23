@@ -38,6 +38,48 @@ pub(in crate::exec) fn column_affinities(def: &TableDef) -> Vec<Affinity> {
         .collect()
 }
 
+/// A view's column names with the collation and affinity of each output
+/// expression, as OLD/NEW images and `RETURNING` need them.
+///
+/// The view's own query is run (with no rows) rather than `SELECT * FROM
+/// view`: a derived table currently reports every column as BINARY, which
+/// would lose the collations the trigger images must carry.
+pub(in crate::exec) fn view_column_meta(
+    pager: &mut Pager,
+    view: &str,
+) -> Result<(Vec<String>, Vec<Collation>, Vec<Affinity>)> {
+    let entries = schema::load(pager)?;
+    let entry = entries
+        .iter()
+        .find(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(view))
+        .ok_or_else(|| Error::TableNotFound(view.to_owned()))?;
+    let sql = entry
+        .sql
+        .as_deref()
+        .ok_or(Error::InvalidDatabase("view without SQL"))?;
+    let definition = parser::parse_view_def(sql)?;
+    let mut select = *definition.select;
+    select.limit = Some(Expr::Literal(Literal::Integer(0)));
+    let output = execute_select_scalar(pager, &select, None)?;
+    let mut columns = output.result.columns.clone();
+    if !definition.columns.is_empty() {
+        columns.clone_from(&definition.columns);
+    }
+    Ok((
+        columns,
+        output
+            .columns
+            .iter()
+            .map(|meta| meta.collation.unwrap_or_default())
+            .collect(),
+        output
+            .columns
+            .iter()
+            .map(|meta| meta.affinity.unwrap_or_default())
+            .collect(),
+    ))
+}
+
 /// Record field position -> declared column index.
 pub(in crate::exec) fn stored_layout(def: &TableDef) -> Vec<usize> {
     if def.without_rowid {
