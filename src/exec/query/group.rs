@@ -111,6 +111,13 @@ pub(in crate::exec) fn collect_aggregates(
             Ok(())
         }
         Expr::Filter { function, filter } => {
+            // An aggregate inside the FILTER of another aggregate is misuse,
+            // not a second aggregate to collect.
+            if let Some(name) = find_aggregate(filter) {
+                return Err(Error::Message(format!(
+                    "misuse of aggregate function {name}()"
+                )));
+            }
             collect_aggregates(function, specs)?;
             collect_aggregates(filter, specs)
         }
@@ -656,6 +663,11 @@ pub(in crate::exec) fn substitute_aggregates(
             )?))
         }
         Expr::Filter { function, filter } => {
+            if let Some(aggregate) = find_aggregate(filter) {
+                return Err(Error::Message(format!(
+                    "misuse of aggregate function {aggregate}()"
+                )));
+            }
             let Expr::Function {
                 name,
                 args,

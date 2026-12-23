@@ -377,63 +377,8 @@ pub(super) fn unhex(name: &str, args: &[Value]) -> Result<Value> {
 /// `glob(X, Y)`: case-sensitive shell wildcard match.
 pub(super) fn glob(name: &str, args: &[Value]) -> Result<Value> {
     match args {
-        [pattern, text] => {
-            if pattern.is_null() || text.is_null() {
-                return Ok(Value::Null);
-            }
-            let pattern: Vec<char> = pattern.to_cli_string().chars().collect();
-            let text: Vec<char> = text.to_cli_string().chars().collect();
-            Ok(Value::Integer(i64::from(glob_match(&pattern, &text))))
-        }
+        [pattern, text] => Ok(super::super::glob(text, pattern)),
         _ => Err(Error::Function(name.to_owned())),
-    }
-}
-
-fn glob_match(pattern: &[char], text: &[char]) -> bool {
-    match pattern.split_first() {
-        None => text.is_empty(),
-        Some(('*', rest)) => {
-            let mut rest = rest;
-            while rest.first() == Some(&'*') {
-                rest = &rest[1..];
-            }
-            if rest.is_empty() {
-                return true;
-            }
-            (0..=text.len()).any(|skip| glob_match(rest, &text[skip..]))
-        }
-        Some(('?', rest)) => !text.is_empty() && glob_match(rest, &text[1..]),
-        Some(('[', rest)) => {
-            let Some(close) = rest.iter().position(|character| *character == ']') else {
-                // No closing bracket: `[` matches itself.
-                return text.first() == Some(&'[') && glob_match(rest, &text[1..]);
-            };
-            let Some((&first, _)) = text.split_first() else {
-                return false;
-            };
-            let mut class = &rest[..close];
-            let negated = class.first() == Some(&'^');
-            if negated {
-                class = &class[1..];
-            }
-            let mut matched = false;
-            let mut index = 0;
-            while index < class.len() {
-                if index + 2 < class.len() && class[index + 1] == '-' {
-                    if (class[index]..=class[index + 2]).contains(&first) {
-                        matched = true;
-                    }
-                    index += 3;
-                } else {
-                    if class[index] == first {
-                        matched = true;
-                    }
-                    index += 1;
-                }
-            }
-            matched != negated && glob_match(&rest[close + 1..], &text[1..])
-        }
-        Some((expected, rest)) => text.first() == Some(expected) && glob_match(rest, &text[1..]),
     }
 }
 

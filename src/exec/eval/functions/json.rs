@@ -5,8 +5,8 @@
 //!
 //! Subtypes are not modelled by [`Value`], so a JSON value produced by another
 //! JSON function is treated as ordinary text when passed back in. The
-//! `jsonb_*` variants live in [`super::jsonb`]; the `->`/`->>` operators need
-//! parser support and are not implemented yet.
+//! `jsonb_*` variants live in [`super::jsonb`]; the `->`/`->>` operators are
+//! evaluated by [`arrow`].
 
 use std::fmt::Write as _;
 
@@ -470,6 +470,168 @@ fn select<'a>(value: &'a Json, steps: &[Step]) -> Option<&'a Json> {
     Some(current)
 }
 
+/// Maximum path nesting SQLite's JSON lookup allows.
+const JSON_MAX_DEPTH: usize = 1000;
+
+/// Outcome of walking a JSON path, mirroring `jsonLookupStep`.
+enum Lookup<'a> {
+    Found(&'a Json),
+    NotFound,
+    PathError,
+    TooDeep,
+}
+
+/// Walks `path` through `root` one step at a time.
+///
+/// Like SQLite, a step is only validated once the walk reaches it, so
+/// `'{}' -> '$[x]'` is simply "not found" (the root is not an array) while
+/// `'[1]' -> '$[x]'` is a path error.
+fn lookup<'a>(root: &'a Json, path: &str) -> Lookup<'a> {
+    let chars: Vec<char> = path.chars().collect();
+    let mut current = root;
+    let mut index = 0;
+    let mut depth = 0;
+    loop {
+        if index >= chars.len() {
+            return Lookup::Found(current);
+        }
+        match chars[index] {
+            '.' => {
+                index += 1;
+                let (key, next) = if chars.get(index) == Some(&'"') {
+                    let mut parser = JsonParser {
+                        chars: chars[index..].to_vec(),
+                        index: 0,
+                    };
+                    let Ok(key) = parser.string() else {
+                        return Lookup::PathError;
+                    };
+                    (key, index + parser.index)
+                } else {
+                    let start = index;
+                    while index < chars.len() && !matches!(chars[index], '.' | '[') {
+                        index += 1;
+                    }
+                    if start == index {
+                        return Lookup::PathError;
+                    }
+                    (chars[start..index].iter().collect(), index)
+                };
+                let Json::Object(members) = current else {
+                    return Lookup::NotFound;
+                };
+                let Some((_, value)) = members.iter().find(|(name, _)| name == &key) else {
+                    return Lookup::NotFound;
+                };
+                current = value;
+                index = next;
+            }
+            '[' => {
+                let Json::Array(items) = current else {
+                    return Lookup::NotFound;
+                };
+                let mut cursor = index + 1;
+                let mut wanted: u64 = 0;
+                while chars.get(cursor).is_some_and(char::is_ascii_digit) {
+                    wanted = wanted
+                        .saturating_mul(10)
+                        .saturating_add(u64::from(chars[cursor] as u8 - b'0'));
+                    cursor += 1;
+                }
+                if cursor < index + 2 || chars.get(cursor) != Some(&']') {
+                    if chars.get(index + 1) != Some(&'#') {
+                        return Lookup::PathError;
+                    }
+                    wanted = items.len() as u64;
+                    cursor = index + 2;
+                    if chars.get(cursor) == Some(&'-')
+                        && chars.get(cursor + 1).is_some_and(char::is_ascii_digit)
+                    {
+                        let mut distance: u64 = 0;
+                        cursor += 1;
+                        while chars.get(cursor).is_some_and(char::is_ascii_digit) {
+                            distance = distance
+                                .saturating_mul(10)
+                                .saturating_add(u64::from(chars[cursor] as u8 - b'0'));
+                            cursor += 1;
+                        }
+                        if distance > wanted {
+                            return Lookup::NotFound;
+                        }
+                        wanted -= distance;
+                    }
+                    if chars.get(cursor) != Some(&']') {
+                        return Lookup::PathError;
+                    }
+                }
+                let Ok(wanted) = usize::try_from(wanted) else {
+                    return Lookup::NotFound;
+                };
+                let Some(value) = items.get(wanted) else {
+                    return Lookup::NotFound;
+                };
+                current = value;
+                index = cursor + 1;
+            }
+            _ => return Lookup::PathError,
+        }
+        depth += 1;
+        if depth >= JSON_MAX_DEPTH {
+            return Lookup::TooDeep;
+        }
+    }
+}
+
+/// The `->` and `->>` operators.
+///
+/// `as_text` selects `->>` (SQL values); otherwise `->` always produces JSON
+/// text. A path that does not start with `$` is abbreviated the way SQLite
+/// does it: an integer is an array index, an alphanumeric label is an object
+/// key, `[...]` is used as-is and anything else becomes a quoted key.
+pub(crate) fn arrow(value: &Value, path: &Value, as_text: bool) -> Result<Value> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let document = parse_argument(value)?;
+    if path.is_null() {
+        return Ok(Value::Null);
+    }
+    let path_text = super::super::c_text(&path.to_cli_string()).to_owned();
+    let mut walk = path_text.clone();
+    if !path_text.starts_with('$') {
+        if matches!(path, Value::Integer(_)) {
+            walk = String::from("[");
+            if path_text.starts_with('-') {
+                walk.push('#');
+            }
+            walk.push_str(&path_text);
+            walk.push(']');
+        } else if path_text
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
+            walk = format!(".{path_text}");
+        } else if path_text.len() >= 3 && path_text.starts_with('[') && path_text.ends_with(']') {
+            walk.clone_from(&path_text);
+        } else {
+            walk = format!(".\"{path_text}\"");
+        }
+    }
+    let walk = walk.strip_prefix('$').unwrap_or(&walk);
+    Ok(match lookup(&document, walk) {
+        Lookup::Found(found) => {
+            if as_text {
+                json_to_sql(found)
+            } else {
+                Value::Text(render(found))
+            }
+        }
+        Lookup::NotFound => Value::Null,
+        Lookup::PathError => return Err(bad_path(&path_text)),
+        Lookup::TooDeep => return Err(Error::Message("JSON path too deep".to_owned())),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Value conversion
 // ---------------------------------------------------------------------------
@@ -639,17 +801,32 @@ pub(super) fn json_extract(name: &str, args: &[Value]) -> Result<Value> {
     if paths.is_empty() {
         return Ok(Value::Null);
     }
-    let mut steps = Vec::with_capacity(paths.len());
+    let mut selected = Vec::with_capacity(paths.len());
     for path in paths {
-        steps.push(parse_path(&path.to_cli_string())?);
+        if path.is_null() {
+            return Ok(Value::Null);
+        }
+        let text = super::super::c_text(&path.to_cli_string()).to_owned();
+        let Some(walk) = text.strip_prefix('$') else {
+            return Err(bad_path(&text));
+        };
+        match lookup(&document, walk) {
+            Lookup::Found(found) => {
+                if paths.len() == 1 {
+                    return Ok(json_to_sql(found));
+                }
+                selected.push(found.clone());
+            }
+            Lookup::NotFound => {
+                if paths.len() == 1 {
+                    return Ok(Value::Null);
+                }
+                selected.push(Json::Null);
+            }
+            Lookup::PathError => return Err(bad_path(&text)),
+            Lookup::TooDeep => return Err(Error::Message("JSON path too deep".to_owned())),
+        }
     }
-    if let [only] = steps.as_slice() {
-        return Ok(select(&document, only).map_or(Value::Null, json_to_sql));
-    }
-    let selected: Vec<Json> = steps
-        .iter()
-        .map(|steps| select(&document, steps).cloned().unwrap_or(Json::Null))
-        .collect();
     Ok(Value::Text(render(&Json::Array(selected))))
 }
 

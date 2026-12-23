@@ -1,0 +1,5 @@
+# Deeply nested SQL recurses through several AST passes. SQLite caps
+# expression depth at 1000, so give test threads enough stack to reach that
+# cap instead of overflowing first. An explicit RUST_MIN_STACK still wins.
+[env]
+RUST_MIN_STACK = "67108864"
