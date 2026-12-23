@@ -1,0 +1,928 @@
+//! JSON scalar functions (`json_*`).
+//!
+//! Values are parsed into a small tree that keeps object member order and the
+//! original text of numbers, then rendered back as compact JSON.
+//!
+//! Subtypes are not modelled by [`Value`], so a JSON value produced by another
+//! JSON function is treated as ordinary text when passed back in; the
+//! `jsonb_*` variants and the `->`/`->>` operators are other lanes.
+
+use std::fmt::Write as _;
+
+use crate::error::{Error, Result};
+use crate::storage::record::Value;
+
+/// A parse result: the value, or the 1-based error position.
+type Parse<T> = std::result::Result<T, usize>;
+
+/// A parsed JSON value.
+#[derive(Clone, Debug)]
+enum Json {
+    Null,
+    Bool(bool),
+    /// Numbers keep their source text so `json('1e2')` stays `1e2`.
+    Number(String),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+fn malformed() -> Error {
+    Error::Message("malformed JSON".to_owned())
+}
+
+fn bad_path(path: &str) -> Error {
+    Error::Message(format!("bad JSON path: '{path}'"))
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+struct JsonParser {
+    chars: Vec<char>,
+    index: usize,
+}
+
+fn parse_json(text: &str) -> Parse<Json> {
+    let mut parser = JsonParser {
+        chars: text.chars().collect(),
+        index: 0,
+    };
+    parser.skip_whitespace();
+    let value = parser.value()?;
+    parser.skip_whitespace();
+    if parser.index != parser.chars.len() {
+        return Err(parser.index + 1);
+    }
+    Ok(value)
+}
+
+impl JsonParser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.index).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let character = self.peek()?;
+        self.index += 1;
+        Some(character)
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self
+            .peek()
+            .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+        {
+            self.index += 1;
+        }
+    }
+
+    fn value(&mut self) -> Parse<Json> {
+        match self.peek() {
+            Some('{') => self.object(),
+            Some('[') => self.array(),
+            Some('"') => self.string().map(Json::String),
+            Some('t') => self.literal("true", Json::Bool(true)),
+            Some('f') => self.literal("false", Json::Bool(false)),
+            Some('n') => self.literal("null", Json::Null),
+            Some(c) if c == '-' || c.is_ascii_digit() => self.number(),
+            _ => Err(self.index + 1),
+        }
+    }
+
+    fn literal(&mut self, word: &str, value: Json) -> Parse<Json> {
+        for expected in word.chars() {
+            if self.bump() != Some(expected) {
+                return Err(self.index);
+            }
+        }
+        Ok(value)
+    }
+
+    fn number(&mut self) -> Parse<Json> {
+        let start = self.index;
+        if self.peek() == Some('-') {
+            self.index += 1;
+        }
+        match self.peek() {
+            Some('0') => self.index += 1,
+            Some('1'..='9') => {
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.index += 1;
+                }
+            }
+            _ => return Err(start + 1),
+        }
+        if self.peek() == Some('.') {
+            self.index += 1;
+            if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                return Err(self.index + 1);
+            }
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.index += 1;
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            self.index += 1;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.index += 1;
+            }
+            if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                return Err(self.index + 1);
+            }
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.index += 1;
+            }
+        }
+        Ok(Json::Number(self.chars[start..self.index].iter().collect()))
+    }
+
+    fn string(&mut self) -> Parse<String> {
+        if self.bump() != Some('"') {
+            return Err(self.index);
+        }
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None => return Err(self.index + 1),
+                Some('"') => return Ok(out),
+                Some('\\') => match self.bump() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('b') => out.push('\u{8}'),
+                    Some('f') => out.push('\u{c}'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('u') => out.push(self.unicode_escape()?),
+                    _ => return Err(self.index + 1),
+                },
+                Some(character) if (character as u32) < 0x20 => return Err(self.index),
+                Some(character) => out.push(character),
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Parse<u32> {
+        let mut code = 0u32;
+        for _ in 0..4 {
+            let Some(digit) = self.bump().and_then(|c| c.to_digit(16)) else {
+                return Err(self.index + 1);
+            };
+            code = code * 16 + digit;
+        }
+        Ok(code)
+    }
+
+    fn unicode_escape(&mut self) -> Parse<char> {
+        let code = self.hex4()?;
+        if (0xD800..0xDC00).contains(&code) {
+            // High surrogate: combine with a following low surrogate if any.
+            if self.peek() == Some('\\') && self.chars.get(self.index + 1) == Some(&'u') {
+                let saved = self.index;
+                self.index += 2;
+                let low = self.hex4()?;
+                if (0xDC00..0xE000).contains(&low) {
+                    let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                    return Ok(char::from_u32(combined).unwrap_or('\u{FFFD}'));
+                }
+                self.index = saved;
+            }
+            return Ok('\u{FFFD}');
+        }
+        Ok(char::from_u32(code).unwrap_or('\u{FFFD}'))
+    }
+
+    fn array(&mut self) -> Parse<Json> {
+        self.index += 1; // '['
+        self.skip_whitespace();
+        let mut items = Vec::new();
+        if self.peek() == Some(']') {
+            self.index += 1;
+            return Ok(Json::Array(items));
+        }
+        loop {
+            self.skip_whitespace();
+            items.push(self.value()?);
+            self.skip_whitespace();
+            match self.bump() {
+                Some(',') => {}
+                Some(']') => return Ok(Json::Array(items)),
+                _ => return Err(self.index),
+            }
+        }
+    }
+
+    fn object(&mut self) -> Parse<Json> {
+        self.index += 1; // '{'
+        self.skip_whitespace();
+        let mut members = Vec::new();
+        if self.peek() == Some('}') {
+            self.index += 1;
+            return Ok(Json::Object(members));
+        }
+        loop {
+            self.skip_whitespace();
+            if self.peek() != Some('"') {
+                return Err(self.index + 1);
+            }
+            let key = self.string()?;
+            self.skip_whitespace();
+            if self.bump() != Some(':') {
+                return Err(self.index + 1);
+            }
+            self.skip_whitespace();
+            let value = self.value()?;
+            members.push((key, value));
+            self.skip_whitespace();
+            match self.bump() {
+                Some(',') => {}
+                Some('}') => return Ok(Json::Object(members)),
+                _ => return Err(self.index),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+fn render(value: &Json) -> String {
+    let mut out = String::new();
+    render_compact(value, &mut out);
+    out
+}
+
+fn render_compact(value: &Json, out: &mut String) {
+    match value {
+        Json::Null => out.push_str("null"),
+        Json::Bool(true) => out.push_str("true"),
+        Json::Bool(false) => out.push_str("false"),
+        Json::Number(text) => out.push_str(text),
+        Json::String(text) => quote_string(text, out),
+        Json::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                render_compact(item, out);
+            }
+            out.push(']');
+        }
+        Json::Object(members) => {
+            out.push('{');
+            for (index, (key, member)) in members.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                quote_string(key, out);
+                out.push(':');
+                render_compact(member, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn quote_string(text: &str, out: &mut String) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            control if (control as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", control as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+fn render_pretty(value: &Json, indent: &str, level: usize, out: &mut String) {
+    match value {
+        Json::Array(items) if !items.is_empty() => {
+            out.push_str("[\n");
+            for (index, item) in items.iter().enumerate() {
+                push_indent(indent, level + 1, out);
+                render_pretty(item, indent, level + 1, out);
+                if index + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(indent, level, out);
+            out.push(']');
+        }
+        Json::Object(members) if !members.is_empty() => {
+            out.push_str("{\n");
+            for (index, (key, member)) in members.iter().enumerate() {
+                push_indent(indent, level + 1, out);
+                quote_string(key, out);
+                out.push_str(": ");
+                render_pretty(member, indent, level + 1, out);
+                if index + 1 < members.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(indent, level, out);
+            out.push('}');
+        }
+        other => render_compact(other, out),
+    }
+}
+
+fn push_indent(indent: &str, level: usize, out: &mut String) {
+    for _ in 0..level {
+        out.push_str(indent);
+    }
+}
+
+/// Removes whitespace outside strings, keeping the original tokens.
+fn minify(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for character in text.chars() {
+        if in_string {
+            out.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+        } else if character == '"' {
+            in_string = true;
+            out.push(character);
+        } else if !matches!(character, ' ' | '\t' | '\n' | '\r') {
+            out.push(character);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum Step {
+    Key(String),
+    Index(usize),
+    /// `[#-N]`: N from the end.
+    FromEnd(usize),
+}
+
+fn parse_path(path: &str) -> Result<Vec<Step>> {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.first() != Some(&'$') {
+        return Err(bad_path(path));
+    }
+    let mut steps = Vec::new();
+    let mut index = 1;
+    while index < chars.len() {
+        match chars[index] {
+            '.' => {
+                index += 1;
+                if chars.get(index) == Some(&'"') {
+                    let mut parser = JsonParser {
+                        chars: chars[index..].to_vec(),
+                        index: 0,
+                    };
+                    let key = parser.string().map_err(|_| bad_path(path))?;
+                    index += parser.index;
+                    steps.push(Step::Key(key));
+                } else {
+                    let start = index;
+                    while index < chars.len() && !matches!(chars[index], '.' | '[') {
+                        index += 1;
+                    }
+                    if start == index {
+                        return Err(bad_path(path));
+                    }
+                    steps.push(Step::Key(chars[start..index].iter().collect()));
+                }
+            }
+            '[' => {
+                index += 1;
+                let from_end = chars.get(index) == Some(&'#');
+                if from_end {
+                    index += 1;
+                }
+                let start = index;
+                if chars.get(index) == Some(&'-') {
+                    index += 1;
+                }
+                while chars.get(index).is_some_and(char::is_ascii_digit) {
+                    index += 1;
+                }
+                if start == index || chars.get(index) != Some(&']') {
+                    return Err(bad_path(path));
+                }
+                let number: i64 = chars[start..index]
+                    .iter()
+                    .collect::<String>()
+                    .parse()
+                    .map_err(|_| bad_path(path))?;
+                index += 1;
+                if from_end {
+                    let distance = usize::try_from(number.unsigned_abs()).unwrap_or(usize::MAX);
+                    steps.push(Step::FromEnd(distance));
+                } else {
+                    steps.push(Step::Index(
+                        usize::try_from(number).map_err(|_| bad_path(path))?,
+                    ));
+                }
+            }
+            _ => return Err(bad_path(path)),
+        }
+    }
+    Ok(steps)
+}
+
+fn select<'a>(value: &'a Json, steps: &[Step]) -> Option<&'a Json> {
+    let mut current = value;
+    for step in steps {
+        current = match (step, current) {
+            (Step::Key(key), Json::Object(members)) => {
+                &members.iter().find(|(name, _)| name == key)?.1
+            }
+            (Step::Index(index), Json::Array(items)) => items.get(*index)?,
+            (Step::FromEnd(distance), Json::Array(items)) => {
+                items.get(items.len().checked_sub(*distance)?)?
+            }
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+// ---------------------------------------------------------------------------
+// Value conversion
+// ---------------------------------------------------------------------------
+
+fn json_from_sql(value: &Value) -> Result<Json> {
+    match value {
+        Value::Null => Ok(Json::Null),
+        Value::Integer(_) | Value::Real(_) => Ok(Json::Number(value.to_cli_string())),
+        Value::Text(text) => Ok(Json::String(text.clone())),
+        Value::Blob(_) => Err(Error::Message("JSON cannot hold BLOB values".to_owned())),
+    }
+}
+
+fn number_value(text: &str) -> Value {
+    if text.contains('.') || text.contains('e') || text.contains('E') {
+        text.parse::<f64>()
+            .map_or_else(|_| Value::Text(text.to_owned()), Value::Real)
+    } else {
+        match text.parse::<i64>() {
+            Ok(integer) => Value::Integer(integer),
+            Err(_) => text
+                .parse::<f64>()
+                .map_or_else(|_| Value::Text(text.to_owned()), Value::Real),
+        }
+    }
+}
+
+fn json_to_sql(value: &Json) -> Value {
+    match value {
+        Json::Null => Value::Null,
+        Json::Bool(flag) => Value::Integer(i64::from(*flag)),
+        Json::Number(text) => number_value(text),
+        Json::String(text) => Value::Text(text.clone()),
+        Json::Array(_) | Json::Object(_) => Value::Text(render(value)),
+    }
+}
+
+fn type_name(value: &Json) -> &'static str {
+    match value {
+        Json::Null => "null",
+        Json::Bool(true) => "true",
+        Json::Bool(false) => "false",
+        Json::Number(text) => {
+            if text.contains('.') || text.contains('e') || text.contains('E') {
+                "real"
+            } else {
+                "integer"
+            }
+        }
+        Json::String(_) => "text",
+        Json::Array(_) => "array",
+        Json::Object(_) => "object",
+    }
+}
+
+fn parse_argument(value: &Value) -> Result<Json> {
+    parse_json(&value.to_cli_string()).map_err(|_| malformed())
+}
+
+// ---------------------------------------------------------------------------
+// Functions
+// ---------------------------------------------------------------------------
+
+/// `json()`: validates and minifies without changing any tokens.
+pub(super) fn json(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value] => {
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            let text = value.to_cli_string();
+            parse_json(&text).map_err(|_| malformed())?;
+            Ok(Value::Text(minify(&text)))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `json_valid()`.
+pub(super) fn json_valid(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value] => Ok(validity(value)),
+        [value, flags] => {
+            let flags = super::super::numeric(flags).map_or(0, |number| number.to_i64());
+            if !(1..=15).contains(&flags) {
+                return Err(Error::Message(
+                    "FLAGS parameter to json_valid() must be between 1 and 15".to_owned(),
+                ));
+            }
+            Ok(validity(value))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+fn validity(value: &Value) -> Value {
+    if value.is_null() {
+        return Value::Null;
+    }
+    let valid = parse_json(&value.to_cli_string()).is_ok();
+    Value::Integer(i64::from(valid))
+}
+
+/// `json_type()`.
+pub(super) fn json_type(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value] => {
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            let document = parse_argument(value)?;
+            Ok(Value::Text(type_name(&document).to_owned()))
+        }
+        [value, path] => {
+            if value.is_null() || path.is_null() {
+                return Ok(Value::Null);
+            }
+            let document = parse_argument(value)?;
+            let steps = parse_path(&path.to_cli_string())?;
+            Ok(select(&document, &steps).map_or(Value::Null, |selected| {
+                Value::Text(type_name(selected).to_owned())
+            }))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `json_extract()`.
+pub(super) fn json_extract(name: &str, args: &[Value]) -> Result<Value> {
+    let Some((value, paths)) = args.split_first() else {
+        return Err(Error::Function(name.to_owned()));
+    };
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let document = parse_argument(value)?;
+    if paths.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut steps = Vec::with_capacity(paths.len());
+    for path in paths {
+        steps.push(parse_path(&path.to_cli_string())?);
+    }
+    if let [only] = steps.as_slice() {
+        return Ok(select(&document, only).map_or(Value::Null, json_to_sql));
+    }
+    let selected: Vec<Json> = steps
+        .iter()
+        .map(|steps| select(&document, steps).cloned().unwrap_or(Json::Null))
+        .collect();
+    Ok(Value::Text(render(&Json::Array(selected))))
+}
+
+/// `json_quote()`.
+pub(super) fn json_quote(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value] => Ok(match value {
+            Value::Null => Value::Text("null".to_owned()),
+            Value::Integer(_) | Value::Real(_) => Value::Text(value.to_cli_string()),
+            Value::Text(text) => Value::Text(render(&Json::String(text.clone()))),
+            Value::Blob(_) => {
+                return Err(Error::Message("JSON cannot hold BLOB values".to_owned()));
+            }
+        }),
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `json_array()`.
+pub(super) fn json_array(_name: &str, args: &[Value]) -> Result<Value> {
+    let mut items = Vec::with_capacity(args.len());
+    for arg in args {
+        items.push(json_from_sql(arg)?);
+    }
+    Ok(Value::Text(render(&Json::Array(items))))
+}
+
+/// `json_object()`.
+pub(super) fn json_object(_name: &str, args: &[Value]) -> Result<Value> {
+    if !args.len().is_multiple_of(2) {
+        return Err(Error::Message(
+            "json_object() requires an even number of arguments".to_owned(),
+        ));
+    }
+    let mut members = Vec::with_capacity(args.len() / 2);
+    let (pairs, _) = args.as_chunks::<2>();
+    for pair in pairs {
+        let Value::Text(key) = &pair[0] else {
+            return Err(Error::Message(
+                "json_object() labels must be TEXT".to_owned(),
+            ));
+        };
+        members.push((key.clone(), json_from_sql(&pair[1])?));
+    }
+    Ok(Value::Text(render(&Json::Object(members))))
+}
+
+/// `json_array_length()`.
+pub(super) fn json_array_length(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value] => {
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            let document = parse_argument(value)?;
+            Ok(Value::Integer(array_length(&document)))
+        }
+        [value, path] => {
+            if value.is_null() || path.is_null() {
+                return Ok(Value::Null);
+            }
+            let document = parse_argument(value)?;
+            let steps = parse_path(&path.to_cli_string())?;
+            Ok(select(&document, &steps).map_or(Value::Null, |selected| {
+                Value::Integer(array_length(selected))
+            }))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+fn array_length(value: &Json) -> i64 {
+    match value {
+        Json::Array(items) => items.len() as i64,
+        _ => 0,
+    }
+}
+
+/// `json_patch()` over a document and a patch document.
+pub(super) fn json_patch(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [target, patch] => {
+            if target.is_null() || patch.is_null() {
+                return Ok(Value::Null);
+            }
+            let target = parse_argument(target)?;
+            let patch = parse_argument(patch)?;
+            let merged = merge_patch(target, &patch);
+            Ok(Value::Text(render(&merged)))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+fn merge_patch(target: Json, patch: &Json) -> Json {
+    let Json::Object(changes) = patch else {
+        return patch.clone();
+    };
+    let mut members = match target {
+        Json::Object(members) => members,
+        _ => Vec::new(),
+    };
+    for (key, value) in changes {
+        if matches!(value, Json::Null) {
+            members.retain(|(name, _)| name != key);
+            continue;
+        }
+        match members.iter().position(|(name, _)| name == key) {
+            // Existing members keep their position.
+            Some(index) => {
+                let existing = std::mem::replace(&mut members[index].1, Json::Null);
+                members[index].1 = merge_patch(existing, value);
+            }
+            None => members.push((key.clone(), merge_patch(Json::Null, value))),
+        }
+    }
+    Json::Object(members)
+}
+
+/// `json_pretty()`.
+pub(super) fn json_pretty(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value] => pretty(value),
+        [value, indent] => {
+            let indent = if indent.is_null() {
+                "    ".to_owned()
+            } else {
+                indent.to_cli_string()
+            };
+            match value {
+                Value::Null => Ok(Value::Null),
+                other => {
+                    let document = parse_argument(other)?;
+                    let mut out = String::new();
+                    render_pretty(&document, &indent, 0, &mut out);
+                    Ok(Value::Text(out))
+                }
+            }
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+fn pretty(value: &Value) -> Result<Value> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let document = parse_argument(value)?;
+    let mut out = String::new();
+    render_pretty(&document, "    ", 0, &mut out);
+    Ok(Value::Text(out))
+}
+
+/// `json_error_position()`.
+pub(super) fn json_error_position(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value] => {
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            let text = value.to_cli_string();
+            Ok(Value::Integer(match parse_json(&text) {
+                Ok(_) => 0,
+                Err(position) => position as i64,
+            }))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `json_remove()`.
+pub(super) fn json_remove(name: &str, args: &[Value]) -> Result<Value> {
+    let Some((value, paths)) = args.split_first() else {
+        return Err(Error::Function(name.to_owned()));
+    };
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut document = parse_argument(value)?;
+    for path in paths {
+        let steps = parse_path(&path.to_cli_string())?;
+        remove(&mut document, &steps);
+    }
+    Ok(Value::Text(render(&document)))
+}
+
+fn remove(document: &mut Json, steps: &[Step]) {
+    match steps {
+        [Step::Key(key)] => {
+            if let Json::Object(members) = document {
+                members.retain(|(name, _)| name != key);
+            }
+        }
+        [Step::Key(key), rest @ ..] => {
+            if let Json::Object(members) = document
+                && let Some((_, member)) = members.iter_mut().find(|(name, _)| name.as_str() == key)
+            {
+                remove(member, rest);
+            }
+        }
+        [Step::Index(index)] => {
+            if let Json::Array(items) = document
+                && *index < items.len()
+            {
+                items.remove(*index);
+            }
+        }
+        [Step::Index(index), rest @ ..] => {
+            if let Json::Array(items) = document
+                && let Some(item) = items.get_mut(*index)
+            {
+                remove(item, rest);
+            }
+        }
+        [Step::FromEnd(_), ..] | [] => {}
+    }
+}
+
+/// How `json_set`-family functions treat an existing value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditMode {
+    Set,
+    Insert,
+    Replace,
+}
+
+/// `json_set()`, `json_insert()` and `json_replace()`.
+pub(super) fn json_edit(name: &str, args: &[Value]) -> Result<Value> {
+    let mode = match name.to_ascii_lowercase().as_str() {
+        "json_insert" => EditMode::Insert,
+        "json_replace" => EditMode::Replace,
+        _ => EditMode::Set,
+    };
+    let Some((value, rest)) = args.split_first() else {
+        return Err(Error::Function(name.to_owned()));
+    };
+    if !rest.len().is_multiple_of(2) {
+        return Err(Error::Message(format!(
+            "{name}() needs an odd number of arguments"
+        )));
+    }
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut document = parse_argument(value)?;
+    let (pairs, _) = rest.as_chunks::<2>();
+    for pair in pairs {
+        let steps = parse_path(&pair[0].to_cli_string())?;
+        let new_value = json_from_sql(&pair[1])?;
+        edit(&mut document, &steps, new_value, mode);
+    }
+    Ok(Value::Text(render(&document)))
+}
+
+fn empty_for(step: &Step) -> Json {
+    match step {
+        Step::Key(_) => Json::Object(Vec::new()),
+        Step::Index(_) | Step::FromEnd(_) => Json::Array(Vec::new()),
+    }
+}
+
+fn edit(document: &mut Json, steps: &[Step], value: Json, mode: EditMode) {
+    let Some((step, rest)) = steps.split_first() else {
+        return;
+    };
+    match step {
+        Step::Key(key) => {
+            let Json::Object(members) = document else {
+                return;
+            };
+            if let Some(index) = members.iter().position(|(name, _)| name == key) {
+                if rest.is_empty() {
+                    if mode != EditMode::Insert {
+                        members[index].1 = value;
+                    }
+                } else {
+                    edit(&mut members[index].1, rest, value, mode);
+                }
+            } else if rest.is_empty() {
+                if mode != EditMode::Replace {
+                    members.push((key.clone(), value));
+                }
+            } else if mode == EditMode::Set {
+                let mut child = empty_for(&rest[0]);
+                edit(&mut child, rest, value, mode);
+                members.push((key.clone(), child));
+            }
+        }
+        Step::Index(index) => {
+            let Json::Array(items) = document else {
+                return;
+            };
+            if let Some(item) = items.get_mut(*index) {
+                if rest.is_empty() {
+                    if mode != EditMode::Insert {
+                        *item = value;
+                    }
+                } else {
+                    edit(item, rest, value, mode);
+                }
+            } else if *index == items.len() && rest.is_empty() && mode != EditMode::Replace {
+                items.push(value);
+            }
+        }
+        Step::FromEnd(_) => {}
+    }
+}

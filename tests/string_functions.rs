@@ -308,3 +308,66 @@ fn abs_of_min_integer_errors_like_reference() {
         "our engine unexpectedly succeeded: {actual:?}"
     );
 }
+
+/// New string/misc functions: char, unicode, octet_length, concat_ws, unistr,
+/// unistr_quote, unhex, glob, like.
+const NEW_STRING_QUERIES: &[&str] = &[
+    // char
+    "SELECT char(72,105,33), char(), char(0x20ac), char(65.9)",
+    "SELECT hex(char(0)), hex(char(0,65)), typeof(char())",
+    "SELECT char(-1), char(1114112), hex(char(NULL, 65))",
+    // unicode
+    "SELECT unicode('A'), unicode('héllo'), unicode('日本語'), unicode('')",
+    "SELECT unicode(NULL), unicode(65), unicode(1.5), unicode(x'4100')",
+    // octet_length
+    "SELECT octet_length(''), octet_length('héllo'), octet_length(x'00ff')",
+    "SELECT octet_length(NULL), octet_length(123), octet_length(1.5), octet_length(char(0,1))",
+    // concat_ws
+    "SELECT concat_ws('-', 'a', 'b', 'c'), concat_ws('', 'a', 'b')",
+    "SELECT concat_ws('-', NULL, 'a', NULL), concat_ws('-', NULL), concat_ws(NULL, 'a')",
+    "SELECT concat_ws(123, 'a', 'b'), concat_ws('-', 1, 2.5, x'41')",
+    // unistr
+    r"SELECT unistr('a\u00e9b'), unistr('a\0041b'), unistr('a\\b'), unistr('a\+000041b')",
+    r"SELECT unistr(''), unistr(NULL), unistr(65), unistr('plain'), hex(unistr('\u0000'))",
+    // unistr_quote
+    "SELECT unistr_quote('plain'), unistr_quote('it''s'), unistr_quote('')",
+    "SELECT unistr_quote(char(10)), unistr_quote(char(1)), unistr_quote(char(9))",
+    "SELECT unistr_quote(x'41'), unistr_quote(x'00ff'), unistr_quote(1.5), unistr_quote(NULL)",
+    "SELECT unistr_quote(5), typeof(unistr_quote(5)), unistr_quote(1e100)",
+    // unhex
+    "SELECT unhex('414243'), hex(unhex('414243')), typeof(unhex('414243'))",
+    "SELECT unhex('414'), unhex('zz'), unhex('0x41'), unhex('41 42'), unhex('')",
+    "SELECT unhex(NULL), hex(unhex(x'3431')), unhex(65), hex(unhex('4a4b'))",
+];
+
+/// printf / format conversions.
+const PRINTF_QUERIES: &[&str] = &[
+    "SELECT printf('%d %s %x %X %o', 42, 'hi', 255, 255, 8)",
+    "SELECT printf('%q', 'a''b'), printf('%Q', 'a''b'), printf('%q', NULL), printf('%Q', NULL)",
+    "SELECT printf('%q', 5), printf('%Q', 5), printf('%q', x'41'), printf('%Q', x'41')",
+    "SELECT printf('%w', 'a\"b'), printf('%w', NULL), printf('%z', NULL), printf('%z', 'ab')",
+    "SELECT printf('%c', 'abc'), printf('%c', 65), printf('%c', NULL), printf('%c', '')",
+    "SELECT printf('%s', NULL), printf('%s', x'41'), printf('%s', 1.5), printf('%d', 'abc')",
+    "SELECT printf('%d', 3.9), printf('%d', -3.9), printf('%u', -1), printf('%x', -1), printf('%o', -1)",
+    "SELECT printf('%f', 3.14159), printf('%.2f', 3.14159), printf('%e', 1234.5), printf('%E', 1234.5)",
+    "SELECT printf('%g', 100000), printf('%g', 0.00001234), printf('%G', 0.00001234)",
+    "SELECT printf('%10s|', 'ab'), printf('%-10s|', 'ab'), printf('%.2s|', 'abcd')",
+    "SELECT printf('%*d|', 5, 42), printf('%.*f|', 2, 3.14159), printf('%05d', 42)",
+    "SELECT printf('%+d % d', 5, 5), printf('%+d % d', -5, -5), printf('%#x %#o', 255, 8)",
+    "SELECT printf('%08.2f', 3.14159), printf('%10.3f', -3.14159), printf('%.3d', 5)",
+    "SELECT printf('%.0d', 0), printf('%.0f', 2.5), printf('%d %d', 1), printf('%d', 1, 2)",
+    "SELECT printf('no args'), printf('%%'), printf(NULL), printf()",
+    "SELECT printf('%,d', 1234567), printf('%,d', -1234567), printf('%!d', 1234567)",
+    "SELECT printf('%b', x'4142'), printf('%b', 'abc'), printf('%b', NULL)",
+    "SELECT format('%d', 3), format('%s', 3), format('%!.2f', 3.14159), format('%,d', 1234567)",
+];
+
+#[test]
+fn new_string_functions_match_reference_sqlite() {
+    check_queries("new_string", EMPTY_SEED, NEW_STRING_QUERIES);
+}
+
+#[test]
+fn printf_matches_reference_sqlite() {
+    check_queries("printf", EMPTY_SEED, PRINTF_QUERIES);
+}
