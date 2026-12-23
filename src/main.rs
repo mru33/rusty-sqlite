@@ -7,7 +7,7 @@ use std::{
 };
 
 use rusty_sqlite::{
-    exec::executor,
+    exec::{executor, params::Params},
     sql::lexer::{Keyword, Punct, TokenKind},
     storage::{pager::Pager, record::Value, schema},
 };
@@ -234,7 +234,10 @@ fn run_statement(
     settings: &mut Settings,
 ) -> rusty_sqlite::Result<()> {
     let start = std::time::Instant::now();
+    let before = pager.header().change_counter;
     let result = run_statement_inner(pager, sql, settings);
+    let after = pager.header().change_counter;
+    settings.data_version += after.wrapping_sub(before);
     if settings.timer != TimerMode::Off {
         let elapsed = start.elapsed().as_secs_f64();
         // std exposes wall-clock time only; the CPU columns stay zero.
@@ -251,11 +254,15 @@ fn run_statement_inner(
     sql: &str,
     settings: &Settings,
 ) -> rusty_sqlite::Result<()> {
+    if let Some(destination) = &settings.trace {
+        trace_line(destination, sql);
+    }
     let trimmed = sql.trim_start().to_ascii_uppercase();
     let explain = settings.explain != ExplainMode::Off
         && trimmed.starts_with("EXPLAIN")
         && !trimmed.starts_with("EXPLAIN QUERY PLAN");
-    for result in executor::execute_all(pager, sql)? {
+    let params = build_params(&settings.parameters);
+    for result in executor::execute_all_with_params(pager, sql, &params)? {
         if explain && !result.columns.is_empty() {
             print_explain(&result);
         } else {
@@ -298,6 +305,19 @@ struct Settings {
     /// A `.once` redirect is active: 1 until the next command, 2 right after
     /// `.once` itself (the shell's `nPopOutput`).
     once_pending: u8,
+    /// `.parameter` bindings, in insertion order; `list` sorts by name.
+    parameters: Vec<(String, Value)>,
+    /// `.trace` destination: `None` is off, otherwise a file name or one of
+    /// `stdout`/`stderr`.
+    trace: Option<String>,
+    /// `.limit` values, display order matching the reference shell.
+    limits: Vec<(String, i64)>,
+    /// `.prompt` strings for the interactive REPL.
+    prompt_main: String,
+    prompt_continue: String,
+    /// The pager's data version: starts at 1 and grows with each committed
+    /// change, as `SQLITE_FCNTL_DATA_VERSION` reports it (`.dbinfo`).
+    data_version: u32,
 }
 
 impl Default for Settings {
@@ -318,8 +338,41 @@ impl Default for Settings {
             widths: Vec::new(),
             db_filename: String::new(),
             once_pending: 0,
+            parameters: Vec::new(),
+            trace: None,
+            limits: default_limits(),
+            prompt_main: "rusty> ".to_owned(),
+            prompt_continue: "   ...> ".to_owned(),
+            data_version: 1,
         }
     }
+}
+
+/// The `SQLITE_LIMIT_*` names and defaults shown by `.limit`, in the order the
+/// reference shell prints them (the shell's `aLimit` table).
+fn default_limits() -> Vec<(String, i64)> {
+    const LIMITS: &[(&str, i64)] = &[
+        ("length", 1_000_000_000),
+        ("sql_length", 1_000_000_000),
+        ("column", 2000),
+        ("expr_depth", 1000),
+        ("parser_depth", 2500),
+        ("compound_select", 500),
+        ("vdbe_op", 250_000_000),
+        ("function_arg", 1000),
+        ("attached", 10),
+        ("like_pattern_length", 50_000),
+        ("variable_number", 32766),
+        ("trigger_depth", 1000),
+        ("worker_threads", 0),
+        ("schema", 10_000_000),
+        ("trigger_steps", 65_000),
+        ("ctes", 50_000),
+    ];
+    LIMITS
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), *value))
+        .collect()
 }
 
 /// The `.timer` setting: 0 is off, 1 prints one statement, 2 is permanent.
@@ -1727,27 +1780,54 @@ enum DotResult {
 
 /// Every dot-command, used for prefix matching (`.tab`, `.head`).
 const DOT_COMMANDS: &[&str] = &[
+    "backup",
     "bail",
+    "cd",
     "changes",
+    "clone",
+    "crlf",
+    "databases",
+    "dbinfo",
     "dump",
     "echo",
+    "eqp",
     "exit",
     "explain",
+    "fullschema",
     "headers",
     "help",
     "indexes",
+    "limit",
+    "log",
     "mode",
+    "nonce",
     "nullvalue",
     "once",
     "open",
     "output",
+    "parameter",
+    "print",
+    "progress",
+    "prompt",
     "quit",
     "read",
+    "restore",
+    "save",
+    "scanstats",
     "schema",
     "separator",
+    "shell",
     "show",
+    "stats",
+    "system",
     "tables",
+    "timeout",
     "timer",
+    "trace",
+    "version",
+    "vfsinfo",
+    "vfslist",
+    "vfsname",
     "width",
 ];
 
@@ -1818,9 +1898,9 @@ fn run_input<R: BufRead>(
     loop {
         if interactive {
             let prompt = if buffer.trim().is_empty() {
-                "rusty> "
+                settings.prompt_main.as_str()
             } else {
-                "   ...> "
+                settings.prompt_continue.as_str()
             };
             write_stdout(prompt.as_bytes());
             flush_stdout();
@@ -1979,6 +2059,10 @@ fn dot_command(
     let command = resolve_dot_command(name)?;
     let argument = args.get(1).map(String::as_str);
 
+    if let Some(result) = dot_command_extra(command, &args, pager, settings) {
+        return Ok(result);
+    }
+
     match command {
         "quit" | "exit" => return Ok(DotResult::Quit),
         "help" => {
@@ -2069,6 +2153,90 @@ fn dot_command(
         _ => unreachable!("resolved dot command"),
     }
     Ok(DotResult::Continue)
+}
+
+/// Handles the dot-commands added beyond the original core set. Returns
+/// `None` when `command` is not one of them.
+fn dot_command_extra(
+    command: &str,
+    args: &[String],
+    pager: &mut Pager,
+    settings: &mut Settings,
+) -> Option<DotResult> {
+    let argument = args.get(1).map(String::as_str);
+    let result = match command {
+        "print" => {
+            outln!("{}", args[1..].join(" "));
+            DotResult::Continue
+        }
+        "version" => {
+            outln!("rusty-sqlite {}", env!("CARGO_PKG_VERSION"));
+            outln!("rust engine, no external crates");
+            DotResult::Continue
+        }
+        "databases" => dot_databases(pager, settings, args),
+        "dbinfo" => dot_dbinfo(pager, settings, args),
+        "cd" => dot_cd(args),
+        "shell" | "system" => dot_shell(args),
+        // The reference shell on this platform never reports CRLF as on; the
+        // setting only matters for Windows text mode.
+        "crlf" => {
+            outln!("crlf is OFF");
+            DotResult::Continue
+        }
+        // Accepted for script compatibility: the pager has no busy handler,
+        // no progress handler and no statement scan statistics yet.
+        "timeout" | "progress" | "scanstats" | "stats" => DotResult::Continue,
+        "trace" => dot_trace(settings, args),
+        "log" => dot_log(args),
+        "limit" => dot_limit(settings, args),
+        "parameter" => dot_parameter(settings, args),
+        "save" | "backup" => dot_save(pager, settings, args),
+        "restore" => dot_restore(pager, settings, args),
+        "clone" => dot_clone(pager, settings, args),
+        "fullschema" => dot_fullschema(pager, args),
+        "vfslist" => {
+            dot_vfslist();
+            DotResult::Continue
+        }
+        "vfsname" => {
+            outln!("unix");
+            DotResult::Continue
+        }
+        "vfsinfo" => {
+            dot_vfsinfo();
+            DotResult::Continue
+        }
+        "prompt" => {
+            if let Some(main) = args.get(1) {
+                settings.prompt_main.clone_from(main);
+            }
+            if let Some(cont) = args.get(2) {
+                settings.prompt_continue.clone_from(cont);
+            }
+            DotResult::Continue
+        }
+        "nonce" => {
+            if argument.is_none() {
+                eprintln!("Usage: .nonce NONCE");
+                DotResult::Error
+            } else {
+                DotResult::Continue
+            }
+        }
+        "eqp" => {
+            if let Some(other) = argument
+                && !matches!(other, "off" | "on" | "full" | "trace" | "trigger")
+            {
+                eprintln!("Usage: .eqp off|on|trace|trigger|full [OUTPUTFILE]");
+                DotResult::Error
+            } else {
+                DotResult::Continue
+            }
+        }
+        _ => return None,
+    };
+    Some(result)
 }
 
 /// Parses a shell boolean argument, reporting bad values like the shell.
@@ -2708,6 +2876,557 @@ fn like_match(name: &str, pattern: &str, escape: Option<u8>) -> bool {
         }
     }
     helper(name.as_bytes(), pattern.as_bytes(), escape)
+}
+
+/// `.databases`: the main database and every attached one. The shell shows
+/// absolute paths, so the configured name is canonicalized when possible.
+fn dot_databases(pager: &Pager, settings: &Settings, args: &[String]) -> DotResult {
+    if args.len() != 1 {
+        eprintln!("Usage: .databases");
+        return DotResult::Error;
+    }
+    let main = display_path(&settings.db_filename);
+    if main.is_empty() {
+        outln!("main: ");
+    } else {
+        outln!("main: {main} r/w");
+    }
+    for database in pager.attached_databases() {
+        let path = database
+            .pager()
+            .path()
+            .map(|path| display_path(&path.display().to_string()))
+            .unwrap_or_default();
+        outln!("{}: {path} r/o", database.name());
+    }
+    DotResult::Continue
+}
+
+/// A path as the shell shows it: absolute when it can be resolved.
+fn display_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    std::fs::canonicalize(path).map_or_else(|_| path.to_owned(), |path| path.display().to_string())
+}
+
+fn header_u16(page: &[u8], offset: usize) -> u16 {
+    u16::from_be_bytes([page[offset], page[offset + 1]])
+}
+
+fn header_u32(page: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        page[offset],
+        page[offset + 1],
+        page[offset + 2],
+        page[offset + 3],
+    ])
+}
+
+/// `.dbinfo ?DB?`: header fields and object counts, like the shell.
+fn dot_dbinfo(pager: &mut Pager, settings: &Settings, args: &[String]) -> DotResult {
+    if args.len() > 2 {
+        eprintln!("Usage: .dbinfo ?DB?");
+        return DotResult::Error;
+    }
+    let name = args.get(1).map_or("main", String::as_str);
+    let target = if name.eq_ignore_ascii_case("main") {
+        pager
+    } else if let Some(index) = pager.attached_index(name) {
+        pager.attached_mut(index).expect("attached index is valid")
+    } else {
+        eprintln!("unable to read database header");
+        return DotResult::Error;
+    };
+
+    let page = match target.read_page(1) {
+        Ok(page) if page.len() > 100 => page,
+        _ => {
+            eprintln!("unable to read database header");
+            return DotResult::Error;
+        }
+    };
+    let mut page_size = u32::from(header_u16(&page, 16));
+    if page_size == 1 {
+        page_size = 65536;
+    }
+    let encoding = header_u32(&page, 56);
+    let encoding = match encoding {
+        1 => " (utf8)",
+        2 => " (utf16le)",
+        3 => " (utf16be)",
+        _ => "",
+    };
+    outln!("{:<20} {page_size}", "database page size:");
+    outln!("{:<20} {}", "write format:", page[18]);
+    outln!("{:<20} {}", "read format:", page[19]);
+    outln!("{:<20} {}", "reserved bytes:", page[20]);
+    for (label, offset) in [
+        ("file change counter:", 24),
+        ("database page count:", 28),
+        ("freelist page count:", 36),
+        ("schema cookie:", 40),
+        ("schema format:", 44),
+        ("default cache size:", 48),
+        ("autovacuum top root:", 52),
+        ("incremental vacuum:", 64),
+        ("text encoding:", 56),
+        ("user version:", 60),
+        ("application id:", 68),
+        ("software version:", 96),
+    ] {
+        let value = header_u32(&page, offset);
+        if offset == 48 {
+            // A signed int in the header.
+            outln!("{label:<20} {}", value as i32);
+        } else if offset == 56 {
+            outln!("{label:<20} {value}{encoding}");
+        } else {
+            outln!("{label:<20} {value}");
+        }
+    }
+
+    let entries = schema::load(target).unwrap_or_default();
+    for (label, kind) in [
+        ("number of tables:", "table"),
+        ("number of indexes:", "index"),
+        ("number of triggers:", "trigger"),
+        ("number of views:", "view"),
+    ] {
+        let count = entries.iter().filter(|entry| entry.kind == kind).count();
+        outln!("{label:<20} {count}");
+    }
+    let schema_size: usize = entries
+        .iter()
+        .filter_map(|entry| entry.sql.as_ref())
+        .map(String::len)
+        .sum();
+    outln!("{:<20} {schema_size}", "schema size:");
+    // The shell reports the pager's data version; it is not a header field.
+    outln!("{:<20} {}", "data version", settings.data_version);
+    DotResult::Continue
+}
+
+/// `.cd DIRECTORY`.
+fn dot_cd(args: &[String]) -> DotResult {
+    let Some(directory) = args.get(1) else {
+        eprintln!("Usage: .cd DIRECTORY");
+        return DotResult::Error;
+    };
+    if std::env::set_current_dir(directory).is_ok() {
+        DotResult::Continue
+    } else {
+        eprintln!("Cannot change to directory \"{directory}\"");
+        DotResult::Error
+    }
+}
+
+/// `.shell CMD ARGS...` / `.system CMD ARGS...`: run a command through the
+/// shell. A non-zero exit status is reported but does not fail the session.
+fn dot_shell(args: &[String]) -> DotResult {
+    if args.len() < 2 {
+        eprintln!("Usage: .shell CMD ARGS...");
+        return DotResult::Error;
+    }
+    let command = args[1..].join(" ");
+    // The child writes straight to the terminal, so flush buffered output
+    // first to keep the two streams in order.
+    flush_stdout();
+    match std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&command)
+        .status()
+    {
+        Ok(status) => {
+            if let Some(code) = status.code()
+                && code != 0
+            {
+                eprintln!("System command returns {}", code << 8);
+            }
+            DotResult::Continue
+        }
+        Err(err) => {
+            eprintln!("Error: {err}");
+            DotResult::Error
+        }
+    }
+}
+
+/// `.trace ?OPTIONS?`: echo each SQL statement before it runs.
+fn dot_trace(settings: &mut Settings, args: &[String]) -> DotResult {
+    // Like the shell: every non-option argument names an output file (so
+    // `.trace off` really opens a file called "off"); options select what is
+    // traced, which this engine only supports in its plain statement form.
+    for arg in &args[1..] {
+        if arg.starts_with('-') {
+            match arg.trim_start_matches('-') {
+                "expanded" | "normalized" | "plain" | "profile" | "row" | "stmt" | "close" => {}
+                _ => {
+                    eprintln!("Unknown option \"{arg}\" on \".trace\"");
+                    return DotResult::Error;
+                }
+            }
+        } else {
+            settings.trace = Some(arg.clone());
+        }
+    }
+    DotResult::Continue
+}
+
+/// Writes a traced statement to its destination.
+fn trace_line(destination: &str, sql: &str) {
+    let text = sql.trim_end_matches(['\r', '\n']);
+    match destination {
+        "stdout" => outln!("{text}"),
+        "stderr" => eprintln!("{text}"),
+        path => {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{text}");
+            }
+        }
+    }
+}
+
+/// `.log FILE|on|off`: accepted for compatibility. The engine has no log
+/// events to report, so nothing is written.
+fn dot_log(args: &[String]) -> DotResult {
+    if args.len() < 2 {
+        eprintln!("Usage: .log FILENAME");
+        DotResult::Error
+    } else {
+        DotResult::Continue
+    }
+}
+
+/// `.limit ?LIMIT? ?VALUE?`: display or record an `SQLITE_LIMIT_*` value. The
+/// engine does not enforce these limits, so they are bookkeeping only.
+fn dot_limit(settings: &mut Settings, args: &[String]) -> DotResult {
+    match args.len() {
+        1 => {
+            for (name, value) in &settings.limits {
+                outln!("{name:>20} {value}");
+            }
+            DotResult::Continue
+        }
+        2 => {
+            let name = &args[1];
+            match settings.limits.iter().find(|(known, _)| known == name) {
+                Some((_, value)) => {
+                    outln!("{name:>20} {value}");
+                    DotResult::Continue
+                }
+                None => unknown_limit(name),
+            }
+        }
+        _ => {
+            let name = &args[1];
+            let value = shell_integer(&args[2]).unwrap_or(0);
+            match settings.limits.iter_mut().find(|(known, _)| known == name) {
+                Some(slot) => {
+                    slot.1 = value;
+                    DotResult::Continue
+                }
+                None => unknown_limit(name),
+            }
+        }
+    }
+}
+
+fn unknown_limit(name: &str) -> DotResult {
+    eprintln!("unknown limit: \"{name}\"");
+    eprintln!("enter \".limits\" with no arguments for a list.");
+    DotResult::Error
+}
+
+/// The usage text of `.parameter`, printed for bad or missing sub-commands.
+fn parameter_usage() -> DotResult {
+    outln!(".parameter CMD ...       Manage SQL parameter bindings");
+    outln!("   clear                   Erase all bindings");
+    outln!("   init                    Initialize the TEMP table that holds bindings");
+    outln!("   list                    List the current parameter bindings");
+    outln!("   set PARAMETER VALUE     Given SQL parameter PARAMETER a value of VALUE");
+    outln!("                           PARAMETER should start with one of: $ : @ ?");
+    outln!("   unset PARAMETER         Remove PARAMETER from the binding table");
+    DotResult::Error
+}
+
+/// `.parameter CMD ...`: manage the bindings used by later statements.
+fn dot_parameter(settings: &mut Settings, args: &[String]) -> DotResult {
+    match args.get(1).map(String::as_str) {
+        Some("list") => {
+            let mut bindings = settings.parameters.clone();
+            bindings.sort_by(|left, right| left.0.cmp(&right.0));
+            let width = bindings
+                .iter()
+                .map(|(name, _)| name.len())
+                .max()
+                .unwrap_or(0);
+            for (name, value) in bindings {
+                outln!("{name:<width$} {}", parameter_value(&value));
+            }
+            DotResult::Continue
+        }
+        Some("set") => {
+            if args.len() < 4 {
+                return parameter_usage();
+            }
+            let name = &args[2];
+            if !valid_parameter_name(name) {
+                return parameter_usage();
+            }
+            let value = parse_parameter_value(&args[3]);
+            match settings
+                .parameters
+                .iter_mut()
+                .find(|(known, _)| known == name)
+            {
+                Some(slot) => slot.1 = value,
+                None => settings.parameters.push((name.clone(), value)),
+            }
+            DotResult::Continue
+        }
+        Some("unset") => {
+            if args.len() < 3 {
+                return parameter_usage();
+            }
+            settings.parameters.retain(|(name, _)| name != &args[2]);
+            DotResult::Continue
+        }
+        Some("clear") => {
+            settings.parameters.clear();
+            DotResult::Continue
+        }
+        Some("init") => DotResult::Continue,
+        _ => parameter_usage(),
+    }
+}
+
+fn valid_parameter_name(name: &str) -> bool {
+    name.len() > 1 && matches!(name.as_bytes()[0], b'$' | b':' | b'@' | b'?')
+}
+
+/// Parses a `.parameter set` value: an integer or real literal when it looks
+/// like one, otherwise text.
+fn parse_parameter_value(text: &str) -> Value {
+    if let Some(integer) = shell_integer(text) {
+        return Value::Integer(integer);
+    }
+    if let Ok(real) = text.parse::<f64>()
+        && (text.contains('.') || text.contains('e') || text.contains('E'))
+    {
+        return Value::Real(real);
+    }
+    Value::Text(text.to_owned())
+}
+
+/// Renders a binding for `.parameter list`: text is single-quoted.
+fn parameter_value(value: &Value) -> String {
+    match value {
+        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Value::Blob(bytes) => {
+            let mut out = String::from("X'");
+            for byte in bytes {
+                let _ = write!(out, "{byte:02x}");
+            }
+            out.push('\'');
+            out
+        }
+        other => other.to_cli_string(),
+    }
+}
+
+/// Builds the executor's parameter set from the shell bindings.
+fn build_params(bindings: &[(String, Value)]) -> Params {
+    let mut params = Params::new();
+    let mut positional: Vec<(usize, Value)> = Vec::new();
+    for (name, value) in bindings {
+        if let Some(rest) = name.strip_prefix('?') {
+            if let Ok(index) = rest.parse::<usize>() {
+                positional.push((index, value.clone()));
+            }
+        } else {
+            params.bind(name.clone(), value.clone());
+        }
+    }
+    positional.sort_by_key(|(index, _)| *index);
+    let max = positional.last().map_or(0, |(index, _)| *index);
+    for index in 1..=max {
+        let value = positional
+            .iter()
+            .rev()
+            .find(|(slot, _)| *slot == index)
+            .map_or(Value::Null, |(_, value)| value.clone());
+        params.push(value);
+    }
+    params
+}
+
+/// `.save FILE`, `.backup ?DB? FILE`: copy the current database to FILE.
+fn dot_save(pager: &mut Pager, settings: &Settings, args: &[String]) -> DotResult {
+    let mut positional = Vec::new();
+    for arg in &args[1..] {
+        if arg.starts_with('-') {
+            eprintln!("unknown option: {arg}");
+            return DotResult::Error;
+        }
+        positional.push(arg.as_str());
+    }
+    let (database, file) = match positional.as_slice() {
+        [] => {
+            eprintln!("missing FILENAME argument on .backup");
+            return DotResult::Error;
+        }
+        [file] => ("main", *file),
+        [database, file] => (*database, *file),
+        _ => {
+            eprintln!("Usage: .backup ?DB? FILE");
+            return DotResult::Error;
+        }
+    };
+    if !database.eq_ignore_ascii_case("main") {
+        eprintln!("Error: cannot open \"{file}\"");
+        return DotResult::Error;
+    }
+    let source = settings.db_filename.clone();
+    if source.is_empty() {
+        eprintln!("Error: cannot open \"{file}\"");
+        return DotResult::Error;
+    }
+    let _ = pager.checkpoint();
+    if std::fs::copy(&source, file).is_ok() {
+        DotResult::Continue
+    } else {
+        eprintln!("Error: cannot open \"{file}\"");
+        DotResult::Error
+    }
+}
+
+/// `.restore ?DB? FILE`: replace the current database with FILE.
+fn dot_restore(pager: &mut Pager, settings: &mut Settings, args: &[String]) -> DotResult {
+    let (database, file) = match &args[1..] {
+        [file] => ("main", file.as_str()),
+        [database, file] => (database.as_str(), file.as_str()),
+        _ => {
+            eprintln!("Usage: .restore ?DB? FILE");
+            return DotResult::Error;
+        }
+    };
+    if !database.eq_ignore_ascii_case("main") || settings.db_filename.is_empty() {
+        eprintln!("Error: cannot open \"{file}\"");
+        return DotResult::Error;
+    }
+    if !std::path::Path::new(file).exists() {
+        eprintln!("Error: cannot open \"{file}\"");
+        return DotResult::Error;
+    }
+    let target = settings.db_filename.clone();
+    // Drop the old pager first so its file handles are closed.
+    if let Ok(empty) = Pager::open_memory() {
+        *pager = empty;
+    } else {
+        return DotResult::Error;
+    }
+    if std::fs::copy(file, &target).is_err() {
+        eprintln!("Error: cannot open \"{file}\"");
+        return DotResult::Error;
+    }
+    let _ = std::fs::remove_file(format!("{target}-wal"));
+    let _ = std::fs::remove_file(format!("{target}-shm"));
+    if let Ok(opened) = open_database(&target) {
+        *pager = opened;
+        DotResult::Continue
+    } else {
+        eprintln!("Error: cannot open \"{file}\"");
+        DotResult::Error
+    }
+}
+
+/// `.clone NEWDB`: copy the database into a new file.
+fn dot_clone(pager: &mut Pager, settings: &Settings, args: &[String]) -> DotResult {
+    let Some(file) = args.get(1) else {
+        eprintln!("argv[2]: missing FILE argument");
+        return DotResult::Error;
+    };
+    if args.len() > 2 {
+        eprintln!("Usage: .clone NEWDB");
+        return DotResult::Error;
+    }
+    if settings.db_filename.is_empty() {
+        eprintln!("Error: cannot open \"{file}\"");
+        return DotResult::Error;
+    }
+    let _ = pager.checkpoint();
+    if std::fs::copy(&settings.db_filename, file).is_ok() {
+        DotResult::Continue
+    } else {
+        eprintln!("Error: cannot open \"{file}\"");
+        DotResult::Error
+    }
+}
+
+/// `.fullschema ?--indent?`: the schema without internal objects, plus the
+/// contents of any `sqlite_stat` tables.
+fn dot_fullschema(pager: &mut Pager, args: &[String]) -> DotResult {
+    if args.len() > 2 || (args.len() == 2 && args[1] != "--indent") {
+        eprintln!("Usage: .fullschema ?--indent?");
+        return DotResult::Error;
+    }
+    let entries = match schema::load(pager) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return DotResult::Error;
+        }
+    };
+    for entry in entries.iter() {
+        if entry.name.starts_with("sqlite_") {
+            continue;
+        }
+        if let Some(sql) = &entry.sql {
+            outln!("{sql};");
+        }
+    }
+    let stat_tables: Vec<&str> = entries
+        .iter()
+        .filter(|entry| is_stat_table(&entry.name))
+        .map(|entry| entry.name.as_str())
+        .collect();
+    if stat_tables.is_empty() {
+        outln!("/* No STAT tables available */");
+        return DotResult::Continue;
+    }
+    outln!("ANALYZE sqlite_schema;");
+    for table in stat_tables {
+        let quoted = quote_identifier(table);
+        let Ok(result) = executor::execute(pager, &format!("SELECT * FROM {quoted}")) else {
+            continue;
+        };
+        for row in result.rows {
+            let values: Vec<String> = row.iter().map(|value| quote_value(value, "NULL")).collect();
+            outln!("INSERT INTO {quoted} VALUES({});", values.join(","));
+        }
+    }
+    DotResult::Continue
+}
+
+/// `.vfslist`: the VFS stack. This engine has a single built-in VFS.
+fn dot_vfslist() {
+    outln!("vfs.zName      = \"unix\"  <--- CURRENT");
+    outln!("vfs.iVersion   = 3");
+    outln!("vfs.szOsFile   = 120");
+    outln!("vfs.mxPathname = 512");
+}
+
+/// `.vfsinfo`: details of the current VFS.
+fn dot_vfsinfo() {
+    outln!("vfs.zName      = \"unix\"");
+    outln!("vfs.iVersion   = 3");
+    outln!("vfs.szOsFile   = 120");
+    outln!("vfs.mxPathname = 512");
 }
 
 /// Prints names in padded columns.

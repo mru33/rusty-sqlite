@@ -576,3 +576,120 @@ fn dot_open_matches_reference() {
     let ifexists = ".open --ifexists {DB2}\n.tables\n";
     assert_script_matches_reference("dot-batch1-open-ifexists", SCRIPT_SETUP, ifexists);
 }
+
+#[test]
+fn dot_print_and_limit_match_reference() {
+    let script = ".print hello world\n\
+         .print\n\
+         .limit length\n\
+         .limit length 123456\n\
+         .limit length\n\
+         .limit\n";
+    assert_script_matches_reference("dot-batch2-print-limit", SCRIPT_SETUP, script);
+}
+
+#[test]
+fn dot_parameter_bindings_match_reference() {
+    // The reference shell exits non-zero after `.parameter` commands even when
+    // they succeed, so only the output is compared.
+    let script = ".parameter init\n\
+         .parameter set :x 5\n\
+         .parameter set :y 1.5\n\
+         .parameter set :s text\n\
+         .parameter set @named 'a b'\n\
+         .parameter set ?3 7\n\
+         .parameter list\n\
+         .mode quote\n\
+         SELECT typeof(:x), typeof(:y), typeof(:s), :x, :y, :s, @named;\n\
+         SELECT ?1, ?2, ?3;\n\
+         .parameter unset :x\n\
+         SELECT :x IS NULL;\n\
+         .parameter clear\n\
+         .parameter list\n";
+    assert_script_matches_reference_any_status("dot-batch2-parameter", SCRIPT_SETUP, script);
+}
+
+#[test]
+fn dot_databases_matches_reference() {
+    assert_script_matches_reference("dot-batch2-databases", SCRIPT_SETUP, ".databases\n");
+}
+
+#[test]
+fn dot_fullschema_matches_reference() {
+    assert_script_matches_reference("dot-batch2-fullschema", SCRIPT_SETUP, ".fullschema\n");
+}
+
+#[test]
+fn dot_shell_and_trace_match_reference() {
+    let script = ".shell echo hi there\n\
+         .shell false\n\
+         .trace stdout\n\
+         SELECT 1;\n\
+         .trace /dev/null\n\
+         SELECT 2;\n";
+    assert_script_matches_reference("dot-batch2-shell-trace", SCRIPT_SETUP, script);
+}
+
+#[test]
+fn dot_dbinfo_matches_reference() {
+    if !reference_available() {
+        eprintln!("skipping dot-dbinfo: reference sqlite3 not found");
+        return;
+    }
+    let dir = temp_dir("dot-dbinfo");
+    let db = dir.join("s.db");
+    // The database is created by the reference shell so both shells inspect
+    // the same file: this engine's header counters differ for its own writes.
+    let (ok, _, err) = run_ref(&db, SCRIPT_SETUP);
+    assert!(ok, "setup: {err}");
+    let (_, reference, ref_err) = run_ref(&db, ".dbinfo\n");
+    let (_, ours, our_err) = run_cli(&db, ".dbinfo\n");
+    assert_eq!(ours, reference);
+    assert_eq!(our_err, ref_err);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dot_save_backup_clone_and_restore_round_trip() {
+    let dir = temp_dir("dot-save");
+    let db = dir.join("src.db");
+    let (ok, _, err) = run_cli(&db, "CREATE TABLE t(a);\nINSERT INTO t VALUES(1),(2);\n");
+    assert!(ok, "setup: {err}");
+
+    let saved = dir.join("saved.db");
+    let backup = dir.join("backup.db");
+    let clone = dir.join("clone.db");
+    let script = format!(
+        ".save {}\n.backup {}\n.clone {}\n",
+        saved.display(),
+        backup.display(),
+        clone.display()
+    );
+    let (ok, _, err) = run_cli(&db, &script);
+    assert!(ok, "copy commands: {err}");
+
+    for copy in [&saved, &backup, &clone] {
+        let (ok, rows, err) = run_ref(copy, "SELECT * FROM t ORDER BY a;\n");
+        assert!(ok, "{}: {err}", copy.display());
+        assert_eq!(rows, "1\n2\n", "{}", copy.display());
+    }
+
+    // Restoring over an existing database replaces its content.
+    let target = dir.join("target.db");
+    let (ok, _, err) = run_cli(
+        &target,
+        "CREATE TABLE old(x);\nINSERT INTO old VALUES(9);\n",
+    );
+    assert!(ok, "target setup: {err}");
+    let (ok, _, err) = run_cli(&target, &format!(".restore {}\n", saved.display()));
+    assert!(ok, "restore: {err}");
+    let (_, rows, _) = run_ref(&target, "SELECT * FROM t ORDER BY a;\n");
+    assert_eq!(rows, "1\n2\n");
+    let (_, count, _) = run_ref(
+        &target,
+        "SELECT count(*) FROM sqlite_schema WHERE name='old';\n",
+    );
+    assert_eq!(count.trim(), "0");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
