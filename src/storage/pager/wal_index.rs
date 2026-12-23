@@ -86,7 +86,9 @@ impl Pager {
                 .as_ref()
                 .is_some_and(|wal| wal.mx_frame() >= autocheckpoint)
         {
-            let _ = self.checkpoint();
+            // The transaction is still open here, but its changes are already
+            // committed to the log, so the checkpoint can run.
+            let _ = self.checkpoint_now();
         }
         Ok(())
     }
@@ -99,11 +101,17 @@ impl Pager {
     /// starts a fresh generation with new salts. Refused while a `-shm`
     /// index exists, because SQLite's shared state would go stale.
     pub fn checkpoint(&mut self) -> Result<()> {
-        if !self.writable {
-            return Err(Error::Unsupported("checkpointing a read-only database"));
-        }
         if self.in_transaction || !self.savepoints.is_empty() {
             return Err(Error::Unsupported("checkpointing with an open transaction"));
+        }
+        self.checkpoint_now()
+    }
+
+    /// The checkpoint itself, without the open-transaction guard: a WAL
+    /// commit may call it once its frames are durable.
+    fn checkpoint_now(&mut self) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Unsupported("checkpointing a read-only database"));
         }
         // A checkpoint replaces page 1 and the page cache, so schema-derived
         // state must not survive it.

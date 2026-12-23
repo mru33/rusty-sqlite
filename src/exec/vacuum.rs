@@ -41,6 +41,11 @@ pub fn execute(pager: &mut Pager, vacuum: &Vacuum) -> Result<()> {
             "cannot VACUUM from within a transaction".to_owned(),
         ));
     }
+    if pager.settings().query_only {
+        return Err(Error::Message(
+            "attempt to write a readonly database".to_owned(),
+        ));
+    }
 
     // Evaluate the INTO expression first: `VACUUM INTO 123` reports a
     // non-text filename even when the source uses auto-vacuum.

@@ -201,6 +201,20 @@ fn schema_version_setter_invalidates_the_schema_cache() {
 }
 
 #[test]
+fn fresh_database_header_pragmas_match_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    assert_matches_oracle(
+        "fresh_header",
+        "PRAGMA schema_version; PRAGMA page_size; PRAGMA user_version;\
+         PRAGMA application_id; PRAGMA auto_vacuum; PRAGMA encoding;\
+         PRAGMA journal_mode; PRAGMA freelist_count;",
+    );
+}
+
+#[test]
 fn synchronous_levels_match_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -896,6 +910,61 @@ fn connection_setting_pragmas_match_reference_sqlite() {
 }
 
 #[test]
+fn memory_database_pragma_defaults_match_reference_sqlite() {
+    let mut pager = Pager::open_memory().unwrap();
+    let results = executor::execute_all(
+        &mut pager,
+        "PRAGMA cache_size; PRAGMA journal_mode; PRAGMA mmap_size;",
+    )
+    .unwrap();
+    // SQLite reports -2000 KiB and the memory journal, and no mmap row at all
+    // for an in-memory database.
+    assert_eq!(render(&results), "-2000\nmemory");
+}
+
+#[test]
+fn auto_vacuum_on_an_empty_database_survives_creation() {
+    let db = setup("auto_vacuum_persist");
+    let first = ours(
+        &db,
+        "PRAGMA auto_vacuum=INCREMENTAL;\
+         CREATE TABLE t(a); INSERT INTO t VALUES (1);\
+         PRAGMA auto_vacuum;",
+    );
+    assert_eq!(first.trim(), "2");
+    // The mode is part of the file header, so a new connection sees it too.
+    assert_eq!(
+        ours(&db, "PRAGMA auto_vacuum; SELECT count(*) FROM t;"),
+        "2\n1"
+    );
+    cleanup(&db);
+}
+
+#[test]
+fn wal_autocheckpoint_bounds_the_log() {
+    let db = setup("wal_autocheckpoint");
+    let mut pager = Pager::open_or_create(&db).unwrap();
+    executor::execute_all(
+        &mut pager,
+        "PRAGMA journal_mode=wal; CREATE TABLE t(a); INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+    assert!(pager.wal_frame_count() > 0, "the WAL should hold frames");
+    executor::execute_all(
+        &mut pager,
+        "PRAGMA wal_autocheckpoint=1; INSERT INTO t VALUES (2);",
+    )
+    .unwrap();
+    assert_eq!(
+        pager.wal_frame_count(),
+        0,
+        "the automatic checkpoint did not run"
+    );
+    drop(pager);
+    cleanup(&db);
+}
+
+#[test]
 fn query_only_refuses_writes() {
     let db = setup("query_only");
     let error = ours_try(
@@ -903,6 +972,12 @@ fn query_only_refuses_writes() {
         "CREATE TABLE t(a); PRAGMA query_only=1; INSERT INTO t VALUES (1);",
     )
     .unwrap_err();
+    assert!(
+        error.contains("attempt to write a readonly database"),
+        "unexpected error: {error:?}"
+    );
+    // VACUUM writes too, and is refused the same way.
+    let error = ours_try(&db, "PRAGMA query_only=1; VACUUM;").unwrap_err();
     assert!(
         error.contains("attempt to write a readonly database"),
         "unexpected error: {error:?}"

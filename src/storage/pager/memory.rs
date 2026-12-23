@@ -125,7 +125,9 @@ impl Pager {
             trigger_stack: Vec::new(),
             view_stack: Vec::new(),
             synchronous: 2,
-            cache_size: Some(i64::MAX),
+            // The reported default matches SQLite; every in-memory page is
+            // dirty, so the clock never evicts it whatever the limit says.
+            cache_size: None,
             journal_mode: None,
             pending_page_size: None,
             schema_cache: None,
