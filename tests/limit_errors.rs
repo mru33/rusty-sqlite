@@ -325,3 +325,92 @@ fn returning_is_atomic_on_constraint_failure() {
         "SELECT a FROM t ORDER BY a",
     );
 }
+
+/// The engine-level part of the reference CLI's parse error, without the
+/// `Parse error in 2nd command line argument:` framing or the caret lines.
+fn oracle_core_message(stderr: &str) -> Option<String> {
+    let line = stderr.lines().next()?;
+    line.split_once("argument: ")
+        .map(|(_, rest)| rest.trim().to_owned())
+}
+
+#[test]
+fn expression_and_token_vocabulary_matches_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("expression-vocabulary");
+    seed(&db, "CREATE TABLE t(a);");
+
+    let cases = [
+        // Numeric literal digit separators (G2-15).
+        "SELECT 1_000",
+        "SELECT 0x1_f",
+        "SELECT 1_0.5",
+        // Postfix null tests (G2-10).
+        "SELECT NULL ISNULL",
+        "SELECT NULL NOTNULL",
+        "SELECT 1 NOT NULL",
+        "SELECT 1 ISNULL + 1",
+        "SELECT 1 + 2 ISNULL",
+        // IS [NOT] DISTINCT FROM (G2-5).
+        "SELECT 1 IS DISTINCT FROM 2",
+        "SELECT 1 IS NOT DISTINCT FROM 1",
+        "SELECT NULL IS DISTINCT FROM NULL",
+        // Malformed literals report `unrecognized token` (G3-3).
+        "SELECT 'abc",
+        "SELECT x'0'",
+        "SELECT x'zz'",
+        "SELECT 0x",
+        "SELECT 1e",
+        "SELECT 1_",
+        // End of input reports `incomplete input` (G3-2).
+        "SELECT 1 +",
+        "SELECT (1",
+        // Token-level `near "X": syntax error` (G3-1).
+        "SELEC 1",
+        "SELECT FROM (SELECT 1)",
+        "SELECT count(DISTINCT *)",
+        // An unterminated block comment runs to end of input (G3-4).
+        "SELECT 1 /* x",
+        "SELECT /* x",
+    ];
+
+    let mut failures = Vec::new();
+    for sql in cases {
+        let expected = oracle_run(&db, sql);
+        let actual = ours_run(&db, sql);
+        match (expected.success, actual.success) {
+            (true, true) if actual.stdout.trim_end() == expected.stdout.trim_end() => {}
+            (true, true) => failures.push(format!(
+                "{sql}: output mismatch, ours {:?}, sqlite {:?}",
+                actual.stdout, expected.stdout
+            )),
+            (false, false) => {
+                if let Some(core) = oracle_core_message(&expected.stderr)
+                    && !actual.stderr.contains(&core)
+                {
+                    failures.push(format!(
+                        "{sql}: expected error containing {core:?}, got {:?}",
+                        actual.stderr
+                    ));
+                }
+            }
+            (true, false) => failures.push(format!(
+                "{sql}: reference accepted, ours failed: {}",
+                actual.stderr
+            )),
+            (false, true) => failures.push(format!(
+                "{sql}: reference rejected ({}), ours returned {:?}",
+                expected.stderr, actual.stdout
+            )),
+        }
+    }
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "vocabulary mismatches:\n{}",
+        failures.join("\n")
+    );
+}

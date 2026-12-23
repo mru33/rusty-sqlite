@@ -196,6 +196,107 @@ fn corrupt_freelist_count(db: &Path) {
     fs::write(db, image).unwrap();
 }
 
+/// Writes to an auto-vacuum database are maintained through the pointer map:
+/// a row insert and a header-only pragma write must both leave a database the
+/// reference engine still calls consistent, in full and incremental mode.
+#[test]
+fn writes_to_auto_vacuum_databases_are_maintained() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("auto-vacuum");
+    for (name, mode) in [("full", 1), ("incremental", 2)] {
+        let db = dir.join(format!("{name}.db"));
+        let _ = fs::remove_file(&db);
+        sqlite3(
+            &db,
+            &format!(
+                "PRAGMA auto_vacuum={mode}; VACUUM;\
+                 CREATE TABLE t(a);\
+                 INSERT INTO t VALUES (1), (2);"
+            ),
+        );
+
+        let mut pager = Pager::open_rw(&db).unwrap();
+        assert!(
+            pager.is_auto_vacuum(),
+            "{name}: the reference database should be auto-vacuum"
+        );
+
+        for sql in ["INSERT INTO t VALUES (3)", "PRAGMA user_version = 7"] {
+            executor::execute(&mut pager, sql)
+                .unwrap_or_else(|err| panic!("{name}: {sql} failed: {err}"));
+        }
+        drop(pager);
+
+        assert_eq!(
+            sqlite3(&db, "PRAGMA integrity_check;").trim(),
+            "ok",
+            "{name}: the reference engine found corruption"
+        );
+        assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "3");
+        assert_eq!(sqlite3(&db, "PRAGMA user_version;").trim(), "7");
+        assert_eq!(check(&db, "integrity_check"), vec!["ok".to_owned()]);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A table whose leaves need more than two pages must stay consistent.
+///
+/// Tiny cells mixed with cells larger than half a page force a leaf that
+/// already holds many small cells to accept a huge one: no two-way split has
+/// room for both halves, so the split has to spread over three or more pages.
+/// The reference engine's `integrity_check` is the oracle for the result.
+#[test]
+fn multi_page_splits_leave_an_integrity_clean_database() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("multi-page");
+    let db = dir.join("multi.db");
+    let _ = fs::remove_file(&db);
+
+    let mut expected_bytes = 0usize;
+    let mut pager = Pager::open_or_create(&db).unwrap();
+    executor::execute(
+        &mut pager,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, blob TEXT)",
+    )
+    .unwrap();
+    for id in 1..=120_i64 {
+        // Most rows are small, so leaves fill up; every seventh row is bigger
+        // than half a page and cannot share a page with anything.
+        let len = if id % 7 == 0 {
+            2600 + (id as usize * 53) % 1200
+        } else {
+            40 + (id as usize * 37) % 320
+        };
+        expected_bytes += len;
+        let payload = "x".repeat(len);
+        executor::execute(
+            &mut pager,
+            &format!("INSERT INTO t VALUES ({id}, '{payload}')"),
+        )
+        .unwrap();
+    }
+    pager.commit().unwrap();
+    drop(pager);
+
+    assert_eq!(
+        sqlite3(&db, "PRAGMA integrity_check;").trim(),
+        "ok",
+        "the reference engine rejected our multi-page split output"
+    );
+    assert_eq!(
+        sqlite3(&db, "SELECT count(*), sum(length(blob)) FROM t;").trim(),
+        format!("120|{expected_bytes}")
+    );
+    assert_eq!(check(&db, "integrity_check"), vec!["ok".to_owned()]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn integrity_check_detects_corruption() {
     if !oracle_available() {

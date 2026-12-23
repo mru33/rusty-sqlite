@@ -1,0 +1,131 @@
+# Window functions: ranking, offsets, aggregates and frames.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE t(grp TEXT, n INTEGER)
+
+statement ok
+INSERT INTO t VALUES ('a',10),('a',20),('a',20),('a',40),('b',5),('b',15)
+
+# ntile splits each partition into buckets.
+query TII nosort
+SELECT grp, n, ntile(2) OVER (PARTITION BY grp ORDER BY n, rowid) FROM t ORDER BY grp, rowid
+----
+a 10 1
+a 20 1
+a 20 2
+a 40 2
+b 5 1
+b 15 2
+
+# first_value / last_value / nth_value over a frame.
+query TIIII nosort
+SELECT grp, n,
+  first_value(n) OVER w,
+  last_value(n) OVER w,
+  nth_value(n, 2) OVER w
+FROM t
+WINDOW w AS (PARTITION BY grp ORDER BY n, rowid
+             ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+ORDER BY grp, rowid
+----
+a 10 10 40 20
+a 20 10 40 20
+a 20 10 40 20
+a 40 10 40 20
+b 5 5 15 15
+b 15 5 15 15
+
+# cume_dist and percent_rank, scaled to integers so ties are easy to read.
+query TI nosort
+SELECT grp, CAST(cume_dist() OVER (PARTITION BY grp ORDER BY n) * 4 AS INTEGER) FROM t ORDER BY grp, n, rowid
+----
+a 1
+a 3
+a 3
+a 4
+b 2
+b 4
+
+query TI nosort
+SELECT grp, CAST(percent_rank() OVER (PARTITION BY grp ORDER BY n) * 4 AS INTEGER) FROM t ORDER BY grp, n, rowid
+----
+a 0
+a 1
+a 1
+a 4
+b 0
+b 4
+
+# The default frame is RANGE UNBOUNDED PRECEDING to CURRENT ROW: peers share a sum.
+query TII nosort
+SELECT grp, n, sum(n) OVER (PARTITION BY grp ORDER BY n) FROM t ORDER BY grp, n, rowid
+----
+a 10 10
+a 20 50
+a 20 50
+a 40 90
+b 5 5
+b 15 20
+
+# A sliding frame with ROWS BETWEEN.
+query TII nosort
+SELECT grp, n, sum(n) OVER (
+  PARTITION BY grp ORDER BY n, rowid ROWS BETWEEN 1 PRECEDING AND CURRENT ROW
+) FROM t
+ORDER BY grp, rowid
+----
+a 10 10
+a 20 30
+a 20 40
+a 40 60
+b 5 5
+b 15 20
+
+# Aggregate window with no ORDER BY covers the whole partition.
+query TII nosort
+SELECT grp, n, count(*) OVER (PARTITION BY grp) FROM t ORDER BY grp, n, rowid
+----
+a 10 4
+a 20 4
+a 20 4
+a 40 4
+b 5 2
+b 15 2
+
+# min/max as window functions.
+query TIIII nosort
+SELECT grp, n,
+  min(n) OVER (PARTITION BY grp),
+  max(n) OVER (PARTITION BY grp),
+  sum(n) OVER (PARTITION BY grp)
+FROM t ORDER BY grp, n, rowid
+----
+a 10 10 40 90
+a 20 10 40 90
+a 20 10 40 90
+a 40 10 40 90
+b 5 5 15 20
+b 15 5 15 20
+
+# lag with a default and lead with an offset.
+query TII nosort
+SELECT grp, n, lag(n, 1, -1) OVER (PARTITION BY grp ORDER BY n, rowid) FROM t ORDER BY grp, rowid
+----
+a 10 -1
+a 20 10
+a 20 20
+a 40 20
+b 5 -1
+b 15 5
+
+query TII nosort
+SELECT grp, n, lead(n, 2) OVER (PARTITION BY grp ORDER BY n, rowid) FROM t ORDER BY grp, rowid
+----
+a 10 20
+a 20 40
+a 20 NULL
+a 40 NULL
+b 5 NULL
+b 15 NULL

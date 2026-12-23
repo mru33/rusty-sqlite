@@ -1,0 +1,30 @@
+# Labels: reusing a label requires the query to return the same result.
+#
+# A labelled query is checked against the first query that used the label, so
+# the second query below must produce the same rendered values even though its
+# SQL and row order differ.
+
+statement ok
+CREATE TABLE labelled(x INTEGER)
+
+statement ok
+INSERT INTO labelled VALUES (1), (2), (3)
+
+query I rowsort same
+SELECT x FROM labelled WHERE x > 1
+----
+2
+3
+
+query I rowsort same
+SELECT x FROM labelled ORDER BY x DESC LIMIT 2
+----
+2
+3
+
+# A different label is independent of the first one.
+query I rowsort other
+SELECT x FROM labelled ORDER BY x DESC LIMIT 2
+----
+2
+3

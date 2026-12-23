@@ -1200,7 +1200,7 @@ mod tests {
         {
             let mut writer = BtreeWriter::table(&mut pager, root);
             for rowid in 0..400 {
-                writer.insert_row(rowid, &vec![0_u8; 40]).unwrap();
+                writer.insert_row(rowid, &[0_u8; 40]).unwrap();
             }
         }
         let original = pager.read_page(root).unwrap();

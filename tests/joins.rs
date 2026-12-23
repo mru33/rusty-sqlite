@@ -57,6 +57,31 @@ fn setup(name: &str) -> PathBuf {
     db
 }
 
+/// Runs every query against both engines and asserts they agree.
+fn check_queries(db: &Path, queries: &[&str]) {
+    let mut failures = Vec::new();
+    for query in queries {
+        let expected = sqlite3(db, query);
+        let actual = match ours(db, query) {
+            Ok(actual) => actual,
+            Err(err) => {
+                failures.push(format!("query: {query}\n  ours errored: {err}"));
+                continue;
+            }
+        };
+        if actual.trim_end() != expected.trim_end() {
+            failures.push(format!(
+                "query: {query}\n  ours:     {actual:?}\n  sqlite:   {expected:?}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
 fn seed(db: &Path) {
     sqlite3(
         db,
@@ -83,7 +108,42 @@ fn seed(db: &Path) {
          CREATE TABLE el(id INTEGER, k TEXT);\
          CREATE TABLE er(id INTEGER, k TEXT);\
          CREATE VIEW lv AS SELECT id, k FROM l;\
-         CREATE VIEW rv AS SELECT id, k FROM r;",
+         CREATE VIEW rv AS SELECT id, k FROM r;\
+         CREATE TABLE at(id INTEGER, k TEXT);\
+         CREATE TABLE an(id INTEGER, k INTEGER);\
+         INSERT INTO at VALUES (1, '10'), (2, '20'), (3, 'x'), (4, NULL);\
+         INSERT INTO an VALUES (10, 10), (20, 20), (30, 30), (40, NULL);\
+         CREATE TABLE nt(id INTEGER, k NUMERIC);\
+         INSERT INTO nt VALUES (1, '10'), (2, 'abc'), (3, 10.0), (4, NULL);\
+         CREATE TABLE pl(id INTEGER PRIMARY KEY, k TEXT, v TEXT);\
+         CREATE TABLE pr(id INTEGER PRIMARY KEY, k INTEGER, w TEXT);\
+         CREATE INDEX pr_k ON pr(k);\
+         CREATE TABLE pn(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE);\
+         CREATE INDEX pn_k ON pn(k);\
+         CREATE TABLE pc(id INTEGER PRIMARY KEY, k TEXT);\
+         CREATE INDEX pc_k ON pc(k);\
+         CREATE TABLE pm(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE);\
+         CREATE TABLE pt(id INTEGER PRIMARY KEY, k TEXT);\
+         INSERT INTO pl VALUES (1, '10', 'p1'), (2, '20', 'p2'), (3, NULL, 'p3'), (4, 'x', 'p4');\
+         INSERT INTO pr VALUES (10, 10, 'r1'), (11, 20, 'r2'), (12, NULL, 'r3'), (13, 30, 'r4');\
+         INSERT INTO pn VALUES (20, 'AbC'), (21, 'abc'), (22, 'Xyz'), (23, NULL);\
+         INSERT INTO pc VALUES (30, '10'), (31, 'abc'), (32, 'x'), (33, NULL);\
+         INSERT INTO pm VALUES (1, 'ABC'), (2, 'abc'), (3, 'xyz'), (4, NULL);\
+         INSERT INTO pt VALUES (1, '10'), (2, '20'), (3, NULL), (4, 'abc');\
+         CREATE TABLE a1(id INTEGER, x INTEGER, y TEXT);\
+         CREATE TABLE a2(id INTEGER, x INTEGER, z TEXT);\
+         CREATE TABLE a3(id INTEGER, x INTEGER, q TEXT);\
+         INSERT INTO a1 VALUES (1, 10, 'y1');\
+         INSERT INTO a2 VALUES (2, 20, 'z1');\
+         INSERT INTO a3 VALUES (3, 10, 'q1'), (4, 20, 'q2'), (5, 30, 'q3');\
+         CREATE TABLE rt(id INTEGER, k TEXT);\
+         CREATE TABLE st(id INTEGER, k TEXT);\
+         INSERT INTO rt VALUES (1, 'a'), (2, 'b');\
+         INSERT INTO st VALUES (1, 'a'), (9, 'z');\
+         CREATE TABLE oc1(k TEXT COLLATE NOCASE);\
+         CREATE TABLE oc2(k TEXT);\
+         INSERT INTO oc1 VALUES ('Xyz'), ('Mno');\
+         INSERT INTO oc2 VALUES ('abc'), ('def');",
     );
 }
 
@@ -147,6 +207,106 @@ fn join_errors_match_reference_sqlite() {
     let _ = fs::remove_dir_all(db.parent().unwrap());
 }
 
+#[test]
+fn using_equality_applies_affinity() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("using-affinity");
+    seed(&db);
+    check_queries(&db, USING_AFFINITY_QUERIES);
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn index_probe_preserves_on_semantics() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("probe-on");
+    seed(&db);
+    check_queries(&db, PROBE_ON_QUERIES);
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn using_ambiguity_matches_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("using-ambiguity");
+    seed(&db);
+
+    for query in AMBIGUOUS_USING_QUERIES {
+        let oracle = Command::new(SQLITE3).arg(&db).arg(query).output().unwrap();
+        assert!(
+            !oracle.status.success(),
+            "oracle unexpectedly accepted {query}"
+        );
+        let stderr = String::from_utf8_lossy(&oracle.stderr);
+        let expected = stderr
+            .lines()
+            .next()
+            .and_then(|line| line.split_once(": "))
+            .map(|(_, message)| message.trim())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            expected.contains("in USING()"),
+            "unexpected oracle error for {query}: {stderr}"
+        );
+        let actual = ours(&db, query).unwrap_err();
+        assert_eq!(actual.to_string(), expected, "query: {query}");
+    }
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+// The three tests below cover the remaining documented join gaps. They need
+// metadata the shared executor types do not carry yet, so they are ignored
+// until that lands; each one compares against the oracle when enabled.
+
+#[test]
+#[ignore = "blocked: RIGHT ... USING needs merged collation/affinity separate from the left column"]
+fn right_using_metadata_matches_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("right-using-metadata");
+    seed(&db);
+    check_queries(&db, RIGHT_USING_METADATA_QUERIES);
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+#[ignore = "blocked: rowid on NULL-extended rows needs a per-table has-rowid flag"]
+fn null_extended_rowid_matches_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("null-extended-rowid");
+    seed(&db);
+    check_queries(&db, NULL_EXTENDED_ROWID_QUERIES);
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+#[ignore = "blocked: ORDER BY ordinal into * loses the merged column's collation"]
+fn order_by_ordinal_into_wildcard_collation_matches_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("order-ordinal-collation");
+    seed(&db);
+    check_queries(&db, ORDER_ORDINAL_COLLATION_QUERIES);
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
 #[allow(clippy::too_many_lines)]
 const QUERIES: &[&str] = &[
     // RIGHT JOIN ON: matched pairs in written order, then unmatched right rows.
@@ -325,4 +485,90 @@ const ERROR_QUERIES: &[&str] = &[
     "SELECT * FROM l NATURAL JOIN r USING(k)",
     "SELECT * FROM l JOIN r USING()",
     "SELECT * FROM l JOIN r USING(k) ON l.k = r.k",
+    "SELECT * FROM a1 JOIN a2 ON 1 RIGHT JOIN a3 USING(x)",
+    "SELECT * FROM a1 JOIN a2 ON 1 FULL JOIN a3 USING(x)",
+    "SELECT * FROM a1 JOIN a2 ON 1 NATURAL RIGHT JOIN a3",
+    "SELECT * FROM a1 JOIN a2 ON 1 NATURAL FULL JOIN a3",
+];
+
+/// `USING`/`NATURAL` equality behaves like `left = right`: numeric affinity
+/// wins, a text column converts a no-affinity operand, and NULL never matches.
+const USING_AFFINITY_QUERIES: &[&str] = &[
+    "SELECT * FROM at JOIN an USING(k) ORDER BY at.id, an.id",
+    "SELECT * FROM at LEFT JOIN an USING(k) ORDER BY at.id, an.id",
+    "SELECT * FROM at RIGHT JOIN an USING(k) ORDER BY an.id, at.id",
+    "SELECT * FROM at FULL JOIN an USING(k) ORDER BY at.id, an.id",
+    "SELECT * FROM at NATURAL JOIN an ORDER BY at.id, an.id",
+    "SELECT * FROM at NATURAL LEFT JOIN an ORDER BY at.id, an.id",
+    "SELECT * FROM at NATURAL FULL JOIN an ORDER BY at.id, an.id",
+    "SELECT * FROM nt JOIN an USING(k) ORDER BY nt.id, an.id",
+    "SELECT * FROM nt FULL JOIN an USING(k) ORDER BY nt.id, an.id",
+    "SELECT at.k, an.k FROM at JOIN an ON at.k = an.k ORDER BY at.id, an.id",
+    "SELECT at.k, an.k FROM at FULL JOIN an ON at.k = an.k ORDER BY at.id, an.id",
+];
+
+/// Queries whose join can probe an index (or an INTEGER PRIMARY KEY) on the
+/// right side. They mix affinities, NULL keys, collations and a probe
+/// expression that references the joined table.
+const PROBE_ON_QUERIES: &[&str] = &[
+    // TEXT key against an INTEGER index column: numeric affinity applies.
+    "SELECT * FROM pt LEFT JOIN pr ON pt.k = pr.k ORDER BY pt.id, pr.id",
+    "SELECT * FROM pt JOIN pr ON pt.k = pr.k ORDER BY pt.id, pr.id",
+    "SELECT * FROM pt LEFT JOIN pr ON pr.k = pt.k ORDER BY pt.id, pr.id",
+    // NULL keys never match, even against NULL index entries.
+    "SELECT * FROM pt LEFT JOIN pr ON pt.k = pr.k ORDER BY pt.id, pr.id",
+    "SELECT * FROM pt JOIN pr ON pt.k = pr.k ORDER BY pt.id, pr.id",
+    // rowid probe: numeric affinity and integral reals.
+    "SELECT * FROM pt LEFT JOIN pr ON pt.k = pr.id ORDER BY pt.id, pr.id",
+    "SELECT * FROM pt LEFT JOIN pr ON pt.id = pr.id ORDER BY pt.id, pr.id",
+    "SELECT * FROM pl LEFT JOIN pr ON pl.k = pr.k ORDER BY pl.id, pr.id",
+    "SELECT * FROM pl LEFT JOIN pr ON pl.k + 0 = pr.id ORDER BY pl.id, pr.id",
+    // A probe expression that references the joined table must not be
+    // evaluated against the left rows alone.
+    "SELECT * FROM pl JOIN pr ON pr.k * 1 = pr.k ORDER BY pl.id, pr.id",
+    "SELECT * FROM pl JOIN pr ON pr.k = pr.k + pl.id ORDER BY pl.id, pr.id",
+    // Collation: the index is only usable when it matches the comparison.
+    "SELECT * FROM pm LEFT JOIN pn ON pm.k = pn.k ORDER BY pm.id, pn.id",
+    "SELECT * FROM pm JOIN pn ON pn.k = pm.k ORDER BY pm.id, pn.id",
+    "SELECT * FROM pt LEFT JOIN pn ON pt.k = pn.k ORDER BY pt.id, pn.id",
+    "SELECT * FROM pl LEFT JOIN pc ON pl.k = pc.k ORDER BY pl.id, pc.id",
+    // The USING probe path.
+    "SELECT * FROM pt LEFT JOIN pr USING(k) ORDER BY pt.id, pr.id",
+    "SELECT * FROM pt JOIN pr USING(k) ORDER BY pt.id, pr.id",
+    "SELECT * FROM pm LEFT JOIN pn USING(k) ORDER BY pm.id, pn.id",
+];
+
+/// Names that appear twice on the left of a RIGHT/FULL join are ambiguous.
+const AMBIGUOUS_USING_QUERIES: &[&str] = &[
+    "SELECT * FROM a1 JOIN a2 ON 1 RIGHT JOIN a3 USING(x)",
+    "SELECT * FROM a1 JOIN a2 ON 1 FULL JOIN a3 USING(x)",
+    "SELECT * FROM a1 JOIN a2 ON 1 NATURAL RIGHT JOIN a3",
+    "SELECT * FROM a1 JOIN a2 ON 1 NATURAL FULL JOIN a3",
+];
+
+/// A RIGHT join's merged column uses the right column's collation, while the
+/// left column keeps its own.
+const RIGHT_USING_METADATA_QUERIES: &[&str] = &[
+    "SELECT k = 'abc', ln.k = 'abc', rn.k = 'abc' FROM ln RIGHT JOIN rn USING(k) ORDER BY rn.id",
+    "SELECT typeof(k), typeof(ln.k), typeof(rn.k) FROM ln RIGHT JOIN rn USING(k) ORDER BY rn.id",
+    "SELECT k = 'abc', ln.k = 'abc', rn.k = 'abc' FROM ln FULL JOIN rn USING(k) ORDER BY ln.id, rn.id",
+];
+
+/// A NULL-extended side still has a rowid: it reads as NULL, it is not an
+/// unknown column.
+const NULL_EXTENDED_ROWID_QUERIES: &[&str] = &[
+    "SELECT rt.rowid, st.rowid FROM rt LEFT JOIN st ON rt.k = st.k ORDER BY rt.id",
+    "SELECT rt.rowid, st.rowid FROM rt RIGHT JOIN st ON rt.k = st.k ORDER BY st.id",
+    "SELECT rt.rowid, st.rowid FROM rt FULL JOIN st ON rt.k = st.k ORDER BY rt.id, st.id",
+    "SELECT rt.rowid, st.rowid FROM rt LEFT JOIN st USING(k) ORDER BY rt.id",
+];
+
+/// An ORDER BY ordinal that points into `*` must sort the merged column with
+/// the merged column's collation.
+const ORDER_ORDINAL_COLLATION_QUERIES: &[&str] = &[
+    "SELECT * FROM oc1 FULL JOIN oc2 USING(k) ORDER BY 1",
+    "SELECT * FROM oc1 FULL JOIN oc2 USING(k) ORDER BY k",
+    "SELECT * FROM oc1 FULL JOIN oc2 USING(k) ORDER BY 1 DESC",
+    "SELECT * FROM ln FULL JOIN rn USING(k) ORDER BY 2",
+    "SELECT * FROM ln LEFT JOIN rn USING(k) ORDER BY 2",
 ];

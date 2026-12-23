@@ -1,0 +1,662 @@
+#[allow(clippy::wildcard_imports)]
+use super::*;
+
+pub(in crate::exec) fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
+    execute_select_with_outer(pager, select, None)
+}
+
+pub(in crate::exec) fn execute_select_with_outer(
+    pager: &mut Pager,
+    select: &Select,
+    outer: Option<&RowContext<'_>>,
+) -> Result<QueryResult> {
+    if outer.is_some() {
+        return execute_select_inner(pager, select, outer);
+    }
+    // A top-level SELECT owns the subquery cache; nested scopes share it.
+    SUBQUERY_CACHE.with(|cache| *cache.borrow_mut() = Some(HashMap::new()));
+    let result = execute_select_inner(pager, select, outer);
+    SUBQUERY_CACHE.with(|cache| *cache.borrow_mut() = None);
+    result
+}
+
+pub(in crate::exec) fn execute_select_inner(
+    pager: &mut Pager,
+    select: &Select,
+    outer: Option<&RowContext<'_>>,
+) -> Result<QueryResult> {
+    if outer.is_none()
+        && vector_enabled()
+        && let Some(result) = try_vector_select(pager, select)?
+    {
+        return Ok(result);
+    }
+    Ok(execute_select_scalar(pager, select, outer)?.result)
+}
+
+/// Runs a query body, returning its result.
+pub(in crate::exec) fn execute_query(pager: &mut Pager, query: &Query) -> Result<QueryResult> {
+    match query {
+        Query::Select(select) => execute_select(pager, select),
+        Query::Compound(compound) => execute_compound(pager, compound),
+    }
+}
+
+/// Whether the vectorized path is allowed (the `RUSTY_VECTOR` environment
+/// variable can turn it off with `RUSTY_VECTOR=off`).
+pub(in crate::exec) fn vector_enabled() -> bool {
+    vector_switch(std::env::var("RUSTY_VECTOR").ok().as_deref())
+}
+
+pub(in crate::exec) fn vector_switch(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| value.eq_ignore_ascii_case("off"))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn execute_select_scalar(
+    pager: &mut Pager,
+    select: &Select,
+    outer: Option<&RowContext<'_>>,
+) -> Result<SelectOutput> {
+    let mut select = select.clone();
+    normalize_select(pager, &mut select)?;
+    // Select-list aliases are visible in GROUP BY, HAVING and ORDER BY (a
+    // SQLite extension), including from inside a subquery.
+    let alias_scope = select.clone();
+    for group in &mut select.group_by {
+        *group = resolve_aliases(group, &alias_scope)?;
+    }
+    if let Some(having) = &mut select.having {
+        *having = resolve_aliases(having, &alias_scope)?;
+    }
+    for term in &mut select.order_by {
+        term.expr = resolve_aliases(&term.expr, &alias_scope)?;
+    }
+    let select = &select;
+
+    validate_select_windows(select)?;
+
+    // The FROM clause is loaded before WHERE aliases are resolved: a real
+    // column always wins over a select alias in WHERE, so the alias needs to
+    // know which column names the FROM scope actually exposes.
+    //
+    // LIMIT/OFFSET are evaluated once here: a plain scan over a recursive CTE
+    // can stop the recursion once it has enough rows, exactly as SQLite does.
+    let (limit, offset) = row_limits(pager, select)?;
+    let row_cap = if outer_cap_applies(select) {
+        limit.map(|limit| limit.saturating_add(offset))
+    } else {
+        None
+    };
+    let mut source = load_from(pager, &select.from, select.filter.as_ref(), outer, row_cap)?;
+
+    if let Some(filter) = &select.filter {
+        let filter = resolve_where_aliases(filter, select, &source.tables)?;
+        let mut kept = Vec::with_capacity(source.rows.len());
+        for row in source.rows.drain(..) {
+            let keep = {
+                let scope = row_scope(&source.tables, &row);
+                let context = RowContext::nested(&scope, outer);
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                eval::is_truthy(&eval::eval_with(&filter, &context, &mut hooks)?)
+            };
+            if keep {
+                kept.push(row);
+            }
+        }
+        source.rows = kept;
+    }
+
+    let order_terms = select
+        .order_by
+        .iter()
+        .map(|term| {
+            Ok((
+                resolve_order_term(&term.expr, select, &source)?,
+                term.descending,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let group_by = select
+        .group_by
+        .iter()
+        .map(|expr| resolve_order_expr(expr, select))
+        .collect::<Result<Vec<_>>>()?;
+    let having = select
+        .having
+        .as_ref()
+        .map(|having| resolve_aliases(having, select))
+        .transpose()?;
+    let columns = output_columns(&source, select)?;
+    let column_metas = output_column_metas(&source, select, outer);
+    let order_collations: Vec<Collation> = order_terms
+        .iter()
+        .map(|(expr, _)| scope_collation(expr, &source.tables, outer))
+        .collect();
+
+    // The rows windows run over: one per group for an aggregate query, one
+    // per source row otherwise.
+    let aggregate_query = is_aggregate_query(select, &order_terms);
+    let mut eval_rows: Vec<EvalRow> = Vec::new();
+    if aggregate_query {
+        for group in group_indices(&source, &group_by, outer, pager)? {
+            if let Some(having) = &having {
+                let group_rows: Vec<&SourceRow> =
+                    group.iter().map(|&index| &source.rows[index]).collect();
+                if !eval::is_truthy(&eval_group(having, &group_rows, &source, outer, pager)?) {
+                    continue;
+                }
+            }
+            eval_rows.push(EvalRow {
+                row: None,
+                group: Some(group),
+            });
+        }
+    } else {
+        for index in 0..source.rows.len() {
+            eval_rows.push(EvalRow {
+                row: Some(index),
+                group: None,
+            });
+        }
+    }
+
+    // Window values are computed after grouping and HAVING, before ORDER BY
+    // and LIMIT, once per occurrence in each select-list item and order term.
+    let item_windows = select
+        .items
+        .iter()
+        .map(|item| match item {
+            SelectItem::Expr { expr, .. } => {
+                compute_expr_windows(expr, select, &eval_rows, &source, outer, &mut *pager)
+            }
+            SelectItem::Wildcard => Ok(Vec::new()),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let order_windows = order_terms
+        .iter()
+        .map(|(expr, _)| {
+            compute_expr_windows(expr, select, &eval_rows, &source, outer, &mut *pager)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut rows: Vec<KeyedRow> = Vec::new();
+    for (row_index, eval_row) in eval_rows.iter().enumerate() {
+        let order_keys = order_terms
+            .iter()
+            .zip(&order_collations)
+            .zip(&order_windows)
+            .map(|(((expr, _), collation), windows)| {
+                let mut counter = 0;
+                let expr = substitute_window_values(expr, windows, &mut counter, row_index);
+                Ok((
+                    eval_eval_row(&expr, eval_row, &source, outer, pager)?,
+                    *collation,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut projected = Vec::new();
+        for (item, windows) in select.items.iter().zip(&item_windows) {
+            match item {
+                SelectItem::Wildcard => {
+                    if let Some(group) = &eval_row.group {
+                        if let Some(&index) = group.first() {
+                            projected.extend(visible_row_values(&source, &source.rows[index]));
+                        } else {
+                            projected.extend(std::iter::repeat_n(
+                                Value::Null,
+                                visible_column_count(&source.tables),
+                            ));
+                        }
+                    } else {
+                        let index = eval_row.row.expect("plain rows have a source row");
+                        projected.extend(visible_row_values(&source, &source.rows[index]));
+                    }
+                }
+                SelectItem::Expr { expr, .. } => {
+                    let mut counter = 0;
+                    let expr = substitute_window_values(expr, windows, &mut counter, row_index);
+                    projected.push(eval_eval_row(&expr, eval_row, &source, outer, pager)?);
+                }
+            }
+        }
+        rows.push((order_keys, projected));
+    }
+
+    if !select.distinct
+        && let Some(limit) = limit
+    {
+        let boundary = limit.saturating_add(offset);
+        if rows.len() > boundary {
+            if order_terms.is_empty() {
+                // No ORDER BY: keep the natural scan order, which is what
+                // SQLite returns for a scalar subquery's first row.
+                rows.truncate(boundary);
+            } else {
+                // Only the first `boundary` rows can survive, so partition in
+                // linear time and sort just those.
+                rows.select_nth_unstable_by(boundary, |(left, _), (right, _)| {
+                    compare_order_keys(left, right, &order_terms)
+                });
+                rows.truncate(boundary);
+            }
+        }
+    }
+    sort_rows_by_keys(&mut rows, &order_terms);
+    if select.distinct {
+        rows = dedupe(rows);
+    }
+
+    let rows = rows
+        .into_iter()
+        .skip(offset)
+        .take(limit.unwrap_or(usize::MAX))
+        .map(|(_, row)| row)
+        .collect();
+    Ok(SelectOutput {
+        result: QueryResult { columns, rows },
+        columns: column_metas,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized execution
+// ---------------------------------------------------------------------------
+
+/// Runs a SELECT through the vectorized pipeline when it is supported.
+///
+/// Returns `None` whenever anything is outside the fast path, so the caller
+/// falls back to [`execute_select_scalar`].
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn try_vector_select(
+    pager: &mut Pager,
+    select: &Select,
+) -> Result<Option<QueryResult>> {
+    if select.with.is_some()
+        || select.distinct
+        || !select.order_by.is_empty()
+        || !select.window_defs.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || select.from.len() != 1
+    {
+        return Ok(None);
+    }
+    let table_ref = &select.from[0];
+    if table_ref.schema.as_deref().is_some_and(|schema| {
+        !schema.eq_ignore_ascii_case("main") && !schema.eq_ignore_ascii_case("temp")
+    }) {
+        // The vector path scans with the main pager only.
+        return Ok(None);
+    }
+    if !matches!(table_ref.source, TableSource::Table(_))
+        || table_ref.join != JoinKind::Plain
+        || !matches!(table_ref.constraint, JoinConstraint::None)
+        || !table_ref.column_aliases.is_empty()
+    {
+        return Ok(None);
+    }
+    let Ok(info) = table_info(pager, table_ref) else {
+        // Views (and unknown names) have no table definition: use the old path.
+        return Ok(None);
+    };
+    if info.without_rowid {
+        return Ok(None);
+    }
+    if info
+        .def
+        .as_ref()
+        .is_some_and(|def| def.columns.iter().any(|column| column.generated.is_some()))
+    {
+        // Generated columns need expression evaluation per row: use the
+        // general path.
+        return Ok(None);
+    }
+
+    if !select.items.iter().all(|item| match item {
+        SelectItem::Wildcard => true,
+        SelectItem::Expr { expr, .. } => vector_expr_supported(expr, &info),
+    }) || select
+        .filter
+        .as_ref()
+        .is_some_and(|expr| !vector_expr_supported(expr, &info))
+        || select
+            .group_by
+            .iter()
+            .any(|expr| !vector_expr_supported(expr, &info))
+        || select
+            .having
+            .as_ref()
+            .is_some_and(|expr| !vector_expr_supported(expr, &info))
+    {
+        return Ok(None);
+    }
+
+    let layout = ColumnLayout {
+        table: info.name.clone(),
+        columns: info.columns.clone(),
+        collations: info.collations.clone(),
+        affinities: info.affinities.clone(),
+    };
+    let bounds = select
+        .filter
+        .as_ref()
+        .and_then(|filter| rowid_bounds(filter, &info));
+    if bounds.is_none()
+        && select.filter.as_ref().is_some_and(|filter| {
+            equality_probe(filter, &info.columns, &info.collations, &info.indexes).is_some()
+        })
+    {
+        // The indexed probe returns rows in index order, which the scan
+        // cannot reproduce: keep the old path.
+        return Ok(None);
+    }
+
+    let aggregate_query = is_aggregate_query(select, &[]);
+    if aggregate_query {
+        return vector_aggregate(pager, select, &info, &layout, bounds);
+    }
+    vector_project(pager, select, &info, &layout, bounds)
+}
+
+pub(in crate::exec) fn vector_input(
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    filter: Option<&Expr>,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+) -> Result<VectorInput> {
+    let mut spec = ScanSpec::new(info.root, info.columns.len());
+    spec.alias_indices.clone_from(&info.alias_indices);
+    spec.affinities.clone_from(&info.affinities);
+    for (index, expr) in &info.defaults {
+        spec.defaults.push((
+            *index,
+            eval_constant(expr)?
+                .apply_affinity(info.affinities.get(*index).copied().unwrap_or_default()),
+        ));
+    }
+    spec.start = bounds.and_then(|bounds| bounds.0);
+    spec.end = bounds.and_then(|bounds| bounds.1);
+    spec.batch_rows = DEFAULT_BATCH_ROWS;
+    Ok(VectorInput {
+        scan: TableScan::new(spec),
+        filter: filter.map(|expr| Filter::compile(expr, layout)),
+        layout: layout.clone(),
+    })
+}
+
+pub(in crate::exec) fn vector_project(
+    pager: &mut Pager,
+    select: &Select,
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+) -> Result<Option<QueryResult>> {
+    let Some(expressions) = vector_item_expressions(select, info, false) else {
+        return Ok(None);
+    };
+    let columns = output_columns(&vector_source(info), select)?;
+    let project = Project::new(expressions);
+    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds)?;
+
+    let mut rows = Vec::new();
+    while let Some(batch) = input.scan.next_batch(pager)? {
+        let batch = match &input.filter {
+            Some(filter) => filter.apply(&batch, &input.layout)?,
+            None => batch,
+        };
+        rows.extend(project.apply(&batch, &input.layout)?.rows());
+    }
+    Ok(Some(QueryResult { columns, rows }))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn vector_aggregate(
+    pager: &mut Pager,
+    select: &Select,
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+) -> Result<Option<QueryResult>> {
+    if select.filter.as_ref().is_some_and(contains_aggregate) {
+        return Ok(None);
+    }
+    let group_by = select
+        .group_by
+        .iter()
+        .map(|expr| resolve_order_expr(expr, select))
+        .collect::<Result<Vec<_>>>()?;
+    if group_by.iter().any(contains_aggregate) {
+        return Ok(None);
+    }
+    let having = select
+        .having
+        .as_ref()
+        .map(|having| resolve_aliases(having, select))
+        .transpose()?;
+    let Some(item_expressions) = vector_item_expressions(select, info, true) else {
+        return Ok(None);
+    };
+    let columns = output_columns(&vector_source(info), select)?;
+
+    let mut aggregates: Vec<AggregateSpec> = Vec::new();
+    for expression in &item_expressions {
+        if collect_aggregates(expression, &mut aggregates).is_err() {
+            return Ok(None);
+        }
+    }
+    if let Some(having) = &having
+        && collect_aggregates(having, &mut aggregates).is_err()
+    {
+        return Ok(None);
+    }
+    if aggregates.iter().any(|spec| spec.check_arity().is_err()) {
+        return Ok(None);
+    }
+
+    let table = layout.table_row(&[]);
+    let context = RowContext::new(std::slice::from_ref(&table));
+    let mut synthetic = ColumnLayout {
+        table: info.name.clone(),
+        columns: Vec::new(),
+        collations: Vec::new(),
+        affinities: Vec::new(),
+    };
+    for (index, expression) in group_by.iter().enumerate() {
+        synthetic.columns.push(group_column_name(index));
+        synthetic
+            .collations
+            .push(eval::sort_collation(expression, &context));
+        synthetic
+            .affinities
+            .push(eval::expression_affinity(expression, &context).unwrap_or(Affinity::Blob));
+    }
+    for index in 0..aggregates.len() {
+        synthetic.columns.push(aggregate_column_name(index));
+        synthetic.collations.push(Collation::Binary);
+        synthetic.affinities.push(Affinity::Blob);
+    }
+
+    let mut projected = Vec::with_capacity(item_expressions.len());
+    for expression in &item_expressions {
+        match substitute_vector_expr(expression, &group_by, &aggregates) {
+            Ok(expression) => projected.push(expression),
+            Err(_) => return Ok(None),
+        }
+    }
+    let having = match &having {
+        Some(having) => match substitute_vector_expr(having, &group_by, &aggregates) {
+            Ok(having) => Some(having),
+            Err(_) => return Ok(None),
+        },
+        None => None,
+    };
+
+    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds)?;
+    let mut aggregate = HashAggregate::new(group_by, aggregates, layout.clone());
+    while let Some(batch) = input.scan.next_batch(pager)? {
+        let batch = match &input.filter {
+            Some(filter) => filter.apply(&batch, &input.layout)?,
+            None => batch,
+        };
+        aggregate.push(&batch)?;
+    }
+    let grouped = aggregate.finish()?;
+    let grouped = match &having {
+        Some(having) => Filter::general(having).apply(&grouped, &synthetic)?,
+        None => grouped,
+    };
+    let rows = Project::new(projected).apply(&grouped, &synthetic)?.rows();
+    Ok(Some(QueryResult { columns, rows }))
+}
+
+/// The select list as expressions, expanding `*`.
+pub(in crate::exec) fn vector_item_expressions(
+    select: &Select,
+    info: &TableInfo,
+    aggregate: bool,
+) -> Option<Vec<Expr>> {
+    let mut expressions = Vec::new();
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard => {
+                if aggregate {
+                    // A grouped wildcard reads bare columns from an
+                    // arbitrary row: keep the old path.
+                    return None;
+                }
+                for column in &info.columns {
+                    expressions.push(Expr::Column {
+                        table: None,
+                        name: column.clone(),
+                    });
+                }
+            }
+            SelectItem::Expr { expr, .. } => expressions.push(expr.clone()),
+        }
+    }
+    Some(expressions)
+}
+
+/// Table metadata for `output_columns`, without any rows.
+pub(in crate::exec) fn vector_source(info: &TableInfo) -> Source {
+    Source {
+        tables: vec![SourceTable::new(
+            info.name.clone(),
+            info.columns.clone(),
+            info.collations.clone(),
+            info.affinities.clone(),
+        )],
+        rows: Vec::new(),
+    }
+}
+
+/// Whether an expression can run on the vectorized path.
+///
+/// Rejects windows, subqueries and any column the base table does not have
+/// (rowid pseudo-columns included), so the fast path never changes meaning.
+pub(in crate::exec) fn vector_expr_supported(expr: &Expr, info: &TableInfo) -> bool {
+    match expr {
+        Expr::Column { table, name } => {
+            if name == "*" {
+                return true;
+            }
+            table
+                .as_deref()
+                .is_none_or(|qualifier| qualifier.eq_ignore_ascii_case(&info.name))
+                && info
+                    .columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(name))
+        }
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => true,
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => vector_expr_supported(expr, info),
+        Expr::Binary { left, right, .. } => {
+            vector_expr_supported(left, info) && vector_expr_supported(right, info)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            vector_expr_supported(expr, info)
+                && vector_expr_supported(low, info)
+                && vector_expr_supported(high, info)
+        }
+        Expr::InList { expr, list, .. } => {
+            vector_expr_supported(expr, info)
+                && list.iter().all(|item| vector_expr_supported(item, info))
+        }
+        Expr::Function { name, args, .. } => {
+            // A window-only function without OVER is an error the old path
+            // reports precisely; do not turn it into "no such function".
+            !is_window_only_function(name)
+                && args.iter().all(|arg| vector_expr_supported(arg, info))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            vector_expr_supported(expr, info)
+                && vector_expr_supported(pattern, info)
+                && escape
+                    .as_deref()
+                    .is_none_or(|escape| vector_expr_supported(escape, info))
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref()
+                .is_none_or(|base| vector_expr_supported(base, info))
+                && whens.iter().all(|(when, then)| {
+                    vector_expr_supported(when, info) && vector_expr_supported(then, info)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|expr| vector_expr_supported(expr, info))
+        }
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_none_or(|message| vector_expr_supported(message, info)),
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Row(_)
+        | Expr::Window { .. } => false,
+    }
+}
+
+/// The expression of a `(SELECT expr)` subquery that has no FROM and nothing
+/// that would make inlining it change its meaning.
+pub(in crate::exec) fn trivial_scalar_query(query: &Query) -> Option<&Expr> {
+    let Query::Select(select) = query else {
+        return None;
+    };
+    trivial_scalar_select(select)
+}
+
+pub(in crate::exec) fn trivial_scalar_select(select: &Select) -> Option<&Expr> {
+    if select.with.is_some()
+        || !select.from.is_empty()
+        || select.filter.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.window_defs.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+    {
+        return None;
+    }
+    let [SelectItem::Expr { expr, .. }] = select.items.as_slice() else {
+        return None;
+    };
+    if contains_aggregate(expr) || contains_window(expr) {
+        return None;
+    }
+    Some(expr)
+}

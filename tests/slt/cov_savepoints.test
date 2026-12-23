@@ -1,0 +1,137 @@
+# Savepoints: nesting, release, rollback-to and reuse.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO t VALUES (0,'base')
+
+# A savepoint outside BEGIN starts an implicit transaction.
+statement ok
+SAVEPOINT sp_outer
+
+statement ok
+INSERT INTO t VALUES (1,'one')
+
+statement ok
+SAVEPOINT sp_inner
+
+statement ok
+INSERT INTO t VALUES (2,'two')
+
+statement ok
+ROLLBACK TO sp_inner
+
+statement ok
+INSERT INTO t VALUES (3,'three')
+
+query IT nosort
+SELECT id, v FROM t ORDER BY id
+----
+0 base
+1 one
+3 three
+
+statement ok
+RELEASE sp_outer
+
+query IT nosort
+SELECT id, v FROM t ORDER BY id
+----
+0 base
+1 one
+3 three
+
+# Rollback to a savepoint does not end it: work can continue and be released.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (4,'four')
+
+statement ok
+SAVEPOINT s
+
+statement ok
+INSERT INTO t VALUES (5,'five')
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+INSERT INTO t VALUES (6,'six')
+
+statement ok
+RELEASE s
+
+statement ok
+COMMIT
+
+query IT nosort
+SELECT id, v FROM t ORDER BY id
+----
+0 base
+1 one
+3 three
+4 four
+6 six
+
+# Duplicate savepoint names: ROLLBACK TO and RELEASE use the innermost.
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT dup
+
+statement ok
+INSERT INTO t VALUES (7,'seven')
+
+statement ok
+SAVEPOINT dup
+
+statement ok
+INSERT INTO t VALUES (8,'eight')
+
+statement ok
+ROLLBACK TO dup
+
+statement ok
+RELEASE dup
+
+statement ok
+COMMIT
+
+query IT nosort
+SELECT id, v FROM t ORDER BY id
+----
+0 base
+1 one
+3 three
+4 four
+6 six
+7 seven
+
+# A plain ROLLBACK discards everything since BEGIN, savepoints included.
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s1
+
+statement ok
+INSERT INTO t VALUES (9,'nine')
+
+statement ok
+ROLLBACK
+
+query IT nosort
+SELECT id, v FROM t ORDER BY id
+----
+0 base
+1 one
+3 three
+4 four
+6 six
+7 seven

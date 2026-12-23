@@ -142,22 +142,6 @@ fn rename_column_rewrites_trigger_body_and_view() {
 }
 
 #[test]
-fn rename_table_moves_sqlite_sequence_row() {
-    assert_script(
-        "rename_table_sequence",
-        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, x);\
-         INSERT INTO t(x) VALUES(10), (20);\
-         DELETE FROM t WHERE x = 20;\
-         ALTER TABLE t RENAME TO u;\
-         SELECT name, seq FROM sqlite_sequence ORDER BY name;\
-         SELECT * FROM u ORDER BY id;\
-         INSERT INTO u(x) VALUES(30);\
-         SELECT * FROM u ORDER BY id;\
-         SELECT name, seq FROM sqlite_sequence ORDER BY name;",
-    );
-}
-
-#[test]
 fn rename_table_rewrites_references_in_another_table() {
     assert_script(
         "rename_table_references",
@@ -253,5 +237,316 @@ fn add_then_rename_then_drop_same_column() {
          SELECT * FROM t ORDER BY a;\
          INSERT INTO t(a, b) VALUES(3, 4);\
          SELECT * FROM t ORDER BY a;",
+    );
+}
+
+#[test]
+fn rename_table_keeps_trigger_name_and_rewrites_body() {
+    assert_script(
+        "rename_table_trigger_name",
+        "CREATE TABLE t(a);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.a); END;\
+         ALTER TABLE t RENAME TO u;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;\
+         INSERT INTO u VALUES(7);\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn rename_column_keeps_trigger_name_and_rewrites_body() {
+    assert_script(
+        "rename_column_trigger_name",
+        "CREATE TABLE t(a, b);\
+         CREATE TRIGGER a AFTER INSERT ON t BEGIN INSERT INTO t VALUES(new.a + 1, 2); END;\
+         ALTER TABLE t RENAME COLUMN a TO z;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;\
+         INSERT INTO t VALUES(5, 6);\
+         SELECT * FROM t ORDER BY 1;",
+    );
+}
+
+#[test]
+fn rename_table_rewrites_self_reference() {
+    assert_script(
+        "rename_table_self_reference",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, parent REFERENCES t(id));\
+         INSERT INTO t VALUES(1, NULL), (2, 1);\
+         ALTER TABLE t RENAME TO u;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;\
+         SELECT * FROM u ORDER BY id;",
+    );
+}
+
+#[test]
+fn rename_table_skips_new_old_and_insert_column_lists() {
+    assert_script(
+        "rename_table_trigger_columns",
+        "CREATE TABLE t(t, a);\
+         CREATE TABLE other(t);\
+         CREATE TABLE hold(t);\
+         CREATE TRIGGER tr AFTER INSERT ON other BEGIN \
+             INSERT INTO t(t) VALUES(new.t); \
+             INSERT INTO hold(t) VALUES(new.t); \
+         END;\
+         ALTER TABLE t RENAME TO u;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;\
+         INSERT INTO other VALUES(4);\
+         SELECT * FROM u;\
+         SELECT * FROM hold;",
+    );
+}
+
+#[test]
+fn rename_table_keeps_view_alias_qualifier() {
+    assert_script(
+        "rename_table_view_alias",
+        "CREATE TABLE t(a);\
+         INSERT INTO t VALUES(1);\
+         CREATE VIEW v AS SELECT t.a FROM t AS t;\
+         ALTER TABLE t RENAME TO u;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;\
+         SELECT * FROM v;",
+    );
+}
+
+#[test]
+fn rename_column_keeps_type_names_and_defaults() {
+    assert_script(
+        "rename_column_type_default",
+        "CREATE TABLE t(a, b a, c DEFAULT a, d CHECK(d > a), e AS (a + 1));\
+         ALTER TABLE t RENAME COLUMN a TO z;\
+         SELECT sql FROM sqlite_schema WHERE name = 't';",
+    );
+}
+
+#[test]
+fn rename_column_rewrites_table_constraints() {
+    assert_script(
+        "rename_column_table_constraints",
+        "CREATE TABLE t(a, b, UNIQUE(a), PRIMARY KEY(a, b), CHECK(a > 0));\
+         INSERT INTO t VALUES(1, 2);\
+         ALTER TABLE t RENAME COLUMN a TO z;\
+         SELECT sql FROM sqlite_schema WHERE name = 't';\
+         SELECT * FROM t;",
+    );
+}
+
+#[test]
+fn rename_table_moves_sqlite_sequence_row() {
+    assert_script(
+        "rename_table_sequence",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, x);\
+         INSERT INTO t(x) VALUES(10), (20);\
+         DELETE FROM t WHERE x = 20;\
+         ALTER TABLE t RENAME TO u;\
+         SELECT name, seq FROM sqlite_sequence ORDER BY name;\
+         SELECT * FROM u ORDER BY id;\
+         INSERT INTO u(x) VALUES(30);\
+         SELECT * FROM u ORDER BY id;\
+         SELECT name, seq FROM sqlite_sequence ORDER BY name;",
+    );
+}
+
+#[test]
+fn rename_table_sequence_is_case_insensitive() {
+    assert_script(
+        "rename_table_sequence_case",
+        "CREATE TABLE T(id INTEGER PRIMARY KEY AUTOINCREMENT, x);\
+         INSERT INTO T(x) VALUES(1), (2);\
+         DELETE FROM T;\
+         ALTER TABLE t RENAME TO u;\
+         SELECT name, seq FROM sqlite_sequence ORDER BY name;\
+         INSERT INTO u(x) VALUES(9);\
+         SELECT * FROM u ORDER BY id;\
+         SELECT name, seq FROM sqlite_sequence ORDER BY name;",
+    );
+}
+
+#[test]
+fn rename_table_sequence_with_existing_row_for_new_name() {
+    assert_script(
+        "rename_table_sequence_duplicate",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, x);\
+         INSERT INTO t(x) VALUES(1), (2);\
+         INSERT INTO sqlite_sequence VALUES('u', 50);\
+         ALTER TABLE t RENAME TO u;\
+         SELECT name, seq FROM sqlite_sequence ORDER BY seq;\
+         INSERT INTO u(x) VALUES(3);\
+         SELECT * FROM u ORDER BY id;\
+         SELECT name, seq FROM sqlite_sequence ORDER BY seq;",
+    );
+}
+
+#[test]
+fn rename_table_sequence_in_savepoint_rolls_back() {
+    assert_script(
+        "rename_table_sequence_savepoint",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, x);\
+         INSERT INTO t(x) VALUES(1), (2);\
+         BEGIN;\
+         ALTER TABLE t RENAME TO u;\
+         SAVEPOINT s;\
+         ALTER TABLE u RENAME TO v;\
+         ROLLBACK TO s;\
+         SELECT name, seq FROM sqlite_sequence ORDER BY name;\
+         SELECT * FROM u ORDER BY id;\
+         ROLLBACK;\
+         SELECT name, seq FROM sqlite_sequence ORDER BY name;\
+         SELECT * FROM t ORDER BY id;",
+    );
+}
+
+#[test]
+fn rename_column_keeps_index_name() {
+    assert_script(
+        "rename_column_index_name",
+        "CREATE TABLE t(i, b);\
+         CREATE INDEX i ON t(i);\
+         ALTER TABLE t RENAME COLUMN i TO z;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;",
+    );
+}
+
+#[test]
+fn rename_table_skips_update_of_column_list() {
+    assert_script(
+        "rename_table_update_of",
+        "CREATE TABLE t(t, a);\
+         CREATE TRIGGER tr AFTER UPDATE OF t ON t BEGIN SELECT 1; END;\
+         ALTER TABLE t RENAME TO u;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;",
+    );
+}
+
+#[test]
+fn drop_column_guarded_by_object_named_like_column() {
+    assert_both_fail(
+        "drop_column_object_name",
+        "CREATE TABLE t(a, b);\
+         CREATE TRIGGER a AFTER INSERT ON t BEGIN SELECT new.a; END;",
+        "ALTER TABLE t DROP COLUMN a;",
+    );
+}
+
+#[test]
+fn add_column_goes_before_named_table_constraint() {
+    assert_script(
+        "add_column_named_constraint",
+        "CREATE TABLE t(a, CONSTRAINT c CHECK(a > 0));\
+         INSERT INTO t VALUES(1);\
+         ALTER TABLE t ADD COLUMN b DEFAULT 2;\
+         SELECT sql FROM sqlite_schema WHERE name = 't';\
+         SELECT * FROM t;",
+    );
+}
+
+#[test]
+fn drop_middle_column_keeps_table_constraint() {
+    assert_script(
+        "drop_middle_column_constraint",
+        "CREATE TABLE t(a, b, c, UNIQUE(a, c));\
+         INSERT INTO t VALUES(1, 2, 3);\
+         ALTER TABLE t DROP COLUMN b;\
+         SELECT sql FROM sqlite_schema WHERE name = 't';\
+         SELECT * FROM t;\
+         INSERT INTO t VALUES(4, 5), (4, 6);",
+    );
+}
+
+#[test]
+fn rename_table_does_not_conflict_with_trigger_name() {
+    assert_script(
+        "rename_table_trigger_name_conflict",
+        "CREATE TABLE t(a);\
+         CREATE TRIGGER u AFTER INSERT ON t BEGIN SELECT 1; END;\
+         ALTER TABLE t RENAME TO u;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;\
+         INSERT INTO u VALUES(5);",
+    );
+}
+
+#[test]
+fn rename_column_resolves_trigger_column_list_and_new_columns() {
+    assert_script(
+        "rename_column_trigger_resolution",
+        "CREATE TABLE t(a, b);\
+         CREATE TABLE other(a);\
+         CREATE TRIGGER tr AFTER INSERT ON other BEGIN \
+             INSERT INTO t(a) VALUES(new.a); \
+             SELECT new.a; \
+         END;\
+         ALTER TABLE t RENAME COLUMN a TO z;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;",
+    );
+}
+
+#[test]
+fn rename_column_rewrites_new_column_on_own_trigger() {
+    assert_script(
+        "rename_column_new_own_trigger",
+        "CREATE TABLE t(a, b);\
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT new.a; END;\
+         ALTER TABLE t RENAME COLUMN a TO z;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;",
+    );
+}
+
+#[test]
+fn rename_column_keeps_unrelated_view_column() {
+    assert_script(
+        "rename_column_unrelated_view",
+        "CREATE TABLE t(a, b);\
+         CREATE TABLE other(a);\
+         CREATE VIEW v AS SELECT a FROM other;\
+         ALTER TABLE t RENAME COLUMN a TO z;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;",
+    );
+}
+
+#[test]
+fn rename_column_rewrites_references_column_lists() {
+    assert_script(
+        "rename_column_references",
+        "CREATE TABLE parent(id);\
+         CREATE TABLE other(id);\
+         CREATE TABLE child(x REFERENCES parent(id), y REFERENCES other(id));\
+         ALTER TABLE parent RENAME COLUMN id TO ident;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;",
+    );
+}
+
+#[test]
+fn rename_table_rejects_invalid_trigger_column() {
+    assert_both_fail(
+        "rename_table_trigger_bad_column",
+        "CREATE TABLE t(a);\
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT t.a; END;",
+        "ALTER TABLE t RENAME TO u;",
+    );
+}
+
+#[test]
+fn rename_column_rejects_invalid_trigger_column() {
+    assert_both_fail(
+        "rename_column_trigger_bad_column",
+        "CREATE TABLE t(a, b);\
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT t.a; END;",
+        "ALTER TABLE t RENAME COLUMN a TO z;",
+    );
+}
+
+#[test]
+fn rename_table_rewrites_valid_trigger_subquery_qualifier() {
+    assert_script(
+        "rename_table_trigger_subquery",
+        "CREATE TABLE t(a, b);\
+         CREATE TABLE other(x);\
+         CREATE TRIGGER tr AFTER INSERT ON other BEGIN \
+             SELECT (SELECT a FROM t WHERE t.a = 1); \
+         END;\
+         ALTER TABLE t RENAME TO u;\
+         SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;",
     );
 }

@@ -1,0 +1,387 @@
+//! The page cache: a clock-evicting map of page number to shared bytes,
+//! bounded by `PRAGMA cache_size`.
+
+use std::rc::Rc;
+
+use super::Pager;
+
+impl Pager {
+    /// Marks a cached page as recently used.
+    pub(super) fn touch_cached(&mut self, page_number: u32) {
+        if let Some(referenced) = self.cache_ref.get_mut(&page_number) {
+            *referenced = true;
+        }
+    }
+
+    /// Adds a page to the cache and evicts clean pages beyond the limit.
+    pub(super) fn insert_cached(&mut self, page_number: u32, data: Rc<Vec<u8>>) {
+        let is_new = self.cache.insert(page_number, data).is_none();
+        self.cache_ref.insert(page_number, true);
+        if is_new {
+            self.cache_ring.push_back(page_number);
+        }
+        self.evict_to_limit();
+    }
+
+    /// The page cache limit from `PRAGMA cache_size`.
+    ///
+    /// A non-negative value is a page count; a negative value is KiB of
+    /// cache, like SQLite. The default is SQLite's -2000 (2000 KiB). A
+    /// negative value too small to hold a page yields a limit of zero, which
+    /// is valid: the cache then keeps only pages that cannot be evicted
+    /// (dirty ones).
+    fn cache_limit_pages(&self) -> usize {
+        let configured = self.cache_size.or_else(|| {
+            (self.header.default_cache_size != 0)
+                .then_some(i64::from(self.header.default_cache_size))
+        });
+        let value = configured.unwrap_or(-2000);
+        let pages = if value >= 0 {
+            value
+        } else {
+            value
+                .saturating_neg()
+                .saturating_mul(1024)
+                .checked_div(i64::from(self.header.page_size.max(1)))
+                .unwrap_or(0)
+        };
+        usize::try_from(pages).unwrap_or(usize::MAX)
+    }
+
+    /// Evicts clean pages until the cache fits its limit.
+    ///
+    /// The pager core calls this again whenever pages become evictable
+    /// (after a commit clears the dirty set or a savepoint rollback restores
+    /// one).
+    pub(super) fn evict_to_limit(&mut self) {
+        let limit = self.cache_limit_pages();
+        while self.cache.len() > limit {
+            if !self.evict_one() {
+                break;
+            }
+        }
+    }
+
+    /// Evicts one clean page with the clock algorithm. Returns whether a
+    /// page was evicted.
+    fn evict_one(&mut self) -> bool {
+        // Two passes are enough: the first clears reference bits, the
+        // second evicts a clean page. Dirty pages are always skipped.
+        let mut budget = self.cache_ring.len().saturating_mul(2).max(1);
+        while budget > 0 {
+            budget -= 1;
+            let Some(page_number) = self.cache_ring.pop_front() else {
+                return false;
+            };
+            if !self.cache.contains_key(&page_number) {
+                self.cache_ref.remove(&page_number);
+                continue;
+            }
+            if self.cache_ref.get(&page_number).copied().unwrap_or(false) {
+                self.cache_ref.insert(page_number, false);
+                self.cache_ring.push_back(page_number);
+                continue;
+            }
+            if self.dirty.contains(&page_number) {
+                // Never evict an uncommitted page: the journal may not hold
+                // it yet. Clean pages named by a savepoint snapshot are safe
+                // to evict: the snapshot owns its own `Rc` to the bytes.
+                self.cache_ring.push_back(page_number);
+                continue;
+            }
+            self.cache.remove(&page_number);
+            self.cache_ref.remove(&page_number);
+            return true;
+        }
+        false
+    }
+
+    /// Rebuilds the clock ring after the cache was replaced wholesale.
+    pub(super) fn reset_cache_ring(&mut self) {
+        self.cache_ring.clear();
+        self.cache_ref.clear();
+        let mut pages: Vec<u32> = self.cache.keys().copied().collect();
+        pages.sort_unstable();
+        for page_number in pages {
+            self.cache_ref.insert(page_number, true);
+            self.cache_ring.push_back(page_number);
+        }
+    }
+
+    /// Number of pages currently held in the page cache.
+    #[cfg(test)]
+    pub(super) fn cached_page_count(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// `PRAGMA cache_size` override for this connection.
+    #[must_use]
+    pub fn cache_size(&self) -> Option<i64> {
+        self.cache_size
+    }
+
+    /// Sets `PRAGMA cache_size`.
+    pub fn set_cache_size(&mut self, value: i64) {
+        self.cache_size = Some(value);
+        self.evict_to_limit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, rc::Rc};
+
+    use super::*;
+
+    /// An empty pager whose cache behaves like a file database's: pages are
+    /// clean and evictable. Clearing `dirty` is only sound because these
+    /// tests never commit or read through the file.
+    fn empty_pager(limit: i64) -> Pager {
+        let mut pager = Pager::open_memory().unwrap();
+        pager.dirty.clear();
+        pager.cache.clear();
+        pager.cache_ring.clear();
+        pager.cache_ref.clear();
+        pager.set_cache_size(limit);
+        pager
+    }
+
+    fn assert_cache_invariants(pager: &Pager, contents: &BTreeMap<u32, Vec<u8>>, step: u32) {
+        let limit = pager.cache_limit_pages();
+        let cached = pager.cached_page_count();
+        let dirty = pager.dirty.len();
+        // Over the limit only when every remaining page is unevictable.
+        assert!(
+            cached <= limit.max(dirty),
+            "step {step}: {cached} cached pages exceed max(limit {limit}, dirty {dirty})"
+        );
+        if cached > limit {
+            assert_eq!(
+                cached, dirty,
+                "step {step}: clean pages survived over the limit"
+            );
+        }
+        for (&page, data) in &pager.cache {
+            assert_eq!(
+                data.as_slice(),
+                contents.get(&page).unwrap().as_slice(),
+                "step {step}: page {page} has stale bytes"
+            );
+        }
+        for &page in &pager.dirty {
+            assert!(
+                pager.cache.contains_key(&page),
+                "step {step}: dirty page {page} was evicted"
+            );
+        }
+        let mut ring: Vec<u32> = pager.cache_ring.iter().copied().collect();
+        let mut sorted_ring = ring.clone();
+        sorted_ring.sort_unstable();
+        let mut keys: Vec<u32> = pager.cache.keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(sorted_ring, keys, "step {step}: ring and cache disagree");
+        ring.sort_unstable();
+        ring.dedup();
+        assert_eq!(
+            ring.len(),
+            pager.cache_ring.len(),
+            "step {step}: the ring handed out a page twice"
+        );
+        assert_eq!(
+            pager.cache_ref.len(),
+            pager.cache.len(),
+            "step {step}: reference bits and cache disagree"
+        );
+        for page in pager.cache.keys() {
+            assert!(
+                pager.cache_ref.contains_key(page),
+                "step {step}: page {page} has no reference bit"
+            );
+        }
+    }
+
+    #[test]
+    fn positive_cache_size_is_a_page_count() {
+        let mut pager = empty_pager(7);
+        assert_eq!(pager.cache_limit_pages(), 7);
+        pager.set_cache_size(1);
+        assert_eq!(pager.cache_limit_pages(), 1);
+    }
+
+    #[test]
+    fn zero_cache_size_keeps_no_clean_pages() {
+        let mut pager = empty_pager(0);
+        assert_eq!(pager.cache_limit_pages(), 0);
+        pager.insert_cached(2, Rc::new(vec![2]));
+        assert_eq!(pager.cached_page_count(), 0);
+    }
+
+    #[test]
+    fn negative_cache_size_is_kib() {
+        // 16 KiB of 4 KiB pages is four pages.
+        let mut pager = empty_pager(-16);
+        assert_eq!(pager.cache_limit_pages(), 4);
+        // 3 KiB cannot hold a whole 4 KiB page.
+        pager.set_cache_size(-3);
+        assert_eq!(pager.cache_limit_pages(), 0);
+        // The default is -2000 KiB: 500 pages of 4 KiB.
+        pager.cache_size = None;
+        assert_eq!(pager.cache_limit_pages(), 500);
+    }
+
+    #[test]
+    fn negative_limit_follows_the_page_size() {
+        let mut pager = empty_pager(-4);
+        assert_eq!(pager.cache_limit_pages(), 1); // 4 KiB of 4 KiB pages
+        pager.header.page_size = 1024;
+        assert_eq!(pager.cache_limit_pages(), 4); // 4 KiB of 1 KiB pages
+    }
+
+    #[test]
+    fn shrinking_the_limit_evicts_clean_pages_immediately() {
+        let mut pager = empty_pager(8);
+        for page in 1..=8 {
+            pager.insert_cached(page, Rc::new(vec![page as u8]));
+        }
+        assert_eq!(pager.cached_page_count(), 8);
+        pager.set_cache_size(3);
+        assert_eq!(pager.cached_page_count(), 3);
+    }
+
+    #[test]
+    fn shrinking_the_limit_keeps_dirty_pages() {
+        let mut pager = empty_pager(8);
+        for page in 1..=5 {
+            pager.dirty.insert(page);
+            pager.insert_cached(page, Rc::new(vec![page as u8]));
+        }
+        pager.set_cache_size(1);
+        assert_eq!(pager.cached_page_count(), 5);
+        for page in 1..=5 {
+            assert!(pager.cache.contains_key(&page));
+        }
+    }
+
+    #[test]
+    fn reinserting_a_page_keeps_a_single_ring_entry() {
+        let mut pager = empty_pager(8);
+        pager.insert_cached(2, Rc::new(vec![1]));
+        pager.insert_cached(2, Rc::new(vec![2]));
+        assert_eq!(
+            pager.cache_ring.iter().filter(|&&page| page == 2).count(),
+            1
+        );
+        assert_eq!(pager.cache.get(&2).unwrap().as_slice(), &[2]);
+        assert_eq!(pager.cache_ref.len(), 1);
+    }
+
+    #[test]
+    fn dirty_pages_survive_pressure_but_clean_pages_do_not() {
+        let mut pager = empty_pager(1);
+        pager.dirty.insert(1);
+        pager.insert_cached(1, Rc::new(vec![1]));
+        for page in 2..=32 {
+            pager.insert_cached(page, Rc::new(vec![page as u8]));
+        }
+        assert!(pager.cache.contains_key(&1));
+        assert_eq!(pager.cached_page_count(), 1);
+    }
+
+    #[test]
+    fn a_touched_page_gets_a_second_chance() {
+        let mut pager = empty_pager(2);
+        pager.insert_cached(1, Rc::new(vec![1]));
+        pager.insert_cached(2, Rc::new(vec![2]));
+        // Both pages already had their reference bit cleared by an earlier
+        // clock pass; touching page 1 gives only it a second chance.
+        pager.cache_ref.insert(1, false);
+        pager.cache_ref.insert(2, false);
+        pager.touch_cached(1);
+        pager.insert_cached(3, Rc::new(vec![3]));
+        assert!(pager.cache.contains_key(&1));
+        assert!(pager.cache.contains_key(&3));
+        assert!(!pager.cache.contains_key(&2));
+    }
+
+    #[test]
+    fn reset_rebuilds_the_ring_from_the_replaced_cache() {
+        let mut pager = empty_pager(4);
+        for page in [3, 1, 2, 1, 3] {
+            pager.insert_cached(page, Rc::new(vec![page as u8]));
+        }
+        // Wholesale replacement, as a savepoint rollback does.
+        pager.cache = pager
+            .cache
+            .iter()
+            .filter(|(page, _)| **page != 2)
+            .map(|(page, data)| (*page, Rc::clone(data)))
+            .collect();
+        pager.reset_cache_ring();
+        let mut ring: Vec<u32> = pager.cache_ring.iter().copied().collect();
+        ring.sort_unstable();
+        assert_eq!(ring, vec![1, 3]);
+        assert_eq!(pager.cache_ref.len(), 2);
+        assert!(pager.cache_ref.values().all(|&referenced| referenced));
+    }
+
+    /// A tiny deterministic generator, so the model test never depends on
+    /// time or on hash iteration order.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+    }
+
+    #[test]
+    fn cache_matches_a_model_under_random_operations() {
+        let mut pager = empty_pager(4);
+        let mut rng = Rng(0x5eed_1234_abcd_0001);
+        let mut contents: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+
+        for step in 0..2_000u32 {
+            match rng.below(10) {
+                // A page read: insert clean bytes.
+                0..=5 => {
+                    let page = 1 + rng.below(24) as u32;
+                    let data = vec![(rng.next() & 0xff) as u8; 8];
+                    contents.insert(page, data.clone());
+                    pager.insert_cached(page, Rc::new(data));
+                }
+                // A page write: the page becomes dirty before insertion.
+                6..=7 => {
+                    let page = 1 + rng.below(24) as u32;
+                    let data = vec![(rng.next() & 0xff) as u8; 8];
+                    contents.insert(page, data.clone());
+                    pager.dirty.insert(page);
+                    pager.insert_cached(page, Rc::new(data));
+                }
+                // A cache size change, including zero and negative values.
+                8 => {
+                    let value = rng.below(16) as i64 - 4;
+                    pager.set_cache_size(value);
+                }
+                // A wholesale ring rebuild.
+                9 if rng.below(4) == 0 => pager.reset_cache_ring(),
+                // A read hit.
+                _ => {
+                    let page = 1 + rng.below(24) as u32;
+                    if pager.cache.contains_key(&page) {
+                        pager.touch_cached(page);
+                    }
+                }
+            }
+            assert_cache_invariants(&pager, &contents, step);
+        }
+    }
+}

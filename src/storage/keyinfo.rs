@@ -267,4 +267,341 @@ mod tests {
         ]);
         assert_eq!(key.compare_records(&left, &right), Ordering::Greater);
     }
+
+    #[test]
+    fn each_field_uses_its_own_collation() {
+        let key = KeyInfo::new(vec![
+            KeyField::new(Collation::NoCase, false),
+            KeyField::new(Collation::RTrim, false),
+            KeyField::new(Collation::Binary, false),
+        ]);
+        // Field 0 ignores ASCII case.
+        assert_eq!(
+            key.compare_values(
+                &[text("A"), text("x"), text("q")],
+                &[text("a"), text("x"), text("q")]
+            ),
+            Ordering::Equal
+        );
+        // Field 1 ignores trailing spaces.
+        assert_eq!(
+            key.compare_values(
+                &[text("A"), text("x "), text("q")],
+                &[text("a"), text("x"), text("q")]
+            ),
+            Ordering::Equal
+        );
+        // Field 2 is binary: case and trailing spaces matter.
+        assert_eq!(
+            key.compare_values(
+                &[text("a"), text("x"), text("Q")],
+                &[text("a"), text("x"), text("q")]
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            key.compare_values(
+                &[text("a"), text("x"), text("q ")],
+                &[text("a"), text("x"), text("q")]
+            ),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn nocase_stops_at_a_nul_in_the_left_operand() {
+        // SQLite's sqlite3_strnicmp stops when the left operand hits a NUL,
+        // then compares lengths only if the folded bytes were equal.
+        assert_eq!(Collation::NoCase.compare(b"a\0b", b"a\0c"), Ordering::Equal);
+        assert_eq!(Collation::NoCase.compare(b"a\0b", b"ab"), Ordering::Less);
+        assert_eq!(Collation::NoCase.compare(b"ab", b"a\0b"), Ordering::Greater);
+        assert_eq!(Collation::NoCase.compare(b"AB", b"ab"), Ordering::Equal);
+    }
+
+    #[test]
+    fn descending_reverses_only_its_own_field() {
+        let key = KeyInfo::new(vec![
+            KeyField::new(Collation::Binary, false),
+            KeyField::new(Collation::Binary, true),
+        ]);
+        // The first field still ascends...
+        assert_eq!(
+            key.compare_values(
+                &[Value::Integer(1), Value::Integer(2)],
+                &[Value::Integer(2), Value::Integer(3)]
+            ),
+            Ordering::Less
+        );
+        // ...while the second descends.
+        assert_eq!(
+            key.compare_values(
+                &[Value::Integer(1), Value::Integer(2)],
+                &[Value::Integer(1), Value::Integer(3)]
+            ),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn null_orders_first_ascending_and_last_descending() {
+        for descending in [false, true] {
+            let key = KeyInfo::new(vec![KeyField::new(Collation::Binary, descending)]);
+            let null_first = if descending {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+            assert_eq!(
+                key.compare_values(&[Value::Null], &[Value::Integer(1)]),
+                null_first
+            );
+            assert_eq!(
+                key.compare_values(&[Value::Integer(1)], &[Value::Null]),
+                null_first.reverse()
+            );
+            assert_eq!(
+                key.compare_values(&[Value::Null], &[Value::Null]),
+                Ordering::Equal
+            );
+            // A NULL in an earlier field wins over every later field.
+            let key = KeyInfo::new(vec![
+                KeyField::new(Collation::Binary, descending),
+                KeyField::new(Collation::Binary, false),
+            ]);
+            assert_eq!(
+                key.compare_values(
+                    &[Value::Null, Value::Integer(9)],
+                    &[Value::Null, Value::Integer(1)]
+                ),
+                Ordering::Greater
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_and_text_follow_storage_class_order() {
+        let key = KeyInfo::empty();
+        assert_eq!(
+            key.compare_values(&[Value::Integer(9)], &[text("0")]),
+            Ordering::Less
+        );
+        assert_eq!(
+            key.compare_values(&[Value::Real(9.5)], &[text("0")]),
+            Ordering::Less
+        );
+        assert_eq!(
+            key.compare_values(&[text("z")], &[Value::Blob(vec![0])]),
+            Ordering::Less
+        );
+        assert_eq!(
+            key.compare_values(&[Value::Null], &[Value::Integer(0)]),
+            Ordering::Less
+        );
+        // Numbers compare numerically across storage classes.
+        assert_eq!(
+            key.compare_values(&[Value::Integer(1)], &[Value::Real(1.0)]),
+            Ordering::Equal
+        );
+        assert_eq!(
+            key.compare_values(&[Value::Integer(1)], &[Value::Real(1.5)]),
+            Ordering::Less
+        );
+        assert_eq!(
+            key.compare_values(&[Value::Integer(i64::MAX)], &[Value::Real(9.3e18)]),
+            Ordering::Less
+        );
+        assert_eq!(
+            key.compare_values(&[Value::Integer(i64::MIN)], &[Value::Real(-9.3e18)]),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn fields_past_the_key_default_to_ascending_binary() {
+        let key = KeyInfo::new(vec![KeyField::new(Collation::NoCase, false)]);
+        // The first field uses NOCASE; a field the key does not describe is
+        // still compared, with the default ascending BINARY rule.
+        assert_eq!(
+            key.compare_values(
+                &[text("A"), Value::Integer(1)],
+                &[text("a"), Value::Integer(1)]
+            ),
+            Ordering::Equal
+        );
+        assert_eq!(
+            key.compare_values(
+                &[text("A"), Value::Integer(1)],
+                &[text("a"), Value::Integer(2)]
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            key.compare_values(&[text("A"), text("b")], &[text("a"), text("a")]),
+            Ordering::Greater
+        );
+        // A DESC key field does not make undescribed fields descending.
+        let key = KeyInfo::new(vec![KeyField::new(Collation::Binary, true)]);
+        assert_eq!(
+            key.compare_values(
+                &[Value::Integer(5), Value::Integer(1)],
+                &[Value::Integer(5), Value::Integer(2)]
+            ),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn rowid_suffix_stays_ascending_after_a_descending_column() {
+        let key = KeyInfo::new(vec![
+            KeyField::new(Collation::Binary, true),
+            KeyField::ASC_BINARY,
+        ]);
+        assert_eq!(
+            key.compare_values(
+                &[Value::Integer(5), Value::Integer(1)],
+                &[Value::Integer(5), Value::Integer(2)]
+            ),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn compare_prefix_agrees_with_full_comparison_until_the_length_break() {
+        let key = KeyInfo::new(vec![
+            KeyField::new(Collation::NoCase, true),
+            KeyField::new(Collation::RTrim, false),
+        ]);
+        let cell = [text("A "), text("x"), Value::Integer(7)];
+        for len in 0..=cell.len() {
+            let prefix = cell[..len].to_vec();
+            let prefix_order = key.compare_prefix(&prefix, &cell);
+            let full_order = key.compare_values(&prefix, &cell);
+            if prefix_order == Ordering::Equal {
+                // All prefix fields matched; only the length tie-break may
+                // differ, and it never reports the prefix as greater.
+                assert_ne!(full_order, Ordering::Greater, "len {len}");
+            } else {
+                assert_eq!(prefix_order, full_order, "len {len}");
+            }
+        }
+        // A prefix that differs sorts exactly like the full comparison.
+        assert_eq!(
+            key.compare_prefix(&[text("b")], &cell),
+            key.compare_values(&[text("b")], &cell)
+        );
+    }
+
+    /// Deterministic xorshift64 PRNG: the cases reproduce exactly on every run.
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut value = *state;
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        *state = value;
+        value
+    }
+
+    fn random_value(state: &mut u64) -> Value {
+        const TEXTS: &[&str] = &[
+            "", "a", "A", "a ", "a  ", "B", "b", "\0", "a\0b", "é", "漢", "z",
+        ];
+        match xorshift(state) % 5 {
+            0 => Value::Null,
+            1 => Value::Integer(xorshift(state) as i64),
+            2 => Value::Real((xorshift(state) as i64) as f64 / 16.0),
+            3 => Value::Text(TEXTS[(xorshift(state) as usize) % TEXTS.len()].to_owned()),
+            _ => Value::Blob(
+                (0..(xorshift(state) % 5))
+                    .map(|_| xorshift(state) as u8)
+                    .collect(),
+            ),
+        }
+    }
+
+    #[test]
+    fn comparison_is_a_consistent_total_order() {
+        let keys = [
+            KeyInfo::empty(),
+            KeyInfo::new(vec![
+                KeyField::new(Collation::NoCase, true),
+                KeyField::new(Collation::RTrim, true),
+            ]),
+            KeyInfo::new(vec![
+                KeyField::new(Collation::RTrim, false),
+                KeyField::new(Collation::Binary, true),
+                KeyField::ASC_BINARY,
+            ]),
+        ];
+        let mut state = 0x0bad_c0de_dead_beef;
+        let items: Vec<Vec<Value>> = (0..30)
+            .map(|_| (0..3).map(|_| random_value(&mut state)).collect())
+            .collect();
+        for key in &keys {
+            for left in &items {
+                for right in &items {
+                    assert_eq!(
+                        key.compare_values(left, right),
+                        key.compare_values(right, left).reverse()
+                    );
+                }
+            }
+            let mut sorted = items.clone();
+            sorted.sort_by(|left, right| key.compare_values(left, right));
+            for pair in sorted.windows(2) {
+                assert_ne!(key.compare_values(&pair[0], &pair[1]), Ordering::Greater);
+            }
+        }
+    }
+
+    #[test]
+    fn compare_records_matches_compare_values() {
+        let keys = [
+            KeyInfo::empty(),
+            KeyInfo::new(vec![
+                KeyField::new(Collation::NoCase, true),
+                KeyField::new(Collation::RTrim, false),
+            ]),
+            KeyInfo::new(vec![
+                KeyField::new(Collation::Binary, true),
+                KeyField::new(Collation::NoCase, true),
+                KeyField::ASC_BINARY,
+            ]),
+        ];
+        let mut state = 0x5eed_1234_5678_9abc;
+        for _ in 0..300 {
+            let left: Vec<Value> = (0..(xorshift(&mut state) % 4))
+                .map(|_| random_value(&mut state))
+                .collect();
+            let right: Vec<Value> = (0..(xorshift(&mut state) % 4))
+                .map(|_| random_value(&mut state))
+                .collect();
+            let encoded_left = record::encode(&left);
+            let encoded_right = record::encode(&right);
+            for key in &keys {
+                assert_eq!(
+                    key.compare_records(&encoded_left, &encoded_right),
+                    key.compare_values(&left, &right),
+                    "{left:?} vs {right:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_key_matches_the_record_module_order() {
+        let mut state = 0xfeed_face_cafe_0001;
+        for _ in 0..300 {
+            let left: Vec<Value> = (0..(xorshift(&mut state) % 4))
+                .map(|_| random_value(&mut state))
+                .collect();
+            let right: Vec<Value> = (0..(xorshift(&mut state) % 4))
+                .map(|_| random_value(&mut state))
+                .collect();
+            assert_eq!(
+                KeyInfo::empty().compare_values(&left, &right),
+                record::compare_records(&record::encode(&left), &record::encode(&right)),
+                "{left:?} vs {right:?}"
+            );
+        }
+    }
 }

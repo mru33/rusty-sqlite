@@ -1,6 +1,11 @@
 //! Hot-journal recovery tests: a journal left behind by an uncommitted
 //! writer is replayed when the database is reopened.
 
+// Test-only style lints: the crash-simulation helpers reuse `pages`/`pager`
+// names and open some pagers without mutating them.
+#![allow(clippy::similar_names)]
+#![allow(unused_mut)]
+
 use std::{
     ffi::OsString,
     fs,
@@ -177,6 +182,527 @@ fn patch_journal_original_pages(journal: &Path, pages: u32) {
     file.seek(SeekFrom::Start(16)).unwrap();
     file.write_all(&pages.to_be_bytes()).unwrap();
     file.sync_all().unwrap();
+}
+
+// --- Hand-built journals ---------------------------------------------------
+//
+// The tests below construct journal files byte by byte so a crash can be
+// simulated at any stage: a torn header, a torn record, a bad checksum, a
+// spilled second header, and so on. The format is SQLite's rollback-journal
+// format and the checksum is the same one the pager writes.
+
+const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+const SECTOR: u32 = 512;
+
+/// SQLite's journal checksum over one page.
+fn journal_checksum(nonce: u32, page: &[u8]) -> u32 {
+    let mut sum = nonce;
+    let mut offset = page.len();
+    while offset > 200 {
+        offset -= 200;
+        sum = sum.wrapping_add(u32::from(page[offset]));
+    }
+    sum
+}
+
+fn page_size_of(db: &[u8]) -> u32 {
+    let raw = u16::from_be_bytes([db[16], db[17]]);
+    if raw == 1 { 65536 } else { u32::from(raw) }
+}
+
+fn page_of(db: &[u8], page_size: u32, page_number: u32) -> Vec<u8> {
+    let start = usize::try_from((page_number - 1) * page_size).unwrap();
+    db[start..start + page_size as usize].to_vec()
+}
+
+struct Record {
+    page_number: u32,
+    page: Vec<u8>,
+    /// Overrides the computed checksum when set (to simulate corruption).
+    checksum: Option<u32>,
+}
+
+impl Record {
+    fn original(db: &[u8], page_size: u32, page_number: u32) -> Self {
+        Self {
+            page_number,
+            page: page_of(db, page_size, page_number),
+            checksum: None,
+        }
+    }
+}
+
+/// Builds one journal chunk: a header sector followed by page records.
+fn build_chunk(
+    page_size: u32,
+    original_pages: u32,
+    nonce: u32,
+    n_rec_field: u32,
+    records: &[Record],
+    sector_size: u32,
+) -> Vec<u8> {
+    let mut journal = vec![0u8; sector_size as usize];
+    journal[0..8].copy_from_slice(&MAGIC);
+    journal[8..12].copy_from_slice(&n_rec_field.to_be_bytes());
+    journal[12..16].copy_from_slice(&nonce.to_be_bytes());
+    journal[16..20].copy_from_slice(&original_pages.to_be_bytes());
+    journal[20..24].copy_from_slice(&sector_size.to_be_bytes());
+    journal[24..28].copy_from_slice(&page_size.to_be_bytes());
+    for record in records {
+        journal.extend_from_slice(&record.page_number.to_be_bytes());
+        journal.extend_from_slice(&record.page);
+        let checksum = record
+            .checksum
+            .unwrap_or_else(|| journal_checksum(nonce, &record.page));
+        journal.extend_from_slice(&checksum.to_be_bytes());
+    }
+    journal
+}
+
+fn build_journal(
+    page_size: u32,
+    original_pages: u32,
+    nonce: u32,
+    n_rec_field: u32,
+    records: &[Record],
+) -> Vec<u8> {
+    build_chunk(
+        page_size,
+        original_pages,
+        nonce,
+        n_rec_field,
+        records,
+        SECTOR,
+    )
+}
+
+/// Creates a small database through the pager and returns its bytes.
+fn make_snapshot(name: &str) -> (PathBuf, Vec<u8>) {
+    let db = temp_db(name);
+    let _ = fs::remove_file(&db);
+    {
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)",
+        )
+        .unwrap();
+        executor::execute(
+            &mut pager,
+            "INSERT INTO t(name) VALUES ('one'), ('two'), ('three')",
+        )
+        .unwrap();
+        // An index gives the fixture a third page, which the hand-built
+        // journal tests reference.
+        executor::execute(&mut pager, "CREATE INDEX t_name ON t(name)").unwrap();
+    }
+    let bytes = fs::read(&db).unwrap();
+    assert!(
+        bytes.len() >= 3 * page_size_of(&bytes) as usize,
+        "the fixture needs at least three pages"
+    );
+    (db, bytes)
+}
+
+fn original_pages(db: &[u8]) -> u32 {
+    u32::try_from(db.len()).unwrap() / page_size_of(db)
+}
+
+fn write_journal(db: &Path, journal: &[u8]) {
+    fs::write(journal_path(db), journal).unwrap();
+}
+
+fn oracle_rows(db: &Path, sql: &str) -> String {
+    sqlite3(db, sql).trim().to_owned()
+}
+
+fn assert_oracle_integrity(db: &Path) {
+    if oracle_available() {
+        assert_eq!(
+            oracle_rows(db, "PRAGMA integrity_check;"),
+            "ok",
+            "the recovered file must pass the reference integrity check"
+        );
+    }
+}
+
+#[test]
+fn partial_database_write_is_rolled_back() {
+    let (db, snapshot) = make_snapshot("partial");
+    let page_size = page_size_of(&snapshot);
+    let pages = original_pages(&snapshot);
+    let nonce = 0x1234_5678;
+    let records: Vec<Record> = (1..=pages)
+        .map(|page| Record::original(&snapshot, page_size, page))
+        .collect();
+    write_journal(
+        &db,
+        &build_journal(page_size, pages, nonce, pages, &records),
+    );
+
+    // A crashed writer: page 2 overwritten and two junk pages appended.
+    let mut damaged = snapshot.clone();
+    let start = page_size as usize;
+    damaged[start..start + page_size as usize].fill(0xEE);
+    damaged.extend(std::iter::repeat_n(0xAB, page_size as usize * 2));
+    fs::write(&db, &damaged).unwrap();
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    assert_eq!(
+        rows(&mut pager, "SELECT * FROM t ORDER BY rowid"),
+        base_rows()
+    );
+    drop(pager);
+
+    assert_eq!(
+        fs::read(&db).unwrap(),
+        snapshot,
+        "recovery restores the original file exactly"
+    );
+    assert!(!journal_path(&db).exists());
+    assert_oracle_integrity(&db);
+    cleanup(&db);
+}
+
+#[test]
+fn unknown_record_count_replays_complete_records() {
+    let (db, snapshot) = make_snapshot("unknown-nrec");
+    let page_size = page_size_of(&snapshot);
+    let pages = original_pages(&snapshot);
+    let nonce = 0x0BAD_F00D;
+    let records: Vec<Record> = (2..=pages)
+        .map(|page| Record::original(&snapshot, page_size, page))
+        .collect();
+    let mut journal = build_journal(page_size, pages, nonce, u32::MAX, &records);
+    // A torn trailing record: page number plus half a page.
+    journal.extend_from_slice(&1u32.to_be_bytes());
+    journal.extend(std::iter::repeat_n(0u8, page_size as usize / 2));
+    write_journal(&db, &journal);
+
+    let mut damaged = snapshot.clone();
+    let start = page_size as usize;
+    damaged[start..start + page_size as usize].fill(0xEE);
+    fs::write(&db, &damaged).unwrap();
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    assert_eq!(
+        rows(&mut pager, "SELECT * FROM t ORDER BY rowid"),
+        base_rows()
+    );
+    drop(pager);
+
+    assert_eq!(fs::read(&db).unwrap(), snapshot);
+    assert!(!journal_path(&db).exists());
+    assert_oracle_integrity(&db);
+    cleanup(&db);
+}
+
+#[test]
+fn checksum_mismatch_prevents_rollback() {
+    let (db, _) = make_snapshot("checksum");
+    let page_size = db_page_size(&db);
+
+    // Capture the journal of an uncommitted update, then commit it.
+    let mut pager = Pager::open_rw(&db).unwrap();
+    executor::execute(&mut pager, "BEGIN").unwrap();
+    executor::execute(&mut pager, "UPDATE t SET name='ONE' WHERE id=1").unwrap();
+    let mut journal = fs::read(journal_path(&db)).unwrap();
+    executor::execute(&mut pager, "COMMIT").unwrap();
+    drop(pager);
+    assert_eq!(oracle_rows(&db, "SELECT name FROM t WHERE id=1;"), "ONE");
+
+    // Flip a byte of the first record's checksum.
+    let checksum_offset = SECTOR as usize + 4 + page_size as usize;
+    journal[checksum_offset] ^= 0xFF;
+    write_journal(&db, &journal);
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    assert_eq!(
+        rows(&mut pager, "SELECT name FROM t WHERE id=1"),
+        vec!["ONE".to_owned()]
+    );
+    drop(pager);
+    assert!(!journal_path(&db).exists());
+    assert_oracle_integrity(&db);
+
+    // Control: the untouched journal does roll the update back.
+    let unmodified = {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "BEGIN").unwrap();
+        executor::execute(&mut pager, "UPDATE t SET name='TWO' WHERE id=2").unwrap();
+        let bytes = fs::read(journal_path(&db)).unwrap();
+        executor::execute(&mut pager, "COMMIT").unwrap();
+        bytes
+    };
+    write_journal(&db, &unmodified);
+    let mut pager = Pager::open_rw(&db).unwrap();
+    assert_eq!(
+        rows(&mut pager, "SELECT name FROM t WHERE id=2"),
+        vec!["two".to_owned()]
+    );
+    drop(pager);
+    assert_oracle_integrity(&db);
+    cleanup(&db);
+}
+
+#[test]
+fn torn_and_invalid_headers_are_discarded() {
+    let (db, snapshot) = make_snapshot("torn-header");
+    let page_size = page_size_of(&snapshot);
+    let pages = original_pages(&snapshot);
+    let full = build_journal(page_size, pages, 7, u32::MAX, &[]);
+
+    for length in [1usize, 8, 27, 28, 100, 511, 512] {
+        fs::write(&db, &snapshot).unwrap();
+        fs::write(journal_path(&db), &full[..length]).unwrap();
+        let pager = Pager::open_rw(&db).unwrap();
+        let _ = pager.db_size_pages();
+        drop(pager);
+        assert_eq!(fs::read(&db).unwrap(), snapshot, "length {length}");
+        assert!(!journal_path(&db).exists(), "length {length}");
+    }
+
+    // A full sector of garbage is discarded too.
+    fs::write(&db, &snapshot).unwrap();
+    fs::write(journal_path(&db), vec![0xAB; 600]).unwrap();
+    let pager = Pager::open_rw(&db).unwrap();
+    let _ = pager.db_size_pages();
+    drop(pager);
+    assert_eq!(fs::read(&db).unwrap(), snapshot);
+    assert!(!journal_path(&db).exists());
+
+    // A header with an impossible page size is not replayed.
+    let mut damaged = snapshot.clone();
+    let start = page_size as usize;
+    damaged[start..start + page_size as usize].fill(0xEE);
+    fs::write(&db, &damaged).unwrap();
+    let mut journal = build_journal(
+        page_size,
+        pages,
+        7,
+        1,
+        &[Record::original(&snapshot, page_size, 2)],
+    );
+    journal[24..28].copy_from_slice(&100u32.to_be_bytes());
+    write_journal(&db, &journal);
+    let pager = Pager::open_rw(&db).unwrap();
+    let _ = pager.db_size_pages();
+    drop(pager);
+    assert_eq!(
+        fs::read(&db).unwrap(),
+        damaged,
+        "the database is left alone"
+    );
+    assert!(!journal_path(&db).exists());
+    cleanup(&db);
+}
+
+#[test]
+fn page_size_mismatch_is_discarded() {
+    let (db, snapshot) = make_snapshot("page-size-mismatch");
+    let page_size = page_size_of(&snapshot);
+    let pages = original_pages(&snapshot);
+    let mut damaged = snapshot.clone();
+    let start = page_size as usize;
+    damaged[start..start + page_size as usize].fill(0xEE);
+    fs::write(&db, &damaged).unwrap();
+
+    let mut journal = build_journal(
+        page_size,
+        pages,
+        11,
+        1,
+        &[Record::original(&snapshot, page_size, 2)],
+    );
+    journal[24..28].copy_from_slice(&1024u32.to_be_bytes());
+    write_journal(&db, &journal);
+
+    let pager = Pager::open_rw(&db).unwrap();
+    let _ = pager.db_size_pages();
+    drop(pager);
+    assert_eq!(fs::read(&db).unwrap(), damaged);
+    assert!(!journal_path(&db).exists());
+    cleanup(&db);
+}
+
+#[test]
+fn sector_size_from_the_header_is_honoured() {
+    let (db, snapshot) = make_snapshot("sector-size");
+    let page_size = page_size_of(&snapshot);
+    let pages = original_pages(&snapshot);
+    let sector = 1024u32;
+    let records = [Record::original(&snapshot, page_size, 2)];
+    write_journal(&db, &build_chunk(page_size, pages, 99, 1, &records, sector));
+
+    let mut damaged = snapshot.clone();
+    let start = page_size as usize;
+    damaged[start..start + page_size as usize].fill(0xEE);
+    fs::write(&db, &damaged).unwrap();
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    assert_eq!(
+        rows(&mut pager, "SELECT * FROM t ORDER BY rowid"),
+        base_rows()
+    );
+    drop(pager);
+    assert_eq!(fs::read(&db).unwrap(), snapshot);
+    assert_oracle_integrity(&db);
+    cleanup(&db);
+}
+
+#[test]
+fn nrec_limits_the_records_replayed() {
+    let (db, snapshot) = make_snapshot("nrec-limit");
+    let page_size = page_size_of(&snapshot);
+    let pages = original_pages(&snapshot);
+    let records = [
+        Record::original(&snapshot, page_size, 2),
+        Record::original(&snapshot, page_size, 3),
+    ];
+    // Claim only one record even though two are present.
+    write_journal(&db, &build_journal(page_size, pages, 5, 1, &records));
+
+    let mut damaged = snapshot.clone();
+    for page in [2u32, 3] {
+        let start = (page as usize - 1) * page_size as usize;
+        damaged[start..start + page_size as usize].fill(0xEE);
+    }
+    fs::write(&db, &damaged).unwrap();
+
+    let pager = Pager::open_rw(&db).unwrap();
+    let _ = pager.db_size_pages();
+    drop(pager);
+
+    let recovered = fs::read(&db).unwrap();
+    assert_eq!(
+        page_of(&recovered, page_size, 2),
+        page_of(&snapshot, page_size, 2),
+        "the first record is replayed"
+    );
+    assert_eq!(
+        page_of(&recovered, page_size, 3),
+        page_of(&damaged, page_size, 3),
+        "records past nRec are ignored"
+    );
+    cleanup(&db);
+}
+
+#[test]
+fn illegal_page_number_stops_replay() {
+    let (db, snapshot) = make_snapshot("illegal-page");
+    let page_size = page_size_of(&snapshot);
+    let pages = original_pages(&snapshot);
+    let records = [
+        Record::original(&snapshot, page_size, 2),
+        Record {
+            page_number: 0,
+            page: vec![0u8; page_size as usize],
+            checksum: None,
+        },
+        Record::original(&snapshot, page_size, 3),
+    ];
+    write_journal(&db, &build_journal(page_size, pages, 6, 3, &records));
+
+    let mut damaged = snapshot.clone();
+    for page in [2u32, 3] {
+        let start = (page as usize - 1) * page_size as usize;
+        damaged[start..start + page_size as usize].fill(0xEE);
+    }
+    fs::write(&db, &damaged).unwrap();
+
+    let pager = Pager::open_rw(&db).unwrap();
+    let _ = pager.db_size_pages();
+    drop(pager);
+
+    let recovered = fs::read(&db).unwrap();
+    assert_eq!(
+        page_of(&recovered, page_size, 2),
+        page_of(&snapshot, page_size, 2)
+    );
+    assert_eq!(
+        page_of(&recovered, page_size, 3),
+        page_of(&damaged, page_size, 3)
+    );
+    cleanup(&db);
+}
+
+#[test]
+fn spilled_second_header_replays_every_chunk() {
+    let (db, snapshot) = make_snapshot("multi-header");
+    let page_size = page_size_of(&snapshot);
+    let pages = original_pages(&snapshot);
+
+    let first = build_journal(
+        page_size,
+        pages,
+        21,
+        1,
+        &[Record::original(&snapshot, page_size, 2)],
+    );
+    let mut journal = first;
+    // Pad to the next sector boundary, then append a second header chunk.
+    let sector = SECTOR as usize;
+    let next = journal.len().div_ceil(sector) * sector;
+    journal.resize(next, 0);
+    let second = build_journal(
+        page_size,
+        pages,
+        22,
+        1,
+        &[Record::original(&snapshot, page_size, 3)],
+    );
+    journal.extend_from_slice(&second);
+    write_journal(&db, &journal);
+
+    let mut damaged = snapshot.clone();
+    for page in [2u32, 3] {
+        let start = (page as usize - 1) * page_size as usize;
+        damaged[start..start + page_size as usize].fill(0xEE);
+    }
+    fs::write(&db, &damaged).unwrap();
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    assert_eq!(
+        rows(&mut pager, "SELECT * FROM t ORDER BY rowid"),
+        base_rows()
+    );
+    drop(pager);
+    assert_eq!(fs::read(&db).unwrap(), snapshot);
+    assert_oracle_integrity(&db);
+    cleanup(&db);
+}
+
+#[test]
+fn read_only_open_ignores_a_non_hot_journal() {
+    let (db, snapshot) = make_snapshot("readonly-tiny");
+    for length in [0usize, 28, 100, 512] {
+        fs::write(journal_path(&db), vec![0u8; length]).unwrap();
+        let pager = Pager::open(&db).unwrap();
+        drop(pager);
+    }
+    fs::remove_file(journal_path(&db)).unwrap();
+    assert_eq!(fs::read(&db).unwrap(), snapshot);
+    cleanup(&db);
+}
+
+#[test]
+fn zero_original_pages_is_discarded() {
+    let (db, snapshot) = make_snapshot("zero-original");
+    let page_size = page_size_of(&snapshot);
+    let records = [Record::original(&snapshot, page_size, 2)];
+    write_journal(&db, &build_journal(page_size, 0, 3, 1, &records));
+
+    let mut damaged = snapshot.clone();
+    let start = page_size as usize;
+    damaged[start..start + page_size as usize].fill(0xEE);
+    fs::write(&db, &damaged).unwrap();
+
+    let pager = Pager::open_rw(&db).unwrap();
+    let _ = pager.db_size_pages();
+    drop(pager);
+    assert_eq!(fs::read(&db).unwrap(), damaged);
+    assert!(!journal_path(&db).exists());
+    cleanup(&db);
 }
 
 #[test]

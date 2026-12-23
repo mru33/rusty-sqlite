@@ -1,0 +1,105 @@
+# Collations: BINARY, NOCASE and RTRIM.
+
+hash-threshold 100
+
+query I
+SELECT 'abc' = 'ABC' COLLATE NOCASE
+----
+1
+
+query I
+SELECT 'abc' = 'ABC' COLLATE BINARY
+----
+0
+
+query I
+SELECT 'ab ' = 'ab' COLLATE RTRIM
+----
+1
+
+query I
+SELECT 'ab ' = 'ab' COLLATE BINARY
+----
+0
+
+query I
+SELECT 'B' < 'a' COLLATE NOCASE
+----
+0
+
+query I
+SELECT 'B' < 'a' COLLATE BINARY
+----
+1
+
+# min/max respect an explicit collation.
+query TT
+SELECT min(x COLLATE NOCASE), max(x COLLATE NOCASE) FROM (SELECT 'b' AS x UNION ALL SELECT 'A' UNION ALL SELECT 'c')
+----
+A c
+
+# ORDER BY with an explicit collation.
+query T nosort
+SELECT x FROM (SELECT 'b' AS x UNION ALL SELECT 'A' UNION ALL SELECT 'c') ORDER BY x COLLATE NOCASE
+----
+A
+b
+c
+
+# A column declared with a collation uses it for comparison.
+statement ok
+CREATE TABLE names(n TEXT COLLATE NOCASE, tag TEXT)
+
+statement ok
+INSERT INTO names VALUES ('apple','x'),('banana','y'),('Cherry','z')
+
+query T nosort
+SELECT n FROM names WHERE n = 'APPLE'
+----
+apple
+
+query T nosort
+SELECT n FROM names WHERE n = 'cherry'
+----
+Cherry
+
+query TT nosort
+SELECT n, tag FROM names ORDER BY n
+----
+apple x
+banana y
+Cherry z
+
+# An index carrying a collation serves the same comparison.
+statement ok
+CREATE INDEX names_n ON names(n COLLATE NOCASE)
+
+query T nosort
+SELECT n FROM names WHERE n = 'BANANA'
+----
+banana
+
+# COLLATE overrides the column's own collation.
+query T nosort
+SELECT n FROM names WHERE n = 'APPLE' COLLATE BINARY
+----
+
+# GROUP BY groups by the column collation.
+query TII nosort
+SELECT n, count(*), sum(length(tag)) FROM names GROUP BY n ORDER BY n
+----
+apple 1 1
+banana 1 1
+Cherry 1 1
+
+# DISTINCT uses the column collation.
+statement ok
+CREATE TABLE dup(v TEXT COLLATE NOCASE)
+
+statement ok
+INSERT INTO dup VALUES ('same')
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT v FROM dup)
+----
+1

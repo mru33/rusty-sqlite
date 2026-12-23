@@ -122,8 +122,8 @@ const QUERIES: &[&str] = &[
     "SELECT rowid, n, group_concat(n) OVER (ORDER BY n RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM nums ORDER BY rowid",
     "SELECT rowid, n, group_concat(n) OVER (ORDER BY n GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM nums ORDER BY rowid",
     // EXCLUDE via a named window, and a frame override on a named window.
-    // Note: `OVER w` where `w` itself carries a frame is a known divergence and
-    // is deliberately not tested here (see the report accompanying this file).
+    // A named window that carries a frame may be used directly with `OVER w`.
+    "SELECT rowid, a, group_concat(a) OVER w FROM t WINDOW w AS (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) ORDER BY rowid",
     "SELECT rowid, a, group_concat(a) OVER (w ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP) FROM t WINDOW w AS (PARTITION BY b ORDER BY a) ORDER BY rowid",
     "SELECT rowid, a, sum(a) OVER (w RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) FROM t WINDOW w AS (ORDER BY a) ORDER BY rowid",
     "SELECT rowid, a, count(*) OVER (w GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t WINDOW w AS (PARTITION BY b ORDER BY a) ORDER BY rowid",

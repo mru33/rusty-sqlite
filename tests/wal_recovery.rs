@@ -12,7 +12,12 @@ use std::{
 use rusty_sqlite::{
     error::Error,
     exec::executor,
-    storage::{pager::Pager, record::Value, schema, table, wal},
+    storage::{
+        pager::Pager,
+        record::Value,
+        schema, table,
+        wal::{self, Wal, WalIndex},
+    },
 };
 
 const SQLITE3: &str = "no rust/sqlite3";
@@ -357,6 +362,34 @@ fn open_rw_refuses_a_shared_memory_index() {
 }
 
 #[test]
+fn a_foreign_shared_memory_index_does_not_block_readers() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("foreign-shm");
+    let copy = oracle_wal_copy(&dir, "foreign-shm");
+
+    // A syntactically valid index that belongs to another WAL generation.
+    let other = dir.join("other.db");
+    fs::write(&other, [0u8; 100]).unwrap();
+    let mut other_wal = Wal::empty(4096);
+    other_wal
+        .append(&other, &[(1, vec![1u8; 4096])], 1)
+        .unwrap();
+    WalIndex::recovered(&other_wal).write(&copy).unwrap();
+
+    // Readers ignore the foreign index and still see the WAL's rows.
+    assert_eq!(read_column(&copy), ["1", "2", "3"]);
+
+    // Writers are refused while any index is present: without byte-range
+    // locks on the -shm file we cannot tell a live index from a stale one.
+    assert!(matches!(Pager::open_rw(&copy), Err(Error::Unsupported(_))));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn wal_page_size_mismatch_is_reported() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -397,6 +430,235 @@ fn savepoint_rollback_in_a_wal_session_restores_rows() {
 
     assert_eq!(sqlite3(&copy, "PRAGMA integrity_check;").trim(), "ok");
     assert_eq!(all_values(&copy), "1,2,3,5");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Copies a database and its WAL aside so the oracle can consume (and
+/// checkpoint) the copy without disturbing the original.
+fn oracle_copy(database: &Path, name: &str) -> PathBuf {
+    let copy = database.with_file_name(format!("{name}.db"));
+    clean(&copy);
+    fs::copy(database, &copy).unwrap();
+    fs::copy(wal_path(database), wal_path(&copy)).unwrap();
+    copy
+}
+
+/// Table names our engine sees when it opens the database read-only.
+fn our_tables(database: &Path) -> Vec<String> {
+    let mut pager = Pager::open(database).unwrap();
+    let mut names: Vec<String> = schema::load(&mut pager)
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.kind == "table")
+        .map(|entry| entry.name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Table names the oracle sees, without failing when the WAL is unusable.
+fn oracle_tables(database: &Path) -> Vec<String> {
+    let output = Command::new(SQLITE3)
+        .arg(database)
+        .arg("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name;")
+        .output()
+        .expect("failed to run the reference sqlite3");
+    String::from_utf8(output.stdout)
+        .expect("sqlite3 output is not UTF-8")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_truncated_wal_header_falls_back_to_the_main_database() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("truncated-header");
+    let (_first, second) = two_commits(&dir, "truncated-header");
+
+    for length in [0, 20, wal::WAL_HEADER_SIZE - 1] {
+        let mut image = fs::read(wal_path(&second)).unwrap();
+        image.truncate(length);
+        fs::write(wal_path(&second), &image).unwrap();
+
+        let ours = our_tables(&second);
+        let oracle = oracle_tables(&oracle_copy(&second, "truncated-header-copy"));
+        assert_eq!(ours, oracle, "WAL truncated to {length} bytes");
+        assert!(ours.is_empty(), "the main database has no schema yet");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_wal_of_garbage_frames_falls_back_to_the_main_database() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("garbage-frames");
+    let (_first, second) = two_commits(&dir, "garbage-frames");
+    let (second_frames, page_size) = frame_layout(&second);
+
+    let mut image = fs::read(wal_path(&second)).unwrap();
+    image.truncate(wal::WAL_HEADER_SIZE);
+    image.extend_from_slice(&vec![
+        0xAA;
+        second_frames as usize
+            * (wal::FRAME_HEADER_SIZE + page_size)
+    ]);
+    fs::write(wal_path(&second), &image).unwrap();
+
+    let ours = our_tables(&second);
+    let oracle = oracle_tables(&oracle_copy(&second, "garbage-frames-copy"));
+    assert_eq!(ours, oracle);
+    assert_eq!(ours, Vec::<String>::new());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_physically_torn_frame_tail_reads_the_committed_prefix() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("torn-bytes");
+    let (first, second) = two_commits(&dir, "torn-bytes");
+    let (first_frames, page_size) = frame_layout(&first);
+    let (second_frames, _) = frame_layout(&second);
+    assert!(second_frames > first_frames);
+
+    // Cut inside the last committed frame: its header is complete but the
+    // page data is not.
+    let mut image = fs::read(wal_path(&second)).unwrap();
+    image.truncate(frame_offset(second_frames, page_size) + wal::FRAME_HEADER_SIZE + 100);
+    fs::write(wal_path(&second), &image).unwrap();
+
+    assert_eq!(read_column(&second), ["1", "2", "3"]);
+    assert_eq!(
+        all_values(&oracle_copy(&second, "torn-bytes-copy")),
+        "1,2,3"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_checksum_break_hides_a_later_commit() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("checksum-break");
+    let (first, second) = two_commits(&dir, "checksum-break");
+    let (first_frames, page_size) = frame_layout(&first);
+    let (second_frames, _) = frame_layout(&second);
+    assert!(second_frames > first_frames);
+
+    // Break the commit that inserted 1, 2 and 3: the table exists (its root
+    // was committed earlier) but is empty, and the final commit must not be
+    // reached through the broken chain.
+    let offset = frame_offset(first_frames, page_size) + wal::FRAME_HEADER_SIZE + 8;
+    let mut image = fs::read(wal_path(&second)).unwrap();
+    image[offset] ^= 0xff;
+    fs::write(wal_path(&second), &image).unwrap();
+
+    assert_eq!(read_column(&second), Vec::<String>::new());
+    assert_eq!(all_values(&oracle_copy(&second, "checksum-break-copy")), "");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_garbage_frame_tail_is_ignored() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("garbage-tail");
+    let (_first, second) = two_commits(&dir, "garbage-tail");
+    let (_frames, page_size) = frame_layout(&second);
+
+    let mut image = fs::read(wal_path(&second)).unwrap();
+    image.extend_from_slice(&vec![0xEE; wal::FRAME_HEADER_SIZE + page_size]);
+    image.extend_from_slice(&[0x42; 33]);
+    fs::write(wal_path(&second), &image).unwrap();
+
+    assert_eq!(read_column(&second), ["1", "2", "3", "4"]);
+    assert_eq!(
+        all_values(&oracle_copy(&second, "garbage-tail-copy")),
+        "1,2,3,4"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn append_over_a_torn_tail_is_readable_by_the_oracle() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("append-torn");
+    let (_first, second) = two_commits(&dir, "append-torn");
+    let (second_frames, page_size) = frame_layout(&second);
+
+    let mut image = fs::read(wal_path(&second)).unwrap();
+    image.extend_from_slice(&[0xEE; 100]);
+    fs::write(wal_path(&second), &image).unwrap();
+    assert_eq!(read_column(&second), ["1", "2", "3", "4"]);
+
+    let mut pager = Pager::open_rw(&second).unwrap();
+    executor::execute(&mut pager, "INSERT INTO t VALUES (5)").unwrap();
+    drop(pager);
+
+    // The torn tail was discarded: the log ends after the new commit.
+    let length = fs::metadata(wal_path(&second)).unwrap().len();
+    let minimum = wal::WAL_HEADER_SIZE as u64
+        + u64::from(second_frames + 1) * (wal::FRAME_HEADER_SIZE + page_size) as u64;
+    assert!(
+        length >= minimum,
+        "WAL is {length} bytes, expected at least {minimum}"
+    );
+    assert_eq!(sqlite3(&second, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(all_values(&second), "1,2,3,4,5");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn append_over_a_bad_checksum_tail_is_readable_by_the_oracle() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("append-checksum");
+    let (_first, second) = two_commits(&dir, "append-checksum");
+    let (second_frames, page_size) = frame_layout(&second);
+
+    // Corrupt the last committed frame (the INSERT of 4).
+    let offset = frame_offset(second_frames, page_size) + wal::FRAME_HEADER_SIZE;
+    let mut image = fs::read(wal_path(&second)).unwrap();
+    image[offset] ^= 0xff;
+    fs::write(wal_path(&second), &image).unwrap();
+
+    assert_eq!(read_column(&second), ["1", "2", "3"]);
+    assert_eq!(
+        all_values(&oracle_copy(&second, "append-checksum-copy")),
+        "1,2,3"
+    );
+
+    let mut pager = Pager::open_rw(&second).unwrap();
+    executor::execute(&mut pager, "INSERT INTO t VALUES (5)").unwrap();
+    drop(pager);
+
+    assert_eq!(sqlite3(&second, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(all_values(&second), "1,2,3,5");
 
     let _ = fs::remove_dir_all(&dir);
 }

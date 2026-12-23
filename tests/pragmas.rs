@@ -231,8 +231,7 @@ fn synchronous_levels_match_reference_sqlite() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
     }
-    // Our parser only accepts numeric levels: SQLite's FULL/OFF/NORMAL names
-    // are rejected (reported as a gap).
+    // Numeric levels map through SQLite's (level+1)&7 storage.
     assert_matches_oracle(
         "synchronous",
         "PRAGMA synchronous;\
@@ -493,4 +492,416 @@ fn integrity_checks_match_reference_sqlite() {
          PRAGMA quick_check;\
          PRAGMA quick_check(5);",
     );
+}
+
+/// How one of the oracle's 66 pragmas stands in this engine. This mirrors the
+/// matrix documented at the top of `src/exec/pragma.rs`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Status {
+    /// Returns engine state; SQLite-honoured setters change it.
+    ImplementedReal,
+    /// Handled on purpose with no effect, for a documented reason.
+    ImplementedNoop,
+    /// SQLite has real behaviour we do not implement yet.
+    MissingReal,
+    /// SQLite has the pragma but it does nothing on this platform.
+    MissingNoop,
+    /// Deliberately not supported.
+    Unsupported,
+}
+
+use Status::{ImplementedNoop, ImplementedReal, MissingNoop, MissingReal, Unsupported};
+
+/// The pragma matrix: every name from the oracle's `PRAGMA pragma_list;`.
+const MATRIX: &[(&str, Status)] = &[
+    ("analysis_limit", MissingReal),
+    ("application_id", ImplementedReal),
+    ("auto_vacuum", MissingReal), // read works; the setter needs pager support
+    ("automatic_index", MissingReal),
+    ("busy_timeout", MissingReal),
+    ("cache_size", ImplementedReal),
+    ("cache_spill", MissingReal),
+    ("case_sensitive_like", MissingReal),
+    ("cell_size_check", MissingNoop),      // debug builds only
+    ("checkpoint_fullfsync", MissingNoop), // no effect on Linux
+    ("collation_list", ImplementedReal),
+    ("compile_options", ImplementedReal),
+    ("count_changes", MissingReal),
+    ("data_version", MissingReal), // needs Pager::data_version
+    ("database_list", ImplementedReal),
+    ("default_cache_size", ImplementedReal),
+    ("defer_foreign_keys", ImplementedReal),
+    ("empty_result_callbacks", MissingReal),
+    ("encoding", ImplementedReal),
+    ("foreign_key_check", ImplementedReal),
+    ("foreign_key_list", ImplementedReal),
+    ("foreign_keys", ImplementedReal),
+    ("freelist_count", ImplementedReal),
+    ("full_column_names", MissingReal),
+    ("fullfsync", MissingNoop), // no effect outside macOS
+    ("function_list", ImplementedReal),
+    ("hard_heap_limit", MissingReal),
+    ("ignore_check_constraints", MissingReal),
+    ("incremental_vacuum", MissingReal),
+    ("index_info", ImplementedReal),
+    ("index_list", ImplementedReal),
+    ("index_xinfo", ImplementedReal),
+    ("integrity_check", ImplementedReal),
+    ("journal_mode", ImplementedReal),
+    ("journal_size_limit", MissingReal),
+    ("legacy_alter_table", MissingReal),
+    ("locking_mode", MissingReal),
+    ("max_page_count", MissingReal),
+    ("mmap_size", ImplementedNoop),   // no memory-mapped I/O
+    ("module_list", ImplementedReal), // empty until virtual tables land
+    ("optimize", ImplementedNoop),    // no ANALYZE statistics yet
+    ("page_count", ImplementedReal),
+    ("page_size", ImplementedReal),
+    ("pragma_list", ImplementedReal),
+    ("query_only", MissingReal),
+    ("quick_check", ImplementedReal),
+    ("read_uncommitted", MissingReal),
+    ("recursive_triggers", ImplementedReal),
+    ("reverse_unordered_selects", MissingReal),
+    ("schema_version", ImplementedReal),
+    ("secure_delete", MissingReal),
+    ("short_column_names", MissingReal),
+    ("shrink_memory", ImplementedNoop), // our cache is already bounded
+    ("soft_heap_limit", MissingReal),
+    ("synchronous", ImplementedReal),
+    ("table_info", ImplementedReal),
+    ("table_list", ImplementedReal),
+    ("table_xinfo", ImplementedReal),
+    ("temp_store", MissingReal), // owned by S1-STO-2
+    ("temp_store_directory", MissingReal),
+    ("threads", ImplementedNoop), // single-threaded engine
+    ("trusted_schema", MissingReal),
+    ("user_version", ImplementedReal),
+    ("wal_autocheckpoint", MissingReal),
+    ("wal_checkpoint", ImplementedReal),
+    ("writable_schema", Unsupported),
+];
+
+fn column_text(result: &executor::QueryResult, column: usize) -> Vec<String> {
+    result
+        .rows
+        .iter()
+        .map(|row| match &row[column] {
+            Value::Text(text) => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn pragma_matrix_covers_the_oracle_list() {
+    let mut names: Vec<&str> = MATRIX.iter().map(|(name, _)| *name).collect();
+    let total = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), total, "the matrix has duplicate names");
+    assert_eq!(total, 66, "the oracle reports 66 pragmas");
+
+    let count = |status| MATRIX.iter().filter(|(_, it)| *it == status).count();
+    assert_eq!(count(ImplementedReal), 31);
+    assert_eq!(count(ImplementedNoop), 4);
+    assert_eq!(count(MissingReal), 27);
+    assert_eq!(count(MissingNoop), 3);
+    assert_eq!(count(Unsupported), 1);
+
+    let expected: Vec<String> = MATRIX.iter().map(|(name, _)| (*name).to_owned()).collect();
+
+    let db = setup("matrix");
+    let ours = run(&db, "PRAGMA pragma_list;");
+    assert_eq!(column_text(&ours[0], 0), expected);
+    cleanup(&db);
+
+    if oracle_available() {
+        let oracle_db = setup("matrix-oracle");
+        let oracle: Vec<String> = sqlite3(&oracle_db, "PRAGMA pragma_list;")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(expected, oracle);
+        cleanup(&oracle_db);
+    }
+}
+
+#[test]
+fn introspection_lists_report_our_capabilities() {
+    let db = setup("lists");
+
+    let collations = run(&db, "PRAGMA collation_list;");
+    assert_eq!(render(&collations), "0|BINARY\n1|NOCASE\n2|RTRIM");
+
+    let modules = run(&db, "PRAGMA module_list;");
+    assert_eq!(modules[0].columns, vec!["name".to_owned()]);
+    assert!(modules[0].rows.is_empty(), "no vtab modules exist yet");
+
+    let functions = run(&db, "PRAGMA function_list;");
+    let functions = &functions[0];
+    assert_eq!(
+        functions.columns,
+        ["name", "builtin", "type", "enc", "narg", "flags"]
+            .map(str::to_owned)
+            .to_vec()
+    );
+    for row in &functions.rows {
+        assert_eq!(row.len(), 6);
+        assert_eq!(row[1], Value::Integer(1), "every entry is a builtin");
+        assert_eq!(row[3], Value::Text("utf8".to_owned()));
+        assert!(
+            matches!(row[2], Value::Text(ref kind) if kind.as_str() == "s" || kind.as_str() == "w")
+        );
+    }
+    let has = |name: &str, narg: i64| {
+        functions
+            .rows
+            .iter()
+            .any(|row| row[0] == Value::Text(name.to_owned()) && row[4] == Value::Integer(narg))
+    };
+    for (name, narg) in [
+        ("abs", 1),
+        ("substr", 2),
+        ("substr", 3),
+        ("count", 0),
+        ("count", 1),
+        ("date", -1),
+        ("row_number", 0),
+        ("nth_value", 2),
+    ] {
+        assert!(has(name, narg), "function_list misses {name}/{narg}");
+    }
+
+    let pragmas = run(&db, "PRAGMA pragma_list;");
+    let names = column_text(&pragmas[0], 0);
+    assert_eq!(names.len(), 66);
+    assert_eq!(names.first().map(String::as_str), Some("analysis_limit"));
+    assert_eq!(names.last().map(String::as_str), Some("writable_schema"));
+
+    cleanup(&db);
+}
+
+#[test]
+fn default_cache_size_matches_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // The header keeps the absolute value; a zero cookie reports -2000. The
+    // setter also resizes the live cache.
+    assert_matches_oracle(
+        "default_cache_size",
+        "PRAGMA default_cache_size;\
+         PRAGMA default_cache_size=100;\
+         PRAGMA default_cache_size;\
+         PRAGMA cache_size;\
+         PRAGMA default_cache_size=-500;\
+         PRAGMA default_cache_size;\
+         PRAGMA default_cache_size=0;\
+         PRAGMA default_cache_size;\
+         PRAGMA cache_size;\
+         PRAGMA default_cache_size=2147483648;\
+         PRAGMA default_cache_size;\
+         PRAGMA default_cache_size=-2147483648;\
+         PRAGMA default_cache_size;",
+    );
+}
+
+#[test]
+fn synchronous_names_match_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // SQLite stores names and numbers as (level+1)&7 and reports the level-1.
+    assert_matches_oracle(
+        "synchronous_names",
+        "PRAGMA synchronous;\
+         PRAGMA synchronous=NORMAL; PRAGMA synchronous;\
+         PRAGMA synchronous=OFF; PRAGMA synchronous;\
+         PRAGMA synchronous=EXTRA; PRAGMA synchronous;\
+         PRAGMA synchronous=FULL; PRAGMA synchronous;\
+         PRAGMA synchronous=ON; PRAGMA synchronous;\
+         PRAGMA synchronous=TRUE; PRAGMA synchronous;\
+         PRAGMA synchronous=FALSE; PRAGMA synchronous;\
+         PRAGMA synchronous(FULL); PRAGMA synchronous;\
+         PRAGMA synchronous=9; PRAGMA synchronous;\
+         PRAGMA synchronous=-1; PRAGMA synchronous;\
+         PRAGMA synchronous=bogus; PRAGMA synchronous;\
+         PRAGMA synchronous=4; PRAGMA synchronous;",
+    );
+}
+
+#[test]
+fn keyword_pragma_values_the_oracle_rejects_are_syntax_errors() {
+    // A bare name is accepted for most keywords, but SQLite still reserves
+    // some of them in this position.
+    let db = setup("pragma_bad_keywords");
+    for value in ["NULL", "JOIN", "SELECT"] {
+        let error = ours_try(&db, &format!("PRAGMA synchronous={value};")).unwrap_err();
+        assert!(
+            error.contains("pragma value"),
+            "expected a pragma value error for {value}, got {error:?}"
+        );
+    }
+    // A sign belongs to a number, not to a name.
+    let error = ours_try(&db, "PRAGMA synchronous=+FULL;").unwrap_err();
+    assert!(
+        error.contains("pragma value"),
+        "expected a pragma value error for +FULL, got {error:?}"
+    );
+    cleanup(&db);
+}
+
+#[test]
+fn synchronous_cannot_change_inside_a_transaction() {
+    let db = setup("synchronous_txn");
+    let error = ours_try(&db, "BEGIN; PRAGMA synchronous=OFF;").unwrap_err();
+    assert!(
+        error.contains("Safety level may not be changed inside a transaction"),
+        "unexpected error: {error:?}"
+    );
+    cleanup(&db);
+}
+
+#[test]
+fn page_count_setter_reports_the_current_count() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // SQLite ignores the argument and returns the current count, for both
+    // page_count and freelist_count. A table is created first: on a brand-new
+    // empty file the pager reports one page where SQLite reports zero.
+    assert_matches_oracle(
+        "page_count_setter",
+        "CREATE TABLE t(a);\
+         PRAGMA page_count=5; PRAGMA page_count;\
+         PRAGMA freelist_count=3; PRAGMA freelist_count;",
+    );
+}
+
+#[test]
+fn encoding_setter_matches_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    for name in ["UTF-8", "UTF-16le", "UTF-16be", "UTF-16"] {
+        assert_matches_oracle(
+            &format!("encoding_set_{}", name.replace('-', "_")),
+            &format!("PRAGMA encoding='{name}'; PRAGMA encoding;"),
+        );
+    }
+}
+
+#[test]
+fn encoding_setter_is_ignored_once_the_schema_exists() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    assert_matches_oracle(
+        "encoding_fixed",
+        "CREATE TABLE t(a);\
+         PRAGMA encoding='UTF-16le';\
+         PRAGMA encoding;",
+    );
+}
+
+#[test]
+fn auto_vacuum_reads_the_file_header() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    for (mode, expected) in [("FULL", "1"), ("INCREMENTAL", "2")] {
+        let db = setup(&format!("auto_vacuum_{mode}"));
+        sqlite3(
+            &db,
+            &format!("PRAGMA auto_vacuum={mode}; CREATE TABLE t(a); INSERT INTO t VALUES (1);"),
+        );
+        assert_eq!(ours(&db, "PRAGMA auto_vacuum;"), expected, "mode {mode}");
+        cleanup(&db);
+    }
+    let db = setup("auto_vacuum_none");
+    sqlite3(&db, "CREATE TABLE t(a);");
+    assert_eq!(ours(&db, "PRAGMA auto_vacuum;"), "0");
+    cleanup(&db);
+}
+
+#[test]
+fn auto_vacuum_setter_is_not_applied() {
+    // Blocked on Pager::set_auto_vacuum: the mode is not stored, so the read
+    // still reports none instead of pretending it changed.
+    let db = setup("auto_vacuum_setter");
+    assert_eq!(ours(&db, "PRAGMA auto_vacuum=1; PRAGMA auto_vacuum;"), "0");
+    cleanup(&db);
+}
+
+#[test]
+fn mmap_size_and_threads_are_documented_noops() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // Reads agree on a fresh database (mmap is off, one thread).
+    assert_matches_oracle("mmap_threads_read", "PRAGMA mmap_size; PRAGMA threads;");
+
+    // Setters report the value in force: 0 for both, unlike SQLite which
+    // would remember the request.
+    let db = setup("mmap_threads_set");
+    assert_eq!(
+        ours(
+            &db,
+            "PRAGMA mmap_size=1000000; PRAGMA mmap_size;\
+             PRAGMA threads=4; PRAGMA threads;"
+        ),
+        "0\n0\n0\n0"
+    );
+    cleanup(&db);
+}
+
+#[test]
+fn noop_pragmas_match_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    assert_matches_oracle("noop_pragmas", "PRAGMA optimize; PRAGMA shrink_memory;");
+}
+
+#[test]
+fn pragmas_the_matrix_marks_missing_return_no_rows() {
+    let db = setup("missing");
+    // No value is invented for a pragma the engine does not implement, and a
+    // setter is not silently stored. See the matrix notes for the blockers.
+    for name in [
+        "analysis_limit",
+        "busy_timeout",
+        "cache_spill",
+        "data_version",
+        "journal_size_limit",
+        "locking_mode",
+        "max_page_count",
+        "query_only",
+        "read_uncommitted",
+        "reverse_unordered_selects",
+        "secure_delete",
+        "temp_store",
+        "wal_autocheckpoint",
+    ] {
+        assert_eq!(
+            ours(&db, &format!("PRAGMA {name};")),
+            "",
+            "PRAGMA {name} unexpectedly returned a value"
+        );
+        assert_eq!(
+            ours(&db, &format!("PRAGMA {name}=1; PRAGMA {name};")),
+            "",
+            "PRAGMA {name} unexpectedly stored a value"
+        );
+    }
+    cleanup(&db);
 }

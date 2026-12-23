@@ -1,0 +1,89 @@
+# WITHOUT ROWID tables: primary key access, secondary indexes and DML.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE w(k TEXT PRIMARY KEY, n INTEGER) WITHOUT ROWID
+
+statement ok
+INSERT INTO w VALUES ('b',2),('a',1),('c',3)
+
+# A WITHOUT ROWID table is stored in primary-key order.
+query TI nosort
+SELECT k, n FROM w
+----
+a 1
+b 2
+c 3
+
+query TI nosort
+SELECT k, n FROM w WHERE k = 'b'
+----
+b 2
+
+query TI nosort
+SELECT k, n FROM w WHERE k > 'a' ORDER BY k
+----
+b 2
+c 3
+
+statement ok
+UPDATE w SET n = n * 10 WHERE k = 'a'
+
+statement ok
+DELETE FROM w WHERE k = 'c'
+
+query TI nosort
+SELECT k, n FROM w ORDER BY k
+----
+a 10
+b 2
+
+query I
+SELECT count(*) FROM w
+----
+2
+
+# A composite primary key.
+statement ok
+CREATE TABLE pairs(a INTEGER, b INTEGER, label TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID
+
+statement ok
+INSERT INTO pairs VALUES (2,1,'x'),(1,2,'y'),(1,1,'z'),(2,2,'w')
+
+query IIT nosort
+SELECT a, b, label FROM pairs
+----
+1 1 z
+1 2 y
+2 1 x
+2 2 w
+
+query IIT nosort
+SELECT a, b, label FROM pairs WHERE a = 1 ORDER BY b
+----
+1 1 z
+1 2 y
+
+# A secondary index on a WITHOUT ROWID table.
+statement ok
+CREATE INDEX w_n ON w(n)
+
+query TI nosort
+SELECT k, n FROM w WHERE n >= 10 ORDER BY n
+----
+a 10
+
+# PRIMARY KEY enforces uniqueness.
+statement error
+INSERT INTO w VALUES ('a', 99)
+
+# NOT NULL on the primary key.
+statement error
+INSERT INTO w VALUES (NULL, 5)
+
+query TI nosort
+SELECT k, n FROM w ORDER BY k
+----
+a 10
+b 2

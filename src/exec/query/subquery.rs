@@ -1,0 +1,728 @@
+#[allow(clippy::wildcard_imports)]
+use super::*;
+
+pub(in crate::exec) fn push_binding(binding: RecursiveBinding) -> BindingGuard {
+    RECURSIVE_BINDINGS.with(|bindings| bindings.borrow_mut().push(binding));
+    BindingGuard
+}
+
+/// Rewrites an expression, running any subquery it contains. Correlated
+/// subqueries are not supported: they fail when their outer columns are
+/// resolved against the subquery alone.
+///
+/// Statement paths evaluate expressions lazily with [`eval::eval_with`]
+/// instead; this eager resolver remains for a trigger's `WHEN` clause, which
+/// has a fixed scope (only `NEW`/`OLD` values are substituted, with no row
+/// context for subqueries to correlate against).
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Result<Expr> {
+    Ok(match expr {
+        Expr::Subquery(query) => {
+            let result = execute_query(pager, query)?;
+            if result.columns.len() != 1 {
+                return Err(Error::Message(format!(
+                    "sub-select returns {} columns - expected 1",
+                    result.columns.len()
+                )));
+            }
+            let value = result
+                .rows
+                .into_iter()
+                .next()
+                .and_then(|row| row.into_iter().next())
+                .unwrap_or(Value::Null);
+            Expr::Literal(subquery_literal(value, ColumnMeta::default()))
+        }
+        Expr::Exists { subquery, not } => {
+            let exists = !execute_query(pager, subquery)?.rows.is_empty();
+            let value = i64::from(if *not { !exists } else { exists });
+            Expr::Literal(Literal::Integer(value))
+        }
+        Expr::InSubquery {
+            expr,
+            subquery,
+            not,
+        } => {
+            // The eager resolver rewrites the subquery into a flat IN list,
+            // which only models a single-column left operand.
+            if matches!(expr.as_ref(), Expr::Row(_)) {
+                return Err(Error::Unsupported("row-value IN subqueries"));
+            }
+            let expr = resolve_subqueries(expr, pager)?;
+            let result = execute_query(pager, subquery)?;
+            if result.columns.len() != 1 {
+                return Err(Error::Message(format!(
+                    "sub-select returns {} columns - expected 1",
+                    result.columns.len()
+                )));
+            }
+            let mut list = Vec::with_capacity(result.rows.len());
+            for row in result.rows {
+                if let Some(value) = row.into_iter().next() {
+                    list.push(Expr::Literal(subquery_literal(
+                        value,
+                        ColumnMeta::default(),
+                    )));
+                }
+            }
+            Expr::InList {
+                expr: Box::new(expr),
+                list,
+                not: *not,
+            }
+        }
+        Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::Parameter(parameter) => Expr::Parameter(parameter.clone()),
+        Expr::TriggerValue {
+            literal,
+            collation,
+            affinity,
+        } => Expr::TriggerValue {
+            literal: literal.clone(),
+            collation: collation.clone(),
+            affinity: affinity.clone(),
+        },
+        Expr::Column { table, name } => Expr::Column {
+            table: table.clone(),
+            name: name.clone(),
+        },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(resolve_subqueries(left, pager)?),
+            op: *op,
+            right: Box::new(resolve_subqueries(right, pager)?),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => Expr::Between {
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+            low: Box::new(resolve_subqueries(low, pager)?),
+            high: Box::new(resolve_subqueries(high, pager)?),
+            not: *not,
+        },
+        Expr::InList { expr, list, not } => Expr::InList {
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+            list: list
+                .iter()
+                .map(|item| resolve_subqueries(item, pager))
+                .collect::<Result<_>>()?,
+            not: *not,
+        },
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| resolve_subqueries(arg, pager))
+                .collect::<Result<_>>()?,
+            distinct: *distinct,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => Expr::Like {
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+            pattern: Box::new(resolve_subqueries(pattern, pager)?),
+            escape: escape
+                .as_ref()
+                .map(|escape| resolve_subqueries(escape, pager).map(Box::new))
+                .transpose()?,
+        },
+        Expr::Parenthesized(expr) => {
+            Expr::Parenthesized(Box::new(resolve_subqueries(expr, pager)?))
+        }
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+            collation: collation.clone(),
+        },
+        Expr::Cast { expr, type_name } => Expr::Cast {
+            expr: Box::new(resolve_subqueries(expr, pager)?),
+            type_name: type_name.clone(),
+        },
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => Expr::Case {
+            base: base
+                .as_ref()
+                .map(|base| resolve_subqueries(base, pager).map(Box::new))
+                .transpose()?,
+            whens: whens
+                .iter()
+                .map(|(when, then)| {
+                    Ok((
+                        resolve_subqueries(when, pager)?,
+                        resolve_subqueries(then, pager)?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+            else_expr: else_expr
+                .as_ref()
+                .map(|expr| resolve_subqueries(expr, pager).map(Box::new))
+                .transpose()?,
+        },
+        Expr::Raise { action, message } => Expr::Raise {
+            action: *action,
+            message: message
+                .as_ref()
+                .map(|message| resolve_subqueries(message, pager).map(Box::new))
+                .transpose()?,
+        },
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => Expr::Window {
+            function: Box::new(resolve_subqueries(function, pager)?),
+            filter: filter
+                .as_ref()
+                .map(|filter| resolve_subqueries(filter, pager).map(Box::new))
+                .transpose()?,
+            window: resolve_window_subqueries(window, pager)?,
+        },
+        Expr::Row(items) => Expr::Row(
+            items
+                .iter()
+                .map(|item| resolve_subqueries(item, pager))
+                .collect::<Result<_>>()?,
+        ),
+    })
+}
+
+/// Wraps a subquery result so it keeps the result column's affinity and
+/// collation. It is always annotated, even without metadata, so an integer
+/// result is never mistaken for an ORDER BY / GROUP BY ordinal.
+pub(in crate::exec) fn subquery_literal(value: Value, meta: ColumnMeta) -> Literal {
+    Literal::SubqueryValue {
+        value: Box::new(value_to_literal(value)),
+        affinity: meta
+            .affinity
+            .filter(|affinity| *affinity != Affinity::Blob)
+            .map(|affinity| affinity_name(affinity).to_owned()),
+        collation: meta
+            .collation
+            .filter(|collation| *collation != Collation::Binary)
+            .map(|collation| collation_name(collation).to_owned()),
+    }
+}
+
+pub(in crate::exec) fn cte_refs_query(query: &Query, name: &str) -> RefCount {
+    match query {
+        Query::Select(select) => cte_refs_select(select, name),
+        Query::Compound(compound) => {
+            let mut count = RefCount::default();
+            if let Some(with) = &compound.with {
+                for cte in &with.ctes {
+                    let refs = cte_refs_query(&cte.body, name);
+                    count.nested += refs.total();
+                }
+            }
+            for part in &compound.parts {
+                count.add(cte_refs_select(part, name));
+            }
+            for term in &compound.order_by {
+                count.nested += cte_refs_expr(&term.expr, name);
+            }
+            for expr in [&compound.limit, &compound.offset].into_iter().flatten() {
+                count.nested += cte_refs_expr(expr, name);
+            }
+            count
+        }
+    }
+}
+
+pub(in crate::exec) fn cte_refs_select(select: &Select, name: &str) -> RefCount {
+    let mut count = RefCount::default();
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            let refs = cte_refs_query(&cte.body, name);
+            count.nested += refs.total();
+        }
+    }
+    for table in &select.from {
+        match &table.source {
+            TableSource::CteRef(cte) if cte.eq_ignore_ascii_case(name) => count.direct += 1,
+            TableSource::CteRef(_) | TableSource::Table(_) => {}
+            TableSource::Subquery(query) => {
+                let refs = cte_refs_query(query, name);
+                count.nested += refs.total();
+            }
+            TableSource::RecursiveCte(cte) => {
+                let refs = cte_refs_query(&cte.initial, name);
+                count.nested += refs.total();
+                let refs = cte_refs_query(&cte.term, name);
+                count.nested += refs.total();
+            }
+        }
+        if let Some(on) = &table.on {
+            count.nested += cte_refs_expr(on, name);
+        }
+    }
+    for item in &select.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            count.nested += cte_refs_expr(expr, name);
+        }
+    }
+    for expr in select
+        .filter
+        .iter()
+        .chain(&select.group_by)
+        .chain(select.having.iter())
+    {
+        count.nested += cte_refs_expr(expr, name);
+    }
+    for def in &select.window_defs {
+        count.nested += cte_refs_window(&def.spec, name);
+    }
+    for term in &select.order_by {
+        count.nested += cte_refs_expr(&term.expr, name);
+    }
+    for expr in [&select.limit, &select.offset].into_iter().flatten() {
+        count.nested += cte_refs_expr(expr, name);
+    }
+    count
+}
+
+pub(in crate::exec) fn cte_refs_window(window: &WindowSpec, name: &str) -> usize {
+    let mut count: usize = window
+        .partition_by
+        .iter()
+        .map(|expr| cte_refs_expr(expr, name))
+        .sum();
+    for term in &window.order_by {
+        count += cte_refs_expr(&term.expr, name);
+    }
+    if let Some(frame) = &window.frame {
+        for bound in [&frame.start, &frame.end] {
+            if let FrameBound::Preceding(expr) | FrameBound::Following(expr) = bound {
+                count += cte_refs_expr(expr, name);
+            }
+        }
+    }
+    count
+}
+
+pub(in crate::exec) fn cte_refs_expr(expr: &Expr, name: &str) -> usize {
+    let recurse = |expr: &Expr| cte_refs_expr(expr, name);
+    match expr {
+        Expr::Subquery(query)
+        | Expr::Exists {
+            subquery: query, ..
+        } => cte_refs_query(query, name).total(),
+        Expr::InSubquery { expr, subquery, .. } => {
+            recurse(expr) + cte_refs_query(subquery, name).total()
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => recurse(expr),
+        Expr::Binary { left, right, .. } => recurse(left) + recurse(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => recurse(expr) + recurse(low) + recurse(high),
+        Expr::InList { expr, list, .. } => recurse(expr) + list.iter().map(recurse).sum::<usize>(),
+        Expr::Row(items) => items.iter().map(recurse).sum(),
+        Expr::Function { args, .. } => args.iter().map(recurse).sum(),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => recurse(expr) + recurse(pattern) + escape.as_deref().map_or(0, recurse),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref().map_or(0, recurse)
+                + whens
+                    .iter()
+                    .map(|(when, then)| recurse(when) + recurse(then))
+                    .sum::<usize>()
+                + else_expr.as_deref().map_or(0, recurse)
+        }
+        Expr::Raise { message, .. } => message.as_deref().map_or(0, recurse),
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            recurse(function) + filter.as_deref().map_or(0, recurse) + cte_refs_window(window, name)
+        }
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) | Expr::Column { .. } => {
+            0
+        }
+    }
+}
+
+pub(in crate::exec) fn circular_reference(name: &str) -> Error {
+    Error::Message(format!("circular reference: {name}"))
+}
+
+pub(in crate::exec) fn multiple_references(name: &str) -> Error {
+    Error::Message(format!("multiple references to recursive table: {name}"))
+}
+
+pub(in crate::exec) fn multiple_recursive_references(name: &str) -> Error {
+    Error::Message(format!("multiple recursive references: {name}"))
+}
+
+/// Turns a resolved CTE body into the FROM source that materializes it: a
+/// plain derived table, or a recursive CTE when the body refers to itself.
+pub(in crate::exec) fn build_cte_expansion(
+    name: &str,
+    columns: &[String],
+    body: &Query,
+) -> Result<TableSource> {
+    let refs = cte_refs_query(body, name);
+    if refs.total() == 0 {
+        return Ok(TableSource::Subquery(Box::new(body.clone())));
+    }
+    let Query::Compound(compound) = body else {
+        return Err(circular_reference(name));
+    };
+    let parts = &compound.parts;
+    let ops = &compound.ops;
+    let n = parts.len();
+    if n < 2 {
+        return Err(circular_reference(name));
+    }
+    let suffix_op = ops[n - 2];
+    if !matches!(suffix_op, CompoundOp::Union | CompoundOp::UnionAll) {
+        return Err(circular_reference(name));
+    }
+    let last = cte_refs_select(&parts[n - 1], name);
+    if last.direct == 0 {
+        return Err(circular_reference(name));
+    }
+    // The recursive part is the maximal suffix where every arm reads the
+    // recursive table directly and the arm's own operator (the one joining it
+    // to the arm on its left) is the rightmost arm's operator.
+    let mut start = n - 1;
+    while start > 0 {
+        let candidate = start - 1;
+        if candidate == 0 || ops[candidate - 1] != suffix_op {
+            break;
+        }
+        if cte_refs_select(&parts[candidate], name).direct == 0 {
+            break;
+        }
+        start = candidate;
+    }
+    if start == 0 {
+        return Err(circular_reference(name));
+    }
+    for part in &parts[..start] {
+        if cte_refs_select(part, name).total() > 0 {
+            return Err(circular_reference(name));
+        }
+    }
+    for part in &parts[start..] {
+        let refs = cte_refs_select(part, name);
+        if refs.direct > 1 {
+            return Err(multiple_references(name));
+        }
+        if refs.nested > 0 {
+            return Err(multiple_recursive_references(name));
+        }
+        validate_recursive_arm(part)?;
+    }
+    let make_query = |arms: &[Select], ops: &[CompoundOp]| -> Query {
+        if arms.len() == 1 {
+            Query::Select(arms[0].clone())
+        } else {
+            Query::Compound(Compound {
+                with: None,
+                parts: arms.to_vec(),
+                ops: ops.to_vec(),
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            })
+        }
+    };
+    let initial = make_query(&parts[..start], &ops[..start - 1]);
+    let term = make_query(&parts[start..], &ops[start..n - 1]);
+    Ok(TableSource::RecursiveCte(Box::new(RecursiveCte {
+        name: name.to_owned(),
+        columns: columns.to_vec(),
+        initial: Box::new(initial),
+        term: Box::new(term),
+        union_all: suffix_op == CompoundOp::UnionAll,
+        order_by: compound.order_by.clone(),
+        limit: compound.limit.clone(),
+        offset: compound.offset.clone(),
+    })))
+}
+
+pub(in crate::exec) fn validate_recursive_arm(part: &Select) -> Result<()> {
+    if !part.group_by.is_empty() || is_aggregate_query(part, &[]) {
+        return Err(Error::Message(
+            "recursive aggregate queries not supported".to_owned(),
+        ));
+    }
+    let has_window = !part.window_defs.is_empty()
+        || part
+            .items
+            .iter()
+            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if contains_window(expr)))
+        || part.order_by.iter().any(|term| contains_window(&term.expr))
+        || part.filter.as_ref().is_some_and(contains_window)
+        || part.group_by.iter().any(contains_window)
+        || part.having.as_ref().is_some_and(contains_window);
+    if has_window {
+        return Err(Error::Message(
+            "cannot use window functions in recursive queries".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(in crate::exec) fn compare_queue_keys(
+    left: &[(Value, Collation, bool)],
+    right: &[(Value, Collation, bool)],
+) -> Ordering {
+    for ((left, left_collation, descending), (right, _, _)) in left.iter().zip(right) {
+        let ordering = left.sort_cmp_with(right, *left_collation);
+        let ordering = if *descending {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Materializes a recursive CTE following SQLite's queue algorithm: the setup
+/// arms seed the queue, then one row at a time is bound to the recursive table
+/// and the recursive arms are appended.
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn materialize_recursive(
+    pager: &mut Pager,
+    cte: &RecursiveCte,
+    alias: Option<&str>,
+    outer: Option<&RowContext<'_>>,
+    row_cap: Option<usize>,
+) -> Result<Source> {
+    let (initial, metas) = run_cte_initial(pager, &cte.initial, outer)?;
+    let body_columns = initial.columns;
+    let mut columns = body_columns.clone();
+    if !cte.columns.is_empty() {
+        if cte.columns.len() != columns.len() {
+            return Err(Error::Message(format!(
+                "table {} has {} values for {} columns",
+                cte.name,
+                columns.len(),
+                cte.columns.len()
+            )));
+        }
+        columns.clone_from(&cte.columns);
+    }
+    let width = columns.len();
+    let collations: Vec<Collation> = (0..width)
+        .map(|index| {
+            metas
+                .get(index)
+                .and_then(|meta| meta.collation)
+                .unwrap_or_default()
+        })
+        .collect();
+    let affinities: Vec<Affinity> = (0..width)
+        .map(|index| {
+            metas
+                .get(index)
+                .and_then(|meta| meta.affinity)
+                .unwrap_or(Affinity::Blob)
+        })
+        .collect();
+
+    let mut order_terms = Vec::new();
+    for (position, term) in cte.order_by.iter().enumerate() {
+        let index = order_column_index(&term.expr, &body_columns).map_err(|_| {
+            Error::Message(format!(
+                "{} ORDER BY term does not match any column in the result set",
+                ordinal_name(position + 1)
+            ))
+        })?;
+        order_terms.push((
+            index,
+            term.descending,
+            collations.get(index).copied().unwrap_or_default(),
+        ));
+    }
+
+    let limit = match &cte.limit {
+        Some(expr) => limit_value(&eval_constant_query(pager, expr)?)?,
+        None => None,
+    };
+    let mut offset = match &cte.offset {
+        Some(expr) => offset_value(&eval_constant_query(pager, expr)?)?,
+        None => 0,
+    };
+
+    let mut queue = RecQueue::new(order_terms);
+    let mut seen = if cte.union_all {
+        None
+    } else {
+        Some(BTreeSet::new())
+    };
+    let mut output: Vec<Vec<Value>> = Vec::new();
+
+    for row in initial.rows {
+        if let Some(seen) = &mut seen
+            && !seen.insert(RowKey::new(row.clone(), &collations))
+        {
+            continue;
+        }
+        queue.push(row);
+    }
+
+    while let Some(row) = queue.pop() {
+        // OFFSET rows are expanded but never output.
+        if offset > 0 {
+            offset -= 1;
+            expand_recursive_row(
+                pager,
+                cte,
+                &columns,
+                &collations,
+                &affinities,
+                &row,
+                outer,
+                &mut queue,
+                &mut seen,
+            )?;
+            continue;
+        }
+        if limit.is_some_and(|limit| output.len() >= limit)
+            || row_cap.is_some_and(|cap| output.len() >= cap)
+        {
+            break;
+        }
+        output.push(row.clone());
+        // The row that reaches LIMIT is not expanded.
+        if limit.is_some_and(|limit| output.len() >= limit)
+            || row_cap.is_some_and(|cap| output.len() >= cap)
+        {
+            break;
+        }
+        expand_recursive_row(
+            pager,
+            cte,
+            &columns,
+            &collations,
+            &affinities,
+            &row,
+            outer,
+            &mut queue,
+            &mut seen,
+        )?;
+    }
+
+    let rows = output
+        .into_iter()
+        .map(|values| SourceRow {
+            values,
+            rowids: vec![None],
+        })
+        .collect();
+    Ok(Source {
+        tables: vec![SourceTable::new(
+            alias.unwrap_or(&cte.name).to_owned(),
+            columns,
+            collations,
+            affinities,
+        )],
+        rows,
+    })
+}
+
+/// Runs one row through the recursive arms, appending their output to the
+/// queue.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::exec) fn expand_recursive_row(
+    pager: &mut Pager,
+    cte: &RecursiveCte,
+    columns: &[String],
+    collations: &[Collation],
+    affinities: &[Affinity],
+    row: &[Value],
+    outer: Option<&RowContext<'_>>,
+    queue: &mut RecQueue,
+    seen: &mut Option<BTreeSet<RowKey>>,
+) -> Result<()> {
+    let guard = push_binding(RecursiveBinding {
+        name: cte.name.clone(),
+        columns: columns.to_vec(),
+        collations: collations.to_vec(),
+        affinities: affinities.to_vec(),
+        values: row.to_vec(),
+    });
+    let term = match cte.term.as_ref() {
+        Query::Select(select) => execute_select_scalar(pager, select, outer).map(|out| out.result),
+        Query::Compound(compound) => execute_compound_with_outer(pager, compound, outer),
+    };
+    drop(guard);
+    let term = term?;
+    let op_name = if cte.union_all { "UNION ALL" } else { "UNION" };
+    for new_row in term.rows {
+        if new_row.len() != columns.len() {
+            return Err(Error::Message(format!(
+                "SELECTs to the left and right of {op_name} do not have the same number of result columns"
+            )));
+        }
+        if let Some(seen) = seen
+            && !seen.insert(RowKey::new(new_row.clone(), collations))
+        {
+            continue;
+        }
+        queue.push(new_row);
+    }
+    Ok(())
+}
+
+/// Runs the setup arms and returns their rows plus the output column metadata
+/// of the leftmost setup arm.
+pub(in crate::exec) fn run_cte_initial(
+    pager: &mut Pager,
+    query: &Query,
+    outer: Option<&RowContext<'_>>,
+) -> Result<(QueryResult, Vec<ColumnMeta>)> {
+    match query {
+        Query::Select(select) => {
+            let output = execute_select_scalar(pager, select, outer)?;
+            Ok((output.result, output.columns))
+        }
+        Query::Compound(compound) => {
+            let result = execute_compound_with_outer(pager, compound, outer)?;
+            let metas = match compound.parts.first() {
+                Some(part) => execute_select_scalar(pager, part, outer)?.columns,
+                None => Vec::new(),
+            };
+            Ok((result, metas))
+        }
+    }
+}
+
+pub(in crate::exec) fn ordinal_name(position: usize) -> String {
+    let suffix = match position % 10 {
+        1 if position % 100 != 11 => "st",
+        2 if position % 100 != 12 => "nd",
+        3 if position % 100 != 13 => "rd",
+        _ => "th",
+    };
+    format!("{position}{suffix}")
+}

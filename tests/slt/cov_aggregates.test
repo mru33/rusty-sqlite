@@ -1,0 +1,108 @@
+# Aggregate functions, GROUP BY, HAVING and aggregate edge cases.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE s(g TEXT, v INTEGER)
+
+statement ok
+INSERT INTO s VALUES ('a',1),('a',2),('a',2),('b',5),('b',NULL),('c',NULL)
+
+query III nosort
+SELECT count(*), count(v), count(DISTINCT v) FROM s
+----
+6 4 3
+
+query II nosort
+SELECT g, count(v) FROM s GROUP BY g ORDER BY g
+----
+a 3
+b 1
+c 0
+
+query II nosort
+SELECT g, sum(v) FROM s GROUP BY g ORDER BY g
+----
+a 5
+b 5
+c NULL
+
+query II nosort
+SELECT g, sum(DISTINCT v) FROM s GROUP BY g ORDER BY g
+----
+a 3
+b 5
+c NULL
+
+# sum over an empty/all-NULL group is NULL; total is 0.
+query II
+SELECT sum(v), total(v) FROM s WHERE g = 'c'
+----
+NULL 0.000
+
+query II
+SELECT count(*), count(v) FROM s WHERE 0
+----
+0 0
+
+# avg ignores NULLs and returns a real.
+query R
+SELECT avg(v) FROM s
+----
+2.500
+
+# min/max of numbers and of text.
+query II
+SELECT min(v), max(v) FROM s
+----
+1 5
+
+query TT
+SELECT min(g), max(g) FROM s
+----
+a c
+
+# group_concat with and without a separator, over a deterministic subquery.
+query T
+SELECT group_concat(x, '-') FROM (SELECT v AS x FROM s WHERE g = 'a' ORDER BY v)
+----
+1-2-2
+
+query T
+SELECT group_concat(x) FROM (SELECT g AS x FROM s ORDER BY g)
+----
+a,a,a,b,b,c
+
+# HAVING filters groups after aggregation.
+query TI nosort
+SELECT g, count(*) FROM s GROUP BY g HAVING count(*) > 1 ORDER BY g
+----
+a 3
+b 2
+
+# GROUP BY two columns.
+statement ok
+CREATE TABLE t2(a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO t2 VALUES (1,1),(1,2),(2,1),(2,1),(NULL,1)
+
+query III nosort
+SELECT a, b, count(*) FROM t2 GROUP BY a, b ORDER BY a, b
+----
+NULL 1 1
+1 1 1
+1 2 1
+2 1 2
+
+# Aggregates without GROUP BY over the whole table.
+query III
+SELECT count(*), sum(a), max(b) FROM t2
+----
+5 6 2
+
+# An aggregate expression combined with arithmetic.
+query I
+SELECT max(a) - min(a) FROM t2
+----
+1

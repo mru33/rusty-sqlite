@@ -309,8 +309,8 @@ fn abs_of_min_integer_errors_like_reference() {
     );
 }
 
-/// New string/misc functions: char, unicode, octet_length, concat_ws, unistr,
-/// unistr_quote, unhex, glob, like.
+/// New string/misc functions: char, unicode, `octet_length`, `concat_ws`, unistr,
+/// `unistr_quote`, unhex, glob, like.
 const NEW_STRING_QUERIES: &[&str] = &[
     // char
     "SELECT char(72,105,33), char(), char(0x20ac), char(65.9)",

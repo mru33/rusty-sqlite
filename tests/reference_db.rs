@@ -246,8 +246,8 @@ fn write_schema_file(path: &Path, payloads: &[Vec<u8>], db_pages: u32) {
     page[92..96].copy_from_slice(&1u32.to_be_bytes()); // version-valid-for
     page[96..100].copy_from_slice(&3_055_000u32.to_be_bytes()); // SQLite version
 
-    const HEADER: usize = SCHEMA_HEADER;
-    let pointer_base = HEADER + 8;
+    let header = SCHEMA_HEADER;
+    let pointer_base = header + 8;
     let mut content = PAGE_SIZE;
     let mut pointers = Vec::new();
     for (index, payload) in payloads.iter().enumerate() {
@@ -260,9 +260,9 @@ fn write_schema_file(path: &Path, payloads: &[Vec<u8>], db_pages: u32) {
         pointer_base + pointers.len() * 2 <= content,
         "handcrafted schema does not fit on one page"
     );
-    page[HEADER] = 0x0d; // table b-tree leaf
-    page[HEADER + 3..HEADER + 5].copy_from_slice(&(payloads.len() as u16).to_be_bytes());
-    page[HEADER + 5..HEADER + 7].copy_from_slice(&(content as u16).to_be_bytes());
+    page[header] = 0x0d; // table b-tree leaf
+    page[header + 3..header + 5].copy_from_slice(&(payloads.len() as u16).to_be_bytes());
+    page[header + 5..header + 7].copy_from_slice(&(content as u16).to_be_bytes());
     for (index, pointer) in pointers.iter().enumerate() {
         page[pointer_base + index * 2..pointer_base + index * 2 + 2]
             .copy_from_slice(&(*pointer as u16).to_be_bytes());

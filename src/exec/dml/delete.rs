@@ -1,0 +1,229 @@
+#[allow(clippy::wildcard_imports)]
+use super::*;
+
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
+    ensure_writable_target(pager, delete.schema.as_deref(), &delete.table)?;
+    if is_view(pager, &delete.table)? {
+        execute_delete_view(pager, delete)?;
+        return Ok(empty_result());
+    }
+    let (root, def, _) = load_table_for_write(pager, &delete.table)?;
+    if def.without_rowid {
+        execute_delete_without_rowid(pager, delete, root, &def)?;
+        return Ok(empty_result());
+    }
+    let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
+    let filter = delete.filter.as_ref();
+
+    let indexes = load_indexes(pager, &delete.table, &def)?;
+    let collations = column_collations(&def)?;
+    let affinities = column_affinities(&def);
+    let alias_index = def.columns.iter().position(|column| column.rowid_alias);
+    let event = TriggerEvent::Delete;
+    let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
+    let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
+    // SQLite evaluates WHERE once, while building the rowid list, and never
+    // re-tests it. Triggers may still delete or rewrite a later row, so the
+    // list only holds rowids: each row is re-read (existence) but not filtered.
+    let mut doomed = Vec::new();
+    for (rowid, values) in rows {
+        let matches = match filter {
+            Some(filter) => {
+                let scope = [TableRow {
+                    name: &delete.table,
+                    columns: &columns,
+                    values: &values,
+                    collations: &collations,
+                    affinities: &affinities,
+                    rowid: Some(rowid),
+                    hidden: &[],
+                    merged: Vec::new(),
+                }];
+                let context = RowContext::new(&scope);
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+            }
+            None => true,
+        };
+        if matches {
+            doomed.push(rowid);
+        }
+    }
+    let mut returned = Vec::new();
+    for rowid in doomed {
+        // Triggers fired for earlier rows may have deleted this one.
+        let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
+            continue;
+        };
+        // OLD is loaded before the BEFORE triggers and never reloaded: the
+        // AFTER image and RETURNING use these values.
+        let old_image = RowImage::collated(
+            columns.clone(),
+            values.clone(),
+            Some(rowid),
+            collations.clone(),
+        )
+        .with_alias_index(alias_index);
+        if before
+            && matches!(
+                trigger::fire(
+                    pager,
+                    &delete.table,
+                    TriggerTiming::Before,
+                    &event,
+                    Some(&old_image),
+                    None,
+                )?,
+                TriggerOutcome::Ignore
+            )
+        {
+            continue;
+        }
+        // A BEFORE trigger may have deleted the row or changed columns that
+        // indexes cover; delete what is actually there now.
+        let Some(current) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
+            continue;
+        };
+        delete_index_entries(pager, &indexes, &current, Some(rowid))?;
+        BtreeWriter::table(pager, root).delete_row(rowid)?;
+        parent_foreign_key_actions(pager, &delete.table, &def, &current, None)?;
+        if !delete.returning.is_empty() {
+            returned.push(eval_returning(
+                pager,
+                &delete.returning,
+                &delete.table,
+                &columns,
+                &values,
+                Some(rowid),
+                &collations,
+                &affinities,
+            )?);
+        }
+        if after {
+            trigger::fire(
+                pager,
+                &delete.table,
+                TriggerTiming::After,
+                &event,
+                Some(&old_image),
+                None,
+            )?;
+        }
+    }
+    finish(pager)?;
+    Ok(QueryResult {
+        columns: returning_columns(&delete.returning, &columns),
+        rows: returned,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn execute_delete_without_rowid(
+    pager: &mut Pager,
+    delete: &Delete,
+    root: u32,
+    def: &TableDef,
+) -> Result<()> {
+    let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
+    let filter = delete.filter.as_ref();
+    let collations = column_collations(def)?;
+    let affinities = column_affinities(def);
+    // WHERE is evaluated once against the snapshot; the primary keys it
+    // selects are then processed against the live tree one at a time.
+    let mut doomed = Vec::new();
+    for values in rows {
+        let matches = match filter {
+            Some(filter) => {
+                let scope = [TableRow {
+                    name: &delete.table,
+                    columns: &columns,
+                    values: &values,
+                    collations: &collations,
+                    affinities: &affinities,
+                    rowid: None,
+                    hidden: &[],
+                    merged: Vec::new(),
+                }];
+                let context = RowContext::new(&scope);
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+            }
+            None => true,
+        };
+        if matches {
+            doomed.push(values);
+        }
+    }
+
+    let indexes = load_indexes(pager, &delete.table, def)?;
+    let event = TriggerEvent::Delete;
+    let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
+    let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
+    for snapshot in doomed {
+        // A trigger on an earlier row may have deleted this one or changed
+        // its key; re-read it from the live tree.
+        let Some(values) = without_rowid_lookup(pager, root, def, &snapshot)? else {
+            continue;
+        };
+        let old_image =
+            RowImage::collated(columns.clone(), values.clone(), None, collations.clone());
+        if before
+            && matches!(
+                trigger::fire(
+                    pager,
+                    &delete.table,
+                    TriggerTiming::Before,
+                    &event,
+                    Some(&old_image),
+                    None,
+                )?,
+                TriggerOutcome::Ignore
+            )
+        {
+            continue;
+        }
+        // A BEFORE trigger may have rewritten the row; delete what is live.
+        let Some(current) = without_rowid_lookup(pager, root, def, &values)? else {
+            continue;
+        };
+        delete_without_rowid_row(pager, root, def, &indexes, &current)?;
+        parent_foreign_key_actions(pager, &delete.table, def, &current, None)?;
+        if after {
+            trigger::fire(
+                pager,
+                &delete.table,
+                TriggerTiming::After,
+                &event,
+                Some(&old_image),
+                None,
+            )?;
+        }
+    }
+    finish(pager)
+}
+
+pub(in crate::exec) fn execute_delete_view(pager: &mut Pager, delete: &Delete) -> Result<()> {
+    let event = TriggerEvent::Delete;
+    if !trigger::has(pager, &delete.table, TriggerTiming::InsteadOf, &event)? {
+        return Err(cannot_modify_view(&delete.table));
+    }
+    let columns = view_columns(pager, &delete.table)?;
+    let rows = execute_select(
+        pager,
+        &view_select(&delete.table, delete.filter.as_ref(), false),
+    )?
+    .rows;
+    for row in rows {
+        let old_image = RowImage::new(columns.clone(), row, None);
+        trigger::fire(
+            pager,
+            &delete.table,
+            TriggerTiming::InsteadOf,
+            &event,
+            Some(&old_image),
+            None,
+        )?;
+    }
+    finish(pager)
+}

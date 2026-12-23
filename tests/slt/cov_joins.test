@@ -1,0 +1,116 @@
+# Join variants (INNER/LEFT/RIGHT/FULL/CROSS), ON conditions, USING and NATURAL.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE l(id INTEGER, v TEXT)
+
+statement ok
+CREATE TABLE r(id INTEGER, w TEXT)
+
+statement ok
+INSERT INTO l VALUES (1,'a'),(2,'b'),(3,'c'),(NULL,'n')
+
+statement ok
+INSERT INTO r VALUES (2,'x'),(3,'y'),(4,'z'),(NULL,'m')
+
+# INNER JOIN: only matching keys (NULL never matches).
+query II rowsort
+SELECT l.id, r.id FROM l JOIN r ON l.id = r.id
+----
+2 2
+3 3
+
+# LEFT JOIN keeps every left row.
+query IT rowsort
+SELECT l.id, r.w FROM l LEFT JOIN r ON l.id = r.id
+----
+1 NULL
+2 x
+3 y
+NULL NULL
+
+# RIGHT JOIN keeps every right row.
+query II rowsort
+SELECT l.id, r.id FROM l RIGHT JOIN r ON l.id = r.id
+----
+2 2
+3 3
+NULL 4
+NULL NULL
+
+# FULL JOIN keeps rows from both sides.
+query II rowsort
+SELECT l.id, r.id FROM l FULL JOIN r ON l.id = r.id
+----
+1 NULL
+2 2
+3 3
+NULL 4
+NULL NULL
+NULL NULL
+
+# CROSS JOIN is the cartesian product.
+query I
+SELECT count(*) FROM l CROSS JOIN r
+----
+16
+
+# A compound ON condition.
+query T rowsort
+SELECT w FROM l JOIN r ON l.id = r.id AND r.w > 'x'
+----
+y
+
+# USING merges the key column into one.
+statement ok
+CREATE TABLE a(k INTEGER, x TEXT)
+
+statement ok
+CREATE TABLE b(k INTEGER, y TEXT)
+
+statement ok
+INSERT INTO a VALUES (1,'a1'),(2,'a2'),(3,'a3')
+
+statement ok
+INSERT INTO b VALUES (2,'b2'),(3,'b3'),(4,'b4')
+
+query ITT rowsort
+SELECT * FROM a JOIN b USING(k)
+----
+2 a2 b2
+3 a3 b3
+
+query ITT rowsort
+SELECT * FROM a LEFT JOIN b USING(k)
+----
+1 a1 NULL
+2 a2 b2
+3 a3 b3
+
+# With USING the bare key name is unambiguous.
+query I rowsort
+SELECT k FROM a JOIN b USING(k)
+----
+2
+3
+
+# NATURAL JOIN matches on every common column name.
+query ITT rowsort
+SELECT * FROM a NATURAL JOIN b
+----
+2 a2 b2
+3 a3 b3
+
+query ITT rowsort
+SELECT * FROM a NATURAL LEFT JOIN b
+----
+1 a1 NULL
+2 a2 b2
+3 a3 b3
+
+# Joining three tables.
+query I rowsort
+SELECT count(*) FROM a JOIN b USING(k) JOIN l ON l.id = b.k
+----
+2

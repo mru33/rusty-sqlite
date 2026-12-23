@@ -1,0 +1,59 @@
+# Schema-introspection pragmas: table_info, index_list and index_info.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE t(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT 'anon',
+  age INT,
+  code TEXT UNIQUE,
+  score REAL DEFAULT 1.5
+)
+
+statement ok
+CREATE INDEX t_age ON t(age)
+
+statement ok
+CREATE INDEX t_age_name ON t(age, name DESC)
+
+# table_info: cid, name, type, notnull, dflt_value, pk.
+query ITTITI rowsort
+PRAGMA table_info(t)
+----
+0 id INTEGER 0 NULL 1
+1 name TEXT 1 'anon' 0
+2 age INT 0 NULL 0
+3 code TEXT 0 NULL 0
+4 score REAL 0 1.5 0
+
+# index_list: seq, name, unique, origin, partial.
+# origin is 'c' for CREATE INDEX, 'u' for a UNIQUE constraint and 'pk' for the
+# primary-key index of a table whose primary key is not the rowid.
+query ITITT rowsort
+PRAGMA index_list(t)
+----
+0 t_age_name 0 c 0
+1 t_age 0 c 0
+2 sqlite_autoindex_t_1 1 u 0
+
+# index_info: seqno, cid, name.
+query IIT rowsort
+PRAGMA index_info(t_age)
+----
+0 2 age
+
+query IIT rowsort
+PRAGMA index_info(t_age_name)
+----
+0 2 age
+1 1 name
+
+# A composite primary key gets an automatic 'pk' index.
+statement ok
+CREATE TABLE pk2(a INTEGER, b TEXT, v TEXT, PRIMARY KEY (a, b))
+
+query ITITT rowsort
+PRAGMA index_list(pk2)
+----
+0 sqlite_autoindex_pk2_1 1 pk 0

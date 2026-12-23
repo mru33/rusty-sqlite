@@ -1,0 +1,350 @@
+#[allow(clippy::wildcard_imports)]
+use super::*;
+
+mod conflict;
+mod delete;
+mod foreign_key;
+mod insert;
+mod update;
+mod without_rowid;
+
+pub(in crate::exec) use conflict::*;
+pub(in crate::exec) use delete::*;
+pub(in crate::exec) use foreign_key::*;
+pub(in crate::exec) use insert::*;
+pub(in crate::exec) use update::*;
+pub(in crate::exec) use without_rowid::*;
+
+/// Resolves each column's affinity from its declared type.
+pub(in crate::exec) fn column_affinities(def: &TableDef) -> Vec<Affinity> {
+    def.columns
+        .iter()
+        .map(|column| {
+            // `ANY` has no affinity in a STRICT table, but keeps NUMERIC
+            // affinity elsewhere.
+            if def.strict
+                && column
+                    .type_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("ANY"))
+            {
+                Affinity::Blob
+            } else {
+                Affinity::of_type(column.type_name.as_deref())
+            }
+        })
+        .collect()
+}
+
+/// Record field position -> declared column index.
+pub(in crate::exec) fn stored_layout(def: &TableDef) -> Vec<usize> {
+    if def.without_rowid {
+        without_rowid_layout(def)
+    } else {
+        def.stored_columns()
+    }
+}
+
+/// Encodes the stored columns of a row, dropping virtual generated columns.
+pub(in crate::exec) fn encode_stored(def: &TableDef, values: &[Value]) -> Vec<u8> {
+    let record: Vec<Value> = stored_layout(def)
+        .iter()
+        .map(|&column| values.get(column).cloned().unwrap_or(Value::Null))
+        .collect();
+    record::encode(&record)
+}
+
+/// Rebuilds a full row (all declared columns) from a stored record.
+pub(in crate::exec) fn decode_row(
+    def: &TableDef,
+    fields: &[Value],
+    rowid: Option<i64>,
+) -> Result<Vec<Value>> {
+    let layout = stored_layout(def);
+    let mut values = vec![Value::Null; def.columns.len()];
+    let mut seen = vec![false; def.columns.len()];
+    for (position, field) in fields.iter().enumerate() {
+        let Some(&column) = layout.get(position) else {
+            break;
+        };
+        // A repeated primary key column keeps its first occurrence.
+        if !seen[column] {
+            values[column] = field.clone();
+            seen[column] = true;
+        }
+    }
+    let affinities = column_affinities(def);
+    for &column in layout.iter().skip(fields.len()) {
+        if let Some((_, expr)) = def.defaults.iter().find(|(target, _)| *target == column) {
+            values[column] = eval_constant(expr)?.apply_affinity(affinities[column]);
+        }
+    }
+    if let Some(rowid) = rowid
+        && let Some(index) = def.columns.iter().position(|column| column.rowid_alias)
+    {
+        values[index] = Value::Integer(rowid);
+    }
+    // SQLite stores integral reals as integers and restores them for
+    // REAL-affinity columns on read.
+    for (index, affinity) in affinities.iter().enumerate() {
+        if *affinity == Affinity::Real
+            && let Value::Integer(integer) = values[index]
+        {
+            values[index] = Value::Real(integer as f64);
+        }
+    }
+    compute_generated(def, &mut values, rowid, true)?;
+    Ok(values)
+}
+
+/// Computes generated columns in dependency order.
+///
+/// With `virtual_only`, stored generated columns are left as read from the
+/// record; otherwise every generated column is (re)computed, as on a write.
+pub(in crate::exec) fn compute_generated(
+    def: &TableDef,
+    values: &mut [Value],
+    rowid: Option<i64>,
+    virtual_only: bool,
+) -> Result<()> {
+    if !def.columns.iter().any(|column| column.generated.is_some()) {
+        return Ok(());
+    }
+    let order = def
+        .generated_order()
+        .map_err(|column| Error::Message(format!("generated column loop on \"{column}\"")))?;
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let collations = column_collations(def)?;
+    let affinities = column_affinities(def);
+    let alias = def.columns.iter().position(|column| column.rowid_alias);
+    let saved_alias = alias.and_then(|index| values.get(index).cloned());
+    if let (Some(index), Some(rowid)) = (alias, rowid)
+        && values[index].is_null()
+    {
+        values[index] = Value::Integer(rowid);
+    }
+    for index in order {
+        if virtual_only && !def.is_virtual(index) {
+            continue;
+        }
+        let Some(generated) = def.columns[index].generated.as_ref() else {
+            continue;
+        };
+        let value = {
+            let scope = [TableRow {
+                name: "",
+                columns: &columns,
+                values,
+                collations: &collations,
+                affinities: &affinities,
+                rowid,
+                hidden: &[],
+                merged: Vec::new(),
+            }];
+            eval::eval(&generated.expr, &RowContext::new(&scope))?
+        };
+        values[index] = value.apply_affinity(affinities[index]);
+    }
+    if let (Some(index), Some(value)) = (alias, saved_alias) {
+        values[index] = value;
+    }
+    Ok(())
+}
+
+/// Enforces `STRICT` column datatypes on one row.
+pub(in crate::exec) fn check_strict_types(
+    table: &str,
+    def: &TableDef,
+    values: &[Value],
+) -> Result<()> {
+    if !def.strict {
+        return Ok(());
+    }
+    for (index, column) in def.columns.iter().enumerate() {
+        let value = values.get(index).unwrap_or(&Value::Null);
+        if value.is_null() {
+            continue;
+        }
+        let Some(type_name) = column.type_name.as_deref() else {
+            continue;
+        };
+        let declared = type_name.to_ascii_uppercase();
+        let accepted = match declared.as_str() {
+            "INT" | "INTEGER" => matches!(value, Value::Integer(_)),
+            "REAL" => matches!(value, Value::Real(_)),
+            "TEXT" => matches!(value, Value::Text(_)),
+            "BLOB" => matches!(value, Value::Blob(_)),
+            _ => true,
+        };
+        if !accepted {
+            return Err(Error::Message(format!(
+                "cannot store {} value in {} column {}.{}",
+                storage_class(value),
+                declared,
+                table,
+                column.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Storage class name used by `STRICT` table errors.
+pub(in crate::exec) fn storage_class(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NULL",
+        Value::Integer(_) => "INT",
+        Value::Real(_) => "REAL",
+        Value::Text(_) => "TEXT",
+        Value::Blob(_) => "BLOB",
+    }
+}
+
+/// Column values before an INSERT fills them: declared defaults or NULL.
+pub(in crate::exec) fn default_values(def: &TableDef) -> Result<Vec<Value>> {
+    let mut values = vec![Value::Null; def.columns.len()];
+    for (index, expr) in &def.defaults {
+        if let Some(slot) = values.get_mut(*index) {
+            *slot = eval_constant(expr)?;
+        }
+    }
+    Ok(values)
+}
+
+/// Enforces NOT NULL and CHECK constraints for one row.
+#[allow(clippy::float_cmp)]
+pub(in crate::exec) fn check_constraints(
+    table: &str,
+    def: &TableDef,
+    values: &[Value],
+    rowid: Option<i64>,
+) -> Result<()> {
+    for &index in &def.not_null {
+        let column = &def.columns[index];
+        if !column.rowid_alias && values.get(index).is_none_or(Value::is_null) {
+            return Err(Error::Constraint(format!(
+                "NOT NULL constraint failed: {table}.{}",
+                column.name
+            )));
+        }
+    }
+    if def.checks.is_empty() {
+        return Ok(());
+    }
+
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let affinities = column_affinities(def);
+    let collations = column_collations(def)?;
+    let scope = [TableRow {
+        name: table,
+        columns: &columns,
+        values,
+        collations: &collations,
+        affinities: &affinities,
+        rowid,
+        hidden: &[],
+        merged: Vec::new(),
+    }];
+    let context = RowContext::new(&scope);
+    for check in &def.checks {
+        let failed = match eval::eval(check, &context)? {
+            Value::Integer(value) => value == 0,
+            Value::Real(value) => value == 0.0,
+            _ => false,
+        };
+        if failed {
+            return Err(Error::Constraint("CHECK constraint failed".to_owned()));
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::exec) fn max_rowid(pager: &mut Pager, root: u32) -> Result<i64> {
+    Ok(btree::max_rowid(pager, root)?.unwrap_or(0))
+}
+
+pub(in crate::exec) fn load_table_for_write(
+    pager: &mut Pager,
+    name: &str,
+) -> Result<(u32, Rc<TableDef>, String)> {
+    // `sqlite_sequence` is a normal table for user statements; internal
+    // maintenance bypasses this path.
+    if name.to_ascii_lowercase().starts_with("sqlite_")
+        && !name.eq_ignore_ascii_case(sequence::TABLE)
+    {
+        return Err(Error::Unsupported("system tables"));
+    }
+    let entries = schema::load(pager)?;
+    if entries
+        .iter()
+        .any(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(name))
+    {
+        return Err(Error::Message(format!(
+            "cannot modify {name} because it is a view"
+        )));
+    }
+    let entry = entries
+        .iter()
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| Error::TableNotFound(name.to_owned()))?;
+    let def = pager
+        .table_def(&entry.name)?
+        .ok_or(Error::Unsupported("virtual tables"))?;
+    if def.without_rowid {
+        // The b-tree orders by the primary key, so DESC or non-BINARY key
+        // columns would be written in the wrong order.
+        validate_without_rowid_primary_key(&entry.name, &def)?;
+    }
+    Ok((entry.root_page, def, entry.name.clone()))
+}
+
+/// Loads every row with the rowid alias column filled in from the rowid.
+pub(in crate::exec) fn load_rows_with_alias(
+    pager: &mut Pager,
+    root: u32,
+    def: &TableDef,
+) -> Result<AliasedRows> {
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let mut rows = Vec::new();
+    for (rowid, fields) in table::scan(pager, root)? {
+        rows.push((rowid, decode_row(def, &fields, Some(rowid))?));
+    }
+    Ok((columns, rows))
+}
+
+/// Fetches one row by rowid, filling in the rowid alias column like
+/// [`load_rows_with_alias`]. Returns `None` when the row is gone.
+pub(in crate::exec) fn lookup_aliased(
+    pager: &mut Pager,
+    root: u32,
+    _columns: &[String],
+    _alias_index: Option<usize>,
+    rowid: i64,
+    def: &TableDef,
+) -> Result<Option<Vec<Value>>> {
+    let Some(fields) = table::lookup(pager, root, rowid)? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_row(def, &fields, Some(rowid))?))
+}
+
+/// Commits unless an explicit transaction is open.
+pub(in crate::exec) fn finish(pager: &mut Pager) -> Result<()> {
+    if pager.in_transaction() {
+        Ok(())
+    } else {
+        pager.commit()
+    }
+}

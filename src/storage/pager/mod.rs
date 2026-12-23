@@ -1,0 +1,1078 @@
+//! The pager: reads and writes fixed-size pages of a database file.
+//!
+//! The first 100 bytes of page 1 form the database header, documented in
+//! <https://sqlite.org/fileformat2.html#the_database_header>.
+//!
+//! Writes follow SQLite's rollback-journal protocol: the original content
+//! of every modified page is saved to `<db>-journal` first, pages are
+//! written to the database at commit, and the journal is deleted only after
+//! the database file has been synced. A crash at any point leaves either the
+//! old database or a hot journal that the next open rolls back.
+//!
+//! The pager is split by concern so each part can be owned separately:
+//! [`header`] (database header and schema cache), [`cache`] (page cache),
+//! [`journal`] (rollback journal), [`wal_index`] (write-ahead log),
+//! [`locks`] (opening, locking, closing), [`attach`] (attached databases),
+//! [`vacuum`] (auto-vacuum and VACUUM installation) and [`memory`] (in-memory
+//! databases). This module holds the `Pager` state and the page and
+//! transaction core.
+
+mod attach;
+mod cache;
+mod header;
+mod journal;
+mod locks;
+mod memory;
+mod ptrmap;
+mod vacuum;
+mod wal_index;
+
+pub use attach::{AttachedDatabase, MAX_ATTACHED};
+pub use header::{Header, MAGIC, TextEncoding};
+
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    fs::File,
+    io::{Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+use crate::{
+    error::{Error, Result},
+    sql::ast::TableDef,
+};
+
+use super::{record::Value, schema::SchemaEntry, wal::Wal};
+
+use self::{
+    header::{be_u32, read_header},
+    journal::{Journal, sync_parent_directory},
+};
+
+/// Reads and writes pages of a database file.
+#[allow(clippy::struct_excessive_bools)]
+pub struct Pager {
+    file: File,
+    path: Option<PathBuf>,
+    header: Header,
+    cache: HashMap<u32, Rc<Vec<u8>>>,
+    /// Clock ring of cached page numbers, used for eviction.
+    cache_ring: VecDeque<u32>,
+    /// Reference bits for the clock eviction algorithm.
+    cache_ref: HashMap<u32, bool>,
+    /// Change counter and schema cookie the caches were built from, so a
+    /// read-only connection notices an external writer.
+    cache_stamp: Option<(u32, u32)>,
+    dirty: BTreeSet<u32>,
+    journal: Option<Journal>,
+    /// Database size when the pager was opened, in pages.
+    original_pages: u32,
+    /// Current database size, in pages.
+    db_size_pages: u32,
+    writable: bool,
+    /// Committed pages from a write-ahead log, when one exists.
+    wal: Option<Wal>,
+    /// Set once commit starts writing the database file, so a failed commit
+    /// keeps its journal for recovery.
+    started_writing: bool,
+    /// Set when a failed commit may have left the database half written;
+    /// the pager must not be used again until reopened.
+    poisoned: bool,
+    /// Whether an explicit transaction is open.
+    in_transaction: bool,
+    /// Snapshots for `SAVEPOINT`, outermost first.
+    savepoints: Vec<Savepoint>,
+    /// Whether triggers may fire recursively (`PRAGMA recursive_triggers`).
+    recursive_triggers: bool,
+    /// Whether foreign key constraints are enforced (`PRAGMA foreign_keys`).
+    foreign_keys: bool,
+    /// Whether every foreign key check waits for COMMIT
+    /// (`PRAGMA defer_foreign_keys`).
+    defer_foreign_keys: bool,
+    /// Foreign key checks waiting for the end of the statement or COMMIT.
+    pending_foreign_keys: Vec<PendingForeignKeyCheck>,
+    /// Whether an explicit `BEGIN` opened the transaction.
+    explicit_transaction: bool,
+    /// Nesting depth of foreign key action programs, to stop runaway
+    /// recursion between tables.
+    foreign_key_depth: usize,
+    /// Names of the trigger programs currently executing, outermost first.
+    trigger_stack: Vec<String>,
+    /// Names of the views currently being expanded, outermost first.
+    view_stack: Vec<String>,
+    /// `PRAGMA synchronous` for this connection.
+    synchronous: u8,
+    /// `PRAGMA cache_size` override for this connection.
+    cache_size: Option<i64>,
+    /// `PRAGMA journal_mode` override for this connection.
+    journal_mode: Option<String>,
+    /// Page size requested by `PRAGMA page_size`, applied by `VACUUM`.
+    pending_page_size: Option<u32>,
+    /// `sqlite_schema` rows, keyed by the schema cookie they were read at.
+    schema_cache: Option<(u32, Rc<Vec<SchemaEntry>>)>,
+    /// Parsed `CREATE TABLE` definitions, keyed by lowercased table name.
+    table_def_cache: HashMap<String, Rc<TableDef>>,
+    /// Databases attached to this connection, in attach order, read-only.
+    attached: Vec<AttachedDatabase>,
+}
+
+/// One foreign key check that still has to be verified, at the end of the
+/// statement for immediate constraints or at COMMIT for deferred ones.
+#[derive(Debug, Clone)]
+pub struct PendingForeignKeyCheck {
+    /// Child table the constraint belongs to.
+    pub child_table: String,
+    /// Position of the constraint in the child's [`TableDef::foreign_keys`].
+    pub fk_index: usize,
+    /// Child key values with the parent key's affinity applied.
+    pub key: Vec<Value>,
+    /// Whether the check waits for COMMIT.
+    pub deferred: bool,
+}
+
+/// A `SAVEPOINT` snapshot of the uncommitted state.
+struct Savepoint {
+    name: String,
+    /// Whether this savepoint opened the transaction.
+    started_transaction: bool,
+    /// The page cache at savepoint time. Pages are shared through `Rc`, so
+    /// taking a snapshot only copies pointers.
+    cache: HashMap<u32, Rc<Vec<u8>>>,
+    dirty: BTreeSet<u32>,
+    db_size_pages: u32,
+    header: Header,
+    /// Pending foreign key checks at savepoint time.
+    pending_foreign_keys: Vec<PendingForeignKeyCheck>,
+}
+
+#[allow(clippy::items_after_test_module)]
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn valid_header(page_size: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 100];
+        buf[0..16].copy_from_slice(MAGIC);
+        buf[16..18].copy_from_slice(&page_size.to_be_bytes());
+        buf[18] = 1;
+        buf[19] = 1;
+        buf[21] = 64;
+        buf[22] = 32;
+        buf[23] = 32;
+        buf[44..48].copy_from_slice(&4u32.to_be_bytes());
+        buf[56..60].copy_from_slice(&1u32.to_be_bytes());
+        buf[96..100].copy_from_slice(&3_055_000u32.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn parses_a_minimal_header() {
+        let header = Header::parse(&valid_header(4096)).unwrap();
+        assert_eq!(header.page_size, 4096);
+        assert_eq!(header.usable_size(), 4096);
+        assert_eq!(header.text_encoding, TextEncoding::Utf8);
+        assert_eq!(header.schema_format, 4);
+        assert_eq!(header.sqlite_version, 3_055_000);
+    }
+
+    #[test]
+    fn page_size_one_means_65536() {
+        let header = Header::parse(&valid_header(1)).unwrap();
+        assert_eq!(header.page_size, 65536);
+    }
+
+    #[test]
+    fn rejects_bad_magic() {
+        let mut buf = valid_header(4096);
+        buf[0] = b'X';
+        assert!(matches!(
+            Header::parse(&buf),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_page_size() {
+        assert!(matches!(
+            Header::parse(&valid_header(1000)),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_short_input() {
+        assert!(matches!(
+            Header::parse(&[0u8; 10]),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    fn temp_database(tag: &str) -> (Pager, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rusty-sqlite-{tag}-{}-{nanos}.db",
+            std::process::id()
+        ));
+        let pager = Pager::open_or_create(&path).unwrap();
+        (pager, path)
+    }
+
+    #[test]
+    fn schema_cache_sees_ddl() {
+        use crate::exec::executor;
+
+        let (mut pager, path) = temp_database("schema-cache");
+        let before = pager.schema_entries().unwrap();
+        assert!(!before.iter().any(|entry| entry.name == "t"));
+
+        executor::execute(&mut pager, "CREATE TABLE t(a INTEGER, b TEXT)").unwrap();
+
+        let after = pager.schema_entries().unwrap();
+        assert!(
+            after
+                .iter()
+                .any(|entry| entry.kind == "table" && entry.name == "t")
+        );
+        let def = pager.table_def("T").unwrap().unwrap();
+        assert_eq!(def.columns.len(), 2);
+
+        // A second load is served from the same cached allocation.
+        let again = pager.schema_entries().unwrap();
+        assert!(Rc::ptr_eq(&after, &again));
+
+        drop(pager);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn savepoint_rollback_invalidates_schema_cache() {
+        use crate::exec::executor;
+
+        let (mut pager, path) = temp_database("schema-savepoint");
+        executor::execute(&mut pager, "CREATE TABLE base(a INTEGER)").unwrap();
+        let _ = pager.schema_entries().unwrap();
+
+        executor::execute(&mut pager, "SAVEPOINT s").unwrap();
+        executor::execute(&mut pager, "CREATE TABLE extra(a INTEGER)").unwrap();
+        assert!(
+            pager
+                .schema_entries()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name == "extra")
+        );
+
+        executor::execute(&mut pager, "ROLLBACK TO s").unwrap();
+        assert!(
+            !pager
+                .schema_entries()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name == "extra")
+        );
+        assert!(pager.table_def("extra").unwrap().is_none());
+
+        drop(pager);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn readonly_connection_revalidates_after_an_external_write() {
+        use crate::exec::executor;
+
+        let (mut first, path) = temp_database("revalidate");
+        executor::execute(&mut first, "CREATE TABLE old_table(a INTEGER)").unwrap();
+        drop(first);
+
+        let mut reader = Pager::open(&path).unwrap();
+        let before = reader.schema_entries().unwrap();
+        assert!(before.iter().any(|entry| entry.name == "old_table"));
+        // Fill the page cache, too.
+        let _ = reader.read_page(1).unwrap();
+        assert!(reader.cached_page_count() > 0);
+
+        // Another process replaces the database while the read-only
+        // connection is open. Writing through a second `Pager` on the same
+        // file would block on the shared lock, so copy a fully built file
+        // over it instead (the reader keeps the same file handle).
+        let other_path = path.with_extension("other.db");
+        std::fs::copy(&path, &other_path).unwrap();
+        let mut writer = Pager::open_rw(&other_path).unwrap();
+        executor::execute(&mut writer, "CREATE TABLE new_table(a INTEGER)").unwrap();
+        executor::execute(&mut writer, "DROP TABLE old_table").unwrap();
+        drop(writer);
+        std::fs::copy(&other_path, &path).unwrap();
+
+        reader.revalidate_external_changes().unwrap();
+        // Both the schema caches and the page cache were dropped.
+        assert_eq!(reader.cached_page_count(), 0);
+
+        let after = reader.schema_entries().unwrap();
+        assert!(after.iter().any(|entry| entry.name == "new_table"));
+        assert!(!after.iter().any(|entry| entry.name == "old_table"));
+        assert!(!Rc::ptr_eq(&before, &after));
+        assert!(reader.table_def("old_table").unwrap().is_none());
+        assert!(reader.table_def("new_table").unwrap().is_some());
+
+        drop(reader);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&other_path);
+    }
+
+    #[test]
+    fn page_cache_stays_bounded_during_a_full_scan() {
+        use crate::{exec::executor, storage::record::Value};
+
+        let (mut pager, path) = temp_database("cache-limit");
+        executor::execute(&mut pager, "CREATE TABLE t(x TEXT)").unwrap();
+        let payload = "x".repeat(1000);
+        for _ in 0..200 {
+            executor::execute(&mut pager, &format!("INSERT INTO t VALUES ('{payload}')")).unwrap();
+        }
+        assert!(pager.db_size_pages() > 8);
+
+        pager.set_cache_size(4);
+        let result = executor::execute(&mut pager, "SELECT count(*) FROM t").unwrap();
+        assert_eq!(result.rows, vec![vec![Value::Integer(200)]]);
+        assert!(pager.cached_page_count() <= 4);
+
+        // A raw page-by-page scan is bounded as well.
+        let total_pages = pager.db_size_pages();
+        for page in 1..=total_pages {
+            pager.read_page(page).unwrap();
+        }
+        assert!(pager.cached_page_count() <= 4);
+
+        // A negative cache_size is KiB, not pages: 4 KiB of 4 KiB pages.
+        pager.set_cache_size(-4);
+        for page in 1..=total_pages {
+            pager.read_page(page).unwrap();
+        }
+        assert!(pager.cached_page_count() <= 1);
+
+        drop(pager);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn savepoint_snapshot_shares_pages_and_rolls_back_exactly() {
+        let (mut pager, path) = temp_database("savepoint-cow");
+        let page_size = pager.header().page_size as usize;
+        let page = pager.allocate_page().unwrap();
+        let original = vec![7u8; page_size];
+        pager.write_page(page, &original).unwrap();
+        let shared = Rc::clone(pager.cache.get(&page).unwrap());
+
+        pager.savepoint("s").unwrap();
+        // The snapshot shares the page allocation rather than its bytes.
+        let snapshot = &pager.savepoints.last().unwrap().cache;
+        assert!(Rc::ptr_eq(snapshot.get(&page).unwrap(), &shared));
+
+        let changed = vec![9u8; page_size];
+        pager.write_page(page, &changed).unwrap();
+        assert_eq!(pager.read_page(page).unwrap(), changed);
+
+        pager.rollback_to("s").unwrap();
+        assert_eq!(pager.read_page(page).unwrap(), original);
+        pager.release("s").unwrap();
+
+        drop(pager);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+impl Pager {
+    /// The database file path.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// The current database size in pages, including uncommitted growth.
+    #[must_use]
+    pub fn db_size_pages(&self) -> u32 {
+        self.db_size_pages
+    }
+
+    /// Reads a single page by number (1-based).
+    pub fn read_page(&mut self, page_number: u32) -> Result<Vec<u8>> {
+        if page_number == 0 {
+            return Err(Error::InvalidDatabase("page numbers are 1-based"));
+        }
+        // Staged or cached pages are newer than the WAL snapshot.
+        if let Some(page) = self.cache.get(&page_number) {
+            let page = page.as_ref().clone();
+            self.touch_cached(page_number);
+            return Ok(page);
+        }
+        // Committed WAL frames take precedence over the main file.
+        if let Some(wal) = &self.wal
+            && let Some(page) = wal.page(page_number)
+        {
+            return Ok(page.to_vec());
+        }
+        let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
+        let mut page = vec![0u8; self.header.page_size as usize];
+        match self.read_page_at(offset, &mut page) {
+            Ok(()) => {}
+            // Pages allocated but not written yet read as zeros.
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                if page_number > self.db_size_pages {
+                    return Err(Error::InvalidDatabase(
+                        "page number is past the end of the database",
+                    ));
+                }
+                page.fill(0);
+            }
+            Err(err) => return Err(err.into()),
+        }
+        self.insert_cached(page_number, Rc::new(page.clone()));
+        Ok(page)
+    }
+
+    /// Reads exactly `buffer.len()` bytes at `offset`.
+    ///
+    /// Unix uses a positioned read, avoiding a seek and the shared file
+    /// position; other platforms fall back to seek plus read.
+    fn read_page_at(&mut self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(buffer, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Read;
+
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read_exact(buffer)
+        }
+    }
+
+    /// Stages a page write. The page reaches the file at commit.
+    pub fn write_page(&mut self, page_number: u32, data: &[u8]) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Unsupported("writing to a read-only database"));
+        }
+        if page_number == 0 {
+            return Err(Error::InvalidDatabase("page numbers are 1-based"));
+        }
+        if data.len() != self.header.page_size as usize {
+            return Err(Error::InvalidDatabase("page has the wrong size"));
+        }
+        // An in-memory database has no journal: the page cache is the only
+        // copy and transactions roll back from savepoint snapshots.
+        if !self.is_memory() {
+            self.journal_page(page_number)?;
+        }
+        // Mark the page dirty before it enters the cache so eviction can
+        // never drop the just-written page.
+        self.dirty.insert(page_number);
+        self.insert_cached(page_number, Rc::new(data.to_vec()));
+        Ok(())
+    }
+
+    /// Appends a new page or reuses one from the freelist.
+    pub fn allocate_page(&mut self) -> Result<u32> {
+        if !self.writable {
+            return Err(Error::Unsupported(
+                "allocating pages in a read-only database",
+            ));
+        }
+        if self.header.freelist_pages > 0
+            && let Some(page) = self.allocate_from_freelist()?
+        {
+            if self.is_pointer_map_page(page) {
+                return Err(Error::InvalidDatabase(
+                    "freelist contains a pointer-map page",
+                ));
+            }
+            // Reused pages may still hold old rows; never expose them.
+            self.write_page(page, &vec![0u8; self.header.page_size as usize])?;
+            return Ok(page);
+        }
+        let mut page_number = self
+            .db_size_pages
+            .checked_add(1)
+            .ok_or(Error::InvalidDatabase("database is full"))?;
+        if self.is_auto_vacuum() && self.is_pointer_map_page(page_number) {
+            // The new page is where a pointer-map page belongs: materialize
+            // it and hand out the page after it.
+            self.db_size_pages = page_number;
+            self.write_page(page_number, &vec![0u8; self.header.page_size as usize])?;
+            page_number = self
+                .db_size_pages
+                .checked_add(1)
+                .ok_or(Error::InvalidDatabase("database is full"))?;
+        }
+        self.db_size_pages = page_number;
+        if page_number == 1 {
+            return Err(Error::InvalidDatabase("cannot allocate page 1"));
+        }
+        self.write_page(page_number, &vec![0u8; self.header.page_size as usize])?;
+        Ok(page_number)
+    }
+
+    fn allocate_from_freelist(&mut self) -> Result<Option<u32>> {
+        let trunk_number = self.header.freelist_trunk;
+        if trunk_number == 0 || trunk_number > self.db_size_pages {
+            // Inconsistent freelist metadata: ignore it rather than leak.
+            self.header.freelist_trunk = 0;
+            self.header.freelist_pages = 0;
+            return Ok(None);
+        }
+        let mut trunk = self.read_page(trunk_number)?;
+        let next_trunk = be_u32(&trunk, 0);
+        let count = be_u32(&trunk, 4) as usize;
+        let max_entries = self.header.usable_size() as usize / 4 - 2;
+        if count > max_entries {
+            return Err(Error::InvalidDatabase("freelist count out of range"));
+        }
+
+        if count > 0 {
+            let leaf = be_u32(&trunk, 8 + (count - 1) * 4);
+            trunk[4..8].copy_from_slice(&(count as u32 - 1).to_be_bytes());
+            self.write_page(trunk_number, &trunk)?;
+            self.header.freelist_pages -= 1;
+            Ok(Some(leaf))
+        } else {
+            self.header.freelist_trunk = next_trunk;
+            self.header.freelist_pages -= 1;
+            Ok(Some(trunk_number))
+        }
+    }
+
+    /// Whether `page_number` is already on the freelist.
+    ///
+    /// The scan is linear, but it keeps [`Pager::free_page`] idempotent: a
+    /// caller that frees a page twice must not put a duplicate entry on the
+    /// freelist. The underlying double free still needs to be fixed at its
+    /// source.
+    fn page_is_on_freelist(&mut self, page_number: u32) -> Result<bool> {
+        let max_entries = self.header.usable_size() as usize / 4 - 2;
+        let mut trunk = self.header.freelist_trunk;
+        let mut visited = 0u32;
+        while trunk != 0 {
+            if trunk == page_number {
+                return Ok(true);
+            }
+            let page = self.read_page(trunk)?;
+            let count = be_u32(&page, 4) as usize;
+            if count > max_entries {
+                return Err(Error::InvalidDatabase("freelist count out of range"));
+            }
+            for index in 0..count {
+                if be_u32(&page, 8 + index * 4) == page_number {
+                    return Ok(true);
+                }
+            }
+            trunk = be_u32(&page, 0);
+            visited += 1;
+            if visited > self.db_size_pages {
+                return Err(Error::InvalidDatabase("freelist trunk chain is cyclic"));
+            }
+        }
+        Ok(false)
+    }
+
+    /// Adds a page to the freelist so a later allocation can reuse it.
+    pub fn free_page(&mut self, page_number: u32) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Unsupported("freeing pages in a read-only database"));
+        }
+        if page_number == 0 || page_number > self.db_size_pages {
+            return Err(Error::InvalidDatabase("cannot free an out-of-range page"));
+        }
+        if page_number == 1 || page_number == self.header.freelist_trunk {
+            return Err(Error::InvalidDatabase(
+                "cannot free the database header or the freelist trunk",
+            ));
+        }
+        if self.is_pointer_map_page(page_number) {
+            return Err(Error::InvalidDatabase("cannot free a pointer-map page"));
+        }
+        if self.page_is_on_freelist(page_number)? {
+            return Ok(());
+        }
+        let max_entries = self.header.usable_size() as usize / 4 - 2;
+
+        if self.header.freelist_trunk != 0 {
+            let trunk_number = self.header.freelist_trunk;
+            let mut trunk = self.read_page(trunk_number)?;
+            let count = be_u32(&trunk, 4) as usize;
+            if count < max_entries {
+                let offset = 8 + count * 4;
+                trunk[offset..offset + 4].copy_from_slice(&page_number.to_be_bytes());
+                trunk[4..8].copy_from_slice(&(count as u32 + 1).to_be_bytes());
+                self.write_page(trunk_number, &trunk)?;
+                self.header.freelist_pages += 1;
+                return Ok(());
+            }
+        }
+
+        // The page becomes a new trunk (or the only freelist page).
+        let mut page = vec![0u8; self.header.page_size as usize];
+        page[0..4].copy_from_slice(&self.header.freelist_trunk.to_be_bytes());
+        page[4..8].copy_from_slice(&0u32.to_be_bytes());
+        self.write_page(page_number, &page)?;
+        self.header.freelist_trunk = page_number;
+        self.header.freelist_pages += 1;
+        Ok(())
+    }
+
+    /// Fails when the pager cannot write.
+    fn ensure_writable(&self) -> Result<()> {
+        if self.writable {
+            Ok(())
+        } else {
+            Err(Error::Message(
+                "attempt to write a readonly database".to_owned(),
+            ))
+        }
+    }
+
+    /// Whether an explicit transaction is open.
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
+    /// Whether the pager can write.
+    #[must_use]
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Opens an explicit transaction.
+    pub fn begin(&mut self) -> Result<()> {
+        if self.in_transaction {
+            return Err(Error::Unsupported("nested transactions"));
+        }
+        self.in_transaction = true;
+        if self.is_memory() {
+            self.push_memory_baseline();
+        }
+        Ok(())
+    }
+
+    /// Commits an explicit transaction.
+    pub fn commit_transaction(&mut self) -> Result<()> {
+        if !self.in_transaction {
+            return Err(Error::Unsupported("no transaction is active"));
+        }
+        self.commit()?;
+        self.in_transaction = false;
+        self.reset_foreign_key_state();
+        Ok(())
+    }
+
+    /// Discards all changes of the current transaction.
+    pub fn rollback(&mut self) -> Result<()> {
+        if !self.in_transaction {
+            return Err(Error::Unsupported("no transaction is active"));
+        }
+        self.discard();
+        self.in_transaction = false;
+        self.reset_foreign_key_state();
+        Ok(())
+    }
+
+    /// Resets the per-transaction foreign key state after a commit or
+    /// rollback.
+    fn reset_foreign_key_state(&mut self) {
+        self.defer_foreign_keys = false;
+        self.explicit_transaction = false;
+        self.pending_foreign_keys.clear();
+    }
+
+    /// Opens a savepoint, snapshotting the uncommitted state.
+    ///
+    /// A savepoint outside an explicit transaction starts one.
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        let started_transaction = !self.in_transaction;
+        if started_transaction {
+            self.begin()?;
+        }
+        self.savepoints.push(Savepoint {
+            name: name.to_owned(),
+            started_transaction,
+            cache: self.cache.clone(),
+            dirty: self.dirty.clone(),
+            db_size_pages: self.db_size_pages,
+            header: self.header.clone(),
+            pending_foreign_keys: self.pending_foreign_keys.clone(),
+        });
+        Ok(())
+    }
+
+    /// Releases a savepoint and every savepoint nested inside it.
+    ///
+    /// Releasing the savepoint that started the transaction commits it.
+    pub fn release(&mut self, name: &str) -> Result<()> {
+        let position = self.find_savepoint(name)?;
+        let started_transaction = self.savepoints[position].started_transaction;
+        self.savepoints.truncate(position);
+        // An in-memory database keeps a hidden baseline savepoint, so the
+        // list is not empty when the last user savepoint is released.
+        let no_user_savepoints_left = self.savepoints.is_empty()
+            || (self.is_memory()
+                && self.savepoints.len() == 1
+                && self.savepoints[0].name == memory::MEMORY_BASELINE);
+        if no_user_savepoints_left && started_transaction {
+            self.commit()?;
+            self.in_transaction = false;
+            self.reset_foreign_key_state();
+        }
+        Ok(())
+    }
+
+    /// Rolls back to a savepoint, keeping it usable.
+    pub fn rollback_to(&mut self, name: &str) -> Result<()> {
+        let position = self.find_savepoint(name)?;
+        let (cache, dirty, db_size_pages, header, pending_foreign_keys) = {
+            let snapshot = &self.savepoints[position];
+            (
+                snapshot.cache.clone(),
+                snapshot.dirty.clone(),
+                snapshot.db_size_pages,
+                snapshot.header.clone(),
+                snapshot.pending_foreign_keys.clone(),
+            )
+        };
+        self.cache = cache;
+        self.reset_cache_ring();
+        self.dirty = dirty;
+        self.db_size_pages = db_size_pages;
+        self.header = header;
+        self.pending_foreign_keys = pending_foreign_keys;
+        self.invalidate_schema_cache();
+        self.savepoints.truncate(position + 1);
+        Ok(())
+    }
+
+    fn find_savepoint(&self, name: &str) -> Result<usize> {
+        self.savepoints
+            .iter()
+            .rposition(|savepoint| {
+                savepoint.name.eq_ignore_ascii_case(name)
+                    && savepoint.name != memory::MEMORY_BASELINE
+            })
+            .ok_or_else(|| Error::Constraint(format!("no such savepoint: {name}")))
+    }
+
+    /// Throws away staged pages and any journal that has not reached the
+    /// database file.
+    fn discard(&mut self) {
+        if self.is_memory() {
+            self.memory_rollback();
+            return;
+        }
+        self.cache.clear();
+        self.reset_cache_ring();
+        self.dirty.clear();
+        self.savepoints.clear();
+        self.pending_foreign_keys.clear();
+        if !self.started_writing && self.delete_journal().is_err() {
+            // A journal we cannot delete would roll back a later commit on
+            // reopen; refuse further use.
+            self.poisoned = true;
+        }
+        // In WAL mode the main database may be stale; the last commit in
+        // the log is the committed state to return to.
+        let committed = self.wal.as_ref().and_then(|wal| {
+            if wal.mx_frame() == 0 {
+                return None;
+            }
+            let header = wal.page(1).and_then(|page| Header::parse(page).ok())?;
+            Some((header, wal.db_size()))
+        });
+        if let Some((header, db_size)) = committed {
+            self.header = header;
+            self.db_size_pages = db_size;
+            self.original_pages = db_size;
+        } else if let Ok(header) = read_header(&mut self.file) {
+            // Reload the header: in-memory values may include discarded changes.
+            self.header = header;
+            self.db_size_pages = self.header.database_size_pages;
+            self.original_pages = self.db_size_pages;
+        }
+        self.invalidate_schema_cache();
+    }
+
+    /// Commits all staged pages, updating the database header.
+    pub fn commit(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Unsupported(
+                "pager needs crash recovery; reopen the database",
+            ));
+        }
+        if !self.writable {
+            return Err(Error::Unsupported("committing a read-only database"));
+        }
+        // Auto-vacuum databases keep pointer maps in step with the b-tree and,
+        // in full mode, truncate free pages before the commit is written.
+        if !self.dirty.is_empty() && self.is_auto_vacuum() {
+            self.auto_vacuum_commit()?;
+        }
+        if self.is_memory() {
+            return self.memory_commit();
+        }
+        if self.wal.is_some() {
+            return self.commit_wal();
+        }
+        if self.dirty.is_empty() && self.journal.is_none() {
+            self.savepoints.clear();
+            return Ok(());
+        }
+
+        self.update_header_page()?;
+
+        if let Some(journal) = &mut self.journal {
+            journal.file.seek(SeekFrom::Start(8))?;
+            journal.file.write_all(&journal.count.to_be_bytes())?;
+            journal.file.sync_all()?;
+        }
+        // The journal's directory entry must be durable before the database
+        // is touched, or a crash can leave a half-written file with no
+        // journal to recover from.
+        if let Some(path) = &self.path {
+            sync_parent_directory(path);
+        }
+
+        let order: Vec<u32> = self.dirty.iter().copied().collect();
+        self.started_writing = true;
+        if let Err(err) = self.write_dirty_pages(&order) {
+            // The database may be half written: keep the journal and refuse
+            // further use until the file is reopened (recovery happens then).
+            self.poisoned = true;
+            return Err(err);
+        }
+
+        // A transaction may have shrunk the database (e.g. ROLLBACK TO).
+        if self.db_size_pages < self.original_pages {
+            let size = u64::from(self.db_size_pages) * u64::from(self.header.page_size);
+            if let Err(err) = self.file.set_len(size).and_then(|()| self.file.sync_all()) {
+                self.poisoned = true;
+                return Err(err.into());
+            }
+        }
+
+        if let Err(err) = self.delete_journal() {
+            // A journal that outlives a committed write would roll the
+            // commit back on the next open.
+            self.poisoned = true;
+            return Err(err);
+        }
+        if let Some(path) = &self.path {
+            sync_parent_directory(path);
+        }
+        self.dirty.clear();
+        self.savepoints.clear();
+        self.started_writing = false;
+        self.original_pages = self.db_size_pages;
+        Ok(())
+    }
+
+    fn write_dirty_pages(&mut self, order: &[u32]) -> Result<()> {
+        for &page_number in order {
+            let data = self
+                .cache
+                .get(&page_number)
+                .cloned()
+                .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
+            let data = data.as_slice();
+            let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.write_all(data)?;
+        }
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// Patches the header page with the current header state.
+    fn update_header_page(&mut self) -> Result<()> {
+        let mut page = self.read_page(1)?;
+        if page.len() < 100 {
+            return Err(Error::InvalidDatabase("page 1 is too small"));
+        }
+        let change_counter = self.header.change_counter.wrapping_add(1);
+        self.header.change_counter = change_counter;
+        self.header.database_size_pages = self.db_size_pages;
+        self.header.version_valid_for = change_counter;
+        page[24..28].copy_from_slice(&change_counter.to_be_bytes());
+        page[28..32].copy_from_slice(&self.db_size_pages.to_be_bytes());
+        page[32..36].copy_from_slice(&self.header.freelist_trunk.to_be_bytes());
+        page[36..40].copy_from_slice(&self.header.freelist_pages.to_be_bytes());
+        page[40..44].copy_from_slice(&self.header.schema_cookie.to_be_bytes());
+        // Largest root b-tree page and incremental-vacuum flag: the two
+        // auto-vacuum header fields.
+        page[52..56].copy_from_slice(&self.header.largest_root_btree.to_be_bytes());
+        page[64..68].copy_from_slice(&self.header.incremental_vacuum.to_be_bytes());
+        page[92..96].copy_from_slice(&change_counter.to_be_bytes());
+        self.write_page(1, &page)
+    }
+
+    /// Whether recursive trigger firing is enabled.
+    #[must_use]
+    pub fn recursive_triggers(&self) -> bool {
+        self.recursive_triggers
+    }
+
+    /// Sets `PRAGMA recursive_triggers`.
+    pub fn set_recursive_triggers(&mut self, enabled: bool) {
+        self.recursive_triggers = enabled;
+    }
+
+    /// Whether foreign key constraints are enforced.
+    #[must_use]
+    pub fn foreign_keys(&self) -> bool {
+        self.foreign_keys
+    }
+
+    /// Sets `PRAGMA foreign_keys`.
+    pub fn set_foreign_keys(&mut self, enabled: bool) {
+        self.foreign_keys = enabled;
+    }
+
+    /// Whether every foreign key check waits for COMMIT.
+    #[must_use]
+    pub fn defer_foreign_keys(&self) -> bool {
+        self.defer_foreign_keys
+    }
+
+    /// Sets `PRAGMA defer_foreign_keys`.
+    pub fn set_defer_foreign_keys(&mut self, enabled: bool) {
+        self.defer_foreign_keys = enabled;
+    }
+
+    /// Whether an explicit `BEGIN` opened the current transaction.
+    #[must_use]
+    pub fn explicit_transaction(&self) -> bool {
+        self.explicit_transaction
+    }
+
+    /// Number of open savepoints.
+    #[must_use]
+    pub fn savepoint_count(&self) -> usize {
+        let hidden = usize::from(
+            self.is_memory()
+                && self
+                    .savepoints
+                    .first()
+                    .is_some_and(|savepoint| savepoint.name == memory::MEMORY_BASELINE),
+        );
+        self.savepoints.len() - hidden
+    }
+
+    /// Marks the current transaction as explicitly started by `BEGIN`.
+    pub fn mark_explicit_transaction(&mut self) {
+        self.explicit_transaction = true;
+    }
+
+    /// Records a foreign key check to verify later.
+    pub fn push_pending_foreign_key(&mut self, check: PendingForeignKeyCheck) {
+        self.pending_foreign_keys.push(check);
+    }
+
+    /// Takes the foreign key checks recorded so far.
+    pub fn take_pending_foreign_keys(&mut self) -> Vec<PendingForeignKeyCheck> {
+        std::mem::take(&mut self.pending_foreign_keys)
+    }
+
+    /// Puts back checks that still wait for COMMIT.
+    pub fn restore_pending_foreign_keys(&mut self, checks: Vec<PendingForeignKeyCheck>) {
+        self.pending_foreign_keys = checks;
+    }
+
+    /// Forgets every pending foreign key check.
+    pub fn clear_pending_foreign_keys(&mut self) {
+        self.pending_foreign_keys.clear();
+    }
+
+    /// Enters a foreign key action program, refusing runaway recursion.
+    pub fn enter_foreign_key(&mut self) -> Result<()> {
+        if self.foreign_key_depth >= 100 {
+            return Err(Error::Constraint(
+                "too many levels of foreign key triggers".to_owned(),
+            ));
+        }
+        self.foreign_key_depth += 1;
+        Ok(())
+    }
+
+    /// Leaves a foreign key action program.
+    pub fn leave_foreign_key(&mut self) {
+        self.foreign_key_depth = self.foreign_key_depth.saturating_sub(1);
+    }
+
+    /// `PRAGMA synchronous` for this connection.
+    #[must_use]
+    pub fn synchronous(&self) -> u8 {
+        self.synchronous
+    }
+
+    /// Sets `PRAGMA synchronous`.
+    pub fn set_synchronous(&mut self, value: u8) {
+        self.synchronous = value;
+    }
+
+    /// `PRAGMA journal_mode` override for this connection.
+    #[must_use]
+    pub fn journal_mode(&self) -> Option<&str> {
+        self.journal_mode.as_deref()
+    }
+
+    /// Sets `PRAGMA journal_mode`.
+    pub fn set_journal_mode(&mut self, mode: String) {
+        self.journal_mode = Some(mode);
+    }
+
+    /// Number of trigger programs currently executing.
+    #[must_use]
+    pub fn trigger_depth(&self) -> usize {
+        self.trigger_stack.len()
+    }
+
+    /// Whether a trigger is already on the execution stack.
+    #[must_use]
+    pub fn trigger_active(&self, name: &str) -> bool {
+        self.trigger_stack
+            .iter()
+            .any(|active| active.eq_ignore_ascii_case(name))
+    }
+
+    /// Marks a trigger program as executing.
+    pub fn push_trigger(&mut self, name: String) {
+        self.trigger_stack.push(name);
+    }
+
+    /// Marks the innermost trigger program as finished.
+    pub fn pop_trigger(&mut self) {
+        self.trigger_stack.pop();
+    }
+
+    /// Whether a view is already being expanded.
+    #[must_use]
+    pub fn view_active(&self, name: &str) -> bool {
+        self.view_stack
+            .iter()
+            .any(|active| active.eq_ignore_ascii_case(name))
+    }
+
+    /// Marks a view as being expanded.
+    pub fn push_view(&mut self, name: String) {
+        self.view_stack.push(name);
+    }
+
+    /// Marks the innermost view as finished.
+    pub fn pop_view(&mut self) {
+        self.view_stack.pop();
+    }
+}

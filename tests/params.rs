@@ -61,7 +61,14 @@ fn render(rows: &[Vec<Value>]) -> String {
                 Value::Integer(value) => value.to_string(),
                 Value::Real(value) => value.to_string(),
                 Value::Text(value) => value.clone(),
-                Value::Blob(value) => value.iter().map(|byte| format!("{byte:02x}")).collect(),
+                Value::Blob(value) => {
+                    use std::fmt::Write as _;
+                    let mut hex = String::with_capacity(value.len() * 2);
+                    for byte in value {
+                        let _ = write!(hex, "{byte:02x}");
+                    }
+                    hex
+                }
             })
             .collect();
         out.push_str(&cells.join("|"));
@@ -72,9 +79,10 @@ fn render(rows: &[Vec<Value>]) -> String {
 
 /// Expected output from the reference CLI for `sql` with `bindings` set.
 fn oracle_with_bindings(sql: &str, bindings: &[(&str, i64)]) -> String {
+    use std::fmt::Write as _;
     let mut script = String::from(".nullvalue NULL\n");
     for (name, value) in bindings {
-        script.push_str(&format!(".parameter set \"{name}\" {value}\n"));
+        let _ = writeln!(script, ".parameter set \"{name}\" {value}");
     }
     script.push_str(sql);
     script.push('\n');

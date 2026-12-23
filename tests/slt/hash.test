@@ -13,3 +13,26 @@ query I rowsort
 SELECT x FROM h
 ----
 5 values hashing to a7b1ac3a2b072f71a8e0d463bf4eb822
+
+# The default threshold is 8: exactly 8 values may still be listed...
+hash-threshold 8
+
+query I rowsort
+SELECT x FROM h WHERE x <= 4
+----
+1
+2
+3
+4
+
+# ...and 9 values must be hashed.  MD5 of "1\n2\n3\n4\n5\n6\n7\n8\n9\n".
+statement ok
+CREATE TABLE h9(x INTEGER)
+
+statement ok
+INSERT INTO h9 VALUES (9), (8), (7), (6), (5), (4), (3), (2), (1)
+
+query I rowsort
+SELECT x FROM h9
+----
+9 values hashing to 22e400a2ddbb013acf2a5852d6ab69fc

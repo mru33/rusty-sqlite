@@ -26,6 +26,493 @@ pub const WAL_MAGIC: u32 = 0x377f_0682;
 /// Sector size used to align the tail of a committed WAL.
 const WAL_SECTOR_SIZE: usize = 512;
 
+// ---------------------------------------------------------------------------
+// WAL-index (the `-shm` shared-memory file)
+// ---------------------------------------------------------------------------
+
+/// Version stored in a WAL-index header (`WALINDEX_MAX_VERSION`).
+pub const WALINDEX_VERSION: u32 = 3_007_000;
+/// Size of the WAL-index header: two header copies plus checkpoint info.
+pub const WALINDEX_HEADER_SIZE: usize = 136;
+/// Offset of the checkpoint info (after the two 48-byte header copies).
+const WALINDEX_CKPT_OFFSET: usize = 96;
+/// Frames covered by one hash-table block.
+const HASHTABLE_NPAGE: u32 = 4096;
+/// Hash slots per block: two per frame, a power of two.
+const HASHTABLE_NSLOT: usize = 8192;
+/// Multiplier of the page-number hash.
+const HASHTABLE_HASH_1: u32 = 383;
+/// Frames covered by the first hash-table block (the header shares it).
+const HASHTABLE_NPAGE_ONE: u32 = HASHTABLE_NPAGE - (WALINDEX_HEADER_SIZE as u32 / 4);
+/// Bytes per WAL-index page: one hash-table block.
+const WALINDEX_PAGE_SIZE: usize = HASHTABLE_NSLOT * 2 + HASHTABLE_NPAGE as usize * 4;
+/// Reader slots in the checkpoint info (`WAL_NREADER`).
+const WAL_NREADER: usize = 5;
+/// Marker for an unused reader slot.
+const READMARK_NOT_USED: u32 = 0xffff_ffff;
+
+fn ne_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_ne_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn ne_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4]))
+}
+
+fn put_ne_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_ne_bytes());
+}
+
+fn put_ne_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+/// The checksum SQLite uses on the WAL-index header: native word order.
+fn native_checksum(data: &[u8]) -> [u32; 2] {
+    checksum(cfg!(target_endian = "big"), [0, 0], data)
+}
+
+/// Encodes a page size the way the WAL-index header stores it: `1` is 64 KiB.
+fn encode_index_page_size(page_size: u32) -> u16 {
+    ((page_size & 0xff00) | (page_size >> 16)) as u16
+}
+
+/// Decodes the page-size field of a WAL-index header.
+fn decode_index_page_size(encoded: u16) -> u32 {
+    u32::from(encoded & 0xfe00) + (u32::from(encoded & 0x0001) << 16)
+}
+
+/// Reinterprets the WAL salts the way the WAL-index stores them.
+///
+/// [`Wal::salt`] is read from the WAL as big-endian numbers, but SQLite
+/// `memcpy`s the eight salt bytes into `u32` fields of the index header, so
+/// the index holds the native interpretation of those bytes.
+fn native_salt(salt: [u32; 2]) -> [u32; 2] {
+    [
+        u32::from_ne_bytes(salt[0].to_be_bytes()),
+        u32::from_ne_bytes(salt[1].to_be_bytes()),
+    ]
+}
+
+/// One copy of the 48-byte WAL-index header.
+///
+/// All multi-byte fields are in native byte order: the `-shm` file is
+/// process-local shared memory and SQLite copies the struct verbatim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalIndexHeader {
+    /// WAL-index format version.
+    pub version: u32,
+    /// Counter bumped on every header update.
+    pub change: u32,
+    /// Whether the header has been initialized.
+    pub is_init: bool,
+    /// Whether WAL checksums treat words as big-endian.
+    pub big_end_cksum: bool,
+    /// Database page size in bytes (`1` decodes to 65536).
+    pub page_size: u32,
+    /// Last valid frame in the WAL.
+    pub mx_frame: u32,
+    /// Database size in pages.
+    pub n_page: u32,
+    /// Checksum of the last frame in the log.
+    pub frame_checksum: [u32; 2],
+    /// The two salts copied from the WAL header.
+    pub salt: [u32; 2],
+    /// Checksum over all prior fields.
+    pub checksum: [u32; 2],
+}
+
+impl WalIndexHeader {
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            version: ne_u32(bytes, 0),
+            change: ne_u32(bytes, 8),
+            is_init: bytes[12] != 0,
+            big_end_cksum: bytes[13] != 0,
+            page_size: decode_index_page_size(ne_u16(bytes, 14)),
+            mx_frame: ne_u32(bytes, 16),
+            n_page: ne_u32(bytes, 20),
+            frame_checksum: [ne_u32(bytes, 24), ne_u32(bytes, 28)],
+            salt: [ne_u32(bytes, 32), ne_u32(bytes, 36)],
+            checksum: [ne_u32(bytes, 40), ne_u32(bytes, 44)],
+        }
+    }
+
+    fn encode(&self) -> [u8; 48] {
+        let mut bytes = [0u8; 48];
+        put_ne_u32(&mut bytes, 0, self.version);
+        put_ne_u32(&mut bytes, 8, self.change);
+        bytes[12] = u8::from(self.is_init);
+        bytes[13] = u8::from(self.big_end_cksum);
+        put_ne_u16(&mut bytes, 14, encode_index_page_size(self.page_size));
+        put_ne_u32(&mut bytes, 16, self.mx_frame);
+        put_ne_u32(&mut bytes, 20, self.n_page);
+        put_ne_u32(&mut bytes, 24, self.frame_checksum[0]);
+        put_ne_u32(&mut bytes, 28, self.frame_checksum[1]);
+        put_ne_u32(&mut bytes, 32, self.salt[0]);
+        put_ne_u32(&mut bytes, 36, self.salt[1]);
+        let checksum = native_checksum(&bytes[0..40]);
+        put_ne_u32(&mut bytes, 40, checksum[0]);
+        put_ne_u32(&mut bytes, 44, checksum[1]);
+        bytes
+    }
+}
+
+/// An in-memory image of SQLite's WAL-index (`-shm`) file.
+///
+/// The file is a 136-byte header (two copies of [`WalIndexHeader`] followed
+/// by the checkpoint info) and a sequence of 32 KiB hash-table blocks. Each
+/// block maps database page numbers to WAL frame numbers so a reader can
+/// find a page without scanning the log. Everything is stored in native byte
+/// order, exactly like SQLite's memory-mapped structs.
+#[derive(Clone, Debug)]
+pub struct WalIndex {
+    page_size: u32,
+    data: Vec<u8>,
+}
+
+impl WalIndex {
+    /// An empty index (no valid header) for a database page size.
+    #[must_use]
+    pub fn new(page_size: u32) -> Self {
+        Self {
+            page_size,
+            data: vec![0; WALINDEX_PAGE_SIZE],
+        }
+    }
+
+    /// Wraps raw `-shm` bytes, padding to whole WAL-index pages.
+    #[must_use]
+    pub fn from_bytes(page_size: u32, bytes: &[u8]) -> Self {
+        let pages = bytes.len().div_ceil(WALINDEX_PAGE_SIZE).max(1);
+        let mut data = vec![0; pages * WALINDEX_PAGE_SIZE];
+        data[..bytes.len()].copy_from_slice(bytes);
+        Self { page_size, data }
+    }
+
+    /// Reads the `-shm` file next to `database`, if it exists.
+    pub fn read(database: &Path, page_size: u32) -> Result<Option<Self>> {
+        match std::fs::read(shm_path(database)) {
+            Ok(bytes) => Ok(Some(Self::from_bytes(page_size, &bytes))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Writes the index to the `-shm` file next to `database`.
+    pub fn write(&self, database: &Path) -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(shm_path(database))?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&self.data)?;
+        file.set_len(self.data.len() as u64)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// The raw bytes of the index.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The page size this index was built for.
+    #[must_use]
+    pub fn page_size(&self) -> u32 {
+        self.page_size
+    }
+
+    fn header_copy(&self, offset: usize) -> Option<WalIndexHeader> {
+        let bytes = self.data.get(offset..offset + 48)?;
+        Some(WalIndexHeader::decode(bytes))
+    }
+
+    /// The validated header, or `None` when the index is uninitialized,
+    /// torn, checksum-broken or written by an unsupported version.
+    #[must_use]
+    pub fn header(&self) -> Option<WalIndexHeader> {
+        if self.data.len() < WALINDEX_HEADER_SIZE {
+            return None;
+        }
+        let first = self.header_copy(0)?;
+        let second = self.header_copy(48)?;
+        if first != second || !first.is_init || first.version != WALINDEX_VERSION {
+            return None;
+        }
+        if native_checksum(&self.data[0..40]) != first.checksum {
+            return None;
+        }
+        let page_size = first.page_size;
+        if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+            return None;
+        }
+        Some(first)
+    }
+
+    /// Whether the index carries a usable header.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.header().is_some()
+    }
+
+    /// Whether the index describes exactly the committed state of `wal`.
+    ///
+    /// Salts, page size and checksum byte order identify the WAL
+    /// generation; `mxFrame`, `nPage` and the frame checksum identify the
+    /// commit. Anything else is stale or belongs to another database.
+    #[must_use]
+    pub fn matches_wal(&self, wal: &Wal) -> bool {
+        let Some(header) = self.header() else {
+            return false;
+        };
+        if header.page_size != wal.page_size
+            || header.big_end_cksum != wal.big_endian
+            || header.salt != native_salt(wal.salt)
+            || header.mx_frame != wal.mx_frame
+        {
+            return false;
+        }
+        if header.mx_frame == 0 {
+            return header.n_page == 0;
+        }
+        header.n_page == wal.db_size && header.frame_checksum == wal.commit_checksum
+    }
+
+    /// Number of frames the index covers.
+    #[must_use]
+    pub fn mx_frame(&self) -> u32 {
+        self.header().map_or(0, |header| header.mx_frame)
+    }
+
+    /// Database size in pages recorded by the index.
+    #[must_use]
+    pub fn n_page(&self) -> u32 {
+        self.header().map_or(0, |header| header.n_page)
+    }
+
+    /// Rebuilds the hash tables and header from the committed frames of
+    /// `wal`, discarding any previous contents.
+    pub fn recover(&mut self, wal: &Wal) {
+        self.page_size = wal.page_size;
+        let pages = if wal.mx_frame == 0 {
+            1
+        } else {
+            hash_page(wal.mx_frame) as usize + 1
+        };
+        self.data = vec![0; pages * WALINDEX_PAGE_SIZE];
+        for (index, &pgno) in wal.frame_pages.iter().enumerate() {
+            let frame = index as u32 + 1;
+            self.append(frame, pgno)
+                .expect("frame numbers fit in the hash tables");
+        }
+        self.set_from_wal(wal);
+        self.reset_checkpoint_info(wal.mx_frame);
+    }
+
+    /// An index freshly recovered from `wal`.
+    #[must_use]
+    pub fn recovered(wal: &Wal) -> Self {
+        let mut index = Self::new(wal.page_size);
+        index.recover(wal);
+        index
+    }
+
+    /// Rewrites the header from `wal`, keeping the WAL generation identity.
+    pub fn set_from_wal(&mut self, wal: &Wal) {
+        let change = if self.data.len() >= 12 {
+            ne_u32(&self.data, 8)
+        } else {
+            0
+        }
+        .wrapping_add(1);
+        let header = WalIndexHeader {
+            version: WALINDEX_VERSION,
+            change,
+            is_init: true,
+            big_end_cksum: wal.big_endian,
+            page_size: wal.page_size,
+            mx_frame: wal.mx_frame,
+            n_page: wal.db_size,
+            frame_checksum: wal.commit_checksum,
+            salt: native_salt(wal.salt),
+            checksum: [0, 0],
+        };
+        let bytes = header.encode();
+        self.data[0..48].copy_from_slice(&bytes);
+        self.data[48..96].copy_from_slice(&bytes);
+    }
+
+    /// Adds one frame to the hash tables.
+    pub fn append(&mut self, frame: u32, pgno: u32) -> Result<()> {
+        if frame == 0 || pgno == 0 {
+            return Err(Error::InvalidDatabase("WAL index frame is zero"));
+        }
+        let block = hash_page(frame);
+        self.ensure_pages(block as usize + 1);
+        let base = block as usize * WALINDEX_PAGE_SIZE;
+        let (pgno_offset, hash_offset, zero) = block_layout(block);
+        let index = frame - zero;
+
+        // The first entry of a block clears it, including leftovers from a
+        // writer that exited mid-transaction.
+        if index == 1 {
+            let start = base + pgno_offset;
+            let end = base + hash_offset + HASHTABLE_NSLOT * 2;
+            self.data[start..end].fill(0);
+        }
+
+        put_ne_u32(
+            &mut self.data,
+            base + pgno_offset + (index as usize - 1) * 4,
+            pgno,
+        );
+        let mut slot = hash_slot(pgno);
+        for _ in 0..HASHTABLE_NSLOT {
+            let at = base + hash_offset + slot * 2;
+            if ne_u16(&self.data, at) == 0 {
+                put_ne_u16(&mut self.data, at, index as u16);
+                return Ok(());
+            }
+            slot = (slot + 1) & (HASHTABLE_NSLOT - 1);
+        }
+        Err(Error::InvalidDatabase("WAL index hash table is full"))
+    }
+
+    /// The highest frame at or below `mxFrame` holding `pgno`.
+    #[must_use]
+    pub fn lookup(&self, pgno: u32) -> Option<u32> {
+        let header = self.header()?;
+        if header.mx_frame == 0 || pgno == 0 {
+            return None;
+        }
+        let mut best = 0;
+        let mut block = i64::from(hash_page(header.mx_frame));
+        while block >= 0 {
+            let block_number = block as u32;
+            let base = block_number as usize * WALINDEX_PAGE_SIZE;
+            if base + WALINDEX_PAGE_SIZE <= self.data.len() {
+                let (pgno_offset, hash_offset, zero) = block_layout(block_number);
+                let mut slot = hash_slot(pgno);
+                for _ in 0..HASHTABLE_NSLOT {
+                    let at = base + hash_offset + slot * 2;
+                    let value = u32::from(ne_u16(&self.data, at));
+                    if value == 0 {
+                        break;
+                    }
+                    let frame = zero + value;
+                    let stored = ne_u32(&self.data, base + pgno_offset + (value as usize - 1) * 4);
+                    if frame <= header.mx_frame && frame > best && stored == pgno {
+                        best = frame;
+                    }
+                    slot = (slot + 1) & (HASHTABLE_NSLOT - 1);
+                }
+            }
+            block -= 1;
+        }
+        (best != 0).then_some(best)
+    }
+
+    /// The page number stored for `frame`, read straight from the mapping.
+    #[must_use]
+    pub fn frame_page(&self, frame: u32) -> Option<u32> {
+        if frame == 0 {
+            return None;
+        }
+        let block = hash_page(frame);
+        let (pgno_offset, _, zero) = block_layout(block);
+        let index = frame - zero;
+        let at = block as usize * WALINDEX_PAGE_SIZE + pgno_offset + (index as usize - 1) * 4;
+        if at + 4 > self.data.len() {
+            return None;
+        }
+        Some(ne_u32(&self.data, at))
+    }
+
+    fn ensure_pages(&mut self, pages: usize) {
+        if self.data.len() < pages * WALINDEX_PAGE_SIZE {
+            self.data.resize(pages * WALINDEX_PAGE_SIZE, 0);
+        }
+    }
+
+    /// Number of frames already copied into the database.
+    #[must_use]
+    pub fn n_backfill(&self) -> u32 {
+        ne_u32(&self.data, WALINDEX_CKPT_OFFSET)
+    }
+
+    /// Records how many frames were copied into the database.
+    pub fn set_n_backfill(&mut self, value: u32) {
+        put_ne_u32(&mut self.data, WALINDEX_CKPT_OFFSET, value);
+    }
+
+    /// Largest backfill a checkpoint has attempted.
+    #[must_use]
+    pub fn n_backfill_attempted(&self) -> u32 {
+        ne_u32(&self.data, WALINDEX_CKPT_OFFSET + 32)
+    }
+
+    /// Records the largest attempted backfill.
+    pub fn set_n_backfill_attempted(&mut self, value: u32) {
+        put_ne_u32(&mut self.data, WALINDEX_CKPT_OFFSET + 32, value);
+    }
+
+    /// One reader mark.
+    #[must_use]
+    pub fn read_mark(&self, slot: usize) -> u32 {
+        assert!(slot < WAL_NREADER);
+        ne_u32(&self.data, WALINDEX_CKPT_OFFSET + 4 + slot * 4)
+    }
+
+    /// Sets one reader mark.
+    pub fn set_read_mark(&mut self, slot: usize, value: u32) {
+        assert!(slot < WAL_NREADER);
+        put_ne_u32(&mut self.data, WALINDEX_CKPT_OFFSET + 4 + slot * 4, value);
+    }
+
+    /// Resets the checkpoint info as SQLite does after recovery.
+    pub fn reset_checkpoint_info(&mut self, mx_frame: u32) {
+        self.set_n_backfill(0);
+        self.set_n_backfill_attempted(mx_frame);
+        self.set_read_mark(0, 0);
+        for slot in 1..WAL_NREADER {
+            let value = if slot == 1 && mx_frame > 0 {
+                mx_frame
+            } else {
+                READMARK_NOT_USED
+            };
+            self.set_read_mark(slot, value);
+        }
+    }
+}
+
+/// The WAL-index page holding the hash table for `frame`.
+fn hash_page(frame: u32) -> u32 {
+    (frame + HASHTABLE_NPAGE - HASHTABLE_NPAGE_ONE - 1) / HASHTABLE_NPAGE
+}
+
+/// Offsets within one hash-table block: page numbers, hash slots and the
+/// frame number of the first entry.
+fn block_layout(block: u32) -> (usize, usize, u32) {
+    if block == 0 {
+        (WALINDEX_HEADER_SIZE, HASHTABLE_NPAGE as usize * 4, 0)
+    } else {
+        (
+            0,
+            HASHTABLE_NPAGE as usize * 4,
+            HASHTABLE_NPAGE_ONE + (block - 1) * HASHTABLE_NPAGE,
+        )
+    }
+}
+
+/// SQLite's page-number hash.
+fn hash_slot(pgno: u32) -> usize {
+    (pgno.wrapping_mul(HASHTABLE_HASH_1) & (HASHTABLE_NSLOT as u32 - 1)) as usize
+}
+
 /// Path of the write-ahead log for a database.
 #[must_use]
 pub fn wal_path(database: &Path) -> PathBuf {
@@ -104,6 +591,8 @@ pub struct Wal {
     image: Vec<u8>,
     /// Page number to the offset of its data in `image`.
     pages: HashMap<u32, usize>,
+    /// Page number of every committed frame, in frame order.
+    frame_pages: Vec<u32>,
     /// Whether frame checksums treat words as big-endian.
     big_endian: bool,
     /// The two salts in the current WAL header.
@@ -114,6 +603,8 @@ pub struct Wal {
     header_checksum: [u32; 2],
     /// Checksum after the last committed frame.
     commit_checksum: [u32; 2],
+    /// A validated `-shm` index snapshot, when one was present at read.
+    index: Option<WalIndex>,
 }
 
 impl Wal {
@@ -140,11 +631,13 @@ impl Wal {
             mx_frame: 0,
             image: Vec::new(),
             pages: HashMap::new(),
+            frame_pages: Vec::new(),
             big_endian: false,
             salt: [random_salt(), random_salt()],
             checkpoint_seq: 0,
             header_checksum: [0, 0],
             commit_checksum: [0, 0],
+            index: None,
         }
     }
 
@@ -161,9 +654,6 @@ impl Wal {
             return Ok(None);
         }
         let big_endian = magic & 1 == 1;
-        if be_u32(&image, 4) != WAL_VERSION {
-            return Err(Error::Unsupported("WAL file format version"));
-        }
         let page_size = be_u32(&image, 8);
         if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
             return Ok(None);
@@ -182,11 +672,19 @@ impl Wal {
         if checksum(big_endian, [0, 0], &image[0..24]) != header_checksum {
             return Ok(None);
         }
+        // Only after the header is known to be intact is a version number
+        // meaningful: a torn or garbage header must not be mistaken for a
+        // future format.
+        if be_u32(&image, 4) != WAL_VERSION {
+            return Err(Error::Unsupported("WAL file format version"));
+        }
 
         let frame_size = FRAME_HEADER_SIZE + page_size as usize;
         let mut state = header_checksum;
         let mut commit_checksum = header_checksum;
         let mut pending: Vec<(u32, usize)> = Vec::new();
+        let mut pending_frames: Vec<u32> = Vec::new();
+        let mut frame_pages: Vec<u32> = Vec::new();
         let mut pages: HashMap<u32, usize> = HashMap::new();
         let mut db_size = 0;
         let mut mx_frame = 0;
@@ -215,6 +713,7 @@ impl Wal {
 
             frame += 1;
             pending.push((pgno, offset + FRAME_HEADER_SIZE));
+            pending_frames.push(pgno);
             if truncate != 0 {
                 mx_frame = frame;
                 db_size = truncate;
@@ -222,23 +721,36 @@ impl Wal {
                 for (page, data) in pending.drain(..) {
                     pages.insert(page, data);
                 }
+                frame_pages.append(&mut pending_frames);
             }
             offset += frame_size;
         }
 
         pages.retain(|&page, _| page <= db_size);
-        Ok(Some(Self {
+        frame_pages.truncate(mx_frame as usize);
+        let mut wal = Self {
             page_size,
             db_size,
             mx_frame,
             image,
             pages,
+            frame_pages,
             big_endian,
             salt,
             checkpoint_seq,
             header_checksum,
             commit_checksum,
-        }))
+            index: None,
+        };
+        // A `-shm` index is only trusted when it describes exactly this
+        // committed state; a stale or foreign one is ignored and the WAL
+        // scan above remains authoritative.
+        if let Ok(Some(index)) = WalIndex::read(database, page_size)
+            && index.matches_wal(&wal)
+        {
+            wal.index = Some(index);
+        }
+        Ok(Some(wal))
     }
 
     /// Database size in pages according to the last commit.
@@ -257,6 +769,48 @@ impl Wal {
     #[must_use]
     pub fn page_size(&self) -> u32 {
         self.page_size
+    }
+
+    /// The two salts identifying the current WAL generation.
+    #[must_use]
+    pub fn salt(&self) -> [u32; 2] {
+        self.salt
+    }
+
+    /// Whether frame checksums treat words as big-endian.
+    #[must_use]
+    pub fn big_endian(&self) -> bool {
+        self.big_endian
+    }
+
+    /// Checksum after the last committed frame.
+    #[must_use]
+    pub fn commit_checksum(&self) -> [u32; 2] {
+        self.commit_checksum
+    }
+
+    /// Checksum of the WAL header, where the frame chain starts.
+    #[must_use]
+    pub fn header_checksum(&self) -> [u32; 2] {
+        self.header_checksum
+    }
+
+    /// Checkpoint sequence number from the WAL header.
+    #[must_use]
+    pub fn checkpoint_sequence(&self) -> u32 {
+        self.checkpoint_seq
+    }
+
+    /// Page number of every committed frame, in frame order.
+    #[must_use]
+    pub fn frame_pages(&self) -> &[u32] {
+        &self.frame_pages
+    }
+
+    /// The validated `-shm` index snapshot, when one matched this WAL.
+    #[must_use]
+    pub fn index(&self) -> Option<&WalIndex> {
+        self.index.as_ref()
     }
 
     /// The committed image of a page, if the WAL holds it.
@@ -289,6 +843,10 @@ impl Wal {
     /// carries `db_size`. Frames after the last commit (from a crashed or
     /// rolled-back writer) are overwritten and the file is truncated to the
     /// new end.
+    ///
+    /// Nothing is written unless every frame is well formed. If the write
+    /// itself fails, the partial tail is discarded again, so the log always
+    /// ends at a commit boundary.
     pub fn append(
         &mut self,
         database: &Path,
@@ -297,6 +855,9 @@ impl Wal {
     ) -> Result<()> {
         if frames.is_empty() {
             return Ok(());
+        }
+        if db_size == 0 {
+            return Err(Error::InvalidDatabase("WAL commit has no database size"));
         }
         if self.image.len() < WAL_HEADER_SIZE {
             self.write_header(database)?;
@@ -310,6 +871,11 @@ impl Wal {
         let mut state = self.commit_checksum;
         let mut buffer = Vec::with_capacity(frames.len() * frame_size);
         for (index, (pgno, data)) in frames.iter().enumerate() {
+            // A zero page number ends the readable chain, so it would hide
+            // this very commit from every reader.
+            if *pgno == 0 {
+                return Err(Error::InvalidDatabase("WAL frame has page number zero"));
+            }
             if data.len() != page_size {
                 return Err(Error::InvalidDatabase("WAL frame has the wrong size"));
             }
@@ -354,6 +920,11 @@ impl Wal {
             // Never leave a (possibly committed) frame tail behind.
             let _ = file.set_len(start_offset as u64);
             let _ = file.sync_all();
+            // Mirror the truncation in the in-memory snapshot, so a retry
+            // starts from the same commit boundary as the file.
+            if self.image.len() > start_offset {
+                self.image.truncate(start_offset);
+            }
             return Err(err.into());
         }
 
@@ -372,10 +943,14 @@ impl Wal {
                 WAL_HEADER_SIZE + (frame_number as usize - 1) * frame_size + FRAME_HEADER_SIZE;
             self.pages.insert(*pgno, data_offset);
         }
+        self.frame_pages
+            .extend(frames.iter().map(|(pgno, _)| *pgno));
         self.mx_frame = frame_number;
         self.db_size = db_size;
         self.commit_checksum = state;
         self.pages.retain(|&page, _| page <= db_size);
+        // The index snapshot is now behind the log.
+        self.index = None;
         Ok(())
     }
 
@@ -405,10 +980,18 @@ impl Wal {
             .read(true)
             .write(true)
             .open(&path)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&header)?;
-        file.set_len(WAL_HEADER_SIZE as u64)?;
-        file.sync_all()?;
+        let written = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(&header))
+            .and_then(|()| file.set_len(WAL_HEADER_SIZE as u64))
+            .and_then(|()| file.sync_all());
+        if let Err(err) = written {
+            // A half-written header must not be left in front of frames from
+            // the previous generation.
+            let _ = file.set_len(0);
+            let _ = file.sync_all();
+            return Err(err.into());
+        }
         // The new WAL's directory entry must be durable before any frame
         // that relies on it.
         sync_parent_directory(&path);
@@ -417,6 +1000,8 @@ impl Wal {
         self.commit_checksum = header_checksum;
         self.image = header.to_vec();
         self.pages.clear();
+        self.frame_pages.clear();
+        self.index = None;
         self.mx_frame = 0;
         self.db_size = 0;
         Ok(())
@@ -433,6 +1018,8 @@ impl Wal {
         self.salt[1] = random_salt();
         self.image.clear();
         self.pages.clear();
+        self.frame_pages.clear();
+        self.index = None;
         self.mx_frame = 0;
         self.db_size = 0;
         self.header_checksum = [0, 0];
@@ -445,15 +1032,20 @@ mod tests {
     use super::*;
 
     fn header(page_size: u32, salt: [u32; 2]) -> Vec<u8> {
+        header_endian(page_size, salt, false)
+    }
+
+    fn header_endian(page_size: u32, salt: [u32; 2], big_endian: bool) -> Vec<u8> {
         let mut header = vec![0u8; WAL_HEADER_SIZE];
-        header[0..4].copy_from_slice(&WAL_MAGIC.to_be_bytes());
-        header[4..8].copy_from_slice(&WAL_VERSION.to_be_bytes());
-        header[8..12].copy_from_slice(&page_size.to_be_bytes());
-        header[16..20].copy_from_slice(&salt[0].to_be_bytes());
-        header[20..24].copy_from_slice(&salt[1].to_be_bytes());
-        let checksum = checksum(false, [0, 0], &header[0..24]);
-        header[24..28].copy_from_slice(&checksum[0].to_be_bytes());
-        header[28..32].copy_from_slice(&checksum[1].to_be_bytes());
+        let magic = if big_endian { WAL_MAGIC | 1 } else { WAL_MAGIC };
+        put_u32(&mut header, 0, magic);
+        put_u32(&mut header, 4, WAL_VERSION);
+        put_u32(&mut header, 8, page_size);
+        put_u32(&mut header, 16, salt[0]);
+        put_u32(&mut header, 20, salt[1]);
+        let checksum = checksum(big_endian, [0, 0], &header[0..24]);
+        put_u32(&mut header, 24, checksum[0]);
+        put_u32(&mut header, 28, checksum[1]);
         header
     }
 
@@ -464,17 +1056,69 @@ mod tests {
         salt: [u32; 2],
         page: &[u8],
     ) -> (Vec<u8>, [u32; 2]) {
+        frame_endian(previous, pgno, db_size, salt, page, false)
+    }
+
+    fn frame_endian(
+        previous: [u32; 2],
+        pgno: u32,
+        db_size: u32,
+        salt: [u32; 2],
+        page: &[u8],
+        big_endian: bool,
+    ) -> (Vec<u8>, [u32; 2]) {
         let mut data = vec![0u8; FRAME_HEADER_SIZE + page.len()];
-        data[0..4].copy_from_slice(&pgno.to_be_bytes());
-        data[4..8].copy_from_slice(&db_size.to_be_bytes());
-        data[8..12].copy_from_slice(&salt[0].to_be_bytes());
-        data[12..16].copy_from_slice(&salt[1].to_be_bytes());
+        put_u32(&mut data, 0, pgno);
+        put_u32(&mut data, 4, db_size);
+        put_u32(&mut data, 8, salt[0]);
+        put_u32(&mut data, 12, salt[1]);
         data[FRAME_HEADER_SIZE..].copy_from_slice(page);
-        let state = checksum(false, previous, &data[0..8]);
-        let state = checksum(false, state, page);
-        data[16..20].copy_from_slice(&state[0].to_be_bytes());
-        data[20..24].copy_from_slice(&state[1].to_be_bytes());
+        let state = checksum(big_endian, previous, &data[0..8]);
+        let state = checksum(big_endian, state, page);
+        put_u32(&mut data, 16, state[0]);
+        put_u32(&mut data, 20, state[1]);
         (data, state)
+    }
+
+    /// A WAL image with one frame per entry. Each entry is
+    /// `(page number, database size, page fill byte)`; a non-zero database
+    /// size marks the frame as a commit.
+    fn wal_image(page_size: u32, salt: [u32; 2], frames: &[(u32, u32, u8)]) -> Vec<u8> {
+        wal_image_endian(page_size, salt, frames, false)
+    }
+
+    fn wal_image_endian(
+        page_size: u32,
+        salt: [u32; 2],
+        frames: &[(u32, u32, u8)],
+        big_endian: bool,
+    ) -> Vec<u8> {
+        let header = header_endian(page_size, salt, big_endian);
+        let mut state = [be_u32(&header, 24), be_u32(&header, 28)];
+        let mut image = header;
+        for &(pgno, db_size, fill) in frames {
+            let page = vec![fill; page_size as usize];
+            let (data, next) = frame_endian(state, pgno, db_size, salt, &page, big_endian);
+            image.extend_from_slice(&data);
+            state = next;
+        }
+        image
+    }
+
+    /// Offset of frame `index` (1-based) in a WAL image.
+    fn frame_start(index: u32, page_size: usize) -> usize {
+        WAL_HEADER_SIZE + (index as usize - 1) * (FRAME_HEADER_SIZE + page_size)
+    }
+
+    /// A fresh temporary directory holding an empty `wal.db`.
+    fn temp_database(name: &str) -> (PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("rusty-wal-unit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let database = dir.join("wal.db");
+        std::fs::write(&database, [0u8; 100]).unwrap();
+        (dir, database)
     }
 
     #[test]
@@ -557,5 +1201,430 @@ mod tests {
         let header = header(4096, [1, 2]);
         let expected = [be_u32(&header, 24), be_u32(&header, 28)];
         assert_eq!(checksum(false, [0, 0], &header[0..24]), expected);
+    }
+
+    #[test]
+    fn unusable_headers_are_ignored() {
+        let (dir, database) = temp_database("headers");
+        let page_size = 512;
+        let good = header(page_size, [5, 6]);
+        let mut bad_page_size = good.clone();
+        put_u32(&mut bad_page_size, 8, 1000);
+        let mut bad_magic = good.clone();
+        bad_magic[0] ^= 0xff;
+        let mut bad_checksum = good.clone();
+        bad_checksum[24] ^= 0xff;
+
+        let cases = [
+            Vec::new(),
+            good[..16].to_vec(),
+            good[..WAL_HEADER_SIZE - 1].to_vec(),
+            bad_magic,
+            bad_page_size,
+            bad_checksum,
+        ];
+        for image in cases {
+            std::fs::write(wal_path(&database), &image).unwrap();
+            assert!(Wal::read(&database, Some(page_size)).unwrap().is_none());
+            assert!(
+                Wal::open_for_write(&database, Some(page_size))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // A header on its own has no committed frames but is usable for
+        // writing.
+        std::fs::write(wal_path(&database), &good).unwrap();
+        assert!(Wal::read(&database, Some(page_size)).unwrap().is_none());
+        let wal = Wal::open_for_write(&database, Some(page_size))
+            .unwrap()
+            .unwrap();
+        assert_eq!(wal.mx_frame(), 0);
+        assert_eq!(wal.db_size(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_version_is_refused_but_garbage_is_not() {
+        let (dir, database) = temp_database("version");
+        let page_size = 512;
+        let mut future = header(page_size, [1, 2]);
+        put_u32(&mut future, 4, WAL_VERSION + 1);
+        let state = checksum(false, [0, 0], &future[0..24]);
+        put_u32(&mut future, 24, state[0]);
+        put_u32(&mut future, 28, state[1]);
+        std::fs::write(wal_path(&database), &future).unwrap();
+        assert!(matches!(
+            Wal::read(&database, Some(page_size)),
+            Err(Error::Unsupported(_))
+        ));
+
+        // Garbage that happens to carry a magic number is ignored instead of
+        // being reported as a future format.
+        let mut garbage = future.clone();
+        garbage[24] ^= 0xff;
+        std::fs::write(wal_path(&database), &garbage).unwrap();
+        assert!(Wal::read(&database, Some(page_size)).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_torn_tail_is_ignored_from_its_first_partial_frame() {
+        let (dir, database) = temp_database("torn");
+        let page_size = 512;
+        let salt = [7, 9];
+        let full = wal_image(page_size, salt, &[(2, 0, 2), (1, 3, 1), (2, 0, 9)]);
+        let frame_size = FRAME_HEADER_SIZE + page_size as usize;
+
+        for cut in [
+            full.len() - 1,
+            full.len() - page_size as usize,
+            WAL_HEADER_SIZE + 2 * frame_size + FRAME_HEADER_SIZE,
+        ] {
+            std::fs::write(wal_path(&database), &full[..cut]).unwrap();
+            let wal = Wal::read(&database, Some(page_size)).unwrap().unwrap();
+            assert_eq!(wal.mx_frame(), 2, "cut at {cut}");
+            assert_eq!(wal.db_size(), 3);
+            assert_eq!(wal.page(1), Some(&[1u8; 512][..]));
+            assert_eq!(wal.page(2), Some(&[2u8; 512][..]));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_checksum_hides_every_later_commit() {
+        let (dir, database) = temp_database("checksum");
+        let page_size = 512;
+        let salt = [3, 4];
+        let mut image = wal_image(
+            page_size,
+            salt,
+            &[(2, 0, 2), (1, 3, 1), (2, 0, 5), (2, 5, 6)],
+        );
+        image[frame_start(3, page_size as usize) + FRAME_HEADER_SIZE] ^= 0xff;
+        std::fs::write(wal_path(&database), &image).unwrap();
+
+        let wal = Wal::read(&database, Some(page_size)).unwrap().unwrap();
+        assert_eq!(wal.mx_frame(), 2);
+        assert_eq!(wal.db_size(), 3);
+        assert_eq!(wal.page(2), Some(&[2u8; 512][..]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_salt_mismatch_stops_the_chain() {
+        let (dir, database) = temp_database("salt");
+        let page_size = 512;
+        let salt = [3, 4];
+        let mut image = wal_image(
+            page_size,
+            salt,
+            &[(2, 0, 2), (1, 3, 1), (2, 0, 5), (2, 5, 6)],
+        );
+        let offset = frame_start(3, page_size as usize);
+        put_u32(&mut image, offset + 8, salt[0] ^ u32::MAX);
+        std::fs::write(wal_path(&database), &image).unwrap();
+
+        let wal = Wal::read(&database, Some(page_size)).unwrap().unwrap();
+        assert_eq!(wal.mx_frame(), 2);
+        assert_eq!(wal.db_size(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_zero_page_number_stops_the_chain() {
+        let (dir, database) = temp_database("page-zero");
+        let page_size = 512;
+        let salt = [3, 4];
+        let mut image = wal_image(
+            page_size,
+            salt,
+            &[(2, 0, 2), (1, 3, 1), (2, 0, 5), (2, 5, 6)],
+        );
+        put_u32(&mut image, frame_start(3, page_size as usize), 0);
+        std::fs::write(wal_path(&database), &image).unwrap();
+
+        let wal = Wal::read(&database, Some(page_size)).unwrap().unwrap();
+        assert_eq!(wal.mx_frame(), 2);
+        assert_eq!(wal.db_size(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn garbage_after_the_last_commit_is_ignored() {
+        let (dir, database) = temp_database("garbage");
+        let page_size = 512;
+        let salt = [3, 4];
+        let mut image = wal_image(page_size, salt, &[(2, 0, 2), (1, 3, 1)]);
+        let frame_size = FRAME_HEADER_SIZE + page_size as usize;
+        image.extend_from_slice(&vec![0xEE; frame_size]);
+        image.extend_from_slice(&[0x42; 17]);
+        std::fs::write(wal_path(&database), &image).unwrap();
+
+        let wal = Wal::read(&database, Some(page_size)).unwrap().unwrap();
+        assert_eq!(wal.mx_frame(), 2);
+        assert_eq!(wal.db_size(), 3);
+        assert_eq!(wal.committed_pages().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn big_endian_wal_is_read() {
+        let (dir, database) = temp_database("big-endian");
+        let image = wal_image_endian(512, [8, 9], &[(1, 0, 1), (2, 2, 2)], true);
+        std::fs::write(wal_path(&database), &image).unwrap();
+
+        let wal = Wal::read(&database, Some(512)).unwrap().unwrap();
+        assert_eq!(wal.mx_frame(), 2);
+        assert_eq!(wal.db_size(), 2);
+        assert_eq!(wal.page(1), Some(&[1u8; 512][..]));
+        assert_eq!(wal.page(2), Some(&[2u8; 512][..]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_overwrites_a_torn_tail() {
+        let (dir, database) = temp_database("append-torn");
+        let page_size = 512;
+        let salt = [11, 12];
+        let committed = wal_image(page_size, salt, &[(2, 0, 2), (1, 3, 1)]);
+        let full = wal_image(
+            page_size,
+            salt,
+            &[(2, 0, 2), (1, 3, 1), (2, 0, 9), (2, 9, 9)],
+        );
+        let mut image = committed.clone();
+        image.extend_from_slice(&full[committed.len()..full.len() - 50]);
+        std::fs::write(wal_path(&database), &image).unwrap();
+
+        let mut wal = Wal::open_for_write(&database, Some(page_size))
+            .unwrap()
+            .unwrap();
+        assert_eq!(wal.mx_frame(), 2);
+        wal.append(&database, &[(2, vec![8u8; 512])], 3).unwrap();
+        assert_eq!(wal.mx_frame(), 3);
+
+        let reread = Wal::read(&database, Some(page_size)).unwrap().unwrap();
+        assert_eq!(reread.mx_frame(), 3);
+        assert_eq!(reread.db_size(), 3);
+        assert_eq!(reread.page(1), Some(&[1u8; 512][..]));
+        assert_eq!(reread.page(2), Some(&[8u8; 512][..]));
+
+        // The torn tail is gone: the file ends at the padded commit.
+        let length = std::fs::metadata(wal_path(&database)).unwrap().len();
+        assert_eq!(length % WAL_SECTOR_SIZE as u64, 0);
+        assert!(length <= 32 + 3 * (FRAME_HEADER_SIZE + 512) as u64 + 511);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_rejects_malformed_frames_without_writing() {
+        let (dir, database) = temp_database("append-invalid");
+        let page_size = 512;
+        std::fs::write(wal_path(&database), header(page_size, [1, 2])).unwrap();
+        let before = std::fs::read(wal_path(&database)).unwrap();
+        let mut wal = Wal::open_for_write(&database, Some(page_size))
+            .unwrap()
+            .unwrap();
+
+        let zero_page = [(0u32, vec![1u8; 512])];
+        let short_page = [(1u32, vec![1u8; 511])];
+        let good_page = [(1u32, vec![1u8; 512])];
+        assert!(matches!(
+            wal.append(&database, &zero_page, 1),
+            Err(Error::InvalidDatabase(_))
+        ));
+        assert!(matches!(
+            wal.append(&database, &short_page, 1),
+            Err(Error::InvalidDatabase(_))
+        ));
+        assert!(matches!(
+            wal.append(&database, &good_page, 0),
+            Err(Error::InvalidDatabase(_))
+        ));
+        assert_eq!(std::fs::read(wal_path(&database)).unwrap(), before);
+        assert_eq!(wal.mx_frame(), 0);
+        assert_eq!(wal.db_size(), 0);
+
+        // The same log still accepts a well formed commit.
+        wal.append(&database, &good_page, 1).unwrap();
+        let reread = Wal::read(&database, Some(page_size)).unwrap().unwrap();
+        assert_eq!(reread.mx_frame(), 1);
+        assert_eq!(reread.db_size(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_append_keeps_the_committed_prefix() {
+        use std::os::unix::fs::symlink;
+
+        if !Path::new("/dev/full").exists() {
+            return;
+        }
+        let (dir, database) = temp_database("append-failed");
+        let page_size = 512;
+        let image = wal_image(page_size, [13, 14], &[(2, 0, 2), (1, 3, 1), (2, 0, 9)]);
+        std::fs::write(wal_path(&database), &image).unwrap();
+        let mut wal = Wal::open_for_write(&database, Some(page_size))
+            .unwrap()
+            .unwrap();
+        let boundary = WAL_HEADER_SIZE + 2 * (FRAME_HEADER_SIZE + page_size as usize);
+        assert!(wal.image.len() > boundary);
+
+        // Writes to /dev/full fail with "no space left", after the open and
+        // seek have succeeded.
+        let backup = dir.join("wal-backup");
+        std::fs::rename(wal_path(&database), &backup).unwrap();
+        symlink("/dev/full", wal_path(&database)).unwrap();
+        let failed = wal.append(&database, &[(2, vec![7u8; 512])], 3);
+        assert!(failed.is_err());
+        assert_eq!(wal.mx_frame(), 2);
+        assert_eq!(wal.db_size(), 3);
+        assert_eq!(wal.page(2), Some(&[2u8; 512][..]));
+        // The in-memory tail is discarded too.
+        assert_eq!(wal.image.len(), boundary);
+
+        std::fs::remove_file(wal_path(&database)).unwrap();
+        std::fs::rename(&backup, wal_path(&database)).unwrap();
+        // The log on disk is unchanged and a retry commits normally.
+        assert_eq!(
+            Wal::read(&database, Some(page_size))
+                .unwrap()
+                .unwrap()
+                .mx_frame(),
+            2
+        );
+        let mut wal = Wal::open_for_write(&database, Some(page_size))
+            .unwrap()
+            .unwrap();
+        wal.append(&database, &[(2, vec![7u8; 512])], 3).unwrap();
+        let reread = Wal::read(&database, Some(page_size)).unwrap().unwrap();
+        assert_eq!(reread.mx_frame(), 3);
+        assert_eq!(reread.page(2), Some(&[7u8; 512][..]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn index_wal(database: &Path, page_size: u32, batches: &[(&[(u32, u32)], u32)]) -> Wal {
+        let mut wal = Wal::empty(page_size);
+        for &(batch, db_size) in batches {
+            let frames: Vec<(u32, Vec<u8>)> = batch
+                .iter()
+                .map(|&(pgno, _)| (pgno, vec![pgno as u8; page_size as usize]))
+                .collect();
+            wal.append(database, &frames, db_size).unwrap();
+        }
+        wal
+    }
+
+    #[test]
+    fn index_header_round_trips_and_rejects_tears() {
+        let database =
+            std::env::temp_dir().join(format!("rusty-wal-index-hdr-{}.db", std::process::id()));
+        let wal = index_wal(&database, 512, &[(&[(1, 0), (2, 0)], 2)]);
+        let mut index = WalIndex::recovered(&wal);
+        let header = index.header().unwrap();
+        assert_eq!(header.page_size, 512);
+        assert_eq!(header.mx_frame, 2);
+        assert_eq!(header.n_page, 2);
+        assert_eq!(header.salt, native_salt(wal.salt()));
+        assert!(header.is_init);
+
+        // A torn second copy is rejected.
+        index.data[48] ^= 0xff;
+        assert!(index.header().is_none());
+        index.data[48] ^= 0xff;
+        // A broken checksum is rejected.
+        index.data[16] ^= 0xff;
+        assert!(index.header().is_none());
+        index.data[16] ^= 0xff;
+        assert!(index.header().is_some());
+
+        let _ = std::fs::remove_file(wal_path(&database));
+        let _ = std::fs::remove_file(&database);
+    }
+
+    #[test]
+    fn index_lookup_crosses_hash_table_blocks() {
+        let database =
+            std::env::temp_dir().join(format!("rusty-wal-index-cross-{}.db", std::process::id()));
+        let first: Vec<(u32, u32)> = (1..=HASHTABLE_NPAGE_ONE + 40).map(|p| (p, p)).collect();
+        // A later commit reuses page 1, landing in the second hash block.
+        let wal = index_wal(
+            &database,
+            512,
+            &[
+                (&first, HASHTABLE_NPAGE_ONE + 40),
+                (&[(1, 0)], HASHTABLE_NPAGE_ONE + 40),
+            ],
+        );
+        assert_eq!(wal.frame_pages().len(), first.len() + 1);
+        let index = WalIndex::recovered(&wal);
+
+        let frames = [
+            1,
+            2,
+            HASHTABLE_NPAGE_ONE - 1,
+            HASHTABLE_NPAGE_ONE,
+            HASHTABLE_NPAGE_ONE + 1,
+            HASHTABLE_NPAGE_ONE + 40,
+        ];
+        for frame in frames {
+            assert_eq!(index.frame_page(frame), Some(frame));
+            // Page 1 was reused by the last commit, so only the other
+            // pages map to their own frame.
+            if frame != 1 {
+                assert_eq!(index.lookup(frame), Some(frame), "frame {frame}");
+            }
+        }
+        assert_eq!(index.lookup(HASHTABLE_NPAGE_ONE + 41), None);
+        // The later frame for page 1 wins over the first block.
+        assert_eq!(index.lookup(1), Some(HASHTABLE_NPAGE_ONE + 41));
+        assert_eq!(index.frame_page(HASHTABLE_NPAGE_ONE + 41), Some(1));
+
+        let _ = std::fs::remove_file(wal_path(&database));
+        let _ = std::fs::remove_file(&database);
+    }
+
+    #[test]
+    fn index_checkpoint_info_round_trips() {
+        let wal = {
+            let database = std::env::temp_dir()
+                .join(format!("rusty-wal-index-ckpt-{}.db", std::process::id()));
+            let wal = index_wal(&database, 1024, &[(&[(1, 0), (2, 0)], 2)]);
+            let _ = std::fs::remove_file(wal_path(&database));
+            let _ = std::fs::remove_file(&database);
+            wal
+        };
+        let mut index = WalIndex::recovered(&wal);
+        assert_eq!(index.n_backfill(), 0);
+        assert_eq!(index.n_backfill_attempted(), 2);
+        assert_eq!(index.read_mark(0), 0);
+        assert_eq!(index.read_mark(1), 2);
+        assert_eq!(index.read_mark(2), READMARK_NOT_USED);
+
+        index.set_n_backfill(2);
+        index.set_n_backfill_attempted(2);
+        index.set_read_mark(2, 2);
+        let reread = WalIndex::from_bytes(1024, index.as_bytes());
+        assert_eq!(reread.n_backfill(), 2);
+        assert_eq!(reread.n_backfill_attempted(), 2);
+        assert_eq!(reread.read_mark(2), 2);
+
+        index.reset_checkpoint_info(0);
+        assert_eq!(index.n_backfill(), 0);
+        assert_eq!(index.read_mark(1), READMARK_NOT_USED);
     }
 }

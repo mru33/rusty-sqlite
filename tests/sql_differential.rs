@@ -10,7 +10,7 @@ use std::{
 };
 
 use rusty_sqlite::{
-    exec::executor,
+    exec::{executor, params::Params},
     storage::{pager::Pager, record::Value},
 };
 
@@ -100,7 +100,33 @@ fn setup_select() -> PathBuf {
          CREATE TABLE ix(a INTEGER, b TEXT);\
          INSERT INTO ix VALUES (1, 'x'), (2, 'y'), (3, 'z');\
          CREATE INDEX ix_a ON ix(a);\
-         CREATE UNIQUE INDEX ix_b ON ix(b);",
+         CREATE UNIQUE INDEX ix_b ON ix(b);\
+         CREATE TABLE edge(i, r REAL, tx TEXT, bl BLOB);\
+         INSERT INTO edge VALUES\
+             (9223372036854775807, 1e308, '', x''),\
+             (-9223372036854775808, -1e308, 'abc', x'00ff'),\
+             (0, -0.0, '0', x'00'),\
+             (1, 0.1, '1e3', x'61');\
+         CREATE TABLE wr2(a TEXT PRIMARY KEY, b INTEGER, c REAL) WITHOUT ROWID;\
+         INSERT INTO wr2 VALUES ('b', 2, 2.5), ('a', 1, 1.5), ('c', 3, NULL);\
+         CREATE TABLE aff2(a INTEGER, b TEXT, c NUMERIC, d REAL);\
+         INSERT INTO aff2 VALUES\
+             ('10', '10', '10', '10'),\
+             (10, 10, 10, 10),\
+             (10.0, 10.0, 10.0, 10.0),\
+             ('10.0', '10.0', '10.0', '10.0'),\
+             ('abc', 'abc', 'abc', 'abc'),\
+             (NULL, NULL, NULL, NULL);\
+         CREATE TABLE tnull(x);\
+         INSERT INTO tnull VALUES (NULL), (1), (2), (NULL), (2), (1.0), ('a');\
+         CREATE TABLE w1(x, y);\
+         INSERT INTO w1 VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);\
+         CREATE TABLE j1(a INTEGER, b TEXT);\
+         INSERT INTO j1 VALUES (1, '1'), (2, '2'), (3, 'x');\
+         CREATE TABLE j2(a TEXT, b INTEGER);\
+         INSERT INTO j2 VALUES ('1', 1), ('2', 2), ('y', 3);\
+         CREATE VIEW v_agg AS SELECT a % 2 AS p, count(*) AS n FROM t GROUP BY a % 2;\
+         CREATE VIEW v_lim AS SELECT a FROM t ORDER BY a DESC LIMIT 2;",
     );
     db
 }
@@ -582,6 +608,168 @@ const QUERIES: &[&str] = &[
     "SELECT date('2024-05-17','unixepoch'), datetime('2024-05-17','julianday')",
     "SELECT typeof(julianday('2024-05-17')), typeof(unixepoch('2024-05-17')), typeof(date('2024-05-17'))",
     "SELECT date('2024-05-17','bogus'), date('2024-05-17','+1 fortnight')",
+    // Affinity in comparisons, joins, BETWEEN and IN.
+    "SELECT a, typeof(a), b, typeof(b) FROM aff2 ORDER BY rowid",
+    "SELECT count(*) FROM aff2 WHERE a = 10",
+    "SELECT count(*) FROM aff2 WHERE b = 10",
+    "SELECT count(*) FROM aff2 WHERE c = 10",
+    "SELECT count(*) FROM aff2 WHERE d = 10",
+    "SELECT count(*) FROM aff2 WHERE a = '10'",
+    "SELECT count(*) FROM aff2 WHERE b = '10'",
+    "SELECT count(*) FROM aff2 WHERE a BETWEEN 9 AND 11",
+    "SELECT count(*) FROM aff2 WHERE b BETWEEN 9 AND 11",
+    "SELECT a FROM aff2 WHERE a IN (10) ORDER BY rowid",
+    "SELECT count(*) FROM aff2 WHERE a IN ('10', 10)",
+    "SELECT j1.a, j2.a FROM j1 JOIN j2 ON j1.a = j2.a ORDER BY j1.a",
+    "SELECT j1.b, j2.b FROM j1 JOIN j2 ON j1.b = j2.b ORDER BY j1.b",
+    "SELECT count(*) FROM j1, j2 WHERE j1.a = j2.a",
+    "SELECT count(*) FROM j1, j2 WHERE j1.b = j2.b",
+    "SELECT count(*) FROM j1, j2 WHERE j1.b BETWEEN 1 AND 2",
+    "SELECT count(*) FROM j1, j2 WHERE j1.b IN (j2.a)",
+    // COLLATE in ORDER BY (GROUP BY/DISTINCT collation is a documented gap).
+    "SELECT x FROM words ORDER BY x COLLATE NOCASE, x",
+    "SELECT x FROM words ORDER BY x COLLATE RTRIM",
+    "SELECT s FROM coll ORDER BY s COLLATE NOCASE, rowid",
+    // NULL handling in aggregates, GROUP BY, DISTINCT, compounds and ORDER BY.
+    "SELECT x FROM tnull ORDER BY x",
+    "SELECT x FROM tnull ORDER BY x DESC",
+    "SELECT count(*), count(x), sum(x), avg(x), min(x), max(x), total(x) FROM tnull",
+    "SELECT x, count(*) FROM tnull GROUP BY x ORDER BY x",
+    "SELECT DISTINCT x FROM tnull ORDER BY x",
+    "SELECT min(x), max(x) FROM tnull WHERE 0",
+    "SELECT x FROM tnull UNION SELECT x FROM tnull ORDER BY 1",
+    "SELECT x FROM tnull UNION ALL SELECT NULL ORDER BY 1",
+    "SELECT 1 UNION SELECT NULL ORDER BY 1",
+    "SELECT NULL INTERSECT SELECT NULL",
+    "SELECT NULL EXCEPT SELECT NULL",
+    "SELECT x FROM tnull EXCEPT SELECT NULL ORDER BY 1",
+    "SELECT sum(x), avg(x), total(x), count(x) FROM tnull WHERE x IS NULL",
+    // Integer, real, blob and text boundaries.
+    "SELECT 9223372036854775807 + 1",
+    "SELECT -9223372036854775808 - 1",
+    "SELECT 9223372036854775807 + 0.0",
+    "SELECT typeof(9223372036854775807 + 0.0), 9223372036854775807 + 0.0",
+    "SELECT 9223372036854775807 * 2",
+    "SELECT 1e999, -1e999, typeof(1e999)",
+    "SELECT -0.0, 0.0 = -0.0, typeof(-0.0)",
+    "SELECT 1/0.0, -1/0.0, 0/0.0",
+    "SELECT 1/0",
+    "SELECT 0x7fffffffffffffff",
+    "SELECT 0x8000000000000000",
+    "SELECT x'61' = 'a', x'61' < 'a', x'61' > 'a'",
+    "SELECT typeof(x'00'), length(x'00'), length(x'0000')",
+    "SELECT x FROM (SELECT x'7a' AS x UNION ALL SELECT 'a' UNION ALL SELECT 1 UNION ALL SELECT 1.5 UNION ALL SELECT NULL) ORDER BY 1",
+    "SELECT 1 = x'31', '1' = x'31', x'31' = 1",
+    "SELECT i, typeof(i), r, typeof(r), tx, typeof(tx), typeof(bl), hex(bl) FROM edge ORDER BY rowid",
+    "SELECT quote(i), quote(r), quote(tx), quote(bl) FROM edge ORDER BY rowid",
+    // LIKE and ESCAPE variants (GLOB is a guarded gap below).
+    "SELECT 'abc' LIKE 'a%c' ESCAPE 'x'",
+    "SELECT 'a\\b' LIKE 'a\\b' ESCAPE '\\'",
+    "SELECT 'A' LIKE 'a', 'A' LIKE 'A', 'abc' LIKE '%', '' LIKE '%', '' LIKE '_'",
+    "SELECT 'abc' LIKE 'a%' AND 'abc' LIKE '%c', 'abc' LIKE 'a_c'",
+    "SELECT x FROM words WHERE x LIKE 'a%' ORDER BY rowid",
+    // CAST boundaries.
+    "SELECT CAST(-0.0 AS INTEGER), CAST(0.5 AS INTEGER), CAST(-0.5 AS INTEGER), CAST(1.999 AS INTEGER)",
+    "SELECT CAST('  -12.9abc' AS INTEGER), CAST('+5' AS INTEGER), CAST('1e3' AS REAL), CAST('0x10' AS INTEGER)",
+    "SELECT CAST(9223372036854775807 AS REAL), CAST(9223372036854775807 AS TEXT)",
+    "SELECT CAST(x'313233' AS INTEGER), CAST(x'313233' AS REAL), typeof(CAST(x'313233' AS NUMERIC))",
+    "SELECT CAST('12.0' AS NUMERIC), typeof(CAST('12.0' AS NUMERIC)), CAST('12e0' AS NUMERIC), typeof(CAST('12e0' AS NUMERIC))",
+    "SELECT CAST('  ' AS INTEGER), CAST('.' AS REAL), CAST('-.' AS REAL)",
+    "SELECT CAST(1 AS TEXT), typeof(CAST(1 AS TEXT)), CAST(1.0 AS TEXT)",
+    "SELECT CAST('' AS BLOB), typeof(CAST('' AS BLOB)), length(CAST('' AS BLOB))",
+    "SELECT CAST(NULL AS INTEGER), typeof(CAST(NULL AS INTEGER))",
+    "SELECT CAST(12.5 AS NUMERIC), typeof(CAST(12.5 AS NUMERIC))",
+    "SELECT CAST(12 AS NUMERIC), typeof(CAST(12 AS NUMERIC))",
+    "SELECT CAST(x'31' AS INTEGER), typeof(CAST(x'31' AS INTEGER))",
+    // Date functions with modifiers.
+    "SELECT date('2024-02-29','+1 day'), date('2024-02-29','+1 year')",
+    "SELECT date('2024-01-31','+1 month','+1 day')",
+    "SELECT date('2024-03-31','-1 month')",
+    "SELECT datetime('2024-05-17 13:45:12','start of day')",
+    "SELECT date('2024-05-17','weekday 1'), date('2024-05-17','weekday 6')",
+    "SELECT time('2024-05-17 13:45:12','+90 minutes')",
+    "SELECT datetime('2024-05-17 13:45:12','+1.5 seconds')",
+    "SELECT date('2024-05-17','+1 day','-1 day')",
+    "SELECT strftime('%Y-%m-%d %H:%M:%f','2024-05-17 13:45:12.345')",
+    "SELECT strftime('%s','2024-05-17 13:45:12'), strftime('%s','1970-01-01')",
+    "SELECT julianday('2024-05-17 13:45:12.678')",
+    "SELECT unixepoch('2024-05-17 13:45:12.678')",
+    "SELECT date('2024-05-17','+1000 years')",
+    "SELECT date('2024-05-17','-1000 years')",
+    "SELECT date('0000-01-01'), date('9999-12-31')",
+    "SELECT datetime('2024-05-17 13:45:12','+1 month','+1 month')",
+    "SELECT date('2024-05-17','+1 second','+1 minute')",
+    "SELECT time('13:45:12','+1 hour','+1 minute')",
+    "SELECT strftime('%Y %m %d','2024-05-17')",
+    "SELECT date(1704067200, 'unixepoch', '+1 day')",
+    "SELECT datetime(2460447.5, 'subsec')",
+    // Window frames, partitions, ranking and EXCLUDE.
+    "SELECT x, sum(y) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w1 ORDER BY x",
+    "SELECT x, sum(y) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w1 ORDER BY x",
+    "SELECT x, sum(y) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w1 ORDER BY x",
+    "SELECT x, sum(y) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w1 ORDER BY x",
+    "SELECT x, sum(y) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w1 ORDER BY x",
+    "SELECT x, count(*) OVER () FROM w1 ORDER BY x",
+    "SELECT x, row_number() OVER (ORDER BY y DESC), rank() OVER (ORDER BY y), dense_rank() OVER (ORDER BY y) FROM w1 ORDER BY x",
+    "SELECT x, lag(y) OVER (ORDER BY x), lead(y,2,-1) OVER (ORDER BY x) FROM w1 ORDER BY x",
+    "SELECT x, first_value(y) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), last_value(y) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w1 ORDER BY x",
+    "SELECT x, nth_value(y, 2) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM w1 ORDER BY x",
+    "SELECT x, sum(y) FILTER (WHERE y > 20) OVER (ORDER BY x) FROM w1 ORDER BY x",
+    "SELECT x/2, x, sum(y) OVER (PARTITION BY x/2 ORDER BY x) FROM w1 ORDER BY x",
+    "SELECT x, sum(y) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM w1 ORDER BY x",
+    "SELECT x, sum(y) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) FROM w1 ORDER BY x",
+    "SELECT x, sum(y) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP) FROM w1 ORDER BY x",
+    "SELECT x, sum(y) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS) FROM w1 ORDER BY x",
+    // Recursive CTE edge cases.
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 5) SELECT * FROM c",
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION SELECT n+1 FROM c WHERE n < 5) SELECT * FROM c",
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 5) SELECT sum(n) FROM c",
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c LIMIT 3) SELECT * FROM c",
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) SELECT * FROM c LIMIT 5",
+    "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<10) SELECT x FROM cnt ORDER BY x DESC LIMIT 3",
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 3), d AS (SELECT n*10 AS m FROM c) SELECT * FROM d",
+    "WITH RECURSIVE c(n) AS (SELECT 5 UNION ALL SELECT n-1 FROM c WHERE n > 0) SELECT group_concat(n) FROM c",
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION SELECT (n % 3) + 1 FROM c) SELECT * FROM c",
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 3) SELECT * FROM c ORDER BY n DESC",
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 3) SELECT count(*) FROM c",
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 100) SELECT * FROM c ORDER BY n DESC LIMIT 3 OFFSET 1",
+    // WITHOUT ROWID reads.
+    "SELECT * FROM wr2 ORDER BY a",
+    "SELECT * FROM wr2 WHERE a = 'b'",
+    "SELECT * FROM wr2 WHERE b = 2",
+    "SELECT a, b FROM wr2 ORDER BY b",
+    "SELECT count(*) FROM wr2",
+    "SELECT * FROM wr2 ORDER BY b DESC, a",
+    "SELECT * FROM wr2 WHERE a BETWEEN 'a' AND 'b' ORDER BY a",
+    "SELECT * FROM wr2 WHERE a IN ('a','c') ORDER BY a",
+    // Views with aggregates and LIMIT, plus CTEs over views.
+    "SELECT * FROM v_agg ORDER BY p",
+    "SELECT * FROM v_lim ORDER BY a",
+    "SELECT count(*) FROM v_agg",
+    "WITH c AS (SELECT * FROM v_t) SELECT * FROM c ORDER BY 1",
+    "SELECT * FROM (SELECT * FROM v_u ORDER BY id DESC LIMIT 2) ORDER BY id",
+    "SELECT a, (SELECT count(*) FROM v_u WHERE v_u.id = v_t.a) FROM v_t ORDER BY a",
+    // rowid aliases, ranges and ordering.
+    "SELECT rowid, a FROM t ORDER BY rowid DESC",
+    "SELECT _rowid_, oid FROM u ORDER BY id",
+    "SELECT rowid, * FROM t WHERE rowid = 2",
+    "SELECT rowid FROM t WHERE rowid BETWEEN 2 AND 3 ORDER BY rowid",
+    "SELECT max(rowid), min(rowid) FROM t",
+    "SELECT rowid FROM t ORDER BY rowid LIMIT 2 OFFSET 1",
+    "SELECT rowid AS r FROM t ORDER BY r",
+    "SELECT rowid + 0 FROM t ORDER BY 1",
+    "SELECT rowid, a FROM t WHERE rowid IN (SELECT id FROM u) ORDER BY rowid",
+    "SELECT t.rowid FROM t JOIN u ON t.rowid = u.id ORDER BY 1",
+    // LIMIT/OFFSET forms.
+    "SELECT n FROM nums ORDER BY n LIMIT -1",
+    "SELECT n FROM nums ORDER BY n LIMIT -1 OFFSET 1",
+    "SELECT n FROM nums ORDER BY n LIMIT 2 OFFSET -1",
+    "SELECT n FROM nums ORDER BY n LIMIT '2'",
+    "SELECT n FROM nums ORDER BY n LIMIT (SELECT 2)",
+    "SELECT n FROM nums ORDER BY n LIMIT 2, -1",
+    "SELECT n FROM nums ORDER BY n LIMIT 0 OFFSET 100",
+    "SELECT n FROM nums ORDER BY n LIMIT 2.0",
+    "SELECT a FROM t UNION ALL SELECT id FROM u ORDER BY 1 LIMIT 2 OFFSET 2",
 ];
 
 #[test]
@@ -607,6 +795,210 @@ fn queries_match_reference_sqlite() {
     assert!(
         failures.is_empty(),
         "differential mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+/// Runs one query and returns either its rendered rows or the engine error.
+fn ours_checked(db: &Path, sql: &str) -> Result<String, String> {
+    let mut pager = Pager::open(db).expect("failed to open the database");
+    match executor::execute(&mut pager, sql) {
+        Ok(result) => Ok(result
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(Value::to_cli_string)
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Cases we know we do not match yet. Kept ignored instead of asserting the
+/// wrong output, so enabling one is a deliberate act after fixing the gap.
+/// See the "Known gaps" section of COMPAT.md.
+#[test]
+#[ignore = "known gaps: GLOB, NULLS FIRST/LAST, VALUES in CTEs, \
+            COLLATE in GROUP BY/DISTINCT/compound, blob-to-text CAST, \
+            CAST('inf'), numeric literals with underscores"]
+fn known_gaps_differ_from_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup_select();
+    let queries = [
+        // GROUP BY, DISTINCT and compound selects still compare as BINARY.
+        "SELECT DISTINCT x FROM words ORDER BY x",
+        "SELECT x, count(*) FROM words GROUP BY x ORDER BY x",
+        "SELECT s, count(*) FROM coll GROUP BY s ORDER BY s, rowid",
+        "SELECT DISTINCT s FROM coll ORDER BY s",
+        "SELECT s FROM coll UNION SELECT s FROM coll ORDER BY s",
+        "SELECT s FROM coll UNION ALL SELECT s FROM coll ORDER BY s",
+        "SELECT s FROM coll INTERSECT SELECT s FROM coll ORDER BY s",
+        // ORDER BY an expression with an explicit COLLATE.
+        "SELECT s || 'z' FROM coll ORDER BY 1 COLLATE NOCASE",
+        // GLOB is not implemented.
+        "SELECT 'abc' GLOB 'a*', 'abc' GLOB 'A*', 'abc' GLOB 'a?c', 'abc' GLOB '[a-c]bc', 'abc' GLOB '[^a]bc'",
+        "SELECT 'a*b' GLOB 'a[*]b', 'a[b' GLOB 'a[[]b",
+        "SELECT 'A' GLOB 'a', 'A' LIKE 'a'",
+        "SELECT '' GLOB '*', '' GLOB '?', 'a' GLOB ''",
+        "SELECT x FROM words WHERE x GLOB 'a*' ORDER BY rowid",
+        // NULLS FIRST/LAST is not parsed.
+        "SELECT x FROM tnull ORDER BY x NULLS FIRST",
+        "SELECT x FROM tnull ORDER BY x DESC NULLS LAST",
+        // VALUES is not accepted as a CTE body.
+        "WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n*2 FROM c WHERE n < 100) SELECT * FROM c",
+        // Blob-to-text CAST keeps invalid bytes instead of the raw byte string.
+        "SELECT length(CAST(x'00ff' AS TEXT)), hex(CAST(x'00ff' AS TEXT)), typeof(CAST(x'00ff' AS TEXT))",
+        // Only the leading "inf" spelling is recognized as infinity.
+        "SELECT CAST('inf' AS REAL), CAST('-inf' AS REAL), CAST('Infinity' AS REAL)",
+        // Numeric literals with underscores.
+        "SELECT 1_000, 1_000.5",
+    ];
+    let mut failures = Vec::new();
+    for query in queries {
+        let expected = sqlite3(&db, query);
+        match ours_checked(&db, query) {
+            Ok(actual) if actual.trim_end() == expected.trim_end() => {}
+            Ok(actual) => failures.push(format!(
+                "query: {query}\n  ours:     {actual:?}\n  sqlite:   {expected:?}"
+            )),
+            Err(error) => failures.push(format!(
+                "query: {query}\n  ours:     error: {error}\n  sqlite:   {expected:?}"
+            )),
+        }
+    }
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "known-gap differential mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+/// One parameter-binding case: SQL, bindings and the equivalent literal SQL.
+type ParamCase<'a> = (&'a str, Vec<(Option<&'a str>, Value)>, &'a str);
+
+/// Binding parameters must produce the same rows as the equivalent literals.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bound_parameters_match_reference_literals() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("params");
+    sqlite3(
+        &db,
+        "CREATE TABLE t(a INTEGER, b TEXT);\
+         INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, NULL);",
+    );
+
+    let text = |value: &str| Value::Text(value.to_owned());
+    let cases: Vec<ParamCase> = vec![
+        (
+            "SELECT ?, ?",
+            vec![(None, Value::Integer(1)), (None, text("x"))],
+            "SELECT 1, 'x'",
+        ),
+        (
+            "SELECT ?2, ?1",
+            vec![(None, Value::Integer(1)), (None, text("x"))],
+            "SELECT 'x', 1",
+        ),
+        (
+            "SELECT a FROM t WHERE a = ?",
+            vec![(None, Value::Integer(2))],
+            "SELECT a FROM t WHERE a = 2",
+        ),
+        (
+            "SELECT a FROM t WHERE a = ?",
+            vec![(None, text("2"))],
+            "SELECT a FROM t WHERE a = '2'",
+        ),
+        (
+            "SELECT :x + @x + $x",
+            vec![
+                (Some(":x"), Value::Integer(1)),
+                (Some("@x"), Value::Integer(2)),
+                (Some("$x"), Value::Integer(3)),
+            ],
+            "SELECT 1 + 2 + 3",
+        ),
+        (
+            "SELECT count(*) FROM t WHERE b IN (?, ?)",
+            vec![(None, text("x")), (None, text("y"))],
+            "SELECT count(*) FROM t WHERE b IN ('x', 'y')",
+        ),
+        (
+            "SELECT ? IS NULL, ?9 IS NULL",
+            vec![],
+            "SELECT NULL IS NULL, NULL IS NULL",
+        ),
+        (
+            "SELECT typeof(?), typeof(?)",
+            vec![(None, Value::Integer(1)), (None, Value::Real(1.5))],
+            "SELECT typeof(1), typeof(1.5)",
+        ),
+        (
+            "SELECT hex(?)",
+            vec![(None, Value::Blob(vec![0, 255]))],
+            "SELECT hex(x'00ff')",
+        ),
+        (
+            "SELECT b FROM t WHERE b = ? ORDER BY a",
+            vec![(None, text("y"))],
+            "SELECT b FROM t WHERE b = 'y' ORDER BY a",
+        ),
+        ("SELECT ? + 1", vec![(None, text("2"))], "SELECT '2' + 1"),
+        (
+            "SELECT a FROM t ORDER BY a LIMIT ?",
+            vec![(None, Value::Integer(2))],
+            "SELECT a FROM t ORDER BY a LIMIT 2",
+        ),
+    ];
+
+    let mut pager = Pager::open(&db).expect("failed to open the database");
+    let mut failures = Vec::new();
+    for (param_sql, bindings, literal_sql) in cases {
+        let mut params = Params::new();
+        for (name, value) in bindings {
+            match name {
+                Some(name) => params.bind(name, value),
+                None => params.push(value),
+            }
+        }
+        let actual = executor::execute_with_params(&mut pager, param_sql, &params)
+            .unwrap_or_else(|error| panic!("query failed: {error}\nSQL: {param_sql}"))
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(Value::to_cli_string)
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let expected = sqlite3(&db, literal_sql);
+        if actual.trim_end() != expected.trim_end() {
+            failures.push(format!(
+                "params: {param_sql}\n  literals: {literal_sql}\n  ours:     {actual:?}\n  sqlite:   {expected:?}"
+            ));
+        }
+    }
+    drop(pager);
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "parameter binding differential mismatches:\n{}",
         failures.join("\n\n")
     );
 }
@@ -751,6 +1143,87 @@ fn subquery_dml_expressions_match_reference_sqlite() {
     assert!(
         failures.is_empty(),
         "subquery DML mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn upsert_conflict_and_trigger_semantics_match_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let reference = setup("upsert_ref");
+    let ours_db = setup("upsert_ours");
+    let seed = "CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT, n INTEGER DEFAULT 0);\
+         INSERT INTO p VALUES (1,'a',0),(2,'b',0);\
+         CREATE TABLE log(id INTEGER PRIMARY KEY, op TEXT, old_v TEXT, new_v TEXT);\
+         CREATE TRIGGER p_ai AFTER INSERT ON p BEGIN INSERT INTO log(op, old_v, new_v) VALUES ('ins', NULL, NEW.v); END;\
+         CREATE TRIGGER p_au AFTER UPDATE ON p BEGIN INSERT INTO log(op, old_v, new_v) VALUES ('upd', OLD.v, NEW.v); END;\
+         CREATE TRIGGER p_ad AFTER DELETE ON p BEGIN INSERT INTO log(op, old_v, new_v) VALUES ('del', OLD.v, NULL); END;\
+         CREATE TRIGGER p_uov AFTER UPDATE OF v ON p BEGIN INSERT INTO log(op, old_v, new_v) VALUES ('uov', OLD.v, NEW.v); END;\
+         CREATE TABLE c(a INTEGER PRIMARY KEY, b TEXT UNIQUE, c INTEGER);\
+         INSERT INTO c VALUES (1,'x',10),(2,'y',20);";
+    for db in [&reference, &ours_db] {
+        sqlite3(db, seed);
+    }
+
+    let script = [
+        // ON CONFLICT(id) sees both the stored row and `excluded`.
+        "INSERT INTO p VALUES (1,'a2',5) ON CONFLICT(id) DO UPDATE SET v = excluded.v, n = p.n + excluded.n",
+        "SELECT * FROM p ORDER BY id",
+        // A bare ON CONFLICT catches any uniqueness violation.
+        "INSERT INTO p VALUES (2,'b2',7) ON CONFLICT DO UPDATE SET v = excluded.v || '!'",
+        "SELECT * FROM p ORDER BY id",
+        // DO NOTHING leaves the existing row alone.
+        "INSERT INTO p VALUES (3,'c',3) ON CONFLICT(id) DO NOTHING",
+        "SELECT * FROM p ORDER BY id",
+        "INSERT INTO p VALUES (3,'c2',4) ON CONFLICT(id) DO NOTHING",
+        "SELECT * FROM p ORDER BY id",
+        // A false DO UPDATE WHERE keeps the row unchanged.
+        "INSERT INTO p VALUES (3,'c3',4) ON CONFLICT(id) DO UPDATE SET v='upd' WHERE excluded.n > 100",
+        "SELECT * FROM p ORDER BY id",
+        "INSERT INTO p VALUES (3,'c4',4) ON CONFLICT(id) DO UPDATE SET v='upd' WHERE excluded.n > 3",
+        "SELECT * FROM p ORDER BY id",
+        // Conflict target by unique column, then by rowid.
+        "INSERT INTO c VALUES (3,'x',30) ON CONFLICT(b) DO UPDATE SET c = c.c + excluded.c",
+        "SELECT * FROM c ORDER BY a",
+        "INSERT INTO c VALUES (4,'y',40) ON CONFLICT DO UPDATE SET c = excluded.c",
+        "SELECT * FROM c ORDER BY a",
+        "INSERT INTO c VALUES (5,'z',50) ON CONFLICT(a) DO UPDATE SET b='zz'",
+        "SELECT * FROM c ORDER BY a",
+        // Conflict resolution algorithms.
+        "INSERT OR IGNORE INTO c VALUES (1,'dup',99)",
+        "SELECT * FROM c ORDER BY a",
+        "INSERT OR REPLACE INTO c VALUES (1,'x',11)",
+        "SELECT * FROM c ORDER BY a",
+        // Triggers see OLD/NEW and UPDATE OF only fires for named columns.
+        "UPDATE p SET n = n + 1 WHERE id = 1",
+        "SELECT * FROM p ORDER BY id",
+        "UPDATE p SET v = v || 'z' WHERE id = 1",
+        "SELECT * FROM p ORDER BY id",
+        "DELETE FROM p WHERE id = 2",
+        "SELECT * FROM p ORDER BY id",
+        "INSERT INTO p VALUES (2,'b',0)",
+        "SELECT * FROM log ORDER BY id",
+    ];
+
+    let mut failures = Vec::new();
+    for statement in script {
+        let expected = sqlite3(&reference, statement);
+        let actual = ours_rw(&ours_db, statement);
+        if actual.trim_end() != expected.trim_end() {
+            failures.push(format!(
+                "statement: {statement}\n  ours:     {actual:?}\n  sqlite:   {expected:?}"
+            ));
+        }
+    }
+
+    let _ = fs::remove_dir_all(reference.parent().unwrap());
+    let _ = fs::remove_dir_all(ours_db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "upsert/trigger differential mismatches:\n{}",
         failures.join("\n\n")
     );
 }

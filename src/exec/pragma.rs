@@ -1,4 +1,90 @@
 //! Implementation of `PRAGMA` statements.
+//!
+//! # Pragma matrix
+//!
+//! The reference SQLite 3.55.0 reports 66 pragma names from
+//! `PRAGMA pragma_list;`. Every one is tracked here as:
+//!
+//! * `implemented-real` - it returns engine state and every setter SQLite
+//!   honours changes that state.
+//! * `implemented-noop` - it is handled on purpose with no effect; the note
+//!   says why.
+//! * `missing-real` - SQLite has real behaviour we do not implement yet.
+//! * `missing-noop` - SQLite has the pragma but it does nothing on this
+//!   platform, and we do not implement it either.
+//! * `unsupported` - deliberately not supported.
+//!
+//! | pragma | status | notes |
+//! | --- | --- | --- |
+//! | `analysis_limit` | missing-real | connection setting used by ANALYZE; ANALYZE is not implemented |
+//! | `application_id` | implemented-real | header field 68 |
+//! | `auto_vacuum` | missing-real | the read form comes from header fields 52/64; the setter needs `Pager::set_auto_vacuum` |
+//! | `automatic_index` | missing-real | no planner flag; automatic indexes are never built |
+//! | `busy_timeout` | missing-real | lock retries live in the pager; there is no timeout setting |
+//! | `cache_size` | implemented-real | connection page-cache size |
+//! | `cache_spill` | missing-real | pager cache setting |
+//! | `case_sensitive_like` | missing-real | LIKE has no per-connection flag (setter-only in SQLite) |
+//! | `cell_size_check` | missing-noop | debug-only b-tree check; no effect in release builds |
+//! | `checkpoint_fullfsync` | missing-noop | only meaningful where full fsync exists; no effect on Linux |
+//! | `collation_list` | implemented-real | BINARY, NOCASE, RTRIM; decimal and uint are missing (S4-EXT-8) |
+//! | `compile_options` | implemented-real | our own build options, not the oracle's |
+//! | `count_changes` | missing-real | result-format flag; no connection state |
+//! | `data_version` | missing-real | needs `Pager::data_version`; it must not change on the connection's own writes |
+//! | `database_list` | implemented-real | main plus attached databases |
+//! | `default_cache_size` | implemented-real | header field 48 and the live cache size |
+//! | `defer_foreign_keys` | implemented-real | it resets at the end of each statement transaction (documented gap) |
+//! | `empty_result_callbacks` | missing-real | C-API callback flag; no connection state |
+//! | `encoding` | implemented-real | read from the header; the setter applies only to an empty schema (reopening an empty file still shows UTF-8 in SQLite); UTF-16 databases are not writable yet (S2-STO-1) |
+//! | `foreign_key_check` | implemented-real | |
+//! | `foreign_key_list` | implemented-real | |
+//! | `foreign_keys` | implemented-real | |
+//! | `freelist_count` | implemented-real | read-only; a setter returns the current value, like SQLite |
+//! | `full_column_names` | missing-real | result-column naming flag |
+//! | `fullfsync` | missing-noop | no effect outside macOS |
+//! | `function_list` | implemented-real | derived from the function registry; flags only track the deterministic bit |
+//! | `hard_heap_limit` | missing-real | no allocator limit hook |
+//! | `ignore_check_constraints` | missing-real | CHECK evaluation has no bypass flag |
+//! | `incremental_vacuum` | missing-real | needs incremental vacuum (S2-STO-2) |
+//! | `index_info` | implemented-real | partial and expression indexes report no rows (gap) |
+//! | `index_list` | implemented-real | the partial flag is always 0 (gap) |
+//! | `index_xinfo` | implemented-real | same gap as `index_info` |
+//! | `integrity_check` | implemented-real | |
+//! | `journal_mode` | implemented-real | switching to or from WAL is refused (pager gap) |
+//! | `journal_size_limit` | missing-real | pager journal setting |
+//! | `legacy_alter_table` | missing-real | connection flag for ALTER TABLE rewriting |
+//! | `locking_mode` | missing-real | pager locking mode |
+//! | `max_page_count` | missing-real | needs a pager page limit |
+//! | `mmap_size` | implemented-noop | no memory-mapped I/O: both forms report 0 |
+//! | `module_list` | implemented-real | empty until virtual tables land (S4-EXT-1) |
+//! | `optimize` | implemented-noop | no ANALYZE statistics to refresh yet |
+//! | `page_count` | implemented-real | the setter returns the current count, like SQLite; an empty file reports 1 page where SQLite reports 0 (pager gap) |
+//! | `page_size` | implemented-real | a setter is a request applied by VACUUM |
+//! | `pragma_list` | implemented-real | the 66 oracle names |
+//! | `query_only` | missing-real | needs a pager write guard |
+//! | `quick_check` | implemented-real | |
+//! | `read_uncommitted` | missing-real | pager locking mode |
+//! | `recursive_triggers` | implemented-real | |
+//! | `reverse_unordered_selects` | missing-real | executor output-order flag |
+//! | `schema_version` | implemented-real | values are truncated to i32 (pager gap) |
+//! | `secure_delete` | missing-real | pager write behaviour |
+//! | `short_column_names` | missing-real | result-column naming flag |
+//! | `shrink_memory` | implemented-noop | frees caches; our cache is already bounded |
+//! | `soft_heap_limit` | missing-real | no allocator limit hook |
+//! | `synchronous` | implemented-real | names and numbers follow SQLite's `(level+1)&7` mapping |
+//! | `table_info` | implemented-real | view column types differ (gap) |
+//! | `table_list` | implemented-real | temp and virtual tables are missing (gap) |
+//! | `table_xinfo` | implemented-real | same gap as `table_info` |
+//! | `temp_store` | missing-real | owned by S1-STO-2; no pager setting |
+//! | `temp_store_directory` | missing-real | process-global temp directory setting |
+//! | `threads` | implemented-noop | single-threaded engine: always 0 |
+//! | `trusted_schema` | missing-real | connection flag for schema functions |
+//! | `user_version` | implemented-real | |
+//! | `wal_autocheckpoint` | missing-real | pager WAL setting |
+//! | `wal_checkpoint` | implemented-real | always-busy through SQL is a pager gap |
+//! | `writable_schema` | unsupported | direct schema editing is deliberately not exposed |
+//!
+//! Any pragma not listed above returns no rows, exactly like SQLite's
+//! unknown-pragma path.
 
 use crate::{
     error::{Error, Result},
@@ -14,7 +100,7 @@ use crate::{
     },
 };
 
-use super::executor::QueryResult;
+use super::{eval::functions::REGISTRY, executor::QueryResult};
 
 fn result(columns: &[&str], rows: Vec<Vec<Value>>) -> QueryResult {
     QueryResult {
@@ -97,18 +183,11 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             |pager| pager.header().freelist_pages,
             None,
         ),
-        "encoding" => Ok(encoding(pager, pragma)),
+        "default_cache_size" => default_cache_size(pager, pragma),
+        "auto_vacuum" => Ok(auto_vacuum(pager, pragma)),
+        "encoding" => encoding(pager, pragma),
         "journal_mode" => journal_mode(pager, pragma),
-        "synchronous" => match &pragma.value {
-            None => Ok(result(
-                &["synchronous"],
-                vec![vec![Value::Integer(i64::from(pager.synchronous()))]],
-            )),
-            Some(value) => {
-                pager.set_synchronous(u8::try_from(value.integer()?.clamp(0, 3)).unwrap_or(2));
-                Ok(empty())
-            }
-        },
+        "synchronous" => synchronous(pager, pragma),
         "foreign_keys" => Ok(foreign_keys(pager, pragma)),
         "defer_foreign_keys" => Ok(defer_foreign_keys(pager, pragma)),
         "foreign_key_list" => foreign_key_list(pager, pragma),
@@ -135,6 +214,13 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
         },
         "database_list" => Ok(database_list(pager)),
         "compile_options" => Ok(compile_options()),
+        "collation_list" => Ok(collation_list()),
+        "module_list" => Ok(module_list()),
+        "function_list" => Ok(function_list()),
+        "pragma_list" => Ok(pragma_list()),
+        "mmap_size" => Ok(mmap_size()),
+        "threads" => Ok(threads()),
+        "optimize" => Ok(optimize()),
         "integrity_check" => integrity_check(pager, pragma, "integrity_check"),
         "quick_check" => integrity_check(pager, pragma, "quick_check"),
         "wal_checkpoint" => wal_checkpoint(pager),
@@ -238,17 +324,17 @@ fn integer_pragma(
     write: Option<fn(&mut Pager, u32) -> Result<()>>,
 ) -> Result<QueryResult> {
     match (&pragma.value, write) {
-        (None, _) => Ok(result(
-            &[column],
-            vec![vec![Value::Integer(i64::from(read(pager) as i32))]],
-        )),
         (Some(value), Some(write)) => {
             // SQLite stores two's complement within i32 range, else 0.
             let raw = i32::try_from(value.integer()?).map_or(0, |value| value as u32);
             write(pager, raw)?;
             Ok(empty())
         }
-        (Some(_), None) => Ok(empty()),
+        // Reads, and read-only pragmas given an argument, report the value.
+        _ => Ok(result(
+            &[column],
+            vec![vec![Value::Integer(i64::from(read(pager) as i32))]],
+        )),
     }
 }
 
@@ -269,17 +355,162 @@ fn page_size(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
     )
 }
 
-fn encoding(pager: &Pager, pragma: &Pragma) -> QueryResult {
-    if pragma.value.is_some() {
-        // The encoding can only change on an empty database.
-        return empty();
+/// `PRAGMA encoding`: the header's text encoding. Like SQLite, the setter
+/// only applies while the database has no schema yet.
+fn encoding(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    if let Some(value) = &pragma.value {
+        let Some(encoding) = text_encoding(&value.text()) else {
+            return Ok(empty());
+        };
+        if pager.db_size_pages() <= 1 && schema::load(pager)?.is_empty() {
+            // The pager writes the header immediately, while SQLite stages
+            // the encoding until the database is first written: reopening an
+            // otherwise empty file therefore still reports UTF-8 there.
+            pager.set_text_encoding(encoding)?;
+        }
+        return Ok(empty());
     }
     let name = match pager.header().text_encoding {
         TextEncoding::Utf8 => "UTF-8",
         TextEncoding::Utf16Le => "UTF-16le",
         TextEncoding::Utf16Be => "UTF-16be",
     };
-    result(&["encoding"], vec![vec![Value::Text(name.to_owned())]])
+    Ok(result(
+        &["encoding"],
+        vec![vec![Value::Text(name.to_owned())]],
+    ))
+}
+
+/// Maps the names SQLite accepts for `PRAGMA encoding` to an encoding.
+fn text_encoding(name: &str) -> Option<TextEncoding> {
+    match name.to_ascii_lowercase().as_str() {
+        "utf8" | "utf-8" => Some(TextEncoding::Utf8),
+        "utf-16le" | "utf16le" => Some(TextEncoding::Utf16Le),
+        "utf-16be" | "utf16be" => Some(TextEncoding::Utf16Be),
+        // "UTF-16" means the platform's byte order.
+        "utf-16" | "utf16" => Some(if cfg!(target_endian = "little") {
+            TextEncoding::Utf16Le
+        } else {
+            TextEncoding::Utf16Be
+        }),
+        _ => None,
+    }
+}
+
+/// `PRAGMA default_cache_size`: the persistent cache size in header field 48.
+/// A zero cookie reports the compiled default, and a setter also resizes the
+/// live cache, exactly like SQLite.
+fn default_cache_size(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    match &pragma.value {
+        None => {
+            let cookie = pager.header().default_cache_size as i32;
+            let size = if cookie > 0 {
+                i64::from(cookie)
+            } else {
+                let positive = cookie.wrapping_neg();
+                if positive > 0 {
+                    i64::from(positive)
+                } else {
+                    -2000
+                }
+            };
+            Ok(result(&["cache_size"], vec![vec![Value::Integer(size)]]))
+        }
+        Some(value) => {
+            let size = absolute_i32(atoi(&value.text()));
+            pager.set_default_cache_size(size as u32)?;
+            pager.set_cache_size(i64::from(size));
+            Ok(empty())
+        }
+    }
+}
+
+/// `sqlite3AbsInt32`: the absolute value, with `i32::MIN` mapping to
+/// `i32::MAX`.
+fn absolute_i32(value: i32) -> i32 {
+    if value >= 0 {
+        value
+    } else if value == i32::MIN {
+        i32::MAX
+    } else {
+        -value
+    }
+}
+
+/// `sqlite3Atoi`: the leading integer of `text`, or 0 when there is none or
+/// it does not fit in an `i32`.
+fn atoi(text: &str) -> i32 {
+    let text = text.trim_start();
+    let bytes = text.as_bytes();
+    let signed = matches!(bytes.first(), Some(&b'+' | &b'-'));
+    let mut index = usize::from(signed);
+    let sign = if bytes.first() == Some(&b'-') { -1 } else { 1 };
+    let start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == start {
+        return 0;
+    }
+    match text[start..index].parse::<i64>() {
+        Ok(value) => i32::try_from(sign * value).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// `PRAGMA auto_vacuum`: read from header fields 52 and 64. The setter is
+/// blocked on `Pager::set_auto_vacuum`, so it reports nothing rather than
+/// pretending the mode changed.
+fn auto_vacuum(pager: &Pager, pragma: &Pragma) -> QueryResult {
+    if pragma.value.is_some() {
+        return empty();
+    }
+    let header = pager.header();
+    let mode = if header.incremental_vacuum != 0 {
+        2
+    } else {
+        i64::from(header.largest_root_btree != 0)
+    };
+    result(&["auto_vacuum"], vec![vec![Value::Integer(mode)]])
+}
+
+/// `PRAGMA synchronous`: SQLite maps the argument to a safety level with
+/// `(level+1)&7` (0 becomes 1) and reports `safety_level-1`.
+fn synchronous(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    let Some(value) = &pragma.value else {
+        return Ok(result(
+            &["synchronous"],
+            vec![vec![Value::Integer(i64::from(pager.synchronous()))]],
+        ));
+    };
+    if pager.explicit_transaction() {
+        return Err(Error::Message(
+            "Safety level may not be changed inside a transaction".to_owned(),
+        ));
+    }
+    let text = value.text();
+    let level = if text.starts_with(|c: char| c.is_ascii_digit()) {
+        i64::from(atoi(&text))
+    } else {
+        i64::from(safety_level(&text))
+    };
+    let mut safety = (level.wrapping_add(1)) & 0x07;
+    if safety == 0 {
+        safety = 1;
+    }
+    pager.set_synchronous(u8::try_from(safety - 1).unwrap_or(2));
+    Ok(empty())
+}
+
+/// `getSafetyLevel` for the `synchronous` names. `on`, `yes`, `true` and
+/// unrecognized text are 1.
+fn safety_level(text: &str) -> u8 {
+    match text.to_ascii_lowercase().as_str() {
+        "off" | "no" | "false" => 0,
+        "full" => 2,
+        "extra" => 3,
+        _ => 1,
+    }
 }
 
 fn journal_mode(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
@@ -327,13 +558,13 @@ fn recursive_triggers(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
     }
 }
 
-/// SQLite's boolean pragma parsing (`getSafetyLevel`).
+/// SQLite's boolean pragma parsing (`sqlite3GetBoolean`).
 fn boolean_value(value: &PragmaValue) -> bool {
-    let text = value.text().to_ascii_lowercase();
+    let text = value.text();
     if text.starts_with(|c: char| c.is_ascii_digit()) {
-        return text.parse::<i64>().is_ok_and(|number| number != 0);
+        return atoi(&text) != 0;
     }
-    matches!(text.as_str(), "on" | "yes" | "true")
+    matches!(text.to_ascii_lowercase().as_str(), "on" | "yes" | "true")
 }
 
 fn foreign_keys(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
@@ -450,6 +681,184 @@ fn compile_options() -> QueryResult {
             .map(|option| vec![Value::Text((*option).to_owned())])
             .collect(),
     )
+}
+
+/// `PRAGMA collation_list`: the collations this engine implements.
+fn collation_list() -> QueryResult {
+    let collations = [Collation::Binary, Collation::NoCase, Collation::RTrim];
+    result(
+        &["seq", "name"],
+        collations
+            .iter()
+            .enumerate()
+            .map(|(seq, collation)| {
+                vec![
+                    Value::Integer(seq as i64),
+                    Value::Text(collation_name(*collation).to_owned()),
+                ]
+            })
+            .collect(),
+    )
+}
+
+/// `PRAGMA module_list`: virtual table modules registered on this connection.
+fn module_list() -> QueryResult {
+    // No module exists until the virtual table framework lands (S4-EXT-1).
+    result(&["name"], Vec::new())
+}
+
+/// `PRAGMA function_list`: every function in the engine's registry.
+fn function_list() -> QueryResult {
+    let mut rows = Vec::new();
+    for def in REGISTRY {
+        // Only the deterministic bit (2048) is tracked; the oracle also sets
+        // innocuous and function-class bits we do not model.
+        let flags = if def.deterministic { 2048 } else { 0 };
+        if def.aggregate {
+            // `w` is a window-capable aggregate.
+            let (min, max) = if def.handler.is_some() {
+                (1, 1)
+            } else {
+                (def.min_args, def.max_args)
+            };
+            for narg in function_arities(min, max) {
+                rows.push(function_row(def.name, "w", narg, flags));
+            }
+            // `min`/`max` are also variadic scalars from two arguments up.
+            if def.handler.is_some() {
+                for narg in function_arities(2, -1) {
+                    rows.push(function_row(def.name, "s", narg, flags));
+                }
+            }
+        } else {
+            // `s` is a scalar handler, `w` a window-only function.
+            let kind = if def.handler.is_some() { "s" } else { "w" };
+            for narg in function_arities(def.min_args, def.max_args) {
+                rows.push(function_row(def.name, kind, narg, flags));
+            }
+        }
+    }
+    result(&["name", "builtin", "type", "enc", "narg", "flags"], rows)
+}
+
+/// The `narg` values SQLite lists for a function: every arity when the maximum
+/// is known, or a single `-1` (variadic) entry.
+fn function_arities(min_args: i32, max_args: i32) -> Vec<i64> {
+    if max_args < 0 {
+        vec![-1]
+    } else {
+        (min_args..=max_args).map(i64::from).collect()
+    }
+}
+
+fn function_row(name: &str, kind: &str, narg: i64, flags: i64) -> Vec<Value> {
+    vec![
+        Value::Text(name.to_owned()),
+        Value::Integer(1),
+        Value::Text(kind.to_owned()),
+        Value::Text("utf8".to_owned()),
+        Value::Integer(narg),
+        Value::Integer(flags),
+    ]
+}
+
+/// The pragma names the reference SQLite 3.55.0 reports, in its order.
+const PRAGMA_NAMES: &[&str] = &[
+    "analysis_limit",
+    "application_id",
+    "auto_vacuum",
+    "automatic_index",
+    "busy_timeout",
+    "cache_size",
+    "cache_spill",
+    "case_sensitive_like",
+    "cell_size_check",
+    "checkpoint_fullfsync",
+    "collation_list",
+    "compile_options",
+    "count_changes",
+    "data_version",
+    "database_list",
+    "default_cache_size",
+    "defer_foreign_keys",
+    "empty_result_callbacks",
+    "encoding",
+    "foreign_key_check",
+    "foreign_key_list",
+    "foreign_keys",
+    "freelist_count",
+    "full_column_names",
+    "fullfsync",
+    "function_list",
+    "hard_heap_limit",
+    "ignore_check_constraints",
+    "incremental_vacuum",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "integrity_check",
+    "journal_mode",
+    "journal_size_limit",
+    "legacy_alter_table",
+    "locking_mode",
+    "max_page_count",
+    "mmap_size",
+    "module_list",
+    "optimize",
+    "page_count",
+    "page_size",
+    "pragma_list",
+    "query_only",
+    "quick_check",
+    "read_uncommitted",
+    "recursive_triggers",
+    "reverse_unordered_selects",
+    "schema_version",
+    "secure_delete",
+    "short_column_names",
+    "shrink_memory",
+    "soft_heap_limit",
+    "synchronous",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+    "temp_store",
+    "temp_store_directory",
+    "threads",
+    "trusted_schema",
+    "user_version",
+    "wal_autocheckpoint",
+    "wal_checkpoint",
+    "writable_schema",
+];
+
+/// `PRAGMA pragma_list`: every pragma the reference SQLite knows.
+fn pragma_list() -> QueryResult {
+    result(
+        &["name"],
+        PRAGMA_NAMES
+            .iter()
+            .map(|name| vec![Value::Text((*name).to_owned())])
+            .collect(),
+    )
+}
+
+/// `PRAGMA mmap_size`: this engine has no memory-mapped I/O, so both forms
+/// report that zero bytes are mapped.
+fn mmap_size() -> QueryResult {
+    result(&["mmap_size"], vec![vec![Value::Integer(0)]])
+}
+
+/// `PRAGMA threads`: execution is single-threaded, so no worker threads can
+/// be configured.
+fn threads() -> QueryResult {
+    result(&["threads"], vec![vec![Value::Integer(0)]])
+}
+
+/// `PRAGMA optimize`: ANALYZE is not implemented yet, so there are no
+/// statistics to refresh.
+fn optimize() -> QueryResult {
+    result(&["optimize"], Vec::new())
 }
 
 /// Renders a default expression the way `table_info` shows it.

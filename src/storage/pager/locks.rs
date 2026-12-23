@@ -1,0 +1,299 @@
+//! Opening, locking and closing the database file.
+
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    fs::File,
+    path::Path,
+    time::Instant,
+};
+
+use crate::{
+    error::{Error, Result},
+    storage::{
+        vfs::{FileLock, LockConfig, LockingMode, OpenFlags, StdVfs, Vfs},
+        wal::{self, Wal},
+    },
+};
+
+use super::{
+    Pager,
+    header::{Header, clamp_database_size, initialize_database, read_header},
+    journal::{JOURNAL_SECTOR_SIZE, journal_path, recover_hot_journal},
+};
+
+impl Drop for Pager {
+    fn drop(&mut self) {
+        if self.writable && !self.started_writing {
+            // Discard uncommitted work. If a commit was interrupted, keep
+            // the journal so the next open rolls the database back.
+            let _ = self.delete_journal();
+        }
+        let _ = StdVfs.unlock(&self.file);
+    }
+}
+
+impl Pager {
+    /// Opens a database read-only.
+    ///
+    /// Takes a shared file lock (or an exclusive one under
+    /// [`LockingMode::Exclusive`]). A hot journal is refused: only a
+    /// read-write connection can roll it back.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_config(path, LockConfig::default())
+    }
+
+    /// Opens a database read-only with an explicit lock configuration.
+    ///
+    /// The busy timeout applies while the file lock is acquired. Note that
+    /// the pager keeps its file lock for its whole lifetime, which matches
+    /// SQLite's exclusive locking mode; per-transaction lock downgrade is not
+    /// wired into the pager yet.
+    pub fn open_with_config(path: impl AsRef<Path>, config: LockConfig) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let vfs = StdVfs;
+        let mut file = vfs.open(&path, OpenFlags::READ_ONLY)?;
+        let level = match config.locking_mode() {
+            LockingMode::Normal => FileLock::Shared,
+            LockingMode::Exclusive => FileLock::Exclusive,
+        };
+        acquire_file_lock(vfs, &file, level, config)?;
+        let journal = journal_path(&path);
+        if let Ok(metadata) = std::fs::metadata(&journal)
+            && metadata.len() > u64::from(JOURNAL_SECTOR_SIZE)
+        {
+            return Err(Error::Unsupported(
+                "database has a hot journal; open it read-write to recover",
+            ));
+        }
+
+        let wal = Wal::read(&path, None)?;
+        let mut header = match wal.as_ref().and_then(|wal| wal.page(1)) {
+            // The WAL's page 1 is authoritative: the main file may be
+            // frozen at the last checkpoint.
+            Some(page) => Header::parse(page)?,
+            None => read_header(&mut file)?,
+        };
+        if let Some(wal) = &wal {
+            if wal.page_size() != header.page_size {
+                return Err(Error::InvalidDatabase(
+                    "WAL page size does not match the database",
+                ));
+            }
+            // The WAL is authoritative for the database size.
+            header.database_size_pages = wal.db_size();
+        }
+
+        if wal.is_none() {
+            clamp_database_size(&mut header, &file)?;
+        }
+
+        let db_size_pages = header.database_size_pages;
+        let cache_stamp = Some((header.change_counter, header.schema_cookie));
+        Ok(Self {
+            file,
+            path: Some(path),
+            header,
+            cache: HashMap::new(),
+            cache_ring: VecDeque::new(),
+            cache_ref: HashMap::new(),
+            cache_stamp,
+            dirty: BTreeSet::new(),
+            journal: None,
+            original_pages: db_size_pages,
+            db_size_pages,
+            writable: false,
+            wal,
+            started_writing: false,
+            poisoned: false,
+            in_transaction: false,
+            savepoints: Vec::new(),
+            recursive_triggers: false,
+            foreign_keys: false,
+            defer_foreign_keys: false,
+            pending_foreign_keys: Vec::new(),
+            explicit_transaction: false,
+            foreign_key_depth: 0,
+            trigger_stack: Vec::new(),
+            view_stack: Vec::new(),
+            synchronous: 2,
+            cache_size: None,
+            journal_mode: None,
+            pending_page_size: None,
+            schema_cache: None,
+            table_def_cache: HashMap::new(),
+            attached: Vec::new(),
+        })
+    }
+
+    /// Opens a database for reading and writing, creating it if it is
+    /// missing or empty.
+    pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_or_create_with(path, 4096, 0)
+    }
+
+    /// Opens a database for reading and writing, creating it with the given
+    /// page size and reserved space if it is missing or empty.
+    pub fn open_or_create_with(
+        path: impl AsRef<Path>,
+        page_size: u32,
+        reserved_space: u8,
+    ) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        // A WAL can hold the whole database, including page 1.
+        let wal_has_data =
+            std::fs::metadata(wal::wal_path(&path)).is_ok_and(|metadata| metadata.len() > 0);
+
+        let vfs = StdVfs;
+        match vfs.open(&path, OpenFlags::CREATE_NEW) {
+            Ok(mut file) => {
+                // We created the file: initialize it under the lock so a
+                // second connection cannot race us.
+                vfs.lock(&file, FileLock::Exclusive)?;
+                if !wal_has_data {
+                    initialize_database(&mut file, page_size, reserved_space)?;
+                }
+                vfs.unlock(&file)?;
+                drop(file);
+                Self::open_rw(path)
+            }
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // An existing empty file (created by another tool) is
+                // initialized too, under the lock.
+                if !wal_has_data && std::fs::metadata(&path)?.len() == 0 {
+                    let mut file = vfs.open(&path, OpenFlags::READ_WRITE)?;
+                    vfs.lock(&file, FileLock::Exclusive)?;
+                    if file.metadata()?.len() == 0 {
+                        initialize_database(&mut file, page_size, reserved_space)?;
+                    }
+                    vfs.unlock(&file)?;
+                }
+                Self::open_rw(path)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Opens a database file for reading and writing.
+    ///
+    /// Takes an exclusive file lock and rolls back a hot journal left by a
+    /// previous crash before reading the header. When a write-ahead log
+    /// exists, writes are appended to it and the main database is left
+    /// alone (a checkpoint is the only operation that copies it back).
+    pub fn open_rw(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_rw_with_config(path, LockConfig::default())
+    }
+
+    /// Opens a database file for reading and writing with an explicit lock
+    /// configuration.
+    ///
+    /// The busy timeout applies while the exclusive file lock is acquired.
+    pub fn open_rw_with_config(path: impl AsRef<Path>, config: LockConfig) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let has_wal = std::fs::metadata(wal::wal_path(&path)).is_ok();
+        // Updating the WAL-index in a -shm file correctly is out of scope;
+        // refuse rather than corrupt SQLite's shared state.
+        if has_wal && std::fs::metadata(wal::shm_path(&path)).is_ok() {
+            return Err(Error::Unsupported(
+                "writing to a WAL database with a shared-memory index",
+            ));
+        }
+
+        let vfs = StdVfs;
+        let mut file = vfs.open(&path, OpenFlags::READ_WRITE)?;
+        acquire_file_lock(vfs, &file, FileLock::Exclusive, config)?;
+        if !has_wal {
+            recover_hot_journal(&mut file, &path)?;
+        }
+
+        let mut wal = if has_wal {
+            Wal::open_for_write(&path, None)?
+        } else {
+            None
+        };
+        let mut header = match wal.as_ref().and_then(|log| log.page(1)) {
+            // The WAL's page 1 is authoritative: the main file may be
+            // frozen at the last checkpoint.
+            Some(page) => Header::parse(page)?,
+            None => read_header(&mut file)?,
+        };
+        if let Some(log) = &wal {
+            if log.page_size() != header.page_size {
+                return Err(Error::InvalidDatabase(
+                    "WAL page size does not match the database",
+                ));
+            }
+            if log.mx_frame() > 0 {
+                // The WAL is authoritative for the database size.
+                header.database_size_pages = log.db_size();
+            }
+        } else if has_wal {
+            // The log header is unusable; start a fresh log on commit.
+            wal = Some(Wal::empty(header.page_size));
+        }
+        if wal.is_none() {
+            clamp_database_size(&mut header, &file)?;
+        }
+
+        let db_size_pages = header.database_size_pages;
+        let cache_stamp = Some((header.change_counter, header.schema_cookie));
+        Ok(Self {
+            file,
+            path: Some(path),
+            header,
+            cache: HashMap::new(),
+            cache_ring: VecDeque::new(),
+            cache_ref: HashMap::new(),
+            cache_stamp,
+            dirty: BTreeSet::new(),
+            journal: None,
+            original_pages: db_size_pages,
+            db_size_pages,
+            writable: true,
+            wal,
+            started_writing: false,
+            poisoned: false,
+            in_transaction: false,
+            savepoints: Vec::new(),
+            recursive_triggers: false,
+            foreign_keys: false,
+            defer_foreign_keys: false,
+            pending_foreign_keys: Vec::new(),
+            explicit_transaction: false,
+            foreign_key_depth: 0,
+            trigger_stack: Vec::new(),
+            view_stack: Vec::new(),
+            synchronous: 2,
+            cache_size: None,
+            journal_mode: None,
+            pending_page_size: None,
+            schema_cache: None,
+            table_def_cache: HashMap::new(),
+            attached: Vec::new(),
+        })
+    }
+}
+
+/// Takes a whole-file lock, retrying until the busy timeout expires.
+///
+/// With no busy timeout the historical pager behaviour is kept: the call
+/// blocks until the lock is available. `Some(0)` fails immediately, and
+/// `Some(timeout)` retries until the deadline.
+fn acquire_file_lock(vfs: StdVfs, file: &File, level: FileLock, config: LockConfig) -> Result<()> {
+    let deadline = config
+        .busy_timeout()
+        .and_then(|timeout| Instant::now().checked_add(timeout));
+    loop {
+        if vfs.try_lock(file, level)? {
+            return Ok(());
+        }
+        let Some(deadline) = deadline else {
+            vfs.lock(file, level)?;
+            return Ok(());
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Error::Message("database is locked".to_owned()));
+        }
+        std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(5)));
+    }
+}

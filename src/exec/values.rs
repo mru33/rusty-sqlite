@@ -77,12 +77,17 @@ fn expand_row_values(expr: &mut Expr) {
 
 fn expand_children(expr: &mut Expr) {
     match expr {
-        Expr::Literal(_) | Expr::Parameter(_) | Expr::TriggerValue { .. } | Expr::Column { .. } => {
-        }
+        Expr::Literal(_)
+        | Expr::Parameter(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => {}
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. } => expand_row_values(expr),
+        | Expr::Cast { expr, .. }
+        | Expr::InSubquery { expr, .. } => expand_row_values(expr),
         Expr::Binary { left, right, .. } => {
             expand_row_values(left);
             expand_row_values(right);
@@ -116,8 +121,6 @@ fn expand_children(expr: &mut Expr) {
                 expand_row_values(escape);
             }
         }
-        Expr::Subquery(_) | Expr::Exists { .. } => {}
-        Expr::InSubquery { expr, .. } => expand_row_values(expr),
         Expr::Row(items) => {
             for item in items {
                 expand_row_values(item);

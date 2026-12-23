@@ -138,7 +138,12 @@ impl HashAggregate {
                     Some(expr) => Some(eval::eval(expr, context)?.to_cli_string()),
                     None => None,
                 };
-                Accumulator::new(&spec.name, separator)
+                let accumulator = Accumulator::new(&spec.name, separator)?;
+                if spec.name.eq_ignore_ascii_case("min") || spec.name.eq_ignore_ascii_case("max") {
+                    Ok(accumulator.with_collation(eval::sort_collation(&spec.arg, context)))
+                } else {
+                    Ok(accumulator)
+                }
             })
             .collect()
     }
@@ -165,6 +170,8 @@ impl HashAggregate {
         if groups.is_empty() {
             return Ok(Batch::from_columns(vec![Vec::new(); width]));
         }
+        // The scalar path sorts groups by key; the vector path must match.
+        groups.sort_by(|left, right| compare_keys(&left.key, &right.key));
         let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(groups.len()); width];
         for group in groups {
             for (slot, value) in columns.iter_mut().zip(group.key) {
@@ -177,6 +184,17 @@ impl HashAggregate {
         }
         Ok(Batch::from_columns(columns))
     }
+}
+
+/// Lexicographic comparison of two GROUP BY keys, like SQLite's sorter.
+fn compare_keys(left: &[Value], right: &[Value]) -> std::cmp::Ordering {
+    left.iter()
+        .zip(right)
+        .find_map(|(left, right)| match left.sort_cmp(right) {
+            std::cmp::Ordering::Equal => None,
+            ordering => Some(ordering),
+        })
+        .unwrap_or(std::cmp::Ordering::Equal)
 }
 
 impl AggregateSpec {

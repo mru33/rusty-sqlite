@@ -1,0 +1,44 @@
+# ATTACH: read-only queries against an attached database file.
+#
+# attach_aux.db is a small SQLite database stored next to this script. The
+# engine opens attached databases read-only, so this script only reads from it.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE main_t(id INTEGER, label TEXT)
+
+statement ok
+INSERT INTO main_t VALUES (1,'one'),(2,'two')
+
+statement ok
+ATTACH 'tests/slt/attach_aux.db' AS aux
+
+# Query the attached database on its own.
+query IT nosort
+SELECT id, extra FROM aux.aux_t ORDER BY id
+----
+2 two-extra
+3 three-extra
+
+# Join across the two databases.
+query ITT nosort
+SELECT m.id, m.label, a.extra FROM main_t m JOIN aux.aux_t a ON m.id = a.id
+----
+2 two two-extra
+
+# Aggregates over the attached database.
+query II
+SELECT count(*), sum(id) FROM aux.aux_t
+----
+2 5
+
+statement ok
+DETACH aux
+
+# main is still usable after DETACH.
+query IT nosort
+SELECT id, label FROM main_t ORDER BY id
+----
+1 one
+2 two

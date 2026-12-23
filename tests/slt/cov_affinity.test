@@ -1,0 +1,92 @@
+# Type affinity, typeof() and CAST.
+
+hash-threshold 100
+
+# Literals carry their own storage class.
+query TTTTT
+SELECT typeof(1), typeof(1.0), typeof('1'), typeof(x'01'), typeof(NULL)
+----
+integer real text blob null
+
+statement ok
+CREATE TABLE aff(a INTEGER, b TEXT, c REAL, d NUMERIC, e BLOB, f)
+
+statement ok
+INSERT INTO aff VALUES ('123', 45, '6.5', '7.0', 'blob', 9.5)
+
+# INTEGER affinity turns '123' into an integer, TEXT turns 45 into text,
+# REAL stores a real, NUMERIC turns '7.0' into the integer 7, BLOB keeps the
+# text as stored and no affinity leaves the real alone.
+query TTTTTT
+SELECT typeof(a), typeof(b), typeof(c), typeof(d), typeof(e), typeof(f) FROM aff
+----
+integer text real integer text real
+
+query TTTTTT
+SELECT a, b, c, d, e, f FROM aff
+----
+123 45 6.500 7 blob 9.500
+
+# NUMERIC affinity keeps a non-integral real as a real.
+statement ok
+INSERT INTO aff(a, d) VALUES ('3.5', '8.25')
+
+query TTTT
+SELECT a, typeof(a), d, typeof(d) FROM aff WHERE typeof(a) = 'real'
+----
+3.500 real 8.250 real
+
+# Affinity applies during comparison, so an integer column matches a string.
+query I
+SELECT count(*) FROM aff WHERE a = '123'
+----
+1
+
+# Casts between storage classes.
+query IIII
+SELECT CAST('12abc' AS INTEGER), CAST('abc' AS INTEGER), CAST(3.9 AS INTEGER), CAST(-3.9 AS INTEGER)
+----
+12 0 3 -3
+
+query III
+SELECT CAST('  42  ' AS INTEGER), CAST(1.9 AS INTEGER), CAST(-1.9 AS INTEGER)
+----
+42 1 -1
+
+query TTTT
+SELECT CAST(12 AS TEXT), CAST(1.5 AS TEXT), typeof(CAST(1 AS TEXT)), typeof(CAST('1' AS INTEGER))
+----
+12 1.5 text integer
+
+query RRR
+SELECT CAST('1.5' AS REAL), CAST(2 AS REAL), CAST('x' AS REAL)
+----
+1.500 2.000 0.000
+
+query TTTT
+SELECT CAST('7.0' AS NUMERIC), typeof(CAST('7.0' AS NUMERIC)), CAST('7.5' AS NUMERIC), typeof(CAST('7.5' AS NUMERIC))
+----
+7 integer 7.500 real
+
+query TT
+SELECT CAST(123 AS BLOB), typeof(CAST(123 AS BLOB))
+----
+123 blob
+
+# A numeric cast reads the leading number and ignores the rest.
+query T
+SELECT typeof(CAST('0x10' AS NUMERIC))
+----
+integer
+
+# NULL casts stay NULL.
+query T
+SELECT typeof(CAST(NULL AS INTEGER))
+----
+null
+
+# Comparison rules: integer < real < text < blob, NULL is unknown.
+query TTT
+SELECT 1 < 2.5, 'z' > 100, x'00' > 'z'
+----
+1 1 1

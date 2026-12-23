@@ -256,7 +256,7 @@ impl<'a> Parser<'a> {
         if self.eat_word(word) {
             Ok(())
         } else {
-            self.syntax(format!("expected {word}, found {:?}", self.peek()))
+            self.syntax_near(&self.peek().clone())
         }
     }
 
@@ -268,7 +268,7 @@ impl<'a> Parser<'a> {
         if self.eat_keyword(keyword) {
             Ok(())
         } else {
-            self.syntax(format!("expected {keyword:?}, found {:?}", self.peek()))
+            self.syntax_near(&self.peek().clone())
         }
     }
 
@@ -276,15 +276,29 @@ impl<'a> Parser<'a> {
         if self.eat_punct(punct) {
             Ok(())
         } else {
-            self.syntax(format!("expected {punct:?}, found {:?}", self.peek()))
+            self.syntax_near(&self.peek().clone())
         }
     }
 
     fn ident(&mut self) -> Result<String> {
         match self.advance() {
-            TokenKind::Ident(name) => Ok(name),
+            TokenKind::Ident(name) => {
+                if is_reserved_isnull(&name) {
+                    self.syntax(format!("near \"{name}\": syntax error"))
+                } else {
+                    Ok(name)
+                }
+            }
             other => self.syntax(format!("expected an identifier, found {other:?}")),
         }
+    }
+
+    /// Parses a schema name in `ATTACH`/`DETACH`, where `temp` is a keyword.
+    fn schema_name(&mut self) -> Result<String> {
+        if self.eat_keyword(Keyword::Temp) {
+            return Ok("temp".to_owned());
+        }
+        self.ident()
     }
 
     /// Parses a possibly dotted name, returning `(schema, name)`.
@@ -306,6 +320,15 @@ impl<'a> Parser<'a> {
             message: message.into(),
             offset: self.start(),
         })
+    }
+
+    /// SQLite's token-level error vocabulary: `near "X": syntax error`, or
+    /// `incomplete input` at the end of the statement.
+    fn syntax_near<T>(&self, kind: &TokenKind) -> Result<T> {
+        match kind {
+            TokenKind::Eof => self.syntax("incomplete input"),
+            other => self.syntax(format!("near \"{}\": syntax error", near_token_text(other))),
+        }
     }
 
     fn parse_one_statement(&mut self) -> Result<Statement> {
@@ -384,17 +407,17 @@ impl<'a> Parser<'a> {
                 self.eat_word("database");
                 let expr = self.parse_expr()?;
                 self.expect_keyword(Keyword::As)?;
-                let name = self.ident()?;
+                let name = self.schema_name()?;
                 Statement::Attach(Attach { expr, name })
             } else if self.peek_is_word("detach") {
                 self.advance();
                 self.eat_word("database");
-                let name = self.ident()?;
+                let name = self.schema_name()?;
                 Statement::Detach(Detach { name })
             } else if self.eat_keyword(Keyword::Vacuum) {
                 Statement::Vacuum(self.parse_vacuum()?)
             } else {
-                return self.syntax(format!("expected a statement, found {:?}", self.peek()));
+                return self.syntax_near(&self.peek().clone());
             };
         Ok(statement)
     }
@@ -404,7 +427,7 @@ impl<'a> Parser<'a> {
         let statement = self.parse_one_statement()?;
         self.eat_punct(Punct::Semicolon);
         if !matches!(self.peek(), TokenKind::Eof) {
-            return self.syntax("unexpected trailing input");
+            return self.syntax_near(&self.peek().clone());
         }
         Ok(statement)
     }
@@ -930,7 +953,10 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_punct(Punct::RParen)?;
-        if self.peek_is_keyword(Keyword::Where) {
+        if self.eat_keyword(Keyword::Where) {
+            // Parse the filter so malformed input reports SQLite's token-level
+            // error before the unsupported-feature message.
+            let _filter = self.parse_expr()?;
             return self.syntax("partial indexes are not supported");
         }
         let sql = self.input.trim().trim_end_matches(';').trim().to_owned();
@@ -998,6 +1024,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_create_trigger(&mut self) -> Result<CreateTrigger> {
         self.expect_keyword(Keyword::Create)?;
         if self.eat_keyword(Keyword::Temp) || self.eat_keyword(Keyword::Temporary) {
@@ -1072,6 +1099,17 @@ impl<'a> Parser<'a> {
                 break;
             }
             let statement = self.parse_one_statement()?;
+            let uses_returning = match &statement {
+                Statement::Insert(insert) => !insert.returning.is_empty(),
+                Statement::Update(update) => !update.returning.is_empty(),
+                Statement::Delete(delete) => !delete.returning.is_empty(),
+                _ => false,
+            };
+            if uses_returning {
+                return Err(Error::Message(
+                    "cannot use RETURNING in a trigger".to_owned(),
+                ));
+            }
             match &statement {
                 Statement::Insert(_)
                 | Statement::Update(_)
@@ -1177,17 +1215,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pragma_value(&mut self) -> Result<PragmaValue> {
-        let negative = self.eat_punct(Punct::Minus);
-        if !negative {
-            self.eat_punct(Punct::Plus);
+        // SQLite's grammar allows a sign only in front of a number, not in
+        // front of a bare name (`PRAGMA synchronous=+FULL` is an error).
+        if matches!(self.peek(), TokenKind::Punct(Punct::Minus | Punct::Plus)) {
+            let negative = self.eat_punct(Punct::Minus);
+            if !negative {
+                self.eat_punct(Punct::Plus);
+            }
+            return match self.advance() {
+                TokenKind::Integer(value) => Ok(PragmaValue::Integer(if negative {
+                    value.wrapping_neg()
+                } else {
+                    value
+                })),
+                TokenKind::Real(value) => {
+                    Ok(PragmaValue::Real(if negative { -value } else { value }))
+                }
+                other => self.syntax(format!("unexpected pragma value: {other:?}")),
+            };
         }
         match self.advance() {
-            TokenKind::Integer(value) => Ok(PragmaValue::Integer(if negative {
-                value.wrapping_neg()
-            } else {
-                value
-            })),
-            TokenKind::Real(value) => Ok(PragmaValue::Real(if negative { -value } else { value })),
+            TokenKind::Integer(value) => Ok(PragmaValue::Integer(value)),
+            TokenKind::Real(value) => Ok(PragmaValue::Real(value)),
             TokenKind::String(text) => Ok(PragmaValue::Text(text)),
             TokenKind::Blob(bytes) => Ok(PragmaValue::Blob(bytes)),
             TokenKind::Ident(name) => Ok(PragmaValue::Name(name)),
@@ -1317,6 +1366,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_comparison(&mut self) -> Result<Expr> {
         let mut left = self.parse_relational()?;
         loop {
@@ -1325,12 +1375,27 @@ impl<'a> Parser<'a> {
             } else if self.eat_punct(Punct::NotEq) {
                 left = self.binary_right(left, BinaryOp::NotEq)?;
             } else if self.eat_keyword(Keyword::Is) {
-                let op = if self.eat_keyword(Keyword::Not) {
-                    BinaryOp::IsNot
+                if self.eat_keyword(Keyword::Distinct) {
+                    // `a IS DISTINCT FROM b` is `NOT (a IS b)`.
+                    self.expect_keyword(Keyword::From)?;
+                    let right = self.parse_relational()?;
+                    let is = binary(left, BinaryOp::Is, right);
+                    left = Expr::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(is),
+                    };
+                } else if self.eat_keyword(Keyword::Not) {
+                    if self.eat_keyword(Keyword::Distinct) {
+                        // `a IS NOT DISTINCT FROM b` is `a IS b`.
+                        self.expect_keyword(Keyword::From)?;
+                        let right = self.parse_relational()?;
+                        left = binary(left, BinaryOp::Is, right);
+                    } else {
+                        left = self.binary_right(left, BinaryOp::IsNot)?;
+                    }
                 } else {
-                    BinaryOp::Is
-                };
-                left = self.binary_right(left, op)?;
+                    left = self.binary_right(left, BinaryOp::Is)?;
+                }
             } else if self.eat_keyword(Keyword::Like) {
                 let pattern = self.parse_relational()?;
                 left = self.finish_like(left, pattern)?;
@@ -1389,11 +1454,98 @@ impl<'a> Parser<'a> {
                     op: UnaryOp::Not,
                     expr: Box::new(glob),
                 };
+            } else if self.peek_is_word("isnull") {
+                self.advance();
+                left = binary(left, BinaryOp::Is, Expr::Literal(Literal::Null));
+                left = self.parse_high_precedence(left)?;
+            } else if self.peek_is_word("notnull") {
+                self.advance();
+                left = binary(left, BinaryOp::IsNot, Expr::Literal(Literal::Null));
+                left = self.parse_high_precedence(left)?;
+            } else if self.peek_is_keyword(Keyword::Not)
+                && self.peek_at_is_keyword(1, Keyword::Null)
+            {
+                self.advance();
+                self.advance();
+                left = binary(left, BinaryOp::IsNot, Expr::Literal(Literal::Null));
+                left = self.parse_high_precedence(left)?;
             } else {
                 break;
             }
         }
         Ok(left)
+    }
+
+    /// Continues parsing operators that bind tighter than the comparison tier
+    /// after a postfix such as `ISNULL`.
+    ///
+    /// SQLite's precedence rules make `1 ISNULL + 1` parse as
+    /// `(1 ISNULL) + 1`: once the postfix is reduced, a following
+    /// higher-precedence operator applies to its result.
+    fn parse_high_precedence(&mut self, mut left: Expr) -> Result<Expr> {
+        loop {
+            match self.peek().clone() {
+                TokenKind::Punct(Punct::Concat) => {
+                    self.advance();
+                    let right = self.parse_collate()?;
+                    left = binary(left, BinaryOp::Concat, right);
+                }
+                TokenKind::Punct(Punct::Star) => {
+                    self.advance();
+                    let right = self.parse_concat()?;
+                    left = binary(left, BinaryOp::Mul, right);
+                }
+                TokenKind::Punct(Punct::Slash) => {
+                    self.advance();
+                    let right = self.parse_concat()?;
+                    left = binary(left, BinaryOp::Div, right);
+                }
+                TokenKind::Punct(Punct::Percent) => {
+                    self.advance();
+                    let right = self.parse_concat()?;
+                    left = binary(left, BinaryOp::Rem, right);
+                }
+                TokenKind::Punct(Punct::Plus) => {
+                    self.advance();
+                    let right = self.parse_multiplicative()?;
+                    left = binary(left, BinaryOp::Add, right);
+                }
+                TokenKind::Punct(Punct::Minus) => {
+                    self.advance();
+                    let right = self.parse_multiplicative()?;
+                    left = binary(left, BinaryOp::Sub, right);
+                }
+                TokenKind::Punct(Punct::Lt) => {
+                    self.advance();
+                    let right = self.parse_additive()?;
+                    left = binary(left, BinaryOp::Lt, right);
+                }
+                TokenKind::Punct(Punct::LtEq) => {
+                    self.advance();
+                    let right = self.parse_additive()?;
+                    left = binary(left, BinaryOp::LtEq, right);
+                }
+                TokenKind::Punct(Punct::Gt) => {
+                    self.advance();
+                    let right = self.parse_additive()?;
+                    left = binary(left, BinaryOp::Gt, right);
+                }
+                TokenKind::Punct(Punct::GtEq) => {
+                    self.advance();
+                    let right = self.parse_additive()?;
+                    left = binary(left, BinaryOp::GtEq, right);
+                }
+                TokenKind::Keyword(Keyword::Collate) => {
+                    self.advance();
+                    let collation = self.ident()?;
+                    left = Expr::Collate {
+                        expr: Box::new(left),
+                        collation,
+                    };
+                }
+                _ => return Ok(left),
+            }
+        }
     }
 
     fn binary_right(&mut self, left: Expr, op: BinaryOp) -> Result<Expr> {
@@ -1578,9 +1730,12 @@ impl<'a> Parser<'a> {
                     table: None,
                     name: name.to_owned(),
                 }),
-                None => self.syntax(format!("unexpected token in expression: {keyword:?}")),
+                None => self.syntax_near(&TokenKind::Keyword(keyword)),
             },
             TokenKind::Ident(name) => {
+                if is_reserved_isnull(&name) {
+                    return self.syntax(format!("near \"{name}\": syntax error"));
+                }
                 if name.eq_ignore_ascii_case("raise")
                     && matches!(self.peek(), TokenKind::Punct(Punct::LParen))
                 {
@@ -1633,7 +1788,7 @@ impl<'a> Parser<'a> {
                     if !self.eat_punct(Punct::RParen) {
                         if self.eat_punct(Punct::Star) {
                             if distinct {
-                                return self.syntax("DISTINCT is not allowed with *");
+                                return self.syntax("near \"*\": syntax error");
                             }
                             args.push(Expr::Column {
                                 table: None,
@@ -1705,7 +1860,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            other => self.syntax(format!("unexpected token in expression: {other:?}")),
+            other => self.syntax_near(&other),
         }
     }
 
@@ -1986,7 +2141,7 @@ impl<'a> Parser<'a> {
         let mut depth = 1usize;
         loop {
             match self.advance() {
-                TokenKind::Eof => return self.syntax("unterminated CREATE TABLE statement"),
+                TokenKind::Eof => return self.syntax("incomplete input"),
                 TokenKind::Punct(Punct::LParen) => {
                     depth += 1;
                     segments
@@ -2023,7 +2178,8 @@ impl<'a> Parser<'a> {
         let mut column_autoincrement: Option<usize> = None;
         let table_pk_autoincrement = false;
 
-        for mut segment in segments {
+        let segment_count = segments.len();
+        for (segment_index, mut segment) in segments.into_iter().enumerate() {
             // `CONSTRAINT name <constraint>`: skip only the name.
             if matches!(
                 segment.first(),
@@ -2033,7 +2189,13 @@ impl<'a> Parser<'a> {
                 segment.drain(..2);
             }
             let Some(first) = segment.first() else {
-                continue;
+                // An empty entry means `()`, a leading comma or a trailing
+                // comma; SQLite reports the separator it ran into.
+                return if segment_index + 1 < segment_count {
+                    self.syntax("near \",\": syntax error")
+                } else {
+                    self.syntax("near \")\": syntax error")
+                };
             };
             if let Some(position) = segment
                 .iter()
@@ -2110,6 +2272,9 @@ impl<'a> Parser<'a> {
                     let Some(name) = token_identifier(other) else {
                         continue;
                     };
+                    if is_reserved_isnull(&name) {
+                        return self.syntax(format!("near \"{name}\": syntax error"));
+                    }
                     let mut index = 1;
                     let mut type_tokens = Vec::new();
                     while index < segment.len() {
@@ -3112,20 +3277,64 @@ fn parse_references(
 }
 
 /// SQL text of a keyword used as a pragma value.
+///
+/// SQLite's pragma-value grammar accepts a bare name, and its `nm`
+/// nonterminal admits most (but not all) keywords. This list mirrors what the
+/// reference SQLite accepts: `FULL`, `ON`, `TRUE`, `DEFAULT`, ... parse, while
+/// `NULL`, `JOIN`, `SELECT`, ... are syntax errors.
 fn pragma_keyword(keyword: Keyword) -> Result<String> {
-    Ok(match keyword {
-        Keyword::On => "on",
-        Keyword::True => "true",
-        Keyword::False => "false",
-        Keyword::Delete => "delete",
-        other => {
-            return Err(Error::Syntax {
-                message: format!("unexpected pragma value: {other:?}"),
-                offset: 0,
-            });
-        }
+    let accepted = matches!(
+        keyword,
+        Keyword::Asc
+            | Keyword::Begin
+            | Keyword::Blob
+            | Keyword::By
+            | Keyword::Cast
+            | Keyword::Cross
+            | Keyword::Default
+            | Keyword::Delete
+            | Keyword::Desc
+            | Keyword::End
+            | Keyword::False
+            | Keyword::Full
+            | Keyword::Generated
+            | Keyword::Glob
+            | Keyword::If
+            | Keyword::Inner
+            | Keyword::Integer
+            | Keyword::Key
+            | Keyword::Left
+            | Keyword::Like
+            | Keyword::Natural
+            | Keyword::Numeric
+            | Keyword::Offset
+            | Keyword::On
+            | Keyword::Outer
+            | Keyword::Pragma
+            | Keyword::Real
+            | Keyword::Recursive
+            | Keyword::Release
+            | Keyword::Right
+            | Keyword::Rollback
+            | Keyword::Savepoint
+            | Keyword::Strict
+            | Keyword::Temp
+            | Keyword::Temporary
+            | Keyword::Text
+            | Keyword::True
+            | Keyword::Vacuum
+            | Keyword::View
+            | Keyword::With
+            | Keyword::Without
+    );
+    if accepted {
+        Ok(format!("{keyword:?}").to_ascii_lowercase())
+    } else {
+        Err(Error::Syntax {
+            message: format!("unexpected pragma value: {keyword:?}"),
+            offset: 0,
+        })
     }
-    .to_owned())
 }
 
 /// SQL text of a parameter token, as written.
@@ -3147,6 +3356,53 @@ fn token_text(kind: &TokenKind) -> String {
         TokenKind::Punct(Punct::RParen) => ")".to_owned(),
         TokenKind::Punct(Punct::Comma) => ",".to_owned(),
         _ => String::new(),
+    }
+}
+
+/// Whether a bare word is one of SQLite's reserved postfix operators, which
+/// may not be used as an identifier.
+fn is_reserved_isnull(name: &str) -> bool {
+    name.eq_ignore_ascii_case("isnull") || name.eq_ignore_ascii_case("notnull")
+}
+
+/// SQL text of a token for `near "X": syntax error` messages.
+fn near_token_text(kind: &TokenKind) -> String {
+    match kind {
+        TokenKind::Ident(name) => name.clone(),
+        TokenKind::Keyword(keyword) => format!("{keyword:?}").to_ascii_uppercase(),
+        TokenKind::Integer(value) => value.to_string(),
+        TokenKind::Real(value) => value.to_string(),
+        TokenKind::String(value) => value.clone(),
+        TokenKind::Blob(bytes) => {
+            use std::fmt::Write as _;
+            let mut digits = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                let _ = write!(digits, "{byte:02x}");
+            }
+            format!("x'{digits}'")
+        }
+        TokenKind::Parameter(token) => parameter_text(token),
+        TokenKind::Punct(punct) => match punct {
+            Punct::LParen => "(",
+            Punct::RParen => ")",
+            Punct::Comma => ",",
+            Punct::Semicolon => ";",
+            Punct::Dot => ".",
+            Punct::Star => "*",
+            Punct::Plus => "+",
+            Punct::Minus => "-",
+            Punct::Slash => "/",
+            Punct::Percent => "%",
+            Punct::Eq => "=",
+            Punct::NotEq => "!=",
+            Punct::Lt => "<",
+            Punct::LtEq => "<=",
+            Punct::Gt => ">",
+            Punct::GtEq => ">=",
+            Punct::Concat => "||",
+        }
+        .to_owned(),
+        TokenKind::Eof => String::new(),
     }
 }
 

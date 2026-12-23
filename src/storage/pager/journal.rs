@@ -1,0 +1,346 @@
+//! The rollback journal: the original content of modified pages, saved
+//! before the database is written so a crash can be rolled back.
+
+use std::{
+    collections::HashSet,
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use crate::error::{Error, Result};
+
+use super::{
+    Pager,
+    header::{be_u32, read_header},
+};
+
+const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+const JOURNAL_HEADER_SIZE: usize = 28;
+pub(super) const JOURNAL_SECTOR_SIZE: u32 = 512;
+/// Largest page or sector size SQLite accepts in a journal header.
+const MAX_JOURNAL_CHUNK: u32 = 65_536;
+/// Offset of SQLite's pending-byte lock page, the one page number that is
+/// never valid in a journal record.
+const PENDING_BYTE: u32 = 0x4000_0000;
+
+/// SQLite's journal checksum: the nonce plus selected page bytes.
+fn checksum(nonce: u32, page: &[u8]) -> u32 {
+    let mut sum = nonce;
+    let mut offset = page.len();
+    while offset > 200 {
+        offset -= 200;
+        sum = sum.wrapping_add(u32::from(page[offset]));
+    }
+    sum
+}
+
+pub(super) fn journal_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push("-journal");
+    PathBuf::from(name)
+}
+
+/// Makes directory entry changes (journal create/delete) durable.
+pub(super) fn sync_parent_directory(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent()
+            && let Ok(directory) = File::open(parent)
+        {
+            let _ = directory.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Removes a journal that cannot (or need not) be replayed, making the
+/// deletion durable.
+fn discard_journal(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    sync_parent_directory(path);
+}
+
+/// The fields of one journal header sector.
+struct JournalHeader {
+    n_rec: u32,
+    nonce: u32,
+    original_pages: u32,
+    sector_size: u32,
+    page_size: u32,
+}
+
+/// Reads and validates the journal header at `offset`.
+///
+/// Returns `None` when the header is missing, torn or corrupt, which means
+/// a writer crashed before the header was synced and nothing after it can
+/// be trusted. Only the first header carries usable page and sector sizes;
+/// later headers reuse `page_size_hint` and the first header's sector size.
+fn read_journal_header(
+    journal: &mut File,
+    offset: u64,
+    journal_len: u64,
+    page_size_hint: u32,
+) -> Result<Option<JournalHeader>> {
+    if offset + JOURNAL_HEADER_SIZE as u64 > journal_len {
+        return Ok(None);
+    }
+    journal.seek(SeekFrom::Start(offset))?;
+    let mut bytes = [0u8; JOURNAL_HEADER_SIZE];
+    if journal.read_exact(&mut bytes).is_err() || bytes[0..8] != JOURNAL_MAGIC {
+        return Ok(None);
+    }
+    let n_rec = be_u32(&bytes, 8);
+    let nonce = be_u32(&bytes, 12);
+    let original_pages = be_u32(&bytes, 16);
+    let sector_size = be_u32(&bytes, 20);
+    let mut page_size = be_u32(&bytes, 24);
+    if page_size == 0 {
+        // Journals written by SQLite before 3.5.8 leave this field unset.
+        page_size = page_size_hint;
+    }
+    if !page_size.is_power_of_two()
+        || !(512..=MAX_JOURNAL_CHUNK).contains(&page_size)
+        || !sector_size.is_power_of_two()
+        || !(32..=MAX_JOURNAL_CHUNK).contains(&sector_size)
+    {
+        return Ok(None);
+    }
+    Ok(Some(JournalHeader {
+        n_rec,
+        nonce,
+        original_pages,
+        sector_size,
+        page_size,
+    }))
+}
+
+/// Rolls back a journal left behind by a crashed writer, on open.
+///
+/// The database may have been half written when the writer died, so the
+/// original pages saved in the journal are copied back and the file is
+/// truncated to the size it had before the transaction. A journal whose
+/// header never made it to disk is discarded: the commit protocol writes
+/// and syncs the journal before touching the database, so no database write
+/// can have happened yet.
+pub(super) fn recover_hot_journal(file: &mut File, path: &Path) -> Result<()> {
+    let journal_path = journal_path(path);
+    let Ok(metadata) = std::fs::metadata(&journal_path) else {
+        return Ok(());
+    };
+    let journal_len = metadata.len();
+    // A journal without a whole first sector has no durable header.
+    if journal_len <= u64::from(JOURNAL_SECTOR_SIZE) {
+        discard_journal(&journal_path);
+        return Ok(());
+    }
+
+    let mut journal = File::open(&journal_path)?;
+    let database_header = read_header(file).ok();
+    let page_size_hint = database_header
+        .as_ref()
+        .map_or(0, |header| header.page_size);
+
+    // The magic string, and every field that follows it, must be intact: a
+    // torn header means the writer crashed before the journal was durable.
+    let Some(mut header) = read_journal_header(&mut journal, 0, journal_len, page_size_hint)?
+    else {
+        discard_journal(&journal_path);
+        return Ok(());
+    };
+    // A header that claims a sector larger than the file was torn before it
+    // was durable, so the database was never written.
+    if header.original_pages == 0 || u64::from(header.sector_size) > journal_len {
+        discard_journal(&journal_path);
+        return Ok(());
+    }
+    // A journal only applies to a database with the same page size.
+    if let Some(database_header) = &database_header
+        && database_header.page_size != header.page_size
+    {
+        discard_journal(&journal_path);
+        return Ok(());
+    }
+
+    // Never trust the journal to grow the database beyond what is on disk.
+    let page_size = u64::from(header.page_size);
+    let file_pages = file.metadata()?.len() / page_size;
+    let original_pages = header
+        .original_pages
+        .min(u32::try_from(file_pages).unwrap_or(u32::MAX));
+    // SQLite reserves this page number for its lock byte.
+    let lock_page = PENDING_BYTE / header.page_size + 1;
+
+    let record_size = page_size + 8;
+    let mut offset = u64::from(header.sector_size);
+    let mut records_left = if header.n_rec == u32::MAX {
+        // No-sync journal: every remaining byte is a page record.
+        (journal_len - offset) / record_size
+    } else {
+        u64::from(header.n_rec)
+    };
+
+    'chunks: loop {
+        for _ in 0..records_left {
+            // A torn record ends the journal: abandon the rest.
+            if offset + record_size > journal_len {
+                break 'chunks;
+            }
+            journal.seek(SeekFrom::Start(offset))?;
+            let mut record = [0u8; 4];
+            journal.read_exact(&mut record)?;
+            let page_number = u32::from_be_bytes(record);
+            let mut page = vec![0u8; page_size as usize];
+            journal.read_exact(&mut page)?;
+            let mut record = [0u8; 4];
+            journal.read_exact(&mut record)?;
+            offset += record_size;
+
+            // A page number of 0 or the lock page means the journal is
+            // corrupt from here on.
+            if page_number == 0 || page_number == lock_page {
+                break 'chunks;
+            }
+            // Pages past the original size are recreated by truncation.
+            if page_number > original_pages {
+                continue;
+            }
+            if u32::from_be_bytes(record) != checksum(header.nonce, &page) {
+                break 'chunks;
+            }
+            file.seek(SeekFrom::Start(u64::from(page_number - 1) * page_size))?;
+            file.write_all(&page)?;
+        }
+
+        // A spill writes another header at the next sector boundary.
+        let sector_size = u64::from(header.sector_size);
+        let next_header = offset.div_ceil(sector_size) * sector_size;
+        if next_header + sector_size > journal_len {
+            break;
+        }
+        let Some(next) =
+            read_journal_header(&mut journal, next_header, journal_len, header.page_size)?
+        else {
+            break;
+        };
+        if next.page_size != header.page_size || next.sector_size != header.sector_size {
+            break;
+        }
+        header = next;
+        records_left = u64::from(header.n_rec);
+        offset = next_header + sector_size;
+    }
+
+    file.set_len(u64::from(original_pages) * page_size)?;
+    file.sync_all()?;
+    discard_journal(&journal_path);
+    Ok(())
+}
+
+pub(super) struct Journal {
+    pub(super) file: File,
+    path: PathBuf,
+    nonce: u32,
+    pub(super) count: u32,
+    pages: HashSet<u32>,
+}
+
+impl Pager {
+    /// Records the original content of a page in the rollback journal.
+    pub(super) fn journal_page(&mut self, page_number: u32) -> Result<()> {
+        // In WAL mode the uncommitted frames of the log are the rollback
+        // record; the main database is never written outside a checkpoint.
+        if self.wal.is_some() {
+            return Ok(());
+        }
+        // Pages past the original end of file are recreated by truncation
+        // during recovery, so they do not need a journal record.
+        if page_number > self.original_pages {
+            return Ok(());
+        }
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|journal| journal.pages.contains(&page_number))
+        {
+            return Ok(());
+        }
+
+        let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
+        let file_len = self.file.metadata()?.len();
+        if offset + u64::from(self.header.page_size) > file_len {
+            return Ok(());
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut original = vec![0u8; self.header.page_size as usize];
+        self.file.read_exact(&mut original)?;
+
+        let journal = self.ensure_journal()?;
+        if !journal.pages.insert(page_number) {
+            return Ok(());
+        }
+        journal.file.seek(SeekFrom::End(0))?;
+        journal.file.write_all(&page_number.to_be_bytes())?;
+        journal.file.write_all(&original)?;
+        journal
+            .file
+            .write_all(&checksum(journal.nonce, &original).to_be_bytes())?;
+        journal.count += 1;
+        Ok(())
+    }
+
+    fn ensure_journal(&mut self) -> Result<&mut Journal> {
+        if self.journal.is_none() {
+            let path = journal_path(
+                self.path
+                    .as_ref()
+                    .ok_or(Error::Unsupported("journal for an unnamed database"))?,
+            );
+            let mut file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)?;
+
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| {
+                    elapsed.subsec_nanos() ^ (elapsed.as_secs() as u32)
+                });
+
+            let mut header = Vec::with_capacity(JOURNAL_SECTOR_SIZE as usize);
+            header.extend_from_slice(&JOURNAL_MAGIC);
+            header.extend_from_slice(&u32::MAX.to_be_bytes()); // nRec unknown
+            header.extend_from_slice(&nonce.to_be_bytes());
+            header.extend_from_slice(&self.original_pages.to_be_bytes());
+            header.extend_from_slice(&JOURNAL_SECTOR_SIZE.to_be_bytes());
+            header.extend_from_slice(&self.header.page_size.to_be_bytes());
+            header.resize(JOURNAL_SECTOR_SIZE as usize, 0);
+            file.write_all(&header)?;
+
+            self.journal = Some(Journal {
+                file,
+                path,
+                nonce,
+                count: 0,
+                pages: HashSet::new(),
+            });
+        }
+        self.journal
+            .as_mut()
+            .ok_or(Error::Unsupported("journal unavailable"))
+    }
+
+    pub(super) fn delete_journal(&mut self) -> Result<()> {
+        if let Some(journal) = self.journal.take() {
+            drop(journal.file);
+            std::fs::remove_file(&journal.path)?;
+        }
+        Ok(())
+    }
+}

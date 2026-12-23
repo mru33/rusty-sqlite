@@ -1,0 +1,314 @@
+#[allow(clippy::wildcard_imports)]
+use super::*;
+
+pub(in crate::exec) fn load_indexes(
+    pager: &mut Pager,
+    table_name: &str,
+    def: &TableDef,
+) -> Result<Vec<IndexInfo>> {
+    let entries = schema::load(pager)?;
+    let mut indexes = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.kind == "index" && entry.table_name.eq_ignore_ascii_case(table_name))
+    {
+        let Some(sql) = entry.sql.as_deref() else {
+            if !entry
+                .name
+                .to_ascii_lowercase()
+                .starts_with("sqlite_autoindex_")
+            {
+                return Err(Error::Unsupported("tables with automatic indexes"));
+            }
+            let constraint = auto_index_constraint(def, &entry.name)?;
+            let column_indices: Vec<usize> = constraint
+                .columns
+                .iter()
+                .map(|column| column.column)
+                .collect();
+            let terms: Vec<(usize, Option<String>, bool)> = constraint
+                .columns
+                .iter()
+                .map(|column| (column.column, column.collation.clone(), column.descending))
+                .collect();
+            let (key_info, pk_suffix) = index_key_info(def, &terms)?;
+            indexes.push(IndexInfo {
+                root: entry.root_page,
+                column_indices,
+                key_info,
+                unique: true,
+                pk_suffix,
+            });
+            continue;
+        };
+        let create = parser::parse_index_def(sql)?;
+        if create.unique {
+            return Err(Error::Unsupported("UNIQUE indexes"));
+        }
+        let mut column_indices = Vec::with_capacity(create.columns.len());
+        let mut terms = Vec::with_capacity(create.columns.len());
+        for term in &create.columns {
+            let index = def
+                .columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(&term.name))
+                .ok_or_else(|| Error::NoSuchColumn(term.name.clone()))?;
+            column_indices.push(index);
+            terms.push((index, term.collation.clone(), term.descending));
+        }
+        let (key_info, pk_suffix) = index_key_info(def, &terms)?;
+        indexes.push(IndexInfo {
+            root: entry.root_page,
+            column_indices,
+            key_info,
+            unique: false,
+            pk_suffix,
+        });
+    }
+    Ok(indexes)
+}
+
+/// Finds the constraint that created `sqlite_autoindex_<table>_<N>`.
+pub(in crate::exec) fn auto_index_constraint<'a>(
+    def: &'a TableDef,
+    name: &str,
+) -> Result<&'a AutoIndex> {
+    let number = name
+        .rsplit_once('_')
+        .and_then(|(_, suffix)| suffix.parse::<usize>().ok())
+        .filter(|number| *number > 0)
+        .ok_or(Error::InvalidDatabase("automatic index without a number"))?;
+    def.auto_indexes
+        .get(number - 1)
+        .ok_or(Error::InvalidDatabase(
+            "automatic index does not match the schema",
+        ))
+}
+
+pub(in crate::exec) fn index_record(
+    column_indices: &[usize],
+    values: &[Value],
+    rowid: i64,
+) -> Vec<Value> {
+    let mut record: Vec<Value> = column_indices
+        .iter()
+        .map(|&index| values[index].clone())
+        .collect();
+    record.push(Value::Integer(rowid));
+    record
+}
+
+/// Encodes one secondary index entry. WITHOUT ROWID indexes end with the
+/// primary key columns instead of a rowid.
+pub(in crate::exec) fn index_record_for(
+    index: &IndexInfo,
+    values: &[Value],
+    rowid: Option<i64>,
+) -> Vec<Value> {
+    let mut record: Vec<Value> = index
+        .column_indices
+        .iter()
+        .map(|&column| values[column].clone())
+        .collect();
+    match rowid {
+        Some(rowid) => record.push(Value::Integer(rowid)),
+        None => record.extend(index.pk_suffix.iter().map(|&column| values[column].clone())),
+    }
+    record
+}
+
+pub(in crate::exec) fn insert_index_entries(
+    pager: &mut Pager,
+    indexes: &[IndexInfo],
+    values: &[Value],
+    rowid: Option<i64>,
+) -> Result<()> {
+    for index in indexes {
+        let payload = record::encode(&index_record_for(index, values, rowid));
+        BtreeWriter::index_with_key_info(pager, index.root, index.key_info.clone())
+            .insert_entry(&payload)?;
+    }
+    Ok(())
+}
+
+pub(in crate::exec) fn delete_index_entries(
+    pager: &mut Pager,
+    indexes: &[IndexInfo],
+    values: &[Value],
+    rowid: Option<i64>,
+) -> Result<()> {
+    for index in indexes {
+        let payload = record::encode(&index_record_for(index, values, rowid));
+        if !BtreeWriter::index_with_key_info(pager, index.root, index.key_info.clone())
+            .delete_entry(&payload)?
+        {
+            return Err(Error::InvalidDatabase("index entry not found"));
+        }
+    }
+    Ok(())
+}
+
+/// The unique key for a row, or `None` when a key column is NULL or NaN
+/// (which never conflicts, as in SQLite).
+pub(in crate::exec) fn index_key(values: &[Value], column_indices: &[usize]) -> Option<Vec<Value>> {
+    let key: Vec<Value> = column_indices
+        .iter()
+        .map(|&index| values.get(index).cloned().unwrap_or(Value::Null))
+        .collect();
+    if key.iter().any(|value| value.is_null() || value.is_nan()) {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+pub(in crate::exec) fn key_exists(
+    pager: &mut Pager,
+    root: u32,
+    key: &[Value],
+    key_info: &KeyInfo,
+) -> Result<bool> {
+    let mut cursor = IndexCursor::seek_with_key_info(pager, root, key, key_info)?;
+    while let Some(entry) = cursor.next_row() {
+        let values = record::parse(&entry?)?;
+        match key_info.compare_prefix(key, &values) {
+            Ordering::Equal => return Ok(true),
+            // The key sorts after this entry: keep scanning.
+            Ordering::Greater => {}
+            // The key sorts before this entry: it cannot appear later.
+            Ordering::Less => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+pub(in crate::exec) fn index_key_exists(
+    pager: &mut Pager,
+    index: &IndexInfo,
+    key: &[Value],
+) -> Result<bool> {
+    key_exists(pager, index.root, key, &index.key_info)
+}
+
+pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
+    ensure_writable_schema(pager, create.schema.as_deref())?;
+    if create.unique {
+        return Err(Error::Unsupported("UNIQUE indexes"));
+    }
+    let (table_root, def, _) =
+        load_table_for_write(pager, &create.table).map_err(|err| match err {
+            Error::TableNotFound(name) => Error::TableNotFound(format!("main.{name}")),
+            other => other,
+        })?;
+    if create.table.eq_ignore_ascii_case(sequence::TABLE) {
+        return Err(Error::Message(format!(
+            "table {} may not be indexed",
+            sequence::TABLE
+        )));
+    }
+    let entries = schema::load(pager)?;
+    if entries
+        .iter()
+        .any(|entry| entry.kind != "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
+    {
+        if create.if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::Constraint(format!(
+            "index {} already exists",
+            create.name
+        )));
+    }
+    let mut column_indices = Vec::with_capacity(create.columns.len());
+    let mut terms = Vec::with_capacity(create.columns.len());
+    for term in &create.columns {
+        let index = def
+            .columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(&term.name))
+            .ok_or_else(|| Error::NoSuchColumn(term.name.clone()))?;
+        column_indices.push(index);
+        terms.push((index, term.collation.clone(), term.descending));
+    }
+    let (key_info, pk_suffix) = index_key_info(&def, &terms)?;
+
+    let index_root = btree_write::create_empty_tree(pager, btree_write::TreeKind::Index)?;
+    if def.without_rowid {
+        for values in load_without_rowid_rows(pager, table_root, &def)?.1 {
+            let mut entry: Vec<Value> = column_indices
+                .iter()
+                .map(|&index| values[index].clone())
+                .collect();
+            entry.extend(pk_suffix.iter().map(|&index| values[index].clone()));
+            BtreeWriter::index_with_key_info(pager, index_root, key_info.clone())
+                .insert_entry(&record::encode(&entry))?;
+        }
+    } else {
+        for (rowid, values) in load_rows_with_alias(pager, table_root, &def)?.1 {
+            let payload = record::encode(&index_record(&column_indices, &values, rowid));
+            BtreeWriter::index_with_key_info(pager, index_root, key_info.clone())
+                .insert_entry(&payload)?;
+        }
+    }
+
+    let schema_rowid = max_rowid(pager, 1)?
+        .checked_add(1)
+        .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
+    let payload = record::encode(&[
+        Value::Text("index".to_owned()),
+        Value::Text(create.name.clone()),
+        Value::Text(create.table.clone()),
+        Value::Integer(i64::from(index_root)),
+        Value::Text(create.sql.clone()),
+    ]);
+    BtreeWriter::table(pager, 1).insert_row(schema_rowid, &payload)?;
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
+pub(in crate::exec) fn execute_drop_index(pager: &mut Pager, drop_index: &DropIndex) -> Result<()> {
+    ensure_writable_schema(pager, drop_index.schema.as_deref())?;
+    let entries = schema::load(pager)?;
+    let Some(target) = entries
+        .iter()
+        .find(|entry| entry.kind == "index" && entry.name.eq_ignore_ascii_case(&drop_index.name))
+    else {
+        return if drop_index.if_exists {
+            Ok(())
+        } else {
+            Err(Error::Constraint(format!(
+                "no such index: {}",
+                drop_index.name
+            )))
+        };
+    };
+    if target.sql.is_none() {
+        return Err(Error::Constraint(
+            "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped".to_owned(),
+        ));
+    }
+    let root = target.root_page;
+    if root > 0 {
+        free::free_tree(pager, root)?;
+    }
+
+    let schema_rows = table::scan(pager, 1)?;
+    let mut kept = Vec::with_capacity(schema_rows.len());
+    for (rowid, values) in schema_rows {
+        let kind = schema_text(&values, 0)?;
+        let name = schema_text(&values, 1)?;
+        if kind == "index" && name.eq_ignore_ascii_case(&drop_index.name) {
+            continue;
+        }
+        kept.push((rowid, values));
+    }
+
+    free::free_children(pager, 1)?;
+    let mut writer = BtreeWriter::table(pager, 1);
+    writer.reset()?;
+    for (rowid, values) in kept {
+        writer.insert_row(rowid, &record::encode(&values))?;
+    }
+    pager.bump_schema_cookie();
+    finish(pager)
+}

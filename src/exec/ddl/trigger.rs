@@ -1,0 +1,111 @@
+#[allow(clippy::wildcard_imports)]
+use super::*;
+
+pub(in crate::exec) fn execute_create_trigger(
+    pager: &mut Pager,
+    create: &CreateTrigger,
+) -> Result<()> {
+    ensure_writable_schema(pager, create.schema.as_deref())?;
+    ensure_writable_schema(pager, create.table_schema.as_deref())?;
+    if create.name.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err(Error::Constraint(format!(
+            "object name reserved for internal use: {}",
+            create.name
+        )));
+    }
+    let entries = schema::load(pager)?;
+    if entries
+        .iter()
+        .any(|entry| entry.kind == "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
+    {
+        if create.if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::Message(format!(
+            "trigger {} already exists",
+            create.name
+        )));
+    }
+    let Some(target) = entries.iter().find(|entry| {
+        matches!(entry.kind.as_str(), "table" | "view")
+            && entry.name.eq_ignore_ascii_case(&create.table)
+    }) else {
+        return Err(Error::TableNotFound(create.table.clone()));
+    };
+    if target.name.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err(Error::Message(
+            "cannot create trigger on system table".to_owned(),
+        ));
+    }
+    match create.timing {
+        TriggerTiming::InsteadOf if target.kind == "table" => {
+            return Err(Error::Message(format!(
+                "cannot create INSTEAD OF trigger on table: {}",
+                create.table
+            )));
+        }
+        TriggerTiming::Before | TriggerTiming::After if target.kind == "view" => {
+            return Err(Error::Message(format!(
+                "cannot create {} trigger on view: {}",
+                create.timing.name(),
+                create.table
+            )));
+        }
+        _ => {}
+    }
+
+    let schema_rowid = max_rowid(pager, 1)?
+        .checked_add(1)
+        .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
+    let payload = record::encode(&[
+        Value::Text("trigger".to_owned()),
+        Value::Text(create.name.clone()),
+        Value::Text(create.table.clone()),
+        Value::Integer(0),
+        Value::Text(create.sql.clone()),
+    ]);
+    BtreeWriter::table(pager, 1).insert_row(schema_rowid, &payload)?;
+    pager.bump_schema_cookie();
+    finish(pager)
+}
+
+pub(in crate::exec) fn execute_drop_trigger(
+    pager: &mut Pager,
+    drop_trigger: &DropTrigger,
+) -> Result<()> {
+    ensure_writable_schema(pager, drop_trigger.schema.as_deref())?;
+    let entries = schema::load(pager)?;
+    if !entries
+        .iter()
+        .any(|entry| entry.kind == "trigger" && entry.name.eq_ignore_ascii_case(&drop_trigger.name))
+    {
+        return if drop_trigger.if_exists {
+            Ok(())
+        } else {
+            Err(Error::Message(format!(
+                "no such trigger: {}",
+                drop_trigger.name
+            )))
+        };
+    }
+
+    let schema_rows = table::scan(pager, 1)?;
+    let mut kept = Vec::with_capacity(schema_rows.len());
+    for (rowid, values) in schema_rows {
+        let kind = schema_text(&values, 0)?;
+        let name = schema_text(&values, 1)?;
+        if kind == "trigger" && name.eq_ignore_ascii_case(&drop_trigger.name) {
+            continue;
+        }
+        kept.push((rowid, values));
+    }
+
+    free::free_children(pager, 1)?;
+    let mut writer = BtreeWriter::table(pager, 1);
+    writer.reset()?;
+    for (rowid, values) in kept {
+        writer.insert_row(rowid, &record::encode(&values))?;
+    }
+    pager.bump_schema_cookie();
+    finish(pager)
+}

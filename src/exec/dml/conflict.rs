@@ -1,0 +1,428 @@
+#[allow(clippy::wildcard_imports)]
+use super::*;
+
+pub(in crate::exec) fn unique_constraint_error(table: &str, columns: &[String]) -> Error {
+    let list = columns
+        .iter()
+        .map(|column| format!("{table}.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Error::Constraint(format!("UNIQUE constraint failed: {list}"))
+}
+
+/// Checks the rowid alias first, then the unique indexes newest-first.
+pub(in crate::exec) fn check_rowid_conflict(
+    pager: &mut Pager,
+    root: u32,
+    rowid: i64,
+    table: &str,
+    alias_index: Option<usize>,
+    def: &TableDef,
+) -> Result<()> {
+    if table::lookup(pager, root, rowid)?.is_some() {
+        let column = alias_index.map_or_else(
+            || "rowid".to_owned(),
+            |index| def.columns[index].name.clone(),
+        );
+        return Err(unique_constraint_error(table, &[column]));
+    }
+    Ok(())
+}
+
+pub(in crate::exec) fn check_index_conflicts(
+    pager: &mut Pager,
+    indexes: &[IndexInfo],
+    values: &[Value],
+    table: &str,
+    def: &TableDef,
+) -> Result<()> {
+    for index in indexes.iter().rev().filter(|index| index.unique) {
+        let Some(key) = index_key(values, &index.column_indices) else {
+            continue;
+        };
+        if index_key_exists(pager, index, &key)? {
+            let columns: Vec<String> = index
+                .column_indices
+                .iter()
+                .map(|&column| def.columns[column].name.clone())
+                .collect();
+            return Err(unique_constraint_error(table, &columns));
+        }
+    }
+    Ok(())
+}
+
+/// Finds the row stored under a unique index key, if any.
+pub(in crate::exec) fn index_conflicting_row(
+    pager: &mut Pager,
+    root: u32,
+    index: &IndexInfo,
+    key: &[Value],
+    def: &TableDef,
+) -> Result<Option<(i64, Vec<Value>)>> {
+    let mut cursor = IndexCursor::seek_with_key_info(pager, index.root, key, &index.key_info)?;
+    while let Some(entry) = cursor.next_row() {
+        let values = record::parse(&entry?)?;
+        match index.key_info.compare_prefix(key, &values) {
+            // The key sorts after this entry: keep scanning.
+            Ordering::Greater => {}
+            Ordering::Equal => {
+                let rowid = match values.last() {
+                    Some(Value::Integer(rowid)) => *rowid,
+                    _ => return Err(Error::InvalidDatabase("index entry has no rowid")),
+                };
+                let fields = table::lookup(pager, root, rowid)?.ok_or(Error::InvalidDatabase(
+                    "index entry points to a missing row",
+                ))?;
+                return Ok(Some((rowid, decode_row(def, &fields, Some(rowid))?)));
+            }
+            // The key sorts before this entry: it cannot appear later.
+            Ordering::Less => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Finds the row conflicting with `resolved` at one uniqueness constraint.
+pub(in crate::exec) fn source_conflict(
+    pager: &mut Pager,
+    root: u32,
+    source: ConflictSource,
+    indexes: &[IndexInfo],
+    resolved: &[Value],
+    rowid: i64,
+    def: &TableDef,
+) -> Result<Option<(i64, Vec<Value>)>> {
+    match source {
+        ConflictSource::Rowid => match table::lookup(pager, root, rowid)? {
+            Some(fields) => Ok(Some((rowid, decode_row(def, &fields, Some(rowid))?))),
+            None => Ok(None),
+        },
+        ConflictSource::Index(position) => {
+            let index = &indexes[position];
+            let Some(key) = index_key(resolved, &index.column_indices) else {
+                return Ok(None);
+            };
+            index_conflicting_row(pager, root, index, &key, def)
+        }
+    }
+}
+
+/// Resolves an UPSERT target to the constraint it names.
+pub(in crate::exec) fn resolve_upsert_target(
+    target: &UpsertTarget,
+    def: &TableDef,
+    indexes: &[IndexInfo],
+    alias_index: Option<usize>,
+) -> Result<ConflictSource> {
+    let mut wanted: Vec<String> = target
+        .columns
+        .iter()
+        .map(|column| column.to_ascii_lowercase())
+        .collect();
+    wanted.sort();
+    // Duplicate columns never match a constraint.
+    if wanted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::Message(
+            "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".to_owned(),
+        ));
+    }
+    if let Some(alias) = alias_index {
+        let alias_name = def.columns[alias].name.to_ascii_lowercase();
+        if wanted.len() == 1 && (wanted[0] == alias_name || wanted[0] == "rowid") {
+            return Ok(ConflictSource::Rowid);
+        }
+    }
+    for (position, index) in indexes.iter().enumerate() {
+        if !index.unique {
+            continue;
+        }
+        let mut columns: Vec<String> = index
+            .column_indices
+            .iter()
+            .map(|&column| def.columns[column].name.to_ascii_lowercase())
+            .collect();
+        columns.sort();
+        columns.dedup();
+        if columns == wanted {
+            return Ok(ConflictSource::Index(position));
+        }
+    }
+    Err(Error::Message(
+        "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".to_owned(),
+    ))
+}
+
+/// The order in which uniqueness constraints are checked for one row.
+pub(in crate::exec) fn conflict_sources(
+    targets: &[Option<ConflictSource>],
+    indexes: &[IndexInfo],
+) -> Vec<ConflictSource> {
+    let mut sources = Vec::new();
+    for target in targets.iter().flatten() {
+        if !sources.contains(target) {
+            sources.push(*target);
+        }
+    }
+    if !sources.contains(&ConflictSource::Rowid) {
+        sources.push(ConflictSource::Rowid);
+    }
+    for position in (0..indexes.len()).rev() {
+        if indexes[position].unique && !sources.contains(&ConflictSource::Index(position)) {
+            sources.push(ConflictSource::Index(position));
+        }
+    }
+    sources
+}
+
+/// The UPSERT clause matching a conflict, if one does.
+pub(in crate::exec) fn matching_upsert<'a>(
+    upserts: &'a [Upsert],
+    targets: &[Option<ConflictSource>],
+    source: ConflictSource,
+) -> Option<&'a Upsert> {
+    for (upsert, target) in upserts.iter().zip(targets) {
+        match target {
+            Some(target) if *target == source => return Some(upsert),
+            None => return Some(upsert),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Deletes one row, firing DELETE triggers when `fire` is set.
+///
+/// Returns `false` when a BEFORE DELETE trigger raised `IGNORE`: the row is
+/// then left alone and the caller reports the original UNIQUE error.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::exec) fn replace_delete_row(
+    pager: &mut Pager,
+    table: &str,
+    root: u32,
+    indexes: &[IndexInfo],
+    columns: &[String],
+    rowid: i64,
+    values: &[Value],
+    alias_index: Option<usize>,
+    fire: bool,
+) -> Result<bool> {
+    // Rows read straight from the table store the rowid alias as NULL.
+    let resolved = image_values(values, alias_index, rowid);
+    let old_image = RowImage::new(columns.to_vec(), resolved.clone(), Some(rowid))
+        .with_alias_index(alias_index);
+    let event = TriggerEvent::Delete;
+    if fire
+        && matches!(
+            trigger::fire(
+                pager,
+                table,
+                TriggerTiming::Before,
+                &event,
+                Some(&old_image),
+                None,
+            )?,
+            TriggerOutcome::Ignore
+        )
+    {
+        return Ok(false);
+    }
+    delete_index_entries(pager, indexes, &resolved, Some(rowid))?;
+    BtreeWriter::table(pager, root).delete_row(rowid)?;
+    if fire {
+        trigger::fire(
+            pager,
+            table,
+            TriggerTiming::After,
+            &event,
+            Some(&old_image),
+            None,
+        )?;
+    }
+    Ok(true)
+}
+
+/// Runs the `DO UPDATE` arm of an UPSERT. Returns the `RETURNING` row, if the
+/// update happened.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(in crate::exec) fn upsert_update(
+    pager: &mut Pager,
+    table: &str,
+    def: &TableDef,
+    root: u32,
+    indexes: &[IndexInfo],
+    existing_rowid: i64,
+    existing_values: &[Value],
+    excluded_values: &[Value],
+    excluded_rowid: i64,
+    assignments: &[(String, Expr)],
+    filter: Option<&Expr>,
+    returning: &[SelectItem],
+) -> Result<Option<Vec<Value>>> {
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let collations = column_collations(def)?;
+    let affinities = column_affinities(def);
+    let alias_index = def.columns.iter().position(|column| column.rowid_alias);
+    let existing_resolved = image_values(existing_values, alias_index, existing_rowid);
+    let excluded_hidden = vec![true; columns.len()];
+    let scope = [
+        TableRow {
+            name: table,
+            columns: &columns,
+            values: &existing_resolved,
+            collations: &collations,
+            affinities: &affinities,
+            rowid: Some(existing_rowid),
+            hidden: &[],
+            merged: Vec::new(),
+        },
+        TableRow {
+            name: "excluded",
+            columns: &columns,
+            values: excluded_values,
+            collations: &collations,
+            affinities: &affinities,
+            rowid: Some(excluded_rowid),
+            hidden: &excluded_hidden,
+            merged: Vec::new(),
+        },
+    ];
+    let context = RowContext::new(&scope);
+    if let Some(filter) = filter {
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        if !eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+            return Ok(None);
+        }
+    }
+
+    let mut new_values = existing_values.to_vec();
+    let mut new_rowid = existing_rowid;
+    for (column, expr) in assignments {
+        let index = def
+            .columns
+            .iter()
+            .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+            .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
+        if def.is_generated(index) {
+            return Err(Error::Message(format!(
+                "cannot UPDATE generated column \"{}\"",
+                def.columns[index].name
+            )));
+        }
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        let value = eval::eval_with(expr, &context, &mut hooks)?;
+        if Some(index) == alias_index {
+            match value.apply_affinity(Affinity::Integer) {
+                Value::Integer(rowid) => new_rowid = rowid,
+                _ => return Err(Error::Message("datatype mismatch".to_owned())),
+            }
+        } else {
+            new_values[index] = value.apply_affinity(affinities[index]);
+        }
+    }
+    if let Some(index) = alias_index {
+        new_values[index] = Value::Null;
+    }
+    compute_generated(def, &mut new_values, Some(new_rowid), false)?;
+    check_strict_types(table, def, &new_values)?;
+    let resolved = image_values(&new_values, alias_index, new_rowid);
+
+    let old_image = RowImage::collated(
+        columns.clone(),
+        existing_resolved.clone(),
+        Some(existing_rowid),
+        collations.clone(),
+    )
+    .with_alias_index(alias_index);
+    let new_image = RowImage::collated(
+        columns.clone(),
+        resolved.clone(),
+        Some(new_rowid),
+        collations.clone(),
+    )
+    .with_alias_index(alias_index);
+    let assigned: Vec<String> = assignments
+        .iter()
+        .map(|(column, _)| column.clone())
+        .collect();
+    let event = TriggerEvent::Update(&assigned);
+    let before = trigger::has(pager, table, TriggerTiming::Before, &event)?;
+    if before
+        && matches!(
+            trigger::fire(
+                pager,
+                table,
+                TriggerTiming::Before,
+                &event,
+                Some(&old_image),
+                Some(&new_image),
+            )?,
+            TriggerOutcome::Ignore
+        )
+    {
+        return Ok(None);
+    }
+
+    let mut check_values = new_values.clone();
+    if let Some(index) = alias_index {
+        check_values[index] = Value::Integer(new_rowid);
+    }
+    check_constraints(table, def, &check_values, Some(new_rowid))?;
+    if new_rowid != existing_rowid {
+        check_rowid_conflict(pager, root, new_rowid, table, alias_index, def)?;
+    }
+    delete_index_entries(pager, indexes, &existing_resolved, Some(existing_rowid))?;
+    check_index_conflicts(pager, indexes, &resolved, table, def)?;
+    insert_index_entries(pager, indexes, &resolved, Some(new_rowid))?;
+    BtreeWriter::table(pager, root).delete_row(existing_rowid)?;
+    BtreeWriter::table(pager, root).insert_row(new_rowid, &encode_stored(def, &new_values))?;
+    let assigned_indices: Vec<usize> = assignments
+        .iter()
+        .filter_map(|(column, _)| {
+            def.columns
+                .iter()
+                .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+        })
+        .collect();
+    check_child_foreign_keys(pager, table, def, &resolved, Some(&assigned_indices))?;
+    parent_foreign_key_actions(pager, table, def, &existing_resolved, Some(&resolved))?;
+
+    let returned = if returning.is_empty() {
+        None
+    } else {
+        Some(eval_returning(
+            pager,
+            returning,
+            table,
+            &columns,
+            &resolved,
+            Some(new_rowid),
+            &collations,
+            &affinities,
+        )?)
+    };
+    let after = trigger::has(pager, table, TriggerTiming::After, &event)?;
+    if after {
+        trigger::fire(
+            pager,
+            table,
+            TriggerTiming::After,
+            &event,
+            Some(&old_image),
+            Some(&new_image),
+        )?;
+    }
+    Ok(returned)
+}
+
+/// Turns a constraint error into one carrying a conflict action.
+pub(in crate::exec) fn as_conflict(err: Error, action: ConflictAction) -> Error {
+    match err {
+        Error::Constraint(message) => Error::Conflict { action, message },
+        other => other,
+    }
+}

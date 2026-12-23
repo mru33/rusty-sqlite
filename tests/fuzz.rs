@@ -24,7 +24,10 @@ use std::{
 
 use rusty_sqlite::{
     Result,
-    exec::executor::{self, QueryResult},
+    exec::{
+        executor::{self, QueryResult},
+        params::Params,
+    },
     sql::parser,
     storage::{pager::Pager, record::Value},
 };
@@ -204,6 +207,115 @@ const SQL_FRAGMENTS: &[&str] = &[
     "é",
     "日本",
     "\u{0}",
+    // Grammar constructs: windows, CTEs, upserts, triggers, views,
+    // savepoints, pragmas, rowid tables, collations and parameters.
+    "FILTER",
+    "EXCLUDE",
+    "TIES",
+    "OTHERS",
+    "NO",
+    "ESCAPE",
+    "GLOB",
+    "MATCH",
+    "REGEXP",
+    "ISNULL",
+    "NOTNULL",
+    "RTRIM",
+    "STRICT",
+    "GENERATED",
+    "ALWAYS",
+    "STORED",
+    "VIRTUAL",
+    "DEFERRABLE",
+    "INITIALLY",
+    "DEFERRED",
+    "IMMEDIATE",
+    "EXCLUSIVE",
+    "TEMP",
+    "TEMPORARY",
+    "AUTOINCREMENT",
+    "REFERENCES",
+    "FOREIGN",
+    "CASCADE",
+    "RESTRICT",
+    "ACTION",
+    "LAG",
+    "LEAD",
+    "NTILE",
+    "FIRST_VALUE",
+    "LAST_VALUE",
+    "NTH_VALUE",
+    "CUME_DIST",
+    "PERCENT_RANK",
+    "GROUP_CONCAT",
+    "NULLS",
+    "FIRST",
+    "LAST",
+    "MATERIALIZED",
+    "->",
+    "->>",
+    "?",
+    "?1",
+    ":p",
+    "@p",
+    "$p",
+    "COLLATE BINARY",
+    "COLLATE NOCASE",
+    "COLLATE RTRIM",
+    "WITHOUT ROWID",
+    "ON CONFLICT",
+    "DO UPDATE",
+    "DO NOTHING",
+    "SAVEPOINT s",
+    "RELEASE s",
+    "ROLLBACK TO s",
+    "PRAGMA",
+    "PRAGMA foreign_keys = ON",
+    "PRAGMA table_info(t)",
+    "MATERIALIZED",
+    "INDEXED BY",
+    "NOT INDEXED",
+    "BEGIN IMMEDIATE",
+    "END",
+    "IS NOT",
+    "IS DISTINCT FROM",
+    "NOT NULL",
+    "CHECK (",
+    "REFERENCES t(",
+    "ON DELETE CASCADE",
+    "GENERATED ALWAYS AS (",
+    ") STORED",
+    ") VIRTUAL",
+    "WITH RECURSIVE",
+    "UNION ALL",
+    "VALUES (1, 2)",
+    "CREATE VIEW v AS",
+    "CREATE TRIGGER g AFTER INSERT ON t BEGIN",
+    "INSERT INTO t DEFAULT VALUES",
+    "UPDATE t SET",
+    "DELETE FROM t WHERE",
+    "EXPLAIN",
+    "EXPLAIN QUERY PLAN",
+    "CAST(",
+    " AS INTEGER)",
+    "AS (",
+    "OVER (",
+    "FILTER (WHERE",
+    "PARTITION BY",
+    "ORDER BY",
+    "ROWS BETWEEN",
+    "UNBOUNDED PRECEDING",
+    "CURRENT ROW",
+    "FOLLOWING",
+    "WINDOW w AS (",
+    "NULLS FIRST",
+    "NULLS LAST",
+    "1_000",
+    "0b101",
+    ".5",
+    "1.",
+    "1e-3",
+    "x''",
 ];
 
 /// A small xorshift64 PRNG: deterministic and dependency-free.
@@ -367,6 +479,13 @@ impl Fuzzer {
         executor::execute(pager, sql)
     }
 
+    /// Like `execute_logged`, with bound parameters.
+    fn execute_logged_with_params(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
+        self.log.push(format!("{sql} -- params {params:?}"));
+        let pager = self.pager.as_mut().expect("the pager is open");
+        executor::execute_with_params(pager, sql, params)
+    }
+
     /// Rolls back a transaction a previous statement left open, so a
     /// checkpoint never silently discards uncommitted work.
     fn close_open_transaction(&mut self) {
@@ -381,23 +500,32 @@ impl Fuzzer {
         }
     }
 
-    /// Remembers the modelled state so a rollback can restore it.
-    fn snapshot_transaction(&mut self) {
-        self.transaction_snapshot = Some(TransactionSnapshot {
+    /// A copy of the harness state, used at `BEGIN` and at savepoints.
+    fn snapshot(&self) -> TransactionSnapshot {
+        TransactionSnapshot {
             model: self.model.clone(),
             stress: self.stress.clone(),
             views: self.views.clone(),
             indexes: self.indexes.clone(),
-        });
+        }
+    }
+
+    fn restore_snapshot(&mut self, snapshot: TransactionSnapshot) {
+        self.model = snapshot.model;
+        self.stress = snapshot.stress;
+        self.views = snapshot.views;
+        self.indexes = snapshot.indexes;
+    }
+
+    /// Remembers the modelled state so a rollback can restore it.
+    fn snapshot_transaction(&mut self) {
+        self.transaction_snapshot = Some(self.snapshot());
     }
 
     /// Puts the modelled state back the way it was at `BEGIN`.
     fn restore_transaction(&mut self) {
         if let Some(snapshot) = self.transaction_snapshot.take() {
-            self.model = snapshot.model;
-            self.stress = snapshot.stress;
-            self.views = snapshot.views;
-            self.indexes = snapshot.indexes;
+            self.restore_snapshot(snapshot);
         }
     }
 
@@ -796,7 +924,7 @@ impl Fuzzer {
             self.modelled_op();
             return;
         }
-        match self.rng.below(12) {
+        match self.rng.below(14) {
             0 => self.create_stress_table(),
             1 | 2 => self.insert_stress(),
             3 => self.update_stress(),
@@ -806,6 +934,8 @@ impl Fuzzer {
             8 => self.create_view(),
             9 => self.create_trigger(),
             10 => self.drop_something(),
+            11 => self.pragma_op(),
+            12 => self.param_op(),
             _ => {
                 if self.model.is_empty() {
                     self.create_modelled_table();
@@ -821,14 +951,36 @@ impl Fuzzer {
             return;
         }
         self.snapshot_transaction();
-        let count = 1 + self.rng.below(6);
+        let mut savepoints: Vec<(String, TransactionSnapshot)> = Vec::new();
+        let count = 1 + self.rng.below(8);
         for _ in 0..count {
-            match self.rng.below(5) {
-                0 => self.insert_stress(),
-                1 => self.update_stress(),
-                2 => self.delete_stress(),
-                3 => self.modelled_op(),
-                _ => self.select_stress(),
+            match self.rng.below(9) {
+                0 => {
+                    let name = self.next_name("s");
+                    if self.execute_logged(&format!("SAVEPOINT {name}")).is_ok() {
+                        savepoints.push((name, self.snapshot()));
+                    }
+                }
+                1 if !savepoints.is_empty() => {
+                    let index = self.rng.below(savepoints.len());
+                    let name = savepoints[index].0.clone();
+                    if self.rng.bool() {
+                        if self.execute_logged(&format!("RELEASE {name}")).is_ok() {
+                            savepoints.truncate(index);
+                        }
+                    } else if self.execute_logged(&format!("ROLLBACK TO {name}")).is_ok() {
+                        let snapshot = savepoints[index].1.clone();
+                        self.restore_snapshot(snapshot);
+                        savepoints.truncate(index + 1);
+                    }
+                }
+                2 => self.insert_stress(),
+                3 => self.update_stress(),
+                4 => self.delete_stress(),
+                5 => self.modelled_op(),
+                6 => self.select_stress(),
+                7 => self.pragma_op(),
+                _ => self.param_op(),
             }
         }
         if self.rng.bool() {
@@ -836,6 +988,89 @@ impl Fuzzer {
         } else if self.execute_logged("ROLLBACK").is_ok() {
             self.restore_transaction();
         }
+    }
+
+    /// Runs a safe `PRAGMA`, either introspective or a header setting.
+    fn pragma_op(&mut self) {
+        let table = self.stress.first().map(|table| table.name.clone());
+        match self.rng.below(8) {
+            0 => {
+                let _ = self.execute_logged("PRAGMA integrity_check");
+            }
+            1 => {
+                let version = self.rng.range_i64(0, 100);
+                let _ = self.execute_logged(&format!("PRAGMA user_version = {version}"));
+            }
+            2 => {
+                let _ = self.execute_logged("PRAGMA user_version");
+            }
+            3 => {
+                if let Some(table) = table {
+                    let _ = self.execute_logged(&format!("PRAGMA table_info({table})"));
+                }
+            }
+            4 => {
+                if let Some(table) = table {
+                    let _ = self.execute_logged(&format!("PRAGMA index_list({table})"));
+                }
+            }
+            5 => {
+                let _ = self.execute_logged("PRAGMA foreign_keys");
+            }
+            6 => {
+                let id = self.rng.range_i64(0, 1000);
+                let _ = self.execute_logged(&format!("PRAGMA application_id = {id}"));
+            }
+            _ => {
+                let _ = self.execute_logged("PRAGMA encoding");
+            }
+        }
+    }
+
+    /// Runs a parameterized read, exercising `?`, `?NNN` and named bindings.
+    fn param_op(&mut self) {
+        if self.stress.is_empty() {
+            return;
+        }
+        let (name, columns, _) = self.pick_stress();
+        let column = self.rng.pick(&columns).clone();
+        let value = match self.rng.below(3) {
+            0 => Value::Integer(self.rng.range_i64(-10, 10)),
+            1 => Value::Text((*self.rng.pick(TEXT_VALUES)).to_string()),
+            _ => Value::Null,
+        };
+        let (sql, params) = match self.rng.below(4) {
+            0 => (format!("SELECT count(*) FROM {name} WHERE {column} = ?"), {
+                let mut params = Params::new();
+                params.push(value);
+                params
+            }),
+            1 => (
+                format!("SELECT count(*) FROM {name} WHERE {column} = ?1"),
+                {
+                    let mut params = Params::new();
+                    params.push(value);
+                    params
+                },
+            ),
+            2 => (
+                format!("SELECT count(*) FROM {name} WHERE {column} = :v"),
+                {
+                    let mut params = Params::new();
+                    params.bind(":v", value);
+                    params
+                },
+            ),
+            _ => (
+                format!("SELECT count(*) FROM {name} WHERE {column} = @v"),
+                {
+                    let mut params = Params::new();
+                    params.bind("@v", value);
+                    params
+                },
+            ),
+        };
+        let _ = self.execute_logged_with_params(&sql, &params);
     }
 
     fn create_stress_table(&mut self) {
@@ -869,6 +1104,10 @@ impl Fuzzer {
             } else if self.rng.chance(6) {
                 definition.push_str(" UNIQUE");
                 unique_columns.push(column.clone());
+            }
+            if self.rng.chance(8) {
+                let collation = *self.rng.pick(&["BINARY", "NOCASE", "RTRIM"]);
+                write!(definition, " COLLATE {collation}").unwrap();
             }
             if self.rng.chance(5) {
                 definition.push_str(" NOT NULL");
@@ -1338,7 +1577,7 @@ impl Fuzzer {
         }
         let (name, columns, _) = self.pick_stress();
         let column = self.rng.pick(&columns).clone();
-        let sql = match self.rng.below(16) {
+        let sql = match self.rng.below(20) {
             0 => {
                 let limit = self.rng.below(5) + 1;
                 let filter = self.where_clause(&columns);
@@ -1390,6 +1629,30 @@ impl Fuzzer {
                      SELECT * FROM a UNION ALL SELECT * FROM b LIMIT 5"
                 )
             }
+            15 => {
+                let (other, other_columns, _) = self.pick_stress();
+                let other_column = self.rng.pick(&other_columns).clone();
+                format!(
+                    "SELECT {column} FROM {name} INTERSECT \
+                     SELECT {other_column} FROM {other} LIMIT 5"
+                )
+            }
+            16 => format!(
+                "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 4) \
+                 SELECT n, {column} FROM c, {name} LIMIT 5"
+            ),
+            17 => {
+                let (other, other_columns, _) = self.pick_stress();
+                let other_column = self.rng.pick(&other_columns).clone();
+                format!(
+                    "SELECT {column} FROM {name} \
+                     WHERE EXISTS (SELECT 1 FROM {other} WHERE {other_column} IS NOT NULL) LIMIT 5"
+                )
+            }
+            18 => format!(
+                "SELECT CASE WHEN {column} IS NULL THEN 'n' ELSE 'v' END, \
+                 CAST({column} AS TEXT) FROM {name} LIMIT 5"
+            ),
             _ => {
                 let indexes = self.indexes.clone();
                 if indexes.is_empty() {
@@ -1412,7 +1675,7 @@ impl Fuzzer {
         let column = self.rng.pick(columns).clone();
         let partition = self.rng.pick(columns).clone();
         let order = self.rng.pick(columns).clone();
-        match self.rng.below(4) {
+        match self.rng.below(6) {
             0 => format!(
                 "SELECT row_number() OVER (PARTITION BY {partition} ORDER BY {order} \
                  ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM {name} LIMIT 5"
@@ -1425,9 +1688,17 @@ impl Fuzzer {
                 "SELECT sum({column}) OVER (PARTITION BY {partition} ORDER BY {order} \
                  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM {name} LIMIT 5"
             ),
-            _ => format!(
+            3 => format!(
                 "SELECT {column}, count(*) OVER (PARTITION BY {partition}) \
                  FROM {name} ORDER BY {column} LIMIT 5"
+            ),
+            4 => format!(
+                "SELECT sum({column}) FILTER (WHERE {column} IS NOT NULL) \
+                 OVER (PARTITION BY {partition}) FROM {name} LIMIT 5"
+            ),
+            _ => format!(
+                "SELECT {column}, sum({column}) OVER w FROM {name} \
+                 WINDOW w AS (PARTITION BY {partition} ORDER BY {order}) LIMIT 5"
             ),
         }
     }
@@ -1495,9 +1766,27 @@ impl Fuzzer {
             return;
         }
         let (name, columns, _) = self.pick_stress();
+        let column = self.rng.pick(&columns).clone();
         let view = self.next_name("v");
-        let filter = self.where_clause(&columns);
-        let sql = format!("CREATE VIEW {view} AS SELECT * FROM {name} WHERE {filter}");
+        let sql = match self.rng.below(4) {
+            0 => {
+                let filter = self.where_clause(&columns);
+                format!("CREATE VIEW {view} AS SELECT * FROM {name} WHERE {filter}")
+            }
+            1 => {
+                let (other, other_columns, _) = self.pick_stress();
+                let other_column = self.rng.pick(&other_columns).clone();
+                format!(
+                    "CREATE VIEW {view}(x, y) AS SELECT a.{column}, b.{other_column} \
+                     FROM {name} AS a JOIN {other} AS b ON a.{column} = b.{other_column}"
+                )
+            }
+            2 => format!(
+                "CREATE VIEW {view} AS SELECT {column} FROM {name} \
+                 WHERE {column} IS NOT NULL ORDER BY {column} DESC"
+            ),
+            _ => format!("CREATE VIEW {view} AS SELECT * FROM {name} LIMIT 5"),
+        };
         if self.execute_logged(&sql).is_ok() {
             self.views.push(view);
         }
@@ -1521,10 +1810,26 @@ impl Fuzzer {
         };
         let trigger = self.next_name("g");
         let target = columns[1].clone();
-        let sql = format!(
-            "CREATE TRIGGER {trigger} AFTER INSERT ON {name} BEGIN \
-             UPDATE {name} SET {target} = {target} + 1 WHERE rowid = NEW.rowid; END"
-        );
+        let sql = match self.rng.below(4) {
+            0 => format!(
+                "CREATE TRIGGER {trigger} AFTER INSERT ON {name} BEGIN \
+                 UPDATE {name} SET {target} = {target} + 1 WHERE rowid = NEW.rowid; END"
+            ),
+            1 => format!(
+                "CREATE TRIGGER {trigger} AFTER UPDATE ON {name} WHEN NEW.rowid > 0 BEGIN \
+                 UPDATE {name} SET {target} = {target} WHERE rowid = NEW.rowid; END"
+            ),
+            2 => format!(
+                "CREATE TRIGGER {trigger} BEFORE INSERT ON {name} \
+                 WHEN NEW.{target} IS NOT NULL BEGIN \
+                 UPDATE {name} SET {target} = {target} WHERE rowid = NEW.rowid; END"
+            ),
+            _ => format!(
+                "CREATE TRIGGER {trigger} AFTER INSERT ON {name} BEGIN \
+                 UPDATE {name} SET {target} = {target} + 1 WHERE rowid = NEW.rowid; \
+                 UPDATE {name} SET {target} = {target} - 1 WHERE rowid = NEW.rowid; END"
+            ),
+        };
         let _ = self.execute_logged(&sql);
     }
 
@@ -1696,7 +2001,11 @@ fn run_program(seed: u64, statements: usize) {
     let mut fuzzer = Fuzzer::new(seed, &db);
     let outcome = catch_unwind(AssertUnwindSafe(|| fuzzer.run(statements)));
     if let Err(payload) = outcome {
-        eprintln!("fuzz failure for seed {seed:#x}; statement log:");
+        eprintln!(
+            "fuzz failure for seed {seed:#x}\n\
+             reproduce: FUZZ_SEED={seed:#x} FUZZ_ROUNDS={statements} cargo test --test fuzz\n\
+             statement log:"
+        );
         for statement in &fuzzer.log {
             eprintln!("  {statement}");
         }

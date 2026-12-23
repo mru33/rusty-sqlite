@@ -1,0 +1,785 @@
+#[allow(clippy::wildcard_imports)]
+use super::*;
+
+/// Collects the aggregate calls of an expression into `specs`.
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn collect_aggregates(
+    expr: &Expr,
+    specs: &mut Vec<AggregateSpec>,
+) -> Result<()> {
+    match expr {
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } if eval::is_aggregate(name, args.len()) => {
+            if *distinct {
+                return Err(Error::Unsupported("DISTINCT aggregate"));
+            }
+            if args.iter().any(contains_aggregate) {
+                return Err(Error::Unsupported("nested aggregate"));
+            }
+            let (arg, separator) = match args.as_slice() {
+                [arg] => (arg.clone(), None),
+                [arg, separator] if name.eq_ignore_ascii_case("group_concat") => {
+                    // The vector path evaluates the separator once per group;
+                    // a separator that changes per row stays on the scalar path.
+                    if !matches!(separator, Expr::Literal(_)) {
+                        return Err(Error::Unsupported("non-constant group_concat separator"));
+                    }
+                    (arg.clone(), Some(separator.clone()))
+                }
+                _ => return Err(Error::Function(name.clone())),
+            };
+            let spec = AggregateSpec {
+                name: name.clone(),
+                arg,
+                separator,
+            };
+            if !specs.iter().any(|existing| existing.same_as(&spec)) {
+                specs.push(spec);
+            }
+            Ok(())
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_aggregates(arg, specs)?;
+            }
+            Ok(())
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => collect_aggregates(expr, specs),
+        Expr::Binary { left, right, .. } => {
+            collect_aggregates(left, specs)?;
+            collect_aggregates(right, specs)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_aggregates(expr, specs)?;
+            collect_aggregates(low, specs)?;
+            collect_aggregates(high, specs)
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_aggregates(expr, specs)?;
+            for item in list {
+                collect_aggregates(item, specs)?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            collect_aggregates(expr, specs)?;
+            collect_aggregates(pattern, specs)?;
+            match escape {
+                Some(escape) => collect_aggregates(escape, specs),
+                None => Ok(()),
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                collect_aggregates(base, specs)?;
+            }
+            for (when, then) in whens {
+                collect_aggregates(when, specs)?;
+                collect_aggregates(then, specs)?;
+            }
+            match else_expr {
+                Some(else_expr) => collect_aggregates(else_expr, specs),
+                None => Ok(()),
+            }
+        }
+        Expr::Raise { message, .. } => match message {
+            Some(message) => collect_aggregates(message, specs),
+            None => Ok(()),
+        },
+        Expr::Row(items) => {
+            for item in items {
+                collect_aggregates(item, specs)?;
+            }
+            Ok(())
+        }
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Window { .. } => Ok(()),
+    }
+}
+
+pub(in crate::exec) fn is_aggregate_query(select: &Select, order_terms: &[(Expr, bool)]) -> bool {
+    !select.group_by.is_empty()
+        || select.having.is_some()
+        || select.items.iter().any(|item| {
+            matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate_through_windows(expr))
+        })
+        || order_terms.iter().any(|(expr, _)| contains_aggregate(expr))
+}
+
+/// Whether an expression contains a window function.
+pub(in crate::exec) fn contains_window(expr: &Expr) -> bool {
+    let recurse = contains_window;
+    match expr {
+        Expr::Window { .. } => true,
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::InSubquery { expr, .. } => recurse(expr),
+        Expr::Binary { left, right, .. } => recurse(left) || recurse(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => recurse(expr) || recurse(low) || recurse(high),
+        Expr::InList { expr, list, .. } => recurse(expr) || list.iter().any(recurse),
+        Expr::Row(items) => items.iter().any(recurse),
+        Expr::Function { args, .. } => args.iter().any(recurse),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => recurse(expr) || recurse(pattern) || escape.as_deref().is_some_and(recurse),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref().is_some_and(recurse)
+                || whens
+                    .iter()
+                    .any(|(when, then)| recurse(when) || recurse(then))
+                || else_expr.as_deref().is_some_and(recurse)
+        }
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(recurse),
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => false,
+    }
+}
+
+/// Whether an expression contains an aggregate outside any window.
+pub(in crate::exec) fn contains_aggregate(expr: &Expr) -> bool {
+    contains_aggregate_inner(expr, false)
+}
+
+/// Whether an expression contains an aggregate, including inside the
+/// arguments of a window function (which are evaluated after grouping).
+pub(in crate::exec) fn contains_aggregate_through_windows(expr: &Expr) -> bool {
+    contains_aggregate_inner(expr, true)
+}
+
+pub(in crate::exec) fn contains_aggregate_inner(expr: &Expr, through_windows: bool) -> bool {
+    let recurse = |expr: &Expr| contains_aggregate_inner(expr, through_windows);
+    match expr {
+        Expr::Function { name, args, .. } => {
+            eval::is_aggregate(name, args.len()) || args.iter().any(recurse)
+        }
+        // A window function is not itself an aggregate, but aggregates in
+        // its arguments count when the caller looks through windows.
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            through_windows
+                && (match &**function {
+                    Expr::Function { args, .. } => {
+                        args.iter().any(|arg| contains_aggregate_inner(arg, true))
+                    }
+                    other => contains_aggregate_inner(other, true),
+                } || filter
+                    .as_deref()
+                    .is_some_and(|filter| contains_aggregate_inner(filter, true))
+                    || window
+                        .partition_by
+                        .iter()
+                        .any(|expr| contains_aggregate_inner(expr, true))
+                    || window
+                        .order_by
+                        .iter()
+                        .any(|term| contains_aggregate_inner(&term.expr, true))
+                    || window.frame.as_ref().is_some_and(frame_contains_aggregate))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => recurse(expr) || recurse(pattern) || escape.as_deref().is_some_and(recurse),
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::InSubquery { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => recurse(expr),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref().is_some_and(recurse)
+                || whens
+                    .iter()
+                    .any(|(when, then)| recurse(when) || recurse(then))
+                || else_expr.as_deref().is_some_and(recurse)
+        }
+        Expr::Binary { left, right, .. } => recurse(left) || recurse(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => recurse(expr) || recurse(low) || recurse(high),
+        Expr::InList { expr, list, .. } => recurse(expr) || list.iter().any(recurse),
+        Expr::Row(items) => items.iter().any(recurse),
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(recurse),
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
+        | Expr::Literal(_)
+        | Expr::Column { .. } => false,
+    }
+}
+
+pub(in crate::exec) fn frame_contains_aggregate(frame: &FrameSpec) -> bool {
+    [&frame.start, &frame.end]
+        .into_iter()
+        .any(|bound| match bound {
+            FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                contains_aggregate_through_windows(expr)
+            }
+            FrameBound::UnboundedPreceding
+            | FrameBound::CurrentRow
+            | FrameBound::UnboundedFollowing => false,
+        })
+}
+
+/// Row indexes grouped by the GROUP BY keys, in key order.
+///
+/// SQLite sorts the groups by their keys (a sorter, not a hash table), so the
+/// output order is the key order, not the order the rows first produced a
+/// key. Keys compare with the BINARY collation here, which is the collation
+/// grouping equality uses. Without GROUP BY there is a single group, even
+/// when it is empty.
+pub(in crate::exec) fn group_indices(
+    source: &Source,
+    group_by: &[Expr],
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Vec<Vec<usize>>> {
+    if group_by.is_empty() {
+        return Ok(vec![(0..source.rows.len()).collect()]);
+    }
+    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
+    for (index, row) in source.rows.iter().enumerate() {
+        let scope = row_scope(&source.tables, row);
+        let context = RowContext::nested(&scope, outer);
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        let key = group_by
+            .iter()
+            .map(|expr| eval::eval_with(expr, &context, &mut hooks))
+            .collect::<Result<Vec<_>>>()?;
+
+        let hash = hash_values(&key);
+        let candidates = buckets.entry(hash).or_default();
+        let existing = candidates
+            .iter()
+            .copied()
+            .find(|&group| values_equal(&groups[group].0, &key));
+        if let Some(group) = existing {
+            groups[group].1.push(index);
+        } else {
+            candidates.push(groups.len());
+            groups.push((key, vec![index]));
+        }
+    }
+    groups.sort_by(|(left, _), (right, _)| compare_group_keys(left, right));
+    Ok(groups.into_iter().map(|(_, indices)| indices).collect())
+}
+
+/// Lexicographic comparison of two GROUP BY keys, like SQLite's sorter.
+fn compare_group_keys(left: &[Value], right: &[Value]) -> Ordering {
+    left.iter()
+        .zip(right)
+        .find_map(|(left, right)| match left.sort_cmp(right) {
+            Ordering::Equal => None,
+            ordering => Some(ordering),
+        })
+        .unwrap_or(Ordering::Equal)
+}
+
+/// Evaluates an expression that may contain aggregate functions over a
+/// group of rows.
+///
+/// Bare columns come from the row that supplied the group's single `min` or
+/// `max` extremum (SQLite's bare-column rule), or from the group's first row
+/// otherwise.
+pub(in crate::exec) fn eval_group(
+    expr: &Expr,
+    rows: &[&SourceRow],
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Value> {
+    let extremum = extremum_row(expr, rows, source, outer, pager)?;
+    let substituted = substitute_aggregates(expr, rows, source, outer, pager)?;
+    let empty_values: Vec<Value> = Vec::new();
+    let empty_scope: Vec<TableRow<'_>> = source
+        .tables
+        .iter()
+        .map(|table| TableRow {
+            name: &table.name,
+            columns: &table.columns,
+            values: &empty_values,
+            collations: &table.collations,
+            affinities: &table.affinities,
+            rowid: None,
+            hidden: &table.hidden,
+            merged: Vec::new(),
+        })
+        .collect();
+    let chosen = extremum
+        .and_then(|index| rows.get(index))
+        .or_else(|| rows.first());
+    let scope = match chosen {
+        Some(row) => row_scope(&source.tables, row),
+        None => empty_scope,
+    };
+    let context = RowContext::nested(&scope, outer);
+    let mut hooks = ExecutorHooks { pager };
+    eval::eval_with(&substituted, &context, &mut hooks)
+}
+
+/// The index of the row holding the extremum when `expr` contains exactly one
+/// `min`/`max` aggregate, so bare columns beside it follow that row.
+///
+/// SQLite decides this once per query ("exactly one `min()` or `max()`
+/// aggregate in the query"), but an expression is all this function sees, so
+/// it decides per expression. A `DISTINCT` extremum has no defined
+/// bare-column row.
+fn extremum_row(
+    expr: &Expr,
+    rows: &[&SourceRow],
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Option<usize>> {
+    let mut found = Vec::new();
+    collect_extrema(expr, &mut found);
+    if found.len() != 1 {
+        return Ok(None);
+    }
+    let (name, arg, distinct) = found[0];
+    if distinct {
+        return Ok(None);
+    }
+    let want_max = name.eq_ignore_ascii_case("max");
+    let collation = scope_collation(arg, &source.tables, outer);
+    let mut best: Option<(usize, Value)> = None;
+    for (index, row) in rows.iter().enumerate() {
+        let scope = row_scope(&source.tables, row);
+        let context = RowContext::nested(&scope, outer);
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        let value = eval::eval_with(arg, &context, &mut hooks)?;
+        if value.is_null() {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((_, current)) => {
+                let ordering = value.sort_cmp_with(current, collation);
+                if want_max {
+                    ordering == Ordering::Greater
+                } else {
+                    ordering == Ordering::Less
+                }
+            }
+        };
+        if replace {
+            best = Some((index, value));
+        }
+    }
+    Ok(best.map(|(index, _)| index))
+}
+
+/// Collects the `min`/`max` aggregate calls of an expression, with the
+/// argument expression and DISTINCT flag each was written with.
+fn collect_extrema<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, &'a Expr, bool)>) {
+    match expr {
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } if eval::is_aggregate(name, args.len()) => {
+            if args.len() == 1
+                && (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
+            {
+                found.push((name, &args[0], *distinct));
+            }
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_extrema(arg, found);
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => collect_extrema(expr, found),
+        Expr::Binary { left, right, .. } => {
+            collect_extrema(left, found);
+            collect_extrema(right, found);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_extrema(expr, found);
+            collect_extrema(low, found);
+            collect_extrema(high, found);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_extrema(expr, found);
+            for item in list {
+                collect_extrema(item, found);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            collect_extrema(expr, found);
+            collect_extrema(pattern, found);
+            if let Some(escape) = escape {
+                collect_extrema(escape, found);
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                collect_extrema(base, found);
+            }
+            for (when, then) in whens {
+                collect_extrema(when, found);
+                collect_extrema(then, found);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_extrema(else_expr, found);
+            }
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                collect_extrema(message, found);
+            }
+        }
+        Expr::Row(items) => {
+            for item in items {
+                collect_extrema(item, found);
+            }
+        }
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Window { .. } => {}
+    }
+}
+
+/// Replaces aggregate calls with their computed values.
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn substitute_aggregates(
+    expr: &Expr,
+    rows: &[&SourceRow],
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Expr> {
+    Ok(match expr {
+        Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::Parameter(parameter) => Expr::Parameter(parameter.clone()),
+        Expr::TriggerValue {
+            literal,
+            collation,
+            affinity,
+        } => Expr::TriggerValue {
+            literal: literal.clone(),
+            collation: collation.clone(),
+            affinity: affinity.clone(),
+        },
+        Expr::Column { table, name } => Expr::Column {
+            table: table.clone(),
+            name: name.clone(),
+        },
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } if eval::is_aggregate(name, args.len()) => Expr::Literal(value_to_literal(aggregate(
+            name, args, *distinct, rows, source, outer, pager,
+        )?)),
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| substitute_aggregates(arg, rows, source, outer, pager))
+                .collect::<Result<_>>()?,
+            distinct: *distinct,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => Expr::Like {
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
+            pattern: Box::new(substitute_aggregates(pattern, rows, source, outer, pager)?),
+            escape: escape
+                .as_ref()
+                .map(|escape| {
+                    substitute_aggregates(escape, rows, source, outer, pager).map(Box::new)
+                })
+                .transpose()?,
+        },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(substitute_aggregates(left, rows, source, outer, pager)?),
+            op: *op,
+            right: Box::new(substitute_aggregates(right, rows, source, outer, pager)?),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => Expr::Between {
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
+            low: Box::new(substitute_aggregates(low, rows, source, outer, pager)?),
+            high: Box::new(substitute_aggregates(high, rows, source, outer, pager)?),
+            not: *not,
+        },
+        Expr::Row(items) => Expr::Row(
+            items
+                .iter()
+                .map(|item| substitute_aggregates(item, rows, source, outer, pager))
+                .collect::<Result<_>>()?,
+        ),
+        Expr::InList { expr, list, not } => Expr::InList {
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
+            list: list
+                .iter()
+                .map(|item| substitute_aggregates(item, rows, source, outer, pager))
+                .collect::<Result<_>>()?,
+            not: *not,
+        },
+        Expr::Parenthesized(expr) => Expr::Parenthesized(Box::new(substitute_aggregates(
+            expr, rows, source, outer, pager,
+        )?)),
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
+            collation: collation.clone(),
+        },
+        Expr::Cast { expr, type_name } => Expr::Cast {
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
+            type_name: type_name.clone(),
+        },
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => Expr::Case {
+            base: base
+                .as_ref()
+                .map(|base| substitute_aggregates(base, rows, source, outer, pager).map(Box::new))
+                .transpose()?,
+            whens: whens
+                .iter()
+                .map(|(when, then)| {
+                    Ok((
+                        substitute_aggregates(when, rows, source, outer, pager)?,
+                        substitute_aggregates(then, rows, source, outer, pager)?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+            else_expr: else_expr
+                .as_ref()
+                .map(|expr| substitute_aggregates(expr, rows, source, outer, pager).map(Box::new))
+                .transpose()?,
+        },
+        Expr::Subquery(select) => Expr::Subquery(select.clone()),
+        Expr::Exists { subquery, not } => Expr::Exists {
+            subquery: subquery.clone(),
+            not: *not,
+        },
+        Expr::InSubquery {
+            expr,
+            subquery,
+            not,
+        } => Expr::InSubquery {
+            expr: Box::new(substitute_aggregates(expr, rows, source, outer, pager)?),
+            subquery: subquery.clone(),
+            not: *not,
+        },
+        Expr::Raise { action, message } => Expr::Raise {
+            action: *action,
+            message: message
+                .as_ref()
+                .map(|message| {
+                    substitute_aggregates(message, rows, source, outer, pager).map(Box::new)
+                })
+                .transpose()?,
+        },
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            let mut window = window.clone();
+            for expr in &mut window.partition_by {
+                *expr = substitute_aggregates(expr, rows, source, outer, pager)?;
+            }
+            for term in &mut window.order_by {
+                term.expr = substitute_aggregates(&term.expr, rows, source, outer, pager)?;
+            }
+            if let Some(frame) = &mut window.frame {
+                for bound in [&mut frame.start, &mut frame.end] {
+                    match bound {
+                        FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                            **expr = substitute_aggregates(expr, rows, source, outer, pager)?;
+                        }
+                        FrameBound::UnboundedPreceding
+                        | FrameBound::CurrentRow
+                        | FrameBound::UnboundedFollowing => {}
+                    }
+                }
+            }
+            Expr::Window {
+                function: Box::new(substitute_aggregates(function, rows, source, outer, pager)?),
+                filter: filter
+                    .as_ref()
+                    .map(|filter| {
+                        substitute_aggregates(filter, rows, source, outer, pager).map(Box::new)
+                    })
+                    .transpose()?,
+                window,
+            }
+        }
+    })
+}
+
+pub(in crate::exec) fn value_to_literal(value: Value) -> Literal {
+    match value {
+        Value::Null => Literal::Null,
+        Value::Integer(value) => Literal::Integer(value),
+        Value::Real(value) => Literal::Real(value),
+        Value::Text(value) => Literal::Text(value),
+        Value::Blob(value) => Literal::Blob(value),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn aggregate(
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+    rows: &[&SourceRow],
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Value> {
+    let lower = name.to_ascii_lowercase();
+
+    if lower == "count"
+        && args.len() == 1
+        && matches!(&args[0], Expr::Column { table: None, name } if name == "*")
+    {
+        return Ok(Value::Integer(rows.len() as i64));
+    }
+    if distinct && args.len() != 1 {
+        return Err(Error::Message(
+            "DISTINCT aggregates must have exactly one argument".to_owned(),
+        ));
+    }
+    if args.len() != 1 && !(lower == "group_concat" && args.len() == 2) {
+        return Err(Error::Function(name.to_owned()));
+    }
+
+    let collation = scope_collation(&args[0], &source.tables, outer);
+
+    if lower == "group_concat" && args.len() == 2 {
+        // The separator is evaluated per row and sits in front of every value
+        // after the first, so a varying second argument is honoured.
+        let mut accumulator = Accumulator::new(name, None)?;
+        for row in rows {
+            let scope = row_scope(&source.tables, row);
+            let context = RowContext::nested(&scope, outer);
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            let value = eval::eval_with(&args[0], &context, &mut hooks)?;
+            let separator = eval::eval_with(&args[1], &context, &mut hooks)?;
+            accumulator.step_concat(&value, Some(&separator));
+        }
+        return accumulator.finish();
+    }
+
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        let scope = row_scope(&source.tables, row);
+        let context = RowContext::nested(&scope, outer);
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        values.push(eval::eval_with(&args[0], &context, &mut hooks)?);
+    }
+
+    if distinct {
+        let mut unique: Vec<Value> = Vec::with_capacity(values.len());
+        for value in values {
+            if !unique
+                .iter()
+                .any(|seen| seen.sort_cmp(&value) == Ordering::Equal)
+            {
+                unique.push(value);
+            }
+        }
+        values = unique;
+    }
+
+    let mut accumulator = Accumulator::new(name, None)?.with_collation(collation);
+    for value in &values {
+        accumulator.step(value);
+    }
+    accumulator.finish()
+}
+
+/// Folds already-evaluated argument values into an aggregate result.
+pub(in crate::exec) fn aggregate_values(
+    name: &str,
+    values: &[Value],
+    separator: Option<String>,
+) -> Result<Value> {
+    let mut accumulator = Accumulator::new(name, separator)?;
+    for value in values {
+        accumulator.step(value);
+    }
+    accumulator.finish()
+}

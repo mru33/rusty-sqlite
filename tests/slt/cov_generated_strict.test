@@ -1,0 +1,116 @@
+# Generated columns and STRICT tables.
+
+hash-threshold 100
+
+# VIRTUAL and STORED generated columns.
+statement ok
+CREATE TABLE g(
+  a INTEGER,
+  b INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL,
+  c TEXT AS (a || '!') STORED
+)
+
+statement ok
+INSERT INTO g(a) VALUES (3),(5),(NULL)
+
+query III rowsort
+SELECT a, b, c FROM g
+----
+3 6 3!
+5 10 5!
+NULL NULL NULL
+
+# Generated columns can be filtered and ordered like stored ones.
+query I nosort
+SELECT a FROM g WHERE b > 6 ORDER BY a
+----
+5
+
+query I nosort
+SELECT a FROM g WHERE c = '3!' ORDER BY a
+----
+3
+
+# Updating the base column refreshes the generated value.
+statement ok
+UPDATE g SET a = 10 WHERE a = 3
+
+query III rowsort
+SELECT a, b, c FROM g
+----
+10 20 10!
+5 10 5!
+NULL NULL NULL
+
+# You cannot write to a generated column.
+statement error
+INSERT INTO g(a, b) VALUES (1, 2)
+
+# Generated columns are omitted from an INSERT that names no columns only if
+# they can be computed; here we rely on the base column defaulting to NULL.
+statement ok
+INSERT INTO g(a) VALUES (7)
+
+query III rowsort
+SELECT a, b, c FROM g
+----
+10 20 10!
+5 10 5!
+7 14 7!
+NULL NULL NULL
+
+# STRICT tables enforce declared types.
+statement ok
+CREATE TABLE st(id INTEGER PRIMARY KEY, v TEXT NOT NULL, n INT) STRICT
+
+statement ok
+INSERT INTO st VALUES (1,'x',10),(2,'y',20)
+
+query ITI nosort
+SELECT id, v, n FROM st ORDER BY id
+----
+1 x 10
+2 y 20
+
+# A value that cannot be losslessly stored as the declared type is rejected.
+statement error
+INSERT INTO st VALUES (3, 'z', 'not an int')
+
+statement error
+INSERT INTO st VALUES ('not an int', 'z', 3)
+
+# REAL accepts an integer and stores it as a real.
+statement ok
+CREATE TABLE sr(x REAL) STRICT
+
+statement ok
+INSERT INTO sr VALUES (1), (2.5)
+
+query R rowsort
+SELECT x FROM sr
+----
+1.000
+2.500
+
+# STRICT tables still apply NOT NULL and PRIMARY KEY constraints.
+statement error
+INSERT INTO st VALUES (1, 'dup', 0)
+
+statement error
+INSERT INTO st VALUES (4, NULL, 0)
+
+# ANY is a valid STRICT type that accepts any storage class.
+statement ok
+CREATE TABLE sa(x ANY) STRICT
+
+statement ok
+INSERT INTO sa VALUES (1),('two'),(3.5),(NULL),(x'00')
+
+query T rowsort
+SELECT typeof(x) FROM sa
+----
+blob
+integer
+null
+real
+text

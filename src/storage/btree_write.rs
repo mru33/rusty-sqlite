@@ -5,7 +5,7 @@
 //! Splits propagate up the search path and a root split keeps the root page
 //! number stable by copying its content into two new children.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashSet};
 
 use crate::{
     error::{Error, Result},
@@ -188,6 +188,16 @@ fn interior_child(cell: &[u8]) -> Result<u32> {
     Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+/// Space a cell occupies on a page.
+///
+/// SQLite never lets a cell be shorter than four bytes, so a tiny cell (for
+/// example a one-byte payload with a one-byte rowid) is padded. The reader
+/// still only parses the real bytes, but the padding keeps cell boundaries
+/// from overlapping once SQLite applies its four-byte minimum.
+fn cell_space(cell: &[u8]) -> usize {
+    cell.len().max(4)
+}
+
 /// Length of a cell in bytes.
 fn cell_len(kind: TreeKind, cell: &[u8], interior: bool, usable: u32) -> Result<usize> {
     match (kind, interior) {
@@ -239,7 +249,7 @@ fn split_point(cells: &[Vec<u8>], kind: u8, header_offset: usize) -> usize {
     } else {
         8
     };
-    let total: usize = cells.iter().map(Vec::len).sum();
+    let total: usize = cells.iter().map(|cell| cell_space(cell)).sum();
     let mut best = 1;
     let mut best_cost = usize::MAX;
     let mut prefix = 0;
@@ -655,7 +665,18 @@ impl<'p> BtreeWriter<'p> {
             self.free_cell_overflow(&removed)?;
         }
 
-        if !cells.is_empty() || path.leaf == self.root {
+        if !cells.is_empty() {
+            // A half-empty page wastes space: share its cells with a sibling,
+            // or merge the pair when it fits on one page.
+            if self.underfull(path.leaf, self.kind.leaf(), &cells)
+                && self.try_rebalance_leaf(path, &cells)?
+            {
+                return Ok(true);
+            }
+            self.write_cells(path.leaf, self.kind.leaf(), &cells, None)?;
+            return Ok(true);
+        }
+        if path.leaf == self.root {
             self.write_cells(path.leaf, self.kind.leaf(), &cells, None)?;
             return Ok(true);
         }
@@ -689,7 +710,9 @@ impl<'p> BtreeWriter<'p> {
                 }
                 cells.remove(child_index);
             } else if !cells.is_empty() {
-                let separator = cells.pop().expect("cells is not empty");
+                let Some(separator) = cells.pop() else {
+                    return Err(Error::InvalidDatabase("interior page lost all children"));
+                };
                 let left = interior_child(&separator)?;
                 if !self.merge_separator_into_leaf(left, &separator, false)? {
                     self.write_cells(path.leaf, self.kind.leaf(), &[], None)?;
@@ -703,7 +726,9 @@ impl<'p> BtreeWriter<'p> {
         } else if child_index < cells.len() {
             cells.remove(child_index);
         } else if !cells.is_empty() {
-            let last = cells.pop().expect("cells is not empty");
+            let Some(last) = cells.pop() else {
+                return Err(Error::InvalidDatabase("interior page lost all children"));
+            };
             rightmost = Some(interior_child(&last)?);
         } else {
             return Err(Error::InvalidDatabase("interior page lost all children"));
@@ -717,12 +742,9 @@ impl<'p> BtreeWriter<'p> {
 
         let survivor = rightmost.ok_or(Error::InvalidDatabase("interior page has no children"))?;
         if parent == self.root {
-            if parent == 1 {
-                return Err(Error::Unsupported("modifying the schema b-tree"));
-            }
-            let child_page = self.pager.read_page(survivor)?;
-            self.pager.write_page(parent, &child_page)?;
-            self.pager.free_page(survivor)?;
+            // The root has a single child left: it becomes that child, keeping
+            // the root page number stable.
+            self.collapse_root(parent, survivor)?;
             self.pager.free_page(path.leaf)?;
             return Ok(true);
         }
@@ -737,26 +759,54 @@ impl<'p> BtreeWriter<'p> {
             return Ok(true);
         }
 
-        // Replace the parent by its surviving child in the grandparent.
-        let (grandparent, parent_index) = levels[levels.len() - 2];
-        let (_, mut grandparent_cells, mut grandparent_rightmost) = self.read_cells(grandparent)?;
-        if parent_index < grandparent_cells.len() {
-            let tail = grandparent_cells[parent_index][4..].to_vec();
-            let mut replacement = survivor.to_be_bytes().to_vec();
-            replacement.extend_from_slice(&tail);
-            grandparent_cells[parent_index] = replacement;
-        } else {
-            grandparent_rightmost = Some(survivor);
-        }
-        self.write_cells(
-            grandparent,
-            self.kind.interior(),
-            &grandparent_cells,
-            grandparent_rightmost,
-        )?;
-        self.pager.free_page(parent)?;
-        self.pager.free_page(path.leaf)?;
+        // The parent has no separator left. Splicing its only child into the
+        // grandparent would leave the subtree one level too shallow, so
+        // rebuild the table from its remaining rows instead.
+        self.rebuild_table()?;
         Ok(true)
+    }
+
+    /// Rebuilds a table tree from its remaining leaf cells.
+    ///
+    /// Used when a collapsed interior page cannot be removed without
+    /// unbalancing the tree. Existing overflow chains are reused, because the
+    /// raw leaf cells are reinserted unchanged.
+    fn rebuild_table(&mut self) -> Result<()> {
+        let mut entries = Vec::new();
+        let mut pages = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![self.root];
+        while let Some(pgno) = stack.pop() {
+            // A page reached twice would be freed twice.
+            if !seen.insert(pgno) {
+                return Err(Error::InvalidDatabase("b-tree page is referenced twice"));
+            }
+            let (kind, cells, rightmost) = self.read_cells(pgno)?;
+            pages.push(pgno);
+            if kind == self.kind.leaf() {
+                entries.extend(cells);
+            } else if kind == self.kind.interior() {
+                for cell in &cells {
+                    stack.push(interior_child(cell)?);
+                }
+                if let Some(rightmost) = rightmost {
+                    stack.push(rightmost);
+                }
+            } else {
+                return Err(Error::InvalidDatabase("mismatched b-tree page kind"));
+            }
+        }
+
+        for page in pages {
+            if page != self.root {
+                self.pager.free_page(page)?;
+            }
+        }
+        self.write_cells(self.root, self.kind.leaf(), &[], None)?;
+        for entry in entries {
+            self.insert_cell(entry)?;
+        }
+        Ok(())
     }
 
     /// Rebuilds an index tree from its remaining entries.
@@ -769,8 +819,13 @@ impl<'p> BtreeWriter<'p> {
     fn rebuild_index(&mut self) -> Result<()> {
         let mut entries = Vec::new();
         let mut pages = Vec::new();
+        let mut seen = HashSet::new();
         let mut stack = vec![self.root];
         while let Some(pgno) = stack.pop() {
+            // A page reached twice would be freed twice.
+            if !seen.insert(pgno) {
+                return Err(Error::InvalidDatabase("b-tree page is referenced twice"));
+            }
             let (kind, cells, rightmost) = self.read_cells(pgno)?;
             pages.push(pgno);
             if kind == self.kind.leaf() {
@@ -837,15 +892,27 @@ impl<'p> BtreeWriter<'p> {
         Ok(true)
     }
 
-    /// Tries to make room by sharing cells with a sibling page instead of
-    /// splitting. Returns whether the pages were rewritten.
-    fn try_rebalance_leaf(&mut self, path: &LeafPath, cells: &[Vec<u8>]) -> Result<bool> {
-        // An index interior separator is itself a data entry, so sharing
-        // cells with a sibling would have to move that entry too. Skip
-        // redistribution for index trees and split instead.
-        if self.kind == TreeKind::Index {
-            return Ok(false);
+    /// Whether a page uses less than half of the usable space.
+    fn underfull(&self, pgno: u32, kind: u8, cells: &[Vec<u8>]) -> bool {
+        if pgno == self.root {
+            return false;
         }
+        let header_offset = if pgno == 1 { 100 } else { 0 };
+        let header = if matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX) {
+            12
+        } else {
+            8
+        };
+        let content: usize = cells.iter().map(|cell| cell_space(cell)).sum();
+        let used = header_offset + header + cells.len() * 2 + content;
+        used * 2 < self.pager.header().usable_size() as usize
+    }
+
+    /// Tries to make room by sharing cells with a sibling page instead of
+    /// splitting, or by merging the pair when it fits on one page.
+    ///
+    /// Returns whether the pages were rewritten.
+    fn try_rebalance_leaf(&mut self, path: &LeafPath, cells: &[Vec<u8>]) -> Result<bool> {
         let Some(&(parent, child_index)) = path.interior.last() else {
             return Ok(false);
         };
@@ -868,46 +935,51 @@ impl<'p> BtreeWriter<'p> {
         if child_index < n {
             let right = child(child_index + 1)?;
             let (kind, right_cells, _) = self.read_cells(right)?;
-            if kind == self.kind.leaf()
-                && self.merge_leaf_pair(
-                    path.leaf,
-                    cells,
-                    right,
-                    &right_cells,
-                    parent,
-                    child_index,
-                    &parent_cells,
-                    parent_rightmost,
-                )?
-            {
+            if kind != self.kind.leaf() {
+                return Err(Error::InvalidDatabase("expected a leaf page"));
+            }
+            if self.rebalance_leaf_pair(
+                path.leaf,
+                cells,
+                right,
+                &right_cells,
+                parent,
+                child_index,
+                &parent_cells,
+                parent_rightmost,
+            )? {
                 return Ok(true);
             }
         }
         if child_index > 0 {
             let left = child(child_index - 1)?;
             let (kind, left_cells, _) = self.read_cells(left)?;
-            if kind == self.kind.leaf()
-                && self.merge_leaf_pair(
-                    left,
-                    &left_cells,
-                    path.leaf,
-                    cells,
-                    parent,
-                    child_index - 1,
-                    &parent_cells,
-                    parent_rightmost,
-                )?
-            {
+            if kind != self.kind.leaf() {
+                return Err(Error::InvalidDatabase("expected a leaf page"));
+            }
+            if self.rebalance_leaf_pair(
+                left,
+                &left_cells,
+                path.leaf,
+                cells,
+                parent,
+                child_index - 1,
+                &parent_cells,
+                parent_rightmost,
+            )? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Redistributes the cells of two leaf siblings. Writes nothing unless
-    /// both pages and the parent separator all fit.
-    #[allow(clippy::too_many_arguments)]
-    fn merge_leaf_pair(
+    /// Merges or redistributes two adjacent leaf siblings.
+    ///
+    /// For an index tree the interior separator between them is a real entry,
+    /// so it takes part in the redistribution. Writes nothing unless every
+    /// affected page still fits.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn rebalance_leaf_pair(
         &mut self,
         left_page: u32,
         left_cells: &[Vec<u8>],
@@ -918,29 +990,111 @@ impl<'p> BtreeWriter<'p> {
         parent_cells: &[Vec<u8>],
         parent_rightmost: u32,
     ) -> Result<bool> {
+        let separator = parent_cells
+            .get(separator_index)
+            .ok_or(Error::InvalidDatabase("separator index out of range"))?;
+        // Entries of the pair in key order. An index interior separator is a
+        // real entry, while a table one is a redundant maximum rowid.
         let mut combined = left_cells.to_vec();
-        combined.extend_from_slice(right_cells);
-        let mid = split_point(&combined, self.kind.leaf(), 0);
-        let mut left = combined;
-        let right = left.split_off(mid);
-        if left.is_empty() || right.is_empty() {
-            return Ok(false);
+        if self.kind == TreeKind::Index {
+            combined.push(
+                separator
+                    .get(4..)
+                    .ok_or(Error::InvalidDatabase("truncated interior cell"))?
+                    .to_vec(),
+            );
         }
-        if !self.fits(left_page, self.kind.leaf(), &left)
-            || !self.fits(right_page, self.kind.leaf(), &right)
-        {
+        combined.extend_from_slice(right_cells);
+        if combined.is_empty() {
             return Ok(false);
         }
 
-        let separator = self.separator_from_leaf(left.last().expect("non-empty"), left_page)?;
+        // Everything fits on one page: keep the right page, drop the left one
+        // and the separator. The parent pointer that used to name the right
+        // page stays valid, and its key is still the subtree maximum.
+        if self.fits(right_page, self.kind.leaf(), &combined)
+            && (parent_cells.len() > 1 || parent == self.root)
+        {
+            self.write_cells(right_page, self.kind.leaf(), &combined, None)?;
+            let mut new_parent = parent_cells.to_vec();
+            new_parent.remove(separator_index);
+            if new_parent.is_empty() {
+                // The root lost its last separator: it becomes its only child.
+                self.collapse_root(parent, right_page)?;
+            } else {
+                self.write_cells(
+                    parent,
+                    self.kind.interior(),
+                    &new_parent,
+                    Some(parent_rightmost),
+                )?;
+            }
+            self.pager.free_page(left_page)?;
+            return Ok(true);
+        }
+
+        // Otherwise balance the entries over the two pages, updating the
+        // separator to the new boundary.
+        let total: usize = combined.iter().map(Vec::len).sum();
+        let mut best: Option<(usize, usize, Vec<u8>)> = None;
+        let mut best_cost = usize::MAX;
+        let mut prefix = 0;
+        if self.kind == TreeKind::Index {
+            for index in 1..combined.len().saturating_sub(1) {
+                prefix += combined[index - 1].len();
+                let left = &combined[..index];
+                let right = &combined[index + 1..];
+                if !self.fits(left_page, self.kind.leaf(), left)
+                    || !self.fits(right_page, self.kind.leaf(), right)
+                {
+                    continue;
+                }
+                let left_bytes = prefix;
+                let right_bytes = total - prefix - combined[index].len();
+                let cost = (8 + index * 2 + left_bytes)
+                    .max(8 + (combined.len() - index - 1) * 2 + right_bytes);
+                if cost < best_cost {
+                    best_cost = cost;
+                    let mut cell = left_page.to_be_bytes().to_vec();
+                    cell.extend_from_slice(&combined[index]);
+                    best = Some((index, index + 1, cell));
+                }
+            }
+        } else {
+            for index in 1..combined.len() {
+                prefix += combined[index - 1].len();
+                let left = &combined[..index];
+                let right = &combined[index..];
+                if !self.fits(left_page, self.kind.leaf(), left)
+                    || !self.fits(right_page, self.kind.leaf(), right)
+                {
+                    continue;
+                }
+                let cost = (8 + index * 2 + prefix)
+                    .max(8 + (combined.len() - index) * 2 + (total - prefix));
+                if cost < best_cost {
+                    best_cost = cost;
+                    let cell = self.separator_from_leaf(&combined[index - 1], left_page)?;
+                    best = Some((index, index, cell));
+                }
+            }
+        }
+        let Some((left_end, right_start, separator_cell)) = best else {
+            return Ok(false);
+        };
+        let left = &combined[..left_end];
+        let right = &combined[right_start..];
+        if left.is_empty() || right.is_empty() {
+            return Ok(false);
+        }
         let mut new_parent = parent_cells.to_vec();
-        new_parent[separator_index] = separator;
+        new_parent[separator_index] = separator_cell;
         if !self.fits(parent, self.kind.interior(), &new_parent) {
             return Ok(false);
         }
 
-        self.write_cells(left_page, self.kind.leaf(), &left, None)?;
-        self.write_cells(right_page, self.kind.leaf(), &right, None)?;
+        self.write_cells(left_page, self.kind.leaf(), left, None)?;
+        self.write_cells(right_page, self.kind.leaf(), right, None)?;
         self.write_cells(
             parent,
             self.kind.interior(),
@@ -948,6 +1102,13 @@ impl<'p> BtreeWriter<'p> {
             Some(parent_rightmost),
         )?;
         Ok(true)
+    }
+
+    /// Replaces an interior root by its only child.
+    fn collapse_root(&mut self, root: u32, survivor: u32) -> Result<()> {
+        let (kind, cells, rightmost) = self.read_cells(survivor)?;
+        self.write_cells(root, kind, &cells, rightmost)?;
+        self.pager.free_page(survivor)
     }
 
     fn find_leaf_for(&mut self, key: CellKey<'_>) -> Result<LeafPath> {
@@ -1056,7 +1217,7 @@ impl<'p> BtreeWriter<'p> {
         } else {
             8
         };
-        let content: usize = cells.iter().map(Vec::len).sum();
+        let content: usize = cells.iter().map(|cell| cell_space(cell)).sum();
         header_offset + header_size + cells.len() * 2 + content
             <= self.pager.header().usable_size() as usize
     }
@@ -1073,7 +1234,7 @@ impl<'p> BtreeWriter<'p> {
         let header_offset = if pgno == 1 { 100 } else { 0 };
         let interior = matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
         let header_size = if interior { 12 } else { 8 };
-        let content: usize = cells.iter().map(Vec::len).sum();
+        let content: usize = cells.iter().map(|cell| cell_space(cell)).sum();
         if header_offset + header_size + cells.len() * 2 + content > usable {
             return Err(Error::InvalidDatabase("b-tree page overflow"));
         }
@@ -1107,7 +1268,9 @@ impl<'p> BtreeWriter<'p> {
 
         let mut offset = usable;
         for (index, cell) in cells.iter().enumerate() {
-            offset -= cell.len();
+            // SQLite never lets a cell be shorter than four bytes, so pad
+            // tiny cells; the extra byte stays zero.
+            offset -= cell_space(cell);
             page[offset..offset + cell.len()].copy_from_slice(cell);
             let pointer = u16::try_from(offset)
                 .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
@@ -1277,7 +1440,8 @@ impl<'p> BtreeWriter<'p> {
             return Ok(None);
         }
 
-        let SplitPlan { groups, promoted } = self.plan_split(cells, kind, 0)?;
+        let header_offset = if pgno == 1 { 100 } else { 0 };
+        let SplitPlan { groups, promoted } = self.plan_split(cells, kind, header_offset)?;
         let interior = matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
         let promoting = kind != PAGE_LEAF_TABLE;
 
@@ -1328,7 +1492,8 @@ impl<'p> BtreeWriter<'p> {
         cells: &[Vec<u8>],
         rightmost: Option<u32>,
     ) -> Result<()> {
-        let SplitPlan { groups, promoted } = self.plan_split(cells, kind, 0)?;
+        let header_offset = if root == 1 { 100 } else { 0 };
+        let SplitPlan { groups, promoted } = self.plan_split(cells, kind, header_offset)?;
         let interior = matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
         let promoting = kind != PAGE_LEAF_TABLE;
 
@@ -1367,7 +1532,10 @@ impl<'p> BtreeWriter<'p> {
                 group_rightmost[index],
             )?;
         }
-        let last = *pages.last().expect("a split has at least one page");
+        let last = pages
+            .last()
+            .copied()
+            .ok_or(Error::InvalidDatabase("a split has no pages"))?;
         self.write_cells(root, self.kind.interior(), &separators, Some(last))
     }
 }
@@ -1383,4 +1551,134 @@ pub fn create_empty_tree(pager: &mut Pager, kind: TreeKind) -> Result<u32> {
     };
     writer.write_cells(pgno, kind.leaf(), &[], None)?;
     Ok(pgno)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf};
+
+    use crate::storage::btree::TableCursor;
+
+    use super::*;
+
+    fn temp_pager(name: &str, page_size: u32) -> (PathBuf, Pager) {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-btree-write-unit-{}-{name}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.db");
+        let _ = fs::remove_file(&db);
+        let pager = Pager::open_or_create_with(&db, page_size, 0).unwrap();
+        (dir, pager)
+    }
+
+    #[test]
+    fn cell_space_has_a_four_byte_minimum() {
+        assert_eq!(cell_space(&[]), 4);
+        assert_eq!(cell_space(&[1, 2]), 4);
+        assert_eq!(cell_space(&[1, 2, 3, 4]), 4);
+        assert_eq!(cell_space(&[0; 5]), 5);
+    }
+
+    #[test]
+    fn operations_of_the_wrong_tree_kind_are_rejected() {
+        let (dir, mut pager) = temp_pager("wrong-kind", 4096);
+        let table_root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        let index_root = create_empty_tree(&mut pager, TreeKind::Index).unwrap();
+
+        let mut table = BtreeWriter::table(&mut pager, table_root);
+        assert!(matches!(
+            table.insert_entry(&[1]),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            table.delete_entry(&[1]),
+            Err(Error::Unsupported(_))
+        ));
+        let mut index = BtreeWriter::index(&mut pager, index_root);
+        assert!(matches!(
+            index.insert_row(1, &[1]),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(index.delete_row(1), Err(Error::Unsupported(_))));
+
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn root_split_on_page_one_keeps_the_database_header() {
+        let (dir, mut pager) = temp_pager("page-one-root", 512);
+        let header = pager.read_page(1).unwrap()[..100].to_vec();
+        let rows: Vec<(i64, Vec<u8>)> = (1..=200)
+            .map(|rowid| (rowid, vec![u8::try_from(rowid % 251).unwrap(); 20]))
+            .collect();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, 1);
+            for (rowid, payload) in &rows {
+                writer.insert_row(*rowid, payload).unwrap();
+            }
+        }
+        // The database header is not b-tree cell content.
+        assert_eq!(pager.read_page(1).unwrap()[..100], header);
+
+        let mut seen = Vec::new();
+        {
+            let mut cursor = TableCursor::new(&mut pager, 1).unwrap();
+            while let Some(row) = cursor.next_row() {
+                seen.push(row.unwrap());
+            }
+        }
+        assert_eq!(seen, rows);
+
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tiny_cells_keep_sqlite_four_byte_spacing() {
+        let (dir, mut pager) = temp_pager("tiny-cells", 512);
+        let root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            for rowid in 1..=40 {
+                writer.insert_row(rowid, &[0x2a]).unwrap();
+            }
+        }
+
+        let usable = pager.header().usable_size();
+        let mut stack = vec![root];
+        while let Some(pgno) = stack.pop() {
+            let page = pager.read_page(pgno).unwrap();
+            let header = PageHeader::parse(&page, pgno).unwrap();
+            header.validate(&page, usable).unwrap();
+            let interior = matches!(header.kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
+            let mut spans = Vec::new();
+            for index in 0..header.n_cells {
+                let pointer = header.cell_pointer(&page, index).unwrap();
+                let cell = &page[pointer..];
+                let len = cell_len(TreeKind::Table, cell, interior, usable).unwrap();
+                spans.push((pointer, pointer + cell_space(&cell[..len])));
+                if interior {
+                    stack.push(interior_child(cell).unwrap());
+                }
+            }
+            if interior {
+                stack.push(read_be_u32(&page, header.header_offset + 8).unwrap());
+            }
+            spans.sort_unstable();
+            for pair in spans.windows(2) {
+                assert!(
+                    pair[0].1 <= pair[1].0,
+                    "page {pgno}: cell ending at {} overlaps the cell at {}",
+                    pair[0].1,
+                    pair[1].0
+                );
+            }
+        }
+
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
 }

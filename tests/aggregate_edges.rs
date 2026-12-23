@@ -73,6 +73,16 @@ const SCHEMA: &str = "\
         (NULL, 0.0, '', NULL, 0);\
     CREATE TABLE ov(x INTEGER);\
     INSERT INTO ov VALUES (9223372036854775807), (1);\
+    CREATE TABLE ovr(x);\
+    INSERT INTO ovr VALUES (9223372036854775807), (1), (1.0);\
+    CREATE TABLE big(x INTEGER);\
+    INSERT INTO big VALUES (9007199254740993), (1);\
+    CREATE TABLE prec(x REAL);\
+    INSERT INTO prec VALUES (1e16), (3.0), (-1e16);\
+    CREATE TABLE c(v TEXT);\
+    INSERT INTO c VALUES ('B'), ('a'), ('a '), (NULL), ('A');\
+    CREATE TABLE nc(v TEXT COLLATE NOCASE);\
+    INSERT INTO nc VALUES ('B'), ('a'), ('A');\
     CREATE TABLE empty(i INTEGER, t TEXT);\
     CREATE TABLE allnull(v);\
     INSERT INTO allnull VALUES (NULL), (NULL);";
@@ -147,6 +157,42 @@ const QUERIES: &[&str] = &[
     "SELECT group_concat(i), group_concat(t, '-') FROM empty",
     "SELECT group_concat(i) FROM (SELECT i FROM a WHERE i IS NOT NULL ORDER BY i DESC)",
     "SELECT group_concat(t) FROM (SELECT t FROM a WHERE t IS NOT NULL ORDER BY t)",
+    // group_concat: the separator is the second argument of each row, and a
+    // NULL separator adds nothing. Subqueries keep these on the scalar path.
+    "SELECT group_concat(t, i) FROM (SELECT * FROM a)",
+    "SELECT group_concat(t, i) FROM a",
+    "SELECT group_concat(t, n) FROM (SELECT * FROM a)",
+    "SELECT group_concat(x, s) FROM (SELECT 'a' AS x, '-' AS s UNION ALL SELECT 'b', NULL UNION ALL SELECT 'c', '+')",
+    "SELECT group_concat(x, s) FROM (SELECT NULL AS x, '-' AS s UNION ALL SELECT 'b', '+')",
+    "SELECT group_concat(t, ' | ') FROM (SELECT * FROM a)",
+    // sum: overflow only errors while no REAL has arrived, and an integral
+    // REAL keeps sum() REAL.
+    "SELECT sum(x), typeof(sum(x)) FROM ovr",
+    "SELECT sum(x), typeof(sum(x)) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT 1 UNION ALL SELECT 1.0)",
+    "SELECT sum(x), typeof(sum(x)) FROM (SELECT 1.0 AS x UNION ALL SELECT 9223372036854775807 UNION ALL SELECT 1)",
+    "SELECT sum(x), typeof(sum(x)) FROM (SELECT 2.0 AS x)",
+    // avg/total: compensated summation and an exact integer total before the
+    // division, and no overflow error.
+    "SELECT sum(x), avg(x), total(x) FROM prec",
+    "SELECT avg(x), total(x) FROM (SELECT 1e16 AS x UNION ALL SELECT 3.0 UNION ALL SELECT -1e16)",
+    "SELECT sum(x), avg(x), total(x) FROM (SELECT 0.1 AS x UNION ALL SELECT 0.2 UNION ALL SELECT 0.3)",
+    "SELECT avg(x), total(x) FROM big",
+    "SELECT avg(x), total(x), typeof(total(x)) FROM ov",
+    // min/max: the argument collation (explicit or declared) decides text order.
+    "SELECT min(v), max(v) FROM (SELECT * FROM c)",
+    "SELECT min(v COLLATE NOCASE), max(v COLLATE NOCASE) FROM (SELECT * FROM c)",
+    "SELECT min(v COLLATE RTRIM), max(v COLLATE RTRIM) FROM (SELECT * FROM c)",
+    "SELECT min(v), max(v) FROM nc ORDER BY 1",
+    "SELECT min(v COLLATE NOCASE), max(v) FROM (SELECT * FROM c)",
+    // GROUP BY: groups come out in key order, not first-seen order.
+    "SELECT n, count(*) FROM (SELECT * FROM a) GROUP BY n",
+    "SELECT t, count(*) FROM (SELECT * FROM a) GROUP BY t",
+    "SELECT i % 2, count(*) FROM (SELECT * FROM a) GROUP BY i % 2",
+    "SELECT i, count(*), sum(r) FROM (SELECT * FROM a) GROUP BY i",
+    // Bare columns beside a single min/max follow the extremum row.
+    "SELECT i, min(r) || t FROM a GROUP BY i ORDER BY i",
+    "SELECT i, t || min(r) FROM a GROUP BY i ORDER BY i",
+    "SELECT i, max(r) || t || count(*) FROM a GROUP BY i ORDER BY i",
     // GROUP BY on expressions, HAVING, and grouping keys.
     "SELECT i, count(*) FROM a GROUP BY i ORDER BY i",
     "SELECT n, count(*), sum(i) FROM a GROUP BY n ORDER BY n",

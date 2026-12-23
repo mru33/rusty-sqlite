@@ -11,7 +11,11 @@ use std::{
 use rusty_sqlite::{
     error::Error,
     exec::executor,
-    storage::{pager::Pager, schema, table},
+    storage::{
+        pager::Pager,
+        schema, table,
+        wal::{Wal, WalIndex},
+    },
 };
 
 const SQLITE3: &str = "no rust/sqlite3";
@@ -429,5 +433,222 @@ fn padded_commits_are_read_back_by_the_oracle() {
     assert_eq!(sqlite3(&copy, "PRAGMA integrity_check;").trim(), "ok");
     assert_eq!(all_values(&copy), "1,2,3,4,5");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Builds a WAL with `Wal::empty`/`append`, returning it with its path.
+fn local_wal(dir: &Path, name: &str, page_size: u32) -> (Wal, PathBuf) {
+    let database = dir.join(format!("{name}.db"));
+    fs::write(&database, [0u8; 100]).unwrap();
+    let mut wal = Wal::empty(page_size);
+    let frames: Vec<(u32, Vec<u8>)> = (1..=5)
+        .map(|pgno| (pgno, vec![pgno as u8; page_size as usize]))
+        .collect();
+    wal.append(&database, &frames, 5).unwrap();
+    wal.append(&database, &[(2, vec![9u8; page_size as usize])], 5)
+        .unwrap();
+    (wal, database)
+}
+
+#[test]
+fn a_recovered_index_serves_frame_lookups() {
+    let dir = temp_dir("index-lookup");
+    let (wal, database) = local_wal(&dir, "lookup", 512);
+    let index = WalIndex::recovered(&wal);
+    index.write(&database).unwrap();
+
+    let read = Wal::read(&database, Some(512)).unwrap().unwrap();
+    let attached = read.index().expect("a matching -shm is attached");
+    assert_eq!(attached.mx_frame(), 6);
+    assert_eq!(attached.lookup(2), Some(6), "the later frame wins");
+    assert_eq!(attached.lookup(5), Some(5));
+    assert_eq!(attached.frame_page(6), Some(2));
+    assert!(attached.matches_wal(&read));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stale_index_is_ignored() {
+    let dir = temp_dir("index-stale");
+    let (mut wal, database) = local_wal(&dir, "stale", 512);
+    let stale = WalIndex::recovered(&wal);
+
+    // The log advances after the index snapshot was taken.
+    wal.append(&database, &[(3, vec![7u8; 512])], 5).unwrap();
+    stale.write(&database).unwrap();
+
+    let read = Wal::read(&database, Some(512)).unwrap().unwrap();
+    assert!(read.index().is_none(), "a stale index must not be trusted");
+    assert_eq!(read.mx_frame(), 7);
+    assert_eq!(read.page(3), Some(&[7u8; 512][..]));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_foreign_or_garbage_index_is_ignored() {
+    let dir = temp_dir("index-foreign");
+    let (_wal, database) = local_wal(&dir, "foreign", 512);
+
+    // A valid index belonging to a different WAL generation.
+    let other = dir.join("other.db");
+    fs::write(&other, [0u8; 100]).unwrap();
+    let mut other_wal = Wal::empty(512);
+    other_wal.append(&other, &[(1, vec![1u8; 512])], 1).unwrap();
+    WalIndex::recovered(&other_wal).write(&database).unwrap();
+    assert!(
+        Wal::read(&database, Some(512))
+            .unwrap()
+            .unwrap()
+            .index()
+            .is_none()
+    );
+
+    // Arbitrary bytes.
+    fs::write(shm_path(&database), vec![0xAB; 32_768]).unwrap();
+    assert!(
+        Wal::read(&database, Some(512))
+            .unwrap()
+            .unwrap()
+            .index()
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_updates_a_matching_index() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("checkpoint-index");
+    let copy = oracle_wal_copy(&dir, "checkpoint-index");
+    let mut pager = Pager::open_rw(&copy).unwrap();
+    let wal = Wal::read(&copy, None).unwrap().unwrap();
+    WalIndex::recovered(&wal).write(&copy).unwrap();
+
+    pager.checkpoint().unwrap();
+    drop(pager);
+
+    assert_eq!(fs::metadata(wal_path(&copy)).unwrap().len(), 0);
+    let index = WalIndex::read(&copy, wal.page_size()).unwrap().unwrap();
+    // The restarted log has no frames and its checkpoint info is reset.
+    assert_eq!(index.header().unwrap().mx_frame, 0);
+    assert_eq!(index.n_backfill(), 0);
+    assert_eq!(sqlite3(&copy, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(all_values(&copy), "1,2,3");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_refuses_a_foreign_index() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("checkpoint-foreign");
+    let copy = oracle_wal_copy(&dir, "checkpoint-foreign");
+    let mut pager = Pager::open_rw(&copy).unwrap();
+
+    let other = dir.join("other.db");
+    fs::write(&other, [0u8; 100]).unwrap();
+    let mut other_wal = Wal::empty(4096);
+    other_wal
+        .append(&other, &[(1, vec![1u8; 4096])], 1)
+        .unwrap();
+    WalIndex::recovered(&other_wal).write(&copy).unwrap();
+
+    let refused = pager.checkpoint();
+    assert!(
+        matches!(refused, Err(Error::Unsupported(_))),
+        "a foreign index must be refused, got {refused:?}"
+    );
+    drop(pager);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn our_index_recovery_matches_the_oracle_shared_memory() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("oracle-shm");
+    let mut checked = false;
+    for attempt in 0..5 {
+        let name = format!("oracle-shm-{attempt}");
+        let database = dir.join(format!("{name}.db"));
+        let copy = dir.join(format!("{name}-copy.db"));
+        for path in [&database, &copy] {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(wal_path(path));
+            let _ = fs::remove_file(shm_path(path));
+        }
+        let script = format!(
+            "PRAGMA journal_mode=wal;\n\
+             CREATE TABLE t(x);\n\
+             INSERT INTO t VALUES (1),(2),(3);\n\
+             INSERT INTO t VALUES (4),(5);\n\
+             .shell cp {database} {copy}\n\
+             .shell cp {database}-wal {copy}-wal\n\
+             .shell cp {database}-shm {copy}-shm\n",
+            database = database.display(),
+            copy = copy.display(),
+        );
+        sqlite3_stdin(&database, &script);
+
+        let Ok(Some(wal)) = Wal::read(&copy, None) else {
+            continue;
+        };
+        let Ok(Some(oracle)) = WalIndex::read(&copy, wal.page_size()) else {
+            continue;
+        };
+        if !oracle.matches_wal(&wal) {
+            // The snapshot was torn; try again with a fresh database.
+            continue;
+        }
+
+        for frame in 1..=wal.mx_frame() {
+            assert_eq!(
+                oracle.frame_page(frame),
+                Some(wal.frame_pages()[frame as usize - 1]),
+                "oracle aPgno[{frame}]"
+            );
+        }
+        let mut latest = std::collections::HashMap::new();
+        for (position, &pgno) in wal.frame_pages().iter().enumerate() {
+            latest.insert(pgno, position as u32 + 1);
+        }
+        for (&pgno, &frame) in &latest {
+            assert_eq!(oracle.lookup(pgno), Some(frame), "oracle hash for {pgno}");
+        }
+        let header = oracle.header().unwrap();
+        assert_eq!(header.mx_frame, wal.mx_frame());
+        assert_eq!(header.n_page, wal.db_size());
+
+        // Our own recovery of the same log maps pages identically.
+        let recovered = WalIndex::recovered(&wal);
+        for frame in 1..=wal.mx_frame() {
+            assert_eq!(
+                recovered.frame_page(frame),
+                Some(wal.frame_pages()[frame as usize - 1])
+            );
+        }
+        for (&pgno, &frame) in &latest {
+            assert_eq!(
+                recovered.lookup(pgno),
+                Some(frame),
+                "recovered hash for {pgno}"
+            );
+        }
+        checked = true;
+        break;
+    }
+    assert!(checked, "could not snapshot a consistent oracle -shm");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -110,8 +110,8 @@ impl Freed {
 /// second free is refused instead of corrupting the freelist. The walk is
 /// bounded and gives up quietly on inconsistent freelist metadata, which the
 /// pager's allocator already handles by resetting it.
-fn ensure_not_on_freelist(pager: &mut Pager, pages: impl Iterator<Item = u32>) -> Result<()> {
-    let wanted: HashSet<u32> = pages.collect();
+fn ensure_not_on_freelist(pager: &mut Pager, candidates: impl Iterator<Item = u32>) -> Result<()> {
+    let wanted: HashSet<u32> = candidates.collect();
     if wanted.is_empty() {
         return Ok(());
     }

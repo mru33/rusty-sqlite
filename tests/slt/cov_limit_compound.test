@@ -1,0 +1,105 @@
+# LIMIT/OFFSET and compound SELECT ordering.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE n(x INTEGER)
+
+statement ok
+INSERT INTO n VALUES (5),(1),(4),(2),(3)
+
+# ORDER BY plus LIMIT/OFFSET.
+query I nosort
+SELECT x FROM n ORDER BY x LIMIT 2
+----
+1
+2
+
+query I nosort
+SELECT x FROM n ORDER BY x LIMIT 2 OFFSET 2
+----
+3
+4
+
+# A negative LIMIT means no limit.
+query I nosort
+SELECT x FROM n ORDER BY x LIMIT -1 OFFSET 3
+----
+4
+5
+
+# OFFSET without LIMIT is not valid, so pair it with a large LIMIT.
+query I nosort
+SELECT x FROM n ORDER BY x LIMIT 100 OFFSET 3
+----
+4
+5
+
+# UNION removes duplicates; the trailing ORDER BY and LIMIT apply to the whole.
+statement ok
+CREATE TABLE m(x INTEGER)
+
+statement ok
+INSERT INTO m VALUES (2),(3),(6)
+
+query I nosort
+SELECT x FROM n UNION SELECT x FROM m ORDER BY x
+----
+1
+2
+3
+4
+5
+6
+
+query I nosort
+SELECT x FROM n UNION ALL SELECT x FROM m ORDER BY x DESC LIMIT 4
+----
+6
+5
+4
+3
+
+query I nosort
+SELECT x FROM n INTERSECT SELECT x FROM m ORDER BY x
+----
+2
+3
+
+query I nosort
+SELECT x FROM n EXCEPT SELECT x FROM m ORDER BY x
+----
+1
+4
+5
+
+# ORDER BY a column position in a compound.
+query I nosort
+SELECT x FROM m UNION SELECT x FROM n ORDER BY 1 LIMIT 3
+----
+1
+2
+3
+
+# A compound where each branch has its own ORDER BY...LIMIT needs parens,
+# so instead limit the whole and order by an expression of the output.
+query II nosort
+SELECT x, x % 2 FROM n UNION ALL SELECT x, x % 2 FROM m ORDER BY 2, 1 LIMIT 5
+----
+2 0
+2 0
+4 0
+6 0
+1 1
+
+# LIMIT 0 returns nothing.
+query I nosort
+SELECT x FROM n ORDER BY x LIMIT 0
+----
+
+# LIMIT with an expression.
+query I nosort
+SELECT x FROM n ORDER BY x LIMIT 1 + 1
+----
+1
+2

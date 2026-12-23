@@ -136,6 +136,16 @@ const QUERIES: &[&str] = &[
     "SELECT rowid, a, sum(a) OVER w FROM t WINDOW w AS (w ORDER BY a) ORDER BY rowid",
     "SELECT rowid, a, sum(a) OVER w FROM t WINDOW w AS (w2 ORDER BY a), w2 AS (PARTITION BY b) ORDER BY rowid",
     "SELECT rowid, a, sum(a) OVER (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t WINDOW w AS (ORDER BY a) ORDER BY rowid",
+    // A named window that carries a frame can be used directly, and a derived
+    // window may add a frame when the base only has an implicit one.
+    "SELECT rowid, a, sum(a) OVER w FROM t WINDOW w AS (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY rowid",
+    "SELECT rowid, a, sum(a) OVER w2 FROM t WINDOW w AS (ORDER BY a), w2 AS (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY rowid",
+    // Frame offsets are constant expressions, folded at prepare time.
+    "SELECT rowid, a, group_concat(a) OVER (ORDER BY a ROWS BETWEEN 1+1 PRECEDING AND CURRENT ROW) FROM t ORDER BY rowid",
+    "SELECT rowid, a, group_concat(a) OVER (ORDER BY a ROWS BETWEEN CAST(1 AS INTEGER) PRECEDING AND CURRENT ROW) FROM t ORDER BY rowid",
+    // Frame offset errors are runtime errors: no rows means no error.
+    "SELECT a, sum(a) OVER (ORDER BY a ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM t WHERE 0",
+    "SELECT a, sum(a) OVER (ORDER BY a ROWS BETWEEN abs(-1) PRECEDING AND CURRENT ROW) FROM t WHERE 0",
     // Grouped queries.
     "SELECT b, count(*), sum(count(*)) OVER () FROM t GROUP BY b ORDER BY b",
     "SELECT b, count(*) OVER () FROM t GROUP BY b ORDER BY b",
@@ -407,6 +417,34 @@ fn reports_window_errors() {
         (
             "SELECT row_number() OVER (ORDER BY 1 RANGE BETWEEN -1 PRECEDING AND CURRENT ROW)",
             "frame starting offset must be a non-negative number",
+        ),
+        (
+            "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN abs(-1) PRECEDING AND CURRENT ROW) FROM t",
+            "frame starting offset must be a non-negative integer",
+        ),
+        (
+            "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN random() PRECEDING AND CURRENT ROW) FROM t",
+            "frame starting offset must be a non-negative integer",
+        ),
+        (
+            "SELECT sum(a) OVER (ORDER BY a, b RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t WHERE 0",
+            "RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression",
+        ),
+        (
+            "SELECT sum(a) OVER w2 FROM t WINDOW w AS (ORDER BY a ROWS 1 PRECEDING), w2 AS (w)",
+            "cannot override frame specification of window: w",
+        ),
+        (
+            "SELECT sum(a) OVER (w ROWS 1 PRECEDING) FROM t WINDOW w AS (ORDER BY a ROWS 2 PRECEDING)",
+            "cannot override frame specification of window: w",
+        ),
+        (
+            "SELECT a AS x, row_number() OVER (ORDER BY x) FROM t",
+            "no such column: x",
+        ),
+        (
+            "SELECT a AS x, count(*) OVER (PARTITION BY x) FROM t",
+            "no such column: x",
         ),
         (
             "SELECT sum(a) OVER w FROM t WINDOW w AS (PARTITION BY b), w2 AS (w PARTITION BY a)",

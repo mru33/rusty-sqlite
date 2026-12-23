@@ -149,6 +149,17 @@ pub(crate) fn begin(pager: &mut Pager, name: &str) -> Result<Sequence> {
             break;
         }
     }
+    if sequence.rowid.is_none() {
+        // SQLite picks the rowid for a missing sequence row when the statement
+        // starts, not when it ends: later inserts into `sqlite_sequence` must
+        // not move it.
+        sequence.rowid = Some(
+            max_rowid(pager, entry.root_page)?
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(Error::Full)?,
+        );
+    }
     Ok(sequence)
 }
 
@@ -166,48 +177,26 @@ impl Sequence {
         }
     }
 
-    /// Writes the sequence row back (inserting it if missing).
+    /// Writes the sequence row back at the rowid chosen when the statement
+    /// began, overwriting whatever now lives there.
     ///
-    /// Never lowers the stored value: a trigger may already have raised it.
+    /// SQLite does not re-read the stored value here: a trigger that raised,
+    /// lowered, deleted or renamed the row during this statement is overwritten
+    /// by this statement's own high-water mark.
     pub(crate) fn finish(self, pager: &mut Pager) -> Result<()> {
         let Some(root) = self.root else {
             return Ok(());
         };
-        let existing = find_row(pager, root, &self.name)?;
-        if let Some((rowid, current)) = existing {
-            if numeric_rowid(&current) > self.numeric {
-                return Ok(());
-            }
-            if self.raw == current {
-                return Ok(());
-            }
-            let payload = record::encode(&[Value::Text(self.name), self.raw]);
-            let mut writer = BtreeWriter::table(pager, root);
+        let Some(rowid) = self.rowid else {
+            return Ok(());
+        };
+        let payload = record::encode(&[Value::Text(self.name), self.raw]);
+        let occupied = table::lookup(pager, root, rowid)?.is_some();
+        let mut writer = BtreeWriter::table(pager, root);
+        if occupied {
             writer.delete_row(rowid)?;
-            writer.insert_row(rowid, &payload)?;
-        } else {
-            let payload = record::encode(&[Value::Text(self.name), self.raw]);
-            // Prefer the row's original rowid, like SQLite, when a trigger
-            // deleted the row during this statement.
-            let rowid = match self.rowid {
-                Some(rowid) if table::lookup(pager, root, rowid)?.is_none() => rowid,
-                _ => max_rowid(pager, root)?
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or(Error::Full)?,
-            };
-            BtreeWriter::table(pager, root).insert_row(rowid, &payload)?;
         }
+        writer.insert_row(rowid, &payload)?;
         Ok(())
     }
-}
-
-/// First sequence row for `name`, in rowid order.
-fn find_row(pager: &mut Pager, root: u32, name: &str) -> Result<Option<(i64, Value)>> {
-    for (rowid, values) in table::scan(pager, root)? {
-        if matches!(values.first(), Some(Value::Text(found)) if found == name) {
-            return Ok(Some((rowid, values.get(1).cloned().unwrap_or(Value::Null))));
-        }
-    }
-    Ok(None)
 }

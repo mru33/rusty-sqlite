@@ -9,4 +9,5 @@ pub mod record;
 pub mod schema;
 pub mod table;
 pub mod varint;
+pub mod vfs;
 pub mod wal;

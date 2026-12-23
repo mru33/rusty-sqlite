@@ -9,7 +9,8 @@
 //! The official corpus (see `scripts/fetch-slt.sh`) lives under
 //! `tests/slt/corpus/` and is *not* discovered by the default glob.  Set
 //! `SLT_CORPUS=1` to run it as a lenient report, `SLT_CORPUS_STRICT=1` to make
-//! failures fatal, and `SLT_CORPUS_FILTER=<substring>` to run a subset.  Most
+//! failures fatal, and `SLT_CORPUS_FILTER=<substring>` to run a subset.
+//! `0`, `false`, `no`, `off` and the empty string count as unset.  Most
 //! corpus scripts are not self-contained: they assume a database created by
 //! the mirror's own tooling, so honest failures there are expected.  A few
 //! scripts also drive queries the engine handles poorly and can run for a very
@@ -61,7 +62,7 @@ fn bundled_slt_scripts_pass() {
 
 #[test]
 fn corpus_slt_scripts_when_requested() {
-    if std::env::var_os("SLT_CORPUS").is_none() {
+    if !env_flag("SLT_CORPUS") {
         eprintln!(
             "skipping the official corpus; run scripts/fetch-slt.sh and set SLT_CORPUS=1 to try it"
         );
@@ -80,12 +81,25 @@ fn corpus_slt_scripts_when_requested() {
         eprintln!("corpus directory is empty; run scripts/fetch-slt.sh first");
         return;
     }
-    let strict = std::env::var_os("SLT_CORPUS_STRICT").is_some();
+    let strict = env_flag("SLT_CORPUS_STRICT");
     let mut reports = Vec::new();
     for file in &files {
         reports.push(run_file(file));
     }
     summarize(&reports, strict);
+}
+
+/// Reads a boolean-ish environment variable.  Unset, empty, `0`, `false`,
+/// `no` and `off` are false; anything else is true, so `SLT_CORPUS=0` turns
+/// the corpus off instead of on.
+fn env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(text) => !matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        ),
+        Err(_) => false,
+    }
 }
 
 #[test]

@@ -267,11 +267,10 @@ fn create_table_trailing_garbage() {
     );
 }
 
-// BUG: our engine accepts an empty column list and stores the table. The
-// reference reports "malformed database schema (t) - near \")\": syntax error"
-// on the next open, i.e. the file is corrupt.
+// The reference reports `near ")": syntax error`; we do too (wrapped in our
+// own syntax-error envelope). Previously we accepted the empty column list and
+// stored the table, corrupting the schema.
 #[test]
-#[ignore = "bug: empty column lists are accepted and corrupt the schema"]
 fn create_table_empty_column_list() {
     let dir = TempDir::new("create-table-empty-columns");
     let err = refusal(&dir, "", "CREATE TABLE t()");
@@ -279,6 +278,41 @@ fn create_table_empty_column_list() {
         matches!(err, Error::Syntax { .. }),
         "expected Syntax, got {err:?}"
     );
+}
+
+#[test]
+fn create_table_trailing_comma() {
+    let dir = TempDir::new("create-table-trailing-comma");
+    let err = refusal(&dir, "", "CREATE TABLE t(a, )");
+    assert!(
+        matches!(err, Error::Syntax { .. }),
+        "expected Syntax, got {err:?}"
+    );
+}
+
+#[test]
+fn create_table_empty_column_between_commas() {
+    for sql in ["CREATE TABLE t(a,,b)", "CREATE TABLE t(,a)"] {
+        let dir = TempDir::new("create-table-empty-segment");
+        let err = refusal(&dir, "", sql);
+        assert!(
+            matches!(err, Error::Syntax { .. }),
+            "expected Syntax for {sql}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn create_table_unterminated_is_incomplete_input() {
+    let dir = TempDir::new("create-table-unterminated");
+    let err = refusal(&dir, "", "CREATE TABLE t(");
+    match &err {
+        Error::Syntax { message, .. } => assert!(
+            message.contains("incomplete input"),
+            "unexpected message: {message}"
+        ),
+        other => panic!("expected Syntax, got {other:?}"),
+    }
 }
 
 #[test]
@@ -501,6 +535,35 @@ fn create_trigger_bad_raise() {
         matches!(err, Error::Syntax { .. }),
         "expected Syntax, got {err:?}"
     );
+}
+
+#[test]
+fn create_trigger_returning_is_refused() {
+    let dir = TempDir::new("create-trigger-returning");
+    let err = refusal(
+        &dir,
+        "CREATE TABLE t(a)",
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t VALUES(1) RETURNING *; END",
+    );
+    assert!(
+        matches!(err, Error::Message(ref message) if message == "cannot use RETURNING in a trigger"),
+        "expected the RETURNING-in-trigger error, got {err:?}"
+    );
+}
+
+#[test]
+fn create_index_partial_filter_error_precedence() {
+    // A malformed filter reports the token error before our unsupported
+    // partial-index message, matching SQLite's `near ";": syntax error`.
+    let dir = TempDir::new("create-index-partial-empty");
+    let err = refusal(&dir, "CREATE TABLE t(a)", "CREATE INDEX i ON t(a) WHERE;");
+    match &err {
+        Error::Syntax { message, .. } => assert!(
+            message.contains("near \";\""),
+            "unexpected message: {message}"
+        ),
+        other => panic!("expected Syntax, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
