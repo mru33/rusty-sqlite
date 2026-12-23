@@ -51,6 +51,11 @@ fn render(result: &executor::QueryResult) -> String {
         .join("\n")
 }
 
+/// Quotes `text` as an SQL string literal.
+fn quote_sql(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
 fn ours(db: &Path, sql: &str) -> String {
     let mut pager = Pager::open(db).expect("failed to open the database");
     let result = executor::execute(&mut pager, sql)
@@ -143,6 +148,21 @@ const MISC_QUERIES: &[&str] = &[
     "SELECT typeof(likelihood(5, 0.5)), likelihood('abc', 0.5), likely('x')",
     // version
     "SELECT sqlite_version()",
+    // unknown is an argument marker that always yields NULL
+    "SELECT quote(unknown(5)), quote(unknown('x')), quote(unknown(NULL)), typeof(unknown(1))",
+    // subtype reports the JSON subtype; plain values have none (0)
+    "SELECT subtype(NULL), subtype(1), subtype('a'), subtype(1.5), subtype(x'00')",
+    // sqlite_log is a no-op in a release build
+    "SELECT quote(sqlite_log(1,'msg')), quote(sqlite_log(NULL,'x'))",
+    // sqlite_offset is NULL for anything that is not a table column
+    "SELECT quote(sqlite_offset(1)), quote(sqlite_offset('a')), quote(sqlite_offset(NULL))",
+    // compile options both builds share
+    "SELECT quote(sqlite_compileoption_used('DEFAULT_PAGE_SIZE')), quote(sqlite_compileoption_used('DEFAULT_PAGE_SIZE=4096')), quote(sqlite_compileoption_used('bogus')), quote(sqlite_compileoption_used('default_page_size'))",
+    "SELECT quote(sqlite_compileoption_get(-1)), quote(sqlite_compileoption_get(1000)), typeof(sqlite_compileoption_get(0))",
+    // timediff
+    "SELECT timediff('2024-03-01','2024-01-01'), timediff('2024-01-01','2024-03-01'), timediff('2024-01-01 10:00:00','2024-01-01 08:30:00')",
+    "SELECT timediff('2024-01-01','2024-01-01'), timediff('2024-01-01 00:00:00.500','2024-01-01 00:00:00.250')",
+    "SELECT quote(timediff(NULL,'2024-01-01')), quote(timediff('bad','2024-01-01'))",
     // non-deterministic functions: only compare stable properties
     "SELECT typeof(random()), typeof(randomblob(5)), length(randomblob(5)), typeof(zeroblob(2))",
     "SELECT length(randomblob(0)), length(randomblob(-1)), typeof(randomblob(0))",
@@ -189,4 +209,54 @@ const JSON_QUERIES: &[&str] = &[
 #[test]
 fn json_functions_match_reference_sqlite() {
     check_queries("json", EMPTY_SEED, JSON_QUERIES);
+}
+
+/// Functions whose result depends on the build, so there is no oracle value
+/// to compare: they must be consistent with this engine's own state instead.
+#[test]
+fn build_identity_functions() {
+    let db = setup("identity");
+    // `ours` opens read-only, so the database file has to exist first.
+    drop(Pager::open_or_create(&db).unwrap());
+    assert_eq!(
+        ours(
+            &db,
+            "SELECT typeof(sqlite_source_id()), length(sqlite_source_id()) > 0"
+        ),
+        "text|1"
+    );
+    // compileoption_get/used expose the same list as PRAGMA compile_options.
+    let mut pager = Pager::open_or_create(&db).unwrap();
+    let options = executor::execute(&mut pager, "PRAGMA compile_options").unwrap();
+    // Release the database lock before reopening it through `ours`.
+    drop(pager);
+    assert_ne!(options.rows.len(), 0);
+    for (index, row) in options.rows.iter().enumerate() {
+        let option = row[0].to_cli_string();
+        assert_eq!(
+            ours(&db, &format!("SELECT sqlite_compileoption_get({index})")),
+            option
+        );
+        assert_eq!(
+            ours(
+                &db,
+                &format!("SELECT sqlite_compileoption_used({})", quote_sql(&option))
+            ),
+            "1"
+        );
+    }
+    assert_eq!(
+        ours(
+            &db,
+            &format!(
+                "SELECT sqlite_compileoption_get({}) IS NULL",
+                options.rows.len()
+            )
+        ),
+        "1"
+    );
+    // Loading a shared library is not supported.
+    let mut pager = Pager::open_or_create(&db).unwrap();
+    assert!(executor::execute(&mut pager, "SELECT load_extension('x')").is_err());
+    let _ = fs::remove_dir_all(db.parent().unwrap());
 }

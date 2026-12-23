@@ -258,3 +258,106 @@ pub(super) fn unlikely(name: &str, args: &[Value]) -> Result<Value> {
 pub(super) fn sqlite_version(_name: &str, _args: &[Value]) -> Result<Value> {
     Ok(Value::Text("3.55.0".to_owned()))
 }
+
+/// `sqlite_source_id()`: identifies the source this engine was built from.
+#[allow(clippy::unnecessary_wraps)] // The registry requires a uniform Result signature.
+pub(super) fn sqlite_source_id(_name: &str, _args: &[Value]) -> Result<Value> {
+    Ok(Value::Text(
+        "2026-12-23 rusty-sqlite SubQ-Savant-1.4".to_owned(),
+    ))
+}
+
+/// The compile options `PRAGMA compile_options` reports.
+///
+/// `sqlite_compileoption_get`/`_used` expose the same list, so both live here
+/// and the pragma reads this constant.
+pub const COMPILE_OPTIONS: &[&str] = &[
+    "DEFAULT_CACHE_SIZE=-2000",
+    "DEFAULT_PAGE_SIZE=4096",
+    "DEFAULT_SYNCHRONOUS=2",
+    "RUSTY_SQLITE",
+];
+
+/// The part of a compile option before `=`, lower-cased for comparison.
+fn option_name(option: &str) -> String {
+    option
+        .split_once('=')
+        .map_or(option, |(name, _)| name)
+        .to_ascii_lowercase()
+}
+
+/// `sqlite_compileoption_used(X)`: whether the build used the named option.
+pub(super) fn sqlite_compileoption_used(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value] => {
+            let wanted = option_name(&value.to_cli_string());
+            Ok(Value::Integer(i64::from(
+                COMPILE_OPTIONS
+                    .iter()
+                    .any(|option| option_name(option) == wanted),
+            )))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `sqlite_compileoption_get(N)`: the Nth compile option, or NULL.
+pub(super) fn sqlite_compileoption_get(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value] => {
+            let index = numeric(value).map_or(0, |number| number.to_i64());
+            let option = usize::try_from(index)
+                .ok()
+                .and_then(|index| COMPILE_OPTIONS.get(index));
+            Ok(option.map_or(Value::Null, |option| Value::Text((*option).to_owned())))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `sqlite_log(CODE, MESSAGE)`: a debugging no-op that always returns NULL.
+#[allow(clippy::unnecessary_wraps)] // The registry requires a uniform Result signature.
+pub(super) fn sqlite_log(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [_, _] => Ok(Value::Null),
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `sqlite_offset(X)`: the file offset of a column value.
+///
+/// The expression evaluator has no access to where a column's bytes live in
+/// the database file, so this only implements the non-column cases SQLite
+/// reports as NULL.
+#[allow(clippy::unnecessary_wraps)] // The registry requires a uniform Result signature.
+pub(super) fn sqlite_offset(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [_] => Ok(Value::Null),
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `unknown(X)`: an argument marker that always evaluates to NULL.
+#[allow(clippy::unnecessary_wraps)] // The registry requires a uniform Result signature.
+pub(super) fn unknown(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [_] => Ok(Value::Null),
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `subtype(X)`: the JSON subtype of a value.
+///
+/// [`Value`] does not carry subtypes, so every value reports 0 (no subtype).
+#[allow(clippy::unnecessary_wraps)] // The registry requires a uniform Result signature.
+pub(super) fn subtype(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [_] => Ok(Value::Integer(0)),
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `load_extension()`: shared-library loading is not supported.
+pub(super) fn load_extension(_name: &str, _args: &[Value]) -> Result<Value> {
+    Err(Error::Unsupported("load_extension()"))
+}
