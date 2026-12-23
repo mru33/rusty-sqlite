@@ -359,6 +359,150 @@ fn vacuum_preserves_utf16_encoding() {
     }
 }
 
+/// DDL rewrites (ALTER TABLE, RENAME, indexes over existing rows) keep the
+/// database in UTF-16 and readable by the oracle.
+#[test]
+fn utf16_mutations_round_trip() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    for (pragma, name, _encoding) in ENCODINGS {
+        let db = temp_db(&format!("mutate-{name}"));
+        let _ = fs::remove_file(&db);
+        sqlite3(
+            &db,
+            &format!(
+                "PRAGMA encoding='{pragma}';
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT);
+                 INSERT INTO t(s) VALUES ('one'), ('héllo'), ('😀'), (NULL);
+                 CREATE INDEX ts ON t(s);"
+            ),
+        );
+
+        ours_write(
+            &db,
+            "ALTER TABLE t ADD COLUMN d TEXT DEFAULT 'défaut';
+             UPDATE t SET s = s || '!' WHERE id = 2;
+             INSERT INTO t(s) VALUES ('new 漢字');
+             DELETE FROM t WHERE id = 1;
+             CREATE INDEX td ON t(d);",
+        )
+        .unwrap();
+        assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+        let expected = sqlite3(&db, "SELECT id, quote(s), quote(d) FROM t ORDER BY id;");
+        assert_eq!(
+            ours(&db, "SELECT id, quote(s), quote(d) FROM t ORDER BY id").unwrap(),
+            expected.trim_end()
+        );
+        assert_eq!(
+            sqlite3(&db, "SELECT count(*) FROM t WHERE d = 'défaut';").trim(),
+            "4"
+        );
+
+        // RENAME rewrites the schema rows (and the index SQL); the renamed
+        // objects still work for both engines.
+        ours_write(&db, "ALTER TABLE t RENAME TO renamed;").unwrap();
+        assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+        let expected = sqlite3(
+            &db,
+            "SELECT id, quote(s), quote(d) FROM renamed ORDER BY id;",
+        );
+        assert_eq!(
+            ours(
+                &db,
+                "SELECT id, quote(s), quote(d) FROM renamed ORDER BY id"
+            )
+            .unwrap(),
+            expected.trim_end()
+        );
+        assert_eq!(
+            sqlite3(
+                &db,
+                "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'renamed';"
+            )
+            .trim(),
+            "2"
+        );
+        cleanup(&db);
+    }
+}
+
+/// `VACUUM INTO` writes a copy in the source encoding.
+#[test]
+fn vacuum_into_preserves_utf16() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    for (pragma, name, _encoding) in ENCODINGS {
+        let db = temp_db(&format!("vacuum-into-{name}"));
+        let target = db.with_file_name("copy.db");
+        let _ = fs::remove_file(&db);
+        let _ = fs::remove_file(&target);
+        sqlite3(
+            &db,
+            &format!(
+                "PRAGMA encoding='{pragma}';
+                 CREATE TABLE t(a TEXT);
+                 INSERT INTO t VALUES ('héllo'), ('😀'), (NULL);"
+            ),
+        );
+
+        ours_write(&db, &format!("VACUUM INTO '{}';", target.display())).unwrap();
+
+        assert_eq!(sqlite3(&target, "PRAGMA encoding;").trim(), pragma);
+        assert_eq!(sqlite3(&target, "PRAGMA integrity_check;").trim(), "ok");
+        assert_eq!(
+            sqlite3(&target, "SELECT quote(a) FROM t ORDER BY rowid;").trim(),
+            "'héllo'\n'😀'\nNULL"
+        );
+        cleanup(&db);
+    }
+}
+
+/// Malformed UTF-16 (lone surrogates, a high surrogate followed by a normal
+/// unit) is repaired exactly like the oracle: U+FFFD, one unit at a time.
+#[test]
+fn invalid_utf16_is_read_like_the_oracle() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = temp_db("invalid");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "PRAGMA encoding='UTF-16le'; CREATE TABLE t(a TEXT); INSERT INTO t VALUES('AAAAAAAA');",
+    );
+
+    // Patch the stored UTF-16le value in place: unit0 = D83D (high),
+    // unit1 = 'B', unit2 = 'A', unit3 = DE00 (lone low), then 'A' x4.
+    let pattern: Vec<u8> = "AAAAAAAA"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let replacement: Vec<u8> = [
+        0x3D, 0xD8, 0x42, 0x00, 0x41, 0x00, 0x00, 0xDE, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41,
+        0x00,
+    ]
+    .to_vec();
+    let mut bytes = fs::read(&db).unwrap();
+    let position = bytes
+        .windows(pattern.len())
+        .position(|window| window == pattern.as_slice())
+        .expect("stored value not found");
+    bytes[position..position + pattern.len()].copy_from_slice(&replacement);
+    fs::write(&db, &bytes).unwrap();
+
+    let expected = sqlite3(&db, "SELECT quote(a), length(a) FROM t;");
+    assert_eq!(
+        ours(&db, "SELECT quote(a), length(a) FROM t").unwrap(),
+        expected.trim_end()
+    );
+    cleanup(&db);
+}
+
 /// `PRAGMA encoding` cannot change a database that already has objects.
 #[test]
 fn encoding_cannot_change_after_objects_exist() {

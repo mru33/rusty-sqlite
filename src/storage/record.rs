@@ -812,25 +812,18 @@ fn decode_utf16(bytes: &[u8], unit: impl Fn([u8; 2]) -> u16) -> String {
     while index < units.len() {
         let unit = units[index];
         index += 1;
-        match unit {
-            0xD800..=0xDBFF => {
-                // A high surrogate only combines with a following low one;
-                // anything else becomes the replacement character.
-                let low = units.get(index).copied();
-                match low {
-                    Some(low) if (0xDC00..=0xDFFF).contains(&low) => {
-                        let code = 0x1_0000
-                            + ((u32::from(unit) - 0xD800) << 10)
-                            + (u32::from(low) - 0xDC00);
-                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-                        index += 1;
-                    }
-                    _ => out.push('\u{FFFD}'),
-                }
-            }
-            0xDC00..=0xDFFF => out.push('\u{FFFD}'),
-            _ => out.push(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}')),
-        }
+        let code = if (0xD800..=0xDFFF).contains(&unit) {
+            // SQLite combines any surrogate with the following unit without
+            // checking that it is the matching half of a pair; a surrogate
+            // with nothing after it becomes the replacement character.
+            units.get(index).map(|next| {
+                index += 1;
+                0x1_0000 + (u32::from(unit & 0x3FF) << 10) + u32::from(next & 0x3FF)
+            })
+        } else {
+            Some(u32::from(unit))
+        };
+        out.push(code.and_then(char::from_u32).unwrap_or('\u{FFFD}'));
     }
     out
 }
@@ -1287,8 +1280,9 @@ mod tests {
             decode_text(&[0x61, 0x00, 0x00, 0x00, 0x62, 0x00], TextEncoding::Utf16Le).unwrap(),
             "a\0b"
         );
-        // Unpaired surrogates become U+FFFD; a high surrogate not followed
-        // by a low one does not consume the next unit.
+        // A surrogate with nothing after it becomes U+FFFD, but SQLite
+        // blindly combines any surrogate with the next unit when there is
+        // one (even a normal character or another surrogate).
         assert_eq!(
             decode_text(&[0x3D, 0xD8], TextEncoding::Utf16Le).unwrap(),
             "\u{FFFD}"
@@ -1299,11 +1293,11 @@ mod tests {
         );
         assert_eq!(
             decode_text(&[0x3D, 0xD8, 0x42, 0x00], TextEncoding::Utf16Le).unwrap(),
-            "\u{FFFD}B"
+            "\u{1F442}"
         );
         assert_eq!(
             decode_text(&[0x3D, 0xD8, 0x3D, 0xD8, 0x00, 0xDE], TextEncoding::Utf16Le).unwrap(),
-            "\u{FFFD}😀"
+            "\u{1F43D}\u{FFFD}"
         );
         // A trailing odd byte is ignored.
         assert_eq!(
