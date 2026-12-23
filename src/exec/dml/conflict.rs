@@ -278,6 +278,7 @@ pub(in crate::exec) fn upsert_update(
             affinities: &affinities,
             rowid: Some(existing_rowid),
             hidden: &[],
+            has_rowid: false,
             merged: Vec::new(),
         },
         TableRow {
@@ -288,6 +289,7 @@ pub(in crate::exec) fn upsert_update(
             affinities: &affinities,
             rowid: Some(excluded_rowid),
             hidden: &excluded_hidden,
+            has_rowid: false,
             merged: Vec::new(),
         },
     ];

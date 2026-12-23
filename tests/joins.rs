@@ -26,7 +26,7 @@ fn sqlite3(db: &Path, sql: &str) -> String {
         .expect("failed to run the reference sqlite3");
     assert!(
         output.status.success(),
-        "sqlite3 failed: {}",
+        "sqlite3 failed for {sql}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("sqlite3 output is not UTF-8")
@@ -143,7 +143,14 @@ fn seed(db: &Path) {
          CREATE TABLE oc1(k TEXT COLLATE NOCASE);\
          CREATE TABLE oc2(k TEXT);\
          INSERT INTO oc1 VALUES ('Xyz'), ('Mno');\
-         INSERT INTO oc2 VALUES ('abc'), ('def');",
+         INSERT INTO oc2 VALUES ('abc'), ('def');\
+         CREATE TABLE bt(id INTEGER, k BLOB);\
+         INSERT INTO bt VALUES (1, '10'), (2, X'3130'), (3, 10), (4, NULL), (5, 'x');\
+         CREATE TABLE tp(id INTEGER PRIMARY KEY, k TEXT);\
+         CREATE INDEX tp_k ON tp(k);\
+         INSERT INTO tp VALUES (1, '10'), (2, '20'), (3, 'x'), (4, NULL);\
+         CREATE TABLE wr(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;\
+         INSERT INTO wr VALUES ('a', 'w1'), ('b', 'w2');",
     );
 }
 
@@ -265,12 +272,10 @@ fn using_ambiguity_matches_reference_sqlite() {
     let _ = fs::remove_dir_all(db.parent().unwrap());
 }
 
-// The three tests below cover the remaining documented join gaps. They need
-// metadata the shared executor types do not carry yet, so they are ignored
-// until that lands; each one compares against the oracle when enabled.
+// The three tests below cover the remaining documented join gaps; each one
+// compares against the oracle.
 
 #[test]
-#[ignore = "blocked: RIGHT ... USING needs merged collation/affinity separate from the left column"]
 fn right_using_metadata_matches_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -283,7 +288,6 @@ fn right_using_metadata_matches_reference_sqlite() {
 }
 
 #[test]
-#[ignore = "blocked: rowid on NULL-extended rows needs a per-table has-rowid flag"]
 fn null_extended_rowid_matches_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -296,7 +300,6 @@ fn null_extended_rowid_matches_reference_sqlite() {
 }
 
 #[test]
-#[ignore = "blocked: ORDER BY ordinal into * loses the merged column's collation"]
 fn order_by_ordinal_into_wildcard_collation_matches_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -474,6 +477,113 @@ const QUERIES: &[&str] = &[
     "SELECT l.id, r.id, l.id IS NULL, r.id IS NULL FROM l FULL JOIN r ON l.k = r.k ORDER BY l.id, r.id",
     "SELECT l.id, r.id, l.v, r.w FROM l JOIN r ON l.k = r.k ORDER BY l.id, r.id",
     "SELECT l.id, r.id, r.id IS NULL, coalesce(r.w, 'none'), coalesce(l.v, r.w, 'both') FROM l LEFT JOIN r ON l.k = r.k ORDER BY l.id, r.id",
+    // Merged-column metadata, chained USING and RIGHT/FULL output rules.
+    "SELECT k = 'abc', ln.k = 'abc', rn.k = 'abc' FROM ln RIGHT JOIN rn USING(k) ORDER BY k, ln.id, rn.id",
+    "SELECT typeof(k), typeof(ln.k), typeof(rn.k) FROM ln RIGHT JOIN rn USING(k) ORDER BY rn.id",
+    "SELECT k, typeof(k) FROM ln RIGHT JOIN rn USING(k) ORDER BY rn.id",
+    "SELECT k FROM ln RIGHT JOIN rn USING(k) WHERE k = 'abc' ORDER BY rn.id",
+    "SELECT k, count(*) FROM ln RIGHT JOIN rn USING(k) GROUP BY k ORDER BY 1",
+    "SELECT k || '' FROM ln RIGHT JOIN rn USING(k) ORDER BY rn.id",
+    "SELECT * FROM ln NATURAL RIGHT JOIN rn ORDER BY rn.id",
+    "SELECT k = 'abc', ln.k = 'abc', rn.k = 'abc' FROM ln NATURAL RIGHT JOIN rn ORDER BY rn.id",
+    "SELECT k = 'abc', ln.k = 'abc', rn.k = 'abc' FROM ln RIGHT JOIN rn USING(k) FULL JOIN oc2 USING(k) ORDER BY ln.id, rn.id",
+    "SELECT k = 'abc', ln.k = 'abc', rn.k = 'abc', oc2.k = 'abc' FROM ln RIGHT JOIN rn USING(k) LEFT JOIN oc2 USING(k) ORDER BY rn.id",
+    "SELECT k, ln.k, rn.k FROM ln RIGHT JOIN rn USING(k) ORDER BY 1",
+    "SELECT * FROM ln RIGHT JOIN rn USING(k) ORDER BY 1",
+    "SELECT * FROM ln RIGHT JOIN rn USING(k) ORDER BY k",
+    "SELECT * FROM ln RIGHT JOIN rn USING(k) ORDER BY 2",
+    "SELECT k = 10, k = '10' FROM at RIGHT JOIN an USING(k) ORDER BY an.id",
+    "SELECT k = 10, k = '10' FROM at FULL JOIN an USING(k) ORDER BY at.id, an.id",
+    "SELECT k = 10, at.k = 10, an.k = 10 FROM at RIGHT JOIN an USING(k) ORDER BY an.id",
+    "SELECT k = 10, at.k = 10, an.k = 10 FROM at FULL JOIN an USING(k) ORDER BY at.id, an.id",
+    "SELECT k = 10, nt.k = 10, an.k = 10 FROM nt RIGHT JOIN an USING(k) ORDER BY an.id",
+    "SELECT k = 10, nt.k = 10, an.k = 10 FROM nt FULL JOIN an USING(k) ORDER BY nt.id, an.id",
+    "SELECT m1.id, m2.id, id, k FROM m1 RIGHT JOIN m2 USING(id, k) ORDER BY m2.id",
+    "SELECT id, k, m1.id, m2.id, m1.k, m2.k FROM m1 RIGHT JOIN m2 USING(id, k) ORDER BY m2.id",
+    "SELECT id, k, m1.id, m2.id, m1.k, m2.k FROM m1 FULL JOIN m2 USING(id, k) ORDER BY m1.id, m2.id",
+    "SELECT m1.id, m2.id, k, m1.k, m2.k FROM m1 RIGHT JOIN m2 USING(id, k) RIGHT JOIN l USING(k) ORDER BY l.id",
+    "SELECT m1.id, m2.id, k, m1.k, m2.k, l.k FROM m1 RIGHT JOIN m2 USING(id, k) FULL JOIN l USING(k) ORDER BY l.id, m2.id",
+    "SELECT rt.rowid, st.rowid, rt.oid, st._rowid_ FROM rt FULL JOIN st ON rt.k = st.k ORDER BY rt.id, st.id",
+    "SELECT st.rowid FROM rt RIGHT JOIN st ON rt.k = st.k ORDER BY st.id",
+    "SELECT rt.rowid FROM rt LEFT JOIN st ON rt.k = st.k ORDER BY rt.id",
+    "SELECT st.rowid = 1 FROM rt LEFT JOIN st ON rt.k = st.k ORDER BY rt.id",
+    "SELECT st.rowid IS NULL FROM rt LEFT JOIN st ON rt.k = st.k ORDER BY rt.id",
+    "SELECT l.rowid FROM l JOIN (SELECT * FROM r) d ON l.id = d.id ORDER BY l.id",
+    "SELECT * FROM ln RIGHT JOIN rn ON ln.k = rn.k ORDER BY rn.id, ln.id",
+    "SELECT * FROM ln LEFT JOIN rn ON ln.k = rn.k ORDER BY ln.id, rn.id",
+    "SELECT * FROM ln FULL JOIN rn ON ln.k = rn.k ORDER BY ln.id, rn.id",
+    "SELECT k, ln.k, rn.k FROM ln RIGHT JOIN rn USING(k) WHERE ln.k = 'abc' ORDER BY rn.id",
+    "SELECT k, ln.k, rn.k FROM ln RIGHT JOIN rn USING(k) WHERE k = 'abc' ORDER BY rn.id",
+    "SELECT k, ln.k, rn.k FROM ln RIGHT JOIN rn USING(k) ORDER BY ln.k, rn.id",
+    "SELECT k, ln.k, rn.k FROM ln RIGHT JOIN rn USING(k) ORDER BY rn.k, rn.id",
+    "SELECT k, ln.k, rn.k FROM ln RIGHT JOIN rn USING(k) ORDER BY k, rn.id",
+    "SELECT k, ln.k, rn.k FROM ln RIGHT JOIN rn USING(k) ORDER BY 1, rn.id",
+    "SELECT k, ln.k, rn.k FROM ln RIGHT JOIN rn USING(k) ORDER BY 2, rn.id",
+    "SELECT k, ln.k, rn.k FROM ln RIGHT JOIN rn USING(k) ORDER BY 3, rn.id",
+    "SELECT count(*), k FROM ln RIGHT JOIN rn USING(k) GROUP BY k ORDER BY 2",
+    "SELECT k = 'ABC' FROM oc1 RIGHT JOIN oc2 USING(k) ORDER BY oc2.k",
+    "SELECT k = 'ABC', oc1.k = 'ABC', oc2.k = 'ABC' FROM oc1 RIGHT JOIN oc2 USING(k) ORDER BY oc2.k",
+    "SELECT k = 'ABC', oc1.k = 'ABC', oc2.k = 'ABC' FROM oc1 FULL JOIN oc2 USING(k) ORDER BY oc1.k, oc2.k",
+    "SELECT * FROM oc1 RIGHT JOIN oc2 USING(k) ORDER BY 1",
+    "SELECT * FROM oc1 FULL JOIN oc2 USING(k) ORDER BY 1 DESC",
+    // Chained joins after RIGHT, merged metadata in ORDER BY/GROUP BY/IN,
+    // rowid aliases and NULL extension.
+    "SELECT * FROM ln RIGHT JOIN rn USING(k) ORDER BY 1",
+    "SELECT * FROM ln RIGHT JOIN rn USING(k) ORDER BY 2",
+    "SELECT * FROM ln RIGHT JOIN rn USING(k) ORDER BY 2 DESC",
+    "SELECT k FROM ln RIGHT JOIN rn USING(k) ORDER BY k",
+    "SELECT k FROM ln RIGHT JOIN rn USING(k) ORDER BY k DESC",
+    "SELECT ln.id, rn.id, x.kk FROM ln RIGHT JOIN rn USING(k) JOIN (SELECT k AS kk FROM oc2) x ON k = x.kk ORDER BY rn.id",
+    "SELECT ln.id, rn.id, x.kk FROM ln RIGHT JOIN rn USING(k) LEFT JOIN (SELECT k AS kk FROM oc2) x ON k = x.kk ORDER BY rn.id",
+    "SELECT ln.id, rn.id, oc2.k FROM ln RIGHT JOIN rn USING(k) JOIN oc2 USING(k) ORDER BY rn.id",
+    "SELECT ln.id, rn.id, oc2.k FROM ln RIGHT JOIN rn USING(k) NATURAL JOIN oc2 ORDER BY rn.id",
+    "SELECT ln.id, rn.id, oc2.k FROM ln RIGHT JOIN rn USING(k) NATURAL LEFT JOIN oc2 ORDER BY rn.id",
+    "SELECT ln.id, rn.id, oc2.k FROM ln FULL JOIN rn USING(k) RIGHT JOIN oc2 USING(k) ORDER BY oc2.k, rn.id",
+    "SELECT ln.id, rn.id, oc2.k FROM ln LEFT JOIN rn USING(k) RIGHT JOIN oc2 USING(k) ORDER BY oc2.k, rn.id",
+    "SELECT k, k IN ('abc', 'X') FROM ln RIGHT JOIN rn USING(k) ORDER BY rn.id",
+    "SELECT k, k IN ('abc', 'X') FROM ln FULL JOIN rn USING(k) ORDER BY ln.id, rn.id",
+    "SELECT k, k BETWEEN 'A' AND 'Z' FROM ln RIGHT JOIN rn USING(k) ORDER BY rn.id",
+    "SELECT k = 10, k = '10', k = 10.0 FROM at RIGHT JOIN an USING(k) ORDER BY an.id",
+    "SELECT k = 10, k = '10', k = 10.0 FROM at FULL JOIN an USING(k) ORDER BY at.id, an.id",
+    "SELECT k = 10, k = '10', k = 10.0 FROM nt RIGHT JOIN an USING(k) ORDER BY an.id",
+    "SELECT k = 10, k = '10', k = 10.0 FROM nt FULL JOIN an USING(k) ORDER BY nt.id, an.id",
+    "SELECT k FROM at RIGHT JOIN an USING(k) ORDER BY k",
+    "SELECT k FROM nt RIGHT JOIN an USING(k) ORDER BY k",
+    "SELECT ln.id, rn.id, m1.id, m2.id, ln.k, rn.k, m1.k, m2.k FROM ln RIGHT JOIN rn USING(k) RIGHT JOIN m1 ON m1.id = rn.id RIGHT JOIN m2 ON m2.id = m1.id ORDER BY m2.id",
+    "SELECT ln.id, rn.id, m1.id, m2.id, ln.k, rn.k, m1.k, m2.k FROM ln RIGHT JOIN rn USING(k) FULL JOIN m1 ON m1.id = ln.id RIGHT JOIN m2 ON m2.id = m1.id ORDER BY m2.id",
+    "SELECT * FROM ln RIGHT JOIN rn USING(k) RIGHT JOIN oc2 USING(k) ORDER BY 1, 2",
+    "SELECT * FROM ln RIGHT JOIN rn USING(k) FULL JOIN oc2 USING(k) ORDER BY 1, 2",
+    "SELECT * FROM ln RIGHT JOIN rn USING(k) FULL JOIN oc2 USING(k) ORDER BY oc2.k",
+    "SELECT * FROM oc1 RIGHT JOIN oc2 USING(k) RIGHT JOIN ln USING(k) ORDER BY 1",
+    "SELECT k = 'ABC', oc1.k = 'ABC', oc2.k = 'ABC', ln.k = 'ABC' FROM oc1 RIGHT JOIN oc2 USING(k) RIGHT JOIN ln USING(k) ORDER BY ln.id",
+    "SELECT k = 'ABC', oc1.k = 'ABC', oc2.k = 'ABC', ln.k = 'ABC' FROM oc1 RIGHT JOIN oc2 USING(k) FULL JOIN ln USING(k) ORDER BY ln.id",
+    "SELECT rt._rowid_, st.oid, rt.rowid, st.rowid FROM rt FULL JOIN st ON rt.k = st.k ORDER BY rt.id, st.id",
+    "SELECT st._rowid_ FROM rt LEFT JOIN st ON rt.k = st.k ORDER BY rt.id",
+    "SELECT st.oid IS NULL, st.rowid IS NULL FROM rt LEFT JOIN st ON rt.k = st.k ORDER BY rt.id",
+    "SELECT rt.rowid = 1, st.rowid = 1 FROM rt FULL JOIN st ON rt.k = st.k ORDER BY rt.id, st.id",
+    // BLOB (no-affinity) columns in USING/NATURAL and index probes.
+    "SELECT * FROM bt JOIN at USING(k) ORDER BY bt.id, at.id",
+    "SELECT * FROM bt JOIN at ON bt.k = at.k ORDER BY bt.id, at.id",
+    "SELECT * FROM bt JOIN an USING(k) ORDER BY bt.id, an.id",
+    "SELECT * FROM bt JOIN an ON bt.k = an.k ORDER BY bt.id, an.id",
+    "SELECT * FROM bt LEFT JOIN at USING(k) ORDER BY bt.id, at.id",
+    "SELECT * FROM bt RIGHT JOIN at USING(k) ORDER BY at.id, bt.id",
+    "SELECT * FROM bt FULL JOIN at USING(k) ORDER BY bt.id, at.id",
+    "SELECT * FROM bt NATURAL JOIN at ORDER BY bt.id, at.id",
+    "SELECT * FROM bt NATURAL LEFT JOIN an ORDER BY bt.id, an.id",
+    "SELECT bt.id, at.id, bt.k, at.k, bt.k = at.k FROM bt, at ORDER BY bt.id, at.id",
+    "SELECT * FROM bt LEFT JOIN pr ON bt.k = pr.k ORDER BY bt.id, pr.id",
+    "SELECT * FROM bt JOIN pr ON bt.k = pr.k ORDER BY bt.id, pr.id",
+    "SELECT * FROM bt LEFT JOIN pn ON bt.k = pn.k ORDER BY bt.id, pn.id",
+    "SELECT * FROM bt LEFT JOIN tp ON bt.k = tp.k ORDER BY bt.id, tp.id",
+    "SELECT * FROM pl LEFT JOIN tp ON pl.k = tp.k ORDER BY pl.id, tp.id",
+    "SELECT * FROM at LEFT JOIN tp ON at.k = tp.k ORDER BY at.id, tp.id",
+    "SELECT * FROM an LEFT JOIN tp ON an.k = tp.k ORDER BY an.id, tp.id",
+    "SELECT * FROM nt LEFT JOIN tp ON nt.k = tp.k ORDER BY nt.id, tp.id",
+    "SELECT * FROM pm LEFT JOIN pn ON pm.k = pn.k ORDER BY pm.id, pn.id",
+    "SELECT * FROM pt LEFT JOIN pn ON pt.k = pn.k ORDER BY pt.id, pn.id",
+    "SELECT * FROM pt LEFT JOIN pc ON pt.k = pc.k ORDER BY pt.id, pc.id",
+    "SELECT * FROM ln LEFT JOIN pn ON ln.k = pn.k ORDER BY ln.id, pn.id",
     "SELECT l.id, r.id, r.k IS NULL, l.k IS NULL FROM l FULL JOIN r USING(k) ORDER BY l.id, r.id",
     "SELECT l.id, r.id, t.id, coalesce(r.k, l.k), coalesce(t.k, r.k, l.k) FROM l FULL JOIN r USING(k) FULL JOIN t USING(k) ORDER BY l.id, r.id, t.id",
     "SELECT r.k, k, l.k FROM l JOIN r USING(k) ORDER BY l.id, r.id",
@@ -489,6 +599,9 @@ const ERROR_QUERIES: &[&str] = &[
     "SELECT * FROM a1 JOIN a2 ON 1 FULL JOIN a3 USING(x)",
     "SELECT * FROM a1 JOIN a2 ON 1 NATURAL RIGHT JOIN a3",
     "SELECT * FROM a1 JOIN a2 ON 1 NATURAL FULL JOIN a3",
+    "SELECT wr.rowid FROM wr",
+    "SELECT d.rowid FROM (SELECT 1 AS x) d",
+    "SELECT rowid FROM rt LEFT JOIN st ON rt.k = st.k",
 ];
 
 /// `USING`/`NATURAL` equality behaves like `left = right`: numeric affinity

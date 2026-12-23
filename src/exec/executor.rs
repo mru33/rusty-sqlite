@@ -157,6 +157,10 @@ pub(in crate::exec) struct SourceTable {
     hidden: Vec<bool>,
     /// Per-column value override for merged join columns.
     merged: Vec<Option<MergeExpr>>,
+    /// Whether this source has a rowid at all (false for derived tables and
+    /// WITHOUT ROWID tables). A rowid-capable source keeps that identity even
+    /// when a row is NULL-extended by an outer join.
+    has_rowid: bool,
 }
 
 impl SourceTable {
@@ -174,20 +178,43 @@ impl SourceTable {
             affinities,
             hidden: vec![false; width],
             merged: vec![None; width],
+            has_rowid: false,
         }
+    }
+
+    /// Marks the source as backed by a rowid table.
+    fn with_rowid(mut self, has_rowid: bool) -> Self {
+        self.has_rowid = has_rowid;
+        self
     }
 
     /// Whether column `index` is part of `*` and unqualified lookup.
     fn is_visible(&self, index: usize) -> bool {
         !self.hidden.get(index).copied().unwrap_or(false)
     }
+
+    /// Collation of the value an unqualified reference to `index` sees: the
+    /// merged column's metadata when there is one, else the column's own.
+    fn effective_collation(&self, index: usize) -> Option<Collation> {
+        self.merged
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(MergeExpr::collation)
+            .or_else(|| self.collations.get(index).copied())
+    }
 }
 
 /// How a merged `USING` column gets its value.
 #[derive(Clone)]
 pub(in crate::exec) enum MergeExpr {
-    /// The raw value at a global column index.
-    Column(usize),
+    /// The raw value at a global column index, with the metadata the merged
+    /// column exposes (which can differ from the left column's for a RIGHT
+    /// join).
+    Column {
+        index: usize,
+        collation: Option<Collation>,
+        affinity: Option<Affinity>,
+    },
     /// The first non-NULL of two expressions.
     Coalesce(Box<MergeExpr>, Box<MergeExpr>),
 }
@@ -195,11 +222,29 @@ pub(in crate::exec) enum MergeExpr {
 impl MergeExpr {
     fn eval(&self, values: &[Value]) -> Value {
         match self {
-            Self::Column(index) => values.get(*index).cloned().unwrap_or(Value::Null),
+            Self::Column { index, .. } => values.get(*index).cloned().unwrap_or(Value::Null),
             Self::Coalesce(left, right) => match left.eval(values) {
                 Value::Null => right.eval(values),
                 value => value,
             },
+        }
+    }
+
+    /// Collation exposed by the merged column.
+    fn collation(&self) -> Option<Collation> {
+        match self {
+            Self::Column { collation, .. } => *collation,
+            // A FULL join's merged column keeps the left result column's
+            // comparison rules, even when the value comes from the right.
+            Self::Coalesce(left, _) => left.collation(),
+        }
+    }
+
+    /// Affinity exposed by the merged column.
+    fn affinity(&self) -> Option<Affinity> {
+        match self {
+            Self::Column { affinity, .. } => *affinity,
+            Self::Coalesce(left, _) => left.affinity(),
         }
     }
 }

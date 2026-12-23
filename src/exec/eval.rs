@@ -25,12 +25,28 @@ pub struct TableRow<'a> {
     pub collations: &'a [Collation],
     /// Column affinities, parallel to `columns`.
     pub affinities: &'a [Affinity],
-    /// Rowid of the row in this table (`None` for derived tables).
+    /// Rowid of the row in this table (`None` for derived tables and
+    /// NULL-extended outer-join rows).
     pub rowid: Option<i64>,
+    /// Whether this source has a rowid column at all.
+    pub has_rowid: bool,
     /// Columns hidden from unqualified lookup by `USING`/`NATURAL`.
     pub hidden: &'a [bool],
     /// Merged values for join columns, parallel to `columns`.
-    pub merged: Vec<Option<Value>>,
+    pub merged: Vec<Option<MergedValue>>,
+}
+
+/// A `USING`/`NATURAL` merged column's value and the metadata unqualified
+/// references to it use. A RIGHT join takes the value and comparison rules
+/// from the right column while the left column keeps its own.
+#[derive(Clone)]
+pub struct MergedValue {
+    /// The merged (visible) value.
+    pub value: Value,
+    /// Collation of the merged value.
+    pub collation: Option<Collation>,
+    /// Affinity of the merged value.
+    pub affinity: Option<Affinity>,
 }
 
 /// The row (or joined rows) an expression is evaluated against.
@@ -506,7 +522,7 @@ fn raw_column_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
 fn visible_column_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
     let index = visible_column_index(source, name)?;
     Some(match source.merged.get(index).and_then(Option::as_ref) {
-        Some(value) => value.clone(),
+        Some(merged) => merged.value.clone(),
         None => source.values.get(index).cloned().unwrap_or(Value::Null),
     })
 }
@@ -539,11 +555,17 @@ fn column_affinity_of(source: &TableRow<'_>, name: &str) -> Option<Affinity> {
 }
 
 fn rowid_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
-    // Derived tables and unmatched outer-join rows have no rowid at all.
-    is_rowid_name(name)
-        .then_some(source.rowid)
-        .flatten()
-        .map(Value::Integer)
+    if !is_rowid_name(name) {
+        return None;
+    }
+    match source.rowid {
+        Some(rowid) => Some(Value::Integer(rowid)),
+        // A rowid-capable table that was NULL-extended by an outer join still
+        // has a rowid column; its value for that row is NULL. Derived tables
+        // and WITHOUT ROWID tables have no rowid column at all.
+        None if source.has_rowid => Some(Value::Null),
+        None => None,
+    }
 }
 
 pub(crate) fn is_rowid_name(name: &str) -> bool {
@@ -684,7 +706,12 @@ fn lookup_collation(
 
 fn visible_column_collation_of(source: &TableRow<'_>, name: &str) -> Option<Collation> {
     let index = visible_column_index(source, name)?;
-    source.collations.get(index).copied()
+    source
+        .merged
+        .get(index)
+        .and_then(Option::as_ref)
+        .and_then(|merged| merged.collation)
+        .or_else(|| source.collations.get(index).copied())
 }
 
 /// Collation for a binary comparison: explicit left, explicit right,
@@ -746,7 +773,12 @@ fn lookup_affinity(table: Option<&str>, name: &str, context: &RowContext<'_>) ->
                 .and_then(|source| column_affinity_of(source, name)),
             None => current.tables.iter().find_map(|source| {
                 let index = visible_column_index(source, name)?;
-                source.affinities.get(index).copied()
+                source
+                    .merged
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .and_then(|merged| merged.affinity)
+                    .or_else(|| source.affinities.get(index).copied())
             }),
         };
         if found.is_some() {

@@ -38,6 +38,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                     affinities: &affinities,
                     rowid: Some(rowid),
                     hidden: &[],
+                    has_rowid: false,
                     merged: Vec::new(),
                 }];
                 let context = RowContext::new(&scope);
@@ -143,6 +144,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
                     affinities: &affinities,
                     rowid: None,
                     hidden: &[],
+                    has_rowid: false,
                     merged: Vec::new(),
                 }];
                 let context = RowContext::new(&scope);

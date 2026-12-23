@@ -13,7 +13,13 @@ pub(in crate::exec) fn row_scope<'a>(
         let merged = table
             .merged
             .iter()
-            .map(|merge| merge.as_ref().map(|merge| merge.eval(&row.values)))
+            .map(|merge| {
+                merge.as_ref().map(|merge| eval::MergedValue {
+                    value: merge.eval(&row.values),
+                    collation: merge.collation(),
+                    affinity: merge.affinity(),
+                })
+            })
             .collect();
         scope.push(TableRow {
             name: &table.name,
@@ -22,6 +28,7 @@ pub(in crate::exec) fn row_scope<'a>(
             collations: &table.collations,
             affinities: &table.affinities,
             rowid: row.rowids.get(index).copied().flatten(),
+            has_rowid: table.has_rowid,
             hidden: &table.hidden,
             merged,
         });

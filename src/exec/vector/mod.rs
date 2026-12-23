@@ -64,6 +64,7 @@ impl ColumnLayout {
             affinities: &self.affinities,
             rowid: None,
             hidden: &[],
+            has_rowid: false,
             merged: Vec::new(),
         }
     }

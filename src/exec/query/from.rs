@@ -150,12 +150,15 @@ pub(in crate::exec) fn scan_table(
     }
 
     Ok(Source {
-        tables: vec![SourceTable::new(
-            info.name.clone(),
-            info.columns.clone(),
-            info.collations.clone(),
-            info.affinities.clone(),
-        )],
+        tables: vec![
+            SourceTable::new(
+                info.name.clone(),
+                info.columns.clone(),
+                info.collations.clone(),
+                info.affinities.clone(),
+            )
+            .with_rowid(true),
+        ],
         rows,
     })
 }
