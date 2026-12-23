@@ -206,6 +206,38 @@ pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
     eval_with(expr, context, &mut NoSubqueryHooks)
 }
 
+/// SQLite's default `SQLITE_MAX_EXPR_DEPTH`.
+const MAX_EXPR_DEPTH: usize = 1000;
+
+thread_local! {
+    /// Depth of the expression currently being evaluated on this thread.
+    static EXPR_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts one expression node for as long as it lives.
+struct DepthGuard;
+
+impl DepthGuard {
+    fn enter() -> Result<Self> {
+        EXPR_DEPTH.with(|depth| {
+            let next = depth.get() + 1;
+            if next > MAX_EXPR_DEPTH {
+                return Err(Error::Message(
+                    "Expression tree is too large (maximum depth 1000)".to_owned(),
+                ));
+            }
+            depth.set(next);
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        EXPR_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
 /// Evaluates an expression against a row, running subqueries through `hooks`.
 #[allow(clippy::too_many_lines)]
 pub fn eval_with(
@@ -213,10 +245,15 @@ pub fn eval_with(
     context: &RowContext<'_>,
     hooks: &mut impl SubqueryHooks,
 ) -> Result<Value> {
+    // Parentheses are not expression nodes in SQLite's depth accounting.
+    if let Expr::Parenthesized(inner) = expr {
+        return eval_with(inner, context, hooks);
+    }
+    let _guard = DepthGuard::enter()?;
     Ok(match expr {
         Expr::Literal(literal) | Expr::TriggerValue { literal, .. } => literal_value(literal),
         Expr::Parameter(_) => Value::Null,
-        Expr::Parenthesized(inner) => eval_with(inner, context, hooks)?,
+        Expr::Parenthesized(_) => unreachable!("handled above"),
         Expr::Column { table, name } => resolve_column(table.as_deref(), name, context)?,
         Expr::Unary { op, expr } => {
             let value = eval_with(expr, context, hooks)?;
@@ -228,110 +265,237 @@ pub fn eval_with(
                 UnaryOp::BitNot => bitwise_not(&value),
             }
         }
-        Expr::Binary { left, op, right } => match op {
-            BinaryOp::And => {
-                // SQLite folds a constant right operand before evaluating the
-                // left one, so `x AND 0` is 0 even when `x` would fail.
-                if integer_constant(right) == Some(0) {
-                    return Ok(Value::Integer(0));
-                }
-                let left = eval_with(left, context, hooks)?;
-                if is_false(&left) {
-                    return Ok(Value::Integer(0));
-                }
-                let right = eval_with(right, context, hooks)?;
-                and3(&left, &right)
+        Expr::Binary { left, op, right } => eval_binary(left, *op, right, context, hooks)?,
+        Expr::Between { .. }
+        | Expr::InList { .. }
+        | Expr::Function { .. }
+        | Expr::Like { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::InTable { .. }
+        | Expr::Case { .. }
+        | Expr::Window { .. } => eval_complex(expr, context, hooks)?,
+        Expr::Filter { function, .. } => {
+            let name = match &**function {
+                Expr::Function { name, .. } => name.as_str(),
+                _ => "expression",
+            };
+            return Err(Error::Message(format!(
+                "FILTER may not be used with non-aggregate {name}()"
+            )));
+        }
+        Expr::Row(_) => return Err(Error::Message("row value misused".to_owned())),
+        Expr::Collate { expr, collation } => {
+            if Collation::from_name(collation).is_none() {
+                return Err(Error::Collation(collation.clone()));
             }
-            BinaryOp::Or => {
-                // Likewise `x OR 1` is 1 without evaluating `x`.
-                if integer_constant(right).is_some_and(|value| value != 0) {
-                    return Ok(Value::Integer(1));
-                }
-                let left = eval_with(left, context, hooks)?;
-                if truthy(&left) {
-                    return Ok(Value::Integer(1));
-                }
-                let right = eval_with(right, context, hooks)?;
-                or3(&left, &right)
-            }
-            BinaryOp::Is | BinaryOp::IsNot => {
-                match (
-                    eval_row_operand(left, context, hooks)?,
-                    eval_row_operand(right, context, hooks)?,
-                ) {
-                    (RowOperand::Row(left), RowOperand::Row(right)) => {
-                        compare_row_values(*op, &left, &right)?
-                    }
-                    (RowOperand::Row(_), _) | (_, RowOperand::Row(_)) => {
-                        return Err(row_value_misused());
-                    }
-                    (RowOperand::Scalar(left_operand), RowOperand::Scalar(right_operand)) => {
-                        let (left_affinity, right_affinity) =
-                            affinity_pair(left_operand.affinity, right_operand.affinity);
-                        let left_value = apply_optional_affinity(left_operand.value, left_affinity);
-                        let right_value =
-                            apply_optional_affinity(right_operand.value, right_affinity);
-                        // A subquery result column's collation only participates in
-                        // IN, never in a plain comparison.
-                        let collation = comparison_collation(left, right, context);
-                        let equal = match (&left_value, &right_value) {
-                            (Value::Null, Value::Null) => true,
-                            (Value::Null, _) | (_, Value::Null) => false,
-                            _ => {
-                                left_value.compare_with(&right_value, collation)
-                                    == Some(Ordering::Equal)
-                            }
-                        };
-                        let equal = if *op == BinaryOp::Is { equal } else { !equal };
-                        Value::Integer(i64::from(equal))
-                    }
-                }
-            }
-            BinaryOp::Glob => {
-                let left = eval_with(left, context, hooks)?;
-                let right = eval_with(right, context, hooks)?;
-                glob(&left, &right)
-            }
-            BinaryOp::JsonExtract => {
-                return Err(Error::Unsupported("-> operator"));
-            }
-            BinaryOp::JsonExtractText => {
-                return Err(Error::Unsupported("->> operator"));
-            }
-            BinaryOp::Match => {
-                return Err(Error::Unsupported("MATCH"));
-            }
-            BinaryOp::Regexp => {
-                return Err(Error::Unsupported("REGEXP"));
-            }
-            _ if is_comparison(*op) => {
-                match (
-                    eval_row_operand(left, context, hooks)?,
-                    eval_row_operand(right, context, hooks)?,
-                ) {
-                    (RowOperand::Row(left), RowOperand::Row(right)) => {
-                        compare_row_values(*op, &left, &right)?
-                    }
-                    (RowOperand::Row(_), _) | (_, RowOperand::Row(_)) => {
-                        return Err(row_value_misused());
-                    }
-                    (RowOperand::Scalar(left_operand), RowOperand::Scalar(right_operand)) => {
-                        let (left_affinity, right_affinity) =
-                            affinity_pair(left_operand.affinity, right_operand.affinity);
-                        let left_value = apply_optional_affinity(left_operand.value, left_affinity);
-                        let right_value =
-                            apply_optional_affinity(right_operand.value, right_affinity);
-                        let collation = comparison_collation(left, right, context);
-                        apply_binary(*op, &left_value, &right_value, collation)
-                    }
-                }
-            }
-            _ => {
-                let left_value = eval_with(left, context, hooks)?;
-                let right_value = eval_with(right, context, hooks)?;
-                apply_binary(*op, &left_value, &right_value, Collation::default())
-            }
-        },
+            eval_with(expr, context, hooks)?
+        }
+        Expr::Cast { expr, type_name } => cast_value(&eval_with(expr, context, hooks)?, type_name),
+        Expr::Raise { action, message } => {
+            let message = match message {
+                Some(message) => eval_with(message, context, hooks)?.to_cli_string(),
+                None => String::new(),
+            };
+            return Err(Error::Raise {
+                action: *action,
+                message,
+            });
+        }
+    })
+}
+
+/// Evaluates a binary operator expression.
+///
+/// Kept out of [`eval_with`] so one recursion level costs a few small frames
+/// instead of one very large one; long operator chains otherwise overflow the
+/// stack before SQLite's expression-depth limit can be reported.
+#[inline(never)]
+fn eval_binary(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Value> {
+    match op {
+        BinaryOp::And | BinaryOp::Or => eval_logic(left, op, right, context, hooks),
+        BinaryOp::Is | BinaryOp::IsNot => eval_is(left, op, right, context, hooks),
+        BinaryOp::Glob | BinaryOp::JsonExtract | BinaryOp::JsonExtractText => {
+            eval_pattern(left, op, right, context, hooks)
+        }
+        BinaryOp::Match | BinaryOp::Regexp => eval_special(left, op, right, context, hooks),
+        _ if is_comparison(op) => eval_comparison(left, op, right, context, hooks),
+        _ => eval_plain_binary(left, op, right, context, hooks),
+    }
+}
+
+#[inline(never)]
+fn eval_logic(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Value> {
+    Ok(if op == BinaryOp::And {
+        // SQLite folds a constant right operand before evaluating the
+        // left one, so `x AND 0` is 0 even when `x` would fail.
+        if integer_constant(right) == Some(0) {
+            return Ok(Value::Integer(0));
+        }
+        let left = eval_with(left, context, hooks)?;
+        if is_false(&left) {
+            return Ok(Value::Integer(0));
+        }
+        and3(&left, &eval_with(right, context, hooks)?)
+    } else {
+        // Likewise `x OR 1` is 1 without evaluating `x`.
+        if integer_constant(right).is_some_and(|value| value != 0) {
+            return Ok(Value::Integer(1));
+        }
+        let left = eval_with(left, context, hooks)?;
+        if truthy(&left) {
+            return Ok(Value::Integer(1));
+        }
+        or3(&left, &eval_with(right, context, hooks)?)
+    })
+}
+
+#[inline(never)]
+fn eval_is(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Value> {
+    match (
+        eval_row_operand(left, context, hooks)?,
+        eval_row_operand(right, context, hooks)?,
+    ) {
+        (RowOperand::Row(left), RowOperand::Row(right)) => compare_row_values(op, &left, &right),
+        (RowOperand::Row(_), _) | (_, RowOperand::Row(_)) => Err(row_value_misused()),
+        (RowOperand::Scalar(left_operand), RowOperand::Scalar(right_operand)) => {
+            let (left_affinity, right_affinity) =
+                affinity_pair(left_operand.affinity, right_operand.affinity);
+            let left_value = apply_optional_affinity(left_operand.value, left_affinity);
+            let right_value = apply_optional_affinity(right_operand.value, right_affinity);
+            // A subquery result column's collation only participates in
+            // IN, never in a plain comparison.
+            let collation = comparison_collation(left, right, context);
+            let equal = match (&left_value, &right_value) {
+                (Value::Null, Value::Null) => true,
+                (Value::Null, _) | (_, Value::Null) => false,
+                _ => left_value.compare_with(&right_value, collation) == Some(Ordering::Equal),
+            };
+            let equal = if op == BinaryOp::Is { equal } else { !equal };
+            Ok(Value::Integer(i64::from(equal)))
+        }
+    }
+}
+
+#[inline(never)]
+fn eval_pattern(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Value> {
+    let left = eval_with(left, context, hooks)?;
+    let right = eval_with(right, context, hooks)?;
+    Ok(match op {
+        BinaryOp::Glob => glob(&left, &right),
+        _ => functions::json::arrow(&left, &right, op == BinaryOp::JsonExtractText)?,
+    })
+}
+
+#[inline(never)]
+fn eval_special(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Value> {
+    // `X MATCH Y` is `match(Y, X)`; without an FTS module SQLite
+    // registers `match` as an unusable overload, hence this message.
+    if op == BinaryOp::Match {
+        if functions::lookup("match").is_none() {
+            return Err(Error::Message(
+                "unable to use function MATCH in the requested context".to_owned(),
+            ));
+        }
+        let left = eval_with(left, context, hooks)?;
+        let right = eval_with(right, context, hooks)?;
+        return scalar_function("match", &[right, left]);
+    }
+    // `X REGEXP Y` is `regexp(Y, X)`.
+    if functions::lookup("regexp").is_none() {
+        return Err(Error::Function("REGEXP".to_owned()));
+    }
+    let left = eval_with(left, context, hooks)?;
+    let right = eval_with(right, context, hooks)?;
+    scalar_function("regexp", &[right, left])
+}
+
+#[inline(never)]
+fn eval_comparison(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Value> {
+    match (
+        eval_row_operand(left, context, hooks)?,
+        eval_row_operand(right, context, hooks)?,
+    ) {
+        (RowOperand::Row(left), RowOperand::Row(right)) => compare_row_values(op, &left, &right),
+        (RowOperand::Row(_), _) | (_, RowOperand::Row(_)) => Err(row_value_misused()),
+        (RowOperand::Scalar(left_operand), RowOperand::Scalar(right_operand)) => {
+            let (left_affinity, right_affinity) =
+                affinity_pair(left_operand.affinity, right_operand.affinity);
+            let left_value = apply_optional_affinity(left_operand.value, left_affinity);
+            let right_value = apply_optional_affinity(right_operand.value, right_affinity);
+            let collation = comparison_collation(left, right, context);
+            Ok(apply_binary(op, &left_value, &right_value, collation))
+        }
+    }
+}
+
+#[inline(never)]
+fn eval_plain_binary(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Value> {
+    let left_value = eval_with(left, context, hooks)?;
+    let right_value = eval_with(right, context, hooks)?;
+    Ok(apply_binary(
+        op,
+        &left_value,
+        &right_value,
+        Collation::default(),
+    ))
+}
+
+/// Evaluates the expression kinds that need many locals.
+///
+/// Splitting them out keeps [`eval_with`]'s own frame small, so deeply nested
+/// simple expressions stay well inside the stack.
+#[allow(clippy::too_many_lines)]
+#[inline(never)]
+fn eval_complex(
+    expr: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Value> {
+    Ok(match expr {
         Expr::Between {
             expr,
             low,
@@ -516,28 +680,6 @@ pub fn eval_with(
             let result = in_subquery_result(&lhs_operands, &columns, rows);
             if *not { logical_not(&result) } else { result }
         }
-        Expr::Filter { function, .. } => {
-            let _ = function;
-            return Err(Error::Unsupported("FILTER on non-window aggregates"));
-        }
-        Expr::Row(_) => return Err(Error::Message("row value misused".to_owned())),
-        Expr::Collate { expr, collation } => {
-            if Collation::from_name(collation).is_none() {
-                return Err(Error::Collation(collation.clone()));
-            }
-            eval_with(expr, context, hooks)?
-        }
-        Expr::Cast { expr, type_name } => cast_value(&eval_with(expr, context, hooks)?, type_name),
-        Expr::Raise { action, message } => {
-            let message = match message {
-                Some(message) => eval_with(message, context, hooks)?.to_cli_string(),
-                None => String::new(),
-            };
-            return Err(Error::Raise {
-                action: *action,
-                message,
-            });
-        }
         Expr::Case {
             base,
             whens,
@@ -575,6 +717,7 @@ pub fn eval_with(
                 "misuse of window function {name}()"
             )));
         }
+        other => unreachable!("not a complex expression: {other:?}"),
     })
 }
 
@@ -1432,7 +1575,7 @@ fn like_match(pattern: &[char], text: &[char], escape: Option<char>) -> bool {
 }
 
 /// SQLite's `GLOB`: a case-sensitive match with `*`, `?` and `[...]`.
-fn glob(value: &Value, pattern: &Value) -> Value {
+pub(crate) fn glob(value: &Value, pattern: &Value) -> Value {
     let (Some(text), Some(pattern)) = (to_text(value), to_text(pattern)) else {
         return Value::Null;
     };
@@ -1441,83 +1584,116 @@ fn glob(value: &Value, pattern: &Value) -> Value {
     Value::Integer(i64::from(glob_match(&text, &pattern)))
 }
 
+/// A direct port of SQLite's `patternCompare` for GLOB.
+///
+/// The character-class rules are subtle: `]` is literal as the first class
+/// character, a `-` only forms a range after an earlier character, and an
+/// unterminated class never matches.
+#[allow(clippy::too_many_lines)]
 fn glob_match(text: &[char], pattern: &[char]) -> bool {
-    let mut t = 0;
     let mut p = 0;
-    let mut star = None;
-    let mut mark = 0;
-    while t < text.len() {
-        if p < pattern.len() && pattern[p] == '?' {
-            t += 1;
-            p += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
-            star = Some(p);
-            mark = t;
-            p += 1;
-        } else if p < pattern.len() && pattern[p] == '[' {
-            if let Some((matched, next)) = match_class(pattern, p, text[t]) {
-                if matched {
-                    t += 1;
-                    p = next;
-                    continue;
+    let mut t = 0;
+    while p < pattern.len() {
+        let c = pattern[p];
+        p += 1;
+        if c == '*' {
+            // Skip further `*` and consume one input character per `?`.
+            let mut next;
+            loop {
+                if p >= pattern.len() {
+                    return true;
                 }
-            } else if text[t] == '[' {
-                t += 1;
-                p += 1;
-                continue;
+                next = pattern[p];
+                if next == '*' {
+                    p += 1;
+                } else if next == '?' {
+                    p += 1;
+                    if t >= text.len() {
+                        return false;
+                    }
+                    t += 1;
+                } else {
+                    break;
+                }
             }
-            if let Some(s) = star {
-                p = s + 1;
-                mark += 1;
-                t = mark;
-            } else {
+            if next == '[' {
+                // A class right after `*` needs a recursive search.
+                while t < text.len() {
+                    if glob_match(&text[t..], &pattern[p..]) {
+                        return true;
+                    }
+                    t += 1;
+                }
                 return false;
             }
-        } else if p < pattern.len() && pattern[p] == text[t] {
-            t += 1;
-            p += 1;
-        } else if let Some(s) = star {
-            p = s + 1;
-            mark += 1;
-            t = mark;
-        } else {
+            while t < text.len() {
+                if text[t] == next && glob_match(&text[t + 1..], &pattern[p + 1..]) {
+                    return true;
+                }
+                t += 1;
+            }
             return false;
         }
-    }
-    while p < pattern.len() && pattern[p] == '*' {
-        p += 1;
-    }
-    p == pattern.len()
-}
-
-/// Matches one `[...]` character class starting at `start`; returns whether
-/// it matched and the index just past the closing `]`.
-fn match_class(pattern: &[char], start: usize, character: char) -> Option<(bool, usize)> {
-    let mut index = start + 1;
-    let negate = pattern.get(index) == Some(&'^');
-    if negate {
-        index += 1;
-    }
-    let mut matched = false;
-    let mut first = true;
-    while index < pattern.len() {
-        if pattern[index] == ']' && !first {
-            return Some((matched != negate, index + 1));
-        }
-        first = false;
-        if index + 2 < pattern.len() && pattern[index + 1] == '-' && pattern[index + 2] != ']' {
-            if pattern[index] <= character && character <= pattern[index + 2] {
-                matched = true;
+        if c == '[' {
+            let Some(&character) = text.get(t) else {
+                return false;
+            };
+            let mut index = p;
+            let mut invert = false;
+            if pattern.get(index) == Some(&'^') {
+                invert = true;
+                index += 1;
             }
-            index += 3;
-        } else {
-            if pattern[index] == character {
-                matched = true;
+            let mut seen = false;
+            let mut prior: Option<char> = None;
+            if pattern.get(index) == Some(&']') {
+                if character == ']' {
+                    seen = true;
+                }
+                index += 1;
             }
-            index += 1;
+            let mut closed = false;
+            while let Some(&class) = pattern.get(index) {
+                if class == ']' {
+                    closed = true;
+                    index += 1;
+                    break;
+                }
+                if class == '-'
+                    && pattern.get(index + 1).is_some_and(|next| *next != ']')
+                    && let Some(low) = prior
+                {
+                    let high = pattern[index + 1];
+                    if low <= character && character <= high {
+                        seen = true;
+                    }
+                    prior = None;
+                    index += 2;
+                } else {
+                    if character == class {
+                        seen = true;
+                    }
+                    prior = Some(class);
+                    index += 1;
+                }
+            }
+            if !closed || seen == invert {
+                return false;
+            }
+            p = index;
+            t += 1;
+            continue;
         }
+        let Some(&actual) = text.get(t) else {
+            return false;
+        };
+        if c == actual || (c == '?' && actual != '\0') {
+            t += 1;
+            continue;
+        }
+        return false;
     }
-    None
+    t == text.len()
 }
 
 /// A numeric view of a value, as SQLite uses in arithmetic.
