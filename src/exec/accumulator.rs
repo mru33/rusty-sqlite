@@ -479,6 +479,30 @@ impl Accumulator {
         }
     }
 
+    /// Folds one `group_concat` value with the separator evaluated for the
+    /// same row, as SQLite does: the separator in front of each value after
+    /// the first is that row's second argument (a NULL separator appends
+    /// nothing). `None` falls back to the constructor's separator.
+    pub fn step_concat(&mut self, value: &Value, separator: Option<&Value>) {
+        let Self::GroupConcat {
+            separator: stored,
+            parts,
+        } = self
+        else {
+            return;
+        };
+        if value.is_null() {
+            return;
+        }
+        if !parts.is_empty() {
+            match separator {
+                Some(separator) => parts.push(separator.to_cli_string()),
+                None => parts.push(stored.clone()),
+            }
+        }
+        parts.push(value.to_cli_string());
+    }
+
     /// Produces the aggregate result.
     pub fn finish(self) -> Result<Value> {
         Ok(match self {
