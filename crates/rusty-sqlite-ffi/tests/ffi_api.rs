@@ -1,5 +1,5 @@
-//! ABI tests for the S2-CAP-1 surface: exec, the remaining bind/column
-//! variants, change counters and function/collation registration.
+//! ABI tests for the exec surface: the remaining bind/column variants,
+//! change counters and function/collation registration.
 //!
 //! Like `ffi_smoke.rs`, this drives the exported `extern "C"` functions with
 //! raw pointers exactly as a C caller would, because the WSL image has no C

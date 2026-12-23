@@ -5,7 +5,7 @@
 //! `sqlite3.h` caller expects. The engine crate itself keeps
 //! `unsafe_code = "forbid"`.
 //!
-//! # Scope (S1-CAP-1, S2-CAP-1 and S5-CAP-1)
+//! # Scope
 //!
 //! Implemented for real:
 //!
@@ -31,7 +31,7 @@
 //!   `sqlite3_busy_handler`
 //! - function/collation registration and the `sqlite3_value_*` /
 //!   `sqlite3_result_*` callback surface
-//! - S5-CAP-1: backup ([`sqlite3_backup_init`]), incremental blob I/O
+//! - backup ([`sqlite3_backup_init`]), incremental blob I/O
 //!   ([`sqlite3_blob_open`]), [`sqlite3_serialize`]/[`sqlite3_deserialize`],
 //!   `sqlite3_db_config`, `sqlite3_limit`, `sqlite3_interrupt`, hook
 //!   registration, thread modes/mutexes and the UTF-16 accessor variants

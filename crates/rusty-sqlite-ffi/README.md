@@ -5,11 +5,6 @@ crate in the repository allowed to use `unsafe`; the core crate keeps
 `unsafe_code = "forbid"`. Every unsafe block is justified in a `SAFETY`
 comment and every exported function documents its pointer contract.
 
-Tasks: **S1-CAP-1** (scaffold), **S2-CAP-1** (exec, remaining bind/column
-variants, user-function/collation registration, change counters) and
-**S5-CAP-1** (backup, blob I/O, serialize/deserialize, configuration, limits,
-interrupt, busy handler, hooks, thread modes and UTF-16 variants).
-
 ## Implemented surface
 
 Connections:
@@ -68,7 +63,7 @@ Callbacks and registration:
 - `sqlite3_aggregate_context`, `sqlite3_user_data`,
   `sqlite3_context_db_handle`
 
-S5-CAP-1 additions:
+Further additions:
 
 - Memory: `sqlite3_malloc`, `sqlite3_malloc64`, `sqlite3_realloc`,
   `sqlite3_realloc64`, `sqlite3_msize` (all released with `sqlite3_free`)
@@ -198,10 +193,10 @@ wsl -d Ubuntu -- bash -lc 'cd $HOME/rusty_sqllite/rusty-sqllite && CARGO_BUILD_J
 # Rust-side ABI smoke test (no C compiler required)
 wsl -d Ubuntu -- bash -lc 'cd $HOME/rusty_sqllite/rusty-sqllite && CARGO_BUILD_JOBS=2 cargo test --manifest-path crates/rusty-sqlite-ffi/Cargo.toml --test ffi_smoke'
 
-# S2-CAP-1 ABI tests: exec, bind/column variants, counters, registration
+# ABI tests: exec, bind/column variants, counters, registration
 wsl -d Ubuntu -- bash -lc 'cd $HOME/rusty_sqllite/rusty-sqllite && CARGO_BUILD_JOBS=2 cargo test --manifest-path crates/rusty-sqlite-ffi/Cargo.toml --test ffi_api'
 
-# S5-CAP-1 ABI tests: backup, blob, serialize, config, limits, UTF-16, hooks
+# ABI tests: backup, blob, serialize, config, limits, UTF-16, hooks
 wsl -d Ubuntu -- bash -lc 'cd $HOME/rusty_sqllite/rusty-sqllite && CARGO_BUILD_JOBS=2 cargo test --manifest-path crates/rusty-sqlite-ffi/Cargo.toml --test ffi_s55'
 
 # Compile and run the C smoke test (needs gcc or cc)

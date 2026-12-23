@@ -1,8 +1,8 @@
 /*
 ** rusty_sqlite3.h - SQLite-compatible C interface for rusty-sqlite.
 **
-** Declares the subset implemented by crates/rusty-sqlite-ffi (S1-CAP-1,
-** S2-CAP-1 and S5-CAP-1). It is source-compatible with the usual sqlite3.h
+** Declares the subset implemented by crates/rusty-sqlite-ffi. It is
+** source-compatible with the usual sqlite3.h
 ** for these symbols, so existing C code can include it instead of the real
 ** header. Two functions are variadic in SQLite and fixed-arity here:
 ** sqlite3_config reads only the option id, and sqlite3_db_config reads one
@@ -377,7 +377,7 @@ int sqlite3_compileoption_used(const char *name);
 const char *sqlite3_compileoption_get(int n);
 
 /* ------------------------------------------------------------------ */
-/* S5-CAP-1 additions                                                  */
+/* Additional entry points                                             */
 /*                                                                     */
 /* The printf-style entry points are variadic in SQLite. This library   */
 /* exports fixed-arity shims that read eight machine-word arguments,    */

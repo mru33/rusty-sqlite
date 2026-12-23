@@ -1,6 +1,6 @@
 /*
 ** smoke.c - links against the rusty-sqlite FFI crate and exercises the
-** S1-CAP-1 surface: open/close, prepare/step/finalize, bind_* and column_*.
+** core surface: open/close, prepare/step/finalize, bind_* and column_*.
 **
 ** Build and run from the repository root (see README.md):
 **   gcc crates/rusty-sqlite-ffi/tests/smoke.c \

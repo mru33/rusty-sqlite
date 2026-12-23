@@ -34,7 +34,7 @@
 //! | `default_cache_size` | implemented-real | header field 48 and the live cache size |
 //! | `defer_foreign_keys` | implemented-real | it resets at the end of each statement transaction (documented gap) |
 //! | `empty_result_callbacks` | implemented-noop | stored; C-API callback flag |
-//! | `encoding` | implemented-real | read from the header; the setter applies only to an empty schema (reopening an empty file still shows UTF-8 in SQLite); UTF-16 databases are not writable yet (S2-STO-1) |
+//! | `encoding` | implemented-real | read from the header; the setter applies only to an empty schema (reopening an empty file still shows UTF-8 in SQLite); UTF-16LE/BE databases are read and written |
 //! | `foreign_key_check` | implemented-real | |
 //! | `foreign_key_list` | implemented-real | |
 //! | `foreign_keys` | implemented-real | |
@@ -55,8 +55,8 @@
 //! | `locking_mode` | implemented-noop | stored and reported; file locks are taken at open |
 //! | `max_page_count` | implemented-real | enforced by page allocation |
 //! | `mmap_size` | implemented-noop | stored and reported as a hint; no memory-mapped I/O, and an in-memory database reports no row |
-//! | `module_list` | implemented-real | empty until virtual tables land (S4-EXT-1) |
-//! | `optimize` | implemented-noop | no ANALYZE statistics to refresh yet |
+//! | `module_list` | implemented-real | the registered virtual-table modules |
+//! | `optimize` | implemented-noop | statistics are refreshed by ANALYZE |
 //! | `page_count` | implemented-real | the setter returns the current count, like SQLite; an empty file reports 1 page where SQLite reports 0 (pager gap) |
 //! | `page_size` | implemented-real | a setter on a non-empty database is a request applied by VACUUM |
 //! | `pragma_list` | implemented-real | the 66 oracle names |

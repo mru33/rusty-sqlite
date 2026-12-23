@@ -13,9 +13,8 @@ claim is checked against the reference `sqlite3` in `no rust/`.
   `open_memory_with`, with transactions and savepoints (`tests/memory_db.rs`);
   the CLI still rejects `:memory:`.
 - C ABI crate `crates/rusty-sqlite-ffi`: connections, exec, prepare/step,
-  bind/column access and the registration/value surface (S1-CAP-1 and
-  S2-CAP-1); backup, blob I/O, VFS access and dispatch of registered
-  functions remain.
+  bind/column access, the registration/value surface, backup, blob I/O and
+  serialization; VFS access and dispatch of registered functions remain.
 - Module splits with no behaviour change: `exec/{query,dml,ddl}` plus
   `dispatch.rs`, `eval/functions/`, and `storage/pager/*` plus `storage/vfs/`.
 - Full CLI output-mode set matched against the reference shell

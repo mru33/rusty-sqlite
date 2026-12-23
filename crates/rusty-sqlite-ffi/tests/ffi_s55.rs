@@ -1,4 +1,4 @@
-//! ABI tests for the S5-CAP-1 surface: backup, blob I/O, serialize,
+//! ABI tests for the extended surface: backup, blob I/O, serialize,
 //! deserialize, configuration, limits, interrupt, busy handler, pointer
 //! bindings, UTF-16 accessors, hooks and thread modes.
 //!
