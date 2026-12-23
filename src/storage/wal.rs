@@ -264,11 +264,12 @@ impl WalIndex {
             .write(true)
             .open(shm_path(database))?;
         file.lock()?;
+        // The index is volatile shared state: it is recovered from the WAL
+        // after a crash, so there is no need to fsync it.
         let written = file
             .seek(SeekFrom::Start(0))
             .and_then(|_| file.write_all(&self.data))
-            .and_then(|()| file.set_len(self.data.len() as u64))
-            .and_then(|()| file.sync_all());
+            .and_then(|()| file.set_len(self.data.len() as u64));
         let unlocked = file.unlock();
         written?;
         unlocked?;
@@ -1730,5 +1731,28 @@ mod tests {
         index.reset_checkpoint_info(0);
         assert_eq!(index.n_backfill(), 0);
         assert_eq!(index.read_mark(1), READMARK_NOT_USED);
+    }
+
+    #[test]
+    fn ownership_marker_is_valid_for_us_but_not_for_sqlite() {
+        let database =
+            std::env::temp_dir().join(format!("rusty-wal-index-owner-{}.db", std::process::id()));
+        let wal = index_wal(&database, 1024, &[(&[(1, 0)], 1)]);
+        let mut index = WalIndex::recovered(&wal);
+
+        // A plain index carries SQLite's checksum verbatim.
+        let header = index.header().unwrap();
+        assert_eq!(header.owner, 0);
+        assert_eq!(native_checksum(&index.data[0..40]), header.checksum);
+
+        index.claim();
+        let header = index.header().unwrap();
+        assert_eq!(header.owner, WALINDEX_OWNER_MAGIC);
+        // SQLite computes the checksum over the marker as stored; we compute
+        // it with the marker zeroed, so SQLite rejects our header.
+        assert_ne!(native_checksum(&index.data[0..40]), header.checksum);
+
+        let _ = std::fs::remove_file(wal_path(&database));
+        let _ = std::fs::remove_file(&database);
     }
 }

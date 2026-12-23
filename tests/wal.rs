@@ -528,7 +528,9 @@ fn checkpoint_updates_a_matching_index() {
     let copy = oracle_wal_copy(&dir, "checkpoint-index");
     let mut pager = Pager::open_rw(&copy).unwrap();
     let wal = Wal::read(&copy, None).unwrap().unwrap();
-    WalIndex::recovered(&wal).write(&copy).unwrap();
+    let mut index = WalIndex::recovered(&wal);
+    index.claim();
+    index.write(&copy).unwrap();
 
     pager.checkpoint().unwrap();
     drop(pager);

@@ -229,7 +229,9 @@ impl Pager {
         if wal_mode {
             // Move the log's committed frames into the main file before it
             // is overwritten, and keep the log (and thus WAL mode) in place.
-            self.checkpoint()?;
+            // The exclusive database lock is kept until the overwrite below
+            // finishes, so no reader can see the half-replaced file.
+            self.checkpoint_holding_lock()?;
         }
         if self.journal.is_some() {
             // A leftover journal would roll back the new content on reopen.
@@ -262,6 +264,9 @@ impl Pager {
         self.cache_stamp = Some((self.header.change_counter, self.header.schema_cookie));
         self.started_writing = false;
         self.pending_page_size = None;
+        if wal_mode {
+            self.end_checkpoint()?;
+        }
         Ok(())
     }
 }

@@ -19,24 +19,19 @@ const AUTO_CHECKPOINT_FRAMES: u32 = 1000;
 /// Adopts, recovers or creates the `-shm` index for a WAL whose writer lock
 /// this process holds.
 ///
-/// * A valid index that matches the log is adopted (and claimed).
-/// * A mismatched index carrying rusty-sqlite's ownership marker is recovered
-///   from the log: it is ours from a crashed process.
-/// * A mismatched index without the marker is refused: it may be a live or
-///   stale `sqlite3` index, and guessing could corrupt it.
+/// * A valid index that matches the log and carries our ownership marker is
+///   adopted.
+/// * A mismatched index carrying the marker is recovered from the log: it is
+///   ours from a crashed process.
+/// * An index without the marker is refused, matching or not: it may be a
+///   live or stale `sqlite3` index, and guessing could corrupt it.
 /// * A missing index is created.
 ///
 /// `-shm` accesses take whole-file locks in [`WalIndex`], so readers and this
 /// writer never observe a torn index.
 pub(super) fn prepare_wal_index(wal: &mut Wal, database: &Path) -> Result<()> {
     let index = match WalIndex::read(database, wal.page_size())? {
-        Some(mut index) if index.matches_wal(wal) => {
-            if index.owner() != WALINDEX_OWNER_MAGIC {
-                index.claim();
-                index.write(database)?;
-            }
-            index
-        }
+        Some(index) if index.matches_wal(wal) && index.owner() == WALINDEX_OWNER_MAGIC => index,
         Some(mut index) if index.owner() == WALINDEX_OWNER_MAGIC => {
             index.recover(wal);
             index.write(database)?;
@@ -44,7 +39,7 @@ pub(super) fn prepare_wal_index(wal: &mut Wal, database: &Path) -> Result<()> {
         }
         Some(_) => {
             return Err(Error::Unsupported(
-                "WAL shared-memory index is not rusty-sqlite's and does not match the log",
+                "WAL shared-memory index was not written by rusty-sqlite",
             ));
         }
         None => {
@@ -68,6 +63,15 @@ pub(super) fn sync_wal_index_after_append(
     database: &Path,
     previous: Option<WalIndex>,
 ) -> Result<()> {
+    // Never overwrite an index we did not write: it may belong to a live
+    // `sqlite3` process that appeared after this connection opened.
+    if WalIndex::read(database, wal.page_size())?
+        .is_some_and(|index| index.owner() != WALINDEX_OWNER_MAGIC)
+    {
+        return Err(Error::Unsupported(
+            "WAL shared-memory index was not written by rusty-sqlite",
+        ));
+    }
     let mut index = match previous {
         Some(mut index) if index.is_prefix_of(wal) => {
             let start = index.mx_frame();
@@ -137,9 +141,14 @@ impl Pager {
             return Err(err);
         }
         // Publish the new frames in the shared index while the WAL writer
-        // lock is still held.
-        if let Some(wal) = &mut self.wal {
-            sync_wal_index_after_append(wal, &path, previous_index)?;
+        // lock is still held. The commit itself is already durable in the
+        // log, so a failure here must not be retried: refuse further use of
+        // this connection instead.
+        if let Some(wal) = &mut self.wal
+            && let Err(err) = sync_wal_index_after_append(wal, &path, previous_index)
+        {
+            self.poisoned = true;
+            return Err(err);
         }
 
         self.dirty.clear();
@@ -169,6 +178,19 @@ impl Pager {
     /// can be retried once they finish. The WAL is truncated afterwards, so
     /// the next commit starts a fresh generation with new salts.
     pub fn checkpoint(&mut self) -> Result<()> {
+        self.checkpoint_impl(false)
+    }
+
+    /// Checkpoints while keeping the exclusive database lock afterwards.
+    ///
+    /// `VACUUM` uses this because it overwrites the main database file right
+    /// after the checkpoint; the caller must finish with
+    /// [`Self::end_checkpoint`].
+    pub(super) fn checkpoint_holding_lock(&mut self) -> Result<()> {
+        self.checkpoint_impl(true)
+    }
+
+    fn checkpoint_impl(&mut self, hold: bool) -> Result<()> {
         if !self.writable {
             return Err(Error::Unsupported("checkpointing a read-only database"));
         }
@@ -182,6 +204,9 @@ impl Pager {
         // state must not survive it.
         self.invalidate_schema_cache();
         let Some(wal) = &self.wal else {
+            if hold {
+                self.begin_checkpoint()?;
+            }
             return Ok(());
         };
         let path = self
@@ -197,7 +222,9 @@ impl Pager {
         // a live `sqlite3` and is refused rather than rewritten.
         let index = match WalIndex::read(&path, page_size)? {
             None => None,
-            Some(index) if index.matches_wal(wal) => Some(index),
+            Some(index) if index.matches_wal(wal) && index.owner() == WALINDEX_OWNER_MAGIC => {
+                Some(index)
+            }
             Some(mut index) if index.owner() == WALINDEX_OWNER_MAGIC => {
                 index.recover(wal);
                 Some(index)
@@ -212,6 +239,9 @@ impl Pager {
             return Err(Error::Unsupported("checkpointing with uncommitted changes"));
         }
         if checkpointed_frames == 0 {
+            if hold {
+                self.begin_checkpoint()?;
+            }
             return Ok(());
         }
 
@@ -234,7 +264,7 @@ impl Pager {
             &pages,
             new_header,
         );
-        let unlocked = self.end_checkpoint();
+        let unlocked = if hold { Ok(()) } else { self.end_checkpoint() };
         result.and(unlocked)
     }
 

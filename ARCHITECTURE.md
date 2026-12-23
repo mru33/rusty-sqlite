@@ -233,6 +233,28 @@ dot-commands.
 - **Robustness.** Arbitrary input must return an error, not panic or corrupt
   the file (fuzz suites below).
 
+## Locking and interoperability policy
+
+Rust's standard library exposes only whole-file advisory locks
+(`File::lock`/`lock_shared`), while SQLite coordinates through byte-range
+locks at fixed offsets (`fcntl` on Unix, `LockFileEx` on Windows). On Unix the
+two families do not interact at all. Reaching SQLite's protocol from safe Rust
+is impossible: it needs `unsafe` FFI or a dependency, both excluded by the
+crate's `unsafe_code = "forbid"` and zero-dependency rule.
+
+The decision is therefore:
+
+1. Coordinate rusty-sqlite processes with whole-file locks, using separate
+   files for independent lock domains: the database file (shared readers,
+   exclusive checkpoint/rollback writer), the WAL file (one writer), and the
+   `-shm` file (read-modify-write of the index).
+2. Never claim interoperability with a live `sqlite3` process. A `-shm` index
+   is only taken over when it carries rusty-sqlite's ownership marker; an
+   unmarked index is refused for writing even when it matches the log.
+3. Document the gap instead of hiding it. Full interop would need an audited
+   `unsafe` VFS implementing SQLite's exact byte-range and shared-memory lock
+   protocol, or a third-party crate for the same.
+
 ## Extending the engine
 
 - **New statement**: add a variant to `ast::Statement`, parse it in

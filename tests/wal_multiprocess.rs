@@ -17,6 +17,7 @@ use std::{
 };
 
 use rusty_sqlite::{
+    error::Error,
     exec::executor,
     storage::{
         pager::{Header, Pager},
@@ -211,6 +212,61 @@ fn a_second_writer_waits_for_the_first() {
 }
 
 #[test]
+fn concurrent_writers_serialize_and_readers_see_stable_snapshots() {
+    let dir = temp_dir("stress");
+    let database = wal_database(&dir);
+
+    let batch = |start: i64, count: i64| {
+        (start..start + count)
+            .map(|value| format!("INSERT INTO t VALUES ({value});"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut first = Command::new(BIN)
+        .arg(&database)
+        .arg(batch(100, 40))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut second = Command::new(BIN)
+        .arg(&database)
+        .arg(batch(200, 40))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Read snapshots while both writers are alive: rows only ever grow, and
+    // no snapshot is torn even though the second writer is blocked.
+    let deadline = Instant::now() + WAIT;
+    let mut seen = 3;
+    while first.try_wait().unwrap().is_none() || second.try_wait().unwrap().is_none() {
+        let current = values(&database);
+        assert!(
+            current.len() >= seen,
+            "a snapshot lost committed rows: {} < {seen}",
+            current.len()
+        );
+        seen = current.len();
+        assert!(Instant::now() < deadline, "writers did not finish");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(first.wait().unwrap().success());
+    assert!(second.wait().unwrap().success());
+
+    let final_values = values(&database);
+    assert_eq!(final_values.len(), 3 + 80);
+    for expected in (100..140).chain(200..240) {
+        assert!(
+            final_values.contains(&expected),
+            "missing {expected}: {final_values:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_killed_writer_releases_its_locks() {
     let dir = temp_dir("kill");
     let database = wal_database(&dir);
@@ -253,6 +309,103 @@ fn checkpoint_reports_busy_while_a_reader_is_open() {
     );
     assert_eq!(fs::metadata(wal::wal_path(&database)).unwrap().len(), 0);
     assert_eq!(values(&database), [1, 2, 3]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Runs the reference shell, when it is present.
+fn sqlite3(database: &Path, sql: &str) -> Option<String> {
+    let oracle = Path::new("no rust/sqlite3");
+    if !oracle.exists() {
+        return None;
+    }
+    let output = Command::new(oracle)
+        .arg(database)
+        .arg(sql)
+        .output()
+        .expect("failed to run the reference sqlite3");
+    assert!(
+        output.status.success(),
+        "sqlite3 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(String::from_utf8(output.stdout).unwrap())
+}
+
+#[test]
+fn sqlite3_reads_the_database_after_our_writers_exit() {
+    let dir = temp_dir("oracle-read");
+    let database = wal_database(&dir);
+    run_sql(&database, "INSERT INTO t VALUES (40);");
+
+    // Our `-shm` header deliberately fails SQLite's checksum, so SQLite must
+    // treat it as invalid and recover rather than trusting it.
+    let Some(output) = sqlite3(
+        &database,
+        "PRAGMA integrity_check; SELECT group_concat(x) FROM (SELECT x FROM t ORDER BY x);",
+    ) else {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    let mut lines = output.lines();
+    assert_eq!(lines.next(), Some("ok"));
+    assert_eq!(lines.next(), Some("1,2,3,40"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unowned_but_matching_index_is_refused_for_writing() {
+    let dir = temp_dir("unowned-index");
+    let database = wal_database(&dir);
+
+    // A SQLite-style index with no ownership marker, even one that exactly
+    // matches the log: it could be live, so a writer must not take it over.
+    let log = Wal::read(&database, None).unwrap().unwrap();
+    WalIndex::recovered(&log).write(&database).unwrap();
+
+    match Pager::open_rw(&database) {
+        Err(Error::Unsupported(what)) => {
+            assert!(what.contains("shared-memory"), "unexpected error: {what}");
+        }
+        Err(err) => panic!("expected an unsupported error, got {err}"),
+        Ok(_) => panic!("a writer must refuse an index it does not own"),
+    }
+
+    // A read-only connection still ignores the index and reads the WAL.
+    assert_eq!(values(&database), [1, 2, 3]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stale_owned_index_is_recovered_by_the_next_writer() {
+    let dir = temp_dir("stale-index");
+    let database = wal_database(&dir);
+
+    // A writer creates and claims the index.
+    run_sql(&database, "INSERT INTO t VALUES (30);");
+
+    // Simulate a crash between appending to the log and publishing the
+    // index: append a committed duplicate of page 2 directly, leaving the
+    // `-shm` file one generation behind.
+    let mut log = Wal::open_for_write(&database, None).unwrap().unwrap();
+    let page_two = log.page(2).expect("database has a second page").to_vec();
+    let db_size = log.db_size();
+    log.append(&database, &[(2, page_two)], db_size).unwrap();
+    drop(log);
+    let current = Wal::read(&database, None).unwrap().unwrap();
+    let stale = WalIndex::read(&database, current.page_size())
+        .unwrap()
+        .unwrap();
+    assert!(!stale.matches_wal(&current));
+
+    // The next writer recognizes the ownership marker, rebuilds the index
+    // from the log and commits normally.
+    run_sql(&database, "INSERT INTO t VALUES (31);");
+    assert_eq!(values(&database), [1, 2, 3, 30, 31]);
+
+    let log = Wal::read(&database, None).unwrap().unwrap();
+    let index = WalIndex::read(&database, log.page_size()).unwrap().unwrap();
+    assert_eq!(index.owner(), wal::WALINDEX_OWNER_MAGIC);
+    assert!(index.matches_wal(&log));
     let _ = fs::remove_dir_all(&dir);
 }
 
