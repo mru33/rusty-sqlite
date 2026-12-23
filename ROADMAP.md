@@ -28,7 +28,10 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - Window functions: ranking, value, lag/lead, aggregate windows, frames, FILTER, named windows (`tests/window.rs`).
 - `AUTOINCREMENT` + `sqlite_sequence` (`tests/autoincrement.rs`, `tests/autoincrement_edges.rs`).
 - `WITHOUT ROWID` read/write, DESC/non-BINARY PKs readable (`tests/without_rowid.rs`, `tests/keyinfo.rs`).
-- Savepoints, hot-journal recovery, WAL read/append/checkpoint (single process).
+- Savepoints, hot-journal recovery, WAL read/append/checkpoint.
+- Multi-process WAL coordination among rusty-sqlite processes: concurrent
+  readers with one writer, crash-released locks, `-shm` index ownership and
+  checkpoint busy handling (`tests/wal_multiprocess.rs`).
 - Edge-case suites for aggregates, date/time, foreign keys, VACUUM/DDL errors,
   triggers, ALTER, AUTOINCREMENT, WAL recovery, index probes, CLI scripts,
   pragmas, refusals and limits (`tests/*_edges.rs`, `tests/index_probe.rs`,
@@ -42,7 +45,8 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 2. `TEMP` tables, views and triggers (a TEMP database; `CREATE TEMP TABLE` currently misroutes to the view parser).
 3. Partial and expression indexes (rejected at parse time today).
 4. `FTS` / `JSON` extensions.
-5. Multi-process byte-range locking, UTF-16 / non-UTF8 databases, auto-vacuum pointer maps.
+5. Byte-range locking interoperable with `sqlite3` (needs an audited unsafe VFS
+   or a dependency), UTF-16 / non-UTF8 databases, auto-vacuum pointer maps.
 6. Finish the C API surface compatible with `libsqlite3` (long-term;
    `crates/rusty-sqlite-ffi` covers the core open/exec/prepare/bind/column
    surface today, but backup, blob I/O, VFS access and dispatch of registered
@@ -119,9 +123,10 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - `PRAGMA schema_version` truncated to i32.
 - `sequence::ensure_table` does not bump the schema cookie.
 - Long-lived `Rc<TableDef>` used across trigger phases.
-- `-shm` coordination / stale WAL index.
-- Read-only open can observe a torn main DB during a concurrent checkpoint.
-- `PRAGMA wal_checkpoint` via SQL always returns busy=1 (implicit transaction wraps every pragma).
+- A `-shm` index from a `sqlite3` process that is stale or foreign is refused
+  rather than repaired (deliberate: it may be live).
+- A checkpoint is all-or-nothing and requires all readers to close; SQLite's
+  passive checkpoint can copy the prefix below the oldest reader mark.
 
 ### Name resolution / scope
 - Qualified lookup stops at the first same-named source (SQLite: unique match or "ambiguous column name").
@@ -160,7 +165,8 @@ High risk first:
   RETURNING are pinned as known gaps in `tests/wr_modifiers.rs`.
 - WITHOUT ROWID writes with DESC/collated PK, secondary indexes and
   PK-changing UPDATE.
-- `PRAGMA wal_checkpoint` via SQL and the remaining WAL/`-shm` corners.
+- The remaining WAL/`-shm` corners: passive checkpointing with live readers,
+  and interop with a real `sqlite3` WAL process.
 - Trigger recursion limit (`triggers nested too deep`).
 - `.dump` replay and the untested dot-commands.
 - PRAGMA setters and introspection (schema_version, synchronous, cache_size,

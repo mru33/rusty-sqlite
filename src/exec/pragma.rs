@@ -303,15 +303,21 @@ fn wal_checkpoint(pager: &mut Pager) -> Result<QueryResult> {
                 Value::Integer(log),
             ]],
         )),
-        // A checkpoint that cannot run reports busy.
-        Err(Error::Unsupported(_)) => Ok(result(
-            &columns,
-            vec![vec![
-                Value::Integer(1),
-                Value::Integer(log),
-                Value::Integer(0),
-            ]],
-        )),
+        // A checkpoint that cannot run (open transaction, foreign index or
+        // readers holding the database) reports busy.
+        Err(err)
+            if matches!(&err, Error::Unsupported(_))
+                || matches!(&err, Error::Message(message) if message == "database is locked") =>
+        {
+            Ok(result(
+                &columns,
+                vec![vec![
+                    Value::Integer(1),
+                    Value::Integer(log),
+                    Value::Integer(0),
+                ]],
+            ))
+        }
         Err(err) => Err(err),
     }
 }
