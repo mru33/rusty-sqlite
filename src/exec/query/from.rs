@@ -93,13 +93,14 @@ pub(in crate::exec) fn scan_table(
     filter: Option<&Expr>,
 ) -> Result<Source> {
     let mut rows = Vec::new();
+    let encoding = pager.header().text_encoding;
 
     if info.without_rowid {
         // A WITHOUT ROWID table is an index b-tree whose records hold the
         // primary key columns first, then the remaining columns.
         let mut cursor = IndexCursor::seek(pager, info.root, &[])?;
         while let Some(entry) = cursor.next_row() {
-            let fields = record::parse(&entry?)?;
+            let fields = record::parse_with(&entry?, encoding)?;
             let values = match info.def.as_ref() {
                 Some(def) => decode_row(def, &fields, None)?,
                 None => fields,
@@ -799,12 +800,13 @@ pub(in crate::exec) fn index_lookup(
     table_root: u32,
 ) -> Result<Vec<(i64, Vec<Value>)>> {
     let mut rowids = Vec::new();
+    let encoding = pager.header().text_encoding;
     {
         let prefix = std::slice::from_ref(probe);
         let mut cursor =
             IndexCursor::seek_with_key_info(pager, index.root, prefix, &index.key_info)?;
         while let Some(entry) = cursor.next_row() {
-            let values = record::parse(&entry?)?;
+            let values = record::parse_with(&entry?, encoding)?;
             if index.key_info.compare_prefix(prefix, &values) != Ordering::Equal {
                 break;
             }

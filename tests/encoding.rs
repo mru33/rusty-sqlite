@@ -104,14 +104,11 @@ fn check(name: &str, seed: &str, queries: &[&str]) {
     );
 }
 
-/// A UTF-16 database is not transcoded: the header is recognized, but text is
-/// decoded as UTF-8, so schema names carry embedded NULs and lookups miss.
-///
-/// This pins today's behaviour: no garbage rows are ever returned (the query
-/// errors). A clear `Unsupported` error would be friendlier and is the
-/// intended future behaviour, but is not what happens now.
+/// A UTF-16 database is transcoded at the record boundary: the header names
+/// the encoding, the schema text decodes to real SQL and rows come back as
+/// ordinary UTF-8 values.
 #[test]
-fn utf16_database_is_recognized_but_not_read() {
+fn utf16_database_is_read() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
@@ -120,10 +117,13 @@ fn utf16_database_is_recognized_but_not_read() {
     let _ = fs::remove_file(&db);
     sqlite3(
         &db,
-        "PRAGMA encoding='UTF-16le'; CREATE TABLE t(a); INSERT INTO t VALUES('x');",
+        "PRAGMA encoding='UTF-16le'; CREATE TABLE t(a); INSERT INTO t VALUES('x'), ('héllo');",
     );
     // The oracle stores the value as UTF-16le: 0x78 0x00.
-    assert_eq!(sqlite3(&db, "SELECT hex(a) FROM t;").trim(), "7800");
+    assert_eq!(
+        sqlite3(&db, "SELECT hex(a) FROM t;").trim(),
+        "7800\n6800E9006C006C006F00"
+    );
 
     let mut pager = Pager::open(&db).expect("the file itself is a valid database");
     assert_eq!(pager.header().text_encoding, TextEncoding::Utf16Le);
@@ -134,36 +134,22 @@ fn utf16_database_is_recognized_but_not_read() {
         vec![vec![Value::Text("UTF-16le".to_owned())]]
     );
 
-    // The schema is read as raw UTF-16le bytes interpreted as UTF-8: ASCII
-    // text becomes letters separated by NULs instead of being transcoded.
-    let entries = schema::load(&mut pager).expect("the schema pages still parse");
-    let entry = entries
-        .iter()
-        .find(|entry| entry.name.starts_with('t'))
-        .unwrap();
-    assert_ne!(entry.name, "t");
-    assert!(
-        entry.name.contains('\0'),
-        "name was not transcoded: {:?}",
-        entry.name
-    );
-    assert!(
-        entry.sql.as_deref().is_some_and(|sql| sql.contains('\0')),
-        "sql was not transcoded: {:?}",
-        entry.sql
-    );
+    let entries = schema::load(&mut pager).expect("the schema pages parse");
+    let entry = entries.iter().find(|entry| entry.name == "t").unwrap();
+    assert_eq!(entry.sql.as_deref(), Some("CREATE TABLE t(a)"));
 
-    // Because the decoded name is "t\0" and not "t", the table cannot be
-    // looked up. The important part is that this is an error, not rows of
-    // half-decoded garbage.
-    match executor::execute(&mut pager, "SELECT a FROM t") {
-        Err(Error::TableNotFound(name)) => assert_eq!(name, "t"),
-        other => panic!("expected a table-not-found error, got {other:?}"),
-    }
+    let rows = executor::execute(&mut pager, "SELECT a FROM t").unwrap();
+    assert_eq!(
+        rows.rows,
+        vec![
+            vec![Value::Text("x".to_owned())],
+            vec![Value::Text("héllo".to_owned())],
+        ]
+    );
 
     drop(pager);
     // The oracle still reads its own file; we never wrote to it.
-    assert_eq!(sqlite3(&db, "SELECT a FROM t;").trim(), "x");
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "2");
     cleanup(&db);
 }
 

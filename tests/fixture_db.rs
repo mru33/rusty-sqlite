@@ -16,7 +16,6 @@ use std::{
 };
 
 use rusty_sqlite::{
-    error::Error,
     exec::executor,
     storage::{
         pager::{Pager, TextEncoding},
@@ -306,7 +305,7 @@ fn wal_db_reads_committed_frames() {
 /// found. The expected behaviour is a clean error (never garbage rows); a
 /// friendlier `Unsupported` error is the intended future improvement.
 #[test]
-fn utf16_databases_are_recognized_but_unreadable() {
+fn utf16_databases_match_reference() {
     for (name, encoding, text) in [
         ("utf16le.db", TextEncoding::Utf16Le, "UTF-16le"),
         ("utf16be.db", TextEncoding::Utf16Be, "UTF-16be"),
@@ -316,21 +315,22 @@ fn utf16_databases_are_recognized_but_unreadable() {
         assert_eq!(pager.header().text_encoding, encoding);
         assert_eq!(select(&mut pager, "PRAGMA encoding"), text);
 
-        let error = executor::execute(&mut pager, "SELECT id, txt, hex(bin) FROM t ORDER BY id")
-            .expect_err("UTF-16 text must not be returned half-decoded");
-        assert!(
-            matches!(error, Error::TableNotFound(_)),
-            "unexpected error for {name}: {error:?}"
+        // Text is transcoded from the database encoding, so rows read like
+        // the reference engine's.
+        assert_eq!(
+            select(&mut pager, "SELECT id, txt, hex(bin) FROM t ORDER BY id"),
+            "1|héllo 😀|000102FF\n2|漢字|0000000000\n3||"
+        );
+        assert_eq!(
+            select(&mut pager, "SELECT length(txt) FROM t ORDER BY id"),
+            "7\n2\n0"
+        );
+        assert_eq!(
+            select(&mut pager, "SELECT id FROM t WHERE txt = '漢字'"),
+            "2"
         );
 
-        // The integrity check reports a non-ok message instead of rows; the
-        // important part is that it neither panics nor claims the file is ok.
-        let report = select(&mut pager, "PRAGMA integrity_check");
-        assert_ne!(report, "ok", "{name}: UTF-16 content was reported as ok");
-        assert!(
-            report.contains("non-UTF-8") || report.contains("not implemented"),
-            "{name}: unexpected integrity report: {report}"
-        );
+        assert_eq!(select(&mut pager, "PRAGMA integrity_check"), "ok");
 
         drop(pager);
         assert_oracle_integrity_ok(&db);

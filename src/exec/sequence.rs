@@ -32,13 +32,16 @@ pub(crate) fn ensure_table(pager: &mut Pager) -> Result<()> {
         .unwrap_or(0)
         .checked_add(1)
         .ok_or(Error::Full)?;
-    let payload = record::encode(&[
-        Value::Text("table".to_owned()),
-        Value::Text(TABLE.to_owned()),
-        Value::Text(TABLE.to_owned()),
-        Value::Integer(i64::from(root)),
-        Value::Text(TABLE_SQL.to_owned()),
-    ]);
+    let payload = record::encode_with(
+        &[
+            Value::Text("table".to_owned()),
+            Value::Text(TABLE.to_owned()),
+            Value::Text(TABLE.to_owned()),
+            Value::Integer(i64::from(root)),
+            Value::Text(TABLE_SQL.to_owned()),
+        ],
+        pager.header().text_encoding,
+    );
     BtreeWriter::table(pager, 1).insert_row(rowid, &payload)?;
     Ok(())
 }
@@ -71,10 +74,13 @@ pub(crate) fn rename_rows_for(pager: &mut Pager, old: &str, new: &str) -> Result
     let rows = table::scan(pager, entry.root_page)?;
     for (rowid, values) in rows {
         if matches!(values.first(), Some(Value::Text(name)) if name == old) {
-            let payload = record::encode(&[
-                Value::Text(new.to_owned()),
-                values.get(1).cloned().unwrap_or(Value::Null),
-            ]);
+            let payload = record::encode_with(
+                &[
+                    Value::Text(new.to_owned()),
+                    values.get(1).cloned().unwrap_or(Value::Null),
+                ],
+                pager.header().text_encoding,
+            );
             let mut writer = BtreeWriter::table(pager, entry.root_page);
             writer.delete_row(rowid)?;
             writer.insert_row(rowid, &payload)?;
@@ -190,7 +196,10 @@ impl Sequence {
         let Some(rowid) = self.rowid else {
             return Ok(());
         };
-        let payload = record::encode(&[Value::Text(self.name), self.raw]);
+        let payload = record::encode_with(
+            &[Value::Text(self.name), self.raw],
+            pager.header().text_encoding,
+        );
         let occupied = table::lookup(pager, root, rowid)?.is_some();
         let mut writer = BtreeWriter::table(pager, root);
         if occupied {

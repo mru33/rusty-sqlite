@@ -175,6 +175,9 @@ fn build(
     let entries = schema::load(source)?;
 
     let mut target = Pager::open_or_create_with(target, page_size, reserved_space)?;
+    // Records are copied verbatim, so the target must use the source's text
+    // encoding from its very first written page.
+    target.set_text_encoding(source_header.text_encoding)?;
 
     // Old root page -> new root page, for rebuilding sqlite_schema.
     let mut new_roots: HashMap<u32, u32> = HashMap::new();
@@ -243,7 +246,7 @@ fn build(
         let rows = scan_raw(source, 1)?;
         let mut writer = BtreeWriter::table(&mut target, 1);
         for (rowid, payload) in rows {
-            let mut values = record::parse(&payload)?;
+            let mut values = record::parse_with(&payload, source_header.text_encoding)?;
             if let Some(Value::Integer(root)) = values.get(3).cloned() {
                 let root = u32::try_from(root).unwrap_or(0);
                 let new_root = if root == 0 {
@@ -255,12 +258,14 @@ fn build(
                 };
                 values[3] = Value::Integer(i64::from(new_root));
             }
-            writer.insert_row(rowid, &record::encode(&values))?;
+            writer.insert_row(
+                rowid,
+                &record::encode_with(&values, source_header.text_encoding),
+            )?;
         }
     }
 
     // Carry over the header settings SQLite preserves across a VACUUM.
-    target.set_text_encoding(source_header.text_encoding)?;
     target.set_default_cache_size(source_header.default_cache_size)?;
     target.set_user_version(source_header.user_version)?;
     target.set_application_id(source_header.application_id)?;

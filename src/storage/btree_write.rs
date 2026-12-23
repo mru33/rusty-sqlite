@@ -141,8 +141,9 @@ fn compare_keys(
             )?;
             // Index keys are always compared as complete records; there is
             // no raw-byte fallback for malformed or truncated payloads.
-            let left = record::parse(&left)?;
-            let right = record::parse(&right)?;
+            let encoding = pager.header().text_encoding;
+            let left = record::parse_with(&left, encoding)?;
+            let right = record::parse_with(&right, encoding)?;
             Ok(key_info.compare_values(&left, &right))
         }
         _ => Err(Error::InvalidDatabase(

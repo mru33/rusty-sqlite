@@ -33,8 +33,12 @@ pub(in crate::exec) fn without_rowid_layout(def: &TableDef) -> Vec<usize> {
 
 /// Encodes one row of a WITHOUT ROWID table: primary key fields first, then
 /// the remaining columns in declared order.
-pub(in crate::exec) fn without_rowid_payload(def: &TableDef, values: &[Value]) -> Vec<u8> {
-    encode_stored(def, values)
+pub(in crate::exec) fn without_rowid_payload(
+    def: &TableDef,
+    values: &[Value],
+    encoding: TextEncoding,
+) -> Vec<u8> {
+    encode_stored(def, values, encoding)
 }
 
 /// Loads every row of a WITHOUT ROWID table in declared column order.
@@ -48,10 +52,11 @@ pub(in crate::exec) fn load_without_rowid_rows(
         .iter()
         .map(|column| column.name.clone())
         .collect();
+    let encoding = pager.header().text_encoding;
     let mut rows = Vec::new();
     let mut cursor = IndexCursor::seek(pager, root, &[])?;
     while let Some(entry) = cursor.next_row() {
-        let fields = record::parse(&entry?)?;
+        let fields = record::parse_with(&entry?, encoding)?;
         rows.push(without_rowid_row_values(def, &fields)?);
     }
     Ok((columns, rows))
@@ -77,9 +82,10 @@ pub(in crate::exec) fn without_rowid_lookup(
         .iter()
         .map(|&column| values.get(column).cloned().unwrap_or(Value::Null))
         .collect();
+    let encoding = pager.header().text_encoding;
     let mut cursor = IndexCursor::seek_with_key_info(pager, root, &probe, &key_info)?;
     while let Some(entry) = cursor.next_row() {
-        let fields = record::parse(&entry?)?;
+        let fields = record::parse_with(&entry?, encoding)?;
         match key_info.compare_prefix(&probe, &fields) {
             Ordering::Equal => return Ok(Some(without_rowid_row_values(def, &fields)?)),
             // The key sorts after this entry: keep scanning.
@@ -99,7 +105,7 @@ pub(in crate::exec) fn insert_without_rowid_row(
     indexes: &[IndexInfo],
     values: &[Value],
 ) -> Result<()> {
-    let payload = without_rowid_payload(def, values);
+    let payload = without_rowid_payload(def, values, pager.header().text_encoding);
     BtreeWriter::index_with_key_info(pager, root, without_rowid_key_info(def)?)
         .insert_entry(&payload)?;
     insert_index_entries(pager, indexes, values, None)
@@ -114,7 +120,7 @@ pub(in crate::exec) fn delete_without_rowid_row(
     values: &[Value],
 ) -> Result<()> {
     delete_index_entries(pager, indexes, values, None)?;
-    let payload = without_rowid_payload(def, values);
+    let payload = without_rowid_payload(def, values, pager.header().text_encoding);
     if !BtreeWriter::index_with_key_info(pager, root, without_rowid_key_info(def)?)
         .delete_entry(&payload)?
     {
@@ -323,7 +329,7 @@ pub(in crate::exec) fn execute_insert_without_rowid(
         check_constraints(table_name, def, &values, None)?;
         check_without_rowid_pk(pager, root, def, &values, table_name)?;
         check_index_conflicts(pager, &indexes, &values, table_name, def)?;
-        let payload = without_rowid_payload(def, &values);
+        let payload = without_rowid_payload(def, &values, pager.header().text_encoding);
         BtreeWriter::index_with_key_info(pager, root, table_key.clone()).insert_entry(&payload)?;
         insert_index_entries(pager, &indexes, &values, None)?;
         check_child_foreign_keys(pager, table_name, def, &values, None)?;

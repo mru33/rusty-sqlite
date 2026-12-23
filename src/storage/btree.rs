@@ -804,7 +804,7 @@ fn compare_probe(
                 .ok_or(Error::InvalidDatabase("truncated index cell"))?;
             let local = index_local_payload_size(usable, payload_len);
             let payload = assemble_payload(pager, usable, data, payload_len, local)?;
-            let cell_values = record::parse(&payload)?;
+            let cell_values = record::parse_with(&payload, pager.header().text_encoding)?;
             Ok(key_info.compare_values(values, &cell_values))
         }
         _ => Err(Error::InvalidDatabase(

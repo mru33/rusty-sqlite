@@ -60,9 +60,10 @@ pub(in crate::exec) fn index_conflicting_row(
     key: &[Value],
     def: &TableDef,
 ) -> Result<Option<(i64, Vec<Value>)>> {
+    let encoding = pager.header().text_encoding;
     let mut cursor = IndexCursor::seek_with_key_info(pager, index.root, key, &index.key_info)?;
     while let Some(entry) = cursor.next_row() {
-        let values = record::parse(&entry?)?;
+        let values = record::parse_with(&entry?, encoding)?;
         match index.key_info.compare_prefix(key, &values) {
             // The key sorts after this entry: keep scanning.
             Ordering::Greater => {}
@@ -379,7 +380,8 @@ pub(in crate::exec) fn upsert_update(
     check_index_conflicts(pager, indexes, &resolved, table, def)?;
     insert_index_entries(pager, indexes, &resolved, Some(new_rowid))?;
     BtreeWriter::table(pager, root).delete_row(existing_rowid)?;
-    BtreeWriter::table(pager, root).insert_row(new_rowid, &encode_stored(def, &new_values))?;
+    let payload = encode_stored(def, &new_values, pager.header().text_encoding);
+    BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;
     let assigned_indices: Vec<usize> = assignments
         .iter()
         .filter_map(|(column, _)| {

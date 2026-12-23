@@ -295,7 +295,8 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
 
         insert_index_entries(pager, &indexes, &resolved, Some(new_rowid))?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
-        BtreeWriter::table(pager, root).insert_row(new_rowid, &encode_stored(&def, &new_values))?;
+        let payload = encode_stored(&def, &new_values, pager.header().text_encoding);
+        BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;
         check_child_foreign_keys(
             pager,
             &update.table,

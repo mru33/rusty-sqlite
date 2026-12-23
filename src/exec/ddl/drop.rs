@@ -111,10 +111,11 @@ pub(in crate::exec) fn execute_drop_table(pager: &mut Pager, drop_table: &DropTa
     }
     free::free_children(pager, 1)?;
 
+    let encoding = pager.header().text_encoding;
     let mut writer = BtreeWriter::table(pager, 1);
     writer.reset()?;
     for (rowid, values) in kept {
-        writer.insert_row(rowid, &record::encode(&values))?;
+        writer.insert_row(rowid, &record::encode_with(&values, encoding))?;
     }
     pager.bump_schema_cookie();
     finish(pager)

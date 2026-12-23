@@ -5,7 +5,10 @@
 
 use std::cmp::Ordering;
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    storage::pager::TextEncoding,
+};
 
 use super::varint;
 
@@ -479,8 +482,14 @@ fn format_real(value: f64) -> String {
     out
 }
 
-/// Parses a record payload into its values.
+/// Parses a record payload into its values, assuming UTF-8 text.
 pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
+    parse_with(payload, TextEncoding::Utf8)
+}
+
+/// Parses a record payload into its values, decoding TEXT fields from
+/// `encoding` into UTF-8.
+pub fn parse_with(payload: &[u8], encoding: TextEncoding) -> Result<Vec<Value>> {
     let (header_size, varint_len) = varint::read(payload)?;
     let header_size = usize::try_from(header_size)
         .map_err(|_| Error::InvalidDatabase("record header too large"))?;
@@ -502,7 +511,7 @@ pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
         let value = payload
             .get(body..end)
             .ok_or(Error::InvalidDatabase("record body truncated"))?;
-        values.push(decode(serial_type, value)?);
+        values.push(decode(serial_type, value, encoding)?);
         body = end;
     }
     Ok(values)
@@ -537,13 +546,24 @@ pub struct FieldTarget {
     pub out: usize,
 }
 
-/// Decodes only the requested fields of a record payload.
+/// Decodes only the requested fields of a record payload, assuming UTF-8
+/// text.
 ///
 /// The header and body are walked in lockstep; skipped fields only advance
 /// the body offset, so their values are never copied. Requested values are
 /// written to `out[target.out]`; the caller should pre-fill `out` with NULL
 /// for fields that may be absent from the record.
 pub fn decode_projected(payload: &[u8], targets: &[FieldTarget], out: &mut [Value]) -> Result<()> {
+    decode_projected_with(payload, targets, out, TextEncoding::Utf8)
+}
+
+/// Like [`decode_projected`], decoding TEXT fields from `encoding`.
+pub fn decode_projected_with(
+    payload: &[u8],
+    targets: &[FieldTarget],
+    out: &mut [Value],
+    encoding: TextEncoding,
+) -> Result<()> {
     let (header_size, varint_len) = varint::read(payload)?;
     let header_size = usize::try_from(header_size)
         .map_err(|_| Error::InvalidDatabase("record header too large"))?;
@@ -584,13 +604,20 @@ pub fn decode_projected(payload: &[u8], targets: &[FieldTarget], out: &mut [Valu
             while cursor < targets.len() && targets[cursor].field == field {
                 cursor += 1;
             }
-            assign_targets(targets[start..cursor].iter(), out, serial_type, bytes)?;
+            assign_targets(
+                targets[start..cursor].iter(),
+                out,
+                serial_type,
+                bytes,
+                encoding,
+            )?;
         } else {
             assign_targets(
                 targets.iter().filter(|target| target.field == field),
                 out,
                 serial_type,
                 bytes,
+                encoding,
             )?;
         }
         body = end;
@@ -605,6 +632,7 @@ fn assign_targets<'a>(
     out: &mut [Value],
     serial_type: u64,
     bytes: &[u8],
+    encoding: TextEncoding,
 ) -> Result<()> {
     let mut decoded: Option<Value> = None;
     for target in targets {
@@ -614,7 +642,7 @@ fn assign_targets<'a>(
         *slot = if let Some(value) = &decoded {
             value.clone()
         } else {
-            let value = decode(serial_type, bytes)?;
+            let value = decode(serial_type, bytes, encoding)?;
             decoded = Some(value.clone());
             value
         };
@@ -622,15 +650,20 @@ fn assign_targets<'a>(
     Ok(())
 }
 
-/// Encodes values into a record payload.
+/// Encodes values into a record payload, storing TEXT as UTF-8.
 pub fn encode(values: &[Value]) -> Vec<u8> {
+    encode_with(values, TextEncoding::Utf8)
+}
+
+/// Encodes values into a record payload, storing TEXT in `encoding`.
+pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
     // Size the header and body first so the output is allocated once. The
     // serial type of a value is cheap to recompute when writing, so no
     // intermediate vectors are needed.
     let mut serial_bytes = 0usize;
     let mut body_len = 0usize;
     for value in values {
-        let serial_type = serial_type(value);
+        let serial_type = serial_type(value, encoding);
         serial_bytes += varint::encoded_len(serial_type);
         body_len += serial_size(serial_type);
     }
@@ -648,10 +681,10 @@ pub fn encode(values: &[Value]) -> Vec<u8> {
     let mut out = Vec::with_capacity(header_size + body_len);
     varint::encode_into(header_size as u64, &mut out);
     for value in values {
-        varint::encode_into(serial_type(value), &mut out);
+        varint::encode_into(serial_type(value, encoding), &mut out);
     }
     for value in values {
-        encode_body(value, &mut out);
+        encode_body(value, encoding, &mut out);
     }
     out
 }
@@ -681,17 +714,17 @@ fn integer_width(serial_type: u64) -> usize {
     }
 }
 
-fn serial_type(value: &Value) -> u64 {
+fn serial_type(value: &Value, encoding: TextEncoding) -> u64 {
     match value {
         Value::Null => 0,
         Value::Integer(value) => integer_serial(*value),
         Value::Real(_) => 7,
-        Value::Text(text) => 13 + 2 * text.len() as u64,
+        Value::Text(text) => 13 + 2 * encoded_text_len(text, encoding) as u64,
         Value::Blob(blob) => 12 + 2 * blob.len() as u64,
     }
 }
 
-fn encode_body(value: &Value, body: &mut Vec<u8>) {
+fn encode_body(value: &Value, encoding: TextEncoding, body: &mut Vec<u8>) {
     match value {
         Value::Null => {}
         Value::Integer(value) => {
@@ -700,8 +733,85 @@ fn encode_body(value: &Value, body: &mut Vec<u8>) {
             body.extend_from_slice(&bytes[8 - width..]);
         }
         Value::Real(value) => body.extend_from_slice(&value.to_be_bytes()),
-        Value::Text(text) => body.extend_from_slice(text.as_bytes()),
+        Value::Text(text) => body.extend_from_slice(&encode_text(text, encoding)),
         Value::Blob(blob) => body.extend_from_slice(blob),
+    }
+}
+
+/// Byte length of `text` once stored in `encoding`.
+fn encoded_text_len(text: &str, encoding: TextEncoding) -> usize {
+    match encoding {
+        TextEncoding::Utf8 => text.len(),
+        // Every char is one or two UTF-16 code units.
+        TextEncoding::Utf16Le | TextEncoding::Utf16Be => text.encode_utf16().count() * 2,
+    }
+}
+
+/// Decodes TEXT stored in `encoding` to UTF-8.
+///
+/// UTF-16 follows SQLite's lenient conversion: unpaired surrogates become
+/// U+FFFD and a trailing odd byte is ignored. UTF-8 stays strict and reports
+/// invalid text as [`Error::Unsupported`].
+pub fn decode_text(bytes: &[u8], encoding: TextEncoding) -> Result<String> {
+    match encoding {
+        TextEncoding::Utf8 => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| Error::Unsupported("non-UTF-8 text")),
+        TextEncoding::Utf16Le => Ok(decode_utf16(bytes, u16::from_le_bytes)),
+        TextEncoding::Utf16Be => Ok(decode_utf16(bytes, u16::from_be_bytes)),
+    }
+}
+
+/// Converts UTF-16 bytes to UTF-8 the way SQLite does.
+fn decode_utf16(bytes: &[u8], unit: impl Fn([u8; 2]) -> u16) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().copied().map(unit).collect();
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        index += 1;
+        match unit {
+            0xD800..=0xDBFF => {
+                // A high surrogate only combines with a following low one;
+                // anything else becomes the replacement character.
+                let low = units.get(index).copied();
+                match low {
+                    Some(low) if (0xDC00..=0xDFFF).contains(&low) => {
+                        let code = 0x1_0000
+                            + ((u32::from(unit) - 0xD800) << 10)
+                            + (u32::from(low) - 0xDC00);
+                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                        index += 1;
+                    }
+                    _ => out.push('\u{FFFD}'),
+                }
+            }
+            0xDC00..=0xDFFF => out.push('\u{FFFD}'),
+            _ => out.push(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}')),
+        }
+    }
+    out
+}
+
+/// Encodes UTF-8 text for storage in `encoding`.
+#[must_use]
+pub fn encode_text(text: &str, encoding: TextEncoding) -> Vec<u8> {
+    match encoding {
+        TextEncoding::Utf8 => text.as_bytes().to_vec(),
+        TextEncoding::Utf16Le => {
+            let mut out = Vec::with_capacity(text.len() * 2);
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        }
+        TextEncoding::Utf16Be => {
+            let mut out = Vec::with_capacity(text.len() * 2);
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_be_bytes());
+            }
+            out
+        }
     }
 }
 
@@ -736,7 +846,7 @@ fn serial_size(serial_type: u64) -> usize {
     }
 }
 
-fn decode(serial_type: u64, body: &[u8]) -> Result<Value> {
+fn decode(serial_type: u64, body: &[u8], encoding: TextEncoding) -> Result<Value> {
     Ok(match serial_type {
         0 | 10 | 11 => Value::Null,
         1..=6 => Value::Integer(read_signed_be(body)),
@@ -755,11 +865,7 @@ fn decode(serial_type: u64, body: &[u8]) -> Result<Value> {
         8 => Value::Integer(0),
         9 => Value::Integer(1),
         n if n % 2 == 0 => Value::Blob(body.to_vec()),
-        _ => Value::Text(
-            std::str::from_utf8(body)
-                .map_err(|_| Error::Unsupported("non-UTF-8 text"))?
-                .to_owned(),
-        ),
+        _ => Value::Text(decode_text(body, encoding)?),
     })
 }
 

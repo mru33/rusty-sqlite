@@ -1366,10 +1366,11 @@ fn is_without_rowid(entry: &schema::SchemaEntry) -> bool {
 }
 
 fn check_index(pager: &mut Pager, root: u32) -> Result<()> {
+    let encoding = pager.header().text_encoding;
     let mut cursor = IndexCursor::seek(pager, root, &[])?;
     while let Some(entry) = cursor.next_row() {
         let payload = entry?;
-        crate::storage::record::parse(&payload)?;
+        crate::storage::record::parse_with(&payload, encoding)?;
     }
     Ok(())
 }

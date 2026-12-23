@@ -36,13 +36,16 @@ pub(in crate::exec) fn execute_create_table(pager: &mut Pager, create: &CreateTa
     let schema_rowid = max_rowid(pager, 1)?
         .checked_add(1)
         .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
-    let payload = record::encode(&[
-        Value::Text("table".to_owned()),
-        Value::Text(create.name.clone()),
-        Value::Text(create.name.clone()),
-        Value::Integer(i64::from(root)),
-        Value::Text(create.sql.clone()),
-    ]);
+    let payload = record::encode_with(
+        &[
+            Value::Text("table".to_owned()),
+            Value::Text(create.name.clone()),
+            Value::Text(create.name.clone()),
+            Value::Integer(i64::from(root)),
+            Value::Text(create.sql.clone()),
+        ],
+        pager.header().text_encoding,
+    );
     {
         let mut writer = BtreeWriter::table(pager, 1);
         writer.insert_row(schema_rowid, &payload)?;
@@ -59,13 +62,16 @@ pub(in crate::exec) fn execute_create_table(pager: &mut Pager, create: &CreateTa
         let index_rowid = max_rowid(pager, 1)?
             .checked_add(1)
             .ok_or_else(|| Error::Constraint("schema rowid overflow".to_owned()))?;
-        let payload = record::encode(&[
-            Value::Text("index".to_owned()),
-            Value::Text(format!("sqlite_autoindex_{}_{}", create.name, number + 1)),
-            Value::Text(create.name.clone()),
-            Value::Integer(i64::from(index_root)),
-            Value::Null,
-        ]);
+        let payload = record::encode_with(
+            &[
+                Value::Text("index".to_owned()),
+                Value::Text(format!("sqlite_autoindex_{}_{}", create.name, number + 1)),
+                Value::Text(create.name.clone()),
+                Value::Integer(i64::from(index_root)),
+                Value::Null,
+            ],
+            pager.header().text_encoding,
+        );
         BtreeWriter::table(pager, 1).insert_row(index_rowid, &payload)?;
     }
     if create.def.autoincrement {

@@ -1,6 +1,8 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+use crate::storage::pager::TextEncoding;
+
 mod conflict;
 mod delete;
 mod foreign_key;
@@ -46,12 +48,16 @@ pub(in crate::exec) fn stored_layout(def: &TableDef) -> Vec<usize> {
 }
 
 /// Encodes the stored columns of a row, dropping virtual generated columns.
-pub(in crate::exec) fn encode_stored(def: &TableDef, values: &[Value]) -> Vec<u8> {
+pub(in crate::exec) fn encode_stored(
+    def: &TableDef,
+    values: &[Value],
+    encoding: TextEncoding,
+) -> Vec<u8> {
     let record: Vec<Value> = stored_layout(def)
         .iter()
         .map(|&column| values.get(column).cloned().unwrap_or(Value::Null))
         .collect();
-    record::encode(&record)
+    record::encode_with(&record, encoding)
 }
 
 /// Rebuilds a full row (all declared columns) from a stored record.

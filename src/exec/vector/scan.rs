@@ -84,6 +84,7 @@ impl BatchSource for TableScan {
             return Ok(None);
         }
 
+        let encoding = pager.header().text_encoding;
         let seek_to = self.next_rowid.or(self.spec.start);
         let mut cursor = match seek_to {
             Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
@@ -104,7 +105,7 @@ impl BatchSource for TableScan {
             }
             let mut values = vec![Value::Null; self.spec.columns];
             let stored = record::field_count(&payload)?;
-            record::decode_projected(&payload, &self.targets, &mut values)?;
+            record::decode_projected_with(&payload, &self.targets, &mut values, encoding)?;
             for (index, default) in &self.spec.defaults {
                 if *index >= stored
                     && let Some(slot) = values.get_mut(*index)
