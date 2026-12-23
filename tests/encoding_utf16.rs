@@ -503,6 +503,128 @@ fn invalid_utf16_is_read_like_the_oracle() {
     cleanup(&db);
 }
 
+/// Indexes with NOCASE, RTRIM and DESC keys keep SQLite's ordering when we
+/// insert into them: the oracle's integrity check verifies every entry.
+#[test]
+fn utf16_index_collations_round_trip() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    for (pragma, name, _encoding) in ENCODINGS {
+        let db = temp_db(&format!("collate-{name}"));
+        let _ = fs::remove_file(&db);
+        sqlite3(
+            &db,
+            &format!(
+                "PRAGMA encoding='{pragma}';
+                 CREATE TABLE t(s TEXT);
+                 INSERT INTO t VALUES ('b'), ('A'), ('a '), ('é'), ('😀'), (NULL);
+                 CREATE INDEX n ON t(s COLLATE NOCASE);
+                 CREATE INDEX r ON t(s COLLATE RTRIM);
+                 CREATE INDEX d ON t(s DESC);"
+            ),
+        );
+
+        ours_write(
+            &db,
+            "INSERT INTO t VALUES ('a'), ('Z'), ('漢字'), ('é '), ('😀!');
+             DELETE FROM t WHERE s = 'b';",
+        )
+        .unwrap();
+        assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+        // Equality probes through the collated indexes.
+        assert_eq!(
+            sqlite3(&db, "SELECT count(*) FROM t WHERE s = 'A' COLLATE NOCASE;").trim(),
+            "2"
+        );
+        assert_eq!(
+            sqlite3(&db, "SELECT count(*) FROM t WHERE s = 'a' COLLATE RTRIM;").trim(),
+            "2"
+        );
+
+        let expected = sqlite3(&db, "SELECT quote(s) FROM t ORDER BY rowid;");
+        assert_eq!(
+            ours(&db, "SELECT quote(s) FROM t ORDER BY rowid").unwrap(),
+            expected.trim_end()
+        );
+        cleanup(&db);
+    }
+}
+
+/// `sqlite_sequence` (AUTOINCREMENT bookkeeping) is written in the database
+/// encoding too.
+#[test]
+fn utf16_autoincrement_round_trips() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    for (pragma, name, _encoding) in ENCODINGS {
+        let db = temp_db(&format!("autoincrement-{name}"));
+        let _ = fs::remove_file(&db);
+        sqlite3(
+            &db,
+            &format!(
+                "PRAGMA encoding='{pragma}';
+                 CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, s TEXT);
+                 INSERT INTO t(s) VALUES ('a'), ('b');"
+            ),
+        );
+
+        ours_write(&db, "INSERT INTO t(s) VALUES ('écrit'), ('漢字');").unwrap();
+        assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+        assert_eq!(sqlite3(&db, "SELECT max(id) FROM t;").trim(), "4");
+        assert_eq!(
+            sqlite3(&db, "SELECT seq FROM sqlite_sequence WHERE name = 't';").trim(),
+            "4"
+        );
+        assert_eq!(
+            ours(&db, "SELECT seq FROM sqlite_sequence WHERE name = 't'").unwrap(),
+            "4"
+        );
+        cleanup(&db);
+    }
+}
+
+/// Text bigger than a page spans overflow pages; it still transcodes.
+#[test]
+fn utf16_overflow_text_round_trips() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    for (pragma, name, _encoding) in ENCODINGS {
+        let db = temp_db(&format!("overflow-{name}"));
+        let _ = fs::remove_file(&db);
+        let long: String = "é漢😀a".repeat(3000);
+        sqlite3(
+            &db,
+            &format!(
+                "PRAGMA encoding='{pragma}';
+                 CREATE TABLE t(a TEXT);
+                 INSERT INTO t VALUES ('{long}');"
+            ),
+        );
+        assert_eq!(
+            ours(&db, "SELECT length(a) FROM t").unwrap(),
+            sqlite3(&db, "SELECT length(a) FROM t;").trim()
+        );
+
+        ours_write(&db, &format!("INSERT INTO t VALUES ('{long}é');")).unwrap();
+        assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+        assert_eq!(
+            sqlite3(&db, "SELECT length(a) FROM t ORDER BY rowid;").trim(),
+            format!("{}\n{}", long.chars().count(), long.chars().count() + 1)
+        );
+        assert_eq!(
+            ours(&db, "SELECT length(a) FROM t ORDER BY rowid").unwrap(),
+            sqlite3(&db, "SELECT length(a) FROM t ORDER BY rowid;").trim_end()
+        );
+        cleanup(&db);
+    }
+}
+
 /// `PRAGMA encoding` cannot change a database that already has objects.
 #[test]
 fn encoding_cannot_change_after_objects_exist() {
