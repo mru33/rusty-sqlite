@@ -12,7 +12,7 @@ use std::{
 };
 
 use rusty_sqlite::{
-    exec::executor,
+    exec::{datetime::date_function, executor},
     storage::{pager::Pager, record::Value},
 };
 
@@ -156,6 +156,36 @@ const QUERIES: &[&str] = &[
     "SELECT typeof(CURRENT_DATE), length(CURRENT_DATE), typeof(CURRENT_TIME), length(CURRENT_TIME), typeof(CURRENT_TIMESTAMP), length(CURRENT_TIMESTAMP)",
     "SELECT substr(CURRENT_DATE,5,1), substr(CURRENT_DATE,8,1), substr(CURRENT_TIME,3,1), substr(CURRENT_TIMESTAMP,11,1)",
     "SELECT typeof(date('now')), length(date('now')), typeof(time('now')), length(time('now')), typeof(datetime('now')), length(datetime('now'))",
+    // localtime / utc state machine against the host time zone.
+    "SELECT datetime('2024-01-01 12:00','localtime'), datetime('2024-01-01 12:00','utc'), datetime('2024-01-01 12:00','localtime','utc'), datetime('2024-01-01 12:00','utc','localtime')",
+    "SELECT datetime('2024-07-01 12:00','localtime'), datetime('2024-07-01 12:00','utc')",
+    // DST gaps and repeated hours.
+    "SELECT datetime('2024-03-31 02:30','localtime'), datetime('2024-03-31 02:30','utc'), datetime('2024-10-27 02:30','localtime'), datetime('2024-10-27 02:30','utc')",
+    // Values already marked UTC skip the utc modifier but still convert to localtime.
+    "SELECT datetime('2024-01-01T12:00Z','utc'), datetime('2024-01-01T12:00Z','localtime'), datetime('2024-01-01 12:00+00:00','utc'), datetime('2024-01-01 12:00+00:00','localtime')",
+    "SELECT datetime(2451545.5,'utc'), julianday(2451545.5,'utc'), datetime(2451545.5,'localtime'), julianday(2451545.5,'localtime')",
+    // unixepoch does not mark the value UTC in SQLite, so utc still applies.
+    "SELECT datetime(1704067200,'unixepoch','utc'), datetime(1704067200,'unixepoch','localtime')",
+    // Years outside 1970..2038 go through SQLite's year-mapping path.
+    "SELECT datetime('1900-06-15 12:00','localtime'), datetime('2100-01-15 12:00','localtime'), datetime('0001-01-01 00:00','utc')",
+    // Repeating modifiers is idempotent; order matters for start-of-day.
+    "SELECT datetime('2024-05-17 13:45:12','localtime','localtime'), datetime('2024-05-17 13:45:12','utc','utc')",
+    "SELECT datetime('2024-05-17 13:45:12','localtime','start of day'), datetime('2024-05-17 13:45:12','start of day','localtime')",
+    "SELECT datetime('2024-05-17 13:45:12','localtime','+1 day','utc'), datetime('2024-05-17 13:45:12','utc','+1 day','localtime')",
+    // Modifier edge cases: whitespace, embedded NUL, rounding, julianday.
+    "SELECT date('2024-01-01','+1 day '), date('2024-01-01',' +1 day'), date('2024-01-01','+ 1 day'), date('2024-01-01','+1  days')",
+    "SELECT date('2024-01-01','+1 days  '), date('2024-01-01','1 day'), date('2024-01-01','.5 days'), date('2024-01-01','-.5 days')",
+    "SELECT date('2024-01-01','+1e3 days'), date('2024-01-01','+1e days'), date('2024-01-01','+1E2 days'), date('2024-01-01','+1e-2 days')",
+    "SELECT date('2024-01-01','+inf days'), date('2024-01-01','+nan days'), date('2024-01-01','+1 dayx'), date('2024-01-01','+1 dayss')",
+    "SELECT date('2024-01-01','+1\tdays'), date('2024-01-01','+1  days'), date('2024-01-01','+1 days  '), date('2024-01-01','1 day')",
+    "SELECT datetime('2024-05-17 13:45:12.9999'), datetime('2024-05-17 13:45:12.9995'), datetime('2024-05-17 13:45:12.0625','subsec')",
+    "SELECT datetime('2451545.5','julianday','julianday'), datetime('2451545.5','julianday','utc'), datetime(2451545.5,'julianday'), datetime(2451545.5,'julianday','+1 day')",
+    "SELECT datetime('1704067200','localtime'), datetime('1704067200','utc'), datetime('1704067200','auto'), datetime('1704067200','unixepoch')",
+    "SELECT datetime('2024-01-01','+0001-02-03 04:05'), datetime('2024-01-01','+0001-02-03T04:05'), datetime('2024-01-01','+00001-02-03'), datetime('2024-01-01','-00001-02-03')",
+    "SELECT datetime('2024-01-01','+24:00'), datetime('2024-01-01','-24:00'), datetime('2024-01-01','+23:59:59.999'), datetime('2024-01-01','+05:30:15.5')",
+    "SELECT date('2024-01-01','weekday 0.0'), date('2024-01-01','weekday +1'), date('2024-01-01','weekday -0'), date('2024-01-01','weekday 6.5')",
+    "SELECT datetime('2024-01-01','START OF MONTH'), datetime('2024-01-01','UNIXEPOCH'), datetime('2024-01-01','Localtime'), datetime('2024-01-01','UTC')",
+    "SELECT datetime(0), datetime(0,'utc'), datetime(0,'localtime'), datetime(5373484.5), datetime(5373484.4)",
 ];
 
 #[test]
@@ -181,6 +211,69 @@ fn datetime_functions_match_reference_sqlite() {
     assert!(
         failures.is_empty(),
         "datetime differential mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+/// `timediff` is exercised through the shared date/time entry point so the
+/// test does not depend on the function registry in eval.
+#[test]
+fn timediff_matches_reference() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("timediff");
+    let pairs = [
+        ("2024-01-01", "2023-12-31"),
+        ("2023-12-31", "2024-01-01"),
+        ("2024-03-01 10:00:00", "2024-01-31 08:30:30.500"),
+        ("2024-01-31 08:30:30.500", "2024-03-01 10:00:00"),
+        ("2000-01-01 12:00:00", "1999-01-01 12:00:00"),
+        ("2024-02-29", "2024-01-31"),
+        ("2024-01-31", "2024-02-29"),
+        ("2024-05-17 13:45:12", "2024-05-17 13:45:12"),
+        ("2024-05-17", "2024-05-17 00:00:01"),
+        ("2024-05-17 00:00:01", "2024-05-17"),
+        ("2024-05-17 13:45:12.678", "2024-05-17 13:45:11.5"),
+        ("9999-12-31", "0000-01-01"),
+        ("2024-01-01", "2024-02-30"),
+        ("2024-05-17 13:45:12Z", "2024-05-17 11:45:12"),
+        ("2024-05-17 13:45:12+02:00", "2024-05-17 11:45:12"),
+        ("2024-03-31", "2024-02-29"),
+        ("2024-12-31 23:59:59.999", "2024-01-01"),
+        ("-0001-01-01", "0000-01-01"),
+        ("1970-01-01", "0000-01-01"),
+        ("2038-01-19", "1970-01-01"),
+    ];
+    let mut failures = Vec::new();
+    for (a, b) in pairs {
+        let sql = format!("SELECT timediff('{a}','{b}')");
+        let expected = sqlite3(&db, &sql).trim_end().to_owned();
+        let actual = date_function(
+            "timediff",
+            &[Value::Text(a.into()), Value::Text(b.into())],
+            0,
+        )
+        .to_cli_string();
+        if actual != expected {
+            failures.push(format!(
+                "timediff({a:?},{b:?})\n  ours:   {actual:?}\n  sqlite: {expected:?}"
+            ));
+        }
+    }
+    assert_eq!(
+        date_function(
+            "timediff",
+            &[Value::Text("2024-01-01".into()), Value::Null],
+            0
+        ),
+        Value::Null
+    );
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "timediff mismatches:\n{}",
         failures.join("\n\n")
     );
 }

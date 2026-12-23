@@ -9,9 +9,9 @@
 //! Calendar conversions use Howard Hinnant's `days_from_civil` /
 //! `civil_from_days` algorithms (proleptic Gregorian calendar).
 //!
-//! `localtime` and `utc` are accepted as no-ops with a zero offset: this
-//! module has no access to the host time zone, so both are treated as UTC.
-//! They are documented as such rather than silently using an arbitrary zone.
+//! `localtime` and `utc` follow SQLite's state machine.  The host time zone is
+//! read from the `TZ` environment variable or `/etc/localtime` (a `TZif` file),
+//! with a UTC fallback when no zone information is available.
 
 #![allow(clippy::format_push_string, clippy::many_single_char_names)]
 
@@ -27,6 +27,7 @@ pub const MAX_JD_MS: i64 = 464_269_060_799_999;
 const MS_PER_HOUR: i64 = 3_600_000;
 const MS_PER_MINUTE: i64 = 60_000;
 const HALF_DAY_MS: i64 = 43_200_000;
+const SECS_PER_DAY: i64 = 86_400;
 /// Julian day number of 1970-01-01 00:00 when rounded to the day.
 const UNIX_EPOCH_DAY_NUMBER: i64 = 2_440_588;
 
@@ -47,6 +48,7 @@ pub fn date_function(name: &str, args: &[Value], now_ms: i64) -> Value {
         "julianday" => julianday_func(args, now_ms),
         "unixepoch" => unixepoch_func(args, now_ms),
         "strftime" => strftime_func(args, now_ms),
+        "timediff" => timediff_func(args, now_ms),
         _ => Value::Null,
     }
 }
@@ -70,6 +72,10 @@ struct DateTime {
     raw_s: bool,
     is_error: bool,
     use_subsec: bool,
+    /// True when the value is known to be in UTC (SQLite's `isUtc`).
+    is_utc: bool,
+    /// True when the value is known to be local time (SQLite's `isLocal`).
+    is_local: bool,
     /// Days that a `floor` modifier would subtract to resolve day overflow.
     n_floor: i32,
 }
@@ -166,6 +172,8 @@ impl DateTime {
                 self.valid_ymd = false;
                 self.valid_hms = false;
                 self.tz = 0;
+                self.is_utc = true;
+                self.is_local = false;
             }
         }
         self.ijd = ijd;
@@ -360,6 +368,8 @@ fn set_current(p: &mut DateTime, now_ms: i64) -> bool {
     if now_ms > 0 {
         p.ijd = now_ms;
         p.valid_jd = true;
+        p.is_utc = true;
+        p.is_local = false;
         clear_ymd_hms_tz(p);
         true
     } else {
@@ -435,6 +445,8 @@ fn parse_timezone(input: &[u8], p: &mut DateTime) -> bool {
         1
     } else if c == b'Z' || c == b'z' {
         pos += 1;
+        p.is_local = false;
+        p.is_utc = true;
         while input.get(pos).is_some_and(|byte| is_space(*byte)) {
             pos += 1;
         }
@@ -448,6 +460,10 @@ fn parse_timezone(input: &[u8], p: &mut DateTime) -> bool {
     };
     pos += 5;
     p.tz = sign * (vals[1] + vals[0] * 60);
+    if p.tz == 0 {
+        p.is_local = false;
+        p.is_utc = true;
+    }
     while input.get(pos).is_some_and(|byte| is_space(*byte)) {
         pos += 1;
     }
@@ -598,6 +614,209 @@ fn auto_adjust_date(p: &mut DateTime) {
         p.valid_jd = true;
         p.raw_s = false;
     }
+}
+
+/// A parsed `TZif` time zone: transition instants and the UTC offset of each
+/// local-time type, in seconds east of UTC.
+struct ZoneInfo {
+    /// Transition instants as Unix seconds, ascending.
+    transitions: Vec<i64>,
+    /// Index into `offsets` for each transition.
+    transition_types: Vec<u8>,
+    /// UTC offset for each local time type.
+    offsets: Vec<i32>,
+}
+
+impl ZoneInfo {
+    fn fixed(offset: i32) -> Self {
+        Self {
+            transitions: Vec::new(),
+            transition_types: Vec::new(),
+            offsets: vec![offset],
+        }
+    }
+
+    /// Offset in seconds east of UTC that applies at `unix` seconds.
+    fn offset_at(&self, unix: i64) -> i32 {
+        let Some(first) = self.transitions.first() else {
+            return self.offsets.first().copied().unwrap_or(0);
+        };
+        if unix < *first {
+            return self.offsets.first().copied().unwrap_or(0);
+        }
+        let idx = match self.transitions.binary_search(&unix) {
+            Ok(index) => index,
+            Err(index) => index - 1,
+        };
+        let type_index = usize::from(self.transition_types.get(idx).copied().unwrap_or(0));
+        self.offsets.get(type_index).copied().unwrap_or(0)
+    }
+}
+
+/// Parses a `TZif` (RFC 8536) file.  Only the transition table is needed here.
+fn parse_tzif(data: &[u8]) -> Option<ZoneInfo> {
+    if data.len() < 44 || data.get(..4) != Some(b"TZif") {
+        return None;
+    }
+    let version = data[4];
+    let counts = |header: usize| -> Option<[usize; 6]> {
+        let mut counts = [0usize; 6];
+        for (i, count) in counts.iter_mut().enumerate() {
+            let start = header + 20 + i * 4;
+            let bytes: [u8; 4] = data.get(start..start + 4)?.try_into().ok()?;
+            *count = u32::from_be_bytes(bytes) as usize;
+        }
+        // isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
+        Some(counts)
+    };
+    let [isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt] = counts(0)?;
+    let (header, time_size) = if version >= b'2' {
+        let v1_len =
+            timecnt * 4 + timecnt + typecnt * 6 + charcnt + leapcnt * 8 + isstdcnt + isutcnt;
+        let header = 44 + v1_len;
+        if data.get(header..header + 4) != Some(b"TZif") {
+            return None;
+        }
+        (header, 8)
+    } else {
+        (0, 4)
+    };
+    let [isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt] = counts(header)?;
+    let _ = (isutcnt, isstdcnt, leapcnt, charcnt);
+    let mut pos = header + 44;
+    let mut transitions = Vec::with_capacity(timecnt);
+    for _ in 0..timecnt {
+        let raw = data.get(pos..pos + time_size)?;
+        let value = if time_size == 8 {
+            i64::from_be_bytes(raw.try_into().ok()?)
+        } else {
+            i64::from(i32::from_be_bytes(raw.try_into().ok()?))
+        };
+        transitions.push(value);
+        pos += time_size;
+    }
+    let transition_types = data.get(pos..pos + timecnt)?.to_vec();
+    pos += timecnt;
+    let mut offsets = Vec::with_capacity(typecnt);
+    for _ in 0..typecnt {
+        let raw: [u8; 4] = data.get(pos..pos + 4)?.try_into().ok()?;
+        offsets.push(i32::from_be_bytes(raw));
+        pos += 6;
+    }
+    Some(ZoneInfo {
+        transitions,
+        transition_types,
+        offsets,
+    })
+}
+
+fn read_zone_file(path: &std::path::Path) -> Option<ZoneInfo> {
+    parse_tzif(&std::fs::read(path).ok()?)
+}
+
+/// Loads the host time zone from `TZ` or `/etc/localtime`.
+fn load_zone() -> Option<ZoneInfo> {
+    use std::path::Path;
+    match std::env::var_os("TZ") {
+        None => read_zone_file(Path::new("/etc/localtime")),
+        Some(value) if value.is_empty() => Some(ZoneInfo::fixed(0)),
+        Some(value) => {
+            let name = value.to_string_lossy();
+            let name = name.strip_prefix(':').unwrap_or(&name);
+            if name.starts_with('/') {
+                return read_zone_file(Path::new(name));
+            }
+            for dir in ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/etc/zoneinfo"] {
+                let path = Path::new(dir).join(name);
+                if let Some(zone) = read_zone_file(&path) {
+                    return Some(zone);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Offset in seconds east of UTC of the host time zone at `unix` seconds.
+fn local_offset(unix: i64) -> i32 {
+    static ZONE: std::sync::OnceLock<Option<ZoneInfo>> = std::sync::OnceLock::new();
+    ZONE.get_or_init(load_zone)
+        .as_ref()
+        .map_or(0, |zone| zone.offset_at(unix))
+}
+
+/// Converts `ijd` to local time (SQLite's `toLocaltime`).
+fn to_localtime(p: &mut DateTime) {
+    p.compute_jd();
+    if !valid_julian_day(p.ijd) {
+        p.error();
+        return;
+    }
+    let mut year_diff = 0;
+    let mut mapped = p.ijd;
+    // localtime_r() only works for the years 1970 through 2037, so SQLite
+    // maps the year into an equivalent year in that range and back again.
+    if !(210_866_760_000_000..=213_014_145_600_000).contains(&p.ijd) {
+        let mut x = p.clone();
+        x.compute_ymd_hms();
+        year_diff = (2000 + x.y % 4) - x.y;
+        x.y += year_diff;
+        x.valid_jd = false;
+        x.compute_jd();
+        mapped = x.ijd;
+    }
+    let unix = mapped / 1000 - 21_086_676 * 10_000;
+    let local = unix + i64::from(local_offset(unix));
+    let days = local.div_euclid(SECS_PER_DAY);
+    let secs = local.rem_euclid(SECS_PER_DAY);
+    let (y, mo, d) = civil_from_days(days);
+    p.y = y - year_diff;
+    p.mo = mo;
+    p.d = d;
+    p.h = (secs / 3600) as i32;
+    p.mi = ((secs % 3600) / 60) as i32;
+    p.s = (secs % 60) as f64 + (p.ijd % 1000) as f64 * 0.001;
+    p.valid_ymd = true;
+    p.valid_hms = true;
+    p.valid_jd = false;
+    p.raw_s = false;
+    p.tz = 0;
+    p.is_error = false;
+}
+
+/// Applies the `utc` modifier: converts a local time value to UTC.
+fn apply_utc(p: &mut DateTime) {
+    let use_subsec = p.use_subsec;
+    p.compute_jd();
+    let original = p.ijd;
+    let mut guess = original;
+    let mut error = 0i64;
+    let mut count = 0;
+    loop {
+        guess -= error;
+        let mut new = DateTime {
+            ijd: guess,
+            valid_jd: true,
+            ..DateTime::default()
+        };
+        to_localtime(&mut new);
+        if new.is_error {
+            p.error();
+            return;
+        }
+        new.compute_jd();
+        error = new.ijd - original;
+        if error == 0 || count >= 3 {
+            break;
+        }
+        count += 1;
+    }
+    *p = DateTime::default();
+    p.ijd = guess;
+    p.valid_jd = true;
+    p.is_utc = true;
+    p.is_local = false;
+    p.use_subsec = use_subsec;
 }
 
 /// A relative-time unit accepted after a number in a modifier.
@@ -909,8 +1128,15 @@ fn parse_modifier(z: &str, p: &mut DateTime, idx: usize) -> bool {
             true
         }
         b'l' => {
-            // Zero offset: local time is treated as UTC.
-            !z.eq_ignore_ascii_case("localtime")
+            if !z.eq_ignore_ascii_case("localtime") {
+                return true;
+            }
+            if !p.is_local {
+                to_localtime(p);
+            }
+            p.is_utc = false;
+            p.is_local = true;
+            false
         }
         b'u' => {
             if z.eq_ignore_ascii_case("unixepoch") && p.raw_s {
@@ -927,8 +1153,13 @@ fn parse_modifier(z: &str, p: &mut DateTime, idx: usize) -> bool {
                 }
                 return true;
             }
-            // Zero offset: `utc` is a no-op.
-            !z.eq_ignore_ascii_case("utc")
+            if z.eq_ignore_ascii_case("utc") {
+                if !p.is_utc {
+                    apply_utc(p);
+                }
+                return false;
+            }
+            true
         }
         b'w' => {
             if z.len() < 8 || !z[..8].eq_ignore_ascii_case("weekday ") {
@@ -1075,6 +1306,106 @@ fn unixepoch_func(args: &[Value], now_ms: i64) -> Value {
     } else {
         Value::Integer(x.ijd / 1000 - 210_866_760_000)
     }
+}
+
+/// Milliseconds from Julian day 0 to 2000-01-01T00:00:00, used by
+/// `timediff` to turn its day-seconds back into a calendar date.
+const TIMEDIFF_EPOCH_MS: i64 = 1_486_995_408 * 100_000;
+
+/// `timediff(DATE1, DATE2)`: the amount of time to add to DATE2 to get DATE1.
+fn timediff_func(args: &[Value], now_ms: i64) -> Value {
+    if args.len() != 2 {
+        return Value::Null;
+    }
+    let Some(mut d1) = is_date(&args[..1], now_ms) else {
+        return Value::Null;
+    };
+    let Some(mut d2) = is_date(&args[1..2], now_ms) else {
+        return Value::Null;
+    };
+    d1.compute_ymd_hms();
+    d2.compute_ymd_hms();
+    let sign;
+    let mut years;
+    let mut months;
+    if d1.ijd >= d2.ijd {
+        sign = '+';
+        years = d1.y - d2.y;
+        if years != 0 {
+            d2.y = d1.y;
+            d2.valid_jd = false;
+            d2.compute_jd();
+        }
+        months = d1.mo - d2.mo;
+        if months < 0 {
+            years -= 1;
+            months += 12;
+        }
+        if months != 0 {
+            d2.mo = d1.mo;
+            d2.valid_jd = false;
+            d2.compute_jd();
+        }
+        while d1.ijd < d2.ijd {
+            months -= 1;
+            if months < 0 {
+                months = 11;
+                years -= 1;
+            }
+            d2.mo -= 1;
+            if d2.mo < 1 {
+                d2.mo = 12;
+                d2.y -= 1;
+            }
+            d2.valid_jd = false;
+            d2.compute_jd();
+        }
+        d1.ijd -= d2.ijd;
+        d1.ijd += TIMEDIFF_EPOCH_MS;
+    } else {
+        sign = '-';
+        years = d2.y - d1.y;
+        if years != 0 {
+            d2.y = d1.y;
+            d2.valid_jd = false;
+            d2.compute_jd();
+        }
+        months = d2.mo - d1.mo;
+        if months < 0 {
+            years -= 1;
+            months += 12;
+        }
+        if months != 0 {
+            d2.mo = d1.mo;
+            d2.valid_jd = false;
+            d2.compute_jd();
+        }
+        while d1.ijd > d2.ijd {
+            months -= 1;
+            if months < 0 {
+                months = 11;
+                years -= 1;
+            }
+            d2.mo += 1;
+            if d2.mo > 12 {
+                d2.mo = 1;
+                d2.y += 1;
+            }
+            d2.valid_jd = false;
+            d2.compute_jd();
+        }
+        d1.ijd = d2.ijd - d1.ijd;
+        d1.ijd += TIMEDIFF_EPOCH_MS;
+    }
+    clear_ymd_hms_tz(&mut d1);
+    d1.compute_ymd_hms();
+    Value::Text(format!(
+        "{sign}{years:04}-{months:02}-{:02} {:02}:{:02}:{:06.3}",
+        d1.d - 1,
+        d1.h,
+        d1.mi,
+        d1.s
+    ))
 }
 
 /// Days after the most recent January 1 (0-based day of year).
@@ -1649,14 +1980,92 @@ mod tests {
     }
 
     #[test]
-    fn timezone_modifiers_are_zero_offset() {
+    fn timezone_modifiers_state_machine() {
         let base = s("2024-01-31 10:20:30.500");
-        assert_text(
-            "datetime",
-            &[base.clone(), s("localtime")],
-            Some("2024-01-31 10:20:30"),
+        let plain = call("datetime", std::slice::from_ref(&base));
+        // Repeating a modifier is idempotent.
+        assert_eq!(
+            call("datetime", &[base.clone(), s("localtime")]),
+            call("datetime", &[base.clone(), s("localtime"), s("localtime")])
         );
-        assert_text("datetime", &[base, s("utc")], Some("2024-01-31 10:20:30"));
+        assert_eq!(
+            call("datetime", &[base.clone(), s("utc")]),
+            call("datetime", &[base.clone(), s("utc"), s("utc")])
+        );
+        // localtime and utc are inverses in either order.
+        assert_eq!(
+            call("datetime", &[base.clone(), s("localtime"), s("utc")]),
+            plain
+        );
+        assert_eq!(call("datetime", &[base, s("utc"), s("localtime")]), plain);
+        // A value parsed with an explicit Z is already UTC, so `utc` is a
+        // no-op but `localtime` still applies.
+        let zulu = s("2024-01-31T10:20:30Z");
+        assert_eq!(
+            call("datetime", &[zulu.clone(), s("utc")]),
+            call("datetime", &[zulu])
+        );
+    }
+
+    #[test]
+    fn timediff_results() {
+        let td = |a: &str, b: &str| call("timediff", &[s(a), s(b)]);
+        assert_eq!(
+            td("2024-01-01", "2023-12-31"),
+            s("+0000-00-01 00:00:00.000")
+        );
+        assert_eq!(
+            td("2023-12-31", "2024-01-01"),
+            s("-0000-00-01 00:00:00.000")
+        );
+        assert_eq!(
+            td("2024-03-01 10:00:00", "2024-01-31 08:30:30.500"),
+            s("+0000-00-30 01:29:29.500")
+        );
+        assert_eq!(
+            td("2024-01-31 08:30:30.500", "2024-03-01 10:00:00"),
+            s("-0000-01-01 01:29:29.500")
+        );
+        assert_eq!(
+            td("2000-01-01 12:00:00", "1999-01-01 12:00:00"),
+            s("+0001-00-00 00:00:00.000")
+        );
+        assert_eq!(
+            td("2024-02-29", "2024-01-31"),
+            s("+0000-00-29 00:00:00.000")
+        );
+        assert_eq!(
+            td("2024-01-31", "2024-02-29"),
+            s("-0000-00-29 00:00:00.000")
+        );
+        assert_eq!(
+            td("2024-05-17 13:45:12.678", "2024-05-17 13:45:11.5"),
+            s("+0000-00-00 00:00:01.178")
+        );
+        assert_eq!(
+            td("9999-12-31", "0000-01-01"),
+            s("+9999-11-30 00:00:00.000")
+        );
+        assert_eq!(
+            td("2024-01-01", "2024-02-30"),
+            s("-0000-02-00 00:00:00.000")
+        );
+        assert_eq!(
+            call("timediff", &[s("2024-01-01"), Value::Null]),
+            Value::Null
+        );
+        assert_eq!(
+            call("timediff", &[Value::Null, s("2024-01-01")]),
+            Value::Null
+        );
+        assert_eq!(call("timediff", &[s("2024-01-01")]), Value::Null);
+        assert_eq!(
+            call(
+                "timediff",
+                &[Value::Real(2_460_447.5), Value::Real(2_460_446.5)]
+            ),
+            s("+0000-00-01 00:00:00.000")
+        );
     }
 
     #[test]
