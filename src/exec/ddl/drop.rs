@@ -1,6 +1,14 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+/// A name as reported in errors: schema-qualified when the statement was.
+pub(in crate::exec) fn qualified_name(schema: Option<&str>, name: &str) -> String {
+    match schema {
+        Some(schema) => format!("{schema}.{name}"),
+        None => name.to_owned(),
+    }
+}
+
 /// Runs the implicit `DELETE FROM` SQLite performs before dropping a table
 /// that other tables reference, when foreign keys are enforced.
 pub(in crate::exec) fn delete_referencing_rows_before_drop(
@@ -44,6 +52,13 @@ pub(in crate::exec) fn delete_referencing_rows_before_drop(
 
 pub(in crate::exec) fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
     ensure_writable_schema(pager, drop_table.schema.as_deref())?;
+    if drop_table.name.eq_ignore_ascii_case("sqlite_master")
+        || drop_table.name.eq_ignore_ascii_case("sqlite_schema")
+    {
+        return Err(Error::Constraint(
+            "table sqlite_master may not be dropped".to_owned(),
+        ));
+    }
     let entries = schema::load(pager)?;
     let exists = entries
         .iter()
@@ -61,7 +76,10 @@ pub(in crate::exec) fn execute_drop_table(pager: &mut Pager, drop_table: &DropTa
         return if drop_table.if_exists {
             Ok(())
         } else {
-            Err(Error::TableNotFound(drop_table.name.clone()))
+            Err(Error::TableNotFound(qualified_name(
+                drop_table.schema.as_deref(),
+                &drop_table.name,
+            )))
         };
     }
     if drop_table.name.eq_ignore_ascii_case(sequence::TABLE) {

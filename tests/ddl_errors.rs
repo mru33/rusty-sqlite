@@ -6,11 +6,6 @@
 //! deliberately stricter), and `PRAGMA integrity_check` must still report ok
 //! afterwards.
 //!
-//! Cases marked `#[ignore]` expose real bugs: our engine currently accepts the
-//! statement. Three of them (`duplicate column name`, empty column list, more
-//! than one primary key) write a schema row that the oracle then reports as a
-//! *malformed database schema* - i.e. corruption. The unknown-collation case
-//! only diverges (we accept it, SQLite rejects it) without corrupting the file.
 
 use std::{
     fs,
@@ -215,7 +210,6 @@ fn no_op(dir: &TempDir, setup: &str, sql: &str) {
 // reference reports "malformed database schema (t) - duplicate column name: a"
 // on the next open, i.e. the file is corrupt.
 #[test]
-#[ignore = "bug: duplicate column names are accepted and corrupt the schema"]
 fn create_table_duplicate_column_name() {
     let dir = TempDir::new("create-table-duplicate-column");
     let err = refusal(&dir, "", "CREATE TABLE t(a, a)");
@@ -332,7 +326,6 @@ fn create_table_strict_column_without_type() {
 // rejects it with "no such collation sequence: nosuch"). The schema is not
 // corrupted, so this is a divergence rather than corruption.
 #[test]
-#[ignore = "bug: unknown collations are accepted at CREATE TABLE time"]
 fn create_table_unknown_collation() {
     let dir = TempDir::new("create-table-unknown-collation");
     let err = refusal(&dir, "", "CREATE TABLE t(a TEXT COLLATE nosuch)");
@@ -346,7 +339,6 @@ fn create_table_unknown_collation() {
 // The reference reports "malformed database schema (t) - table \"t\" has more
 // than one primary key" on the next open, i.e. the file is corrupt.
 #[test]
-#[ignore = "bug: two PRIMARY KEYs are accepted and corrupt the schema"]
 fn create_table_two_primary_keys() {
     let dir = TempDir::new("create-table-two-primary-keys");
     let err = refusal(&dir, "", "CREATE TABLE t(a PRIMARY KEY, b PRIMARY KEY)");
@@ -683,5 +675,254 @@ fn alter_drop_last_column() {
     assert!(
         matches!(err, Error::Message(_)),
         "expected Message, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Error precedence and messages matching the reference.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_index_on_view_is_refused() {
+    let dir = TempDir::new("create-index-on-view");
+    let err = refusal(
+        &dir,
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t",
+        "CREATE INDEX i ON v(a)",
+    );
+    assert!(
+        matches!(err, Error::Message(ref message) if message == "views may not be indexed"),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn create_index_name_collides_with_view() {
+    let dir = TempDir::new("create-index-collides-view");
+    let err = refusal(
+        &dir,
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t",
+        "CREATE INDEX v ON t(a)",
+    );
+    assert!(
+        matches!(err, Error::Constraint(ref message) if message == "there is already a table named v"),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn create_view_with_parameter_is_refused() {
+    let dir = TempDir::new("create-view-parameter");
+    let err = refusal(&dir, "", "CREATE VIEW v AS SELECT ?");
+    assert!(
+        matches!(err, Error::Message(ref message) if message == "parameters are not allowed in views"),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn drop_schema_table_is_refused() {
+    for sql in [
+        "DROP TABLE sqlite_master",
+        "DROP TABLE sqlite_schema",
+        "DROP VIEW sqlite_master",
+    ] {
+        let dir = TempDir::new("drop-schema-table");
+        let err = refusal(&dir, "", sql);
+        assert!(
+            matches!(err, Error::Constraint(ref message) if message == "table sqlite_master may not be dropped"),
+            "{sql}: unexpected error: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn alter_schema_table_is_refused() {
+    for sql in [
+        "ALTER TABLE sqlite_master RENAME TO m",
+        "ALTER TABLE sqlite_schema ADD COLUMN x",
+    ] {
+        let dir = TempDir::new("alter-schema-table");
+        let err = refusal(&dir, "", sql);
+        assert!(
+            matches!(err, Error::Message(ref message) if message == "table sqlite_master may not be altered"),
+            "{sql}: unexpected error: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn drop_missing_qualified_object_reports_schema() {
+    for (sql, expected) in [
+        ("DROP TABLE main.nosuch", "no such table: main.nosuch"),
+        ("DROP INDEX main.nosuch", "no such index: main.nosuch"),
+        ("DROP VIEW main.nosuch", "no such view: main.nosuch"),
+        ("DROP TRIGGER main.nosuch", "no such trigger: main.nosuch"),
+        (
+            "ALTER TABLE main.nosuch RENAME TO x",
+            "no such table: main.nosuch",
+        ),
+    ] {
+        let dir = TempDir::new("drop-qualified-missing");
+        let err = refusal(&dir, "", sql);
+        assert!(
+            err.to_string().contains(expected),
+            "{sql}: expected {expected:?} in {err:?}"
+        );
+    }
+}
+
+#[test]
+fn if_not_exists_only_suppresses_the_same_object_kind() {
+    // A table name that collides with an index still fails, with or without
+    // IF NOT EXISTS; a view name is a no-op for CREATE TABLE.
+    let dir = TempDir::new("if-not-exists-kinds");
+    let err = refusal(
+        &dir,
+        "CREATE TABLE t(a); CREATE INDEX i ON t(a)",
+        "CREATE TABLE IF NOT EXISTS i(x)",
+    );
+    assert!(
+        matches!(err, Error::Constraint(ref message) if message == "there is already an index named i"),
+        "unexpected error: {err:?}"
+    );
+    let dir = TempDir::new("if-not-exists-view");
+    let err = refusal(
+        &dir,
+        "CREATE TABLE t(a); CREATE INDEX i ON t(a)",
+        "CREATE VIEW IF NOT EXISTS i AS SELECT 1",
+    );
+    assert!(
+        matches!(err, Error::Constraint(ref message) if message == "there is already an index named i"),
+        "unexpected error: {err:?}"
+    );
+    let dir = TempDir::new("if-not-exists-index-on-view-name");
+    let err = refusal(
+        &dir,
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT 1",
+        "CREATE INDEX IF NOT EXISTS v ON t(a)",
+    );
+    assert!(
+        matches!(err, Error::Constraint(ref message) if message == "there is already a table named v"),
+        "unexpected error: {err:?}"
+    );
+    let dir = TempDir::new("if-not-exists-table-on-view");
+    no_op(
+        &dir,
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT 1",
+        "CREATE TABLE IF NOT EXISTS v(x)",
+    );
+    let dir = TempDir::new("if-not-exists-view-on-table");
+    no_op(
+        &dir,
+        "CREATE TABLE t(a)",
+        "CREATE VIEW IF NOT EXISTS t AS SELECT 1",
+    );
+}
+
+#[test]
+fn create_index_on_internal_table_is_refused() {
+    for (setup, sql, expected) in [
+        (
+            "",
+            "CREATE INDEX i ON sqlite_master(a)",
+            "table sqlite_master may not be indexed",
+        ),
+        (
+            "",
+            "CREATE INDEX i ON sqlite_schema(a)",
+            "table sqlite_master may not be indexed",
+        ),
+        (
+            "CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT)",
+            "CREATE INDEX i ON sqlite_sequence(a)",
+            "table sqlite_sequence may not be indexed",
+        ),
+    ] {
+        let dir = TempDir::new("create-index-internal");
+        let err = refusal(&dir, setup, sql);
+        assert!(
+            err.to_string().contains(expected),
+            "{sql}: expected {expected:?} in {err:?}"
+        );
+    }
+}
+
+#[test]
+fn create_trigger_on_internal_table_is_refused() {
+    for sql in [
+        "CREATE TRIGGER tr AFTER INSERT ON sqlite_master BEGIN SELECT 1; END",
+        "CREATE TRIGGER tr AFTER INSERT ON sqlite_schema BEGIN SELECT 1; END",
+    ] {
+        let dir = TempDir::new("create-trigger-internal");
+        let err = refusal(&dir, "", sql);
+        assert!(
+            matches!(err, Error::Message(ref message) if message == "cannot create trigger on system table"),
+            "{sql}: unexpected error: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn trigger_name_and_table_errors_follow_the_reference_order() {
+    let dir = TempDir::new("trigger-error-order");
+    // A missing table is reported before the reserved trigger name...
+    let err = refusal(
+        &dir,
+        "",
+        "CREATE TRIGGER sqlite_tr AFTER INSERT ON nosuch BEGIN SELECT 1; END",
+    );
+    assert!(
+        matches!(err, Error::TableNotFound(ref name) if name == "main.nosuch"),
+        "unexpected error: {err:?}"
+    );
+    // ...but an existing system table reports the reserved name first.
+    let err = refusal(
+        &dir,
+        "",
+        "CREATE TRIGGER sqlite_tr AFTER INSERT ON sqlite_master BEGIN SELECT 1; END",
+    );
+    assert!(
+        matches!(err, Error::Constraint(ref message) if message == "object name reserved for internal use: sqlite_tr"),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn create_index_reserved_name_is_refused() {
+    for sql in [
+        "CREATE INDEX sqlite_foo ON t(a)",
+        "CREATE INDEX sqlite_autoindex_t_1 ON t(a)",
+    ] {
+        let dir = TempDir::new("create-index-reserved");
+        let err = refusal(&dir, "CREATE TABLE t(a)", sql);
+        assert!(
+            matches!(err, Error::Constraint(ref message) if message.starts_with("object name reserved for internal use:")),
+            "{sql}: unexpected error: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn drop_view_of_sequence_table_reports_internal_guard() {
+    let dir = TempDir::new("drop-view-sequence");
+    let err = refusal(
+        &dir,
+        "CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT)",
+        "DROP VIEW sqlite_sequence",
+    );
+    assert!(
+        matches!(err, Error::Constraint(ref message) if message == "table sqlite_sequence may not be dropped"),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn create_table_default_must_not_reference_columns() {
+    let dir = TempDir::new("create-default-column-ref");
+    let err = refusal(&dir, "", "CREATE TABLE t(a, b DEFAULT (a + 1))");
+    assert!(
+        matches!(err, Error::Message(ref message) if message == "default value of column [b] is not constant"),
+        "unexpected error: {err:?}"
     );
 }

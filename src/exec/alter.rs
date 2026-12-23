@@ -7,7 +7,10 @@
 use crate::{
     error::{Error, Result},
     sql::{
-        ast::{Compound, Expr, InsertSource, Query, Select, Statement, TableSource, UpsertAction},
+        ast::{
+            Compound, Expr, InsertSource, Query, Select, Statement, TableRef, TableSource,
+            UpsertAction,
+        },
         lexer::{self, Keyword, Punct, Token, TokenKind},
         parser,
     },
@@ -593,6 +596,239 @@ pub(super) fn rename_column_in_references(
     Ok(apply_edits(sql, edits))
 }
 
+/// Removes `IF NOT EXISTS` from a `CREATE` statement.
+///
+/// SQLite stores the statement without it in `sqlite_schema`, so `.schema`
+/// and `SELECT sql` round-trip as if it was never written.
+pub(super) fn strip_if_not_exists(sql: &str) -> String {
+    let Ok(tokens) = tokens(sql) else {
+        return sql.to_owned();
+    };
+    for window in tokens.windows(3) {
+        if matches!(window[0].kind, TokenKind::Keyword(Keyword::If))
+            && matches!(window[1].kind, TokenKind::Keyword(Keyword::Not))
+            && matches!(window[2].kind, TokenKind::Keyword(Keyword::Exists))
+        {
+            let mut end = window[2].end;
+            while end < sql.len() && sql.as_bytes()[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            return apply_edits(sql, vec![(window[0].start, end, String::new())]);
+        }
+    }
+    sql.to_owned()
+}
+
+/// Token range of an object's explicit column list, `name ( ... )`.
+fn object_column_list(tokens: &[Token], object: Option<usize>) -> Option<(usize, usize)> {
+    let object = object?;
+    if !matches!(
+        tokens.get(object + 1).map(|token| &token.kind),
+        Some(TokenKind::Punct(Punct::LParen))
+    ) {
+        return None;
+    }
+    let open = object + 1;
+    let mut depth = 0usize;
+    for (position, token) in tokens.iter().enumerate().skip(open) {
+        match token.kind {
+            TokenKind::Punct(Punct::LParen) => depth += 1,
+            TokenKind::Punct(Punct::RParen) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((open, position));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// CTE names declared by `WITH` clauses anywhere in the statement stream.
+fn cte_names(tokens: &[Token]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        if !matches!(token.kind, TokenKind::Keyword(Keyword::With)) {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if matches!(tokens[index].kind, TokenKind::Keyword(Keyword::Recursive)) {
+            index += 1;
+        }
+        while let Some(name) = tokens.get(index).and_then(token_name) {
+            names.push(name.to_owned());
+            index += 1;
+            // Optional column list.
+            if matches!(
+                tokens.get(index).map(|token| &token.kind),
+                Some(TokenKind::Punct(Punct::LParen))
+            ) {
+                let mut depth = 0usize;
+                while index < tokens.len() {
+                    match tokens[index].kind {
+                        TokenKind::Punct(Punct::LParen) => depth += 1,
+                        TokenKind::Punct(Punct::RParen) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                index += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    index += 1;
+                }
+            }
+            if !matches!(
+                tokens.get(index).map(|token| &token.kind),
+                Some(TokenKind::Keyword(Keyword::As))
+            ) {
+                break;
+            }
+            index += 1;
+            if !matches!(
+                tokens.get(index).map(|token| &token.kind),
+                Some(TokenKind::Punct(Punct::LParen))
+            ) {
+                break;
+            }
+            let mut depth = 0usize;
+            while index < tokens.len() {
+                match tokens[index].kind {
+                    TokenKind::Punct(Punct::LParen) => depth += 1,
+                    TokenKind::Punct(Punct::RParen) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            index += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            if matches!(
+                tokens.get(index).map(|token| &token.kind),
+                Some(TokenKind::Punct(Punct::Comma))
+            ) {
+                index += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    names
+}
+
+/// Marks the tokens that name a table (not a column, alias, index or CTE) in
+/// a view or trigger definition.
+fn table_reference_tokens(tokens: &[Token]) -> Vec<bool> {
+    let ctes = cte_names(tokens);
+    let mut marked = vec![false; tokens.len()];
+    let mut expect_table = false;
+    let mut in_from = false;
+    let mut seen_from = false;
+    let mut seen_on = false;
+    let mut seen_begin = false;
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::Keyword(Keyword::From) => {
+                in_from = true;
+                seen_from = true;
+                expect_table = true;
+                continue;
+            }
+            TokenKind::Keyword(Keyword::Join | Keyword::Update | Keyword::Into) => {
+                expect_table = true;
+                continue;
+            }
+            TokenKind::Keyword(Keyword::On) if !seen_on && !seen_from && !seen_begin => {
+                seen_on = true;
+                expect_table = true;
+                continue;
+            }
+            TokenKind::Keyword(
+                Keyword::Where
+                | Keyword::Group
+                | Keyword::Having
+                | Keyword::Order
+                | Keyword::Limit
+                | Keyword::Union
+                | Keyword::Intersect
+                | Keyword::Except
+                | Keyword::Set
+                | Keyword::Values,
+            ) => in_from = false,
+            TokenKind::Keyword(Keyword::Begin) => seen_begin = true,
+            TokenKind::Punct(Punct::Comma) if in_from => {
+                expect_table = true;
+                continue;
+            }
+            _ => {}
+        }
+        let next_is_dot = matches!(
+            tokens.get(index + 1).map(|token| &token.kind),
+            Some(TokenKind::Punct(Punct::Dot))
+        );
+        let previous_is_dot =
+            index > 0 && matches!(tokens[index - 1].kind, TokenKind::Punct(Punct::Dot));
+        if let Some(name) = token_name(token) {
+            if expect_table {
+                if next_is_dot {
+                    // A schema qualifier: the table name follows the dot.
+                } else {
+                    if previous_is_dot || !ctes.iter().any(|cte| cte.eq_ignore_ascii_case(name)) {
+                        marked[index] = true;
+                    }
+                    expect_table = false;
+                }
+            } else if next_is_dot {
+                // A qualifier in an expression: rename it with its table.
+                marked[index] = true;
+            }
+        } else if expect_table
+            && !matches!(token.kind, TokenKind::Punct(Punct::Dot | Punct::LParen))
+        {
+            // A keyword in table position (`ON CONFLICT`, `FROM (SELECT ...)`).
+            expect_table = false;
+        }
+    }
+    marked
+}
+
+/// Renames only the `ON table` target of a trigger, leaving its body alone.
+///
+/// `PRAGMA legacy_alter_table=ON` keeps the old behaviour where `ALTER TABLE
+/// ... RENAME TO` did not rewrite references inside trigger bodies or views.
+pub(super) fn rename_table_in_trigger_on(
+    sql: &str,
+    old: &str,
+    new: &str,
+    object_name: &str,
+) -> Result<String> {
+    let tokens = tokens(sql)?;
+    let object = object_name_token(&tokens, object_name);
+    let Some(on) = tokens
+        .iter()
+        .position(|token| matches!(token.kind, TokenKind::Keyword(Keyword::On)))
+    else {
+        return Ok(sql.to_owned());
+    };
+    let target = (on + 1..tokens.len())
+        .take_while(|&position| {
+            !matches!(tokens[position].kind, TokenKind::Keyword(Keyword::Begin))
+        })
+        .filter(|&position| Some(position) != object && name_matches(&tokens[position], old))
+        .last();
+    match target {
+        Some(position) => Ok(replace_token(sql, &tokens, position, quote_ident(new))),
+        None => Ok(sql.to_owned()),
+    }
+}
+
 /// Renames table references in a view or trigger definition.
 pub(super) fn rename_table_in_view_trigger(
     sql: &str,
@@ -602,14 +838,19 @@ pub(super) fn rename_table_in_view_trigger(
 ) -> Result<String> {
     let tokens = tokens(sql)?;
     let object = object_name_token(&tokens, object_name);
+    let object_columns = object_column_list(&tokens, object);
+    let table_refs = table_reference_tokens(&tokens);
     let aliases = alias_names(&tokens);
     let column_lists = insert_column_lists(&tokens);
     let update_of = update_of_columns(&tokens);
     let edits = tokens
         .iter()
         .enumerate()
-        .filter(|(_, token)| name_matches(token, old))
+        .filter(|(index, token)| table_refs[*index] && name_matches(token, old))
         .filter(|(index, _)| Some(*index) != object)
+        .filter(|(index, _)| {
+            !object_columns.is_some_and(|(open, close)| *index > open && *index < close)
+        })
         .filter(|(index, _)| !is_alias_token(&tokens, *index))
         .filter(|(index, _)| !is_alias_qualifier(&tokens, *index, &aliases))
         .filter(|(index, _)| !is_pseudo_column(&tokens, *index))
@@ -865,9 +1106,11 @@ pub(super) fn rename_column_in_view_trigger(
     new: &str,
     force_quote: bool,
     object_name: &str,
+    table_aliases: &[String],
 ) -> Result<String> {
     let tokens = tokens(sql)?;
     let object = object_name_token(&tokens, object_name);
+    let object_columns = object_column_list(&tokens, object);
     let aliases = alias_names(&tokens);
     let column_lists = insert_column_lists(&tokens);
     let update_of = update_of_columns(&tokens);
@@ -882,6 +1125,9 @@ pub(super) fn rename_column_in_view_trigger(
         .iter()
         .enumerate()
         .filter(|(index, token)| name_matches(token, old) && Some(*index) != object)
+        .filter(|(index, _)| {
+            !object_columns.is_some_and(|(open, close)| *index > open && *index < close)
+        })
         .filter(|(index, _)| !is_alias_token(&tokens, *index))
         .filter(|(index, _)| {
             if let Some(qualifier) = qualifier(&tokens, *index) {
@@ -894,9 +1140,16 @@ pub(super) fn rename_column_in_view_trigger(
                         .as_deref()
                         .is_some_and(|on| on.eq_ignore_ascii_case(table));
                 }
-                // A FROM alias shadows the table with the same name.
+                // A FROM alias shadows the table with the same name, unless
+                // the alias is another name for the table being renamed.
+                if table_aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(qualifier))
+                {
+                    return true;
+                }
                 if is_alias_qualifier(&tokens, *index - 2, &aliases) {
-                    return false;
+                    return qualifier.eq_ignore_ascii_case(table);
                 }
                 return qualifier.eq_ignore_ascii_case(table);
             }
@@ -922,17 +1175,6 @@ pub(super) fn rename_column_in_view_trigger(
         .map(|(_, token)| (token.start, token.end, text.clone()))
         .collect();
     Ok(apply_edits(sql, edits))
-}
-
-/// Whether a view or trigger definition mentions `name` as an identifier.
-pub(super) fn references_identifier(sql: &str, name: &str, object_name: &str) -> bool {
-    let Ok(tokens) = tokens(sql) else {
-        return false;
-    };
-    let object = object_name_token(&tokens, object_name);
-    tokens.iter().enumerate().any(|(index, token)| {
-        name_matches(token, name) && Some(index) != object && !is_alias_token(&tokens, index)
-    })
 }
 
 fn in_scope(scope: &[String], name: &str) -> bool {
@@ -1226,6 +1468,24 @@ pub(super) fn validate_trigger_columns(sql: &str, trigger: &str) -> Result<()> {
     let Ok(parsed) = parser::parse_trigger_def(sql) else {
         return Ok(());
     };
+    let forbidden = match parsed.event {
+        crate::sql::ast::TriggerEvent::Insert => Some("old"),
+        crate::sql::ast::TriggerEvent::Delete => Some("new"),
+        crate::sql::ast::TriggerEvent::Update(_) => None,
+    };
+    if let Some(side) = forbidden {
+        let tokens = tokens(sql)?;
+        for window in tokens.windows(3) {
+            if name_matches(&window[0], side)
+                && matches!(window[1].kind, TokenKind::Punct(Punct::Dot))
+                && let Some(name) = token_name(&window[2])
+            {
+                return Err(Error::Message(format!(
+                    "error in trigger {trigger}: no such column: {side}.{name}"
+                )));
+            }
+        }
+    }
     let scope = Vec::new();
     if let Some(when) = &parsed.when {
         validate_expr(when, &scope, trigger)?;
@@ -1234,4 +1494,392 @@ pub(super) fn validate_trigger_columns(sql: &str, trigger: &str) -> Result<()> {
         validate_statement(statement, &scope, trigger)?;
     }
     Ok(())
+}
+
+/// Tracks column references written in a view or trigger while a column is
+/// probed for `ALTER TABLE ... DROP/RENAME COLUMN`.
+struct ColumnProbe {
+    /// Table whose column is being probed.
+    table: String,
+    /// Column name being probed.
+    column: String,
+    /// Table the trigger lives on, for `NEW`/`OLD` references.
+    trigger_table: Option<String>,
+    /// Written references (`a` or `alias.a`) that resolve to `table.column`.
+    hits: Vec<String>,
+    /// Aliases that resolve to `table`.
+    aliases: Vec<String>,
+}
+
+impl ColumnProbe {
+    fn new(table: &str, column: &str) -> Self {
+        Self {
+            table: table.to_owned(),
+            column: column.to_owned(),
+            trigger_table: None,
+            hits: Vec::new(),
+            aliases: Vec::new(),
+        }
+    }
+
+    fn note_alias(&mut self, visible: &str, underlying: Option<&str>) {
+        if underlying.is_some_and(|name| name.eq_ignore_ascii_case(&self.table))
+            && !visible.eq_ignore_ascii_case(&self.table)
+            && !self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(visible))
+        {
+            self.aliases.push(visible.to_owned());
+        }
+    }
+
+    fn column(&mut self, table: Option<&str>, name: &str, scope: &[(String, Option<String>)]) {
+        if !name.eq_ignore_ascii_case(&self.column) {
+            return;
+        }
+        if let Some(qualifier) = table {
+            if ["new", "old", "excluded"]
+                .iter()
+                .any(|pseudo| qualifier.eq_ignore_ascii_case(pseudo))
+            {
+                if self
+                    .trigger_table
+                    .as_deref()
+                    .is_some_and(|on| on.eq_ignore_ascii_case(&self.table))
+                {
+                    self.hits.push(format!("{qualifier}.{name}"));
+                }
+                return;
+            }
+            if qualifier.eq_ignore_ascii_case(&self.table)
+                || scope.iter().any(|(visible, underlying)| {
+                    visible.eq_ignore_ascii_case(qualifier)
+                        && underlying
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&self.table))
+                })
+            {
+                self.hits.push(format!("{qualifier}.{name}"));
+            }
+            return;
+        }
+        if scope.iter().any(|(_, underlying)| {
+            underlying
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&self.table))
+        }) {
+            self.hits.push(name.to_owned());
+        }
+    }
+}
+
+fn probe_table_ref(
+    table: &TableRef,
+    scope: &mut Vec<(String, Option<String>)>,
+    probe: &mut ColumnProbe,
+) {
+    let visible = match (&table.alias, &table.source) {
+        (Some(alias), _) => alias.clone(),
+        (None, TableSource::Table(name) | TableSource::CteRef(name)) => name.clone(),
+        (None, TableSource::RecursiveCte(cte)) => cte.name.clone(),
+        (None, TableSource::Subquery(_)) => return,
+    };
+    let underlying = match &table.source {
+        TableSource::Table(name) => Some(name.clone()),
+        _ => None,
+    };
+    probe.note_alias(&visible, underlying.as_deref());
+    scope.push((visible, underlying));
+}
+
+fn probe_query(query: &Query, scope: &[(String, Option<String>)], probe: &mut ColumnProbe) {
+    match query {
+        Query::Select(select) => probe_select(select, scope, probe),
+        Query::Compound(compound) => probe_compound(compound, scope, probe),
+    }
+}
+
+fn probe_compound(
+    compound: &Compound,
+    scope: &[(String, Option<String>)],
+    probe: &mut ColumnProbe,
+) {
+    let mut local = scope.to_vec();
+    if let Some(with) = &compound.with {
+        for cte in &with.ctes {
+            probe_query(&cte.body, scope, probe);
+            local.push((cte.name.clone(), None));
+        }
+    }
+    for part in &compound.parts {
+        probe_select(part, &local, probe);
+    }
+    for term in &compound.order_by {
+        probe_expr(&term.expr, &local, probe);
+    }
+    if let Some(limit) = &compound.limit {
+        probe_expr(limit, &local, probe);
+    }
+    if let Some(offset) = &compound.offset {
+        probe_expr(offset, &local, probe);
+    }
+}
+
+fn probe_select(select: &Select, scope: &[(String, Option<String>)], probe: &mut ColumnProbe) {
+    let mut local = scope.to_vec();
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            probe_query(&cte.body, scope, probe);
+            local.push((cte.name.clone(), None));
+        }
+    }
+    for table in &select.from {
+        probe_table_ref(table, &mut local, probe);
+    }
+    for item in &select.items {
+        if let crate::sql::ast::SelectItem::Expr { expr, .. } = item {
+            probe_expr(expr, &local, probe);
+        }
+    }
+    for table in &select.from {
+        if let Some(on) = &table.on {
+            probe_expr(on, &local, probe);
+        }
+        if let TableSource::Subquery(subquery) = &table.source {
+            probe_query(subquery, scope, probe);
+        }
+        if let TableSource::RecursiveCte(cte) = &table.source {
+            probe_query(&cte.initial, scope, probe);
+            probe_query(&cte.term, scope, probe);
+        }
+    }
+    if let Some(filter) = &select.filter {
+        probe_expr(filter, &local, probe);
+    }
+    for group in &select.group_by {
+        probe_expr(group, &local, probe);
+    }
+    if let Some(having) = &select.having {
+        probe_expr(having, &local, probe);
+    }
+    for def in &select.window_defs {
+        for expr in &def.spec.partition_by {
+            probe_expr(expr, &local, probe);
+        }
+        for term in &def.spec.order_by {
+            probe_expr(&term.expr, &local, probe);
+        }
+    }
+    for term in &select.order_by {
+        probe_expr(&term.expr, &local, probe);
+    }
+    if let Some(limit) = &select.limit {
+        probe_expr(limit, &local, probe);
+    }
+    if let Some(offset) = &select.offset {
+        probe_expr(offset, &local, probe);
+    }
+}
+
+fn probe_statement(
+    statement: &Statement,
+    scope: &[(String, Option<String>)],
+    probe: &mut ColumnProbe,
+) {
+    match statement {
+        Statement::Select(select) => probe_select(select, scope, probe),
+        Statement::Compound(compound) => probe_compound(compound, scope, probe),
+        Statement::Insert(insert) => {
+            match &insert.source {
+                InsertSource::Values(rows) => {
+                    for row in rows {
+                        for expr in row {
+                            probe_expr(expr, scope, probe);
+                        }
+                    }
+                }
+                InsertSource::Select(query) => probe_query(query, scope, probe),
+                InsertSource::DefaultValues => {}
+            }
+            let mut local = scope.to_vec();
+            local.push((insert.table.clone(), Some(insert.table.clone())));
+            for upsert in &insert.upserts {
+                if let Some(target) = &upsert.target
+                    && let Some(filter) = &target.filter
+                {
+                    probe_expr(filter, &local, probe);
+                }
+                if let UpsertAction::DoUpdate {
+                    assignments,
+                    filter,
+                } = &upsert.action
+                {
+                    for (_, expr) in assignments {
+                        probe_expr(expr, &local, probe);
+                    }
+                    if let Some(filter) = filter {
+                        probe_expr(filter, &local, probe);
+                    }
+                }
+            }
+        }
+        Statement::Update(update) => {
+            let mut local = scope.to_vec();
+            local.push((update.table.clone(), Some(update.table.clone())));
+            for (_, expr) in &update.assignments {
+                probe_expr(expr, &local, probe);
+            }
+            if let Some(filter) = &update.filter {
+                probe_expr(filter, &local, probe);
+            }
+        }
+        Statement::Delete(delete) => {
+            let mut local = scope.to_vec();
+            local.push((delete.table.clone(), Some(delete.table.clone())));
+            if let Some(filter) = &delete.filter {
+                probe_expr(filter, &local, probe);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn probe_expr(expr: &Expr, scope: &[(String, Option<String>)], probe: &mut ColumnProbe) {
+    match expr {
+        Expr::Literal(_) | Expr::Parameter(_) | Expr::TriggerValue { .. } => {}
+        Expr::Column { table, name } => probe.column(table.as_deref(), name, scope),
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => probe_expr(expr, scope, probe),
+        Expr::Binary { left, right, .. } => {
+            probe_expr(left, scope, probe);
+            probe_expr(right, scope, probe);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            probe_expr(expr, scope, probe);
+            probe_expr(low, scope, probe);
+            probe_expr(high, scope, probe);
+        }
+        Expr::InList { expr, list, .. } => {
+            probe_expr(expr, scope, probe);
+            for item in list {
+                probe_expr(item, scope, probe);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                probe_expr(arg, scope, probe);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            probe_expr(expr, scope, probe);
+            probe_expr(pattern, scope, probe);
+            if let Some(escape) = escape {
+                probe_expr(escape, scope, probe);
+            }
+        }
+        Expr::Subquery(query) => probe_query(query, scope, probe),
+        Expr::Exists { subquery, .. } => probe_query(subquery, scope, probe),
+        Expr::InSubquery { expr, subquery, .. } => {
+            probe_expr(expr, scope, probe);
+            probe_query(subquery, scope, probe);
+        }
+        Expr::Row(items) => {
+            for item in items {
+                probe_expr(item, scope, probe);
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                probe_expr(base, scope, probe);
+            }
+            for (when, then) in whens {
+                probe_expr(when, scope, probe);
+                probe_expr(then, scope, probe);
+            }
+            if let Some(else_expr) = else_expr {
+                probe_expr(else_expr, scope, probe);
+            }
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                probe_expr(message, scope, probe);
+            }
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            probe_expr(function, scope, probe);
+            if let Some(filter) = filter {
+                probe_expr(filter, scope, probe);
+            }
+            for expr in &window.partition_by {
+                probe_expr(expr, scope, probe);
+            }
+            for term in &window.order_by {
+                probe_expr(&term.expr, scope, probe);
+            }
+        }
+    }
+}
+
+/// Probes a view or trigger definition for references to `table.column`.
+///
+/// Returns the written form of every matching reference (`a` or `alias.a`).
+fn probe_object(sql: &str, kind: &str, table: &str, column: &str) -> ColumnProbe {
+    let mut probe = ColumnProbe::new(table, column);
+    match kind {
+        "view" => {
+            if let Ok(view) = parser::parse_view_def(sql) {
+                probe_select(&view.select, &[], &mut probe);
+            }
+        }
+        "trigger" => {
+            if let Ok(trigger) = parser::parse_trigger_def(sql) {
+                probe.trigger_table = Some(trigger.table.clone());
+                let scope = vec![(trigger.table.clone(), Some(trigger.table.clone()))];
+                if let Some(when) = &trigger.when {
+                    probe_expr(when, &scope, &mut probe);
+                }
+                for statement in &trigger.body {
+                    probe_statement(statement, &scope, &mut probe);
+                }
+            }
+        }
+        _ => {}
+    }
+    probe
+}
+
+/// The first written reference to `table.column` in a view or trigger, if any.
+pub(super) fn object_references_column(
+    sql: &str,
+    kind: &str,
+    table: &str,
+    column: &str,
+) -> Option<String> {
+    probe_object(sql, kind, table, column)
+        .hits
+        .into_iter()
+        .next()
+}
+
+/// Aliases in a view or trigger that resolve to `table`.
+pub(super) fn aliases_for_table(sql: &str, kind: &str, table: &str) -> Vec<String> {
+    probe_object(sql, kind, table, "\u{0}").aliases
 }

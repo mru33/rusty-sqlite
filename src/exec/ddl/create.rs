@@ -2,11 +2,82 @@
 use super::*;
 use crate::sql::ast::{ColumnDef, CreateTableAs};
 
+use crate::sql::lexer::{self, Keyword, TokenKind};
+
+/// Counts `PRIMARY KEY` constraints in a stored `CREATE TABLE` statement.
+///
+/// The parsed definition merges them into one primary-key column list, so the
+/// original tokens are the only way to tell a composite key (one constraint)
+/// from two separate keys.
+fn primary_key_count(sql: &str) -> usize {
+    let Ok(tokens) = lexer::tokenize(sql) else {
+        return 0;
+    };
+    tokens
+        .windows(2)
+        .filter(|pair| {
+            matches!(pair[0].kind, TokenKind::Keyword(Keyword::Primary))
+                && matches!(pair[1].kind, TokenKind::Keyword(Keyword::Key))
+        })
+        .count()
+}
+
+/// Checks the parts of a `CREATE TABLE` definition the parser accepts but
+/// SQLite rejects: duplicate column names, unknown collations and more than
+/// one primary-key constraint.
+fn validate_create_table(create: &CreateTable) -> Result<()> {
+    let mut seen: Vec<&str> = Vec::new();
+    for (position, column) in create.def.columns.iter().enumerate() {
+        if seen
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&column.name))
+        {
+            return Err(Error::Message(format!(
+                "duplicate column name: {}",
+                column.name
+            )));
+        }
+        seen.push(&column.name);
+        resolve_collation(column.collation.as_deref())?;
+        if let Some((_, expr)) = create
+            .def
+            .defaults
+            .iter()
+            .find(|(target, _)| *target == position)
+        {
+            // A bare identifier default is SQLite's legacy shorthand for a
+            // string literal; anything else must be constant.
+            if !matches!(expr, Expr::Column { .. }) {
+                let mut references = Vec::new();
+                expr_column_refs(expr, &mut references);
+                if !references.is_empty() {
+                    return Err(Error::Message(format!(
+                        "default value of column [{}] is not constant",
+                        column.name
+                    )));
+                }
+            }
+        }
+    }
+    for column in &create.def.primary_key {
+        resolve_collation(column.collation.as_deref())?;
+    }
+    for auto in &create.def.auto_indexes {
+        for column in &auto.columns {
+            resolve_collation(column.collation.as_deref())?;
+        }
+    }
+    if primary_key_count(&create.sql) > 1 {
+        return Err(Error::Message(format!(
+            "table \"{}\" has more than one primary key",
+            create.name
+        )));
+    }
+    Ok(())
+}
+
 pub(in crate::exec) fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
     ensure_writable_schema(pager, create.schema.as_deref())?;
-    if create.def.without_rowid {
-        validate_without_rowid_primary_key(&create.name, &create.def)?;
-    }
     if create.name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err(Error::Constraint(format!(
             "object name reserved for internal use: {}",
@@ -18,7 +89,7 @@ pub(in crate::exec) fn execute_create_table(pager: &mut Pager, create: &CreateTa
         .iter()
         .find(|entry| entry.kind != "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
     {
-        if create.if_not_exists {
+        if create.if_not_exists && existing.kind != "index" {
             return Ok(());
         }
         return Err(Error::Constraint(match existing.kind.as_str() {
@@ -26,6 +97,10 @@ pub(in crate::exec) fn execute_create_table(pager: &mut Pager, create: &CreateTa
             "index" => format!("there is already an index named {}", create.name),
             _ => format!("table {} already exists", create.name),
         }));
+    }
+    validate_create_table(create)?;
+    if create.def.without_rowid {
+        validate_without_rowid_primary_key(&create.name, &create.def)?;
     }
 
     let root_kind = if create.def.without_rowid {
@@ -43,7 +118,7 @@ pub(in crate::exec) fn execute_create_table(pager: &mut Pager, create: &CreateTa
             Value::Text(create.name.clone()),
             Value::Text(create.name.clone()),
             Value::Integer(i64::from(root)),
-            Value::Text(create.sql.clone()),
+            Value::Text(crate::exec::alter::strip_if_not_exists(&create.sql)),
         ],
         pager.header().text_encoding,
     );

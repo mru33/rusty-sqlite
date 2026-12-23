@@ -7,6 +7,13 @@ pub(in crate::exec) fn execute_alter_table(
     alter_table: &AlterTable,
 ) -> Result<()> {
     ensure_writable_schema(pager, alter_table.schema.as_deref())?;
+    if alter_table.table.eq_ignore_ascii_case("sqlite_master")
+        || alter_table.table.eq_ignore_ascii_case("sqlite_schema")
+    {
+        return Err(Error::Message(
+            "table sqlite_master may not be altered".to_owned(),
+        ));
+    }
     let entries = schema::load(pager)?;
     let Some(entry) = entries
         .iter()
@@ -33,7 +40,10 @@ pub(in crate::exec) fn execute_alter_table(
                 )),
             });
         }
-        return Err(Error::TableNotFound(alter_table.table.clone()));
+        return Err(Error::TableNotFound(qualified_name(
+            alter_table.schema.as_deref(),
+            &alter_table.table,
+        )));
     };
     if entry.name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err(Error::Message(format!(
@@ -183,6 +193,20 @@ fn rename_virtual_table_name(sql: &str, old: &str, new: &str) -> Result<String> 
     let mut out = sql.to_owned();
     out.replace_range(token.start..token.end, &alter::quote_ident(new));
     Ok(out)
+/// Reparses every trigger against the current schema.
+///
+/// SQLite reparses dependent objects after a `RENAME`/`DROP COLUMN` edit and
+/// aborts with `error in <kind> <name>: ...` when one no longer resolves.
+pub(in crate::exec) fn validate_schema_objects(pager: &mut Pager) -> Result<()> {
+    let entries = schema::load(pager)?;
+    for entry in entries.iter() {
+        if entry.kind == "trigger"
+            && let Some(sql) = &entry.sql
+        {
+            alter::validate_trigger_columns(sql, &entry.name)?;
+        }
+    }
+    Ok(())
 }
 
 /// Rebuilds `sqlite_schema` after transforming its rows.
@@ -252,6 +276,10 @@ pub(in crate::exec) fn alter_rename_table(
             "there is already another table or index with this name: {new}"
         )));
     }
+    let legacy = pager.settings().legacy_alter_table;
+    if !legacy {
+        validate_schema_objects(pager)?;
+    }
     let old = entry.name.clone();
     rewrite_schema_rows(pager, |values| {
         let kind = schema_text(values, 0)?;
@@ -278,14 +306,22 @@ pub(in crate::exec) fn alter_rename_table(
                 new.clone_into(&mut new_table_name);
             }
             if let Some(sql) = &sql {
-                alter::validate_trigger_columns(sql, &name)?;
-                new_sql = Some(alter::rename_table_in_view_trigger(sql, &old, new, &name)?);
+                if !legacy {
+                    alter::validate_trigger_columns(sql, &name)?;
+                }
+                new_sql = Some(if legacy {
+                    alter::rename_table_in_trigger_on(sql, &old, new, &name)?
+                } else {
+                    alter::rename_table_in_view_trigger(sql, &old, new, &name)?
+                });
             }
         } else if kind == "view"
+            && !legacy
             && let Some(sql) = &sql
         {
             new_sql = Some(alter::rename_table_in_view_trigger(sql, &old, new, &name)?);
         } else if kind == "table"
+            && !legacy
             && let Some(sql) = &sql
         {
             new_sql = Some(alter::rename_table_references(sql, &old, new)?);
@@ -302,40 +338,17 @@ pub(in crate::exec) fn alter_rename_table(
     finish(pager)
 }
 
-/// Whether an expression is a constant SQLite can evaluate for a default.
+/// Whether an expression is a constant SQLite can evaluate for an `ADD
+/// COLUMN` default.
+///
+/// SQLite converts the default with `sqlite3ValueFromExpr`, which understands
+/// literals, signed literals, parenthesized literals and casts of literals, but
+/// not general constant expressions such as `1+2` or `abs(-3)`.
 pub(in crate::exec) fn is_constant_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::TriggerValue { .. } => true,
-        Expr::Unary { expr, .. }
-        | Expr::Parenthesized(expr)
-        | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. } => is_constant_expr(expr),
-        Expr::Binary { left, right, .. } => is_constant_expr(left) && is_constant_expr(right),
-        Expr::Between {
-            expr, low, high, ..
-        } => is_constant_expr(expr) && is_constant_expr(low) && is_constant_expr(high),
-        Expr::InList { expr, list, .. } => {
-            is_constant_expr(expr) && list.iter().all(is_constant_expr)
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-        } => {
+        Expr::Unary { expr, .. } | Expr::Parenthesized(expr) | Expr::Cast { expr, .. } => {
             is_constant_expr(expr)
-                && is_constant_expr(pattern)
-                && escape.as_deref().is_none_or(is_constant_expr)
-        }
-        Expr::Case {
-            base,
-            whens,
-            else_expr,
-        } => {
-            base.as_deref().is_none_or(is_constant_expr)
-                && whens
-                    .iter()
-                    .all(|(when, then)| is_constant_expr(when) && is_constant_expr(then))
-                && else_expr.as_deref().is_none_or(is_constant_expr)
         }
         _ => false,
     }
@@ -406,6 +419,7 @@ pub(in crate::exec) fn alter_add_column(
             new_column.name
         )));
     }
+    resolve_collation(new_column.collation.as_deref())?;
     if def.strict {
         match new_column.type_name.as_deref() {
             None => {
@@ -439,13 +453,21 @@ pub(in crate::exec) fn alter_add_column(
     {
         return Err(Error::Message("Cannot add a UNIQUE column".to_owned()));
     }
+    if !def.without_rowid && rowid_shadow_name(&new_column.name) {
+        return Err(Error::Message(format!(
+            "cannot add rowid alias: {}",
+            new_column.name
+        )));
+    }
 
-    let has_rows = if def.without_rowid {
-        !load_without_rowid_rows(pager, entry.root_page, def)?
-            .1
-            .is_empty()
+    let without_rowid_rows = if def.without_rowid {
+        Some(load_without_rowid_rows(pager, entry.root_page, def)?.1)
     } else {
-        !table::scan(pager, entry.root_page)?.is_empty()
+        None
+    };
+    let has_rows = match &without_rowid_rows {
+        Some(rows) => !rows.is_empty(),
+        None => !table::scan(pager, entry.root_page)?.is_empty(),
     };
     if has_rows
         && matches!(
@@ -463,6 +485,19 @@ pub(in crate::exec) fn alter_add_column(
         .iter()
         .find(|(column, _)| *column == index)
         .map(|(_, expr)| expr);
+    if !has_rows
+        && let Some(expr) = default_expr
+        && !matches!(expr, Expr::Column { .. })
+    {
+        let mut references = Vec::new();
+        expr_column_refs(expr, &mut references);
+        if !references.is_empty() {
+            return Err(Error::Message(format!(
+                "default value of column [{}] is not constant",
+                new_column.name
+            )));
+        }
+    }
     if has_rows
         && let Some(expr) = default_expr
         && !is_constant_expr(expr)
@@ -473,11 +508,21 @@ pub(in crate::exec) fn alter_add_column(
     }
     let default_value = default_expr.map(eval_constant).transpose()?;
     if has_rows
+        && new_column.generated.is_none()
         && added.not_null.contains(&index)
         && default_value.as_ref().is_none_or(Value::is_null)
     {
         return Err(Error::Message(
             "Cannot add a NOT NULL column with default value NULL".to_owned(),
+        ));
+    }
+    if has_rows
+        && pager.foreign_keys()
+        && !added.foreign_keys.is_empty()
+        && default_value.as_ref().is_some_and(|value| !value.is_null())
+    {
+        return Err(Error::Message(
+            "Cannot add a REFERENCES column with non-NULL default value".to_owned(),
         ));
     }
 
@@ -491,26 +536,91 @@ pub(in crate::exec) fn alter_add_column(
             combined.not_null.push(*column);
         }
         combined.checks.extend(added.checks.iter().cloned());
+        for check in &added.checks {
+            let mut references = Vec::new();
+            expr_column_refs(check, &mut references);
+            for (qualifier, name) in references {
+                if let Some(qualifier) = &qualifier
+                    && !qualifier.eq_ignore_ascii_case(&entry.name)
+                {
+                    return Err(Error::Message(format!(
+                        "error in table {} after add column: no such column: {qualifier}.{name}",
+                        entry.name
+                    )));
+                }
+                if !combined
+                    .columns
+                    .iter()
+                    .any(|column| column.name.eq_ignore_ascii_case(&name))
+                    && (def.without_rowid || !rowid_shadow_name(&name))
+                {
+                    let shown = qualifier
+                        .map_or_else(|| name.clone(), |qualifier| format!("{qualifier}.{name}"));
+                    return Err(Error::Message(format!(
+                        "error in table {} after add column: no such column: {shown}",
+                        entry.name
+                    )));
+                }
+            }
+        }
         let combined_affinities = column_affinities(&combined);
         let new_value = default_value
             .clone()
             .unwrap_or(Value::Null)
             .apply_affinity(combined_affinities[index]);
-        if def.without_rowid {
-            for mut values in load_without_rowid_rows(pager, entry.root_page, def)?.1 {
+        if let Some(rows) = &without_rowid_rows {
+            for values in rows {
+                let mut values = values.clone();
                 values.push(new_value.clone());
+                compute_generated(&combined, &mut values, None, false)?;
                 check_constraints(&entry.name, &combined, &values, None)?;
             }
         } else {
             for (rowid, fields) in table::scan(pager, entry.root_page)? {
                 let mut values = decode_row(def, &fields, Some(rowid))?;
                 values.push(new_value.clone());
+                compute_generated(&combined, &mut values, Some(rowid), false)?;
                 check_constraints(&entry.name, &combined, &values, Some(rowid))?;
             }
         }
     }
 
     let new_sql = alter::add_column(sql, definition)?;
+    if let Some(rows) = &without_rowid_rows
+        && !rows.is_empty()
+        && !matches!(
+            new_column.generated,
+            Some(GeneratedColumn {
+                kind: GeneratedKind::Virtual,
+                ..
+            })
+        )
+    {
+        // WITHOUT ROWID rows live in an index b-tree: a new stored column
+        // changes the record, so every row is rewritten in primary-key order.
+        let after = parser::parse_table_def(&new_sql)?;
+        let affinity = column_affinities(&after)[index];
+        let new_value = default_value
+            .clone()
+            .unwrap_or(Value::Null)
+            .apply_affinity(affinity);
+        let encoding = pager.header().text_encoding;
+        let payloads: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|values| {
+                let mut values = values.clone();
+                values.push(new_value.clone());
+                encode_stored(&after, &values, encoding)
+            })
+            .collect();
+        free::free_children(pager, entry.root_page)?;
+        let key_info = without_rowid_key_info(&after, encoding)?;
+        let mut writer = BtreeWriter::index_with_key_info(pager, entry.root_page, key_info);
+        writer.reset()?;
+        for payload in payloads {
+            writer.append_entry(&payload)?;
+        }
+    }
     rewrite_schema_rows(pager, |values| {
         if schema_text(values, 0)? == "table"
             && schema_text(values, 1)?.eq_ignore_ascii_case(&entry.name)
@@ -544,23 +654,22 @@ pub(in crate::exec) fn alter_rename_column(
     else {
         return Err(Error::Message(format!("no such column: \"{old}\"")));
     };
-    if def.columns[index].rowid_alias {
-        return Err(Error::Message(format!(
-            "cannot rename from rowid alias: {old}"
-        )));
-    }
     if rowid_shadow_name(new) {
         return Err(Error::Message(format!(
             "cannot rename to rowid alias: {new}"
         )));
     }
+    validate_schema_objects(pager)?;
     if def
         .columns
         .iter()
         .enumerate()
         .any(|(other, column)| other != index && column.name.eq_ignore_ascii_case(new))
     {
-        return Err(Error::Message(format!("duplicate column name: {new}")));
+        return Err(Error::Message(format!(
+            "error in table {} after rename: duplicate column name: {new}",
+            entry.name
+        )));
     }
     let sql = entry
         .sql
@@ -592,6 +701,7 @@ pub(in crate::exec) fn alter_rename_column(
             if kind == "trigger" {
                 alter::validate_trigger_columns(&sql, &name)?;
             }
+            let table_aliases = alter::aliases_for_table(&sql, &kind, &entry.name);
             set_schema_text(
                 values,
                 4,
@@ -603,6 +713,7 @@ pub(in crate::exec) fn alter_rename_column(
                     new,
                     new_quoted,
                     &name,
+                    &table_aliases,
                 )?,
             );
         } else if kind == "table"
@@ -672,6 +783,94 @@ pub(in crate::exec) fn expr_mentions_column(expr: &Expr, name: &str) -> bool {
     }
 }
 
+/// Collects the column references written in an expression.
+pub(in crate::exec) fn expr_column_refs(expr: &Expr, out: &mut Vec<(Option<String>, String)>) {
+    match expr {
+        Expr::Column { table, name } => out.push((table.clone(), name.clone())),
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => expr_column_refs(expr, out),
+        Expr::Binary { left, right, .. } => {
+            expr_column_refs(left, out);
+            expr_column_refs(right, out);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_column_refs(expr, out);
+            expr_column_refs(low, out);
+            expr_column_refs(high, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_column_refs(expr, out);
+            for item in list {
+                expr_column_refs(item, out);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                expr_column_refs(arg, out);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            expr_column_refs(expr, out);
+            expr_column_refs(pattern, out);
+            if let Some(escape) = escape {
+                expr_column_refs(escape, out);
+            }
+        }
+        Expr::Row(items) => {
+            for item in items {
+                expr_column_refs(item, out);
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                expr_column_refs(base, out);
+            }
+            for (when, then) in whens {
+                expr_column_refs(when, out);
+                expr_column_refs(then, out);
+            }
+            if let Some(else_expr) = else_expr {
+                expr_column_refs(else_expr, out);
+            }
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            expr_column_refs(function, out);
+            if let Some(filter) = filter {
+                expr_column_refs(filter, out);
+            }
+            for expr in &window.partition_by {
+                expr_column_refs(expr, out);
+            }
+            for term in &window.order_by {
+                expr_column_refs(&term.expr, out);
+            }
+        }
+        Expr::Literal(_)
+        | Expr::Parameter(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Raise { .. } => {}
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn alter_drop_column(
     pager: &mut Pager,
@@ -713,12 +912,29 @@ pub(in crate::exec) fn alter_drop_column(
             "cannot drop UNIQUE column: \"{column}\""
         )));
     }
+    validate_schema_objects(pager)?;
     let new_sql = alter::drop_column(sql, column)?;
 
     match parser::parse_table_def(&new_sql) {
         Err(Error::NoSuchColumn(missing)) => {
+            if def
+                .foreign_keys
+                .iter()
+                .any(|fk| fk.columns.contains(&index))
+            {
+                return Err(Error::Message(format!(
+                    "error in table {} after drop column: unknown column \"{missing}\" in foreign key definition",
+                    entry.name
+                )));
+            }
             return Err(Error::Message(format!(
                 "error in table {} after drop column: no such column: {missing}",
+                entry.name
+            )));
+        }
+        Err(Error::Message(message)) => {
+            return Err(Error::Message(format!(
+                "error in table {} after drop column: {message}",
                 entry.name
             )));
         }
@@ -762,10 +978,11 @@ pub(in crate::exec) fn alter_drop_column(
     for existing in entries.iter() {
         if matches!(existing.kind.as_str(), "view" | "trigger")
             && let Some(object_sql) = &existing.sql
-            && alter::references_identifier(object_sql, column, &existing.name)
+            && let Some(reference) =
+                alter::object_references_column(object_sql, &existing.kind, &entry.name, column)
         {
             return Err(Error::Message(format!(
-                "error in {} {} after drop column: no such column: {column}",
+                "error in {} {} after drop column: no such column: {reference}",
                 existing.kind, existing.name
             )));
         }
@@ -774,24 +991,26 @@ pub(in crate::exec) fn alter_drop_column(
     let rewritten_def = parser::parse_table_def(&new_sql).ok();
     let encoding = pager.header().text_encoding;
     if def.without_rowid {
-        let mut rewritten_rows = Vec::new();
-        for mut values in load_without_rowid_rows(pager, entry.root_page, def)?.1 {
-            if index < values.len() {
-                values.remove(index);
-            }
-            rewritten_rows.push(values);
-        }
+        let Some(new_def) = rewritten_def else {
+            return Err(Error::InvalidDatabase("table definition no longer parses"));
+        };
+        let rows = load_without_rowid_rows(pager, entry.root_page, def)?.1;
+        let payloads: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|values| {
+                let mut values = values.clone();
+                if index < values.len() {
+                    values.remove(index);
+                }
+                encode_stored(&new_def, &values, encoding)
+            })
+            .collect();
         free::free_children(pager, entry.root_page)?;
-        let key_def = rewritten_def.as_ref().unwrap_or(def);
-        let key_info = without_rowid_key_info(key_def, encoding)?;
+        let key_info = without_rowid_key_info(&new_def, encoding)?;
         let mut writer = BtreeWriter::index_with_key_info(pager, entry.root_page, key_info);
         writer.reset()?;
-        for values in rewritten_rows {
-            let payload = match &rewritten_def {
-                Some(new_def) => encode_stored(new_def, &values, encoding),
-                None => record::encode_with(&values, encoding),
-            };
-            writer.insert_entry(&payload)?;
+        for payload in payloads {
+            writer.append_entry(&payload)?;
         }
     } else {
         let mut rows = table::scan(pager, entry.root_page)?;
@@ -804,14 +1023,16 @@ pub(in crate::exec) fn alter_drop_column(
             rewritten_rows.push((rowid, values));
         }
         free::free_children(pager, entry.root_page)?;
-        let mut writer = BtreeWriter::table(pager, entry.root_page);
-        writer.reset()?;
-        for (rowid, values) in rewritten_rows {
-            let payload = match &rewritten_def {
-                Some(new_def) => encode_stored(new_def, &values, encoding),
-                None => record::encode_with(&values, encoding),
-            };
-            writer.insert_row(rowid, &payload)?;
+        {
+            let mut writer = BtreeWriter::table(pager, entry.root_page);
+            writer.reset()?;
+            for (rowid, values) in rewritten_rows {
+                let payload = match &rewritten_def {
+                    Some(new_def) => encode_stored(new_def, &values, encoding),
+                    None => record::encode_with(&values, encoding),
+                };
+                writer.insert_row(rowid, &payload)?;
+            }
         }
     }
 

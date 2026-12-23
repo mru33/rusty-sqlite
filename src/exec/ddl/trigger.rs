@@ -7,13 +7,33 @@ pub(in crate::exec) fn execute_create_trigger(
 ) -> Result<()> {
     ensure_writable_schema(pager, create.schema.as_deref())?;
     ensure_writable_schema(pager, create.table_schema.as_deref())?;
-    if create.name.to_ascii_lowercase().starts_with("sqlite_") {
-        return Err(Error::Constraint(format!(
+    let reserved = create.name.to_ascii_lowercase().starts_with("sqlite_");
+    let reserved_error = || {
+        Error::Constraint(format!(
             "object name reserved for internal use: {}",
             create.name
-        )));
+        ))
+    };
+    if create.table.eq_ignore_ascii_case("sqlite_master")
+        || create.table.eq_ignore_ascii_case("sqlite_schema")
+    {
+        if reserved {
+            return Err(reserved_error());
+        }
+        return Err(Error::Message(
+            "cannot create trigger on system table".to_owned(),
+        ));
     }
     let entries = schema::load(pager)?;
+    let Some(target) = entries.iter().find(|entry| {
+        matches!(entry.kind.as_str(), "table" | "view")
+            && entry.name.eq_ignore_ascii_case(&create.table)
+    }) else {
+        return Err(Error::TableNotFound(format!("main.{}", create.table)));
+    };
+    if reserved {
+        return Err(reserved_error());
+    }
     if entries
         .iter()
         .any(|entry| entry.kind == "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
@@ -26,12 +46,6 @@ pub(in crate::exec) fn execute_create_trigger(
             create.name
         )));
     }
-    let Some(target) = entries.iter().find(|entry| {
-        matches!(entry.kind.as_str(), "table" | "view")
-            && entry.name.eq_ignore_ascii_case(&create.table)
-    }) else {
-        return Err(Error::TableNotFound(create.table.clone()));
-    };
     if target.name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err(Error::Message(
             "cannot create trigger on system table".to_owned(),
@@ -69,7 +83,7 @@ pub(in crate::exec) fn execute_create_trigger(
             Value::Text(create.name.clone()),
             Value::Text(create.table.clone()),
             Value::Integer(0),
-            Value::Text(create.sql.clone()),
+            Value::Text(crate::exec::alter::strip_if_not_exists(&create.sql)),
         ],
         pager.header().text_encoding,
     );
@@ -170,7 +184,7 @@ pub(in crate::exec) fn execute_drop_trigger(
         } else {
             Err(Error::Message(format!(
                 "no such trigger: {}",
-                drop_trigger.name
+                qualified_name(drop_trigger.schema.as_deref(), &drop_trigger.name)
             )))
         };
     }

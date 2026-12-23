@@ -200,32 +200,53 @@ pub(in crate::exec) fn index_key_exists(
 
 pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
     ensure_writable_schema(pager, create.schema.as_deref())?;
+    if create.unique {
+        return Err(Error::Unsupported("UNIQUE indexes"));
+    }
+    if create.table.eq_ignore_ascii_case("sqlite_master")
+        || create.table.eq_ignore_ascii_case("sqlite_schema")
+    {
+        return Err(Error::Message(
+            "table sqlite_master may not be indexed".to_owned(),
+        ));
+    }
+    if is_view(pager, &create.table)? {
+        return Err(Error::Message("views may not be indexed".to_owned()));
+    }
     let (table_root, def, _) =
         load_table_for_write(pager, &create.table).map_err(|err| match err {
             Error::TableNotFound(name) => Error::TableNotFound(format!("main.{name}")),
             other => other,
         })?;
-    if create.table.eq_ignore_ascii_case(sequence::TABLE) {
+    let entries = schema::load(pager)?;
+    if let Some(internal) = entries.iter().find(|entry| {
+        entry.kind == "table"
+            && entry.name.eq_ignore_ascii_case(&create.table)
+            && entry.name.to_ascii_lowercase().starts_with("sqlite_")
+    }) {
         return Err(Error::Message(format!(
             "table {} may not be indexed",
-            sequence::TABLE
+            internal.name
         )));
-    }
-    if create.unique {
-        return Err(Error::Unsupported("UNIQUE indexes"));
     }
     let entries = schema::load(pager)?;
-    if entries
-        .iter()
-        .any(|entry| entry.kind != "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
-    {
-        if create.if_not_exists {
-            return Ok(());
-        }
+    if create.name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err(Error::Constraint(format!(
-            "index {} already exists",
+            "object name reserved for internal use: {}",
             create.name
         )));
+    }
+    if let Some(existing) = entries
+        .iter()
+        .find(|entry| entry.kind != "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
+    {
+        if create.if_not_exists && existing.kind == "index" {
+            return Ok(());
+        }
+        return Err(Error::Constraint(match existing.kind.as_str() {
+            "index" => format!("index {} already exists", create.name),
+            _ => format!("there is already a table named {}", create.name),
+        }));
     }
     let mut column_indices = Vec::with_capacity(create.columns.len());
     let mut terms = Vec::with_capacity(create.columns.len());
@@ -270,7 +291,7 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
             Value::Text(create.name.clone()),
             Value::Text(create.table.clone()),
             Value::Integer(i64::from(index_root)),
-            Value::Text(create.sql.clone()),
+            Value::Text(crate::exec::alter::strip_if_not_exists(&create.sql)),
         ],
         encoding,
     );
@@ -291,7 +312,7 @@ pub(in crate::exec) fn execute_drop_index(pager: &mut Pager, drop_index: &DropIn
         } else {
             Err(Error::Constraint(format!(
                 "no such index: {}",
-                drop_index.name
+                qualified_name(drop_index.schema.as_deref(), &drop_index.name)
             )))
         };
     };

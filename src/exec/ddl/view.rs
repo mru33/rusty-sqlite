@@ -3,6 +3,13 @@ use super::*;
 
 pub(in crate::exec) fn execute_drop_view(pager: &mut Pager, drop_view: &DropView) -> Result<()> {
     ensure_writable_schema(pager, drop_view.schema.as_deref())?;
+    if drop_view.name.eq_ignore_ascii_case("sqlite_master")
+        || drop_view.name.eq_ignore_ascii_case("sqlite_schema")
+    {
+        return Err(Error::Constraint(
+            "table sqlite_master may not be dropped".to_owned(),
+        ));
+    }
     let entries = schema::load(pager)?;
     let Some(target) = entries
         .iter()
@@ -12,6 +19,11 @@ pub(in crate::exec) fn execute_drop_view(pager: &mut Pager, drop_view: &DropView
             .iter()
             .any(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&drop_view.name))
         {
+            if drop_view.name.eq_ignore_ascii_case(sequence::TABLE) {
+                return Err(Error::Constraint(
+                    "table sqlite_sequence may not be dropped".to_owned(),
+                ));
+            }
             return Err(Error::Message(format!(
                 "use DROP TABLE to delete table {}",
                 drop_view.name
@@ -20,7 +32,10 @@ pub(in crate::exec) fn execute_drop_view(pager: &mut Pager, drop_view: &DropView
         return if drop_view.if_exists {
             Ok(())
         } else {
-            Err(Error::Message(format!("no such view: {}", drop_view.name)))
+            Err(Error::Message(format!(
+                "no such view: {}",
+                qualified_name(drop_view.schema.as_deref(), &drop_view.name)
+            )))
         };
     };
     let target_name = target.name.clone();
@@ -51,6 +66,14 @@ pub(in crate::exec) fn execute_drop_view(pager: &mut Pager, drop_view: &DropView
 
 pub(in crate::exec) fn execute_create_view(pager: &mut Pager, create: &CreateView) -> Result<()> {
     ensure_writable_schema(pager, create.schema.as_deref())?;
+    if crate::sql::lexer::tokenize(&create.sql)?
+        .iter()
+        .any(|token| matches!(token.kind, crate::sql::lexer::TokenKind::Parameter(_)))
+    {
+        return Err(Error::Message(
+            "parameters are not allowed in views".to_owned(),
+        ));
+    }
     if create.name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err(Error::Constraint(format!(
             "object name reserved for internal use: {}",
@@ -62,7 +85,7 @@ pub(in crate::exec) fn execute_create_view(pager: &mut Pager, create: &CreateVie
         .iter()
         .find(|entry| entry.kind != "trigger" && entry.name.eq_ignore_ascii_case(&create.name))
     {
-        if create.if_not_exists {
+        if create.if_not_exists && existing.kind != "index" {
             return Ok(());
         }
         return Err(Error::Constraint(match existing.kind.as_str() {
@@ -81,7 +104,7 @@ pub(in crate::exec) fn execute_create_view(pager: &mut Pager, create: &CreateVie
             Value::Text(create.name.clone()),
             Value::Text(create.name.clone()),
             Value::Integer(0),
-            Value::Text(create.sql.clone()),
+            Value::Text(crate::exec::alter::strip_if_not_exists(&create.sql)),
         ],
         pager.header().text_encoding,
     );
