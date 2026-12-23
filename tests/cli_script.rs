@@ -369,3 +369,210 @@ fn exit_codes_reflect_errors() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Whether the pinned reference shell is available in this checkout.
+fn reference_available() -> bool {
+    Path::new(REFERENCE_SHELL).exists()
+}
+
+/// Replaces the per-run directory (and timing numbers) so two shells' output
+/// can be compared.
+fn normalize(output: &str, dir: &Path) -> String {
+    let prefix = dir.display().to_string();
+    let replaced = output.replace(&prefix, "<DIR>");
+    let mut out = String::new();
+    for line in replaced.split_inclusive('\n') {
+        if line.starts_with("Run Time: real ") {
+            out.push_str("Run Time: <timer>\n");
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Runs `setup` then `script` with `program`, returning success, normalized
+/// stdout, stderr and the normalized contents of the `{OUT}` file if any.
+fn run_script(
+    program: &str,
+    dir: &Path,
+    setup: &str,
+    script: &str,
+) -> (bool, String, String, Option<String>) {
+    std::fs::create_dir_all(dir).unwrap();
+    let db = dir.join("s.db");
+    let out_file = dir.join("out.txt");
+    let _ = std::fs::remove_file(&db);
+    let _ = std::fs::remove_file(&out_file);
+    let (ok, _, err) = run_bytes(program, &db, setup);
+    assert!(ok, "setup failed for {program}: {err}");
+    let script = script
+        .replace("{OUT}", &out_file.display().to_string())
+        .replace("{DB2}", &dir.join("second.db").display().to_string())
+        .replace("{DB}", &db.display().to_string());
+    let (ok, stdout, stderr) = run_bytes(program, &db, &script);
+    let out = std::fs::read_to_string(&out_file)
+        .ok()
+        .map(|text| normalize(&text, dir));
+    (
+        ok,
+        normalize(&String::from_utf8_lossy(&stdout), dir),
+        stderr,
+        out,
+    )
+}
+
+/// Runs the same script with both shells and asserts their stdout (and the
+/// `{OUT}` file) match.
+fn assert_script_matches_reference(name: &str, setup: &str, script: &str) {
+    compare_script(name, setup, script, true);
+}
+
+/// Like [`assert_script_matches_reference`], for scripts that deliberately
+/// contain errors and so may exit non-zero.
+fn assert_script_matches_reference_any_status(name: &str, setup: &str, script: &str) {
+    compare_script(name, setup, script, false);
+}
+
+fn compare_script(name: &str, setup: &str, script: &str, expect_ok: bool) {
+    if !reference_available() {
+        eprintln!("skipping {name}: reference sqlite3 not found");
+        return;
+    }
+    let root = temp_dir(name);
+    let ours_dir = root.join("ours");
+    let ref_dir = root.join("ref");
+    let (ours_ok, ours, ours_err, ours_out) =
+        run_script(env!("CARGO_BIN_EXE_rusty-sqlite"), &ours_dir, setup, script);
+    let (ref_ok, reference, ref_err, ref_out) =
+        run_script(REFERENCE_SHELL, &ref_dir, setup, script);
+    if expect_ok {
+        assert!(ours_ok, "{name}: our shell failed: {ours_err}");
+        assert!(ref_ok, "{name}: reference shell failed: {ref_err}");
+    }
+    assert_eq!(
+        ours, reference,
+        "{name}: stdout differs (ours ok={ours_ok}, stderr={ours_err})\nscript:\n{script}"
+    );
+    assert_eq!(ours_out, ref_out, "{name}: output file differs");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+const SCRIPT_SETUP: &str = "CREATE TABLE t(a,b);\n\
+     INSERT INTO t VALUES('x','y'),('p','q'),(NULL,'a longer value'),(1,2);\n";
+
+#[test]
+fn dot_separator_nullvalue_and_width_match_reference() {
+    let script = ".nullvalue NULL\n\
+         SELECT a,b FROM t;\n\
+         .mode line\n\
+         SELECT a,b FROM t;\n\
+         .mode quote\n\
+         .nullvalue Q\n\
+         SELECT a,b FROM t;\n\
+         .mode csv\n\
+         .separator ; :\n\
+         SELECT a,b FROM t;\n\
+         .mode list\n\
+         .separator \"\\t\" \"\\n\"\n\
+         SELECT a,b FROM t;\n\
+         .width 3 6\n\
+         .mode column\n\
+         SELECT a,b FROM t;\n\
+         .width -4 0\n\
+         .mode box\n\
+         SELECT a,b FROM t;\n\
+         .width\n\
+         .mode table\n\
+         SELECT a,b FROM t;\n";
+    assert_script_matches_reference("dot-batch1-sep", SCRIPT_SETUP, script);
+}
+
+#[test]
+fn dot_show_matches_reference() {
+    let script = ".show\n\
+         .headers on\n\
+         .nullvalue NULL\n\
+         .separator , ;\n\
+         .width 4 8\n\
+         .mode box\n\
+         .show\n\
+         .mode csv\n\
+         .show\n\
+         .bail on\n\
+         .echo on\n\
+         .echo off\n\
+         .bail off\n\
+         .explain on\n\
+         .show\n\
+         .explain off\n\
+         .show\n";
+    assert_script_matches_reference("dot-batch1-show", SCRIPT_SETUP, script);
+}
+
+#[test]
+fn dot_once_and_output_match_reference() {
+    // `.once` redirects only the next statement, then returns to stdout.
+    let once = ".once {OUT}\nSELECT 1;\nSELECT 2;\n";
+    assert_script_matches_reference("dot-batch1-once", "", once);
+
+    // `.output` persists until cancelled.
+    let output = ".output {OUT}\nSELECT 1;\n.output\nSELECT 2;\n";
+    assert_script_matches_reference("dot-batch1-output", "", output);
+
+    // `.show` goes to the redirect target too.
+    let show = ".output {OUT}\n.show\nSELECT 3;\n";
+    assert_script_matches_reference("dot-batch1-output-show", "", show);
+
+    // `.once` after `.output` overrides it for one statement.
+    let nested = ".output {OUT}\n.once stdout\nSELECT 1;\nSELECT 2;\n";
+    assert_script_matches_reference("dot-batch1-once-over", "", nested);
+
+    // A dot-command between `.once` and the statement does not consume it.
+    let once_show = ".once {OUT}\n.show\nSELECT 1;\nSELECT 2;\n";
+    assert_script_matches_reference("dot-batch1-once-show", "", once_show);
+}
+
+#[test]
+fn dot_echo_and_bail_match_reference() {
+    let echo =
+        ".echo on\nSELECT 1;\nCREATE TABLE e(x);\nINSERT INTO e VALUES(2);\n.echo off\nSELECT 3;\n";
+    assert_script_matches_reference("dot-batch1-echo", "", echo);
+
+    // With bail on, the second statement never runs; without it, it does.
+    let bail = ".bail on\nSELECT * FROM missing;\nSELECT 'after-bail';\n";
+    assert_script_matches_reference_any_status("dot-batch1-bail", "", bail);
+    let no_bail = ".bail off\nSELECT * FROM missing;\nSELECT 'after-error';\n";
+    assert_script_matches_reference_any_status("dot-batch1-nobail", "", no_bail);
+}
+
+#[test]
+fn dot_timer_matches_reference() {
+    let script = ".timer on\nSELECT 1;\n.timer once\nSELECT 2;\nSELECT 3;\n.timer off\nSELECT 4;\n";
+    assert_script_matches_reference("dot-batch1-timer", "", script);
+}
+
+#[test]
+fn dot_open_matches_reference() {
+    let script = ".open {DB2}\n\
+         CREATE TABLE second(y);\n\
+         INSERT INTO second VALUES(2);\n\
+         .tables\n\
+         SELECT * FROM second;\n\
+         .show\n";
+    assert_script_matches_reference("dot-batch1-open", SCRIPT_SETUP, script);
+
+    // No filename opens a temporary database; `--new` recreates a file.
+    let temp_open = ".open\n.tables\nCREATE TABLE tmp(x);\n.tables\n";
+    assert_script_matches_reference("dot-batch1-open-temp", SCRIPT_SETUP, temp_open);
+    let new_open = ".open --new {DB2}\nCREATE TABLE fresh(z);\n.tables\n";
+    assert_script_matches_reference("dot-batch1-open-new", SCRIPT_SETUP, new_open);
+
+    // Reopening the same database read-only still reads it.
+    let readonly = ".open --readonly {DB}\nSELECT count(*) FROM t;\n.show\n";
+    assert_script_matches_reference("dot-batch1-open-readonly", SCRIPT_SETUP, readonly);
+
+    // A missing file with --ifexists falls back to a temporary database.
+    let ifexists = ".open --ifexists {DB2}\n.tables\n";
+    assert_script_matches_reference("dot-batch1-open-ifexists", SCRIPT_SETUP, ifexists);
+}

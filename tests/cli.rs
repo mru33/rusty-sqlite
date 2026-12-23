@@ -852,3 +852,79 @@ fn cli_unknown_dot_command_fails_non_interactively() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Whether the pinned reference shell is available in this checkout.
+fn reference_available() -> bool {
+    Path::new("no rust/sqlite3").exists()
+}
+
+#[test]
+fn cli_output_modes_match_reference() {
+    if !reference_available() {
+        eprintln!("skipping: reference sqlite3 not found");
+        return;
+    }
+    let dir = temp_dir("modes-ref");
+    let db = dir.join("modes.db");
+    let _ = std::fs::remove_file(&db);
+
+    let setup = "CREATE TABLE t(a,b,c);\n\
+                 INSERT INTO t VALUES (1,'x',NULL);\n\
+                 INSERT INTO t VALUES (22,'it''s',x'00ff41');\n\
+                 INSERT INTO t VALUES (333,'line1\nline2',2.5);\n\
+                 INSERT INTO t VALUES (0,'',0.0);\n";
+    let (success, _, stderr) = run_cli(&db, setup);
+    assert!(success, "stderr: {stderr}");
+
+    let modes = [
+        "ascii", "box", "html", "insert", "json", "line", "markdown", "table", "tcl", "column",
+        "list", "quote", "tabs", "csv",
+    ];
+    for mode in modes {
+        for headers in ["on", "off"] {
+            let input = format!(".headers {headers}\n.mode {mode}\nSELECT a,b,c FROM t;\n");
+            let (ours_ok, ours, ours_err) = run_cli_bytes(&db, &input);
+            let (ref_ok, reference, ref_err) = run_ref_bytes(&db, &input);
+            assert!(ours_ok, "{mode}/{headers} stderr: {ours_err}");
+            assert!(ref_ok, "{mode}/{headers} reference stderr: {ref_err}");
+            assert_eq!(ours, reference, "mode {mode}, headers {headers}");
+        }
+    }
+
+    // Modes whose default header setting keeps the title even for an empty
+    // result.
+    for mode in ["box", "table", "markdown", "column", "html"] {
+        let input = format!(".mode {mode}\nSELECT a,b FROM t WHERE 0;\n");
+        let (ours_ok, ours, ours_err) = run_cli_bytes(&db, &input);
+        let (ref_ok, reference, ref_err) = run_ref_bytes(&db, &input);
+        assert!(ours_ok, "{mode} empty stderr: {ours_err}");
+        assert!(ref_ok, "{mode} empty reference stderr: {ref_err}");
+        assert_eq!(ours, reference, "mode {mode}, empty result");
+    }
+
+    // `.mode insert TABLE` chooses the destination table name.
+    let input = ".headers on\n.mode insert people\nSELECT a,b FROM t;\n";
+    let (ours_ok, ours, ours_err) = run_cli_bytes(&db, input);
+    let (ref_ok, reference, ref_err) = run_ref_bytes(&db, input);
+    assert!(ours_ok, "insert table stderr: {ours_err}");
+    assert!(ref_ok, "insert table reference stderr: {ref_err}");
+    assert_eq!(ours, reference, "insert with a table name");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_explain_setting_is_accepted() {
+    let dir = temp_dir("explain");
+    let db = dir.join("explain.db");
+    let _ = std::fs::remove_file(&db);
+
+    let (success, stdout, stderr) = run_cli(
+        &db,
+        ".explain on\n.explain off\n.explain auto\nSELECT 1 AS one;\n",
+    );
+    assert!(success, "stderr: {stderr}");
+    assert_eq!(stdout, "1\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
