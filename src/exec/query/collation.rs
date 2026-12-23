@@ -12,11 +12,70 @@ pub(in crate::exec) fn affinity_name(affinity: Affinity) -> &'static str {
 }
 
 pub(in crate::exec) fn collation_name(collation: Collation) -> &'static str {
-    match collation {
-        Collation::Binary => "BINARY",
-        Collation::NoCase => "NOCASE",
-        Collation::RTrim => "RTRIM",
+    collation.name()
+}
+
+/// Compares two value rows field by field, using each column's collation.
+pub(in crate::exec) fn compare_values_with(
+    left: &[Value],
+    right: &[Value],
+    collations: &[Collation],
+) -> Ordering {
+    left.iter()
+        .zip(right)
+        .enumerate()
+        .find_map(|(index, (left, right))| {
+            let collation = collations.get(index).copied().unwrap_or_default();
+            let ordering = left.sort_cmp_with(right, collation);
+            (ordering != Ordering::Equal).then_some(ordering)
+        })
+        .unwrap_or_else(|| left.len().cmp(&right.len()))
+}
+
+/// Whether two rows are equal, using each column's collation.
+pub(in crate::exec) fn values_equal_with(
+    left: &[Value],
+    right: &[Value],
+    collations: &[Collation],
+) -> bool {
+    left.len() == right.len() && compare_values_with(left, right, collations) == Ordering::Equal
+}
+
+/// Hashes a grouping key so that values equal under `collations` collide.
+///
+/// Every text under a non-BINARY collation shares one bucket: the exact
+/// comparison then decides, which is correct for any collation.
+pub(in crate::exec) fn hash_values_with(values: &[Value], collations: &[Collation]) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (index, value) in values.iter().enumerate() {
+        let collation = collations.get(index).copied().unwrap_or_default();
+        match value {
+            // Equal texts may differ byte-wise under any non-BINARY rule.
+            Value::Text(_) if collation != Collation::Binary => 3u8.hash(&mut hasher),
+            Value::Null => 0u8.hash(&mut hasher),
+            Value::Integer(integer) => {
+                1u8.hash(&mut hasher);
+                (*integer as f64).to_bits().hash(&mut hasher);
+            }
+            Value::Real(real) if real.is_nan() => 0u8.hash(&mut hasher),
+            Value::Real(real) => {
+                1u8.hash(&mut hasher);
+                let real = if *real == 0.0 { 0.0 } else { *real };
+                real.to_bits().hash(&mut hasher);
+            }
+            Value::Text(text) => {
+                3u8.hash(&mut hasher);
+                text.hash(&mut hasher);
+            }
+            Value::Blob(blob) => {
+                4u8.hash(&mut hasher);
+                blob.hash(&mut hasher);
+            }
+        }
     }
+    hasher.finish()
 }
 
 /// Maps each record field of a WITHOUT ROWID table to its declared column.

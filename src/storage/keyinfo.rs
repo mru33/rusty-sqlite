@@ -319,6 +319,53 @@ mod tests {
     }
 
     #[test]
+    fn decimal_orders_text_as_numbers() {
+        let cmp =
+            |left: &str, right: &str| Collation::Decimal.compare(left.as_bytes(), right.as_bytes());
+        assert_eq!(cmp("10", "9"), Ordering::Greater);
+        assert_eq!(cmp("1.5", "1.10"), Ordering::Greater);
+        assert_eq!(cmp("0010", "10"), Ordering::Equal);
+        assert_eq!(cmp("+10", "10"), Ordering::Equal);
+        assert_eq!(cmp(" 10", "10"), Ordering::Equal);
+        assert_eq!(cmp("1e2", "100"), Ordering::Equal);
+        assert_eq!(cmp("1.5e1", "15"), Ordering::Equal);
+        // Negatives compare by magnitude, reversed.
+        assert_eq!(cmp("-3", "-5"), Ordering::Greater);
+        assert_eq!(cmp("-5", "-3"), Ordering::Less);
+        assert_eq!(cmp("-3", "0"), Ordering::Less);
+        assert_eq!(cmp("-3", "-3.0"), Ordering::Equal);
+        // Non-numeric text parses as zero.
+        assert_eq!(cmp("abc", ""), Ordering::Equal);
+        assert_eq!(cmp("abc", "0.0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn uint_compares_embedded_integers_numerically() {
+        let cmp =
+            |left: &str, right: &str| Collation::Uint.compare(left.as_bytes(), right.as_bytes());
+        assert_eq!(cmp("x00123y", "x123y"), Ordering::Equal);
+        assert_eq!(cmp("x9y", "x10y"), Ordering::Less);
+        assert_eq!(cmp("x10y", "x9y"), Ordering::Greater);
+        assert_eq!(cmp("a", "b"), Ordering::Less);
+        assert_eq!(cmp("a", "A"), Ordering::Greater);
+        // Signs and decimal points are ordinary characters.
+        assert_eq!(cmp("-123", "123"), Ordering::Less);
+        assert_eq!(cmp("12.5", "12.10"), Ordering::Less);
+        // Leading zeros do not change magnitude.
+        assert_eq!(cmp("a0b", "a00b"), Ordering::Equal);
+        assert_eq!(cmp("999", "1000"), Ordering::Less);
+    }
+
+    #[test]
+    fn collation_names_round_trip() {
+        for collation in super::super::record::BUILTIN_COLLATIONS {
+            assert_eq!(Collation::from_name(collation.name()), Some(collation));
+        }
+        assert_eq!(Collation::from_name("decimal"), Some(Collation::Decimal));
+        assert_eq!(Collation::from_name("UiNt"), Some(Collation::Uint));
+    }
+
+    #[test]
     fn descending_reverses_only_its_own_field() {
         let key = KeyInfo::new(vec![
             KeyField::new(Collation::Binary, false),

@@ -34,7 +34,22 @@ pub enum Collation {
     NoCase,
     /// Like BINARY but ignoring trailing spaces.
     RTrim,
+    /// Numeric comparison of decimal text (SQLite's `decimal` collation).
+    Decimal,
+    /// BINARY, except embedded digit runs compare as unsigned integers
+    /// (SQLite's `uint` collation).
+    Uint,
 }
+
+/// The built-in collations in the order SQLite registers them, which is the
+/// order `PRAGMA collation_list` reports.
+pub const BUILTIN_COLLATIONS: [Collation; 5] = [
+    Collation::Decimal,
+    Collation::Binary,
+    Collation::NoCase,
+    Collation::RTrim,
+    Collation::Uint,
+];
 
 impl Collation {
     /// Resolves a collation name (case-insensitive).
@@ -44,7 +59,21 @@ impl Collation {
             "BINARY" => Some(Self::Binary),
             "NOCASE" => Some(Self::NoCase),
             "RTRIM" => Some(Self::RTrim),
+            "DECIMAL" => Some(Self::Decimal),
+            "UINT" => Some(Self::Uint),
             _ => None,
+        }
+    }
+
+    /// The name SQLite reports for this collation.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Binary => "BINARY",
+            Self::NoCase => "NOCASE",
+            Self::RTrim => "RTRIM",
+            Self::Decimal => "decimal",
+            Self::Uint => "uint",
         }
     }
 
@@ -55,6 +84,8 @@ impl Collation {
             Self::Binary => left.cmp(right),
             Self::RTrim => trim_end_spaces(left).cmp(trim_end_spaces(right)),
             Self::NoCase => nocase_compare(left, right),
+            Self::Decimal => decimal_compare(left, right),
+            Self::Uint => uint_compare(left, right),
         }
     }
 }
@@ -87,6 +118,243 @@ fn nocase_compare(left: &[u8], right: &[u8]) -> Ordering {
         }
     }
     left.len().cmp(&right.len())
+}
+
+/// A port of SQLite's `decimal.c` arbitrary-precision decimal, limited to
+/// what the collating function needs.
+///
+/// `n_digit` and `n_frac` are signed like the C original so that malformed
+/// text (for example a lone exponent) normalizes the same way.
+struct Decimal {
+    sign: bool,
+    n_digit: i32,
+    n_frac: i32,
+    digits: Vec<u8>,
+}
+
+/// SQLite's `SQLITE_DECIMAL_MAX_DIGIT`.
+const DECIMAL_MAX_DIGIT: i32 = 10_000_000;
+
+/// C's `isspace` in the default locale.
+fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+impl Decimal {
+    /// Port of `decimalNewFromText`: parses as much of the text as a decimal
+    /// number, or returns `None` when the C code would fail (too many digits).
+    #[allow(clippy::too_many_lines)]
+    fn from_text(input: &[u8]) -> Option<Self> {
+        let n = input.len();
+        let mut sign = false;
+        let mut digits: Vec<u8> = Vec::with_capacity(n + 1);
+        let mut n_frac: i32 = 0;
+        let mut i_exp: i32 = 0;
+        let mut i = 0usize;
+
+        while i < n && is_space(input[i]) {
+            i += 1;
+        }
+        if i < n && input[i] == b'-' {
+            sign = true;
+            i += 1;
+        } else if i < n && input[i] == b'+' {
+            i += 1;
+        }
+        while i < n && input[i] == b'0' {
+            i += 1;
+        }
+        while i < n {
+            let c = input[i];
+            if c.is_ascii_digit() {
+                digits.push(c - b'0');
+            } else if c == b'.' {
+                n_frac = digits.len() as i32 + 1;
+            } else if c == b'e' || c == b'E' {
+                let mut j = i + 1;
+                let mut neg = false;
+                if j >= n {
+                    break;
+                }
+                if input[j] == b'-' {
+                    neg = true;
+                    j += 1;
+                } else if input[j] == b'+' {
+                    j += 1;
+                }
+                while j < n && i_exp < 1_000_000 {
+                    if input[j].is_ascii_digit() {
+                        i_exp = i_exp.saturating_mul(10) + i32::from(input[j] - b'0');
+                    }
+                    j += 1;
+                }
+                if neg {
+                    i_exp = -i_exp;
+                }
+                break;
+            }
+            i += 1;
+        }
+        let mut n_digit = digits.len() as i32;
+        if n_frac != 0 {
+            n_frac = n_digit - (n_frac - 1);
+        }
+        if i_exp > 0 {
+            if n_frac > 0 {
+                if i_exp <= n_frac {
+                    n_frac -= i_exp;
+                    i_exp = 0;
+                } else {
+                    i_exp -= n_frac;
+                    n_frac = 0;
+                }
+            }
+            if i_exp > 0 {
+                let extra = i_exp as usize;
+                digits.resize(n_digit as usize + extra, 0);
+                n_digit += i_exp;
+            }
+        } else if i_exp < 0 {
+            let mut exp = -i_exp;
+            let n_extra = n_digit - n_frac - 1;
+            if n_extra != 0 {
+                if n_extra >= exp {
+                    n_frac += exp;
+                    exp = 0;
+                } else {
+                    exp -= n_extra;
+                    n_frac = n_digit - 1;
+                }
+            }
+            if exp > 0 {
+                let extra = exp as usize;
+                let old = n_digit.max(0) as usize;
+                let mut expanded = vec![0u8; extra];
+                expanded.extend_from_slice(&digits[..old]);
+                digits = expanded;
+                n_digit += exp;
+                n_frac += exp;
+            }
+        }
+        if sign && digits.iter().all(|&digit| digit == 0) {
+            sign = false;
+        }
+        if n_digit > DECIMAL_MAX_DIGIT {
+            return None;
+        }
+        Some(Self {
+            sign,
+            n_digit,
+            n_frac,
+            digits,
+        })
+    }
+
+    fn digit(&self, index: i32) -> u8 {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| self.digits.get(index).copied())
+            .unwrap_or(0)
+    }
+}
+
+/// Port of `decimal_cmp`: compares the magnitudes, with signs handled.
+fn decimal_cmp(a: &mut Decimal, b: &mut Decimal) -> i32 {
+    while a.n_frac > 0 && a.n_digit > 0 && a.digit(a.n_digit - 1) == 0 {
+        a.n_digit -= 1;
+        a.n_frac -= 1;
+    }
+    while b.n_frac > 0 && b.n_digit > 0 && b.digit(b.n_digit - 1) == 0 {
+        b.n_digit -= 1;
+        b.n_frac -= 1;
+    }
+    if a.sign != b.sign {
+        return if a.sign { -1 } else { 1 };
+    }
+    if a.sign {
+        std::mem::swap(a, b);
+    }
+    let mut ia = 0;
+    while ia < a.n_digit - a.n_frac && a.digit(ia) == 0 {
+        ia += 1;
+    }
+    let mut ib = 0;
+    while ib < b.n_digit - b.n_frac && b.digit(ib) == 0 {
+        ib += 1;
+    }
+    let significant_a = a.n_digit - a.n_frac - ia;
+    let significant_b = b.n_digit - b.n_frac - ib;
+    if significant_a != significant_b {
+        return significant_a - significant_b;
+    }
+    let n = (a.n_digit - ia).min(b.n_digit - ib);
+    let mut rc = 0;
+    for offset in 0..n {
+        let difference = i32::from(a.digit(ia + offset)) - i32::from(b.digit(ib + offset));
+        if difference != 0 {
+            rc = difference;
+            break;
+        }
+    }
+    if rc == 0 {
+        rc = (a.n_digit - ia) - (b.n_digit - ib);
+    }
+    rc
+}
+
+/// SQLite's `decimal` collation: compare text as decimal numbers.
+fn decimal_compare(left: &[u8], right: &[u8]) -> Ordering {
+    match (Decimal::from_text(left), Decimal::from_text(right)) {
+        (Some(mut a), Some(mut b)) => decimal_cmp(&mut a, &mut b).cmp(&0),
+        // The C collation treats an allocation/parse failure as equality.
+        _ => Ordering::Equal,
+    }
+}
+
+/// SQLite's `uint` collation: BINARY, except digit runs compare as unsigned
+/// integers, ignoring leading zeros and any sign or decimal point.
+fn uint_compare(left: &[u8], right: &[u8]) -> Ordering {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < left.len() && j < right.len() {
+        let difference = i32::from(left[i]) - i32::from(right[j]);
+        if left[i].is_ascii_digit() {
+            if !right[j].is_ascii_digit() {
+                return difference.cmp(&0);
+            }
+            while i < left.len() && left[i] == b'0' {
+                i += 1;
+            }
+            while j < right.len() && right[j] == b'0' {
+                j += 1;
+            }
+            let mut k = 0usize;
+            while i + k < left.len()
+                && left[i + k].is_ascii_digit()
+                && j + k < right.len()
+                && right[j + k].is_ascii_digit()
+            {
+                k += 1;
+            }
+            if i + k < left.len() && left[i + k].is_ascii_digit() {
+                return Ordering::Greater;
+            } else if j + k < right.len() && right[j + k].is_ascii_digit() {
+                return Ordering::Less;
+            }
+            let ordering = left[i..i + k].cmp(&right[j..j + k]);
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+            i += k;
+            j += k;
+        } else if difference != 0 {
+            return difference.cmp(&0);
+        } else {
+            i += 1;
+            j += 1;
+        }
+    }
+    (left.len() - i).cmp(&(right.len() - j))
 }
 
 /// Column affinity, per SQLite's type-name rules.

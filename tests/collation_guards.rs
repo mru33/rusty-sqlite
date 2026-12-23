@@ -1,15 +1,11 @@
 //! Guards for collation handling.
 //!
-//! The first tests pin *our* current behaviour for `DISTINCT`, `GROUP BY`,
-//! compound selects and `count(DISTINCT)`: COMPAT.md documents that those
-//! still compare as BINARY even when the column declares NOCASE or RTRIM.
-//! Each assertion is non-differential (it asserts our exact output) and is
-//! preceded by a `SQLite:` comment recording what the reference engine
-//! returns for the same query, so a silent change in either direction shows
-//! up in the diff.
+//! `DISTINCT`, `GROUP BY`, compound selects and `count(DISTINCT)` compare
+//! with the declared collation, and the differential tests here check that
+//! against the reference engine. The remaining tests cover comparisons,
+//! `ORDER BY` and index equality probes, and the BINARY set operations.
 //!
-//! The later tests are differential coverage for the places where collations
-//! already work: comparisons, `ORDER BY` and index equality probes.
+//! The oracle tests are skipped when the reference `sqlite3` is missing.
 
 use std::{
     fs,
@@ -69,7 +65,11 @@ fn check(pager: &mut Pager, sql: &str, expected: &str) {
 }
 
 #[test]
-fn nocase_is_ignored_by_distinct_group_by_and_compound_selects() {
+fn nocase_applies_to_distinct_group_by_and_compound_selects() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
     let db = create(
         "nocase-sets",
         "CREATE TABLE n(x TEXT COLLATE NOCASE);\
@@ -78,115 +78,54 @@ fn nocase_is_ignored_by_distinct_group_by_and_compound_selects() {
          INSERT INTO m VALUES ('A'), ('c');",
     );
 
-    {
-        let mut pager = Pager::open(&db).unwrap();
-
-        // SQLite: a / b
-        check(
-            &mut pager,
-            "SELECT DISTINCT x FROM n ORDER BY x COLLATE BINARY;",
-            "A\nB\na\nb",
-        );
-
-        // SQLite: a|2 / b|2
-        check(
-            &mut pager,
-            "SELECT x, count(*) FROM n GROUP BY x ORDER BY x COLLATE BINARY;",
-            "A|1\nB|1\na|1\nb|1",
-        );
-
-        // SQLite: A / b / c (A is the surviving representative of a/A)
-        check(
-            &mut pager,
-            "SELECT x FROM (SELECT x FROM n UNION SELECT x FROM m) ORDER BY x COLLATE BINARY;",
-            "A\nB\na\nb\nc",
-        );
-
-        // SQLite: a
-        check(
-            &mut pager,
-            "SELECT x FROM (SELECT x FROM n INTERSECT SELECT x FROM m) ORDER BY x COLLATE BINARY;",
-            "A",
-        );
-
-        // SQLite: b
-        check(
-            &mut pager,
-            "SELECT x FROM (SELECT x FROM n EXCEPT SELECT x FROM m) ORDER BY x COLLATE BINARY;",
-            "B\na\nb",
-        );
-
-        // SQLite: 2
-        check(&mut pager, "SELECT count(DISTINCT x) FROM n;", "4");
-
-        // ORDER BY already honours NOCASE: SQLite also returns a / A / b / B.
-        check(
-            &mut pager,
-            "SELECT x FROM n ORDER BY x, rowid;",
-            "a\nA\nb\nB",
-        );
+    for sql in [
+        "SELECT DISTINCT x FROM n;",
+        "SELECT DISTINCT x FROM n ORDER BY x COLLATE BINARY;",
+        "SELECT DISTINCT x FROM n ORDER BY x DESC;",
+        "SELECT DISTINCT x, length(x) FROM n;",
+        "SELECT x, count(*) FROM n GROUP BY x;",
+        "SELECT x, count(*) FROM n GROUP BY x ORDER BY x COLLATE BINARY;",
+        "SELECT x FROM n UNION SELECT x FROM m;",
+        "SELECT x FROM n UNION ALL SELECT x FROM m;",
+        "SELECT x FROM n INTERSECT SELECT x FROM m;",
+        "SELECT x FROM n EXCEPT SELECT x FROM m;",
+        "SELECT x FROM n UNION SELECT x FROM m ORDER BY 1;",
+        "SELECT x FROM n UNION SELECT x FROM m ORDER BY x DESC;",
+        "SELECT count(DISTINCT x) FROM n;",
+        "SELECT x||'', count(*) FROM n GROUP BY x||'';",
+        "SELECT x FROM n ORDER BY x, rowid;",
+    ] {
+        assert_matches_oracle(&db, sql);
     }
 
     cleanup(&db);
 }
 
 #[test]
-fn rtrim_is_ignored_by_distinct_group_by_and_compound_selects() {
+fn rtrim_applies_to_distinct_group_by_and_compound_selects() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
     let db = create(
         "rtrim-sets",
         "CREATE TABLE r(y TEXT COLLATE RTRIM);\
          INSERT INTO r VALUES ('a'), ('a '), ('a  '), ('b');",
     );
 
-    {
-        let mut pager = Pager::open(&db).unwrap();
-
-        // SQLite: a / b
-        check(
-            &mut pager,
-            "SELECT DISTINCT y FROM r ORDER BY y COLLATE BINARY;",
-            "a\na \na  \nb",
-        );
-
-        // SQLite: a|3 / b|1
-        check(
-            &mut pager,
-            "SELECT y, count(*) FROM r GROUP BY y ORDER BY y COLLATE BINARY;",
-            "a|1\na |1\na  |1\nb|1",
-        );
-
-        // SQLite: a / b
-        check(
-            &mut pager,
-            "SELECT y FROM (SELECT y FROM r UNION SELECT y FROM r) ORDER BY y COLLATE BINARY;",
-            "a\na \na  \nb",
-        );
-
-        // SQLite: a
-        check(
-            &mut pager,
-            "SELECT y FROM (SELECT y FROM r INTERSECT SELECT y FROM r WHERE y = 'a') \
-             ORDER BY y COLLATE BINARY;",
-            "a\na \na  ",
-        );
-
-        // SQLite: b (this one already matches)
-        check(
-            &mut pager,
-            "SELECT y FROM (SELECT y FROM r EXCEPT SELECT y FROM r WHERE y = 'a') \
-             ORDER BY y COLLATE BINARY;",
-            "b",
-        );
-
-        // SQLite: 2
-        check(&mut pager, "SELECT count(DISTINCT y) FROM r;", "4");
-
-        // ORDER BY already honours RTRIM: SQLite returns the same rows.
-        check(
-            &mut pager,
-            "SELECT y FROM r ORDER BY y, rowid;",
-            "a\na \na  \nb",
-        );
+    for sql in [
+        "SELECT DISTINCT y FROM r;",
+        "SELECT DISTINCT y FROM r ORDER BY y COLLATE BINARY;",
+        "SELECT DISTINCT y FROM r ORDER BY y DESC;",
+        "SELECT y, count(*) FROM r GROUP BY y;",
+        "SELECT y, count(*) FROM r GROUP BY y ORDER BY y COLLATE BINARY;",
+        "SELECT y FROM r UNION SELECT y FROM r;",
+        "SELECT y FROM r INTERSECT SELECT y FROM r WHERE y = 'a';",
+        "SELECT y FROM r EXCEPT SELECT y FROM r WHERE y = 'a';",
+        "SELECT count(DISTINCT y) FROM r;",
+        "SELECT y FROM r ORDER BY y, rowid;",
+    ] {
+        assert_matches_oracle(&db, sql);
     }
 
     cleanup(&db);

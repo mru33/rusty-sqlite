@@ -26,7 +26,7 @@
 //! | `case_sensitive_like` | missing-real | LIKE has no per-connection flag (setter-only in SQLite) |
 //! | `cell_size_check` | missing-noop | debug-only b-tree check; no effect in release builds |
 //! | `checkpoint_fullfsync` | missing-noop | only meaningful where full fsync exists; no effect on Linux |
-//! | `collation_list` | implemented-real | BINARY, NOCASE, RTRIM; decimal and uint are missing (S4-EXT-8) |
+//! | `collation_list` | implemented-real | decimal, BINARY, NOCASE, RTRIM, uint, in SQLite's registration order |
 //! | `compile_options` | implemented-real | our own build options, not the oracle's |
 //! | `count_changes` | missing-real | result-format flag; no connection state |
 //! | `data_version` | missing-real | needs `Pager::data_version`; it must not change on the connection's own writes |
@@ -117,11 +117,7 @@ fn empty() -> QueryResult {
 }
 
 fn collation_name(collation: Collation) -> &'static str {
-    match collation {
-        Collation::Binary => "BINARY",
-        Collation::NoCase => "NOCASE",
-        Collation::RTrim => "RTRIM",
-    }
+    collation.name()
 }
 
 /// Runs a `PRAGMA` statement. Unknown pragmas return no rows, like SQLite.
@@ -683,9 +679,10 @@ fn compile_options() -> QueryResult {
     )
 }
 
-/// `PRAGMA collation_list`: the collations this engine implements.
+/// `PRAGMA collation_list`: the collations this engine implements, in the
+/// order SQLite registers them.
 fn collation_list() -> QueryResult {
-    let collations = [Collation::Binary, Collation::NoCase, Collation::RTrim];
+    let collations = crate::storage::record::BUILTIN_COLLATIONS;
     result(
         &["seq", "name"],
         collations

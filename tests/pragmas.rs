@@ -632,7 +632,10 @@ fn introspection_lists_report_our_capabilities() {
     let db = setup("lists");
 
     let collations = run(&db, "PRAGMA collation_list;");
-    assert_eq!(render(&collations), "0|BINARY\n1|NOCASE\n2|RTRIM");
+    assert_eq!(
+        render(&collations),
+        "0|decimal\n1|BINARY\n2|NOCASE\n3|RTRIM\n4|uint"
+    );
 
     let modules = run(&db, "PRAGMA module_list;");
     assert_eq!(modules[0].columns, vec!["name".to_owned()]);
