@@ -57,19 +57,10 @@ pub fn execute(pager: &mut Pager, vacuum: &Vacuum) -> Result<()> {
         None => None,
     };
 
-    if into.is_none() {
-        if !pager.is_writable() {
-            return Err(Error::Message(
-                "attempt to write a readonly database".to_owned(),
-            ));
-        }
-        // Pointer-map pages are not maintained here, so rebuilding such a
-        // database in place is refused. VACUUM INTO only reads the source
-        // and writes a fresh target, so it works (the target is created with
-        // auto-vacuum off).
-        if pager.is_auto_vacuum() {
-            return Err(Error::Unsupported("auto_vacuum"));
-        }
+    if into.is_none() && !pager.is_writable() {
+        return Err(Error::Message(
+            "attempt to write a readonly database".to_owned(),
+        ));
     }
 
     // SQLite ignores a pending PRAGMA page_size for a plain VACUUM of a WAL
@@ -177,9 +168,16 @@ fn build(
     preserve_rowids: bool,
 ) -> Result<()> {
     let source_header = source.header().clone();
+    let auto_vacuum = source
+        .pending_auto_vacuum()
+        .unwrap_or_else(|| source.auto_vacuum_mode());
     let entries = schema::load(source)?;
 
     let mut target = Pager::open_or_create_with(target, page_size, reserved_space)?;
+    // The rebuilt database keeps the source's auto-vacuum mode (a pending
+    // PRAGMA auto_vacuum wins). It has to be set while the target is still
+    // empty so later allocations materialise the pointer-map pages.
+    target.set_auto_vacuum(auto_vacuum)?;
 
     // Old root page -> new root page, for rebuilding sqlite_schema.
     let mut new_roots: HashMap<u32, u32> = HashMap::new();

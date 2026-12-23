@@ -9,7 +9,6 @@ use std::{
 };
 
 use rusty_sqlite::{
-    error::Error,
     exec::executor,
     storage::{pager::Pager, record::Value},
 };
@@ -723,7 +722,7 @@ fn vacuum_into_works_on_an_auto_vacuum_database() {
 }
 
 #[test]
-fn vacuum_refuses_an_auto_vacuum_database() {
+fn vacuum_preserves_an_auto_vacuum_database() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
@@ -735,11 +734,10 @@ fn vacuum_refuses_an_auto_vacuum_database() {
         "PRAGMA auto_vacuum = 1; CREATE TABLE t(a); INSERT INTO t VALUES (1);",
     );
     let mut pager = Pager::open_rw(&db).unwrap();
-    let err = executor::execute(&mut pager, "VACUUM").unwrap_err();
-    assert!(
-        matches!(err, Error::Unsupported("auto_vacuum")) || err.to_string().contains("auto_vacuum"),
-        "unexpected error: {err}"
-    );
+    executor::execute(&mut pager, "VACUUM").unwrap();
     drop(pager);
+    assert_eq!(sqlite3(&db, "PRAGMA auto_vacuum;").trim(), "1");
+    assert_eq!(sqlite3(&db, "SELECT a FROM t;").trim(), "1");
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
     cleanup(&db);
 }

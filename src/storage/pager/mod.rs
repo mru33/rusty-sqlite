@@ -121,6 +121,9 @@ pub struct Pager {
     journal_mode: Option<String>,
     /// Page size requested by `PRAGMA page_size`, applied by `VACUUM`.
     pending_page_size: Option<u32>,
+    /// Auto-vacuum mode requested by `PRAGMA auto_vacuum`, applied by `VACUUM`
+    /// when the change needs a page-layout rebuild.
+    pending_auto_vacuum: Option<u8>,
     /// `sqlite_schema` rows, keyed by the schema cookie they were read at.
     schema_cache: Option<(u32, Rc<Vec<SchemaEntry>>)>,
     /// Parsed `CREATE TABLE` definitions, keyed by lowercased table name.

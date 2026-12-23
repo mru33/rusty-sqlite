@@ -403,13 +403,12 @@ impl Pager {
                 "cannot relocate a page without a pointer-map entry",
             ));
         };
-        if kind == PTRMAP_ROOTPAGE || kind == PTRMAP_FREEPAGE {
-            return Err(Error::Unsupported(
-                "relocating a root or free page during auto-vacuum",
-            ));
+        if kind == PTRMAP_FREEPAGE {
+            return Err(Error::Unsupported("relocating a free page"));
         }
         let data = self.read_page(from)?;
         match kind {
+            PTRMAP_ROOTPAGE => {}
             PTRMAP_BTREE => self.patch_btree_child(parent, from, to)?,
             PTRMAP_OVERFLOW1 => self.patch_overflow_first(parent, from, to)?,
             PTRMAP_OVERFLOW2 => self.patch_overflow_next(parent, from, to)?,
@@ -419,8 +418,38 @@ impl Pager {
         }
         self.write_page(to, &data)?;
         self.ptrmap_put(to, kind, parent)?;
-        self.reparent_children(to, kind, &data)?;
+        // A root's children are ordinary b-tree pages below it.
+        let child_kind = if kind == PTRMAP_ROOTPAGE {
+            PTRMAP_BTREE
+        } else {
+            kind
+        };
+        self.reparent_children(to, child_kind, &data)?;
         self.ptrmap_put(from, PTRMAP_FREEPAGE, 0)?;
+        if kind == PTRMAP_ROOTPAGE {
+            self.update_schema_root(from, to)?;
+        }
+        Ok(())
+    }
+
+    /// Rewrites the `sqlite_schema` row whose root page moved from `from` to
+    /// `to`. The schema b-tree is rebuilt through its writer, so a payload
+    /// that changes size is handled like any other table edit.
+    fn update_schema_root(&mut self, from: u32, to: u32) -> Result<()> {
+        let rows = crate::storage::table::scan(self, 1)?;
+        let Some((rowid, mut values)) = rows.into_iter().find(|(_, values)| {
+            matches!(values.get(3), Some(crate::storage::record::Value::Integer(root)) if *root == i64::from(from))
+        }) else {
+            return Err(Error::InvalidDatabase(
+                "relocated root has no sqlite_schema row",
+            ));
+        };
+        values[3] = crate::storage::record::Value::Integer(i64::from(to));
+        let payload = crate::storage::record::encode(&values);
+        let mut writer = crate::storage::btree_write::BtreeWriter::table(self, 1);
+        writer.delete_row(rowid)?;
+        writer.insert_row(rowid, &payload)?;
+        self.invalidate_schema_cache();
         Ok(())
     }
 

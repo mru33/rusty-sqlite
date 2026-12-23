@@ -218,7 +218,6 @@ fn auto_vacuum_mode_can_be_set_on_an_empty_database() {
 }
 
 #[test]
-#[ignore = "auto-vacuum: freelist page is referenced twice (double free under investigation)"]
 fn full_auto_vacuum_truncates_on_commit() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -266,7 +265,6 @@ fn full_auto_vacuum_truncates_on_commit() {
 }
 
 #[test]
-#[ignore = "auto-vacuum: freelist page is referenced twice (double free under investigation)"]
 fn incremental_vacuum_reclaims_free_pages() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -317,6 +315,163 @@ fn incremental_vacuum_reclaims_free_pages() {
 }
 
 #[test]
+fn vacuum_preserves_auto_vacuum_mode() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("vacuum-preserve");
+    for mode in [1u8, 2] {
+        let db = dir.join(format!("vacuum{mode}.db"));
+        build_reference(&db, mode);
+        let rows = sqlite3(&db, "SELECT count(*) FROM t;");
+        our_exec(&db, "VACUUM;");
+        assert_eq!(auto_vacuum(&db), mode.to_string(), "mode changed by VACUUM");
+        integrity(&db);
+        assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;"), rows);
+
+        // The reference engine can still vacuum and query our rebuilt file.
+        sqlite3(&db, "VACUUM;");
+        integrity(&db);
+
+        // VACUUM INTO keeps the mode too, in a separate file.
+        let into = dir.join(format!("into{mode}.db"));
+        let _ = fs::remove_file(&into);
+        our_exec(&db, &format!("VACUUM INTO '{}';", into.display()));
+        assert_eq!(auto_vacuum(&into), mode.to_string());
+        integrity(&into);
+        assert_eq!(sqlite3(&into, "SELECT count(*) FROM t;"), rows);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn vacuum_applies_a_pending_auto_vacuum_mode() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("vacuum-pending");
+    for (from, to, expected) in [(1u8, 0u8, "0"), (2, 0, "0"), (0, 1, "1"), (0, 2, "2")] {
+        let db = dir.join(format!("pending{from}-{to}.db"));
+        if from == 0 {
+            let _ = fs::remove_file(&db);
+            sqlite3(
+                &db,
+                "PRAGMA page_size=1024; CREATE TABLE t(a); INSERT INTO t VALUES (1), (2);",
+            );
+        } else {
+            build_reference(&db, from);
+        }
+        // The pragma and the VACUUM share one connection, like the CLI.
+        let mut pager = Pager::open_rw(&db).unwrap();
+        let mode = match to {
+            0 => "NONE",
+            1 => "FULL",
+            _ => "INCREMENTAL",
+        };
+        executor::execute(&mut pager, &format!("PRAGMA auto_vacuum={mode}")).unwrap();
+        executor::execute(&mut pager, "VACUUM").unwrap();
+        drop(pager);
+        assert_eq!(auto_vacuum(&db), expected, "{from} -> {to}");
+        integrity(&db);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn incremental_vacuum_pragma_reclaims_free_pages() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("incremental-pragma");
+    let db = dir.join("incr-pragma.db");
+    build_reference(&db, 2);
+    our_exec(&db, "DELETE FROM t WHERE id > 100;");
+    let before = page_count(&db);
+    assert!(
+        sqlite3(&db, "PRAGMA freelist_count;").trim() != "0",
+        "the delete should have freed pages"
+    );
+
+    our_exec(&db, "PRAGMA incremental_vacuum(3);");
+    let after = page_count(&db);
+    assert!(after < before, "incremental_vacuum(3) removed nothing");
+    integrity(&db);
+    assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "100");
+
+    // Omitting the argument reclaims everything that is left.
+    our_exec(&db, "PRAGMA incremental_vacuum;");
+    assert_eq!(sqlite3(&db, "PRAGMA freelist_count;").trim(), "0");
+    integrity(&db);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn full_auto_vacuum_relocates_a_trailing_root() {
+    let dir = temp_dir("trailing-root");
+    let db = dir.join("trailing-root.db");
+    let _ = fs::remove_file(&db);
+
+    let mut pager = Pager::open_or_create_with(&db, 1024, 0).unwrap();
+    executor::execute(&mut pager, "PRAGMA auto_vacuum=INCREMENTAL").unwrap();
+    executor::execute(&mut pager, "CREATE TABLE big(x)").unwrap();
+    let payload = "p".repeat(600);
+    for _ in 0..500 {
+        executor::execute(&mut pager, &format!("INSERT INTO big VALUES ('{payload}')")).unwrap();
+    }
+    executor::execute(&mut pager, "CREATE TABLE last(y)").unwrap();
+    executor::execute(&mut pager, "INSERT INTO last VALUES ('tail')").unwrap();
+    pager.commit().unwrap();
+
+    let root = |pager: &mut Pager| -> u32 {
+        let result = executor::execute(
+            pager,
+            "SELECT rootpage FROM sqlite_schema WHERE name='last'",
+        )
+        .unwrap();
+        match result.rows[0][0] {
+            Value::Integer(root) => u32::try_from(root).unwrap(),
+            ref other => panic!("unexpected root page {other:?}"),
+        }
+    };
+    let old_root = root(&mut pager);
+    assert_eq!(
+        old_root,
+        pager.db_size_pages(),
+        "the last table's root should be the trailing page"
+    );
+
+    // Switching to full mode makes the next commit compact the file. The
+    // root page has to move (and sqlite_schema follow it), or truncation
+    // would stop in front of it and leave free pages behind.
+    executor::execute(&mut pager, "PRAGMA auto_vacuum=FULL").unwrap();
+    pager.commit().unwrap();
+    executor::execute(&mut pager, "DELETE FROM big").unwrap();
+    pager.commit().unwrap();
+
+    assert_eq!(
+        pager.header().freelist_pages,
+        0,
+        "full auto-vacuum left free pages"
+    );
+    assert!(pager.db_size_pages() < old_root);
+    assert!(root(&mut pager) < old_root, "the schema root did not move");
+    let last = executor::execute(&mut pager, "SELECT y FROM last").unwrap();
+    assert_eq!(last.rows.len(), 1);
+    let check = executor::execute(&mut pager, "PRAGMA integrity_check").unwrap();
+    assert_eq!(check.rows[0][0], Value::Text("ok".to_owned()));
+    drop(pager);
+
+    if oracle_available() {
+        assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+        assert_eq!(sqlite3(&db, "SELECT y FROM last;").trim(), "tail");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn churn_keeps_pointer_maps_consistent() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -346,7 +501,6 @@ fn churn_keeps_pointer_maps_consistent() {
 }
 
 #[test]
-#[ignore = "auto-vacuum: freelist page is referenced twice (double free under investigation)"]
 fn header_and_page_count_stay_consistent() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

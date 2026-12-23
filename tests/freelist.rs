@@ -247,6 +247,52 @@ fn oracle_database_matches_after_our_delete_and_drop() {
 }
 
 #[test]
+fn deleting_overflow_rows_keeps_freed_pages_out_of_the_tree() {
+    // Regression: an emptied leaf whose parent loses its last separator used
+    // to be rebuilt while the deleted cell was still on disk. The rebuild
+    // reinserted that cell, resurrecting an overflow chain that had just been
+    // freed. Auto-vacuum's commit-time pointer-map rebuild exposes the clash.
+    let db = temp_db("overflow-delete");
+    let _ = fs::remove_file(&db);
+    // Same shape as the oracle round-trip test: small pages, a secondary
+    // index and overflow payloads, so leaves collapse into their parents.
+    let mut pager = Pager::open_or_create_with(&db, 1024, 0).unwrap();
+    executor::execute(&mut pager, "PRAGMA auto_vacuum=FULL").unwrap();
+    executor::execute_all(
+        &mut pager,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, body TEXT);\
+         CREATE INDEX t_name ON t(name);\
+         CREATE TABLE other(x TEXT);",
+    )
+    .unwrap();
+    for row in 1..=600u64 {
+        let name = format!("name {row}");
+        let payload = seeded_text(row, 300 + (row as usize % 400));
+        executor::execute(
+            &mut pager,
+            &format!("INSERT INTO t VALUES ({row}, '{name}', '{payload}')"),
+        )
+        .unwrap();
+    }
+    executor::execute(&mut pager, "INSERT INTO other SELECT 'o' || id FROM t").unwrap();
+    pager.commit().unwrap();
+
+    executor::execute(&mut pager, "DELETE FROM t WHERE id > 50").unwrap();
+    // Committing runs the auto-vacuum pointer-map rebuild, which rejects a
+    // page that is both live and free.
+    pager.commit().unwrap();
+
+    integrity_ok(&mut pager);
+    assert_eq!(select(&mut pager, "SELECT count(*) FROM t"), "50");
+    drop(pager);
+    if oracle_available() {
+        assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+        assert_eq!(sqlite3(&db, "SELECT count(*) FROM t;").trim(), "50");
+    }
+    cleanup(&db);
+}
+
+#[test]
 fn corrupt_tree_is_an_error_not_a_hang() {
     let db = temp_db("corrupt");
     let _ = fs::remove_file(&db);

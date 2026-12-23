@@ -136,6 +136,7 @@ impl Pager {
             cache_size: None,
             journal_mode: None,
             pending_page_size: None,
+            pending_auto_vacuum: None,
             schema_cache: None,
             table_def_cache: HashMap::new(),
             attached: Vec::new(),

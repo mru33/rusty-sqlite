@@ -14,7 +14,7 @@ use crate::{
 use super::{
     Pager,
     header::{clamp_database_size, read_header},
-    ptrmap::{PTRMAP_BTREE, PTRMAP_FREEPAGE, PTRMAP_OVERFLOW1, PTRMAP_OVERFLOW2},
+    ptrmap::{PTRMAP_BTREE, PTRMAP_FREEPAGE, PTRMAP_OVERFLOW1, PTRMAP_OVERFLOW2, PTRMAP_ROOTPAGE},
 };
 
 /// Overwrites `target` with the contents of `source`, keeping the file's
@@ -78,25 +78,48 @@ impl Pager {
         self.header.incremental_vacuum != 0
     }
 
-    /// `PRAGMA auto_vacuum=N` on an empty database: the mode is stored in the
-    /// header immediately. A database that already holds pages can only
-    /// change mode through a VACUUM rebuild, which is not wired yet, so it is
-    /// refused rather than silently mislabelling its page layout.
+    /// The auto-vacuum mode stored in the header: 0 none, 1 full, 2 incremental.
+    #[must_use]
+    pub fn auto_vacuum_mode(&self) -> u8 {
+        if self.header.incremental_vacuum != 0 {
+            2
+        } else {
+            u8::from(self.header.largest_root_btree != 0)
+        }
+    }
+
+    /// `PRAGMA auto_vacuum=N`.
+    ///
+    /// On an empty database the mode is stored in the header immediately.
+    /// Switching between full and incremental only flips the incremental flag,
+    /// so it also applies to a non-empty database at once. Crossing between
+    /// "off" and "auto" needs a page-layout rebuild: like SQLite, the request
+    /// is remembered and applied by the next `VACUUM` instead.
     pub fn set_auto_vacuum(&mut self, mode: u8) -> Result<()> {
         if mode > 2 {
             return Err(Error::Message(format!("unknown auto-vacuum mode: {mode}")));
         }
-        if self.db_size_pages != 1 {
-            return Err(Error::Unsupported(
-                "changing auto_vacuum on a non-empty database",
-            ));
+        let current = self.auto_vacuum_mode();
+        if self.db_size_pages == 1 {
+            let (largest_root, incremental) = match mode {
+                0 => (0, 0),
+                1 => (1, 0),
+                _ => (1, 1),
+            };
+            return self.set_auto_vacuum_fields(largest_root, incremental);
         }
-        let (largest_root, incremental) = match mode {
-            0 => (0, 0),
-            1 => (1, 0),
-            _ => (1, 1),
-        };
-        self.set_auto_vacuum_fields(largest_root, incremental)
+        if current != 0 && mode != 0 {
+            return self
+                .set_auto_vacuum_fields(self.header.largest_root_btree, u32::from(mode == 2));
+        }
+        self.pending_auto_vacuum = Some(mode);
+        Ok(())
+    }
+
+    /// The auto-vacuum mode requested for the next VACUUM, if any.
+    #[must_use]
+    pub fn pending_auto_vacuum(&self) -> Option<u8> {
+        self.pending_auto_vacuum
     }
 
     /// Auto-vacuum maintenance run by [`Pager::commit`] before the pages are
@@ -154,8 +177,22 @@ impl Pager {
                     self.db_size_pages -= 1;
                     removed += 1;
                 }
-                // Moving a live root would require rewriting sqlite_schema;
-                // an unknown entry is not safe to touch either. Stop here.
+                Some((PTRMAP_ROOTPAGE, _)) => {
+                    // A root page has no parent to patch, but its entry in
+                    // sqlite_schema has to name its new page. The schema edit
+                    // may allocate or release pages, so refresh the map and
+                    // let the next iteration reclaim the vacated page.
+                    let Some(free) = self.find_free_page_below(last)? else {
+                        break;
+                    };
+                    self.relocate_page(last, free)?;
+                    // The vacated page is not on the freelist yet; adding it
+                    // lets the next iteration reclaim it (or reuse it) and
+                    // keeps the rebuilt map consistent in between.
+                    self.free_page(last)?;
+                    self.rebuild_pointer_map()?;
+                }
+                // An unknown entry is not safe to touch.
                 _ => break,
             }
         }
@@ -267,6 +304,7 @@ impl Pager {
         if wal_mode {
             self.end_checkpoint()?;
         }
+        self.pending_auto_vacuum = None;
         Ok(())
     }
 }
