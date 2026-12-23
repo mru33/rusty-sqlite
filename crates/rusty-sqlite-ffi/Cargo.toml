@@ -1,0 +1,19 @@
+[package]
+name = "rusty-sqlite-ffi"
+version = "0.1.0"
+edition = "2024"
+description = "C ABI (SQLite-compatible) bindings for the rusty-sqlite engine"
+license = "MIT"
+publish = false
+
+[lib]
+name = "rusty_sqlite_ffi"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+rusty-sqlite = { path = "../.." }
+
+[lints.rust]
+# This crate is the one place where `unsafe` is allowed: it is the C ABI
+# boundary. Every unsafe block is documented at its call site.
+unsafe_code = "allow"

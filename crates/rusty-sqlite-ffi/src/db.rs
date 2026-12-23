@@ -1,0 +1,492 @@
+//! Connection handle and the `sqlite3_open*`/`sqlite3_close` family.
+
+use core::ffi::{c_char, c_int, c_void};
+use std::{
+    collections::HashMap,
+    ffi::{CStr, CString},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use rusty_sqlite::storage::pager::Pager;
+
+use crate::{
+    SQLITE_OPEN_CREATE, SQLITE_OPEN_MEMORY, SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE,
+    SQLITE_OPEN_URI,
+    error::{
+        SQLITE_CANTOPEN, SQLITE_MISUSE, SQLITE_OK, code_for, cstring, errstr_bytes, message_for,
+    },
+    func::{CollationEntry, FunctionEntry},
+    hooks::{CommitHook, PreupdateHook, RollbackHook, UpdateHook, WalHook},
+};
+
+/// A database connection, the C-side `sqlite3` handle.
+///
+/// Created by [`sqlite3_open`]/[`sqlite3_open_v2`] and destroyed by
+/// [`sqlite3_close`]. Statements prepared on it borrow it through a raw
+/// pointer; finalize every statement before closing.
+pub struct sqlite3 {
+    pub(crate) pager: Option<Pager>,
+    pub(crate) last_error: CString,
+    pub(crate) last_code: c_int,
+    /// Backing file when the connection was opened as an in-memory database.
+    /// The engine's pager is file-backed, so `:memory:` is emulated with a
+    /// private temporary file that is deleted on close.
+    temp_path: Option<PathBuf>,
+    /// Rows changed by the most recent INSERT/UPDATE/DELETE (`sqlite3_changes`).
+    pub(crate) changes: i64,
+    /// Sum of every reported change on this connection (`sqlite3_total_changes`).
+    pub(crate) total_changes: i64,
+    /// Rowid of the most recent successful insert (`sqlite3_last_insert_rowid`).
+    pub(crate) last_insert_rowid: i64,
+    /// Busy timeout in milliseconds (`sqlite3_busy_timeout`).
+    pub(crate) busy_timeout_ms: c_int,
+    /// Application busy handler (`sqlite3_busy_handler`).
+    pub(crate) busy_handler: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    /// Argument passed to the busy handler.
+    pub(crate) busy_arg: *mut c_void,
+    /// Functions registered through `sqlite3_create_function_v2`.
+    pub(crate) functions: HashMap<(String, c_int, c_int), FunctionEntry>,
+    /// Collations registered through `sqlite3_create_collation_v2`.
+    pub(crate) collations: HashMap<String, CollationEntry>,
+    /// Per-connection limits (`sqlite3_limit`), indexed by limit id.
+    pub(crate) limits: [c_int; crate::config::LIMIT_COUNT],
+    /// Boolean configuration switches set through `sqlite3_db_config`.
+    pub(crate) config: HashMap<c_int, c_int>,
+    /// Set by `sqlite3_interrupt`; the next statement step reports it.
+    pub(crate) interrupted: bool,
+    /// Whether `sqlite3_errcode` should report extended codes.
+    pub(crate) extended_result_codes: bool,
+    /// Update hook and its argument.
+    pub(crate) update_hook: Option<UpdateHook>,
+    /// Commit hook and its argument.
+    pub(crate) commit_hook: Option<CommitHook>,
+    /// Rollback hook and its argument.
+    pub(crate) rollback_hook: Option<RollbackHook>,
+    /// WAL hook and its argument.
+    pub(crate) wal_hook: Option<WalHook>,
+    /// Pre-update hook and its argument.
+    pub(crate) preupdate_hook: Option<PreupdateHook>,
+    /// `sqlite3_wal_autocheckpoint` value in pages (0 disables).
+    pub(crate) wal_autocheckpoint: c_int,
+    /// Buffer handed to `sqlite3_deserialize` with FREEONCLOSE, released
+    /// when the connection closes.
+    pub(crate) deserialize_buffer: *mut c_void,
+    /// Cached NUL-terminated backing path for `sqlite3_db_filename`.
+    pub(crate) filename_c: Option<CString>,
+}
+
+impl Drop for sqlite3 {
+    fn drop(&mut self) {
+        if !self.deserialize_buffer.is_null() {
+            // The pointer was accepted from sqlite3_deserialize with
+            // SQLITE_DESERIALIZE_FREEONCLOSE, which promises it came from the
+            // sqlite3_malloc family (freed by our allocator).
+            crate::memory::free_raw(self.deserialize_buffer);
+            self.deserialize_buffer = std::ptr::null_mut();
+        }
+    }
+}
+
+impl sqlite3 {
+    fn new() -> Self {
+        Self {
+            pager: None,
+            last_error: cstring("not an error"),
+            last_code: SQLITE_OK,
+            temp_path: None,
+            changes: 0,
+            total_changes: 0,
+            last_insert_rowid: 0,
+            busy_timeout_ms: 0,
+            busy_handler: None,
+            busy_arg: std::ptr::null_mut(),
+            functions: HashMap::new(),
+            collations: HashMap::new(),
+            limits: crate::config::default_limits(),
+            config: HashMap::new(),
+            interrupted: false,
+            extended_result_codes: false,
+            update_hook: None,
+            commit_hook: None,
+            rollback_hook: None,
+            wal_hook: None,
+            preupdate_hook: None,
+            wal_autocheckpoint: 1000,
+            deserialize_buffer: std::ptr::null_mut(),
+            filename_c: None,
+        }
+    }
+
+    pub(crate) fn set_error(&mut self, code: c_int, message: impl AsRef<str>) {
+        self.last_code = code;
+        self.last_error = cstring(message);
+    }
+
+    /// The file backing this connection: the database path, or the private
+    /// temporary file used to emulate `:memory:`.
+    pub(crate) fn backing_path(&self) -> Option<&Path> {
+        self.temp_path
+            .as_deref()
+            .or_else(|| self.pager.as_ref().and_then(Pager::path))
+    }
+}
+
+/// Counter for unique temporary database names.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_database_path() -> PathBuf {
+    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    std::env::temp_dir().join(format!(
+        "rusty-sqlite-{}-{nanos}-{sequence}.db",
+        std::process::id()
+    ))
+}
+
+/// Removes the temporary database and its journal/WAL sidecars.
+fn remove_temp_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
+/// Opens a connection. `filename` is `None` for a private temporary
+/// database, matching SQLite's `NULL`/empty filename behaviour.
+fn open(filename: Option<&str>, flags: c_int) -> (Box<sqlite3>, c_int) {
+    let mut handle = Box::new(sqlite3::new());
+
+    if flags & SQLITE_OPEN_URI != 0 && filename.is_some_and(|name| name.starts_with("file:")) {
+        let message = "URI filenames are not supported yet";
+        handle.set_error(SQLITE_CANTOPEN, message);
+        return (handle, SQLITE_CANTOPEN);
+    }
+
+    let readonly = flags & SQLITE_OPEN_READONLY != 0 && flags & SQLITE_OPEN_READWRITE == 0;
+    let in_memory = filename.is_none()
+        || filename == Some("")
+        || filename == Some(":memory:")
+        || flags & SQLITE_OPEN_MEMORY != 0;
+
+    let result = if in_memory {
+        let path = temp_database_path();
+        match Pager::open_or_create(&path) {
+            Ok(pager) => {
+                handle.temp_path = Some(path);
+                Ok(pager)
+            }
+            Err(err) => {
+                remove_temp_files(&path);
+                Err(err)
+            }
+        }
+    } else {
+        let path = Path::new(filename.unwrap_or_default());
+        if readonly {
+            Pager::open(path)
+        } else {
+            Pager::open_or_create(path)
+        }
+    };
+
+    match result {
+        Ok(pager) => {
+            handle.pager = Some(pager);
+            (handle, SQLITE_OK)
+        }
+        Err(err) => {
+            let code = code_for(&err);
+            // A missing file in read-only mode is the usual "cannot open",
+            // not a generic logic error.
+            let code = if code == crate::error::SQLITE_IOERR {
+                SQLITE_CANTOPEN
+            } else {
+                code
+            };
+            handle.set_error(code, message_for(&err));
+            (handle, code)
+        }
+    }
+}
+
+/// Converts an optional C filename into a UTF-8 string.
+///
+/// # Safety
+///
+/// `filename` must be either NULL or a valid NUL-terminated C string.
+unsafe fn filename_str(filename: *const c_char) -> Result<Option<String>, ()> {
+    if filename.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: the caller guarantees a valid NUL-terminated string.
+    let bytes = unsafe { CStr::from_ptr(filename) }.to_bytes();
+    std::str::from_utf8(bytes)
+        .map(|name| Some(name.to_owned()))
+        .map_err(|_| ())
+}
+
+/// Opens a database connection (`sqlite3_open`).
+///
+/// # Safety
+///
+/// `filename` must be NULL or a valid NUL-terminated C string, and `pp_db`
+/// must be NULL or point to writable storage for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut sqlite3) -> c_int {
+    // SAFETY: forwarded contract from the caller.
+    unsafe {
+        sqlite3_open_v2(
+            filename,
+            pp_db,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+            std::ptr::null(),
+        )
+    }
+}
+
+/// Opens a database connection with flags (`sqlite3_open_v2`).
+///
+/// `z_vfs` is accepted and ignored; only the engine's default pager is
+/// available. `SQLITE_OPEN_URI` filenames are refused for now.
+///
+/// # Safety
+///
+/// `filename` must be NULL or a valid NUL-terminated C string, `z_vfs`
+/// must be NULL or a valid NUL-terminated C string, and `pp_db` must be
+/// NULL or point to writable storage for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_open_v2(
+    filename: *const c_char,
+    pp_db: *mut *mut sqlite3,
+    flags: c_int,
+    _z_vfs: *const c_char,
+) -> c_int {
+    if pp_db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: pp_db is non-null and writable per the caller contract.
+    unsafe { *pp_db = std::ptr::null_mut() };
+
+    // SAFETY: filename is NULL or a valid C string per the caller contract.
+    let name = match unsafe { filename_str(filename) } {
+        Ok(name) => name,
+        Err(()) => {
+            let (mut handle, code) = open(None, flags);
+            handle.set_error(SQLITE_CANTOPEN, "filename is not valid UTF-8");
+            // SAFETY: pp_db is non-null and writable.
+            unsafe { *pp_db = Box::into_raw(handle) };
+            return code;
+        }
+    };
+
+    let (handle, code) = open(name.as_deref(), flags);
+    // SAFETY: pp_db is non-null and writable.
+    unsafe { *pp_db = Box::into_raw(handle) };
+    code
+}
+
+/// Closes a connection and frees it (`sqlite3_close`).
+///
+/// All statements must already be finalized. Returns `SQLITE_OK` even for a
+/// NULL handle, as SQLite does.
+///
+/// # Safety
+///
+/// `db` must be NULL or a pointer returned by `sqlite3_open*` that has not
+/// been closed yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return SQLITE_OK;
+    }
+    // SAFETY: db came from Box::into_raw and is closed once per contract.
+    let handle = unsafe { Box::from_raw(db) };
+    let temp_path = handle.temp_path.clone();
+    drop(handle);
+    if let Some(path) = temp_path {
+        remove_temp_files(&path);
+    }
+    SQLITE_OK
+}
+
+/// The most recent error message for a connection (`sqlite3_errmsg`).
+///
+/// The returned pointer is owned by the connection and stays valid until the
+/// next error or until the connection is closed.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
+    if db.is_null() {
+        return c"out of memory".as_ptr();
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    unsafe { &*db }.last_error.as_ptr()
+}
+
+/// The primary result code of the most recent error (`sqlite3_errcode`).
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_errcode(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    unsafe { &*db }.last_code
+}
+
+/// The extended result code of the most recent error
+/// (`sqlite3_extended_errcode`).
+///
+/// This scaffold only produces primary codes, so it equals
+/// [`sqlite3_errcode`].
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
+    // SAFETY: forwarded contract from the caller.
+    unsafe { sqlite3_errcode(db) }
+}
+
+/// A static English description of a result code (`sqlite3_errstr`).
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_errstr(code: c_int) -> *const c_char {
+    errstr_bytes(code & 0xff).as_ptr().cast::<c_char>()
+}
+
+/// Rows changed by the most recent INSERT/UPDATE/DELETE (`sqlite3_changes`).
+///
+/// The engine does not report a change count, so the FFI layer derives it
+/// from the statement's `RETURNING` rows (it executes tracked DML with an
+/// appended `RETURNING rowid`). Other statements leave the value unchanged,
+/// as SQLite specifies. `NULL` returns 0.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_changes(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return 0;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let changes = unsafe { &*db }.changes;
+    c_int::try_from(changes).unwrap_or(c_int::MAX)
+}
+
+/// Like [`sqlite3_changes`] but 64-bit (`sqlite3_changes64`).
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_changes64(db: *mut sqlite3) -> i64 {
+    if db.is_null() {
+        return 0;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    unsafe { &*db }.changes
+}
+
+/// Total rows changed on this connection (`sqlite3_total_changes`).
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_total_changes(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return 0;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let total = unsafe { &*db }.total_changes;
+    c_int::try_from(total).unwrap_or(c_int::MAX)
+}
+
+/// Like [`sqlite3_total_changes`] but 64-bit (`sqlite3_total_changes64`).
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_total_changes64(db: *mut sqlite3) -> i64 {
+    if db.is_null() {
+        return 0;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    unsafe { &*db }.total_changes
+}
+
+/// Rowid of the most recent successful insert (`sqlite3_last_insert_rowid`).
+///
+/// Tracked through the `RETURNING rowid` rows the FFI layer requests for
+/// ordinary rowid-table inserts. Inserts the engine cannot return a rowid
+/// for (WITHOUT ROWID tables, views) leave the previous value in place,
+/// matching SQLite's "not modified" wording.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64 {
+    if db.is_null() {
+        return 0;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    unsafe { &*db }.last_insert_rowid
+}
+
+/// Overrides the value returned by [`sqlite3_last_insert_rowid`]
+/// (`sqlite3_set_last_insert_rowid`).
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_set_last_insert_rowid(db: *mut sqlite3, rowid: i64) {
+    if db.is_null() {
+        return;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    unsafe { &mut *db }.last_insert_rowid = rowid;
+}
+
+/// Sets how long a locked database is retried before giving up
+/// (`sqlite3_busy_timeout`).
+///
+/// The timeout is consulted when a statement step reports `SQLITE_BUSY`
+/// (sleeping one millisecond between retries); the pager's file locks usually
+/// block in the OS instead of returning busy. A non-positive timeout disables
+/// retries and removes any registered busy handler, as SQLite documents.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_busy_timeout(db: *mut sqlite3, milliseconds: c_int) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let handle = unsafe { &mut *db };
+    handle.busy_timeout_ms = milliseconds.max(0);
+    if milliseconds <= 0 {
+        // A zero timeout removes the busy handler, like SQLite.
+        handle.busy_handler = None;
+        handle.busy_arg = std::ptr::null_mut();
+    }
+    SQLITE_OK
+}

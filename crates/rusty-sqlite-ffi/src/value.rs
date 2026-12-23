@@ -1,0 +1,1127 @@
+//! `sqlite3_value` and `sqlite3_context`: the callback-side of the C ABI.
+//!
+//! Applications only ever see these types through function callbacks, but the
+//! accessor and result setters are implemented in full so that a future
+//! engine dispatch hook can drive them. Every accessor accepts a NULL handle
+//! and returns SQLite's default (NULL/0) instead of dereferencing it.
+
+use core::ffi::{c_char, c_int, c_void};
+use std::{ptr, slice};
+
+use rusty_sqlite::storage::record::Value;
+
+use crate::{
+    SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_TEXT, SQLITE_TOOBIG,
+    db::sqlite3, sqlite3_destructor_type,
+};
+
+/// An opaque SQL value, the C-side `sqlite3_value`.
+pub struct sqlite3_value {
+    pub(crate) value: Value,
+    text_cache: Option<Vec<u8>>,
+    text16_cache: Option<Vec<u8>>,
+    text16le_cache: Option<Vec<u8>>,
+    text16be_cache: Option<Vec<u8>>,
+    blob_cache: Option<Vec<u8>>,
+}
+
+impl sqlite3_value {
+    pub(crate) fn new(value: Value) -> Self {
+        Self {
+            value,
+            text_cache: None,
+            text16_cache: None,
+            text16le_cache: None,
+            text16be_cache: None,
+            blob_cache: None,
+        }
+    }
+
+    fn text(&mut self) -> Option<&[u8]> {
+        if self.text_cache.is_none() {
+            self.text_cache = value_text_bytes(&self.value);
+        }
+        self.text_cache.as_deref()
+    }
+
+    fn text16(&mut self) -> Option<&[u8]> {
+        if self.text16_cache.is_none() {
+            self.text16_cache = value_text16_bytes(&self.value);
+        }
+        self.text16_cache.as_deref()
+    }
+
+    fn text16_endian(&mut self, big_endian: bool) -> Option<&[u8]> {
+        if big_endian == native_big_endian() {
+            return self.text16();
+        }
+        let cache = if big_endian {
+            &mut self.text16be_cache
+        } else {
+            &mut self.text16le_cache
+        };
+        if cache.is_none() {
+            *cache = value_text_string(&self.value).map(|text| utf16_nul(&text, big_endian));
+        }
+        cache.as_deref()
+    }
+
+    fn blob(&mut self) -> Option<&[u8]> {
+        if self.blob_cache.is_none() {
+            self.blob_cache = value_blob_bytes(&self.value);
+        }
+        self.blob_cache.as_deref()
+    }
+}
+
+/// The platform's UTF-16 byte order: big endian on big-endian targets.
+pub(crate) const fn native_big_endian() -> bool {
+    cfg!(target_endian = "big")
+}
+
+/// Decodes a UTF-16 byte string into a Rust `String`.
+///
+/// `bytes` must have an even length. Unpaired surrogates make the result
+/// `None`, matching SQLite's refusal of ill-formed text.
+pub(crate) fn utf16_to_utf8(bytes: &[u8], big_endian: bool) -> Option<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let units = pairs.iter().map(|pair| {
+        if big_endian {
+            u16::from_be_bytes(*pair)
+        } else {
+            u16::from_le_bytes(*pair)
+        }
+    });
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .ok()
+}
+
+/// Encodes a string as UTF-16 bytes (no terminator).
+pub(crate) fn utf8_to_utf16(text: &str, big_endian: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        let pair = if big_endian {
+            unit.to_be_bytes()
+        } else {
+            unit.to_le_bytes()
+        };
+        out.extend_from_slice(&pair);
+    }
+    out
+}
+
+/// A string as NUL-terminated UTF-16 in the platform byte order.
+pub(crate) fn utf16_native_nul(text: &str) -> Vec<u8> {
+    utf16_nul(text, native_big_endian())
+}
+
+/// A string as NUL-terminated UTF-16 in the requested byte order.
+pub(crate) fn utf16_nul(text: &str, big_endian: bool) -> Vec<u8> {
+    let mut out = utf8_to_utf16(text, big_endian);
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// The text form of a value, or `None` for SQL NULL.
+fn value_text_string(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Integer(integer) => Some(integer.to_string()),
+        Value::Real(real) => Some(format_real(*real)),
+        Value::Text(text) => Some(text.clone()),
+        Value::Blob(blob) => Some(String::from_utf8_lossy(blob).into_owned()),
+    }
+}
+
+/// The C UTF-16 text form of a value, NUL-terminated in native byte order.
+pub(crate) fn value_text16_bytes(value: &Value) -> Option<Vec<u8>> {
+    value_text_string(value).map(|text| utf16_native_nul(&text))
+}
+
+/// A function-invocation context, the C-side `sqlite3_context`.
+pub struct sqlite3_context {
+    pub(crate) db: *mut sqlite3,
+    pub(crate) user_data: *mut c_void,
+    result: Value,
+    error: Option<String>,
+    error_code: c_int,
+    subtype: u32,
+    aux: Option<Vec<u8>>,
+    pointer: Option<(*mut c_void, sqlite3_destructor_type)>,
+}
+
+impl Drop for sqlite3_context {
+    fn drop(&mut self) {
+        if let Some((pointer, Some(destructor))) = self.pointer
+            && !pointer.is_null()
+        {
+            // SAFETY: the destructor was registered with this pointer and is
+            // called exactly once when the result is replaced or dropped.
+            unsafe { destructor(pointer) };
+        }
+    }
+}
+
+/// The C text representation of a value, NUL-terminated.
+pub(crate) fn value_text_bytes(value: &Value) -> Option<Vec<u8>> {
+    let mut bytes = match value {
+        Value::Null => return None,
+        Value::Integer(integer) => integer.to_string().into_bytes(),
+        Value::Real(real) => format_real(*real).into_bytes(),
+        Value::Text(text) => text.as_bytes().to_vec(),
+        Value::Blob(blob) => blob.clone(),
+    };
+    bytes.push(0);
+    Some(bytes)
+}
+
+/// The C blob representation of a value, NUL-terminated.
+///
+/// SQLite converts non-BLOB values to text first, so integers and reals
+/// produce their text form and TEXT keeps its bytes.
+pub(crate) fn value_blob_bytes(value: &Value) -> Option<Vec<u8>> {
+    value_text_bytes(value)
+}
+
+/// Renders a REAL the way SQLite's text conversions do (shortest round-trip,
+/// with `.0` kept for integral values).
+pub(crate) fn format_real(real: f64) -> String {
+    if real.is_nan() {
+        return "NULL".to_owned();
+    }
+    if real.is_infinite() {
+        return if real.is_sign_negative() {
+            "-Inf".to_owned()
+        } else {
+            "Inf".to_owned()
+        };
+    }
+    if real.fract() == 0.0 && real.abs() < 1e15 {
+        format!("{real:.1}")
+    } else {
+        format!("{real}")
+    }
+}
+
+/// SQLite's numeric coercion of a value to a 64-bit integer.
+pub(crate) fn value_to_i64(value: &Value) -> i64 {
+    match value {
+        Value::Null => 0,
+        Value::Integer(integer) => *integer,
+        Value::Real(real) => *real as i64,
+        Value::Text(text) => parse_prefix_i64(text),
+        Value::Blob(blob) => parse_prefix_i64(&String::from_utf8_lossy(blob)),
+    }
+}
+
+fn parse_prefix_i64(text: &str) -> i64 {
+    let text = text.trim_start();
+    if let Ok(value) = text.parse::<i64>() {
+        return value;
+    }
+    if let Ok(value) = text.parse::<f64>() {
+        return value as i64;
+    }
+    0
+}
+
+/// SQLite's numeric coercion of a value to a double.
+pub(crate) fn value_to_f64(value: &Value) -> f64 {
+    match value {
+        Value::Null => 0.0,
+        Value::Integer(integer) => *integer as f64,
+        Value::Real(real) => *real,
+        Value::Text(text) => text.trim_start().parse::<f64>().unwrap_or(0.0),
+        Value::Blob(blob) => String::from_utf8_lossy(blob)
+            .trim_start()
+            .parse::<f64>()
+            .unwrap_or(0.0),
+    }
+}
+
+/// Storage class of a value as a `SQLITE_*` constant.
+fn storage_class(value: &Value) -> c_int {
+    match value {
+        Value::Null => SQLITE_NULL,
+        Value::Integer(_) => SQLITE_INTEGER,
+        Value::Real(_) => SQLITE_FLOAT,
+        Value::Text(_) => SQLITE_TEXT,
+        Value::Blob(_) => SQLITE_BLOB,
+    }
+}
+
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_type(value: *mut sqlite3_value) -> c_int {
+    if value.is_null() {
+        return SQLITE_NULL;
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    storage_class(&unsafe { &*value }.value)
+}
+
+/// The numeric storage class after applying NUMERIC affinity
+/// (`sqlite3_value_numeric_type`).
+///
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_numeric_type(value: *mut sqlite3_value) -> c_int {
+    if value.is_null() {
+        return SQLITE_NULL;
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    let value = unsafe { &mut *value };
+    value.value = value
+        .value
+        .apply_affinity(rusty_sqlite::storage::record::Affinity::Numeric);
+    value.text_cache = None;
+    value.text16_cache = None;
+    value.text16le_cache = None;
+    value.text16be_cache = None;
+    value.blob_cache = None;
+    storage_class(&value.value)
+}
+
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_int(value: *mut sqlite3_value) -> c_int {
+    // SAFETY: forwarded contract; value_int64 checks NULL.
+    unsafe { sqlite3_value_int64(value) as c_int }
+}
+
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_int64(value: *mut sqlite3_value) -> i64 {
+    if value.is_null() {
+        return 0;
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    value_to_i64(&unsafe { &*value }.value)
+}
+
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_double(value: *mut sqlite3_value) -> f64 {
+    if value.is_null() {
+        return 0.0;
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    value_to_f64(&unsafe { &*value }.value)
+}
+
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_text(value: *mut sqlite3_value) -> *const c_char {
+    if value.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    let value = unsafe { &mut *value };
+    value
+        .text()
+        .map_or(ptr::null(), |bytes| bytes.as_ptr().cast::<c_char>())
+}
+
+/// UTF-16 text form of a value in the platform byte order
+/// (`sqlite3_value_text16`).
+///
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_text16(value: *mut sqlite3_value) -> *const c_void {
+    if value.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    let value = unsafe { &mut *value };
+    value
+        .text16()
+        .map_or(ptr::null(), |bytes| bytes.as_ptr().cast::<c_void>())
+}
+
+/// UTF-16LE text form of a value (`sqlite3_value_text16le`).
+///
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_text16le(value: *mut sqlite3_value) -> *const c_void {
+    if value.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    let value = unsafe { &mut *value };
+    value
+        .text16_endian(false)
+        .map_or(ptr::null(), |bytes| bytes.as_ptr().cast::<c_void>())
+}
+
+/// UTF-16BE text form of a value (`sqlite3_value_text16be`).
+///
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_text16be(value: *mut sqlite3_value) -> *const c_void {
+    if value.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    let value = unsafe { &mut *value };
+    value
+        .text16_endian(true)
+        .map_or(ptr::null(), |bytes| bytes.as_ptr().cast::<c_void>())
+}
+
+/// Size in bytes of the UTF-16 text form of a value, excluding the
+/// terminator (`sqlite3_value_bytes16`).
+///
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_bytes16(value: *mut sqlite3_value) -> c_int {
+    if value.is_null() {
+        return 0;
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    let value = unsafe { &mut *value };
+    let length = value
+        .text16()
+        .map_or(0, |bytes| bytes.len().saturating_sub(2));
+    c_int::try_from(length).unwrap_or(c_int::MAX)
+}
+
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_blob(value: *mut sqlite3_value) -> *const c_void {
+    if value.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    let value = unsafe { &mut *value };
+    value
+        .blob()
+        .map_or(ptr::null(), |bytes| bytes.as_ptr().cast::<c_void>())
+}
+
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_bytes(value: *mut sqlite3_value) -> c_int {
+    if value.is_null() {
+        return 0;
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    let value = unsafe { &mut *value };
+    let length = value
+        .text()
+        .map_or(0, |bytes| bytes.len().saturating_sub(1));
+    c_int::try_from(length).unwrap_or(c_int::MAX)
+}
+
+/// Pointer payload of a value (`sqlite3_value_pointer`).
+///
+/// Pointer values are not representable in this ABI yet, so this always
+/// returns NULL.
+///
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`; `type_name` must be NULL or
+/// a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_pointer(
+    value: *mut sqlite3_value,
+    _type_name: *const c_char,
+) -> *mut c_void {
+    let _ = value;
+    ptr::null_mut()
+}
+
+/// Subtype of a value (`sqlite3_value_subtype`); always 0 here.
+///
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_subtype(value: *mut sqlite3_value) -> u32 {
+    let _ = value;
+    0
+}
+
+/// Duplicates a value (`sqlite3_value_dup`).
+///
+/// The result is owned by the caller and must be freed with
+/// [`sqlite3_value_free`].
+///
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_dup(value: *const sqlite3_value) -> *mut sqlite3_value {
+    if value.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    let value = unsafe { &*value };
+    Box::into_raw(Box::new(sqlite3_value::new(value.value.clone())))
+}
+
+/// Frees a copy made by [`sqlite3_value_dup`] (`sqlite3_value_free`).
+///
+/// # Safety
+///
+/// `value` must be NULL or a pointer returned by `sqlite3_value_dup` that has
+/// not been freed yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_free(value: *mut sqlite3_value) {
+    if value.is_null() {
+        return;
+    }
+    // SAFETY: value came from Box::into_raw in sqlite3_value_dup.
+    drop(unsafe { Box::from_raw(value) });
+}
+
+/// Replaces the context's result with SQL NULL (`sqlite3_result_null`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_null(context: *mut sqlite3_context) {
+    if let Some(context) = unsafe { context_mut(context) } {
+        context.result = Value::Null;
+    }
+}
+
+/// Sets an integer result (`sqlite3_result_int`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_int(context: *mut sqlite3_context, value: c_int) {
+    // SAFETY: context is NULL or valid; result_int64 checks NULL.
+    unsafe { sqlite3_result_int64(context, i64::from(value)) };
+}
+
+/// Sets a 64-bit integer result (`sqlite3_result_int64`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_int64(context: *mut sqlite3_context, value: i64) {
+    if let Some(context) = unsafe { context_mut(context) } {
+        context.result = Value::Integer(value);
+    }
+}
+
+/// Sets a double result (`sqlite3_result_double`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_double(context: *mut sqlite3_context, value: f64) {
+    if let Some(context) = unsafe { context_mut(context) } {
+        context.result = Value::Real(value);
+    }
+}
+
+/// Sets a text result (`sqlite3_result_text`).
+///
+/// The bytes are copied, so `destructor` is accepted and ignored. Non-UTF-8
+/// input is stored lossily because the engine's text is a Rust `String`.
+///
+/// # Safety
+///
+/// `context` must be NULL or live; `text` must be NULL or point to at least
+/// `n` readable bytes (or a NUL-terminated string when `n` is negative).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_text(
+    context: *mut sqlite3_context,
+    text: *const c_char,
+    n: c_int,
+    _destructor: sqlite3_destructor_type,
+) {
+    let Some(context) = (unsafe { context_mut(context) }) else {
+        return;
+    };
+    if text.is_null() {
+        context.result = Value::Null;
+        return;
+    }
+    // SAFETY: text points to readable bytes per the caller contract.
+    let bytes = unsafe {
+        if n < 0 {
+            std::ffi::CStr::from_ptr(text).to_bytes()
+        } else {
+            slice::from_raw_parts(text.cast::<u8>(), n as usize)
+        }
+    };
+    context.result = Value::Text(String::from_utf8_lossy(bytes).into_owned());
+}
+
+/// Reads a UTF-16 argument: `n` bytes, or up to the first NUL unit when
+/// negative.
+///
+/// # Safety
+///
+/// `text` must point to the readable bytes described by `n`.
+unsafe fn utf16_arg<'a>(text: *const c_void, n: c_int) -> &'a [u8] {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if n < 0 {
+            let mut length = 0usize;
+            loop {
+                let unit = slice::from_raw_parts(text.cast::<u8>().add(length), 2);
+                if unit[0] == 0 && unit[1] == 0 {
+                    break;
+                }
+                length += 2;
+            }
+            slice::from_raw_parts(text.cast::<u8>(), length)
+        } else {
+            slice::from_raw_parts(text.cast::<u8>(), n as usize)
+        }
+    }
+}
+
+/// Shared body of the `sqlite3_result_text16*` family.
+///
+/// # Safety
+///
+/// `context` must be NULL or live and `text` must be NULL or readable.
+unsafe fn result_text16(
+    context: *mut sqlite3_context,
+    text: *const c_void,
+    n: c_int,
+    big_endian: bool,
+) {
+    let Some(context) = (unsafe { context_mut(context) }) else {
+        return;
+    };
+    if text.is_null() {
+        context.result = Value::Null;
+        return;
+    }
+    // SAFETY: text is readable per the caller contract.
+    let bytes = unsafe { utf16_arg(text, n) };
+    match utf16_to_utf8(bytes, big_endian) {
+        Some(text) => context.result = Value::Text(text),
+        None => context.error = Some("result text is not valid UTF-16".to_owned()),
+    }
+}
+
+/// Sets a UTF-16 text result in the platform byte order
+/// (`sqlite3_result_text16`).
+///
+/// # Safety
+///
+/// `context` must be NULL or live; `text` must be NULL or point to at least
+/// `n` readable bytes (or a NUL-terminated UTF-16 string when `n` is negative).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_text16(
+    context: *mut sqlite3_context,
+    text: *const c_void,
+    n: c_int,
+    _destructor: sqlite3_destructor_type,
+) {
+    // SAFETY: forwarded contract from the caller.
+    unsafe { result_text16(context, text, n, native_big_endian()) };
+}
+
+/// Sets a UTF-16LE text result (`sqlite3_result_text16le`).
+///
+/// # Safety
+///
+/// See [`sqlite3_result_text16`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_text16le(
+    context: *mut sqlite3_context,
+    text: *const c_void,
+    n: c_int,
+    _destructor: sqlite3_destructor_type,
+) {
+    // SAFETY: forwarded contract from the caller.
+    unsafe { result_text16(context, text, n, false) };
+}
+
+/// Sets a UTF-16BE text result (`sqlite3_result_text16be`).
+///
+/// # Safety
+///
+/// See [`sqlite3_result_text16`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_text16be(
+    context: *mut sqlite3_context,
+    text: *const c_void,
+    n: c_int,
+    _destructor: sqlite3_destructor_type,
+) {
+    // SAFETY: forwarded contract from the caller.
+    unsafe { result_text16(context, text, n, true) };
+}
+
+/// Sets a blob result (`sqlite3_result_blob`).
+///
+/// The bytes are copied, so `destructor` is accepted and ignored.
+///
+/// # Safety
+///
+/// `context` must be NULL or live; `blob` must be NULL or point to at least
+/// `n` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_blob(
+    context: *mut sqlite3_context,
+    blob: *const c_void,
+    n: c_int,
+    _destructor: sqlite3_destructor_type,
+) {
+    let Some(context) = (unsafe { context_mut(context) }) else {
+        return;
+    };
+    if blob.is_null() {
+        context.result = Value::Null;
+        return;
+    }
+    // SAFETY: blob points to readable bytes per the caller contract.
+    let bytes = unsafe { slice::from_raw_parts(blob.cast::<u8>(), n.max(0) as usize) };
+    context.result = Value::Blob(bytes.to_vec());
+}
+
+/// Sets a text result with an explicit encoding (`sqlite3_result_text64`).
+///
+/// Only `SQLITE_UTF8` is supported; other encodings set `SQLITE_ERROR`.
+///
+/// # Safety
+///
+/// See [`sqlite3_result_text`]; `n` is the byte count.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_text64(
+    context: *mut sqlite3_context,
+    text: *const c_char,
+    n: u64,
+    destructor: sqlite3_destructor_type,
+    encoding: u8,
+) {
+    if encoding != crate::SQLITE_UTF8 as u8 {
+        // SAFETY: context is NULL or live.
+        unsafe {
+            sqlite3_result_error(context, c"only UTF-8 text is supported".as_ptr(), -1);
+        }
+        return;
+    }
+    let Ok(n) = c_int::try_from(n) else {
+        // SAFETY: context is NULL or live.
+        unsafe { sqlite3_result_error_toobig(context) };
+        return;
+    };
+    // SAFETY: forwarded contract from the caller.
+    unsafe { sqlite3_result_text(context, text, n, destructor) };
+}
+
+/// Sets a blob result with a 64-bit length (`sqlite3_result_blob64`).
+///
+/// # Safety
+///
+/// See [`sqlite3_result_blob`]; `n` is the byte count.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_blob64(
+    context: *mut sqlite3_context,
+    blob: *const c_void,
+    n: u64,
+    destructor: sqlite3_destructor_type,
+) {
+    let Ok(n) = c_int::try_from(n) else {
+        // SAFETY: context is NULL or live.
+        unsafe { sqlite3_result_error_toobig(context) };
+        return;
+    };
+    // SAFETY: forwarded contract from the caller.
+    unsafe { sqlite3_result_blob(context, blob, n, destructor) };
+}
+
+/// Sets a zero-filled blob result (`sqlite3_result_zeroblob`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_zeroblob(context: *mut sqlite3_context, n: c_int) {
+    if let Some(context) = unsafe { context_mut(context) } {
+        context.result = Value::Blob(vec![0; n.max(0) as usize]);
+    }
+}
+
+/// Sets a zero-filled blob result with a 64-bit length
+/// (`sqlite3_result_zeroblob64`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_zeroblob64(context: *mut sqlite3_context, n: u64) {
+    let Ok(n) = c_int::try_from(n) else {
+        // SAFETY: context is NULL or live.
+        unsafe { sqlite3_result_error_toobig(context) };
+        return;
+    };
+    // SAFETY: forwarded contract.
+    unsafe { sqlite3_result_zeroblob(context, n) };
+}
+
+/// Copies another value into the result (`sqlite3_result_value`).
+///
+/// # Safety
+///
+/// `context` must be NULL or live; `value` must be NULL or a live
+/// `sqlite3_value`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_value(
+    context: *mut sqlite3_context,
+    value: *mut sqlite3_value,
+) {
+    let Some(context) = (unsafe { context_mut(context) }) else {
+        return;
+    };
+    if value.is_null() {
+        context.result = Value::Null;
+        return;
+    }
+    // SAFETY: value is a live handle per the caller contract.
+    context.result = unsafe { &*value }.value.clone();
+}
+
+/// Sets an error result with a message (`sqlite3_result_error`).
+///
+/// # Safety
+///
+/// `context` must be NULL or live; `message` must be NULL or point to at
+/// least `n` readable bytes (or a NUL-terminated string when `n` is negative).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_error(
+    context: *mut sqlite3_context,
+    message: *const c_char,
+    n: c_int,
+) {
+    let Some(context) = (unsafe { context_mut(context) }) else {
+        return;
+    };
+    if message.is_null() {
+        context.error = Some(String::new());
+        return;
+    }
+    // SAFETY: message points to readable bytes per the caller contract.
+    let bytes = unsafe {
+        if n < 0 {
+            std::ffi::CStr::from_ptr(message).to_bytes()
+        } else {
+            slice::from_raw_parts(message.cast::<u8>(), n as usize)
+        }
+    };
+    context.error = Some(String::from_utf8_lossy(bytes).into_owned());
+    context.result = Value::Null;
+}
+
+/// Overrides the result code of an error result (`sqlite3_result_error_code`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_error_code(context: *mut sqlite3_context, code: c_int) {
+    if let Some(context) = unsafe { context_mut(context) } {
+        context.error_code = code;
+    }
+}
+
+/// Reports an out-of-memory error (`sqlite3_result_error_nomem`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_error_nomem(context: *mut sqlite3_context) {
+    if let Some(context) = unsafe { context_mut(context) } {
+        context.error_code = crate::SQLITE_NOMEM;
+    }
+}
+
+/// Reports a too-large result error (`sqlite3_result_error_toobig`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_error_toobig(context: *mut sqlite3_context) {
+    if let Some(context) = unsafe { context_mut(context) } {
+        context.error_code = SQLITE_TOOBIG;
+    }
+}
+
+/// Sets the result subtype (`sqlite3_result_subtype`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_subtype(context: *mut sqlite3_context, subtype: u32) {
+    if let Some(context) = unsafe { context_mut(context) } {
+        context.subtype = subtype;
+    }
+}
+
+/// Sets a pointer result (`sqlite3_result_pointer`).
+///
+/// The destructor runs when the result is replaced or the context is dropped.
+///
+/// # Safety
+///
+/// `context` must be NULL or live; `pointer` must be NULL or valid for
+/// `destructor`, and `type_name` must be NULL or a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_pointer(
+    context: *mut sqlite3_context,
+    pointer: *mut c_void,
+    _type_name: *const c_char,
+    destructor: sqlite3_destructor_type,
+) {
+    let Some(context) = (unsafe { context_mut(context) }) else {
+        return;
+    };
+    if let Some((old, Some(old_destructor))) = context.pointer.take()
+        && !old.is_null()
+    {
+        // SAFETY: the old pointer was paired with this destructor.
+        unsafe { old_destructor(old) };
+    }
+    context.pointer = Some((pointer, destructor));
+    context.result = Value::Null;
+}
+
+/// Aggregate state storage (`sqlite3_aggregate_context`).
+///
+/// Allocates `n_bytes` of zeroed state on first use and returns the same
+/// buffer on later calls. `n_bytes == 0` only queries the existing buffer.
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_aggregate_context(
+    context: *mut sqlite3_context,
+    n_bytes: c_int,
+) -> *mut c_void {
+    let Some(context) = (unsafe { context_mut(context) }) else {
+        return ptr::null_mut();
+    };
+    if n_bytes <= 0 {
+        return context
+            .aux
+            .as_mut()
+            .map_or(ptr::null_mut(), |buffer| buffer.as_mut_ptr().cast());
+    }
+    let buffer = context.aux.get_or_insert_with(|| vec![0; n_bytes as usize]);
+    buffer.as_mut_ptr().cast()
+}
+
+/// Application data registered with the function (`sqlite3_user_data`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_user_data(context: *mut sqlite3_context) -> *mut c_void {
+    match unsafe { context_mut(context) } {
+        Some(context) => context.user_data,
+        None => ptr::null_mut(),
+    }
+}
+
+/// The connection a context belongs to (`sqlite3_context_db_handle`).
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_context_db_handle(context: *mut sqlite3_context) -> *mut sqlite3 {
+    match unsafe { context_mut(context) } {
+        Some(context) => context.db,
+        None => ptr::null_mut(),
+    }
+}
+
+/// Looks up a mutable context, or `None` for NULL.
+///
+/// # Safety
+///
+/// `context` must be NULL or a valid pointer to a live `sqlite3_context`.
+unsafe fn context_mut<'a>(context: *mut sqlite3_context) -> Option<&'a mut sqlite3_context> {
+    if context.is_null() {
+        None
+    } else {
+        // SAFETY: non-null and valid per the caller contract.
+        Some(unsafe { &mut *context })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context() -> sqlite3_context {
+        sqlite3_context {
+            db: ptr::null_mut(),
+            user_data: ptr::null_mut(),
+            result: Value::Null,
+            error: None,
+            error_code: 0,
+            subtype: 0,
+            aux: None,
+            pointer: None,
+        }
+    }
+
+    #[test]
+    fn value_accessors_convert_like_sqlite() {
+        let mut value = sqlite3_value::new(Value::Integer(42));
+        // SAFETY: value is a live stack value.
+        unsafe {
+            assert_eq!(sqlite3_value_type(&mut value), SQLITE_INTEGER);
+            assert_eq!(sqlite3_value_int64(&mut value), 42);
+            assert_eq!(sqlite3_value_double(&mut value), 42.0);
+            let text = sqlite3_value_text(&mut value);
+            assert_eq!(std::ffi::CStr::from_ptr(text.cast()).to_bytes(), b"42");
+            assert_eq!(sqlite3_value_bytes(&mut value), 2);
+        }
+    }
+
+    #[test]
+    fn value_blob_converts_text_and_numbers() {
+        let mut value = sqlite3_value::new(Value::Text("hi".to_owned()));
+        // SAFETY: value is a live stack value.
+        unsafe {
+            assert_eq!(sqlite3_value_type(&mut value), SQLITE_TEXT);
+            let blob = sqlite3_value_blob(&mut value);
+            assert_eq!(slice::from_raw_parts(blob.cast::<u8>(), 2), b"hi");
+        }
+    }
+
+    #[test]
+    fn result_setters_fill_the_context() {
+        let mut context = context();
+        // SAFETY: context is a live stack value; the string literal is valid.
+        unsafe {
+            sqlite3_result_int(&mut context, 7);
+            assert_eq!(context.result, Value::Integer(7));
+            sqlite3_result_double(&mut context, 1.5);
+            assert_eq!(context.result, Value::Real(1.5));
+            sqlite3_result_text(&mut context, c"abc".as_ptr(), -1, None);
+            assert_eq!(context.result, Value::Text("abc".to_owned()));
+            sqlite3_result_zeroblob(&mut context, 3);
+            assert_eq!(context.result, Value::Blob(vec![0, 0, 0]));
+            sqlite3_result_error(&mut context, c"bad".as_ptr(), -1);
+            assert_eq!(context.error.as_deref(), Some("bad"));
+        }
+    }
+
+    #[test]
+    fn aggregate_context_is_stable_and_zeroed() {
+        let mut context = context();
+        // SAFETY: context is a live stack value.
+        unsafe {
+            let first = sqlite3_aggregate_context(&mut context, 8).cast::<u8>();
+            assert!(!first.is_null());
+            assert_eq!(slice::from_raw_parts(first, 8), &[0u8; 8]);
+            *first = 9;
+            let second = sqlite3_aggregate_context(&mut context, 8).cast::<u8>();
+            assert_eq!(first, second);
+            assert_eq!(*second, 9);
+        }
+    }
+
+    #[test]
+    fn real_formatting_keeps_integral_dot_zero() {
+        assert_eq!(format_real(1.0), "1.0");
+        assert_eq!(format_real(1.5), "1.5");
+        assert_eq!(format_real(f64::NAN), "NULL");
+    }
+
+    #[test]
+    fn invalid_utf8_result_text_is_lossy() {
+        let mut context = context();
+        let bytes = [0xffu8, b'a'];
+        // SAFETY: bytes is a valid 2-byte buffer; context is live.
+        unsafe {
+            sqlite3_result_text(&mut context, bytes.as_ptr().cast(), 2, None);
+        }
+        assert!(matches!(context.result, Value::Text(ref text) if text.ends_with('a')));
+    }
+
+    #[test]
+    fn utf16_value_and_result_accessors() {
+        let mut value = sqlite3_value::new(Value::Text("hé".to_owned()));
+        // SAFETY: value is a live stack value.
+        unsafe {
+            let native = sqlite3_value_text16(&mut value);
+            assert!(!native.is_null());
+            let bytes = slice::from_raw_parts(native.cast::<u8>(), 6);
+            assert_eq!(
+                utf16_to_utf8(&bytes[..4], native_big_endian()).as_deref(),
+                Some("hé")
+            );
+            assert_eq!(sqlite3_value_bytes16(&mut value), 4);
+
+            let le = sqlite3_value_text16le(&mut value);
+            assert!(!le.is_null());
+            let bytes = slice::from_raw_parts(le.cast::<u8>(), 4);
+            assert_eq!(utf16_to_utf8(bytes, false).as_deref(), Some("hé"));
+            let be = sqlite3_value_text16be(&mut value);
+            assert!(!be.is_null());
+            let bytes = slice::from_raw_parts(be.cast::<u8>(), 4);
+            assert_eq!(utf16_to_utf8(bytes, true).as_deref(), Some("hé"));
+        }
+
+        let mut context = context();
+        let text = utf16_nul("ok", false);
+        // SAFETY: text is a valid UTF-16LE buffer and context is live.
+        unsafe {
+            sqlite3_result_text16le(&mut context, text.as_ptr().cast(), -1, None);
+        }
+        assert_eq!(context.result, Value::Text("ok".to_owned()));
+    }
+
+    #[test]
+    fn value_dup_round_trips() {
+        let value = sqlite3_value::new(Value::Text("x".to_owned()));
+        // SAFETY: value is live; the duplicate is freed once.
+        unsafe {
+            let copy = sqlite3_value_dup(&value);
+            assert!(!copy.is_null());
+            assert_eq!((*copy).value, Value::Text("x".to_owned()));
+            sqlite3_value_free(copy);
+        }
+    }
+}

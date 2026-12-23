@@ -1,0 +1,201 @@
+//! SQLite-compatible C ABI for the `rusty-sqlite` engine.
+//!
+//! This crate is the only place in the project that is allowed to use
+//! `unsafe`: it turns the safe Rust engine into the C functions that a
+//! `sqlite3.h` caller expects. The engine crate itself keeps
+//! `unsafe_code = "forbid"`.
+//!
+//! # Scope (S1-CAP-1, S2-CAP-1 and S5-CAP-1)
+//!
+//! Implemented for real:
+//!
+//! - connection handling: [`sqlite3_open`], [`sqlite3_open_v2`],
+//!   [`sqlite3_close`]
+//! - diagnostics: `sqlite3_errmsg`, `sqlite3_errstr`, `sqlite3_errcode`,
+//!   `sqlite3_extended_errcode`
+//! - statement lifecycle: `sqlite3_prepare_v2`, `sqlite3_step`,
+//!   `sqlite3_finalize`, `sqlite3_reset`
+//! - execution: [`sqlite3_exec`] with its callback, plus [`sqlite3_free`]
+//! - column access: `sqlite3_column_count`, `sqlite3_data_count`,
+//!   `sqlite3_column_name`, `sqlite3_column_type`, `sqlite3_column_text`,
+//!   `sqlite3_column_int`, `sqlite3_column_int64`, `sqlite3_column_double`,
+//!   `sqlite3_column_blob`, `sqlite3_column_bytes`, `sqlite3_column_value`
+//!   and the origin/decltype family
+//! - parameter binding: `sqlite3_bind_null`, `sqlite3_bind_int`,
+//!   `sqlite3_bind_int64`, `sqlite3_bind_double`, `sqlite3_bind_text`,
+//!   `sqlite3_bind_blob`, `sqlite3_bind_value`, `sqlite3_bind_zeroblob`,
+//!   `sqlite3_bind_parameter_count`, `sqlite3_bind_parameter_index`,
+//!   `sqlite3_bind_parameter_name`, `sqlite3_clear_bindings`
+//! - change counters: `sqlite3_changes`, `sqlite3_total_changes`,
+//!   `sqlite3_last_insert_rowid`, `sqlite3_busy_timeout`,
+//!   `sqlite3_busy_handler`
+//! - function/collation registration and the `sqlite3_value_*` /
+//!   `sqlite3_result_*` callback surface
+//! - S5-CAP-1: backup ([`sqlite3_backup_init`]), incremental blob I/O
+//!   ([`sqlite3_blob_open`]), [`sqlite3_serialize`]/[`sqlite3_deserialize`],
+//!   `sqlite3_db_config`, `sqlite3_limit`, `sqlite3_interrupt`, hook
+//!   registration, thread modes/mutexes and the UTF-16 accessor variants
+//!
+//! Deliberately *not* faked: unsupported calls and impossible states return
+//! `SQLITE_MISUSE` or `SQLITE_ERROR` with a message on the connection
+//! instead of pretending to succeed. The engine has no hook to dispatch
+//! registered functions or collations yet, so registration stores them but
+//! SQL calls still report `no such function`; see the crate README. The VFS
+//! surface is not implemented.
+//!
+//! # Memory model
+//!
+//! Handles are heap-allocated (`Box`) and handed to C as raw pointers.
+//! `sqlite3_close`/`sqlite3_finalize` take ownership back. Pointers returned
+//! by `sqlite3_errmsg` and the `sqlite3_column_*` family are borrowed and
+//! stay valid until the next call that changes the same object (or until the
+//! object is closed/finalized), matching SQLite's contract.
+
+#![allow(non_camel_case_types)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod backup;
+mod blob;
+mod config;
+mod db;
+mod error;
+mod exec;
+mod func;
+mod hooks;
+mod memory;
+mod serialize;
+mod stmt;
+mod thread;
+mod value;
+mod version;
+
+pub use backup::{
+    sqlite3_backup, sqlite3_backup_finish, sqlite3_backup_init, sqlite3_backup_pagecount,
+    sqlite3_backup_remaining, sqlite3_backup_step,
+};
+pub use blob::{
+    sqlite3_blob, sqlite3_blob_bytes, sqlite3_blob_close, sqlite3_blob_open, sqlite3_blob_read,
+    sqlite3_blob_reopen, sqlite3_blob_write,
+};
+pub use config::{
+    SQLITE_DBCONFIG_DEFENSIVE, SQLITE_DBCONFIG_DQS_DDL, SQLITE_DBCONFIG_DQS_DML,
+    SQLITE_DBCONFIG_ENABLE_COMMENTS, SQLITE_DBCONFIG_ENABLE_FKEY,
+    SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,
+    SQLITE_DBCONFIG_ENABLE_QPSG, SQLITE_DBCONFIG_ENABLE_TRIGGER,
+    SQLITE_DBCONFIG_LEGACY_ALTER_TABLE, SQLITE_DBCONFIG_LOOKASIDE, SQLITE_DBCONFIG_MAINDBNAME,
+    SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, SQLITE_DBCONFIG_RESET_DATABASE,
+    SQLITE_DBCONFIG_REVERSE_SCANORDER, SQLITE_DBCONFIG_STMT_SCANSTATUS,
+    SQLITE_DBCONFIG_TRIGGER_EQP, SQLITE_DBCONFIG_TRUSTED_SCHEMA, SQLITE_DBCONFIG_WRITABLE_SCHEMA,
+    SQLITE_LIMIT_ATTACHED, SQLITE_LIMIT_COLUMN, SQLITE_LIMIT_COMPOUND_SELECT,
+    SQLITE_LIMIT_EXPR_DEPTH, SQLITE_LIMIT_FUNCTION_ARG, SQLITE_LIMIT_LENGTH,
+    SQLITE_LIMIT_LIKE_PATTERN_LENGTH, SQLITE_LIMIT_SQL_LENGTH, SQLITE_LIMIT_TRIGGER_DEPTH,
+    SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_VDBE_OP, SQLITE_LIMIT_WORKER_THREADS,
+    sqlite3_busy_handler, sqlite3_db_config, sqlite3_db_filename, sqlite3_db_readonly,
+    sqlite3_error_offset, sqlite3_extended_result_codes, sqlite3_interrupt, sqlite3_limit,
+    sqlite3_system_errno,
+};
+pub use db::{
+    sqlite3, sqlite3_busy_timeout, sqlite3_changes, sqlite3_changes64, sqlite3_close,
+    sqlite3_errcode, sqlite3_errmsg, sqlite3_errstr, sqlite3_extended_errcode,
+    sqlite3_last_insert_rowid, sqlite3_open, sqlite3_open_v2, sqlite3_set_last_insert_rowid,
+    sqlite3_total_changes, sqlite3_total_changes64,
+};
+pub use error::{
+    SQLITE_ABORT, SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_CONSTRAINT, SQLITE_CORRUPT, SQLITE_DONE,
+    SQLITE_ERROR, SQLITE_FULL, SQLITE_INTERRUPT, SQLITE_IOERR, SQLITE_LOCKED, SQLITE_MISUSE,
+    SQLITE_NOMEM, SQLITE_NOTADB, SQLITE_NOTFOUND, SQLITE_OK, SQLITE_PERM, SQLITE_RANGE,
+    SQLITE_READONLY, SQLITE_ROW, SQLITE_TOOBIG,
+};
+pub use exec::{ExecCallback, sqlite3_exec};
+pub use func::{
+    XCompare, XDestroy, XFinal, XFunc, XStep, sqlite3_create_collation,
+    sqlite3_create_collation_v2, sqlite3_create_function, sqlite3_create_function_v2,
+};
+pub use hooks::{
+    CommitCallback, PreupdateCallback, RollbackCallback, UpdateCallback, WalCallback,
+    sqlite3_commit_hook, sqlite3_preupdate_hook, sqlite3_rollback_hook, sqlite3_update_hook,
+    sqlite3_wal_autocheckpoint, sqlite3_wal_checkpoint, sqlite3_wal_checkpoint_v2,
+    sqlite3_wal_hook,
+};
+pub use memory::{
+    sqlite3_free, sqlite3_malloc, sqlite3_malloc64, sqlite3_msize, sqlite3_realloc,
+    sqlite3_realloc64,
+};
+pub use serialize::{
+    SQLITE_DESERIALIZE_FREEONCLOSE, SQLITE_DESERIALIZE_READONLY, SQLITE_DESERIALIZE_RESIZEABLE,
+    SQLITE_SERIALIZE_NOCOPY, sqlite3_deserialize, sqlite3_serialize,
+};
+pub use stmt::{
+    sqlite3_bind_blob, sqlite3_bind_blob64, sqlite3_bind_double, sqlite3_bind_int,
+    sqlite3_bind_int64, sqlite3_bind_null, sqlite3_bind_parameter_count,
+    sqlite3_bind_parameter_index, sqlite3_bind_parameter_name, sqlite3_bind_pointer,
+    sqlite3_bind_text, sqlite3_bind_text16, sqlite3_bind_text64, sqlite3_bind_value,
+    sqlite3_bind_zeroblob, sqlite3_bind_zeroblob64, sqlite3_clear_bindings, sqlite3_column_blob,
+    sqlite3_column_bytes, sqlite3_column_bytes16, sqlite3_column_count,
+    sqlite3_column_database_name, sqlite3_column_decltype, sqlite3_column_double,
+    sqlite3_column_int, sqlite3_column_int64, sqlite3_column_name, sqlite3_column_name16,
+    sqlite3_column_origin_name, sqlite3_column_table_name, sqlite3_column_text,
+    sqlite3_column_text16, sqlite3_column_type, sqlite3_column_value, sqlite3_data_count,
+    sqlite3_expanded_sql, sqlite3_finalize, sqlite3_prepare_v2, sqlite3_reset, sqlite3_sql,
+    sqlite3_step, sqlite3_stmt,
+};
+pub use thread::{
+    SQLITE_CONFIG_MULTITHREAD, SQLITE_CONFIG_SERIALIZED, SQLITE_CONFIG_SINGLETHREAD,
+    SQLITE_MUTEX_FAST, SQLITE_MUTEX_RECURSIVE, SQLITE_MUTEX_STATIC_MAIN, sqlite3_config,
+    sqlite3_db_mutex, sqlite3_initialize, sqlite3_mutex, sqlite3_mutex_alloc, sqlite3_mutex_enter,
+    sqlite3_mutex_free, sqlite3_mutex_held, sqlite3_mutex_leave, sqlite3_mutex_notheld,
+    sqlite3_mutex_try, sqlite3_os_end, sqlite3_os_init, sqlite3_shutdown, sqlite3_threadsafe,
+};
+pub use value::*;
+pub use version::{
+    sqlite3_compileoption_get, sqlite3_compileoption_used, sqlite3_libversion,
+    sqlite3_libversion_number, sqlite3_sourceid,
+};
+
+/// The destructor argument of `sqlite3_bind_text`/`sqlite3_bind_blob`.
+///
+/// This implementation always copies the bytes, so the destructor is
+/// accepted and ignored. `SQLITE_STATIC` and `SQLITE_TRANSIENT` therefore
+/// both behave like `SQLITE_TRANSIENT`.
+pub type sqlite3_destructor_type = Option<unsafe extern "C" fn(*mut core::ffi::c_void)>;
+
+/// Column storage class: 64-bit signed integer.
+pub const SQLITE_INTEGER: core::ffi::c_int = 1;
+/// Column storage class: IEEE floating point.
+pub const SQLITE_FLOAT: core::ffi::c_int = 2;
+/// Column storage class: text.
+pub const SQLITE_TEXT: core::ffi::c_int = 3;
+/// Column storage class: blob.
+pub const SQLITE_BLOB: core::ffi::c_int = 4;
+/// Column storage class: NULL.
+pub const SQLITE_NULL: core::ffi::c_int = 5;
+
+/// Text encoding: UTF-8 (the only encoding this ABI supports).
+pub const SQLITE_UTF8: core::ffi::c_int = 1;
+/// Text encoding: UTF-16 little endian (not supported).
+pub const SQLITE_UTF16LE: core::ffi::c_int = 2;
+/// Text encoding: UTF-16 big endian (not supported).
+pub const SQLITE_UTF16BE: core::ffi::c_int = 3;
+/// Text encoding: native UTF-16 (not supported).
+pub const SQLITE_UTF16: core::ffi::c_int = 4;
+/// Text encoding: any.
+pub const SQLITE_ANY: core::ffi::c_int = 5;
+/// `sqlite3_create_function_v2` flag: result depends only on arguments.
+pub const SQLITE_DETERMINISTIC: core::ffi::c_int = 0x0000_0800;
+/// `sqlite3_create_function_v2` flag: only for direct top-level use.
+pub const SQLITE_DIRECTONLY: core::ffi::c_int = 0x0008_0000;
+/// `sqlite3_create_function_v2` flag: harmless, usable anywhere.
+pub const SQLITE_INNOCUOUS: core::ffi::c_int = 0x0020_0000;
+
+/// `sqlite3_open_v2` flag: open read-only.
+pub const SQLITE_OPEN_READONLY: core::ffi::c_int = 0x0000_0001;
+/// `sqlite3_open_v2` flag: open read-write.
+pub const SQLITE_OPEN_READWRITE: core::ffi::c_int = 0x0000_0002;
+/// `sqlite3_open_v2` flag: create the database if it is missing.
+pub const SQLITE_OPEN_CREATE: core::ffi::c_int = 0x0000_0004;
+/// `sqlite3_open_v2` flag: delete the database on close.
+pub const SQLITE_OPEN_DELETEONCLOSE: core::ffi::c_int = 0x0000_0008;
+/// `sqlite3_open_v2` flag: request an in-memory database.
+pub const SQLITE_OPEN_MEMORY: core::ffi::c_int = 0x0000_0080;
+/// `sqlite3_open_v2` flag: `file:` URI filenames (not supported yet).
+pub const SQLITE_OPEN_URI: core::ffi::c_int = 0x0000_0040;
