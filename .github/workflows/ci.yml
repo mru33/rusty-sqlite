@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable, rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # The differential suites run our engine against the reference sqlite3
+      # CLI at "no rust/sqlite3" (relative to the project root) and skip when it
+      # is missing, so the oracle has to be present before `cargo test`.
+      # The prebuilt sqlite-tools-linux-x64 binary requires glibc 2.38+;
+      # ubuntu-latest ships a newer glibc, so it runs there.
+      - name: Fetch SQLite oracle into "no rust/"
+        run: |
+          set -euo pipefail
+          mkdir -p "no rust"
+          cd "no rust"
+          curl -s https://www.sqlite.org/download.html -o download.html
+          TOOLS=$(grep -oE '20[0-9]{2}/sqlite-tools-linux-x64-[0-9]+\.zip' download.html | head -1)
+          rm download.html
+          [ -n "$TOOLS" ] || { echo "could not find SQLite tools download"; exit 1; }
+          curl -LO "https://www.sqlite.org/$TOOLS"
+          unzip -o "$(basename "$TOOLS")"
+          rm -f "$(basename "$TOOLS")"
+          chmod +x sqlite3
+          ./sqlite3 --version
+
+      - name: Test
+        run: cargo test --all-targets
+
+  examples:
+    name: examples
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable, rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Build examples
+        run: cargo build --examples
+
+      - name: Doc tests
+        run: cargo test --doc
