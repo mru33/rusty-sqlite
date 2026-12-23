@@ -241,6 +241,116 @@ fn instead_of_update_and_delete_see_old_and_new() {
 }
 
 #[test]
+fn runaway_recursion_reports_triggers_nested_too_deep() {
+    let dir = temp_dir("recursion_limit");
+    let setup = "PRAGMA recursive_triggers = on;\
+                 CREATE TABLE t(n);\
+                 CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO t VALUES(NEW.n + 1); END;";
+    let mut pager = Pager::open_or_create(dir.join("ours.db")).unwrap();
+    executor::execute_all(&mut pager, setup).unwrap();
+    let err = executor::execute(&mut pager, "INSERT INTO t VALUES(1);").unwrap_err();
+    assert!(
+        err.to_string().contains("triggers nested too deep"),
+        "expected the nesting error, got {err}"
+    );
+    // The aborted statement is rolled back and the connection stays usable.
+    let after = executor::execute_all(&mut pager, "SELECT count(*) FROM t;").unwrap();
+    assert_eq!(render(&after), "0");
+    drop(pager);
+
+    if oracle_available() {
+        let stderr = sqlite3_error(
+            &dir.join("ref.db"),
+            &format!("{setup} INSERT INTO t VALUES(1);"),
+        );
+        assert!(
+            stderr.contains("triggers nested too deep"),
+            "reference said {stderr:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn old_new_are_substituted_in_window_specs() {
+    assert_script(
+        "window_specs",
+        "CREATE TABLE t(a);\
+         CREATE TABLE src(z);\
+         CREATE TABLE log(x);\
+         INSERT INTO src VALUES(10), (20), (30);\
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT count(*) OVER (PARTITION BY NEW.a ORDER BY NEW.a) FROM src;\
+             INSERT INTO log SELECT count(*) OVER w FROM src WINDOW w AS (PARTITION BY NEW.a);\
+             INSERT INTO log SELECT count(*) FILTER (WHERE NEW.a > 0) OVER (PARTITION BY NEW.a) FROM src;\
+         END;\
+         INSERT INTO t VALUES(5);\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn old_new_are_substituted_in_upsert_clauses() {
+    assert_script(
+        "upsert_old_new",
+        "CREATE TABLE u(k PRIMARY KEY, v);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER ui AFTER INSERT ON u BEGIN \
+             INSERT INTO u VALUES(NEW.k, NEW.v) ON CONFLICT(k) DO UPDATE SET v = NEW.v + 100;\
+             INSERT INTO log VALUES('i ' || NEW.v);\
+         END;\
+         INSERT INTO u VALUES(1, 5);\
+         CREATE TABLE w(k PRIMARY KEY, v);\
+         CREATE TRIGGER wu AFTER UPDATE ON w BEGIN \
+             INSERT INTO w VALUES(OLD.k, OLD.v) ON CONFLICT(k) DO UPDATE SET v = OLD.v + NEW.v;\
+         END;\
+         INSERT INTO w VALUES(1, 10);\
+         UPDATE w SET v = 3;\
+         SELECT 'u', k, v FROM u;\
+         SELECT 'w', k, v FROM w;\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
+fn raise_in_when_clause_is_handled_directly() {
+    assert_script(
+        "raise_when_direct",
+        "CREATE TABLE t(a);\
+         CREATE TRIGGER tr BEFORE INSERT ON t WHEN RAISE(IGNORE) BEGIN SELECT 1; END;\
+         INSERT INTO t VALUES(1), (2);\
+         SELECT count(*) FROM t;",
+    );
+}
+
+#[test]
+fn raise_abort_in_when_clause_fails_the_statement() {
+    assert_error(
+        "raise_when_abort_direct",
+        "CREATE TABLE t(a);\
+         CREATE TRIGGER tr BEFORE INSERT ON t WHEN RAISE(ABORT, 'boom') BEGIN SELECT 1; END;",
+        "INSERT INTO t VALUES(1);",
+        "boom",
+    );
+}
+
+#[test]
+fn raise_ignore_in_a_body_subquery_skips_the_row() {
+    assert_script(
+        "ignore_body_subquery",
+        "CREATE TABLE t(a);\
+         CREATE TABLE log(x);\
+         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN \
+             INSERT INTO log SELECT RAISE(IGNORE) WHERE NEW.a = 2;\
+             INSERT INTO log VALUES('row ' || NEW.a);\
+         END;\
+         INSERT INTO t VALUES(1), (2);\
+         SELECT * FROM t;\
+         SELECT * FROM log;",
+    );
+}
+
+#[test]
 fn before_insert_nested_update_does_not_change_new() {
     // The nested UPDATE rewrites the existing row, but NEW keeps the values
     // the INSERT statement supplied.

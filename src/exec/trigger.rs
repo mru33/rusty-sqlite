@@ -5,7 +5,7 @@ use crate::{
     sql::{
         ast::{
             Compound, CreateTrigger, Expr, Literal, Query, RaiseAction, Select, SelectItem,
-            Statement, TableSource, TriggerEvent, TriggerTiming,
+            Statement, TableSource, TriggerEvent, TriggerTiming, UpsertAction, WindowSpec,
         },
         parser,
     },
@@ -21,8 +21,11 @@ use super::{
     executor,
 };
 
-/// SQLite's maximum nesting of trigger programs.
-const MAX_DEPTH: usize = 1000;
+/// SQLite's maximum nesting of trigger programs is 1000, but every nested
+/// program adds executor frames on the native stack. Debug builds overflow the
+/// default 2 MiB test-thread stack well before 1000, so cap nesting lower: the
+/// limit must report "triggers nested too deep" rather than crash.
+const MAX_DEPTH: usize = 32;
 
 /// One row image visible to a trigger as OLD or NEW.
 pub(super) struct RowImage {
@@ -443,9 +446,30 @@ fn substitute_expr(
                 .as_ref()
                 .map(|filter| substitute_expr(filter, old, new, scope).map(Box::new))
                 .transpose()?,
-            window: window.clone(),
+            window: substitute_window(window, old, new, scope)?,
         },
     })
+}
+
+/// Substitutes OLD/NEW in the parts of a window specification that SQLite
+/// substitutes: the `PARTITION BY` and `ORDER BY` expressions.
+///
+/// Frame offsets are left as written because SQLite rejects OLD/NEW there
+/// with "frame starting offset must be a non-negative integer".
+fn substitute_window(
+    window: &WindowSpec,
+    old: Option<&RowImage>,
+    new: Option<&RowImage>,
+    scope: &[String],
+) -> Result<WindowSpec> {
+    let mut window = window.clone();
+    for expr in &mut window.partition_by {
+        *expr = substitute_expr(expr, old, new, scope)?;
+    }
+    for term in &mut window.order_by {
+        term.expr = substitute_expr(&term.expr, old, new, scope)?;
+    }
+    Ok(window)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -494,6 +518,9 @@ fn substitute_select(
     }
     if let Some(having) = &mut select.having {
         *having = substitute_expr(having, old, new, &local)?;
+    }
+    for def in &mut select.window_defs {
+        def.spec = substitute_window(&def.spec, old, new, &local)?;
     }
     for term in &mut select.order_by {
         term.expr = substitute_expr(&term.expr, old, new, &local)?;
@@ -576,6 +603,29 @@ fn substitute_statement(
                     **query = substitute_query(query, old, new, scope)?;
                 }
                 crate::sql::ast::InsertSource::DefaultValues => {}
+            }
+            let mut local = scope.to_vec();
+            local.push(insert.table.clone());
+            for upsert in &mut insert.upserts {
+                if let Some(filter) = upsert
+                    .target
+                    .as_mut()
+                    .and_then(|target| target.filter.as_mut())
+                {
+                    *filter = substitute_expr(filter, old, new, &local)?;
+                }
+                if let UpsertAction::DoUpdate {
+                    assignments,
+                    filter,
+                } = &mut upsert.action
+                {
+                    for (_, expr) in assignments {
+                        *expr = substitute_expr(expr, old, new, &local)?;
+                    }
+                    if let Some(filter) = filter {
+                        *filter = substitute_expr(filter, old, new, &local)?;
+                    }
+                }
             }
             Statement::Insert(insert)
         }
