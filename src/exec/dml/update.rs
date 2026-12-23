@@ -252,6 +252,21 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             }
         }
 
+        // After a REPLACE delete fires DELETE triggers, SQLite rechecks the
+        // uniqueness constraints with ABORT (see the INSERT path).
+        let replace_recheck = pager.recursive_triggers()
+            && (trigger::has(
+                pager,
+                &update.table,
+                TriggerTiming::Before,
+                &TriggerEvent::Delete,
+            )? || trigger::has(
+                pager,
+                &update.table,
+                TriggerTiming::After,
+                &TriggerEvent::Delete,
+            )?);
+        let mut replaced = false;
         if new_rowid != rowid
             && let Some((conflict_rowid, conflict_values)) = source_conflict(
                 pager,
@@ -288,6 +303,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                         );
                         return Err(Error::Constraint(message));
                     }
+                    replaced = true;
                 }
                 other => {
                     let message =
@@ -319,6 +335,15 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             let Some((position, conflict_rowid, conflict_values)) = hit else {
                 break;
             };
+            if replaced && replace_recheck {
+                let message = ConflictSource::Index(position).message(
+                    &update.table,
+                    &def,
+                    &indexes,
+                    alias_index,
+                );
+                return Err(Error::Constraint(message));
+            }
             match action {
                 ConflictAction::Ignore => {
                     insert_index_entries(pager, &indexes, &current, Some(rowid))?;
@@ -349,6 +374,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                         );
                         return Err(Error::Constraint(message));
                     }
+                    replaced = true;
                 }
                 other => {
                     // FAIL keeps this row unchanged, so restore the index
@@ -369,6 +395,10 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         }
         if conflicted {
             continue;
+        }
+
+        if replaced && replace_recheck && new_rowid != rowid {
+            check_rowid_conflict(pager, root, new_rowid, &update.table, alias_index, &def)?;
         }
 
         insert_index_entries(pager, &indexes, &resolved, Some(new_rowid))?;

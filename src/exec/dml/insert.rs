@@ -263,6 +263,22 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         }
 
         let mut inserted = false;
+        // After a REPLACE delete fires DELETE triggers (or foreign key
+        // actions), SQLite rechecks every uniqueness constraint with ABORT:
+        // a trigger may have inserted a row that conflicts again.
+        let replace_recheck = pager.recursive_triggers()
+            && (trigger::has(
+                pager,
+                &table_name,
+                TriggerTiming::Before,
+                &TriggerEvent::Delete,
+            )? || trigger::has(
+                pager,
+                &table_name,
+                TriggerTiming::After,
+                &TriggerEvent::Delete,
+            )?);
+        let mut replaced = false;
         loop {
             let mut hit = None;
             for source in &sources {
@@ -283,6 +299,11 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 inserted = true;
                 break;
             };
+
+            if replaced && replace_recheck {
+                let message = source.message(&table_name, &def, &indexes, alias_index);
+                return Err(Error::Constraint(message));
+            }
 
             if let Some(upsert) = matching_upsert(&insert.upserts, &targets, source) {
                 match &upsert.action {
@@ -335,6 +356,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                         let message = source.message(&table_name, &def, &indexes, alias_index);
                         return Err(Error::Constraint(message));
                     }
+                    replaced = true;
                     if fire {
                         // AFTER DELETE triggers may have inserted rows.
                         allocator.refresh(pager, root)?;

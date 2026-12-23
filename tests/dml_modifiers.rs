@@ -114,6 +114,37 @@ fn ours_script_continuing(db: &Path, sql: &str) -> String {
     render(&results)
 }
 
+/// Runs statements one at a time and keeps going after errors, like the
+/// reference CLI reading from stdin. Each entry is a complete statement, so
+/// trigger bodies may contain semicolons.
+fn ours_statements(db: &Path, statements: &[&str]) -> String {
+    let mut pager = Pager::open_or_create(db).expect("failed to open the database");
+    let mut results = Vec::new();
+    for statement in statements {
+        if let Ok(result) = executor::execute(&mut pager, statement) {
+            results.push(result);
+        }
+    }
+    render(&results)
+}
+
+fn assert_statements(name: &str, statements: &[&str]) {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir(name);
+    let script = statements.join(";\n") + ";\n";
+    let expected = sqlite3_stdin(&dir.join("ref.db"), &script);
+    let actual = ours_statements(&dir.join("ours.db"), statements);
+    assert_eq!(
+        actual.trim_end(),
+        expected.trim_end(),
+        "dml modifier script mismatch for {name}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn assert_script(name: &str, sql: &str) {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -381,5 +412,37 @@ fn upsert_update_honours_before_trigger_changes() {
          INSERT INTO t VALUES(1, 20, 200) ON CONFLICT(id) DO UPDATE SET a = excluded.a \
              RETURNING id, a, b;\
          SELECT * FROM t;",
+    );
+}
+
+// D11: once a REPLACE delete has fired DELETE triggers, a remaining conflict
+// is rechecked with ABORT instead of being replaced again.
+#[test]
+fn replace_rechecks_after_triggers() {
+    assert_statements(
+        "replace_trigger_recheck_insert",
+        &[
+            "PRAGMA recursive_triggers = ON",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, u UNIQUE)",
+            "CREATE TABLE flag(x)",
+            "CREATE TRIGGER ad AFTER DELETE ON t WHEN NOT EXISTS(SELECT 1 FROM flag) \
+             BEGIN INSERT INTO flag VALUES(1); INSERT INTO t VALUES(100, 10); END",
+            "INSERT INTO t VALUES(1, 10)",
+            "INSERT OR REPLACE INTO t VALUES(2, 10)",
+            "SELECT * FROM t ORDER BY id",
+        ],
+    );
+    assert_statements(
+        "replace_trigger_recheck_update",
+        &[
+            "PRAGMA recursive_triggers = ON",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, u UNIQUE)",
+            "CREATE TABLE flag(x)",
+            "CREATE TRIGGER ad AFTER DELETE ON t WHEN NOT EXISTS(SELECT 1 FROM flag) \
+             BEGIN INSERT INTO flag VALUES(1); INSERT INTO t VALUES(100, 10); END",
+            "INSERT INTO t VALUES(1, 10), (2, 20)",
+            "UPDATE OR REPLACE t SET u = 10 WHERE id = 2",
+            "SELECT * FROM t ORDER BY id",
+        ],
     );
 }
