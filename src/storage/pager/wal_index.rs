@@ -13,8 +13,6 @@ use crate::{
 
 use super::{Pager, header::Header};
 
-const AUTO_CHECKPOINT_FRAMES: u32 = 1000;
-
 impl Pager {
     /// Whether a write-ahead log is active for this database.
     #[must_use]
@@ -81,10 +79,12 @@ impl Pager {
         // Bound the log's growth like SQLite's automatic checkpoint. A
         // failed checkpoint keeps the WAL authoritative, so it loses
         // nothing.
-        if self
-            .wal
-            .as_ref()
-            .is_some_and(|wal| wal.mx_frame() >= AUTO_CHECKPOINT_FRAMES)
+        let autocheckpoint = self.settings.wal_autocheckpoint;
+        if autocheckpoint != 0
+            && self
+                .wal
+                .as_ref()
+                .is_some_and(|wal| wal.mx_frame() >= autocheckpoint)
         {
             let _ = self.checkpoint();
         }

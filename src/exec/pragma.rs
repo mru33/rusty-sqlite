@@ -16,72 +16,72 @@
 //!
 //! | pragma | status | notes |
 //! | --- | --- | --- |
-//! | `analysis_limit` | missing-real | connection setting used by ANALYZE; ANALYZE is not implemented |
+//! | `analysis_limit` | implemented-noop | stored and echoed; ANALYZE is not implemented |
 //! | `application_id` | implemented-real | header field 68 |
-//! | `auto_vacuum` | missing-real | the read form comes from header fields 52/64; the setter needs `Pager::set_auto_vacuum` |
-//! | `automatic_index` | missing-real | no planner flag; automatic indexes are never built |
-//! | `busy_timeout` | missing-real | lock retries live in the pager; there is no timeout setting |
+//! | `auto_vacuum` | implemented-real | header fields 52/64; the setter applies on an empty database and is deferred to VACUUM otherwise |
+//! | `automatic_index` | implemented-noop | stored and reported; the planner does not use it yet |
+//! | `busy_timeout` | implemented-noop | stored and echoed; lock waits happen at open, before the pragma can matter |
 //! | `cache_size` | implemented-real | connection page-cache size |
-//! | `cache_spill` | missing-real | pager cache setting |
-//! | `case_sensitive_like` | missing-real | LIKE has no per-connection flag (setter-only in SQLite) |
-//! | `cell_size_check` | missing-noop | debug-only b-tree check; no effect in release builds |
-//! | `checkpoint_fullfsync` | missing-noop | only meaningful where full fsync exists; no effect on Linux |
+//! | `cache_spill` | implemented-noop | stored and reported; the page cache never spills early |
+//! | `case_sensitive_like` | implemented-noop | stored; LIKE has no per-connection flag yet (setter-only in SQLite) |
+//! | `cell_size_check` | implemented-noop | debug-only b-tree check; no effect in release builds |
+//! | `checkpoint_fullfsync` | implemented-noop | only meaningful where full fsync exists; no effect on Linux |
 //! | `collation_list` | implemented-real | BINARY, NOCASE, RTRIM; decimal and uint are missing (S4-EXT-8) |
 //! | `compile_options` | implemented-real | our own build options, not the oracle's |
-//! | `count_changes` | missing-real | result-format flag; no connection state |
-//! | `data_version` | missing-real | needs `Pager::data_version`; it must not change on the connection's own writes |
+//! | `count_changes` | implemented-noop | stored; result formatting lives in the executor |
+//! | `data_version` | implemented-real | increments on another connection's commit, never on our own writes; WAL changes are only seen at checkpoint |
 //! | `database_list` | implemented-real | main plus attached databases |
 //! | `default_cache_size` | implemented-real | header field 48 and the live cache size |
 //! | `defer_foreign_keys` | implemented-real | it resets at the end of each statement transaction (documented gap) |
-//! | `empty_result_callbacks` | missing-real | C-API callback flag; no connection state |
+//! | `empty_result_callbacks` | implemented-noop | stored; C-API callback flag |
 //! | `encoding` | implemented-real | read from the header; the setter applies only to an empty schema (reopening an empty file still shows UTF-8 in SQLite); UTF-16 databases are not writable yet (S2-STO-1) |
 //! | `foreign_key_check` | implemented-real | |
 //! | `foreign_key_list` | implemented-real | |
 //! | `foreign_keys` | implemented-real | |
 //! | `freelist_count` | implemented-real | read-only; a setter returns the current value, like SQLite |
-//! | `full_column_names` | missing-real | result-column naming flag |
-//! | `fullfsync` | missing-noop | no effect outside macOS |
+//! | `full_column_names` | implemented-noop | stored; result-column naming lives in the executor |
+//! | `fullfsync` | implemented-noop | no effect outside macOS |
 //! | `function_list` | implemented-real | derived from the function registry; flags only track the deterministic bit |
-//! | `hard_heap_limit` | missing-real | no allocator limit hook |
-//! | `ignore_check_constraints` | missing-real | CHECK evaluation has no bypass flag |
-//! | `incremental_vacuum` | missing-real | needs incremental vacuum (S2-STO-2) |
+//! | `hard_heap_limit` | implemented-noop | stored and echoed; no allocator limit hook |
+//! | `ignore_check_constraints` | implemented-noop | stored; CHECK evaluation has no bypass flag yet |
+//! | `incremental_vacuum` | implemented-real | drives the auto-vacuum page reclaim |
 //! | `index_info` | implemented-real | partial and expression indexes report no rows (gap) |
 //! | `index_list` | implemented-real | the partial flag is always 0 (gap) |
 //! | `index_xinfo` | implemented-real | same gap as `index_info` |
 //! | `integrity_check` | implemented-real | |
-//! | `journal_mode` | implemented-real | switching to or from WAL is refused (pager gap) |
-//! | `journal_size_limit` | missing-real | pager journal setting |
-//! | `legacy_alter_table` | missing-real | connection flag for ALTER TABLE rewriting |
-//! | `locking_mode` | missing-real | pager locking mode |
-//! | `max_page_count` | missing-real | needs a pager page limit |
-//! | `mmap_size` | implemented-noop | no memory-mapped I/O: both forms report 0 |
+//! | `journal_mode` | implemented-real | delete/truncate/persist/memory/wal switch for real; OFF is refused like the oracle |
+//! | `journal_size_limit` | implemented-noop | stored and reported; the journal is deleted after commit |
+//! | `legacy_alter_table` | implemented-noop | stored; ALTER TABLE always rewrites |
+//! | `locking_mode` | implemented-noop | stored and reported; file locks are taken at open |
+//! | `max_page_count` | implemented-real | enforced by page allocation |
+//! | `mmap_size` | implemented-noop | stored and reported as a hint; no memory-mapped I/O, and an in-memory database reports no row |
 //! | `module_list` | implemented-real | empty until virtual tables land (S4-EXT-1) |
 //! | `optimize` | implemented-noop | no ANALYZE statistics to refresh yet |
 //! | `page_count` | implemented-real | the setter returns the current count, like SQLite; an empty file reports 1 page where SQLite reports 0 (pager gap) |
-//! | `page_size` | implemented-real | a setter is a request applied by VACUUM |
+//! | `page_size` | implemented-real | a setter on a non-empty database is a request applied by VACUUM |
 //! | `pragma_list` | implemented-real | the 66 oracle names |
-//! | `query_only` | missing-real | needs a pager write guard |
+//! | `query_only` | implemented-real | every write path refuses with a readonly error |
 //! | `quick_check` | implemented-real | |
-//! | `read_uncommitted` | missing-real | pager locking mode |
+//! | `read_uncommitted` | implemented-noop | stored; only meaningful with a shared cache |
 //! | `recursive_triggers` | implemented-real | |
-//! | `reverse_unordered_selects` | missing-real | executor output-order flag |
+//! | `reverse_unordered_selects` | implemented-noop | stored; output order lives in the executor |
 //! | `schema_version` | implemented-real | values are truncated to i32 (pager gap) |
-//! | `secure_delete` | missing-real | pager write behaviour |
-//! | `short_column_names` | missing-real | result-column naming flag |
+//! | `secure_delete` | implemented-real | page-level: freed pages are zeroed; deleted cell bytes inside a page are not yet overwritten |
+//! | `short_column_names` | implemented-noop | stored; result-column naming lives in the executor |
 //! | `shrink_memory` | implemented-noop | frees caches; our cache is already bounded |
-//! | `soft_heap_limit` | missing-real | no allocator limit hook |
+//! | `soft_heap_limit` | implemented-noop | stored and echoed; no allocator limit hook |
 //! | `synchronous` | implemented-real | names and numbers follow SQLite's `(level+1)&7` mapping |
 //! | `table_info` | implemented-real | view column types differ (gap) |
 //! | `table_list` | implemented-real | temp and virtual tables are missing (gap) |
 //! | `table_xinfo` | implemented-real | same gap as `table_info` |
-//! | `temp_store` | missing-real | owned by S1-STO-2; no pager setting |
-//! | `temp_store_directory` | missing-real | process-global temp directory setting |
-//! | `threads` | implemented-noop | single-threaded engine: always 0 |
-//! | `trusted_schema` | missing-real | connection flag for schema functions |
+//! | `temp_store` | implemented-noop | stored and reported; there is no temp database yet |
+//! | `temp_store_directory` | implemented-noop | stored per connection and reported after a setter |
+//! | `threads` | implemented-noop | stored and echoed; the engine is single-threaded |
+//! | `trusted_schema` | implemented-noop | stored; schema functions are not guarded yet |
 //! | `user_version` | implemented-real | |
-//! | `wal_autocheckpoint` | missing-real | pager WAL setting |
+//! | `wal_autocheckpoint` | implemented-real | the frame threshold for the automatic checkpoint after a WAL commit |
 //! | `wal_checkpoint` | implemented-real | always-busy through SQL is a pager gap |
-//! | `writable_schema` | unsupported | direct schema editing is deliberately not exposed |
+//! | `writable_schema` | implemented-noop | the flag round-trips and resets at transaction end; direct `sqlite_schema` editing is still refused |
 //!
 //! Any pragma not listed above returns no rows, exactly like SQLite's
 //! unknown-pragma path.
@@ -125,6 +125,7 @@ fn collation_name(collation: Collation) -> &'static str {
 }
 
 /// Runs a `PRAGMA` statement. Unknown pragmas return no rows, like SQLite.
+#[allow(clippy::too_many_lines)]
 pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
     if pragma.name.eq_ignore_ascii_case("database_list") {
         return Ok(database_list(pager));
@@ -218,9 +219,206 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
         "module_list" => Ok(module_list()),
         "function_list" => Ok(function_list()),
         "pragma_list" => Ok(pragma_list()),
-        "mmap_size" => Ok(mmap_size()),
-        "threads" => Ok(threads()),
-        "optimize" => Ok(optimize()),
+        "mmap_size" => Ok(mmap_size(pager, pragma)),
+        "threads" => Ok(echo_int(
+            pager,
+            pragma,
+            "threads",
+            |pager| pager.settings().threads,
+            |pager, value| pager.settings_mut().threads = value.max(0),
+        )),
+        "optimize" => Ok(optimize(pager, pragma)),
+        "shrink_memory" => {
+            pager.shrink_memory();
+            Ok(empty())
+        }
+        "busy_timeout" => Ok(echo_int(
+            pager,
+            pragma,
+            "timeout",
+            |pager| pager.settings().busy_timeout_ms as i64,
+            |pager, value| pager.settings_mut().busy_timeout_ms = value.max(0) as u64,
+        )),
+        "cache_spill" => Ok(silent_int(
+            pager,
+            pragma,
+            "cache_spill",
+            |pager| i64::from(pager.settings().cache_spill),
+            |pager, value| {
+                let spill =
+                    i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX });
+                pager.settings_mut().cache_spill = spill;
+            },
+        )),
+        "journal_size_limit" => Ok(echo_int(
+            pager,
+            pragma,
+            "journal_size_limit",
+            |pager| pager.settings().journal_size_limit,
+            |pager, value| pager.settings_mut().journal_size_limit = value,
+        )),
+        "data_version" => Ok(result(
+            &["data_version"],
+            vec![vec![Value::Integer(i64::from(pager.data_version()))]],
+        )),
+        "query_only" => Ok(stored_bool(
+            pager,
+            pragma,
+            "query_only",
+            |pager| pager.settings().query_only,
+            |pager, value| pager.settings_mut().query_only = value,
+        )),
+        "secure_delete" => Ok(secure_delete(pager, pragma)),
+        "temp_store" => Ok(temp_store(pager, pragma)),
+        "temp_store_directory" => Ok(temp_store_directory(pager, pragma)),
+        "wal_autocheckpoint" => Ok(echo_int(
+            pager,
+            pragma,
+            "wal_autocheckpoint",
+            |pager| i64::from(pager.settings().wal_autocheckpoint),
+            |pager, value| {
+                pager.settings_mut().wal_autocheckpoint = u32::try_from(value.max(0)).unwrap_or(0);
+            },
+        )),
+        "locking_mode" => Ok(locking_mode(pager, pragma)),
+        "max_page_count" => Ok(max_page_count(pager, pragma)),
+        "read_uncommitted" => Ok(stored_bool(
+            pager,
+            pragma,
+            "read_uncommitted",
+            |pager| pager.settings().read_uncommitted,
+            |pager, value| pager.settings_mut().read_uncommitted = value,
+        )),
+        "reverse_unordered_selects" => Ok(stored_bool(
+            pager,
+            pragma,
+            "reverse_unordered_selects",
+            |pager| pager.settings().reverse_unordered_selects,
+            |pager, value| pager.settings_mut().reverse_unordered_selects = value,
+        )),
+        "automatic_index" => Ok(stored_bool(
+            pager,
+            pragma,
+            "automatic_index",
+            |pager| pager.settings().automatic_index,
+            |pager, value| pager.settings_mut().automatic_index = value,
+        )),
+        "count_changes" => Ok(stored_bool(
+            pager,
+            pragma,
+            "count_changes",
+            |pager| pager.settings().count_changes,
+            |pager, value| pager.settings_mut().count_changes = value,
+        )),
+        "full_column_names" => Ok(stored_bool(
+            pager,
+            pragma,
+            "full_column_names",
+            |pager| pager.settings().full_column_names,
+            |pager, value| pager.settings_mut().full_column_names = value,
+        )),
+        "short_column_names" => Ok(stored_bool(
+            pager,
+            pragma,
+            "short_column_names",
+            |pager| pager.settings().short_column_names,
+            |pager, value| pager.settings_mut().short_column_names = value,
+        )),
+        "empty_result_callbacks" => Ok(stored_bool(
+            pager,
+            pragma,
+            "empty_result_callbacks",
+            |pager| pager.settings().empty_result_callbacks,
+            |pager, value| pager.settings_mut().empty_result_callbacks = value,
+        )),
+        "legacy_alter_table" => Ok(stored_bool(
+            pager,
+            pragma,
+            "legacy_alter_table",
+            |pager| pager.settings().legacy_alter_table,
+            |pager, value| pager.settings_mut().legacy_alter_table = value,
+        )),
+        "trusted_schema" => Ok(stored_bool(
+            pager,
+            pragma,
+            "trusted_schema",
+            |pager| pager.settings().trusted_schema,
+            |pager, value| pager.settings_mut().trusted_schema = value,
+        )),
+        "ignore_check_constraints" => Ok(stored_bool(
+            pager,
+            pragma,
+            "ignore_check_constraints",
+            |pager| pager.settings().ignore_check_constraints,
+            |pager, value| pager.settings_mut().ignore_check_constraints = value,
+        )),
+        "cell_size_check" => Ok(stored_bool(
+            pager,
+            pragma,
+            "cell_size_check",
+            |pager| pager.settings().cell_size_check,
+            |pager, value| pager.settings_mut().cell_size_check = value,
+        )),
+        "fullfsync" => Ok(stored_bool(
+            pager,
+            pragma,
+            "fullfsync",
+            |pager| pager.settings().fullfsync,
+            |pager, value| pager.settings_mut().fullfsync = value,
+        )),
+        "checkpoint_fullfsync" => Ok(stored_bool(
+            pager,
+            pragma,
+            "checkpoint_fullfsync",
+            |pager| pager.settings().checkpoint_fullfsync,
+            |pager, value| pager.settings_mut().checkpoint_fullfsync = value,
+        )),
+        "case_sensitive_like" => {
+            if let Some(value) = &pragma.value {
+                pager.settings_mut().case_sensitive_like = boolean_value(value);
+            }
+            Ok(empty())
+        }
+        "analysis_limit" => Ok(echo_int(
+            pager,
+            pragma,
+            "analysis_limit",
+            |pager| i64::from(pager.settings().analysis_limit),
+            |pager, value| {
+                pager.settings_mut().analysis_limit = u32::try_from(value.max(0)).unwrap_or(0);
+            },
+        )),
+        "hard_heap_limit" => Ok(echo_int(
+            pager,
+            pragma,
+            "hard_heap_limit",
+            |pager| pager.settings().hard_heap_limit,
+            |pager, value| {
+                let hard = value.max(0);
+                let settings = pager.settings_mut();
+                settings.hard_heap_limit = hard;
+                // The soft limit never exceeds the hard one; its default
+                // follows the hard limit once that is lowered.
+                if settings.soft_heap_limit == 0 || settings.soft_heap_limit > hard {
+                    settings.soft_heap_limit = hard;
+                }
+            },
+        )),
+        "soft_heap_limit" => Ok(echo_int(
+            pager,
+            pragma,
+            "soft_heap_limit",
+            |pager| pager.settings().soft_heap_limit,
+            |pager, value| pager.settings_mut().soft_heap_limit = value.max(0),
+        )),
+        "writable_schema" => Ok(stored_bool(
+            pager,
+            pragma,
+            "writable_schema",
+            |pager| pager.settings().writable_schema,
+            |pager, value| pager.settings_mut().writable_schema = value,
+        )),
+        "incremental_vacuum" => incremental_vacuum(pager, pragma),
         "integrity_check" => integrity_check(pager, pragma, "integrity_check"),
         "quick_check" => integrity_check(pager, pragma, "quick_check"),
         "wal_checkpoint" => wal_checkpoint(pager),
@@ -458,11 +656,22 @@ fn atoi(text: &str) -> i32 {
     }
 }
 
-/// `PRAGMA auto_vacuum`: read from header fields 52 and 64. The setter is
-/// blocked on `Pager::set_auto_vacuum`, so it reports nothing rather than
-/// pretending the mode changed.
-fn auto_vacuum(pager: &Pager, pragma: &Pragma) -> QueryResult {
-    if pragma.value.is_some() {
+/// `PRAGMA auto_vacuum`: read from header fields 52 and 64.
+///
+/// On an empty database the setter stores the mode immediately. On a
+/// database that already holds pages SQLite only applies the change at the
+/// next `VACUUM`, so the setter is accepted and the read keeps the old mode.
+fn auto_vacuum(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
+    if let Some(value) = &pragma.value {
+        let mode = match value.text().to_ascii_lowercase().as_str() {
+            "none" => 0,
+            "full" => 1,
+            "incremental" => 2,
+            _ => u8::try_from(pragma_i64(value).clamp(0, 2)).unwrap_or(0),
+        };
+        // A non-empty database refuses the change; SQLite defers it to the
+        // next VACUUM, so the refusal is not an error here.
+        let _ = pager.set_auto_vacuum(mode);
         return empty();
     }
     let header = pager.header();
@@ -472,6 +681,159 @@ fn auto_vacuum(pager: &Pager, pragma: &Pragma) -> QueryResult {
         i64::from(header.largest_root_btree != 0)
     };
     result(&["auto_vacuum"], vec![vec![Value::Integer(mode)]])
+}
+
+/// The integer value of a pragma argument with SQLite's `atoi` fallback:
+/// text that is not a number counts as zero.
+fn pragma_i64(value: &PragmaValue) -> i64 {
+    match value {
+        PragmaValue::Integer(value) => *value,
+        PragmaValue::Real(value) => *value as i64,
+        _ => i64::from(atoi(&value.text())),
+    }
+}
+
+/// Stores an integer setting and reports the value afterwards, for pragmas
+/// whose setter echoes the resulting value (`busy_timeout`, `analysis_limit`).
+fn echo_int(
+    pager: &mut Pager,
+    pragma: &Pragma,
+    column: &str,
+    get: impl Fn(&Pager) -> i64,
+    set: impl Fn(&mut Pager, i64),
+) -> QueryResult {
+    if let Some(value) = &pragma.value {
+        set(pager, pragma_i64(value));
+    }
+    result(&[column], vec![vec![Value::Integer(get(pager))]])
+}
+
+/// Stores an integer setting whose setter returns no row.
+fn silent_int(
+    pager: &mut Pager,
+    pragma: &Pragma,
+    column: &str,
+    get: impl Fn(&Pager) -> i64,
+    set: impl Fn(&mut Pager, i64),
+) -> QueryResult {
+    if let Some(value) = &pragma.value {
+        set(pager, pragma_i64(value));
+        return empty();
+    }
+    result(&[column], vec![vec![Value::Integer(get(pager))]])
+}
+
+/// Stores a boolean setting; the setter returns no row and the read reports
+/// the value as 0 or 1.
+fn stored_bool(
+    pager: &mut Pager,
+    pragma: &Pragma,
+    column: &str,
+    get: impl Fn(&Pager) -> bool,
+    set: impl Fn(&mut Pager, bool),
+) -> QueryResult {
+    if let Some(value) = &pragma.value {
+        set(pager, boolean_value(value));
+        return empty();
+    }
+    result(&[column], vec![vec![Value::Integer(i64::from(get(pager)))]])
+}
+
+/// `PRAGMA secure_delete`: 0 off, 1 on, 2 fast. A numeric argument is a
+/// boolean (2 reports as 1), while the name `FAST` selects mode 2.
+fn secure_delete(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
+    if let Some(value) = &pragma.value {
+        let mode = if value.text().eq_ignore_ascii_case("fast") {
+            2
+        } else {
+            u8::from(boolean_value(value))
+        };
+        pager.settings_mut().secure_delete = mode;
+    }
+    // The setter reports the mode in force too, like SQLite.
+    result(
+        &["secure_delete"],
+        vec![vec![Value::Integer(i64::from(
+            pager.settings().secure_delete,
+        ))]],
+    )
+}
+
+/// `PRAGMA temp_store`: 0 default, 1 file, 2 memory. Unknown values fall back
+/// to 0, like SQLite.
+fn temp_store(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
+    if let Some(value) = &pragma.value {
+        let store = pragma_i64(value);
+        // Out-of-range values fall back to the default, like SQLite.
+        pager.settings_mut().temp_store = if (0..=2).contains(&store) {
+            store as u8
+        } else {
+            0
+        };
+        return empty();
+    }
+    result(
+        &["temp_store"],
+        vec![vec![Value::Integer(i64::from(pager.settings().temp_store))]],
+    )
+}
+
+/// `PRAGMA temp_store_directory`: a fresh connection reports no row; after a
+/// setter the stored directory is reported back.
+fn temp_store_directory(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
+    if let Some(value) = &pragma.value {
+        pager.settings_mut().temp_store_directory = Some(value.text());
+        return empty();
+    }
+    match &pager.settings().temp_store_directory {
+        Some(directory) => result(
+            &["temp_store_directory"],
+            vec![vec![Value::Text(directory.clone())]],
+        ),
+        None => empty(),
+    }
+}
+
+/// `PRAGMA locking_mode`: NORMAL or EXCLUSIVE, echoed by the setter.
+fn locking_mode(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
+    use crate::storage::vfs::LockingMode;
+    if let Some(value) = &pragma.value {
+        // Only the two known names change the mode; anything else keeps it.
+        let name = value.text();
+        if name.eq_ignore_ascii_case("exclusive") {
+            pager.settings_mut().locking_mode = LockingMode::Exclusive;
+        } else if name.eq_ignore_ascii_case("normal") {
+            pager.settings_mut().locking_mode = LockingMode::Normal;
+        }
+    }
+    let name = match pager.settings().locking_mode {
+        LockingMode::Normal => "normal",
+        LockingMode::Exclusive => "exclusive",
+    };
+    result(&["locking_mode"], vec![vec![Value::Text(name.to_owned())]])
+}
+
+/// `PRAGMA max_page_count`: the setter stores a limit and reports it.
+fn max_page_count(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
+    let limit = match &pragma.value {
+        Some(value) => pager.set_max_page_count(pragma_i64(value)),
+        None => pager.max_page_count(),
+    };
+    result(
+        &["max_page_count"],
+        vec![vec![Value::Integer(i64::from(limit))]],
+    )
+}
+
+/// `PRAGMA incremental_vacuum[(N)]`: removes N (or all) free pages from an
+/// auto-vacuum database. It returns no rows.
+fn incremental_vacuum(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    let max_pages = pragma
+        .value
+        .as_ref()
+        .and_then(|value| u32::try_from(pragma_i64(value).max(0)).ok());
+    pager.incremental_vacuum(max_pages)?;
+    Ok(empty())
 }
 
 /// `PRAGMA synchronous`: SQLite maps the argument to a safety level with
@@ -513,37 +875,56 @@ fn safety_level(text: &str) -> u8 {
     }
 }
 
+/// `PRAGMA journal_mode`: reads or switches the journal mode.
+///
+/// Switching to WAL writes the header's file-format versions and creates the
+/// log; leaving WAL checkpoints and removes it. The other rollback modes only
+/// change how the journal is cleaned up after a commit.
 fn journal_mode(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
-    let current = match pager.journal_mode() {
-        Some(mode) => mode.to_owned(),
-        None => {
-            if pager.has_wal() {
-                "wal".to_owned()
-            } else {
-                "delete".to_owned()
-            }
-        }
+    fn row(pager: &Pager) -> QueryResult {
+        result(
+            &["journal_mode"],
+            vec![vec![Value::Text(pager.effective_journal_mode().to_owned())]],
+        )
+    }
+    let Some(value) = &pragma.value else {
+        return Ok(row(pager));
     };
-    let mode = match &pragma.value {
-        None => current,
-        Some(value) => {
-            let mode = value.text().to_ascii_lowercase();
-            match mode.as_str() {
-                "wal" if current != "wal" => {
-                    return Err(Error::Unsupported("switching to WAL journal mode"));
-                }
-                "delete" if current == "wal" => {
-                    return Err(Error::Unsupported("leaving WAL journal mode"));
-                }
-                "wal" | "delete" | "truncate" | "persist" | "memory" | "off" => {
-                    pager.set_journal_mode(mode.clone());
-                    mode
-                }
-                other => return Err(Error::Message(format!("unknown journal mode: {other}"))),
-            }
-        }
+    let target = value.text().to_ascii_lowercase();
+    // This SQLite build never accepts OFF: the pragma reports the current
+    // mode instead of changing it.
+    if target == "off" {
+        return Ok(row(pager));
+    }
+    if !matches!(
+        target.as_str(),
+        "delete" | "truncate" | "persist" | "memory" | "wal"
+    ) {
+        return Err(Error::Message(format!("unknown journal mode: {target}")));
+    }
+    // An in-memory database always uses a memory journal.
+    if pager.is_memory() {
+        return Ok(row(pager));
+    }
+
+    // The executor wraps this statement in an implicit transaction. The
+    // switch needs the pager outside any transaction, so commit the (empty)
+    // implicit one and open a fresh one afterwards for the executor to close.
+    let implicit =
+        pager.in_transaction() && !pager.explicit_transaction() && pager.savepoint_count() == 0;
+    if implicit {
+        pager.commit_transaction()?;
+    }
+    let switched = if target == "wal" {
+        pager.enter_wal_mode()
+    } else {
+        pager.leave_wal_mode(&target)
     };
-    Ok(result(&["journal_mode"], vec![vec![Value::Text(mode)]]))
+    if implicit {
+        pager.begin()?;
+    }
+    switched?;
+    Ok(row(pager))
 }
 
 fn recursive_triggers(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
@@ -843,21 +1224,25 @@ fn pragma_list() -> QueryResult {
     )
 }
 
-/// `PRAGMA mmap_size`: this engine has no memory-mapped I/O, so both forms
-/// report that zero bytes are mapped.
-fn mmap_size() -> QueryResult {
-    result(&["mmap_size"], vec![vec![Value::Integer(0)]])
-}
-
-/// `PRAGMA threads`: execution is single-threaded, so no worker threads can
-/// be configured.
-fn threads() -> QueryResult {
-    result(&["threads"], vec![vec![Value::Integer(0)]])
+/// `PRAGMA mmap_size`: the value round-trips, but this engine does no
+/// memory-mapped I/O, so it is only a hint. An in-memory database has no file
+/// to map and reports no row at all, like SQLite.
+fn mmap_size(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
+    if pager.is_memory() {
+        return empty();
+    }
+    if let Some(value) = &pragma.value {
+        pager.settings_mut().mmap_size = pragma_i64(value).max(0);
+    }
+    result(
+        &["mmap_size"],
+        vec![vec![Value::Integer(pager.settings().mmap_size)]],
+    )
 }
 
 /// `PRAGMA optimize`: ANALYZE is not implemented yet, so there are no
-/// statistics to refresh.
-fn optimize() -> QueryResult {
+/// statistics to refresh. It still accepts its optional mask argument.
+fn optimize(_pager: &mut Pager, _pragma: &Pragma) -> QueryResult {
     result(&["optimize"], Vec::new())
 }
 

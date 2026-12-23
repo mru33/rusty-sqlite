@@ -115,6 +115,8 @@ pub struct Pager {
     table_def_cache: HashMap<String, Rc<TableDef>>,
     /// Databases attached to this connection, in attach order, read-only.
     attached: Vec<AttachedDatabase>,
+    /// Connection-local `PRAGMA` settings.
+    settings: header::PragmaSettings,
 }
 
 /// One foreign key check that still has to be verified, at the end of the
@@ -458,6 +460,11 @@ impl Pager {
 
     /// Stages a page write. The page reaches the file at commit.
     pub fn write_page(&mut self, page_number: u32, data: &[u8]) -> Result<()> {
+        if self.settings.query_only {
+            return Err(Error::Message(
+                "attempt to write a readonly database".to_owned(),
+            ));
+        }
         if !self.writable {
             return Err(Error::Unsupported("writing to a read-only database"));
         }
@@ -481,6 +488,11 @@ impl Pager {
 
     /// Appends a new page or reuses one from the freelist.
     pub fn allocate_page(&mut self) -> Result<u32> {
+        if self.settings.query_only {
+            return Err(Error::Message(
+                "attempt to write a readonly database".to_owned(),
+            ));
+        }
         if !self.writable {
             return Err(Error::Unsupported(
                 "allocating pages in a read-only database",
@@ -511,6 +523,9 @@ impl Pager {
                 .db_size_pages
                 .checked_add(1)
                 .ok_or(Error::InvalidDatabase("database is full"))?;
+        }
+        if page_number > self.settings.max_page_count {
+            return Err(Error::Message("database or disk is full".to_owned()));
         }
         self.db_size_pages = page_number;
         if page_number == 1 {
@@ -601,6 +616,12 @@ impl Pager {
         if self.page_is_on_freelist(page_number)? {
             return Ok(());
         }
+        // `PRAGMA secure_delete` overwrites a freed page so its old rows
+        // cannot be read back from the file. The freelist metadata that may
+        // be written into it below is not secret.
+        if self.settings.secure_delete != 0 {
+            self.write_page(page_number, &vec![0u8; self.header.page_size as usize])?;
+        }
         let max_entries = self.header.usable_size() as usize / 4 - 2;
 
         if self.header.freelist_trunk != 0 {
@@ -690,6 +711,8 @@ impl Pager {
         self.defer_foreign_keys = false;
         self.explicit_transaction = false;
         self.pending_foreign_keys.clear();
+        // SQLite resets `PRAGMA writable_schema` when the transaction ends.
+        self.settings.writable_schema = false;
     }
 
     /// Opens a savepoint, snapshotting the uncommitted state.
@@ -864,7 +887,7 @@ impl Pager {
             }
         }
 
-        if let Err(err) = self.delete_journal() {
+        if let Err(err) = self.finish_journal() {
             // A journal that outlives a committed write would roll the
             // commit back on the next open.
             self.poisoned = true;

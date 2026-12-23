@@ -68,7 +68,7 @@ fn initial_page(page_size: u32, reserved_space: u8) -> Result<(Vec<u8>, Header)>
     page[23] = 32;
     page[24..28].copy_from_slice(&1u32.to_be_bytes()); // change counter
     page[28..32].copy_from_slice(&1u32.to_be_bytes()); // database size in pages
-    page[40..44].copy_from_slice(&1u32.to_be_bytes()); // schema cookie
+    page[40..44].copy_from_slice(&0u32.to_be_bytes()); // schema cookie
     page[44..48].copy_from_slice(&4u32.to_be_bytes()); // schema format
     page[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
     page[92..96].copy_from_slice(&1u32.to_be_bytes()); // version valid for
@@ -131,6 +131,7 @@ impl Pager {
             schema_cache: None,
             table_def_cache: HashMap::new(),
             attached: Vec::new(),
+            settings: super::header::PragmaSettings::default(),
         })
     }
 

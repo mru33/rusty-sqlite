@@ -122,6 +122,7 @@ impl Pager {
             schema_cache: None,
             table_def_cache: HashMap::new(),
             attached: Vec::new(),
+            settings: super::header::PragmaSettings::default(),
         })
     }
 
@@ -269,6 +270,7 @@ impl Pager {
             schema_cache: None,
             table_def_cache: HashMap::new(),
             attached: Vec::new(),
+            settings: super::header::PragmaSettings::default(),
         })
     }
 }
