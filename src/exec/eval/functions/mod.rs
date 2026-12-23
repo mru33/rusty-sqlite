@@ -14,6 +14,7 @@ use crate::storage::record::Value;
 
 pub mod date;
 pub mod json;
+pub mod jsonb;
 pub mod math;
 pub mod misc;
 pub mod string;
@@ -189,6 +190,27 @@ pub const REGISTRY: &[FunctionDef] = &[
     scalar("likely", 1, 1, misc::likely),
     scalar("unlikely", 1, 1, misc::unlikely),
     scalar("sqlite_version", 0, 0, misc::sqlite_version),
+    scalar("sqlite_source_id", 0, 0, misc::sqlite_source_id),
+    scalar(
+        "sqlite_compileoption_used",
+        1,
+        1,
+        misc::sqlite_compileoption_used,
+    ),
+    scalar(
+        "sqlite_compileoption_get",
+        1,
+        1,
+        misc::sqlite_compileoption_get,
+    ),
+    scalar("sqlite_log", 2, 2, misc::sqlite_log),
+    scalar("sqlite_offset", 1, 1, misc::sqlite_offset),
+    scalar("unknown", 1, 1, misc::unknown),
+    scalar("subtype", 1, 1, misc::subtype),
+    scalar("load_extension", 1, 2, misc::load_extension),
+    volatile_scalar("changes", 0, 0, misc::changes),
+    volatile_scalar("total_changes", 0, 0, misc::total_changes),
+    volatile_scalar("last_insert_rowid", 0, 0, misc::last_insert_rowid),
     // json
     scalar("json", 1, 1, json::json),
     scalar("json_valid", 1, 2, json::json_valid),
@@ -202,9 +224,20 @@ pub const REGISTRY: &[FunctionDef] = &[
     scalar("json_pretty", 1, 2, json::json_pretty),
     scalar("json_error_position", 1, 1, json::json_error_position),
     scalar("json_remove", 1, -1, json::json_remove),
+    scalar("json_array_insert", 3, 3, json::json_array_insert),
     scalar("json_set", 1, -1, json::json_edit),
     scalar("json_insert", 1, -1, json::json_edit),
     scalar("json_replace", 1, -1, json::json_edit),
+    scalar("jsonb", 1, 1, jsonb::jsonb),
+    scalar("jsonb_array", 0, -1, jsonb::jsonb_array),
+    scalar("jsonb_object", 0, -1, jsonb::jsonb_object),
+    scalar("jsonb_extract", 1, -1, jsonb::jsonb_extract),
+    scalar("jsonb_set", 1, -1, jsonb::jsonb_edit),
+    scalar("jsonb_insert", 1, -1, jsonb::jsonb_edit),
+    scalar("jsonb_replace", 1, -1, jsonb::jsonb_edit),
+    scalar("jsonb_remove", 1, -1, jsonb::jsonb_remove),
+    scalar("jsonb_patch", 2, 2, jsonb::jsonb_patch),
+    scalar("jsonb_array_insert", 3, 3, jsonb::jsonb_array_insert),
     // date/time
     scalar("date", 0, -1, date::call),
     scalar("time", 0, -1, date::call),
@@ -212,6 +245,7 @@ pub const REGISTRY: &[FunctionDef] = &[
     scalar("julianday", 0, -1, date::call),
     scalar("unixepoch", 0, -1, date::call),
     scalar("strftime", 0, -1, date::call),
+    scalar("timediff", 2, 2, date::call),
     volatile_scalar("current_date", 0, -1, date::call),
     volatile_scalar("current_time", 0, -1, date::call),
     volatile_scalar("current_timestamp", 0, -1, date::call),
@@ -219,8 +253,17 @@ pub const REGISTRY: &[FunctionDef] = &[
     aggregate("avg", 1, 1),
     aggregate("count", 0, 1),
     aggregate("group_concat", 1, 2),
+    aggregate("string_agg", 2, 2),
     aggregate("sum", 1, 1),
     aggregate("total", 1, 1),
+    aggregate("median", 1, 1),
+    aggregate("percentile", 2, 2),
+    aggregate("percentile_cont", 2, 2),
+    aggregate("percentile_disc", 2, 2),
+    aggregate("json_group_array", 1, 1),
+    aggregate("json_group_object", 2, 2),
+    aggregate("jsonb_group_array", 1, 1),
+    aggregate("jsonb_group_object", 2, 2),
     // window functions handled by the executor
     window("cume_dist", 0, 0),
     window("dense_rank", 0, 0),
@@ -418,42 +461,7 @@ pub const ORACLE_CORE_FUNCTIONS: &[&str] = &[
 /// Machine-readable: the parity script reads this list. Every name is checked
 /// against [`ORACLE_CORE_FUNCTIONS`] and [`REGISTRY`] by the unit tests, so add
 /// or remove entries here only.
-pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &[
-    "->",
-    "->>",
-    "changes",
-    "json_array_insert",
-    "json_group_array",
-    "json_group_object",
-    "jsonb",
-    "jsonb_array",
-    "jsonb_array_insert",
-    "jsonb_extract",
-    "jsonb_group_array",
-    "jsonb_group_object",
-    "jsonb_insert",
-    "jsonb_object",
-    "jsonb_patch",
-    "jsonb_remove",
-    "jsonb_replace",
-    "jsonb_set",
-    "last_insert_rowid",
-    "load_extension",
-    "median",
-    "percentile",
-    "percentile_cont",
-    "percentile_disc",
-    "sqlite_compileoption_get",
-    "sqlite_compileoption_used",
-    "sqlite_log",
-    "sqlite_offset",
-    "sqlite_source_id",
-    "string_agg",
-    "subtype",
-    "timediff",
-    "total_changes",
-    "unknown",
-];
+pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &["->", "->>"];
 
 #[cfg(test)]
 mod tests {

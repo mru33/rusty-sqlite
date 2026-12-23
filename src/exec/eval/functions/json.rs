@@ -4,8 +4,9 @@
 //! original text of numbers, then rendered back as compact JSON.
 //!
 //! Subtypes are not modelled by [`Value`], so a JSON value produced by another
-//! JSON function is treated as ordinary text when passed back in; the
-//! `jsonb_*` variants and the `->`/`->>` operators are other lanes.
+//! JSON function is treated as ordinary text when passed back in. The
+//! `jsonb_*` variants live in [`super::jsonb`]; the `->`/`->>` operators need
+//! parser support and are not implemented yet.
 
 use std::fmt::Write as _;
 
@@ -17,7 +18,7 @@ type Parse<T> = std::result::Result<T, usize>;
 
 /// A parsed JSON value.
 #[derive(Clone, Debug)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     /// Numbers keep their source text so `json('1e2')` stays `1e2`.
@@ -31,7 +32,7 @@ fn malformed() -> Error {
     Error::Message("malformed JSON".to_owned())
 }
 
-fn bad_path(path: &str) -> Error {
+pub(crate) fn bad_path(path: &str) -> Error {
     Error::Message(format!("bad JSON path: '{path}'"))
 }
 
@@ -44,7 +45,7 @@ struct JsonParser {
     index: usize,
 }
 
-fn parse_json(text: &str) -> Parse<Json> {
+pub(crate) fn parse_json(text: &str) -> Parse<Json> {
     let mut parser = JsonParser {
         chars: text.chars().collect(),
         index: 0,
@@ -378,14 +379,14 @@ fn minify(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-enum Step {
+pub(crate) enum Step {
     Key(String),
     Index(usize),
     /// `[#-N]`: N from the end.
     FromEnd(usize),
 }
 
-fn parse_path(path: &str) -> Result<Vec<Step>> {
+pub(crate) fn parse_path(path: &str) -> Result<Vec<Step>> {
     let chars: Vec<char> = path.chars().collect();
     if chars.first() != Some(&'$') {
         return Err(bad_path(path));
@@ -478,7 +479,9 @@ fn json_from_sql(value: &Value) -> Result<Json> {
         Value::Null => Ok(Json::Null),
         Value::Integer(_) | Value::Real(_) => Ok(Json::Number(value.to_cli_string())),
         Value::Text(text) => Ok(Json::String(text.clone())),
-        Value::Blob(_) => Err(Error::Message("JSON cannot hold BLOB values".to_owned())),
+        Value::Blob(bytes) => super::jsonb::decode(bytes)
+            .map(|value| super::jsonb::to_json(&value))
+            .ok_or_else(|| Error::Message("JSON cannot hold BLOB values".to_owned())),
     }
 }
 
@@ -525,7 +528,31 @@ fn type_name(value: &Json) -> &'static str {
 }
 
 fn parse_argument(value: &Value) -> Result<Json> {
-    parse_json(&value.to_cli_string()).map_err(|_| malformed())
+    match value {
+        // A JSONB blob is already a parsed document.
+        Value::Blob(bytes) => super::jsonb::decode(bytes)
+            .map(|value| super::jsonb::to_json(&value))
+            .ok_or_else(malformed),
+        other => parse_json(&other.to_cli_string()).map_err(|_| malformed()),
+    }
+}
+
+/// Renders the JSON array built by `json_group_array`.
+pub(crate) fn group_array(items: &[Value]) -> Result<Value> {
+    let mut values = Vec::with_capacity(items.len());
+    for item in items {
+        values.push(json_from_sql(item)?);
+    }
+    Ok(Value::Text(render(&Json::Array(values))))
+}
+
+/// Renders the JSON object built by `json_group_object`.
+pub(crate) fn group_object(pairs: &[(Value, Value)]) -> Result<Value> {
+    let mut members = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        members.push((key.to_cli_string(), json_from_sql(value)?));
+    }
+    Ok(Value::Text(render(&Json::Object(members))))
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +565,10 @@ pub(super) fn json(name: &str, args: &[Value]) -> Result<Value> {
         [value] => {
             if value.is_null() {
                 return Ok(Value::Null);
+            }
+            if let Value::Blob(bytes) = value {
+                let document = super::jsonb::decode(bytes).ok_or_else(malformed)?;
+                return Ok(Value::Text(render(&super::jsonb::to_json(&document))));
             }
             let text = value.to_cli_string();
             parse_json(&text).map_err(|_| malformed())?;
@@ -871,6 +902,84 @@ pub(super) fn json_edit(name: &str, args: &[Value]) -> Result<Value> {
         edit(&mut document, &steps, new_value, mode);
     }
     Ok(Value::Text(render(&document)))
+}
+
+/// `json_array_insert()`: inserts a value at an array index, shifting the
+/// following elements right.
+pub(super) fn json_array_insert(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value, path, new_value] => {
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            if path.is_null() {
+                return Ok(value.clone());
+            }
+            let path = path.to_cli_string();
+            let mut document = parse_argument(value)?;
+            let steps = parse_path(&path)?;
+            let Some((last, parent)) = steps.split_last() else {
+                return Err(Error::Message(format!("not an array element: '{path}'")));
+            };
+            if !matches!(last, Step::Index(_) | Step::FromEnd(_)) {
+                return Err(Error::Message(format!("not an array element: '{path}'")));
+            }
+            let new_value = json_from_sql(new_value)?;
+            array_insert(&mut document, parent, last, new_value);
+            Ok(Value::Text(render(&document)))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// Walks `parent` (creating missing containers like `json_set` does) and
+/// inserts `value` at `last`.
+fn array_insert(document: &mut Json, parent: &[Step], last: &Step, value: Json) {
+    let Some((step, rest)) = parent.split_first() else {
+        insert_element(document, last, value);
+        return;
+    };
+    match step {
+        Step::Key(key) => {
+            let Json::Object(members) = document else {
+                return;
+            };
+            if let Some(index) = members.iter().position(|(name, _)| name == key) {
+                array_insert(&mut members[index].1, rest, last, value);
+            } else {
+                let mut child = empty_for(rest.first().unwrap_or(last));
+                array_insert(&mut child, rest, last, value);
+                members.push((key.clone(), child));
+            }
+        }
+        Step::Index(index) => {
+            let Json::Array(items) = document else {
+                return;
+            };
+            if let Some(item) = items.get_mut(*index) {
+                array_insert(item, rest, last, value);
+            } else if *index == items.len() {
+                let mut child = empty_for(rest.first().unwrap_or(last));
+                array_insert(&mut child, rest, last, value);
+                items.push(child);
+            }
+        }
+        Step::FromEnd(_) => {}
+    }
+}
+
+/// Inserts at a final index step; an index past the end inserts nothing.
+fn insert_element(document: &mut Json, last: &Step, value: Json) {
+    let Json::Array(items) = document else {
+        return;
+    };
+    match last {
+        Step::Index(index) if *index <= items.len() => items.insert(*index, value),
+        Step::FromEnd(distance) if *distance <= items.len() => {
+            items.insert(items.len() - *distance, value);
+        }
+        _ => {}
+    }
 }
 
 fn empty_for(step: &Step) -> Json {

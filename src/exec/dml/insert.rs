@@ -12,6 +12,7 @@ enum InsertTarget {
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Result<QueryResult> {
     ensure_writable_target(pager, insert.schema.as_deref(), &insert.table)?;
+    let _changes = eval::DmlGuard::enter();
     if is_view(pager, &insert.table)? {
         execute_insert_view(pager, insert)?;
         return Ok(empty_result());
@@ -288,6 +289,8 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         }
 
         if inserted {
+            eval::record_row_change();
+            eval::record_last_insert(rowid);
             check_child_foreign_keys(pager, &table_name, &def, &resolved, None)?;
             if !insert.returning.is_empty() {
                 returned.push(eval_returning(

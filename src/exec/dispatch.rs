@@ -55,6 +55,8 @@ pub(in crate::exec) fn execute_parsed(
     pager: &mut Pager,
     statement: &Statement,
 ) -> Result<QueryResult> {
+    // `now` must be the same for every date/time function in the statement.
+    let _now = eval::functions::date::StatementNowGuard::enter();
     if is_transaction_control(statement)
         || matches!(
             statement,

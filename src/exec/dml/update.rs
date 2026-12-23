@@ -4,6 +4,7 @@ use super::*;
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
     ensure_writable_target(pager, update.schema.as_deref(), &update.table)?;
+    let _changes = eval::DmlGuard::enter();
     if is_view(pager, &update.table)? {
         execute_update_view(pager, update)?;
         return Ok(empty_result());
@@ -297,6 +298,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         let payload = encode_stored(&def, &new_values, pager.header().text_encoding);
         BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;
+        eval::record_row_change();
         check_child_foreign_keys(
             pager,
             &update.table,
@@ -343,6 +345,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
     root: u32,
     def: &TableDef,
 ) -> Result<()> {
+    let _changes = eval::DmlGuard::enter();
     let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
     let filter = update.filter.as_ref();
     let collations = column_collations(def)?;
@@ -499,6 +502,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
 
         delete_without_rowid_row(pager, root, def, &indexes, &after_before)?;
         insert_without_rowid_row(pager, root, def, &indexes, &new_values)?;
+        eval::record_row_change();
         check_child_foreign_keys(
             pager,
             &update.table,

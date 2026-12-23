@@ -37,13 +37,171 @@ pub enum Accumulator {
         /// Collation used to compare text values.
         collation: Collation,
     },
-    /// `group_concat(...)`.
+    /// `group_concat(...)` and `string_agg(...)`.
     GroupConcat {
         /// Separator between values (`,` unless the second argument differs).
         separator: String,
         /// Rendered non-NULL values and the separators between them.
         parts: Vec<String>,
     },
+    /// `median(...)` and the `percentile*()` family.
+    Percentile(PercentileState),
+    /// `json_group_array(...)`.
+    JsonGroupArray(Vec<Value>),
+    /// `json_group_object(...)`.
+    JsonGroupObject(Vec<(Value, Value)>),
+    /// `jsonb_group_array(...)`.
+    JsonbGroupArray(Vec<Value>),
+    /// `jsonb_group_object(...)`.
+    JsonbGroupObject(Vec<(Value, Value)>),
+}
+
+/// Which percentile-family function an accumulator implements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PercentileKind {
+    /// `median(Y)`, equivalent to `percentile(Y, 50)`.
+    Median,
+    /// `percentile(Y, P)` with `P` from 0 to 100.
+    Percent,
+    /// `percentile_cont(Y, P)` with `P` from 0 to 1.
+    Continuous,
+    /// `percentile_disc(Y, P)` with `P` from 0 to 1.
+    Discrete,
+}
+
+impl PercentileKind {
+    /// The function name used in error messages.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Median => "median",
+            Self::Percent => "percentile",
+            Self::Continuous => "percentile_cont",
+            Self::Discrete => "percentile_disc",
+        }
+    }
+
+    /// The upper bound of the fraction argument.
+    fn fraction_max(self) -> f64 {
+        if self == Self::Percent { 100.0 } else { 1.0 }
+    }
+}
+
+/// Running state for `median` and the `percentile*` family.
+///
+/// Mirrors SQLite's `Percentile` object: every non-NULL Y is kept as a double,
+/// the fraction must be constant across rows (within 0.001) and errors are
+/// reported when the aggregate finishes.
+#[derive(Debug, Clone)]
+pub struct PercentileState {
+    kind: PercentileKind,
+    /// Non-NULL Y values.
+    values: Vec<f64>,
+    /// The fraction from the first row that supplied one.
+    fraction: Option<f64>,
+    /// The first error, reported instead of a result.
+    error: Option<String>,
+}
+
+impl PercentileState {
+    fn new(kind: PercentileKind) -> Self {
+        Self {
+            kind,
+            values: Vec::new(),
+            fraction: if kind == PercentileKind::Median {
+                Some(0.5)
+            } else {
+                None
+            },
+            error: None,
+        }
+    }
+
+    fn fail(&mut self, message: String) {
+        if self.error.is_none() {
+            self.error = Some(message);
+        }
+    }
+
+    /// Folds one Y value and (except for `median`) one P value.
+    fn step(&mut self, value: &Value, fraction: Option<&Value>) {
+        let kind = self.kind;
+        if let Some(fraction) = fraction {
+            let maximum = kind.fraction_max();
+            // Like sqlite3_value_numeric_type: numeric text is accepted,
+            // non-numeric text is not.
+            let number = match fraction {
+                Value::Integer(_) | Value::Real(_) => Some(fraction.clone()),
+                Value::Text(_) => match fraction.apply_affinity(Affinity::Numeric) {
+                    converted @ (Value::Integer(_) | Value::Real(_)) => Some(converted),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let percentage = number
+                .as_ref()
+                .and_then(crate::exec::eval::numeric)
+                .map_or(0.0, |number| number.to_f64())
+                / maximum;
+            if number.is_none() || !(0.0..=1.0).contains(&percentage) {
+                self.fail(format!(
+                    "the fraction argument to {}() is not between 0.0 and {maximum:.1}",
+                    kind.name()
+                ));
+                return;
+            }
+            match self.fraction {
+                None => self.fraction = Some(percentage),
+                Some(previous) => {
+                    if (previous - percentage).abs() > 0.001 {
+                        self.fail(format!(
+                            "the fraction argument to {}() is not the same for all input rows",
+                            kind.name()
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+        match value {
+            Value::Null => {}
+            Value::Integer(integer) => self.push(*integer as f64),
+            Value::Real(real) => self.push(*real),
+            _ => self.fail(format!("input to {}() is not numeric", kind.name())),
+        }
+    }
+
+    fn push(&mut self, value: f64) {
+        if value.is_infinite() || value.is_nan() {
+            self.fail(format!("Inf input to {}()", self.kind.name()));
+        } else {
+            self.values.push(value);
+        }
+    }
+
+    // The exact comparison on `index` mirrors SQLite's `ix==(double)i1`.
+    #[allow(clippy::float_cmp)]
+    fn finish(mut self) -> Result<Value> {
+        if let Some(error) = self.error {
+            return Err(Error::Message(error));
+        }
+        if self.values.is_empty() {
+            return Ok(Value::Null);
+        }
+        self.values.sort_by(f64::total_cmp);
+        let fraction = self.fraction.unwrap_or(0.0);
+        let index = fraction * (self.values.len() - 1) as f64;
+        let lower = index as usize;
+        let value = if self.kind == PercentileKind::Discrete
+            || index == lower as f64
+            || lower + 1 >= self.values.len()
+        {
+            self.values[lower]
+        } else {
+            let weight = index - lower as f64;
+            (1.0 - weight) * self.values[lower] + weight * self.values[lower + 1]
+        };
+        Ok(Value::Real(value))
+    }
 }
 
 /// Running state of `sum`, `avg` and `total`, mirroring SQLite's `SumCtx`.
@@ -219,10 +377,18 @@ impl Accumulator {
                 best: None,
                 collation: Collation::default(),
             },
-            "group_concat" => Self::GroupConcat {
+            "group_concat" | "string_agg" => Self::GroupConcat {
                 separator: separator.unwrap_or_else(|| ",".to_owned()),
                 parts: Vec::new(),
             },
+            "median" => Self::Percentile(PercentileState::new(PercentileKind::Median)),
+            "percentile" => Self::Percentile(PercentileState::new(PercentileKind::Percent)),
+            "percentile_cont" => Self::Percentile(PercentileState::new(PercentileKind::Continuous)),
+            "percentile_disc" => Self::Percentile(PercentileState::new(PercentileKind::Discrete)),
+            "json_group_array" => Self::JsonGroupArray(Vec::new()),
+            "json_group_object" => Self::JsonGroupObject(Vec::new()),
+            "jsonb_group_array" => Self::JsonbGroupArray(Vec::new()),
+            "jsonb_group_object" => Self::JsonbGroupObject(Vec::new()),
             _ => return Err(Error::Function(name.to_owned())),
         })
     }
@@ -277,31 +443,40 @@ impl Accumulator {
                     parts.push(value.to_cli_string());
                 }
             }
+            Self::Percentile(state) => state.step(value, None),
+            Self::JsonGroupArray(items) | Self::JsonbGroupArray(items) => {
+                items.push(value.clone());
+            }
+            // `json_group_object` needs a key and a value; its arity is
+            // checked before the accumulator is built.
+            Self::JsonGroupObject(_) | Self::JsonbGroupObject(_) => {}
         }
     }
 
-    /// Folds one `group_concat` value with the separator evaluated for the
-    /// same row, as SQLite does: the separator in front of each value after
-    /// the first is that row's second argument (a NULL separator appends
-    /// nothing). `None` falls back to the constructor's separator.
-    pub fn step_concat(&mut self, value: &Value, separator: Option<&Value>) {
-        let Self::GroupConcat {
-            separator: stored,
-            parts,
-        } = self
-        else {
-            return;
-        };
-        if value.is_null() {
-            return;
-        }
-        if !parts.is_empty() {
-            match separator {
-                Some(separator) => parts.push(separator.to_cli_string()),
-                None => parts.push(stored.clone()),
+    /// Folds one two-argument aggregate row into the state.
+    ///
+    /// The second value is the separator for `group_concat`/`string_agg`, the
+    /// fraction for the percentile family and the key for `json_group_object`.
+    pub fn step_pair(&mut self, first: &Value, second: &Value) {
+        match self {
+            Self::GroupConcat { parts, .. } => {
+                if first.is_null() {
+                    return;
+                }
+                if !parts.is_empty() {
+                    parts.push(second.to_cli_string());
+                }
+                parts.push(first.to_cli_string());
             }
+            Self::Percentile(state) => state.step(first, Some(second)),
+            Self::JsonGroupObject(pairs) if !first.is_null() => {
+                pairs.push((first.clone(), second.clone()));
+            }
+            Self::JsonbGroupObject(pairs) if !first.is_null() => {
+                pairs.push((first.clone(), second.clone()));
+            }
+            _ => {}
         }
-        parts.push(value.to_cli_string());
     }
 
     /// Produces the aggregate result.
@@ -318,6 +493,17 @@ impl Accumulator {
                 } else {
                     Value::Text(parts.concat())
                 }
+            }
+            Self::Percentile(state) => state.finish()?,
+            Self::JsonGroupArray(items) => crate::exec::eval::functions::json::group_array(&items)?,
+            Self::JsonGroupObject(pairs) => {
+                crate::exec::eval::functions::json::group_object(&pairs)?
+            }
+            Self::JsonbGroupArray(items) => {
+                crate::exec::eval::functions::jsonb::group_array(&items)?
+            }
+            Self::JsonbGroupObject(pairs) => {
+                crate::exec::eval::functions::jsonb::group_object(&pairs)?
             }
         })
     }
@@ -356,6 +542,15 @@ mod tests {
         let mut accumulator = Accumulator::new(name, None)?;
         for value in values {
             accumulator.step(value);
+        }
+        accumulator.finish()
+    }
+
+    /// Folds two-argument aggregate rows.
+    fn fold_pair(name: &str, pairs: &[(Value, Value)]) -> Result<Value> {
+        let mut accumulator = Accumulator::new(name, None)?;
+        for (first, second) in pairs {
+            accumulator.step_pair(first, second);
         }
         accumulator.finish()
     }
@@ -526,9 +721,154 @@ mod tests {
             (Value::Text("c".into()), Value::Text("+".into())),
         ];
         for (value, separator) in &rows {
-            accumulator.step_concat(value, Some(separator));
+            accumulator.step_pair(value, separator);
         }
         assert_eq!(accumulator.finish().unwrap(), Value::Text("ab+c".into()));
+    }
+
+    #[test]
+    fn string_agg_is_group_concat() {
+        let pairs = [
+            (Value::Text("a".into()), Value::Text("-".into())),
+            (Value::Null, Value::Text("+".into())),
+            (Value::Text("b".into()), Value::Text("+".into())),
+        ];
+        assert_eq!(
+            fold_pair("string_agg", &pairs).unwrap(),
+            Value::Text("a+b".into())
+        );
+    }
+
+    #[test]
+    fn percentile_results() {
+        let values = [
+            Value::Integer(1),
+            Value::Integer(2),
+            Value::Integer(3),
+            Value::Integer(4),
+        ];
+        // median of an even count is the mean of the middle pair
+        assert_eq!(fold("median", &values).unwrap(), Value::Real(2.5));
+        let odd = &values[..3];
+        assert_eq!(fold("median", odd).unwrap(), Value::Real(2.0));
+        // percentile takes 0..100, the cont/disc forms take 0..1
+        let pairs = |fraction: f64| {
+            values
+                .iter()
+                .map(|value| (value.clone(), Value::Real(fraction)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            fold_pair("percentile", &pairs(50.0)).unwrap(),
+            Value::Real(2.5)
+        );
+        assert_eq!(
+            fold_pair("percentile_cont", &pairs(0.25)).unwrap(),
+            Value::Real(1.75)
+        );
+        assert_eq!(
+            fold_pair("percentile_disc", &pairs(0.25)).unwrap(),
+            Value::Real(1.0)
+        );
+        // empty input is NULL
+        assert_eq!(fold_pair("percentile", &[]).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn percentile_errors() {
+        let text = Value::Text("abc".into());
+        assert_eq!(
+            fold("median", &[text]).unwrap_err().to_string(),
+            "input to median() is not numeric"
+        );
+        let out_of_range = [(Value::Integer(1), Value::Real(101.0))];
+        assert_eq!(
+            fold_pair("percentile", &out_of_range)
+                .unwrap_err()
+                .to_string(),
+            "the fraction argument to percentile() is not between 0.0 and 100.0"
+        );
+        let mismatched = [
+            (Value::Integer(1), Value::Real(50.0)),
+            (Value::Integer(2), Value::Real(60.0)),
+        ];
+        assert_eq!(
+            fold_pair("percentile", &mismatched)
+                .unwrap_err()
+                .to_string(),
+            "the fraction argument to percentile() is not the same for all input rows"
+        );
+        let infinity = [(Value::Real(f64::INFINITY), Value::Real(0.5))];
+        assert_eq!(
+            fold_pair("percentile_cont", &infinity)
+                .unwrap_err()
+                .to_string(),
+            "Inf input to percentile_cont()"
+        );
+    }
+
+    #[test]
+    fn json_group_aggregates() {
+        let items = [
+            Value::Integer(1),
+            Value::Text("a".into()),
+            Value::Null,
+            Value::Real(2.5),
+        ];
+        assert_eq!(
+            fold("json_group_array", &items).unwrap(),
+            Value::Text("[1,\"a\",null,2.5]".into())
+        );
+        assert_eq!(
+            fold("json_group_array", &[]).unwrap(),
+            Value::Text("[]".into())
+        );
+        let pairs = [
+            (Value::Text("a".into()), Value::Integer(1)),
+            (Value::Null, Value::Integer(2)),
+            (Value::Text("a".into()), Value::Text("x".into())),
+        ];
+        assert_eq!(
+            fold_pair("json_group_object", &pairs).unwrap(),
+            Value::Text("{\"a\":1,\"a\":\"x\"}".into())
+        );
+        assert_eq!(
+            fold_pair("json_group_object", &[]).unwrap(),
+            Value::Text("{}".into())
+        );
+    }
+
+    #[test]
+    fn jsonb_group_aggregates() {
+        // Expected bytes were taken from SQLite 3.55.0.
+        let items = [
+            Value::Integer(1),
+            Value::Text("a".into()),
+            Value::Null,
+            Value::Real(2.5),
+        ];
+        assert_eq!(
+            fold("jsonb_group_array", &items).unwrap(),
+            Value::Blob(vec![
+                0x9B, 0x13, 0x31, 0x17, 0x61, 0x00, 0x35, 0x32, 0x2E, 0x35
+            ])
+        );
+        assert_eq!(
+            fold("jsonb_group_array", &[]).unwrap(),
+            Value::Blob(vec![0x0B])
+        );
+        let pairs = [
+            (Value::Text("a".into()), Value::Integer(1)),
+            (Value::Text("b".into()), Value::Text("x".into())),
+        ];
+        assert_eq!(
+            fold_pair("jsonb_group_object", &pairs).unwrap(),
+            Value::Blob(vec![0x8C, 0x17, 0x61, 0x13, 0x31, 0x17, 0x62, 0x17, 0x78])
+        );
+        assert_eq!(
+            fold_pair("jsonb_group_object", &[]).unwrap(),
+            Value::Blob(vec![0x0C])
+        );
     }
 
     #[test]

@@ -711,23 +711,34 @@ pub(in crate::exec) fn aggregate(
             "DISTINCT aggregates must have exactly one argument".to_owned(),
         ));
     }
-    if args.len() != 1 && !(lower == "group_concat" && args.len() == 2) {
+    // Aggregates whose second argument is meaningful per row: the separator of
+    // `group_concat`/`string_agg`, the fraction of the percentile family and
+    // the key of `json_group_object`.
+    let two_argument = matches!(
+        lower.as_str(),
+        "group_concat"
+            | "string_agg"
+            | "percentile"
+            | "percentile_cont"
+            | "percentile_disc"
+            | "json_group_object"
+            | "jsonb_group_object"
+    );
+    if args.len() != 1 && !(two_argument && args.len() == 2) {
         return Err(Error::Function(name.to_owned()));
     }
 
     let collation = scope_collation(&args[0], &source.tables, outer);
 
-    if lower == "group_concat" && args.len() == 2 {
-        // The separator is evaluated per row and sits in front of every value
-        // after the first, so a varying second argument is honoured.
+    if two_argument && args.len() == 2 {
         let mut accumulator = Accumulator::new(name, None)?;
         for row in rows {
             let scope = row_scope(&source.tables, row);
             let context = RowContext::nested(&scope, outer);
             let mut hooks = ExecutorHooks { pager: &mut *pager };
-            let value = eval::eval_with(&args[0], &context, &mut hooks)?;
-            let separator = eval::eval_with(&args[1], &context, &mut hooks)?;
-            accumulator.step_concat(&value, Some(&separator));
+            let first = eval::eval_with(&args[0], &context, &mut hooks)?;
+            let second = eval::eval_with(&args[1], &context, &mut hooks)?;
+            accumulator.step_pair(&first, &second);
         }
         return accumulator.finish();
     }

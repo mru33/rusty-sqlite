@@ -1090,12 +1090,7 @@ fn database_list(pager: &Pager) -> QueryResult {
 }
 
 fn compile_options() -> QueryResult {
-    let options = [
-        "DEFAULT_CACHE_SIZE=-2000",
-        "DEFAULT_PAGE_SIZE=4096",
-        "DEFAULT_SYNCHRONOUS=2",
-        "RUSTY_SQLITE",
-    ];
+    let options = crate::exec::eval::functions::misc::COMPILE_OPTIONS;
     result(
         &["compile_options"],
         options
