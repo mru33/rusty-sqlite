@@ -33,7 +33,7 @@ const RE_OP_BOUNDARY: u8 = 17;
 const RE_OP_ATSTART: u8 = 18;
 const RE_OP_ATEND: u8 = 19;
 
-const RE_ESCAPES: &[u8] = b"afnrtv\\()*.+?[$^{|}]";
+const RE_ESCAPES: &[u8] = b"afnrtv\\()*.+?[$^{|}]-";
 const RE_TRANS: &[u8] = b"\x07\x0c\n\r\t\x0b";
 const RE_EOF: i32 = 0;
 const RE_START: i32 = 0x0fff_ffff;

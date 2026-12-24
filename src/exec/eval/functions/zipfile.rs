@@ -160,83 +160,168 @@ enum Token {
     Match { length: usize, distance: usize },
 }
 
-/// Greedy LZ77 tokenization with a small hash table of 3-byte prefixes.
-fn lz77(input: &[u8]) -> Vec<Token> {
+/// Deflate tuning parameters from zlib's configuration table for levels 6
+/// (used by `compress()`) and 9 (used by `zipfileDeflate()`).
+struct DeflateParams {
+    good_length: usize,
+    nice_length: usize,
+    max_chain: usize,
+}
+
+const LEVEL6: DeflateParams = DeflateParams {
+    good_length: 8,
+    nice_length: 128,
+    max_chain: 128,
+};
+const LEVEL9: DeflateParams = DeflateParams {
+    good_length: 32,
+    nice_length: 258,
+    max_chain: 4096,
+};
+
+const NIL: usize = usize::MAX;
+
+/// zlib-compatible lazy LZ77 tokenization.
+///
+/// zlib's hash chains treat window position 0 as NIL and defer a match by
+/// one byte to see whether the next position has a longer one; reproducing
+/// both rules makes fixed-Huffman blocks byte-identical to zlib's.
+#[allow(clippy::too_many_lines)]
+fn lz77(input: &[u8], params: &DeflateParams) -> Vec<Token> {
     use std::collections::HashMap;
 
-    const WINDOW: usize = 32_768;
-    const MAX_CHAIN: usize = 64;
     const MAX_MATCH: usize = 258;
+    const MAX_DIST: usize = 32_768;
+
+    let n = input.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut head: HashMap<u32, usize> = HashMap::new();
+    let mut prev: HashMap<usize, usize> = HashMap::new();
     let mut tokens = Vec::new();
-    let mut chains: HashMap<[u8; 3], Vec<usize>> = HashMap::new();
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let remaining = input.len() - pos;
-        let mut best_len = 0usize;
-        let mut best_dist = 0usize;
-        if remaining >= 3 {
-            let key = [input[pos], input[pos + 1], input[pos + 2]];
-            if let Some(candidates) = chains.get(&key) {
-                let limit = MAX_MATCH.min(remaining);
-                for &candidate in candidates.iter().rev().take(MAX_CHAIN) {
-                    let distance = pos - candidate;
-                    if distance > WINDOW {
+    let mut prev_length = 2usize;
+    let mut prev_match = NIL;
+    let mut match_available = false;
+    let mut strstart = 0usize;
+
+    let hash_at = |position: usize| -> u32 {
+        ((u32::from(input[position]) << 10)
+            ^ (u32::from(input[position + 1]) << 5)
+            ^ u32::from(input[position + 2]))
+            & 0x7fff
+    };
+
+    let insert = |position: usize,
+                  head: &mut HashMap<u32, usize>,
+                  prev: &mut HashMap<usize, usize>|
+     -> usize {
+        let hash = hash_at(position);
+        let old = head.get(&hash).copied().unwrap_or(NIL);
+        prev.insert(position, old);
+        head.insert(hash, position);
+        old
+    };
+
+    let longest_match = |position: usize,
+                         head_position: usize,
+                         prev_length: usize,
+                         prev_match: usize,
+                         prev: &HashMap<usize, usize>|
+     -> (usize, usize) {
+        let mut best_len = prev_length;
+        let mut best_pos = prev_match;
+        let mut chain = if prev_length >= params.good_length {
+            params.max_chain >> 2
+        } else {
+            params.max_chain
+        };
+        let limit = MAX_MATCH.min(n - position);
+        let mut current = head_position;
+        while current != NIL && current != 0 && chain > 0 {
+            if position - current > MAX_DIST {
+                break;
+            }
+            if limit > best_len {
+                let mut len = 0usize;
+                while len < limit && input[current + len] == input[position + len] {
+                    len += 1;
+                }
+                if len > best_len {
+                    best_len = len;
+                    best_pos = current;
+                    if best_len >= params.nice_length {
                         break;
                     }
-                    let mut length = 0usize;
-                    while length < limit && input[candidate + length] == input[pos + length] {
-                        length += 1;
-                    }
-                    if length > best_len {
-                        best_len = length;
-                        best_dist = distance;
-                        if length == limit {
-                            break;
-                        }
-                    }
                 }
             }
+            current = prev.get(&current).copied().unwrap_or(NIL);
+            chain -= 1;
         }
-        if best_len >= 3 {
-            tokens.push(Token::Match {
-                length: best_len,
-                distance: best_dist,
-            });
-            for offset in 0..best_len {
-                let at = pos + offset;
-                if at + 3 <= input.len() {
-                    let key = [input[at], input[at + 1], input[at + 2]];
-                    let chain = chains.entry(key).or_default();
-                    chain.push(at);
-                    if chain.len() > 256 {
-                        chain.remove(0);
-                    }
-                }
-            }
-            pos += best_len;
+        (best_len, best_pos)
+    };
+
+    while strstart < n {
+        let lookahead = n - strstart;
+        let hash_head = if lookahead >= 3 {
+            insert(strstart, &mut head, &mut prev)
         } else {
-            tokens.push(Token::Literal(input[pos]));
-            if pos + 3 <= input.len() {
-                let key = [input[pos], input[pos + 1], input[pos + 2]];
-                let chain = chains.entry(key).or_default();
-                chain.push(pos);
-                if chain.len() > 256 {
-                    chain.remove(0);
-                }
-            }
-            pos += 1;
+            NIL
+        };
+        let mut match_length = 2usize;
+        let mut match_start = prev_match;
+        if hash_head != NIL && hash_head != 0 && strstart - hash_head <= MAX_DIST {
+            (match_length, match_start) =
+                longest_match(strstart, hash_head, prev_length, prev_match, &prev);
         }
+        if prev_length >= 3 && match_length <= prev_length {
+            tokens.push(Token::Match {
+                length: prev_length,
+                distance: strstart - 1 - prev_match,
+            });
+            let max_insert = strstart + lookahead - 3;
+            let last_insert = (strstart + prev_length - 1).min(max_insert + 1);
+            for position in strstart + 1..last_insert {
+                insert(position, &mut head, &mut prev);
+            }
+            strstart += prev_length - 1;
+            match_available = false;
+            match_length = 2;
+            match_start = prev_match;
+        } else if match_available {
+            tokens.push(Token::Literal(input[strstart - 1]));
+            strstart += 1;
+        } else {
+            match_available = true;
+            strstart += 1;
+        }
+        prev_length = match_length;
+        if match_length >= 3 {
+            prev_match = match_start;
+        }
+    }
+    if match_available {
+        tokens.push(Token::Literal(input[n - 1]));
     }
     tokens
 }
 
-/// Raw DEFLATE (fixed Huffman blocks) of `input`.
+/// Raw DEFLATE (fixed Huffman blocks) of `input`, tuned like zlib level 6.
 pub(super) fn deflate_raw(input: &[u8]) -> Vec<u8> {
+    deflate_raw_with_params(input, &LEVEL6)
+}
+
+/// Raw DEFLATE with explicit zlib-compatible tuning (level 9 for `zipfile()`).
+pub(super) fn deflate_raw_level9(input: &[u8]) -> Vec<u8> {
+    deflate_raw_with_params(input, &LEVEL9)
+}
+
+fn deflate_raw_with_params(input: &[u8], params: &DeflateParams) -> Vec<u8> {
     let mut writer = BitWriter::new();
     // Final block, fixed Huffman codes (BTYPE = 01).
     writer.put_bits(1, 1);
     writer.put_bits(1, 2);
-    for token in lz77(input) {
+    for token in lz77(input, params) {
         match token {
             Token::Literal(byte) => fixed_literal(&mut writer, u16::from(byte)),
             Token::Match { length, distance } => {
@@ -804,7 +889,7 @@ impl ZipfileAggregate {
             uncompressed_size = raw.len() as u32;
             crc = crc32(&raw);
             if method < 0 || method == 8 {
-                let deflated = deflate_raw(&raw);
+                let deflated = deflate_raw_level9(&raw);
                 if method == 8 || deflated.len() < raw.len() {
                     compressed_data = deflated;
                     method = 8;

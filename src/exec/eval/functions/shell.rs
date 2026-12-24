@@ -379,7 +379,7 @@ pub(super) fn is_base85(name: &str, args: &[Value]) -> Result<Value> {
                 if byte == 0 {
                     break;
                 }
-                if !is_b85(byte) && !byte.is_ascii_whitespace() {
+                if !is_b85(byte) && !is_space(byte) {
                     clean = false;
                     break;
                 }
@@ -1230,6 +1230,156 @@ fn sql_ident_quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+const SQLITE_KEYWORDS: &[&str] = &[
+    "reindex",
+    "indexed",
+    "index",
+    "desc",
+    "escape",
+    "each",
+    "check",
+    "key",
+    "before",
+    "foreign",
+    "for",
+    "ignore",
+    "regexp",
+    "explain",
+    "instead",
+    "add",
+    "database",
+    "as",
+    "select",
+    "table",
+    "left",
+    "then",
+    "end",
+    "deferrable",
+    "else",
+    "exclude",
+    "delete",
+    "temporary",
+    "temp",
+    "or",
+    "isnull",
+    "nulls",
+    "savepoint",
+    "intersect",
+    "ties",
+    "notnull",
+    "not",
+    "no",
+    "null",
+    "like",
+    "except",
+    "transaction",
+    "action",
+    "on",
+    "natural",
+    "alter",
+    "raise",
+    "exclusive",
+    "exists",
+    "constraint",
+    "into",
+    "offset",
+    "of",
+    "set",
+    "trigger",
+    "range",
+    "generated",
+    "detach",
+    "having",
+    "glob",
+    "begin",
+    "inner",
+    "references",
+    "unique",
+    "query",
+    "without",
+    "with",
+    "outer",
+    "release",
+    "attach",
+    "between",
+    "nothing",
+    "groups",
+    "group",
+    "cascade",
+    "asc",
+    "default",
+    "case",
+    "collate",
+    "create",
+    "current_date",
+    "immediate",
+    "join",
+    "insert",
+    "match",
+    "plan",
+    "analyze",
+    "pragma",
+    "materialized",
+    "deferred",
+    "distinct",
+    "is",
+    "update",
+    "values",
+    "virtual",
+    "always",
+    "when",
+    "where",
+    "recursive",
+    "abort",
+    "after",
+    "rename",
+    "and",
+    "drop",
+    "partition",
+    "autoincrement",
+    "to",
+    "in",
+    "cast",
+    "column",
+    "commit",
+    "conflict",
+    "cross",
+    "current_timestamp",
+    "current_time",
+    "current",
+    "preceding",
+    "fail",
+    "last",
+    "filter",
+    "replace",
+    "first",
+    "following",
+    "from",
+    "full",
+    "limit",
+    "if",
+    "order",
+    "restrict",
+    "others",
+    "over",
+    "returning",
+    "right",
+    "rollback",
+    "rows",
+    "row",
+    "unbounded",
+    "union",
+    "using",
+    "vacuum",
+    "view",
+    "window",
+    "do",
+    "by",
+    "initially",
+    "all",
+    "primary",
+];
+
 /// SQLite's `quoteChar`: returns true when the identifier needs quoting.
 fn needs_quote(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -1241,15 +1391,9 @@ fn needs_quote(name: &str) -> bool {
     {
         return true;
     }
-    matches!(
-        crate::sql::lexer::tokenize(name).ok().and_then(|tokens| {
-            tokens
-                .into_iter()
-                .next()
-                .map(|token| matches!(token.kind, crate::sql::lexer::TokenKind::Keyword(_)))
-        }),
-        Some(true)
-    )
+    SQLITE_KEYWORDS
+        .iter()
+        .any(|keyword| keyword.eq_ignore_ascii_case(name))
 }
 
 fn append_quoted_ident(out: &mut String, name: &str, quote: bool) {

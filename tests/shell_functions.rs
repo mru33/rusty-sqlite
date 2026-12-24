@@ -136,6 +136,7 @@ const BASE_AND_HASH_QUERIES: &[&str] = &[
     "SELECT hex(base85('ab cd ef'));",
     "SELECT is_base85(''), is_base85('   '), is_base85('!'), is_base85('z'), is_base85('{'), is_base85(char(65,0,33));",
     "SELECT is_base85(NULL);",
+    "SELECT is_base85('a' || char(11) || 'b');",
     // sha1 / sha1b / sha3
     "SELECT sha1('abc'), sha1(NULL), hex(sha1b('abc')), typeof(sha1b('abc')), length(sha1b('abc'));",
     "SELECT sha1(x'616263'), sha1(123), sha1(1.5), sha1(char(65,0,66));",
@@ -262,6 +263,7 @@ const STRING_AND_HELPER_QUERIES: &[&str] = &[
     "SELECT shell_add_schema('CREATE TABLE t1(x)','temp','t1');",
     "SELECT shell_add_schema('CREATE TABLE t1(x)','my aux','t1');",
     "SELECT shell_add_schema('CREATE TABLE t1(x)','select','t1');",
+    "SELECT shell_add_schema('CREATE TABLE t1(x)','virtual','t1');",
     "SELECT shell_add_schema('CREATE UNIQUE INDEX i ON t(x)','aux','i');",
     "SELECT shell_add_schema('CREATE VIEW v AS SELECT 1','aux','v');",
     "SELECT shell_add_schema('SELECT 1','aux','t');",
@@ -309,6 +311,7 @@ const STRING_AND_HELPER_QUERIES: &[&str] = &[
     "SELECT regexp('\\bword\\b','a word b'), regexp('\\bword\\b','sword');",
     "SELECT regexp('a\\.b','axb'), regexp('a\\.b','a.b');",
     "SELECT regexp('\\u0041','A'), regexp('\\x41','A');",
+    "SELECT regexp('a\\-b','a-b'), regexp('a\\-b','axb');",
     "SELECT regexp('a+$','baaa'), regexp('^a+','aaab'), regexp('^$',''), regexp('^$','a');",
     "SELECT regexp('', 'abc'), regexp('a',''), regexp('','');",
     "SELECT regexp('a*','bbb'), regexp('.*',''), regexp('.+','a');",
@@ -327,6 +330,9 @@ const STRING_AND_HELPER_QUERIES: &[&str] = &[
     "SELECT '{\"a\":1}' -> '$.a', '{\"a\":1}' ->> '$.a', \"->\"('{\"a\":1}','$.a'), \"->>\"('{\"a\":1}','$.a');",
     // sqlar / zipfile exact cases
     "SELECT sqlar_compress('abc');",
+    "SELECT hex(sqlar_compress(zeroblob(100)));",
+    "SELECT hex(sqlar_compress(zeroblob(1000)));",
+    "SELECT hex(zipfile('a.txt',420,0,zeroblob(100),8));",
     "SELECT typeof(sqlar_compress('abc'));",
     "SELECT hex(sqlar_compress(x'01020304'));",
     "SELECT hex(sqlar_compress(x'68656c6c6f'));",
