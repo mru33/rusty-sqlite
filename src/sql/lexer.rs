@@ -270,6 +270,15 @@ pub enum TokenKind {
     Blob(Vec<u8>),
     /// Integer literal.
     Integer(i64),
+    /// Integer literal text that needs SQLite's wide-integer rules: a
+    /// hexadecimal literal above `i64::MAX` (it wraps) or a decimal literal
+    /// that does not fit in `i64` (it becomes a REAL unless negated).
+    IntegerText {
+        /// The literal exactly as written.
+        text: String,
+        /// Whether this was a hexadecimal (`0x...`) literal.
+        hex: bool,
+    },
     /// Floating point literal.
     Real(f64),
     /// Reserved word.
@@ -582,13 +591,20 @@ impl Lexer<'_> {
             if self.peek() == Some('_') || self.pos == digits_start {
                 return Err(self.unrecognized_number(start));
             }
-            let digits: String = self.input[digits_start..self.pos]
-                .chars()
-                .filter(|c| *c != '_')
-                .collect();
-            return u64::from_str_radix(&digits, 16)
-                .map(|value| TokenKind::Integer(value as i64))
-                .map_err(|_| self.unrecognized_number(start));
+            let text = &self.input[start..self.pos];
+            let digits: String = text[2..].chars().filter(|c| *c != '_').collect();
+            let significant = digits.trim_start_matches('0');
+            let value = u64::from_str_radix(significant, 16).ok();
+            return match value {
+                Some(value) if significant.len() <= 16 && i64::try_from(value).is_ok() => {
+                    Ok(TokenKind::Integer(value as i64))
+                }
+                _ if significant.is_empty() => Ok(TokenKind::Integer(0)),
+                _ => Ok(TokenKind::IntegerText {
+                    text: text.to_owned(),
+                    hex: true,
+                }),
+            };
         }
 
         self.digit_run(|c| c.is_ascii_digit());
@@ -611,10 +627,8 @@ impl Lexer<'_> {
             return Err(self.unrecognized_number(start));
         }
 
-        let text: String = self.input[start..self.pos]
-            .chars()
-            .filter(|c| *c != '_')
-            .collect();
+        let raw = &self.input[start..self.pos];
+        let text: String = raw.chars().filter(|c| *c != '_').collect();
         if text.contains(['.', 'e', 'E']) {
             text.parse::<f64>()
                 .map(TokenKind::Real)
@@ -622,10 +636,12 @@ impl Lexer<'_> {
         } else if let Ok(value) = text.parse::<i64>() {
             Ok(TokenKind::Integer(value))
         } else {
-            // Integer literals that do not fit in i64 become reals.
-            text.parse::<f64>()
-                .map(TokenKind::Real)
-                .map_err(|_| self.unrecognized_number(start))
+            // Integer literals that do not fit in i64 keep their text: the
+            // parser turns them into reals, except `-9223372036854775808`.
+            Ok(TokenKind::IntegerText {
+                text: raw.to_owned(),
+                hex: false,
+            })
         }
     }
 

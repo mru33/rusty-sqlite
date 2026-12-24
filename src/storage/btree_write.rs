@@ -1501,7 +1501,9 @@ impl<'p> BtreeWriter<'p> {
         cells: &[Vec<u8>],
         rightmost: Option<u32>,
     ) -> Result<()> {
-        let header_offset = if root == 1 { 100 } else { 0 };
+        // Every group is written to a freshly allocated page, never to page 1,
+        // so the 100-byte database header does not reduce their capacity.
+        let header_offset = 0;
         let SplitPlan { groups, promoted } = self.plan_split(cells, kind, header_offset)?;
         let interior = matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
         let promoting = kind != PAGE_LEAF_TABLE;

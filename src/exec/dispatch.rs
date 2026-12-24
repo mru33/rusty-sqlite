@@ -924,6 +924,7 @@ pub(in crate::exec) fn execute_attach(
     pager: &mut Pager,
     attach: &crate::sql::ast::Attach,
 ) -> Result<()> {
+    crate::exec::executor::check_attached_databases(pager.attached_databases().len())?;
     let value = eval_constant(&attach.expr)?;
     let path = match value {
         // A NULL or empty filename is SQLite's temporary database.

@@ -123,6 +123,26 @@ const NUMERIC_QUERIES: &[&str] = &[
     // 64-bit integer overflow of an integer modulo.
     "SELECT 9223372036854775807 % -1",
     "SELECT 9223372036854775807 % -1, typeof(9223372036854775807 % -1)",
+    // The smallest integer is written as a negated literal, through
+    // parentheses too; the positive literal alone is a REAL.
+    "SELECT -9223372036854775808, typeof(-9223372036854775808)",
+    "SELECT -(9223372036854775808), typeof(-(9223372036854775808))",
+    "SELECT -((9223372036854775808))",
+    "SELECT - -9223372036854775808",
+    "SELECT 9223372036854775808, typeof(9223372036854775808)",
+    "SELECT +9223372036854775808",
+    "SELECT -9223372036854775809",
+    "SELECT -9223372036854775808 % -1",
+    "SELECT -9223372036854775808 / -1",
+    "SELECT -9223372036854775808 - 1",
+    // Hex literals wrap to the signed range; negating the wrapped minimum is
+    // rejected just like SQLite.
+    "SELECT 0x8000000000000000, typeof(0x8000000000000000)",
+    "SELECT -0xffffffffffffffff",
+    "SELECT -0x8000000000000001",
+    "SELECT -0x8000000000000000",
+    "SELECT -(0x8000000000000000)",
+    "SELECT 0x10000000000000000",
     // Hex literals wrap to the signed 64-bit range.
     "SELECT 0xFFFFFFFFFFFFFFFF",
     "SELECT 0x7FFFFFFFFFFFFFFF, 0x8000000000000000",

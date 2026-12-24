@@ -155,6 +155,7 @@ pub(super) fn zeroblob(name: &str, args: &[Value]) -> Result<Value> {
         [value] => {
             let count = numeric(value).map_or(0, |number| number.to_i64());
             let count = usize::try_from(count.max(0)).unwrap_or(0);
+            crate::exec::executor::check_length(count)?;
             Ok(Value::Blob(vec![0; count]))
         }
         _ => Err(Error::Function(name.to_owned())),
@@ -173,6 +174,7 @@ pub(super) fn randomblob(name: &str, args: &[Value]) -> Result<Value> {
         [value] => {
             let count = numeric(value).map_or(0, |number| number.to_i64());
             let count = usize::try_from(count.max(1)).unwrap_or(1);
+            crate::exec::executor::check_length(count)?;
             let mut bytes = vec![0u8; count];
             for byte in &mut bytes {
                 *byte = next_random() as u8;

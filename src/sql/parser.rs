@@ -21,9 +21,82 @@ use crate::{
     },
 };
 
+/// SQLite's default compile-time limits (`PRAGMA compile_options` of the
+/// reference build).
+const MAX_SQL_LENGTH: usize = 1_000_000_000;
+const MAX_EXPR_DEPTH: usize = 1000;
+const MAX_COMPOUND_SELECT: usize = 500;
+const MAX_COLUMN: usize = 2000;
+const MAX_SRCLIST: usize = 200;
+const MAX_FUNCTION_ARG: usize = 1000;
+/// Recursion budget for the recursive-descent parser, standing in for
+/// SQLite's bounded LALR stack (`SQLITE_MAX_PARSER_DEPTH`).
+const MAX_PARSER_DEPTH: usize = 1200;
+/// Nested expression-subquery limit. SQLite's expression-height accounting
+/// is cumulative across nested SELECTs, so it rejects at 44 levels.
+const MAX_SELECT_NESTING: usize = 43;
+/// Nested FROM/CTE subquery limit (the reference parser's stack runs out at
+/// these points).
+const MAX_SUBQUERY_NESTING: usize = 498;
+const MAX_FROM_SUBQUERY_NESTING: usize = 415;
+/// Nested function calls before the reference parser reports "Recursion limit".
+const MAX_FUNCTION_NESTING: usize = 831;
+/// Nested CASE expressions before the reference parser reports "Recursion limit".
+const MAX_CASE_NESTING: usize = 498;
+/// Longest run of redundant parentheses the reference parser accepts before
+/// its LALR stack overflows (`SQLITE_MAX_PARSER_DEPTH` 2500).
+const MAX_PAREN_RUN: usize = 2493;
+/// Stack size of the parser thread used for deep token streams.
+const PARSER_STACK_SIZE: usize = 128 * 1024 * 1024;
+/// Token count above which parsing runs on the large parser stack.
+const PARSER_STACK_THRESHOLD: usize = 128;
+
+/// Rejects SQL longer than SQLite's `SQLITE_MAX_SQL_LENGTH`.
+fn check_sql_length(sql: &str) -> Result<()> {
+    check_sql_length_bytes(sql.len())
+}
+
+/// Checks a byte length against `SQLITE_MAX_SQL_LENGTH`.
+fn check_sql_length_bytes(length: usize) -> Result<()> {
+    if length > MAX_SQL_LENGTH {
+        return Err(Error::Message("statement too long".to_owned()));
+    }
+    Ok(())
+}
+
+/// Runs the parser on a large-stack helper thread for deep token streams, so
+/// the recursive descent reaches the explicit SQLite limits instead of
+/// overflowing the caller's stack.
+fn parse_with_stack<T: Send>(
+    needs_big_stack: bool,
+    parse: impl FnOnce() -> Result<T> + Send,
+) -> Result<T> {
+    if !needs_big_stack {
+        return parse();
+    }
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .stack_size(PARSER_STACK_SIZE)
+            .spawn_scoped(scope, parse)
+            .map_err(|_| Error::Message("out of memory".to_owned()))?;
+        handle
+            .join()
+            .map_err(|_| Error::Message("parser thread panicked".to_owned()))?
+    })
+}
+
+/// Whether a statement with this many tokens needs the large parser stack.
+fn needs_big_stack(token_count: usize) -> bool {
+    token_count > PARSER_STACK_THRESHOLD
+}
+
 /// Parses a single SQL statement.
 pub fn parse_statement(sql: &str) -> Result<Statement> {
-    Parser::new(lexer::tokenize(sql)?, sql).parse_statement()
+    check_sql_length(sql)?;
+    let tokens = lexer::tokenize(sql)?;
+    parse_with_stack(needs_big_stack(tokens.len()), || {
+        Parser::new(tokens, sql).parse_statement()
+    })
 }
 
 /// Parses every statement in the input.
@@ -47,6 +120,7 @@ pub struct Statements<'a> {
 impl<'a> Statements<'a> {
     /// Starts parsing `sql`.
     pub fn new(sql: &'a str) -> Result<Self> {
+        check_sql_length(sql)?;
         Ok(Self {
             parser: Parser::new(lexer::tokenize(sql)?, sql),
         })
@@ -60,7 +134,8 @@ impl<'a> Statements<'a> {
         }
         self.parser.reset_parameters();
         let start = self.parser.start();
-        let mut statement = self.parser.parse_one_statement()?;
+        let deep = self.parser.current_statement_is_deep();
+        let mut statement = parse_with_stack(deep, || self.parser.parse_one_statement())?;
         let end = self.parser.start();
         let text = self
             .parser
@@ -88,25 +163,39 @@ impl<'a> Statements<'a> {
 
 /// Parses the column list of a `CREATE TABLE` statement.
 pub fn parse_table_def(sql: &str) -> Result<TableDef> {
-    match Parser::new(lexer::tokenize(sql)?, sql).parse_create_table()? {
-        CreateTableParsed::Table(_, _, def, _, _) => Ok(def),
-        CreateTableParsed::As(_) => Err(Error::Unsupported("CREATE TABLE AS")),
-    }
+    check_sql_length(sql)?;
+    let tokens = lexer::tokenize(sql)?;
+    let deep = needs_big_stack(tokens.len());
+    parse_with_stack(deep, || {
+        match Parser::new(tokens, sql).parse_create_table()? {
+            CreateTableParsed::Table(_, _, def, _, _) => Ok(def),
+            CreateTableParsed::As(_) => Err(Error::Unsupported("CREATE TABLE AS")),
+        }
+    })
 }
 
 /// Parses a `CREATE INDEX` statement from stored schema SQL.
 pub fn parse_index_def(sql: &str) -> Result<CreateIndex> {
-    Parser::new(lexer::tokenize(sql)?, sql).parse_create_index()
+    check_sql_length(sql)?;
+    let tokens = lexer::tokenize(sql)?;
+    let deep = needs_big_stack(tokens.len());
+    parse_with_stack(deep, || Parser::new(tokens, sql).parse_create_index())
 }
 
 /// Parses a `CREATE VIEW` statement from stored schema SQL.
 pub fn parse_view_def(sql: &str) -> Result<CreateView> {
-    Parser::new(lexer::tokenize(sql)?, sql).parse_create_view()
+    check_sql_length(sql)?;
+    let tokens = lexer::tokenize(sql)?;
+    let deep = needs_big_stack(tokens.len());
+    parse_with_stack(deep, || Parser::new(tokens, sql).parse_create_view())
 }
 
 /// Parses a `CREATE TRIGGER` statement from stored schema SQL.
 pub fn parse_trigger_def(sql: &str) -> Result<CreateTrigger> {
-    Parser::new(lexer::tokenize(sql)?, sql).parse_create_trigger()
+    check_sql_length(sql)?;
+    let tokens = lexer::tokenize(sql)?;
+    let deep = needs_big_stack(tokens.len());
+    parse_with_stack(deep, || Parser::new(tokens, sql).parse_create_trigger())
 }
 
 /// Whether a schema qualifier names the TEMP database.
@@ -202,6 +291,18 @@ struct Parser<'a> {
     max_param: u32,
     /// Named parameters of the current statement, keyed by sigil and name.
     named_params: HashMap<String, u32>,
+    /// Current recursion depth of the parser.
+    stack_depth: usize,
+    /// Nesting depth of expression subqueries being parsed.
+    select_depth: usize,
+    /// Nesting depth of FROM/CTE and other non-expression subqueries.
+    subquery_depth: usize,
+    /// Nesting depth of subqueries in FROM clauses.
+    from_depth: usize,
+    /// Nesting depth of function calls being parsed.
+    function_depth: usize,
+    /// Nesting depth of CASE expressions being parsed.
+    case_depth: usize,
 }
 
 /// A column declaration while the column list is being classified.
@@ -267,7 +368,23 @@ impl<'a> Parser<'a> {
             in_insert: false,
             max_param: 0,
             named_params: HashMap::new(),
+            stack_depth: 0,
+            select_depth: 0,
+            subquery_depth: 0,
+            from_depth: 0,
+            function_depth: 0,
+            case_depth: 0,
         }
+    }
+
+    /// Whether the statement starting at the current token exceeds the
+    /// parser-stack threshold (tokens up to the next semicolon).
+    fn current_statement_is_deep(&self) -> bool {
+        let count = self.tokens[self.pos..]
+            .iter()
+            .take_while(|token| !matches!(token.kind, TokenKind::Punct(Punct::Semicolon)))
+            .count();
+        needs_big_stack(count)
     }
 
     /// Restarts parameter numbering for a new statement.
@@ -687,6 +804,11 @@ impl<'a> Parser<'a> {
             };
             ops.push(op);
             parts.push(self.parse_select_part()?);
+            if parts.len() > MAX_COMPOUND_SELECT {
+                return Err(Error::Message(
+                    "too many terms in compound SELECT".to_owned(),
+                ));
+            }
         }
 
         let (order_by, limit, offset) = self.parse_select_tail()?;
@@ -728,6 +850,9 @@ impl<'a> Parser<'a> {
             let mut row = vec![self.parse_expr()?];
             while self.eat_punct(Punct::Comma) {
                 row.push(self.parse_expr()?);
+            }
+            if row.len() > MAX_COLUMN {
+                return Err(Error::Message("too many columns in result set".to_owned()));
             }
             self.expect_punct(Punct::RParen)?;
             rows.push(row);
@@ -787,6 +912,9 @@ impl<'a> Parser<'a> {
         let mut items = vec![self.parse_select_item()?];
         while self.eat_punct(Punct::Comma) {
             items.push(self.parse_select_item()?);
+        }
+        if items.len() > MAX_COLUMN {
+            return Err(Error::Message("too many columns in result set".to_owned()));
         }
 
         let from = if self.eat_keyword(Keyword::From) {
@@ -939,6 +1067,11 @@ impl<'a> Parser<'a> {
             };
             tables.push(self.parse_table_ref(join, natural, true)?);
         }
+        if tables.iter().map(table_ref_count).sum::<usize>() > MAX_SRCLIST {
+            return Err(Error::Message(format!(
+                "too many FROM clause terms, max: {MAX_SRCLIST}"
+            )));
+        }
         Ok(tables)
     }
 
@@ -955,7 +1088,7 @@ impl<'a> Parser<'a> {
                 || self.peek_at_is_keyword(1, Keyword::Values)
             {
                 self.expect_punct(Punct::LParen)?;
-                let select = self.parse_subquery_body()?;
+                let select = self.parse_from_subquery()?;
                 self.expect_punct(Punct::RParen)?;
                 (TableSource::Subquery(Box::new(select)), None)
             } else {
@@ -979,6 +1112,7 @@ impl<'a> Parser<'a> {
                     }
                     self.expect_punct(Punct::RParen)?;
                 }
+                check_function_args(&name, args.len())?;
                 (
                     TableSource::Function {
                         schema: schema.clone(),
@@ -1446,6 +1580,9 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        if columns.len() > MAX_COLUMN {
+            return Err(Error::Message("too many columns in index".to_owned()));
+        }
         self.expect_punct(Punct::RParen)?;
         let filter = if self.eat_keyword(Keyword::Where) {
             Some(self.parse_expr()?)
@@ -1728,6 +1865,18 @@ impl<'a> Parser<'a> {
                 } else {
                     value
                 })),
+                TokenKind::IntegerText { text, hex } => {
+                    let expr = if negative {
+                        Self::negative_integer_text(&text, hex)?
+                    } else {
+                        Self::integer_text_expr(&text, hex)?
+                    };
+                    match expr {
+                        Expr::Literal(Literal::Integer(value)) => Ok(PragmaValue::Integer(value)),
+                        Expr::Literal(Literal::Real(value)) => Ok(PragmaValue::Real(value)),
+                        _ => unreachable!("integer text always yields a literal"),
+                    }
+                }
                 TokenKind::Real(value) => {
                     Ok(PragmaValue::Real(if negative { -value } else { value }))
                 }
@@ -1736,6 +1885,11 @@ impl<'a> Parser<'a> {
         }
         match self.advance() {
             TokenKind::Integer(value) => Ok(PragmaValue::Integer(value)),
+            TokenKind::IntegerText { text, hex } => match Self::integer_text_expr(&text, hex)? {
+                Expr::Literal(Literal::Integer(value)) => Ok(PragmaValue::Integer(value)),
+                Expr::Literal(Literal::Real(value)) => Ok(PragmaValue::Real(value)),
+                _ => unreachable!("integer text always yields a literal"),
+            },
             TokenKind::Real(value) => Ok(PragmaValue::Real(value)),
             TokenKind::String(text) => Ok(PragmaValue::Text(text)),
             TokenKind::Blob(bytes) => {
@@ -1856,14 +2010,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {
-        self.parse_or()
+        self.stack_depth += 1;
+        if self.stack_depth > MAX_PARSER_DEPTH {
+            self.stack_depth -= 1;
+            return Err(Error::Message("Recursion limit".to_owned()));
+        }
+        let result = self.parse_or().and_then(|expr| {
+            Self::check_expr_height(&expr)?;
+            Ok(expr)
+        });
+        self.stack_depth -= 1;
+        result
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
         let mut left = self.parse_and()?;
         while self.eat_keyword(Keyword::Or) {
             let right = self.parse_and()?;
-            left = binary(left, BinaryOp::Or, right);
+            left = Self::binary_expr(left, BinaryOp::Or, right)?;
         }
         Ok(left)
     }
@@ -1872,21 +2036,29 @@ impl<'a> Parser<'a> {
         let mut left = self.parse_not()?;
         while self.eat_keyword(Keyword::And) {
             let right = self.parse_not()?;
-            left = binary(left, BinaryOp::And, right);
+            left = Self::binary_expr(left, BinaryOp::And, right)?;
         }
         Ok(left)
     }
 
     fn parse_not(&mut self) -> Result<Expr> {
-        if self.eat_keyword(Keyword::Not) {
-            let expr = self.parse_not()?;
-            Ok(Expr::Unary {
+        let mut nots = 0;
+        while self.eat_keyword(Keyword::Not) {
+            nots += 1;
+            if nots >= MAX_EXPR_DEPTH {
+                return Err(Error::Message(
+                    "Expression tree is too large (maximum depth 1000)".to_owned(),
+                ));
+            }
+        }
+        let mut expr = self.parse_comparison()?;
+        for _ in 0..nots {
+            expr = Expr::Unary {
                 op: UnaryOp::Not,
                 expr: Box::new(expr),
-            })
-        } else {
-            self.parse_comparison()
+            };
         }
+        Ok(expr)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1902,7 +2074,7 @@ impl<'a> Parser<'a> {
                     // `a IS DISTINCT FROM b` is `NOT (a IS b)`.
                     self.expect_keyword(Keyword::From)?;
                     let right = self.parse_relational()?;
-                    let is = binary(left, BinaryOp::Is, right);
+                    let is = Self::binary_expr(left, BinaryOp::Is, right)?;
                     left = Expr::Unary {
                         op: UnaryOp::Not,
                         expr: Box::new(is),
@@ -1912,7 +2084,7 @@ impl<'a> Parser<'a> {
                         // `a IS NOT DISTINCT FROM b` is `a IS b`.
                         self.expect_keyword(Keyword::From)?;
                         let right = self.parse_relational()?;
-                        left = binary(left, BinaryOp::Is, right);
+                        left = Self::binary_expr(left, BinaryOp::Is, right)?;
                     } else {
                         left = self.binary_right(left, BinaryOp::IsNot)?;
                     }
@@ -1978,7 +2150,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.advance();
                 let right = self.parse_relational()?;
-                let glob = binary(left, BinaryOp::Glob, right);
+                let glob = Self::binary_expr(left, BinaryOp::Glob, right)?;
                 left = Expr::Unary {
                     op: UnaryOp::Not,
                     expr: Box::new(glob),
@@ -1987,7 +2159,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.advance();
                 let right = self.parse_relational()?;
-                let matched = binary(left, BinaryOp::Match, right);
+                let matched = Self::binary_expr(left, BinaryOp::Match, right)?;
                 left = Expr::Unary {
                     op: UnaryOp::Not,
                     expr: Box::new(matched),
@@ -1996,29 +2168,30 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.advance();
                 let right = self.parse_relational()?;
-                let matched = binary(left, BinaryOp::Regexp, right);
+                let matched = Self::binary_expr(left, BinaryOp::Regexp, right)?;
                 left = Expr::Unary {
                     op: UnaryOp::Not,
                     expr: Box::new(matched),
                 };
             } else if self.peek_is_word("isnull") {
                 self.advance();
-                left = binary(left, BinaryOp::Is, Expr::Literal(Literal::Null));
+                left = Self::binary_expr(left, BinaryOp::Is, Expr::Literal(Literal::Null))?;
                 left = self.parse_high_precedence(left)?;
             } else if self.peek_is_word("notnull") {
                 self.advance();
-                left = binary(left, BinaryOp::IsNot, Expr::Literal(Literal::Null));
+                left = Self::binary_expr(left, BinaryOp::IsNot, Expr::Literal(Literal::Null))?;
                 left = self.parse_high_precedence(left)?;
             } else if self.peek_is_keyword(Keyword::Not)
                 && self.peek_at_is_keyword(1, Keyword::Null)
             {
                 self.advance();
                 self.advance();
-                left = binary(left, BinaryOp::IsNot, Expr::Literal(Literal::Null));
+                left = Self::binary_expr(left, BinaryOp::IsNot, Expr::Literal(Literal::Null))?;
                 left = self.parse_high_precedence(left)?;
             } else {
                 break;
             }
+            Self::check_expr_height(&left)?;
         }
         Ok(left)
     }
@@ -2035,82 +2208,82 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct(Punct::Concat) => {
                     self.advance();
                     let right = self.parse_collate()?;
-                    left = binary(left, BinaryOp::Concat, right);
+                    left = Self::binary_expr(left, BinaryOp::Concat, right)?;
                 }
                 TokenKind::Punct(Punct::Arrow) => {
                     self.advance();
                     let right = self.parse_collate()?;
-                    left = binary(left, BinaryOp::JsonExtract, right);
+                    left = Self::binary_expr(left, BinaryOp::JsonExtract, right)?;
                 }
                 TokenKind::Punct(Punct::ArrowText) => {
                     self.advance();
                     let right = self.parse_collate()?;
-                    left = binary(left, BinaryOp::JsonExtractText, right);
+                    left = Self::binary_expr(left, BinaryOp::JsonExtractText, right)?;
                 }
                 TokenKind::Punct(Punct::Amp) => {
                     self.advance();
                     let right = self.parse_additive()?;
-                    left = binary(left, BinaryOp::BitAnd, right);
+                    left = Self::binary_expr(left, BinaryOp::BitAnd, right)?;
                 }
                 TokenKind::Punct(Punct::Pipe) => {
                     self.advance();
                     let right = self.parse_additive()?;
-                    left = binary(left, BinaryOp::BitOr, right);
+                    left = Self::binary_expr(left, BinaryOp::BitOr, right)?;
                 }
                 TokenKind::Punct(Punct::Shl) => {
                     self.advance();
                     let right = self.parse_additive()?;
-                    left = binary(left, BinaryOp::ShiftLeft, right);
+                    left = Self::binary_expr(left, BinaryOp::ShiftLeft, right)?;
                 }
                 TokenKind::Punct(Punct::Shr) => {
                     self.advance();
                     let right = self.parse_additive()?;
-                    left = binary(left, BinaryOp::ShiftRight, right);
+                    left = Self::binary_expr(left, BinaryOp::ShiftRight, right)?;
                 }
                 TokenKind::Punct(Punct::Star) => {
                     self.advance();
                     let right = self.parse_concat()?;
-                    left = binary(left, BinaryOp::Mul, right);
+                    left = Self::binary_expr(left, BinaryOp::Mul, right)?;
                 }
                 TokenKind::Punct(Punct::Slash) => {
                     self.advance();
                     let right = self.parse_concat()?;
-                    left = binary(left, BinaryOp::Div, right);
+                    left = Self::binary_expr(left, BinaryOp::Div, right)?;
                 }
                 TokenKind::Punct(Punct::Percent) => {
                     self.advance();
                     let right = self.parse_concat()?;
-                    left = binary(left, BinaryOp::Rem, right);
+                    left = Self::binary_expr(left, BinaryOp::Rem, right)?;
                 }
                 TokenKind::Punct(Punct::Plus) => {
                     self.advance();
                     let right = self.parse_multiplicative()?;
-                    left = binary(left, BinaryOp::Add, right);
+                    left = Self::binary_expr(left, BinaryOp::Add, right)?;
                 }
                 TokenKind::Punct(Punct::Minus) => {
                     self.advance();
                     let right = self.parse_multiplicative()?;
-                    left = binary(left, BinaryOp::Sub, right);
+                    left = Self::binary_expr(left, BinaryOp::Sub, right)?;
                 }
                 TokenKind::Punct(Punct::Lt) => {
                     self.advance();
                     let right = self.parse_additive()?;
-                    left = binary(left, BinaryOp::Lt, right);
+                    left = Self::binary_expr(left, BinaryOp::Lt, right)?;
                 }
                 TokenKind::Punct(Punct::LtEq) => {
                     self.advance();
                     let right = self.parse_additive()?;
-                    left = binary(left, BinaryOp::LtEq, right);
+                    left = Self::binary_expr(left, BinaryOp::LtEq, right)?;
                 }
                 TokenKind::Punct(Punct::Gt) => {
                     self.advance();
                     let right = self.parse_additive()?;
-                    left = binary(left, BinaryOp::Gt, right);
+                    left = Self::binary_expr(left, BinaryOp::Gt, right)?;
                 }
                 TokenKind::Punct(Punct::GtEq) => {
                     self.advance();
                     let right = self.parse_additive()?;
-                    left = binary(left, BinaryOp::GtEq, right);
+                    left = Self::binary_expr(left, BinaryOp::GtEq, right)?;
                 }
                 TokenKind::Keyword(Keyword::Collate) => {
                     self.advance();
@@ -2119,15 +2292,38 @@ impl<'a> Parser<'a> {
                         expr: Box::new(left),
                         collation,
                     };
+                    Self::check_expr_height(&left)?;
                 }
                 _ => return Ok(left),
             }
         }
     }
 
+    /// Builds a binary expression and enforces `SQLITE_MAX_EXPR_DEPTH` before
+    /// the tree can grow past the limit.
+    fn binary_expr(left: Expr, op: BinaryOp, right: Expr) -> Result<Expr> {
+        let expr = Expr::Binary {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+        };
+        Self::check_expr_height(&expr)?;
+        Ok(expr)
+    }
+
+    /// Checks an expression tree against `SQLITE_MAX_EXPR_DEPTH`.
+    fn check_expr_height(expr: &Expr) -> Result<()> {
+        if expr_height(expr) > MAX_EXPR_DEPTH {
+            return Err(Error::Message(
+                "Expression tree is too large (maximum depth 1000)".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn binary_right(&mut self, left: Expr, op: BinaryOp) -> Result<Expr> {
         let right = self.parse_relational()?;
-        Ok(binary(left, op, right))
+        Self::binary_expr(left, op, right)
     }
 
     fn parse_relational(&mut self) -> Result<Expr> {
@@ -2145,7 +2341,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.parse_bitwise()?;
-            left = binary(left, op, right);
+            left = Self::binary_expr(left, op, right)?;
         }
         Ok(left)
     }
@@ -2165,7 +2361,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.parse_additive()?;
-            left = binary(left, op, right);
+            left = Self::binary_expr(left, op, right)?;
         }
         Ok(left)
     }
@@ -2181,7 +2377,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.parse_multiplicative()?;
-            left = binary(left, op, right);
+            left = Self::binary_expr(left, op, right)?;
         }
         Ok(left)
     }
@@ -2199,7 +2395,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.parse_concat()?;
-            left = binary(left, op, right);
+            left = Self::binary_expr(left, op, right)?;
         }
         Ok(left)
     }
@@ -2217,7 +2413,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.parse_collate()?;
-            left = binary(left, op, right);
+            left = Self::binary_expr(left, op, right)?;
         }
         Ok(left)
     }
@@ -2230,31 +2426,189 @@ impl<'a> Parser<'a> {
                 expr: Box::new(expr),
                 collation,
             };
+            Self::check_expr_height(&expr)?;
         }
         Ok(expr)
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
-        if self.eat_punct(Punct::Plus) {
-            let expr = self.parse_unary()?;
-            Ok(Expr::Unary {
-                op: UnaryOp::Plus,
-                expr: Box::new(expr),
-            })
-        } else if self.eat_punct(Punct::Minus) {
-            let expr = self.parse_unary()?;
-            Ok(Expr::Unary {
-                op: UnaryOp::Minus,
-                expr: Box::new(expr),
-            })
-        } else if self.eat_punct(Punct::Tilde) {
-            let expr = self.parse_unary()?;
-            Ok(Expr::Unary {
-                op: UnaryOp::BitNot,
-                expr: Box::new(expr),
-            })
+        let mut ops: Vec<UnaryOp> = Vec::new();
+        let mut counted = 0usize;
+        let mut pluses = 0usize;
+        loop {
+            if self.eat_punct(Punct::Plus) {
+                pluses += 1;
+                if pluses > MAX_PAREN_RUN + 1 {
+                    return Err(Error::Message("Recursion limit".to_owned()));
+                }
+            } else if self.eat_punct(Punct::Minus) {
+                if let TokenKind::IntegerText { text, hex } = self.peek().clone() {
+                    self.advance();
+                    let folded = Self::negative_integer_text(&text, hex)?;
+                    return Ok(apply_unary_ops(ops, folded));
+                }
+                if let Some((opens, text, hex)) = self.parenthesized_integer_text() {
+                    for _ in 0..opens {
+                        self.advance();
+                    }
+                    self.advance();
+                    for _ in 0..opens {
+                        self.advance();
+                    }
+                    let folded = Self::negative_integer_text(&text, hex)?;
+                    return Ok(apply_unary_ops(ops, folded));
+                }
+                counted += 1;
+                ops.push(UnaryOp::Minus);
+            } else if self.eat_punct(Punct::Tilde) {
+                counted += 1;
+                ops.push(UnaryOp::BitNot);
+            } else {
+                break;
+            }
+            if counted >= MAX_EXPR_DEPTH {
+                return Err(Error::Message(
+                    "Expression tree is too large (maximum depth 1000)".to_owned(),
+                ));
+            }
+            if ops.len() > MAX_PAREN_RUN {
+                return Err(Error::Message("Recursion limit".to_owned()));
+            }
+        }
+        Ok(apply_unary_ops(ops, self.parse_primary()?))
+    }
+
+    /// Number of leading parentheses that can be stripped at once.
+    ///
+    /// The token at `pos - 1` is an already consumed `(`. When the matching
+    /// closes form one consecutive run at the end, every open but the
+    /// innermost is redundant, so parsing them all at once keeps pure
+    /// nesting like `((((1))))` from recursing per level.
+    fn paren_run(&self) -> Option<usize> {
+        let start = self.pos - 1;
+        let mut opens = 0;
+        while matches!(
+            self.tokens.get(start + opens).map(|token| &token.kind),
+            Some(TokenKind::Punct(Punct::LParen))
+        ) {
+            opens += 1;
+        }
+        if opens < 2 {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut end = None;
+        for (index, token) in self.tokens.iter().enumerate().skip(start) {
+            match token.kind {
+                TokenKind::Punct(Punct::LParen) => depth += 1,
+                TokenKind::Punct(Punct::RParen) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(index);
+                        break;
+                    }
+                }
+                TokenKind::Eof => break,
+                _ => {}
+            }
+        }
+        let end = end?;
+        if end + 1 < start + 2 * opens {
+            return None;
+        }
+        for token in &self.tokens[(end + 1 - opens)..=end] {
+            if !matches!(token.kind, TokenKind::Punct(Punct::RParen)) {
+                return None;
+            }
+        }
+        let mut depth = opens;
+        for token in &self.tokens[(start + opens)..(end + 1 - opens)] {
+            match token.kind {
+                TokenKind::Punct(Punct::LParen) => depth += 1,
+                TokenKind::Punct(Punct::RParen) => {
+                    depth -= 1;
+                    if depth < opens {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(opens)
+    }
+
+    /// Looks ahead for `((...9223372036854775808...))` after a unary `-`.
+    ///
+    /// SQLite's grammar makes parentheses transparent, so the sign folds
+    /// through them. Returns the number of opening parentheses and the
+    /// literal when the whole run is just parentheses around one literal.
+    fn parenthesized_integer_text(&self) -> Option<(usize, String, bool)> {
+        let mut opens = 0;
+        while matches!(self.peek_at(opens), TokenKind::Punct(Punct::LParen)) {
+            opens += 1;
+        }
+        let TokenKind::IntegerText { text, hex } = self.peek_at(opens).clone() else {
+            return None;
+        };
+        for offset in 1..=opens {
+            if !matches!(
+                self.peek_at(opens + offset),
+                TokenKind::Punct(Punct::RParen)
+            ) {
+                return None;
+            }
+        }
+        Some((opens, text, hex))
+    }
+
+    /// A wide integer literal with no sign in front of it.
+    fn integer_text_expr(text: &str, hex: bool) -> Result<Expr> {
+        if hex {
+            let digits: String = text[2..].chars().filter(|c| *c != '_').collect();
+            let significant = digits.trim_start_matches('0');
+            let value = u64::from_str_radix(significant, 16).ok();
+            match value {
+                Some(value) if significant.len() <= 16 => {
+                    Ok(Expr::Literal(Literal::Integer(value as i64)))
+                }
+                _ if significant.is_empty() => Ok(Expr::Literal(Literal::Integer(0))),
+                _ => Err(Error::Message(format!("hex literal too big: {text}"))),
+            }
         } else {
-            self.parse_primary()
+            let digits: String = text.chars().filter(|c| *c != '_').collect();
+            let value = digits
+                .parse::<f64>()
+                .map_err(|_| Error::Message(format!("unrecognized token: \"{text}\"")))?;
+            Ok(Expr::Literal(Literal::Real(value)))
+        }
+    }
+
+    /// The literal after a unary `-` when it does not fit in `i64`.
+    ///
+    /// Mirrors SQLite's `codeInteger`: a negated hexadecimal literal whose
+    /// wrapped value is `i64::MIN` (or that has too many digits) is an error,
+    /// while `-9223372036854775808` is exactly `i64::MIN`.
+    fn negative_integer_text(text: &str, hex: bool) -> Result<Expr> {
+        if hex {
+            let digits: String = text[2..].chars().filter(|c| *c != '_').collect();
+            let significant = digits.trim_start_matches('0');
+            let value = u64::from_str_radix(significant, 16).ok();
+            match value {
+                Some(value) if significant.len() <= 16 && value != i64::MIN as u64 => Ok(
+                    Expr::Literal(Literal::Integer((value as i64).wrapping_neg())),
+                ),
+                _ => Err(Error::Message(format!("hex literal too big: -{text}"))),
+            }
+        } else {
+            let digits: String = text.chars().filter(|c| *c != '_').collect();
+            let magnitude = digits.trim_start_matches('0').parse::<u128>();
+            if matches!(magnitude, Ok(9_223_372_036_854_775_808)) {
+                return Ok(Expr::Literal(Literal::Integer(i64::MIN)));
+            }
+            let value = digits
+                .parse::<f64>()
+                .map_err(|_| Error::Message(format!("unrecognized token: \"{text}\"")))?;
+            Ok(Expr::Literal(Literal::Real(-value)))
         }
     }
 
@@ -2262,6 +2616,7 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Result<Expr> {
         match self.advance() {
             TokenKind::Integer(value) => Ok(Expr::Literal(Literal::Integer(value))),
+            TokenKind::IntegerText { text, hex } => Self::integer_text_expr(&text, hex),
             TokenKind::Real(value) => Ok(Expr::Literal(Literal::Real(value))),
             TokenKind::String(value) => Ok(Expr::Literal(Literal::Text(value))),
             TokenKind::Blob(value) => Ok(Expr::Literal(Literal::Blob(value))),
@@ -2292,6 +2647,7 @@ impl<'a> Parser<'a> {
                             type_name.push_str(keyword.identifier_text().unwrap_or(""));
                         }
                         TokenKind::Integer(value) => type_name.push_str(&value.to_string()),
+                        TokenKind::IntegerText { text, .. } => type_name.push_str(&text),
                         TokenKind::Eof => return self.syntax("unterminated CAST"),
                         other => {
                             return self.syntax(format!("unexpected token in CAST: {other:?}"));
@@ -2303,39 +2659,27 @@ impl<'a> Parser<'a> {
                     type_name,
                 })
             }
-            TokenKind::Keyword(Keyword::Case) => {
-                let base = if self.peek_is_keyword(Keyword::When) {
-                    None
-                } else {
-                    Some(Box::new(self.parse_expr()?))
-                };
-                let mut whens = Vec::new();
-                while self.eat_keyword(Keyword::When) {
-                    let condition = self.parse_expr()?;
-                    self.expect_keyword(Keyword::Then)?;
-                    let result = self.parse_expr()?;
-                    whens.push((condition, result));
-                }
-                let else_expr = if self.eat_keyword(Keyword::Else) {
-                    Some(Box::new(self.parse_expr()?))
-                } else {
-                    None
-                };
-                self.expect_keyword(Keyword::End)?;
-                Ok(Expr::Case {
-                    base,
-                    whens,
-                    else_expr,
-                })
-            }
+            TokenKind::Keyword(Keyword::Case) => self.parse_case_expr(),
             TokenKind::Keyword(Keyword::Exists) => {
                 self.expect_punct(Punct::LParen)?;
-                let query = self.parse_subquery_body()?;
+                let query = self.parse_expr_subquery()?;
                 self.expect_punct(Punct::RParen)?;
                 Ok(Expr::Exists {
                     subquery: Box::new(query),
                     not: false,
                 })
+            }
+            TokenKind::Keyword(Keyword::Like)
+                if matches!(self.peek(), TokenKind::Punct(Punct::LParen)) =>
+            {
+                self.advance();
+                self.parse_function_call("like".to_owned())
+            }
+            TokenKind::Keyword(Keyword::Glob)
+                if matches!(self.peek(), TokenKind::Punct(Punct::LParen)) =>
+            {
+                self.advance();
+                self.parse_function_call("glob".to_owned())
             }
             TokenKind::Keyword(keyword) => match keyword.identifier_text() {
                 Some(name) => Ok(Expr::Column {
@@ -2388,47 +2732,7 @@ impl<'a> Parser<'a> {
                     return Ok(Expr::Raise { action, message });
                 }
                 if self.eat_punct(Punct::LParen) {
-                    // CURRENT_DATE and friends take no parentheses.
-                    if matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "current_date" | "current_time" | "current_timestamp"
-                    ) {
-                        return self.syntax("near \"(\": syntax error");
-                    }
-                    let distinct = self.eat_keyword(Keyword::Distinct);
-                    let mut args = Vec::new();
-                    let mut order_by = Vec::new();
-                    if !self.eat_punct(Punct::RParen) {
-                        if self.eat_punct(Punct::Star) {
-                            if distinct {
-                                return self.syntax("near \"*\": syntax error");
-                            }
-                            args.push(Expr::Column {
-                                table: None,
-                                name: "*".to_owned(),
-                            });
-                        } else {
-                            args.push(self.parse_expr()?);
-                            while self.eat_punct(Punct::Comma) {
-                                args.push(self.parse_expr()?);
-                            }
-                        }
-                        if self.eat_keyword(Keyword::Order) {
-                            self.expect_keyword(Keyword::By)?;
-                            order_by.push(self.parse_order_term()?);
-                            while self.eat_punct(Punct::Comma) {
-                                order_by.push(self.parse_order_term()?);
-                            }
-                        }
-                        self.expect_punct(Punct::RParen)?;
-                    }
-                    let function = Expr::Function {
-                        name,
-                        args,
-                        distinct,
-                        order_by,
-                    };
-                    self.parse_function_suffix(function)
+                    self.parse_function_call(name)
                 } else if self.eat_punct(Punct::Dot) {
                     let column = self.ident()?;
                     if self.eat_punct(Punct::Dot) {
@@ -2461,10 +2765,29 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Punct(Punct::LParen) => {
                 if self.peek_is_keyword(Keyword::Select) || self.peek_is_keyword(Keyword::With) {
-                    let query = self.parse_subquery_body()?;
+                    let query = self.parse_expr_subquery()?;
                     self.expect_punct(Punct::RParen)?;
                     Ok(Expr::Subquery(Box::new(query)))
                 } else {
+                    // Pure nested parentheses are collapsed into one level.
+                    let closes = self.paren_run().unwrap_or(1);
+                    if closes > MAX_PAREN_RUN {
+                        return Err(Error::Message("Recursion limit".to_owned()));
+                    }
+                    let select_at = matches!(
+                        self.peek_at(closes - 1),
+                        TokenKind::Keyword(Keyword::Select | Keyword::With)
+                    );
+                    for _ in 1..closes {
+                        self.advance();
+                    }
+                    if select_at {
+                        let query = self.parse_expr_subquery()?;
+                        for _ in 0..closes {
+                            self.expect_punct(Punct::RParen)?;
+                        }
+                        return Ok(Expr::Subquery(Box::new(query)));
+                    }
                     let expr = self.parse_expr()?;
                     if self.eat_punct(Punct::Comma) {
                         let mut items = vec![expr];
@@ -2474,11 +2797,15 @@ impl<'a> Parser<'a> {
                                 break;
                             }
                         }
-                        self.expect_punct(Punct::RParen)?;
+                        for _ in 0..closes {
+                            self.expect_punct(Punct::RParen)?;
+                        }
                         Ok(Expr::Row(items))
                     } else {
-                        self.expect_punct(Punct::RParen)?;
-                        Ok(Expr::Parenthesized(Box::new(expr)))
+                        for _ in 0..closes {
+                            self.expect_punct(Punct::RParen)?;
+                        }
+                        Ok(expr)
                     }
                 }
             }
@@ -2488,12 +2815,22 @@ impl<'a> Parser<'a> {
 
     /// Numbers a parameter and turns it into an AST node.
     fn parameter_expr(&mut self, token: ParameterToken) -> Result<Expr> {
+        const MAX_VARIABLE: u32 = 32766;
         let (index, kind) = match token {
             ParameterToken::Question => {
-                self.max_param = self.max_param.saturating_add(1);
-                (self.max_param, ParameterKind::Question)
+                let next = self.max_param.saturating_add(1);
+                if next > MAX_VARIABLE {
+                    return Err(Error::Message("too many SQL variables".to_owned()));
+                }
+                self.max_param = next;
+                (next, ParameterKind::Question)
             }
             ParameterToken::Numbered(index) => {
+                if index == 0 || index > MAX_VARIABLE {
+                    return Err(Error::Message(
+                        "variable number must be between ?1 and ?32766".to_owned(),
+                    ));
+                }
                 self.max_param = self.max_param.max(index);
                 (index, ParameterKind::Numbered(index))
             }
@@ -2502,27 +2839,154 @@ impl<'a> Parser<'a> {
                 let index = if let Some(&index) = self.named_params.get(&key) {
                     index
                 } else {
-                    self.max_param = self.max_param.saturating_add(1);
-                    self.named_params.insert(key, self.max_param);
-                    self.max_param
+                    let next = self.max_param.saturating_add(1);
+                    if next > MAX_VARIABLE {
+                        return Err(Error::Message("too many SQL variables".to_owned()));
+                    }
+                    self.max_param = next;
+                    self.named_params.insert(key, next);
+                    next
                 };
                 (index, ParameterKind::Named { sigil, name })
             }
         };
-        if index == 0 || index > 32766 {
-            return Err(Error::Message(
-                "variable number must be between ?1 and ?32766".to_owned(),
-            ));
-        }
         Ok(Expr::Parameter(ParameterRef { index, kind }))
     }
 
+    /// Parses a scalar/IN/EXISTS subquery, which contributes to SQLite's
+    /// cumulative expression height.
+    fn parse_expr_subquery(&mut self) -> Result<Query> {
+        self.select_depth += 1;
+        if self.select_depth > MAX_SELECT_NESTING {
+            self.select_depth -= 1;
+            return Err(Error::Message(
+                "Expression tree is too large (maximum depth 1000)".to_owned(),
+            ));
+        }
+        let result = self.parse_subquery_body();
+        self.select_depth -= 1;
+        result
+    }
+
+    /// Parses a subquery in a FROM clause.
+    fn parse_from_subquery(&mut self) -> Result<Query> {
+        self.from_depth += 1;
+        if self.from_depth > MAX_FROM_SUBQUERY_NESTING {
+            self.from_depth -= 1;
+            return Err(Error::Message("Recursion limit".to_owned()));
+        }
+        let result = self.parse_subquery_body();
+        self.from_depth -= 1;
+        result
+    }
+
+    /// Parses any other subquery (CTE, INSERT, view, table).
     fn parse_subquery_body(&mut self) -> Result<Query> {
-        match self.parse_select_statement()? {
+        self.subquery_depth += 1;
+        if self.subquery_depth > MAX_SUBQUERY_NESTING {
+            self.subquery_depth -= 1;
+            return Err(Error::Message("Recursion limit".to_owned()));
+        }
+        let result = (|| match self.parse_select_statement()? {
             Statement::Select(select) => Ok(Query::Select(select)),
             Statement::Compound(compound) => Ok(Query::Compound(compound)),
             _ => self.syntax("expected a SELECT"),
+        })();
+        self.subquery_depth -= 1;
+        result
+    }
+
+    /// Parses a `CASE ... END` expression with a nesting guard.
+    fn parse_case_expr(&mut self) -> Result<Expr> {
+        self.case_depth += 1;
+        if self.case_depth > MAX_CASE_NESTING {
+            self.case_depth -= 1;
+            return Err(Error::Message("Recursion limit".to_owned()));
         }
+        let result = (|| {
+            let base = if self.peek_is_keyword(Keyword::When) {
+                None
+            } else {
+                Some(Box::new(self.parse_expr()?))
+            };
+            let mut whens = Vec::new();
+            while self.eat_keyword(Keyword::When) {
+                let condition = self.parse_expr()?;
+                self.expect_keyword(Keyword::Then)?;
+                let result = self.parse_expr()?;
+                whens.push((condition, result));
+            }
+            let else_expr = if self.eat_keyword(Keyword::Else) {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            self.expect_keyword(Keyword::End)?;
+            Ok(Expr::Case {
+                base,
+                whens,
+                else_expr,
+            })
+        })();
+        self.case_depth -= 1;
+        result
+    }
+
+    /// Parses a function call whose opening parenthesis was already consumed.
+    fn parse_function_call(&mut self, name: String) -> Result<Expr> {
+        self.function_depth += 1;
+        if self.function_depth > MAX_FUNCTION_NESTING {
+            self.function_depth -= 1;
+            return Err(Error::Message("Recursion limit".to_owned()));
+        }
+        let result = self.parse_function_call_body(name);
+        self.function_depth -= 1;
+        result
+    }
+
+    fn parse_function_call_body(&mut self, name: String) -> Result<Expr> {
+        // CURRENT_DATE and friends take no parentheses.
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "current_date" | "current_time" | "current_timestamp"
+        ) {
+            return self.syntax("near \"(\": syntax error");
+        }
+        let distinct = self.eat_keyword(Keyword::Distinct);
+        let mut args = Vec::new();
+        let mut order_by = Vec::new();
+        if !self.eat_punct(Punct::RParen) {
+            if self.eat_punct(Punct::Star) {
+                if distinct {
+                    return self.syntax("near \"*\": syntax error");
+                }
+                args.push(Expr::Column {
+                    table: None,
+                    name: "*".to_owned(),
+                });
+            } else {
+                args.push(self.parse_expr()?);
+                while self.eat_punct(Punct::Comma) {
+                    args.push(self.parse_expr()?);
+                }
+            }
+            if self.eat_keyword(Keyword::Order) {
+                self.expect_keyword(Keyword::By)?;
+                order_by.push(self.parse_order_term()?);
+                while self.eat_punct(Punct::Comma) {
+                    order_by.push(self.parse_order_term()?);
+                }
+            }
+            self.expect_punct(Punct::RParen)?;
+        }
+        check_function_args(&name, args.len())?;
+        let function = Expr::Function {
+            name,
+            args,
+            distinct,
+            order_by,
+        };
+        self.parse_function_suffix(function)
     }
 
     /// Parses `[FILTER (WHERE ...)] [OVER ...]` after a function call.
@@ -2758,7 +3222,7 @@ impl<'a> Parser<'a> {
     fn parse_in_target(&mut self) -> Result<InTarget> {
         self.expect_punct(Punct::LParen)?;
         if self.peek_is_keyword(Keyword::Select) || self.peek_is_keyword(Keyword::With) {
-            let select = self.parse_subquery_body()?;
+            let select = self.parse_expr_subquery()?;
             self.expect_punct(Punct::RParen)?;
             return Ok(InTarget::Subquery(select));
         }
@@ -2907,7 +3371,7 @@ impl<'a> Parser<'a> {
             match first {
                 TokenKind::Keyword(Keyword::Constraint) => {}
                 TokenKind::Keyword(Keyword::Primary) => {
-                    let columns = indexed_columns(&segment);
+                    let columns = indexed_columns(&segment)?;
                     if segment
                         .iter()
                         .any(|token| matches!(token, TokenKind::Keyword(Keyword::Autoincrement)))
@@ -2926,7 +3390,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Keyword(Keyword::Unique) => {
                     table_constraints.push(PendingConstraint {
                         origin: IndexOrigin::Unique,
-                        columns: indexed_columns(&segment),
+                        columns: indexed_columns(&segment)?,
                     });
                 }
                 TokenKind::Keyword(Keyword::Foreign) => {
@@ -3074,6 +3538,9 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        if pending.len() > MAX_COLUMN {
+            return Err(Error::Message(format!("too many columns on {name}")));
+        }
         let column_names: Vec<String> = pending.iter().map(|column| column.name.clone()).collect();
         let mut columns: Vec<ColumnDef> = Vec::with_capacity(pending.len());
         let mut auto_indexes: Vec<AutoIndex> = Vec::new();
@@ -3524,22 +3991,170 @@ fn is_non_deterministic(name: &str) -> bool {
     )
 }
 
-fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
-    Expr::Binary {
-        left: Box::new(left),
-        op,
-        right: Box::new(right),
+/// Height of an expression tree, matching SQLite's `exprSetHeight` rules for
+/// the node kinds this engine keeps: parentheses and unary `+` are
+/// transparent, every other operator and function adds one level. Computed
+/// iteratively so checking never recurses on a deep tree.
+#[allow(clippy::too_many_lines)]
+fn expr_height(root: &Expr) -> usize {
+    let mut max = 0;
+    let mut stack = vec![(root, 1usize)];
+    while let Some((expr, height)) = stack.pop() {
+        if height > max {
+            max = height;
+        }
+        match expr {
+            Expr::Literal(_)
+            | Expr::Parameter(_)
+            | Expr::TriggerValue { .. }
+            | Expr::Column { .. }
+            | Expr::Subquery(_)
+            | Expr::Exists { .. } => {}
+            Expr::Parenthesized(inner) => stack.push((inner, height)),
+            Expr::Unary {
+                op: UnaryOp::Plus,
+                expr,
+            } => stack.push((expr, height)),
+            Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
+                stack.push((expr, height + 1));
+            }
+            Expr::Binary { left, right, .. } => {
+                stack.push((left, height + 1));
+                stack.push((right, height + 1));
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push((expr, height + 1));
+                stack.push((low, height + 1));
+                stack.push((high, height + 1));
+            }
+            Expr::InList { expr, list, .. } => {
+                stack.push((expr, height + 1));
+                for item in list {
+                    stack.push((item, height + 1));
+                }
+            }
+            Expr::Function { args, order_by, .. } => {
+                for arg in args {
+                    stack.push((arg, height + 1));
+                }
+                for term in order_by {
+                    stack.push((&term.expr, height + 1));
+                }
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                escape,
+            } => {
+                stack.push((expr, height + 1));
+                stack.push((pattern, height + 1));
+                if let Some(escape) = escape {
+                    stack.push((escape, height + 1));
+                }
+            }
+            Expr::InSubquery { expr, .. } => stack.push((expr, height + 1)),
+            Expr::InTable {
+                expr,
+                function_args,
+                ..
+            } => {
+                stack.push((expr, height + 1));
+                if let Some(args) = function_args {
+                    for arg in args {
+                        stack.push((arg, height + 1));
+                    }
+                }
+            }
+            Expr::Row(items) => {
+                for item in items {
+                    stack.push((item, height + 1));
+                }
+            }
+            Expr::Case {
+                base,
+                whens,
+                else_expr,
+            } => {
+                if let Some(base) = base {
+                    stack.push((base, height + 1));
+                }
+                for (condition, result) in whens {
+                    stack.push((condition, height + 1));
+                    stack.push((result, height + 1));
+                }
+                if let Some(else_expr) = else_expr {
+                    stack.push((else_expr, height + 1));
+                }
+            }
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    stack.push((message, height + 1));
+                }
+            }
+            Expr::Filter { function, filter } => {
+                stack.push((function, height));
+                stack.push((filter, height + 1));
+            }
+            Expr::Window {
+                function,
+                filter,
+                window,
+            } => {
+                stack.push((function, height));
+                if let Some(filter) = filter {
+                    stack.push((filter, height + 1));
+                }
+                for expr in &window.partition_by {
+                    stack.push((expr, height + 1));
+                }
+                for term in &window.order_by {
+                    stack.push((&term.expr, height + 1));
+                }
+            }
+        }
     }
+    max
+}
+
+/// Applies collected prefix operators to an operand, innermost first.
+fn apply_unary_ops(ops: Vec<UnaryOp>, mut expr: Expr) -> Expr {
+    for op in ops.into_iter().rev() {
+        expr = Expr::Unary {
+            op,
+            expr: Box::new(expr),
+        };
+    }
+    expr
+}
+
+/// Number of FROM terms in a (possibly parenthesized) join list.
+fn table_ref_count(table: &TableRef) -> usize {
+    match &table.source {
+        TableSource::Join(tables) => tables.iter().map(table_ref_count).sum(),
+        _ => 1,
+    }
+}
+
+/// Enforces `SQLITE_MAX_FUNCTION_ARG`.
+fn check_function_args(name: &str, count: usize) -> Result<()> {
+    if count > MAX_FUNCTION_ARG {
+        return Err(Error::Message(format!(
+            "too many arguments on function {name}"
+        )));
+    }
+    Ok(())
 }
 
 /// Parses the parenthesized column list of a table-level `PRIMARY KEY` or
 /// `UNIQUE` constraint, including per-column `COLLATE` and `ASC`/`DESC`.
-fn indexed_columns(tokens: &[TokenKind]) -> Vec<PendingIndexedColumn> {
+fn indexed_columns(tokens: &[TokenKind]) -> Result<Vec<PendingIndexedColumn>> {
     let Some(open) = tokens
         .iter()
         .position(|token| matches!(token, TokenKind::Punct(Punct::LParen)))
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut items: Vec<Vec<TokenKind>> = vec![Vec::new()];
     let mut depth = 0usize;
@@ -3603,7 +4218,10 @@ fn indexed_columns(tokens: &[TokenKind]) -> Vec<PendingIndexedColumn> {
             descending,
         });
     }
-    columns
+    if columns.len() > MAX_COLUMN {
+        return Err(Error::Message("too many columns in index".to_owned()));
+    }
+    Ok(columns)
 }
 
 /// Whether two collation declarations name the same collation.
@@ -4057,6 +4675,7 @@ fn token_text(kind: &TokenKind) -> String {
         TokenKind::Ident(name) => name.clone(),
         TokenKind::Keyword(keyword) => keyword.identifier_text().unwrap_or("").to_ascii_uppercase(),
         TokenKind::Integer(value) => value.to_string(),
+        TokenKind::IntegerText { text, .. } => text.clone(),
         TokenKind::Punct(Punct::LParen) => "(".to_owned(),
         TokenKind::Punct(Punct::RParen) => ")".to_owned(),
         TokenKind::Punct(Punct::Comma) => ",".to_owned(),
@@ -4076,6 +4695,7 @@ fn near_token_text(kind: &TokenKind) -> String {
         TokenKind::Ident(name) => name.clone(),
         TokenKind::Keyword(keyword) => format!("{keyword:?}").to_ascii_uppercase(),
         TokenKind::Integer(value) => value.to_string(),
+        TokenKind::IntegerText { text, .. } => text.clone(),
         TokenKind::Real(value) => value.to_string(),
         TokenKind::String(value) => value.clone(),
         TokenKind::Blob(bytes) => {
@@ -4450,5 +5070,13 @@ mod tests {
     fn parameters_are_not_identifiers() {
         assert!(parse_statement("SELECT * FROM ?1").is_err());
         assert!(parse_statement("SELECT ?1 AS ?2").is_err());
+    }
+
+    #[test]
+    fn sql_length_limit_is_one_billion_bytes() {
+        assert!(check_sql_length_bytes(0).is_ok());
+        assert!(check_sql_length_bytes(1_000_000_000).is_ok());
+        let error = check_sql_length_bytes(1_000_000_001).unwrap_err();
+        assert_eq!(error.to_string(), "statement too long");
     }
 }

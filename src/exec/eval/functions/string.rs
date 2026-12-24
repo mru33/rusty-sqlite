@@ -377,7 +377,12 @@ pub(super) fn unhex(name: &str, args: &[Value]) -> Result<Value> {
 /// `glob(X, Y)`: case-sensitive shell wildcard match.
 pub(super) fn glob(name: &str, args: &[Value]) -> Result<Value> {
     match args {
-        [pattern, text] => Ok(super::super::glob(text, pattern)),
+        [pattern, text] => {
+            if let Some(pattern) = super::super::to_text(pattern) {
+                crate::exec::executor::check_like_pattern(&pattern)?;
+            }
+            Ok(super::super::glob(text, pattern))
+        }
         _ => Err(Error::Function(name.to_owned())),
     }
 }
@@ -401,7 +406,7 @@ pub(super) fn printf(_name: &str, args: &[Value]) -> Result<Value> {
         return Ok(Value::Null);
     }
     let format = format.to_cli_string();
-    Ok(Value::Text(format_text(&format, &args[1..])))
+    Ok(Value::Text(format_text(&format, &args[1..])?))
 }
 
 #[derive(Default, Clone, Copy)]
@@ -430,7 +435,7 @@ fn real_of(value: &Value) -> f64 {
 }
 
 #[allow(clippy::too_many_lines)]
-fn format_text(format: &str, args: &[Value]) -> String {
+fn format_text(format: &str, args: &[Value]) -> Result<String> {
     let chars: Vec<char> = format.chars().collect();
     let mut out = String::new();
     let mut index = 0;
@@ -440,11 +445,13 @@ fn format_text(format: &str, args: &[Value]) -> String {
         index += 1;
         if character != '%' {
             out.push(character);
+            crate::exec::executor::check_length(out.len())?;
             continue;
         }
         if chars.get(index) == Some(&'%') {
             out.push('%');
             index += 1;
+            crate::exec::executor::check_length(out.len())?;
             continue;
         }
         let mut flags = FormatFlags::default();
@@ -504,15 +511,23 @@ fn format_text(format: &str, args: &[Value]) -> String {
         let conversion = chars.get(index).copied().unwrap_or('%');
         if conversion == '%' {
             out.push('%');
+            crate::exec::executor::check_length(out.len())?;
             continue;
         }
         index += 1;
+        if let Some(width) = width {
+            crate::exec::executor::check_length(width)?;
+        }
+        if let Some(precision) = precision {
+            crate::exec::executor::check_length(precision)?;
+        }
         let value = argument(args, &mut arg_index);
         out.push_str(&format_conversion(
             &value, conversion, flags, width, precision,
         ));
+        crate::exec::executor::check_length(out.len())?;
     }
-    out
+    Ok(out)
 }
 
 fn format_conversion(

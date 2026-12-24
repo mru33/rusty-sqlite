@@ -1,6 +1,73 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+/// SQLite's `BMS`: the number of bits in the join bitmask.
+const MAX_JOIN_TABLES: usize = 64;
+
+/// `SQLITE_MAX_ATTACHED` in the reference build.
+pub(in crate::exec) const MAX_ATTACHED: usize = 10;
+
+/// `SQLITE_MAX_LIKE_PATTERN_LENGTH` in the reference build.
+pub(in crate::exec) const MAX_LIKE_PATTERN_LENGTH: usize = 50_000;
+
+/// `SQLITE_MAX_LENGTH` in the reference build.
+pub(in crate::exec) const MAX_LENGTH: usize = 1_000_000_000;
+
+/// Enforces `SQLITE_MAX_LENGTH` for one string or blob size.
+pub(in crate::exec) fn check_length(length: usize) -> Result<()> {
+    if length > MAX_LENGTH {
+        return Err(Error::Message("string or blob too big".to_owned()));
+    }
+    Ok(())
+}
+
+/// Enforces `SQLITE_MAX_LENGTH` for a computed value.
+pub(in crate::exec) fn check_value_length(value: &Value) -> Result<()> {
+    match value {
+        Value::Text(text) => check_length(text.len()),
+        Value::Blob(blob) => check_length(blob.len()),
+        _ => Ok(()),
+    }
+}
+
+/// Enforces the attach limit (`main` and `temp` do not count).
+pub(in crate::exec) fn check_attached_databases(attached: usize) -> Result<()> {
+    if attached >= MAX_ATTACHED {
+        return Err(Error::Message(format!(
+            "too many attached databases - max {MAX_ATTACHED}"
+        )));
+    }
+    Ok(())
+}
+
+/// Enforces the byte length of a LIKE or GLOB pattern.
+pub(in crate::exec) fn check_like_pattern(pattern: &str) -> Result<()> {
+    if pattern.len() > MAX_LIKE_PATTERN_LENGTH {
+        return Err(Error::Message(
+            "LIKE or GLOB pattern too complex".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Enforces the join bitmask width (`at most 64 tables in a join`).
+pub(in crate::exec) fn check_join_tables(from: &[TableRef]) -> Result<()> {
+    let count: usize = from.iter().map(table_ref_count).sum();
+    if count > MAX_JOIN_TABLES {
+        return Err(Error::Message(format!(
+            "at most {MAX_JOIN_TABLES} tables in a join"
+        )));
+    }
+    Ok(())
+}
+
+fn table_ref_count(table: &TableRef) -> usize {
+    match &table.source {
+        TableSource::Join(tables) => tables.iter().map(table_ref_count).sum(),
+        _ => 1,
+    }
+}
+
 /// `EXISTS` and scalar subqueries only need the first row: add `LIMIT 1`
 /// unless the query already has a LIMIT or OFFSET of its own.
 pub(in crate::exec) fn inject_first_row_limit(query: &mut Query) {

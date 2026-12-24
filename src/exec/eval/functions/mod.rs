@@ -301,7 +301,9 @@ pub fn call_scalar(name: &str, args: &[Value]) -> Result<Value> {
     if arg_count < def.min_args || (def.max_args >= 0 && arg_count > def.max_args) {
         return Err(Error::Function(name.to_owned()));
     }
-    handler(name, args)
+    let value = handler(name, args)?;
+    crate::exec::executor::check_value_length(&value)?;
+    Ok(value)
 }
 
 /// Every function in the pinned oracle's core build.

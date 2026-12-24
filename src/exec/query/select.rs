@@ -37,6 +37,7 @@ pub(in crate::exec) fn execute_select_inner(
     select: &Select,
     outer: Option<&RowContext<'_>>,
 ) -> Result<QueryResult> {
+    check_join_tables(&select.from)?;
     if outer.is_none()
         && vector_enabled()
         && let Some(result) = try_vector_select(pager, select)?

@@ -385,13 +385,19 @@ fn maximum_variable_number() {
             Value::Integer(32765)
         );
 
-        for sql in ["SELECT ?0", "SELECT ?32767", "SELECT ?32766, ?"] {
+        for sql in ["SELECT ?0", "SELECT ?32767"] {
             assert_eq!(
                 executor::execute(pager, sql).unwrap_err().to_string(),
                 "variable number must be between ?1 and ?32766",
                 "{sql}"
             );
         }
+        assert_eq!(
+            executor::execute(pager, "SELECT ?32766, ?")
+                .unwrap_err()
+                .to_string(),
+            "too many SQL variables"
+        );
     });
 }
 

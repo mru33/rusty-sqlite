@@ -265,13 +265,14 @@ impl Drop for DepthGuard {
 /// Evaluates an expression against a row, running subqueries through `hooks`.
 #[allow(clippy::too_many_lines)]
 pub fn eval_with(
-    expr: &Expr,
+    mut expr: &Expr,
     context: &RowContext<'_>,
     hooks: &mut impl SubqueryHooks,
 ) -> Result<Value> {
-    // Parentheses are not expression nodes in SQLite's depth accounting.
-    if let Expr::Parenthesized(inner) = expr {
-        return eval_with(inner, context, hooks);
+    // Parentheses are not expression nodes in SQLite's depth accounting, and
+    // stripping them in a loop keeps a chain of them from using stack.
+    while let Expr::Parenthesized(inner) = expr {
+        expr = inner.as_ref();
     }
     let _guard = DepthGuard::enter()?;
     Ok(match expr {
@@ -440,7 +441,12 @@ fn eval_pattern(
     let left = eval_with(left, context, hooks)?;
     let right = eval_with(right, context, hooks)?;
     Ok(match op {
-        BinaryOp::Glob => glob(&left, &right),
+        BinaryOp::Glob => {
+            if let Some(pattern) = to_text(&right) {
+                crate::exec::executor::check_like_pattern(&pattern)?;
+            }
+            glob(&left, &right)
+        }
         _ => functions::json::arrow(&left, &right, op == BinaryOp::JsonExtractText)?,
     })
 }
@@ -517,13 +523,17 @@ fn eval_plain_binary(
 ) -> Result<Value> {
     let left_value = eval_with(left, context, hooks)?;
     let right_value = eval_with(right, context, hooks)?;
-    Ok(apply_binary(
+    let value = apply_binary(
         op,
         &left_value,
         &right_value,
         Collation::default(),
         context.encoding,
-    ))
+    );
+    if op == BinaryOp::Concat {
+        crate::exec::executor::check_value_length(&value)?;
+    }
+    Ok(value)
 }
 
 /// Evaluates the expression kinds that need many locals.
@@ -1605,6 +1615,7 @@ pub(crate) fn like(value: &Value, pattern: &Value, escape: Option<&Value>) -> Re
     let (Some(text), Some(pattern)) = (to_text(value), to_text(pattern)) else {
         return Ok(Value::Null);
     };
+    crate::exec::executor::check_like_pattern(&pattern)?;
     let text: Vec<char> = c_text(&text).chars().collect();
     let pattern: Vec<char> = c_text(&pattern).chars().collect();
     Ok(Value::Integer(i64::from(like_match(
