@@ -448,6 +448,7 @@ pub(in crate::exec) fn upsert_update(
     BtreeWriter::table(pager, root).delete_row(existing_rowid)?;
     let payload = encode_stored(def, &new_values, pager.header().text_encoding);
     BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;
+    pager.notify_update(crate::storage::pager::ChangeOp::Update, table, new_rowid);
     check_child_foreign_keys(pager, table, def, &resolved, Some(&assigned_indices))?;
     parent_foreign_key_actions(pager, table, def, &current, Some(&resolved))?;
 

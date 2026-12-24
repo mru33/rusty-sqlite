@@ -272,6 +272,7 @@ fn open(filename: Option<&str>, flags: c_int) -> (Box<sqlite3>, c_int) {
         Ok(pager) => {
             handle.pager = Some(pager);
             handle.refresh_exec_control();
+            crate::hooks::refresh_change_hooks(&mut handle);
             (handle, SQLITE_OK)
         }
         Err(err) => {

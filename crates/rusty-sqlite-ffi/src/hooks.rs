@@ -1,24 +1,30 @@
 //! Callback registration: update, commit, rollback, WAL and pre-update hooks.
 //!
-//! The engine has no callback hooks of its own. These functions therefore
-//! implement SQLite's registration contract (store the callback and its
-//! argument, return the previous argument, drop the registration when the
-//! callback is NULL) but the callbacks are not invoked by statement
-//! execution yet. The one exception is [`sqlite3_wal_checkpoint_v2`], which
-//! drives the pager's real checkpoint operation.
+//! The update, commit and rollback hooks are invoked by the engine: the
+//! pager reports row changes and transaction end through
+//! [`ChangeHooks`], and the bridge below calls the registered C function.
 //!
-//! Missing core hooks, precisely:
-//! - a notification from the executor when a row is inserted/updated/deleted
-//!   (with the operation, table, column and rowid) for `sqlite3_update_hook`;
-//! - a pre-commit / post-rollback notification for `sqlite3_commit_hook` and
-//!   `sqlite3_rollback_hook` (including implicit transaction commits);
+//! Still missing core hooks, precisely:
 //! - before/after row images for `sqlite3_preupdate_hook`;
 //! - a WAL-append notification carrying the database name and frame count for
 //!   `sqlite3_wal_hook`.
+//!
+//! As SQLite documents, a hook callback must not modify the database
+//! connection that invoked it.
 
 use core::ffi::{c_char, c_int, c_void};
+use std::ffi::CString;
+
+use rusty_sqlite::storage::pager::{ChangeHooks, ChangeOp};
 
 use crate::{SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK, db::sqlite3, value::sqlite3_value};
+
+/// Operation code passed to the update hook: a row was deleted.
+pub const SQLITE_DELETE: c_int = 9;
+/// Operation code passed to the update hook: a row was inserted.
+pub const SQLITE_INSERT: c_int = 18;
+/// Operation code passed to the update hook: a row was updated.
+pub const SQLITE_UPDATE: c_int = 23;
 
 /// An update-hook callback (`xUpdate`).
 pub type UpdateCallback =
@@ -44,23 +50,86 @@ pub type PreupdateCallback = unsafe extern "C" fn(
 
 /// A registered update hook.
 pub struct UpdateHook {
-    #[allow(dead_code)]
     pub(crate) callback: UpdateCallback,
     pub(crate) arg: *mut c_void,
 }
 
 /// A registered commit hook.
 pub struct CommitHook {
-    #[allow(dead_code)]
     pub(crate) callback: CommitCallback,
     pub(crate) arg: *mut c_void,
 }
 
 /// A registered rollback hook.
 pub struct RollbackHook {
-    #[allow(dead_code)]
     pub(crate) callback: RollbackCallback,
     pub(crate) arg: *mut c_void,
+}
+
+/// Forwards pager notifications to the C hooks registered on a connection.
+struct ChangeHookBridge {
+    update: Option<(UpdateCallback, *mut c_void)>,
+    commit: Option<(CommitCallback, *mut c_void)>,
+    rollback: Option<(RollbackCallback, *mut c_void)>,
+}
+
+impl ChangeHooks for ChangeHookBridge {
+    fn update(&mut self, op: ChangeOp, database: &str, table: &str, rowid: i64) {
+        let Some((callback, arg)) = self.update else {
+            return;
+        };
+        let operation = match op {
+            ChangeOp::Insert => SQLITE_INSERT,
+            ChangeOp::Update => SQLITE_UPDATE,
+            ChangeOp::Delete => SQLITE_DELETE,
+        };
+        let database = CString::new(database).unwrap_or_default();
+        let table = CString::new(table).unwrap_or_default();
+        // SAFETY: the callback and its argument were registered by the C
+        // caller and stay valid while registered; the strings live for the
+        // duration of the call.
+        unsafe { callback(arg, operation, database.as_ptr(), table.as_ptr(), rowid) };
+    }
+
+    fn commit(&mut self) -> bool {
+        let Some((callback, arg)) = self.commit else {
+            return true;
+        };
+        // SAFETY: as above; a non-zero return converts the commit into a
+        // rollback, which the pager does.
+        unsafe { callback(arg) == 0 }
+    }
+
+    fn rollback(&mut self) {
+        let Some((callback, arg)) = self.rollback else {
+            return;
+        };
+        // SAFETY: as above.
+        unsafe { callback(arg) };
+    }
+}
+
+/// Reinstalls the pager change hooks from the callbacks registered on `db`.
+pub(crate) fn refresh_change_hooks(db: &mut sqlite3) {
+    let update = db
+        .update_hook
+        .as_ref()
+        .map(|hook| (hook.callback, hook.arg));
+    let commit = db
+        .commit_hook
+        .as_ref()
+        .map(|hook| (hook.callback, hook.arg));
+    let rollback = db
+        .rollback_hook
+        .as_ref()
+        .map(|hook| (hook.callback, hook.arg));
+    if let Some(pager) = db.pager.as_mut() {
+        pager.set_change_hooks(Some(Box::new(ChangeHookBridge {
+            update,
+            commit,
+            rollback,
+        })));
+    }
 }
 
 /// A registered WAL hook.
@@ -79,8 +148,11 @@ pub struct PreupdateHook {
 
 /// Registers the update hook (`sqlite3_update_hook`).
 ///
-/// Returns the previous hook argument, or NULL. The callback is stored but
-/// not invoked yet (see the module documentation).
+/// Returns the previous hook argument, or NULL. The callback runs for every
+/// inserted, updated or deleted row of a rowid table, with the operation
+/// code, the database and table names and the rowid (after an update). As in
+/// SQLite it does not run for WITHOUT ROWID tables, nor for rows removed by an
+/// `ON CONFLICT REPLACE` conflict.
 ///
 /// # Safety
 ///
@@ -104,6 +176,7 @@ pub unsafe extern "C" fn sqlite3_update_hook(
     if let Some(callback) = callback {
         db.update_hook = Some(UpdateHook { callback, arg });
     }
+    refresh_change_hooks(db);
     previous
 }
 
@@ -132,6 +205,7 @@ pub unsafe extern "C" fn sqlite3_commit_hook(
     if let Some(callback) = callback {
         db.commit_hook = Some(CommitHook { callback, arg });
     }
+    refresh_change_hooks(db);
     previous
 }
 
@@ -160,6 +234,7 @@ pub unsafe extern "C" fn sqlite3_rollback_hook(
     if let Some(callback) = callback {
         db.rollback_hook = Some(RollbackHook { callback, arg });
     }
+    refresh_change_hooks(db);
     previous
 }
 

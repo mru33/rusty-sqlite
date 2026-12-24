@@ -415,6 +415,11 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         let payload = encode_stored(&def, &new_values, pager.header().text_encoding);
         BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;
         eval::record_row_change();
+        pager.notify_update(
+            crate::storage::pager::ChangeOp::Update,
+            &update.table,
+            new_rowid,
+        );
         check_child_foreign_keys(
             pager,
             &update.table,

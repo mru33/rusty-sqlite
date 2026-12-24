@@ -61,6 +61,11 @@ typedef unsigned long long sqlite3_uint64;
 #define SQLITE_ROW 100
 #define SQLITE_DONE 101
 
+/* Operation codes passed to the update and pre-update hooks */
+#define SQLITE_DELETE 9
+#define SQLITE_INSERT 18
+#define SQLITE_UPDATE 23
+
 /* Column storage classes (also sqlite3_value types) */
 #define SQLITE_INTEGER 1
 #define SQLITE_FLOAT 2

@@ -94,6 +94,11 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         delete_index_entries(pager, &indexes, &current, Some(rowid), &def)?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         eval::record_row_change();
+        pager.notify_update(
+            crate::storage::pager::ChangeOp::Delete,
+            &delete.table,
+            rowid,
+        );
         parent_foreign_key_actions(pager, &delete.table, &def, &current, None)?;
         if !delete.returning.is_empty() {
             returned.push(eval_returning(

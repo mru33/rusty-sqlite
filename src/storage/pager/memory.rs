@@ -159,6 +159,7 @@ impl Pager {
             virtual_tables: HashMap::new(),
             exec_control: None,
             exec_running: 0,
+            change_hooks: None,
         })
     }
 

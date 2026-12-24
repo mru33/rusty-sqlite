@@ -166,6 +166,36 @@ pub struct Pager {
     /// Nesting depth of statement execution, so the callbacks are consulted
     /// for execution only (not while preparing, which also reads pages).
     exec_running: u32,
+    /// Host notifications for row changes and transaction end
+    /// (`sqlite3_update_hook`, `sqlite3_commit_hook`, `sqlite3_rollback_hook`).
+    change_hooks: Option<Box<dyn ChangeHooks>>,
+}
+
+/// The kind of row change reported to [`ChangeHooks::update`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeOp {
+    /// A row was inserted.
+    Insert,
+    /// A row was updated.
+    Update,
+    /// A row was deleted.
+    Delete,
+}
+
+/// Host callbacks for row changes and transaction end.
+///
+/// Installed through [`Pager::set_change_hooks`] by the C API layer. The
+/// callbacks must not modify the connection that is running the statement,
+/// matching SQLite's contract for these hooks.
+pub trait ChangeHooks {
+    /// A row in `table` changed; `rowid` is the rowid after the change.
+    fn update(&mut self, op: ChangeOp, database: &str, table: &str, rowid: i64);
+    /// A transaction is about to commit. Returning false converts the
+    /// commit into a rollback.
+    fn commit(&mut self) -> bool;
+    /// A transaction was rolled back (including a commit aborted by a
+    /// commit hook).
+    fn rollback(&mut self);
 }
 
 /// Host callbacks that can stop a running statement.
@@ -861,6 +891,52 @@ impl Pager {
         self.exec_running = self.exec_running.saturating_sub(1);
     }
 
+    /// Installs (or removes) the row-change and transaction-end callbacks.
+    pub fn set_change_hooks(&mut self, hooks: Option<Box<dyn ChangeHooks>>) {
+        self.change_hooks = hooks;
+    }
+
+    /// Reports one inserted, updated or deleted row to the host.
+    ///
+    /// Only rowid tables report changes, as SQLite documents; the database
+    /// name is `main` for this pager.
+    pub fn notify_update(&mut self, op: ChangeOp, table: &str, rowid: i64) {
+        if let Some(hooks) = &mut self.change_hooks {
+            hooks.update(op, "main", table, rowid);
+        }
+    }
+
+    /// Whether the open transaction has written anything.
+    ///
+    /// SQLite only runs the commit hook for write transactions, so a
+    /// read-only statement in autocommit mode must not fire it.
+    fn has_writes(&self) -> bool {
+        !self.dirty.is_empty()
+            || self
+                .attached
+                .iter()
+                .any(|database| database.pager().has_writes())
+    }
+
+    /// Runs the commit hook; returns false when it converted the commit into
+    /// a rollback.
+    fn notify_commit(&mut self) -> bool {
+        if !self.has_writes() {
+            return true;
+        }
+        match &mut self.change_hooks {
+            Some(hooks) => hooks.commit(),
+            None => true,
+        }
+    }
+
+    /// Runs the rollback hook after a transaction was rolled back.
+    fn notify_rollback(&mut self) {
+        if let Some(hooks) = &mut self.change_hooks {
+            hooks.rollback();
+        }
+    }
+
     /// Opens an explicit transaction.
     pub fn begin(&mut self) -> Result<()> {
         if self.in_transaction {
@@ -903,6 +979,7 @@ impl Pager {
         let reset = self.reset_virtual_tables();
         self.in_transaction = false;
         self.reset_foreign_key_state();
+        self.notify_rollback();
         reset
     }
 
@@ -1041,7 +1118,18 @@ impl Pager {
     }
 
     /// Commits all staged pages, updating the database header.
+    ///
+    /// A commit hook may veto the commit; it is then converted into a
+    /// rollback, as SQLite documents, and an error is returned.
     pub fn commit(&mut self) -> Result<()> {
+        if !self.notify_commit() {
+            if self.in_transaction {
+                self.rollback()?;
+            } else {
+                self.discard();
+            }
+            return Err(Error::Message("commit aborted by commit hook".to_owned()));
+        }
         if !self.attached.is_empty() || self.temp.is_some() {
             return self.commit_multi();
         }

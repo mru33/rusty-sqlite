@@ -408,6 +408,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
         if inserted {
             eval::record_row_change();
+            pager.notify_update(crate::storage::pager::ChangeOp::Insert, &table_name, rowid);
             eval::record_last_insert(rowid);
             check_child_foreign_keys(pager, &table_name, &def, &resolved, None)?;
             if !insert.returning.is_empty() {
