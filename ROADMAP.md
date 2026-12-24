@@ -181,7 +181,6 @@ Concurrency limits that need a live second process or reader to observe:
 
 ### Name resolution / scope
 - Qualified lookup stops at the first same-named source (SQLite: unique match or "ambiguous column name").
-- `rowid` pseudo-column has no INTEGER affinity (`WHERE rowid = '1'` misses).
 - Views inherit the enclosing query scope (SQLite resolves a view body on its own).
 
 ### Collations
