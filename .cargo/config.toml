@@ -3,3 +3,7 @@
 # cap instead of overflowing first. An explicit RUST_MIN_STACK still wins.
 [env]
 RUST_MIN_STACK = "67108864"
+
+# A single shared target directory for every crate in this repo.
+[build]
+target-dir = "target"

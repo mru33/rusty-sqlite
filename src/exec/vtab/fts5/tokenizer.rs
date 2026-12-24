@@ -858,7 +858,7 @@ pub mod porter {
         if z.is_empty() {
             return false;
         }
-        if matches!(z[z.len() - 1], b'w' | b'x' | b'y') {
+        if matches!(z[z.len() - 1], b'w'..=b'y') {
             return false;
         }
         let mut mask: i32 = 0;
