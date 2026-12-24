@@ -71,8 +71,8 @@
 //! | `shrink_memory` | implemented-noop | frees caches; our cache is already bounded |
 //! | `soft_heap_limit` | implemented-noop | stored and echoed; no allocator limit hook |
 //! | `synchronous` | implemented-real | names and numbers follow SQLite's `(level+1)&7` mapping |
-//! | `table_info` | implemented-real | view column types differ (gap) |
-//! | `table_list` | implemented-real | temp and virtual tables are missing (gap) |
+//! | `table_info` | implemented-real | view columns carry derived types; unqualified lookup searches TEMP, MAIN and attached databases |
+//! | `table_list` | implemented-real | lists MAIN, TEMP and attached databases; virtual tables are missing (gap) |
 //! | `table_xinfo` | implemented-real | same gap as `table_info` |
 //! | `temp_store` | implemented-real | MEMORY uses the in-memory pager, FILE a private temp file |
 //! | `temp_store_directory` | implemented-real | where a FILE TEMP database is created |
@@ -89,10 +89,7 @@
 use crate::{
     error::{Error, Result},
     sql::{
-        ast::{
-            Expr, GeneratedKind, IndexOrigin, Pragma, PragmaValue, Query, Select, SelectItem,
-            TableSource,
-        },
+        ast::{Expr, GeneratedKind, IndexOrigin, Pragma, PragmaValue},
         parser,
     },
     storage::{
@@ -104,6 +101,33 @@ use crate::{
 };
 
 use super::{eval::functions::REGISTRY, executor::QueryResult};
+
+/// Whether a pragma is connection-wide, so a schema prefix is ignored.
+fn connection_wide_pragma(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "foreign_keys"
+            | "recursive_triggers"
+            | "defer_foreign_keys"
+            | "query_only"
+            | "case_sensitive_like"
+            | "read_uncommitted"
+            | "reverse_unordered_selects"
+            | "ignore_check_constraints"
+            | "legacy_alter_table"
+            | "trusted_schema"
+            | "writable_schema"
+            | "full_column_names"
+            | "short_column_names"
+            | "count_changes"
+            | "empty_result_callbacks"
+            | "checkpoint_fullfsync"
+            | "fullfsync"
+            | "threads"
+            | "soft_heap_limit"
+            | "hard_heap_limit"
+    )
+}
 
 fn result(columns: &[&str], rows: Vec<Vec<Value>>) -> QueryResult {
     QueryResult {
@@ -123,27 +147,106 @@ fn collation_name(collation: Collation) -> &'static str {
     collation.name()
 }
 
+/// Runs a table-valued pragma function such as `pragma_table_info('u','aux')`.
+///
+/// Returns `None` when `function_name` is not a known pragma name.
+pub(in crate::exec) fn table_valued(
+    pager: &mut Pager,
+    function_name: &str,
+    args: &[Value],
+) -> Result<Option<QueryResult>> {
+    let Some(pragma_name) = function_name
+        .get("pragma_".len()..)
+        .filter(|_| function_name.len() >= "pragma_".len())
+        .filter(|_| function_name[.."pragma_".len()].eq_ignore_ascii_case("pragma_"))
+    else {
+        return Ok(None);
+    };
+    if !PRAGMA_NAMES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(pragma_name))
+    {
+        return Ok(None);
+    }
+    let to_value = |value: &Value| match value {
+        Value::Null => None,
+        Value::Integer(number) => Some(PragmaValue::Integer(*number)),
+        Value::Real(number) => Some(PragmaValue::Real(*number)),
+        Value::Text(text) => Some(PragmaValue::Text(text.clone())),
+        Value::Blob(bytes) => Some(PragmaValue::Blob(bytes.clone())),
+    };
+    let value = args.first().and_then(to_value);
+    let schema = args.get(1).and_then(|arg| match arg {
+        Value::Null => None,
+        other => Some(other.to_cli_string()),
+    });
+    let pragma = Pragma {
+        schema,
+        name: pragma_name.to_owned(),
+        value,
+    };
+    execute(pager, &pragma).map(Some)
+}
+
 /// Runs a `PRAGMA` statement. Unknown pragmas return no rows, like SQLite.
 #[allow(clippy::too_many_lines)]
 pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
     if pragma.name.eq_ignore_ascii_case("database_list") {
         return Ok(database_list(pager));
     }
+    if pragma.name.eq_ignore_ascii_case("table_list") {
+        return table_list(pager, pragma);
+    }
+    // Connection-wide pragmas ignore a schema prefix, like SQLite.
+    if pragma.schema.is_some() && connection_wide_pragma(&pragma.name) {
+        let mut inner = pragma.clone();
+        inner.schema = None;
+        return execute(pager, &inner);
+    }
     if let Some(schema_name) = &pragma.schema {
         if schema_name.eq_ignore_ascii_case("main") {
             // Fall through to the main pager.
         } else if schema_name.eq_ignore_ascii_case("temp") {
-            // The temp database is not implemented in this phase.
-            return Ok(empty());
+            let metadata_kind = match pragma.name.to_ascii_lowercase().as_str() {
+                "table_info" | "table_xinfo" | "foreign_key_list" => Some(&["table", "view"][..]),
+                "index_list" | "index_info" | "index_xinfo" => Some(&["index"][..]),
+                _ => None,
+            };
+            if let Some(kinds) = metadata_kind {
+                let name = pragma.value.as_ref().map(PragmaValue::text);
+                let exists = match (&name, pager.temp_schema_entries()?) {
+                    (Some(name), Some(entries)) => entries.iter().any(|entry| {
+                        kinds.iter().any(|kind| entry.kind == *kind)
+                            && entry.name.eq_ignore_ascii_case(name)
+                    }),
+                    _ => false,
+                };
+                let mut inner = pragma.clone();
+                inner.schema = None;
+                if exists {
+                    // Let the root handler find the TEMP object first, so view
+                    // expansion sees the whole connection.
+                    return execute(pager, &inner);
+                }
+                inner.value = None;
+                return execute(pager, &inner);
+            }
+            pager.ensure_temp()?;
+            let mut inner = pragma.clone();
+            inner.schema = None;
+            let sub = pager
+                .temp_pager_mut()
+                .ok_or_else(|| Error::Message("unknown database temp".to_owned()))?;
+            return execute(sub, &inner);
         } else {
             let Some(index) = pager.attached_index(schema_name) else {
                 return Err(Error::Message(format!("unknown database {schema_name}")));
             };
+            let mut inner = pragma.clone();
+            inner.schema = None;
             let sub = pager
                 .attached_mut(index)
                 .ok_or_else(|| Error::Message(format!("unknown database {schema_name}")))?;
-            let mut inner = pragma.clone();
-            inner.schema = None;
             return execute(sub, &inner);
         }
     }
@@ -431,19 +534,90 @@ pub fn execute(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
         "integrity_check" => integrity_check(pager, pragma, "integrity_check"),
         "quick_check" => integrity_check(pager, pragma, "quick_check"),
         "wal_checkpoint" => wal_checkpoint(pager),
-        "table_list" => Ok(table_list(pager)),
+        "table_list" => table_list(pager, pragma),
         _ => Ok(empty()),
     }
 }
 
-fn table_list(pager: &mut Pager) -> QueryResult {
-    // SQLite's own row order follows its schema hash table, so we emit the
-    // newest objects first and the schema tables last.
+fn table_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
     let columns = ["schema", "name", "type", "ncol", "wr", "strict"];
+    let filter = pragma.value.as_ref().map(PragmaValue::text);
+    let mut rows = Vec::new();
+    let schema_filter = pragma.schema.as_deref();
+    let mut saw_schema = schema_filter.is_none();
+    if schema_filter.is_none_or(|name| name.eq_ignore_ascii_case("main")) {
+        saw_schema = true;
+        rows.extend(table_list_pager(
+            pager,
+            "main",
+            "sqlite_schema",
+            filter.as_deref(),
+        )?);
+    }
+    if schema_filter.is_none_or(|name| name.eq_ignore_ascii_case("temp")) {
+        saw_schema = true;
+        if let Some(temp) = pager.temp_pager_mut() {
+            rows.extend(table_list_pager(
+                temp,
+                "temp",
+                "sqlite_temp_schema",
+                filter.as_deref(),
+            )?);
+        } else if filter
+            .as_deref()
+            .is_none_or(|name| "sqlite_temp_schema".eq_ignore_ascii_case(name))
+        {
+            rows.push(vec![
+                Value::Text("temp".to_owned()),
+                Value::Text("sqlite_temp_schema".to_owned()),
+                Value::Text("table".to_owned()),
+                Value::Integer(5),
+                Value::Integer(0),
+                Value::Integer(0),
+            ]);
+        }
+    }
+    for index in 0..pager.attached_databases().len() {
+        let name = pager.attached_databases()[index].name().to_owned();
+        if let Some(filter_name) = schema_filter
+            && !name.eq_ignore_ascii_case(filter_name)
+        {
+            continue;
+        }
+        saw_schema = true;
+        let sub = pager
+            .attached_mut(index)
+            .ok_or_else(|| Error::Message(format!("unknown database {name}")))?;
+        rows.extend(table_list_pager(
+            sub,
+            &name,
+            "sqlite_schema",
+            filter.as_deref(),
+        )?);
+    }
+    if !saw_schema {
+        return Err(Error::Message(format!(
+            "unknown database {}",
+            schema_filter.unwrap_or("")
+        )));
+    }
+    Ok(result(&columns, rows))
+}
+
+/// One schema's rows of `PRAGMA table_list`.
+fn table_list_pager(
+    pager: &mut Pager,
+    schema_name: &str,
+    schema_table: &str,
+    filter: Option<&str>,
+) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
     // Newest object first, like SQLite.
-    for entry in schema::load(pager).unwrap_or_default().iter().rev() {
+    for entry in schema::load(pager)?.iter().rev() {
         if !matches!(entry.kind.as_str(), "table" | "view") {
+            continue;
+        }
+        if filter.is_some_and(|name| !entry.name.eq_ignore_ascii_case(name)) {
             continue;
         }
         let sql = entry.sql.as_deref();
@@ -466,7 +640,7 @@ fn table_list(pager: &mut Pager) -> QueryResult {
             }
         };
         rows.push(vec![
-            Value::Text("main".to_owned()),
+            Value::Text(schema_name.to_owned()),
             Value::Text(entry.name.clone()),
             Value::Text(entry.kind.clone()),
             Value::Integer(ncol as i64),
@@ -474,18 +648,17 @@ fn table_list(pager: &mut Pager) -> QueryResult {
             Value::Integer(strict),
         ]);
     }
-    // SQLite always lists the schema tables, main then temp.
-    for (schema_name, table_name) in [("main", "sqlite_schema"), ("temp", "sqlite_temp_schema")] {
+    if filter.is_none_or(|name| schema_table.eq_ignore_ascii_case(name)) {
         rows.push(vec![
             Value::Text(schema_name.to_owned()),
-            Value::Text(table_name.to_owned()),
+            Value::Text(schema_table.to_owned()),
             Value::Text("table".to_owned()),
             Value::Integer(5),
             Value::Integer(0),
             Value::Integer(0),
         ]);
     }
-    result(&columns, rows)
+    Ok(rows)
 }
 
 fn wal_checkpoint(pager: &mut Pager) -> Result<QueryResult> {
@@ -1040,6 +1213,16 @@ fn defer_foreign_keys(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
 /// `PRAGMA foreign_key_list(table)`: one row per foreign key column, with the
 /// newest declared constraint numbered 0.
 fn foreign_key_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
+    let Some(table_name) = pragma.value.as_ref().map(PragmaValue::text) else {
+        return Ok(empty());
+    };
+    let Some((database, entry)) = find_pragma_object(pager, &table_name, &["table"])? else {
+        return Ok(empty());
+    };
+    with_pragma_database(pager, database, |sub| foreign_key_list_in(sub, &entry.name))
+}
+
+fn foreign_key_list_in(pager: &mut Pager, table: &str) -> Result<QueryResult> {
     let columns = [
         "id",
         "seq",
@@ -1050,19 +1233,7 @@ fn foreign_key_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
         "on_delete",
         "match",
     ];
-    let Some(table_name) = pragma.value.as_ref().map(PragmaValue::text) else {
-        return Ok(empty());
-    };
-    let entries = schema::load(pager)?;
-    let Some(entry) = entries
-        .iter()
-        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&table_name))
-        .cloned()
-    else {
-        return Ok(empty());
-    };
-    drop(entries);
-    let Some(def) = pager.table_def(&entry.name)? else {
+    let Some(def) = pager.table_def(table)? else {
         return Ok(empty());
     };
     let mut rows = Vec::new();
@@ -1277,14 +1448,6 @@ const PRAGMA_NAMES: &[&str] = &[
     "writable_schema",
 ];
 
-/// Whether `name` is one of the pragma names the reference SQLite knows.
-#[must_use]
-pub(crate) fn is_known_name(name: &str) -> bool {
-    PRAGMA_NAMES
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(name))
-}
-
 /// `PRAGMA pragma_list`: every pragma the reference SQLite knows.
 fn pragma_list() -> QueryResult {
     result(
@@ -1318,162 +1481,6 @@ fn optimize(_pager: &mut Pager, _pragma: &Pragma) -> QueryResult {
     result(&["optimize"], Vec::new())
 }
 
-/// `PRAGMA table_info` on a view: column names come from the view itself and
-/// each declared type is derived from the view's SELECT list the way SQLite
-/// does it (plain column references keep the source column's type, `CAST`
-/// uses its target type, other expressions have no type).
-fn view_table_info(
-    pager: &mut Pager,
-    view: &str,
-    columns: &[&str],
-    extended: bool,
-) -> Result<QueryResult> {
-    let (names, _, _) = crate::exec::executor::view_column_meta(pager, view)?;
-    let entries = schema::load(pager)?;
-    let sql = entries
-        .iter()
-        .find(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(view))
-        .and_then(|entry| entry.sql.clone())
-        .ok_or_else(|| Error::TableNotFound(view.to_owned()))?;
-    let definition = parser::parse_view_def(&sql)?;
-    let mut types = Vec::new();
-    view_query_types(pager, &definition.select, &mut types)?;
-    let rows = names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| {
-            let declared = types.get(index).cloned().unwrap_or_default();
-            let mut row = vec![
-                Value::Integer(index as i64),
-                Value::Text(name.clone()),
-                Value::Text(declared),
-                Value::Integer(0),
-                Value::Null,
-                Value::Integer(0),
-            ];
-            if extended {
-                row.push(Value::Integer(0));
-            }
-            row
-        })
-        .collect();
-    Ok(result(columns, rows))
-}
-
-/// Declared types of a query's output columns.
-fn view_query_types(pager: &mut Pager, query: &Query, out: &mut Vec<String>) -> Result<()> {
-    match query {
-        Query::Select(select) => view_select_types(pager, select, out),
-        Query::Compound(compound) => match compound.parts.first() {
-            Some(first) => view_select_types(pager, first, out),
-            None => Ok(()),
-        },
-    }
-}
-
-/// One FROM relation's visible name and its `(column, declared type)` pairs.
-type ViewSource = (String, Vec<(String, String)>);
-
-fn view_select_types(pager: &mut Pager, select: &Select, out: &mut Vec<String>) -> Result<()> {
-    if select.values.is_some() {
-        return Ok(());
-    }
-    let mut sources: Vec<ViewSource> = Vec::new();
-    for table_ref in &select.from {
-        collect_view_sources(pager, table_ref, &mut sources)?;
-    }
-    for item in &select.items {
-        match item {
-            SelectItem::Wildcard(qualifier) => {
-                for (name, columns) in &sources {
-                    if qualifier
-                        .as_deref()
-                        .is_none_or(|wanted| wanted.eq_ignore_ascii_case(name.as_str()))
-                    {
-                        out.extend(columns.iter().map(|(_, declared)| declared.clone()));
-                    }
-                }
-            }
-            SelectItem::Expr { expr, .. } => out.push(view_expr_type(expr, &sources)),
-        }
-    }
-    Ok(())
-}
-
-fn collect_view_sources(
-    pager: &mut Pager,
-    table_ref: &crate::sql::ast::TableRef,
-    out: &mut Vec<ViewSource>,
-) -> Result<()> {
-    let name = table_ref.display_name().to_owned();
-    match &table_ref.source {
-        TableSource::Table(table) => {
-            let columns = pager
-                .table_def(table)?
-                .map(|def| {
-                    def.columns
-                        .iter()
-                        .map(|column| {
-                            (
-                                column.name.clone(),
-                                column.type_name.clone().unwrap_or_default(),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            out.push((name, columns));
-        }
-        TableSource::Subquery(query) => {
-            let mut types = Vec::new();
-            view_query_types(pager, query, &mut types)?;
-            // The column names are not known here; only the count matters
-            // for wildcard expansion, which we cannot match by name anyway.
-            let columns = types.into_iter().map(|ty| (String::new(), ty)).collect();
-            out.push((name, columns));
-        }
-        TableSource::Join(tables) => {
-            for table in tables {
-                collect_view_sources(pager, table, out)?;
-            }
-        }
-        TableSource::RecursiveCte(_)
-        | TableSource::CteRef(_)
-        | TableSource::Function { .. }
-        | TableSource::TableValuedFunction { .. } => {
-            out.push((name, Vec::new()));
-        }
-    }
-    Ok(())
-}
-
-fn view_expr_type(expr: &Expr, sources: &[ViewSource]) -> String {
-    match expr {
-        Expr::Cast { type_name, .. } => type_name.clone(),
-        Expr::Parenthesized(inner) | Expr::Collate { expr: inner, .. } => {
-            view_expr_type(inner, sources)
-        }
-        Expr::Column { table, name } => {
-            for (source_name, columns) in sources {
-                if table
-                    .as_deref()
-                    .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(source_name))
-                {
-                    continue;
-                }
-                if let Some((_, declared)) = columns
-                    .iter()
-                    .find(|(column, _)| column.eq_ignore_ascii_case(name))
-                {
-                    return declared.clone();
-                }
-            }
-            String::new()
-        }
-        _ => String::new(),
-    }
-}
-
 /// Renders a default expression the way `table_info` shows it.
 fn default_text(expr: &Expr) -> String {
     match expr {
@@ -1490,6 +1497,67 @@ fn default_text(expr: &Expr) -> String {
         }
         other => other.to_string(),
     }
+}
+
+/// Which database a schema lookup met first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PragmaDatabase {
+    Main,
+    Temp,
+    Attached(usize),
+}
+
+/// Runs `f` on the pager of `database`.
+fn with_pragma_database<R>(
+    pager: &mut Pager,
+    database: PragmaDatabase,
+    f: impl FnOnce(&mut Pager) -> Result<R>,
+) -> Result<R> {
+    match database {
+        PragmaDatabase::Main => f(pager),
+        PragmaDatabase::Temp => f(pager
+            .temp_pager_mut()
+            .ok_or_else(|| Error::Message("unknown database temp".to_owned()))?),
+        PragmaDatabase::Attached(index) => f(pager
+            .attached_mut(index)
+            .ok_or_else(|| Error::Message("unknown database".to_owned()))?),
+    }
+}
+
+/// Finds a schema object by name searching TEMP, MAIN and attached databases
+/// in that order, matching SQLite's unqualified pragma lookups.
+fn find_pragma_object(
+    pager: &mut Pager,
+    name: &str,
+    kinds: &[&str],
+) -> Result<Option<(PragmaDatabase, schema::SchemaEntry)>> {
+    let matches = |entry: &schema::SchemaEntry| {
+        kinds.iter().any(|kind| entry.kind == *kind) && entry.name.eq_ignore_ascii_case(name)
+    };
+    if let Some(entries) = pager.temp_schema_entries()?
+        && let Some(entry) = entries.iter().find(|entry| matches(entry))
+    {
+        return Ok(Some((PragmaDatabase::Temp, entry.clone())));
+    }
+    {
+        let entries = schema::load(pager)?;
+        if let Some(entry) = entries.iter().find(|entry| matches(entry)) {
+            return Ok(Some((PragmaDatabase::Main, entry.clone())));
+        }
+    }
+    for index in 0..pager.attached_databases().len() {
+        let found = {
+            let sub = pager
+                .attached_mut(index)
+                .ok_or_else(|| Error::Message("unknown database".to_owned()))?;
+            let entries = schema::load(sub)?;
+            entries.iter().find(|entry| matches(entry)).cloned()
+        };
+        if let Some(entry) = found {
+            return Ok(Some((PragmaDatabase::Attached(index), entry)));
+        }
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1526,31 +1594,101 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
         return Ok(result(&columns, rows));
     }
 
-    let entries = schema::load(pager)?;
-    let entry = entries.iter().find(|entry| {
-        matches!(entry.kind.as_str(), "table" | "view") && entry.name.eq_ignore_ascii_case(&name)
-    });
-    let virtual_schema = match entry.and_then(|entry| entry.sql.as_deref()) {
+    if let Some((database, entry)) = find_pragma_object(pager, &name, &["table", "view"])? {
+        if entry.kind == "view" {
+            let (names, types) = if database == PragmaDatabase::Temp {
+                // The TEMP view may reference any database, so expand it on the
+                // connection's root pager.
+                super::executor::view_column_details(pager, &entry.name)?
+            } else {
+                with_pragma_database(pager, database, |sub| {
+                    super::executor::view_column_details(sub, &entry.name)
+                })?
+            };
+            let rows = names
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    let mut row = vec![
+                        Value::Integer(index as i64),
+                        Value::Text(column.clone()),
+                        Value::Text(types.get(index).cloned().unwrap_or_default()),
+                        Value::Integer(0),
+                        Value::Null,
+                        Value::Integer(0),
+                    ];
+                    if extended {
+                        row.push(Value::Integer(0));
+                    }
+                    row
+                })
+                .collect();
+            return Ok(result(&columns, rows));
+        }
+        return with_pragma_database(pager, database, |sub| {
+            table_info_of_table(sub, &entry, &columns, extended)
+        });
+    }
+
+    // A bare eponymous module name is usable as a table.
+    crate::exec::executor::vtab::ensure_builtins();
+    let virtual_schema = match crate::ext::find_module(&name) {
+        Some(module) if module.eponymous() => Some(crate::exec::executor::vtab::table_schema(
+            pager,
+            module.name(),
+            &name,
+            &[],
+        )?),
+        _ => None,
+    };
+    if let Some(vtab_schema) = virtual_schema {
+        let rows = vtab_schema
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| extended || column.hidden == crate::ext::Hidden::No)
+            .map(|(index, column)| {
+                let mut row = vec![
+                    Value::Integer(index as i64),
+                    Value::Text(column.name.clone()),
+                    Value::Text(column.decl_type.clone()),
+                    Value::Integer(0),
+                    Value::Null,
+                    Value::Integer(0),
+                ];
+                if extended {
+                    row.push(Value::Integer(i64::from(
+                        column.hidden != crate::ext::Hidden::No,
+                    )));
+                }
+                row
+            })
+            .collect();
+        return Ok(result(&columns, rows));
+    }
+    Ok(result(&columns, Vec::new()))
+}
+
+/// `table_info`/`table_xinfo` rows for one table entry.
+#[allow(clippy::too_many_lines)]
+fn table_info_of_table(
+    pager: &mut Pager,
+    entry: &schema::SchemaEntry,
+    columns: &[&str],
+    extended: bool,
+) -> Result<QueryResult> {
+    let virtual_schema = match entry.sql.as_deref() {
         Some(sql) if schema::is_create_virtual_table(sql) => {
             let create = crate::exec::executor::vtab::parse_virtual_sql(sql)
                 .ok_or(Error::Unsupported("this virtual table declaration"))?;
             Some(crate::exec::executor::vtab::table_schema(
                 pager,
                 &create.module,
-                &name,
+                &entry.name,
                 &crate::exec::executor::vtab::stored_args(&create.args),
             )?)
         }
-        Some(_) => None,
-        None => {
-            crate::exec::executor::vtab::ensure_builtins();
-            match crate::ext::find_module(&name) {
-                Some(module) if module.eponymous() => Some(
-                    crate::exec::executor::vtab::table_schema(pager, module.name(), &name, &[])?,
-                ),
-                _ => None,
-            }
-        }
+        _ => None,
     };
     if let Some(vtab_schema) = virtual_schema {
         let rows = vtab_schema
@@ -1579,16 +1717,10 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
                 row
             })
             .collect();
-        return Ok(result(&columns, rows));
-    }
-    let Some(entry) = entry else {
-        return Ok(result(&columns, Vec::new()));
-    };
-    if entry.kind == "view" {
-        return view_table_info(pager, &entry.name, &columns, extended);
+        return Ok(result(columns, rows));
     }
     let Some(def) = pager.table_def(&entry.name)? else {
-        return Ok(result(&columns, Vec::new()));
+        return Ok(result(columns, Vec::new()));
     };
 
     // 1-based primary key positions, like SQLite.
@@ -1642,7 +1774,7 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
         }
         rows.push(row);
     }
-    Ok(result(&columns, rows))
+    Ok(result(columns, rows))
 }
 
 fn index_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
@@ -1651,10 +1783,18 @@ fn index_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
         return Ok(result(&columns, Vec::new()));
     };
     let table_name = argument.text();
+    let Some((database, _entry)) = find_pragma_object(pager, &table_name, &["table"])? else {
+        return Ok(result(&columns, Vec::new()));
+    };
+    with_pragma_database(pager, database, |sub| index_list_in(sub, &table_name))
+}
+
+fn index_list_in(pager: &mut Pager, table_name: &str) -> Result<QueryResult> {
+    let columns = ["seq", "name", "unique", "origin", "partial"];
     let entries = schema::load(pager)?;
     let def = entries
         .iter()
-        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&table_name))
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(table_name))
         .and_then(|entry| entry.sql.as_deref())
         .map(parser::parse_table_def)
         .transpose()?;
@@ -1665,7 +1805,7 @@ fn index_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
     for entry in entries
         .iter()
         .rev()
-        .filter(|entry| entry.kind == "index" && entry.table_name.eq_ignore_ascii_case(&table_name))
+        .filter(|entry| entry.kind == "index" && entry.table_name.eq_ignore_ascii_case(table_name))
     {
         if let Some(sql) = entry.sql.as_deref() {
             let unique = parser::parse_index_def(sql).is_ok_and(|index| index.unique);
@@ -1697,7 +1837,7 @@ fn index_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             .position(|auto| auto.origin == IndexOrigin::PrimaryKey)
         && let Some(table) = entries
             .iter()
-            .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&table_name))
+            .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(table_name))
     {
         let number = position + 1;
         if !automatic.iter().any(|(existing, _)| *existing == number) {
@@ -1752,11 +1892,42 @@ fn index_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
         return Ok(result(columns, Vec::new()));
     };
     let index_name = argument.text();
+    if let Some((database, _entry)) = find_pragma_object(pager, &index_name, &["index"])? {
+        return with_pragma_database(pager, database, |sub| {
+            index_info_in(sub, &index_name, extended)
+        });
+    }
+    // A WITHOUT ROWID primary key has no schema row, so try each database.
+    let mut databases = Vec::new();
+    if pager.temp_schema_entries()?.is_some() {
+        databases.push(PragmaDatabase::Temp);
+    }
+    databases.push(PragmaDatabase::Main);
+    for index in 0..pager.attached_databases().len() {
+        databases.push(PragmaDatabase::Attached(index));
+    }
+    for database in databases {
+        let result = with_pragma_database(pager, database, |sub| {
+            index_info_in(sub, &index_name, extended)
+        })?;
+        if !result.rows.is_empty() {
+            return Ok(result);
+        }
+    }
+    Ok(result(columns, Vec::new()))
+}
 
+#[allow(clippy::too_many_lines)]
+fn index_info_in(pager: &mut Pager, index_name: &str, extended: bool) -> Result<QueryResult> {
+    let columns: &[&str] = if extended {
+        &["seqno", "cid", "name", "desc", "coll", "key"]
+    } else {
+        &["seqno", "cid", "name"]
+    };
     let entries = schema::load(pager)?;
     let entry = entries
         .iter()
-        .find(|entry| entry.kind == "index" && entry.name.eq_ignore_ascii_case(&index_name));
+        .find(|entry| entry.kind == "index" && entry.name.eq_ignore_ascii_case(index_name));
 
     // A WITHOUT ROWID primary key is a real index without a schema row.
     let mut phantom: Option<(&schema::SchemaEntry, usize)> = None;

@@ -148,7 +148,9 @@ impl<'a> Statements<'a> {
             Statement::CreateTable(create) => {
                 create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
             }
-            Statement::CreateIndex(create) => create.sql = text,
+            Statement::CreateIndex(create) => {
+                create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
+            }
             Statement::CreateView(create) => {
                 create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
             }
@@ -224,24 +226,22 @@ fn temporary_schema(schema: Option<String>, temporary: bool, kind: &str) -> Resu
     }
 }
 
-/// The SQL stored in the schema for an object, with the TEMP keyword and the
-/// redundant `temp.` qualifier removed like SQLite does.
+/// The SQL stored in the schema for an object, with the TEMP keyword and any
+/// schema qualifier on the object's own name removed like SQLite does.
 fn stored_sql(text: &str, name: &str, schema: Option<&str>) -> String {
+    let mut text = text.to_owned();
     if is_temp_schema(schema) {
-        normalize_temp_sql(text, name)
-    } else {
-        text.to_owned()
+        text = strip_temp_keyword(&text);
     }
+    if let Some(schema) = schema {
+        text = strip_object_schema(&text, schema, name);
+    }
+    text
 }
 
-/// Rewrites the stored SQL of a TEMP object the way SQLite stores it:
-/// without the `TEMP` keyword and without the redundant `temp.` qualifier.
-///
-/// The object's own name is the anchor, so `temp.` references inside a view
-/// body are left untouched.
-fn normalize_temp_sql(sql: &str, name: &str) -> String {
+/// Drops the TEMP/TEMPORARY keyword right after CREATE.
+fn strip_temp_keyword(sql: &str) -> String {
     let mut text = sql.to_owned();
-    // Drop the TEMP/TEMPORARY keyword right after CREATE.
     let lower = text.to_ascii_lowercase();
     if let Some(create) = lower.find("create") {
         let after_create = create + "create".len();
@@ -265,19 +265,37 @@ fn normalize_temp_sql(sql: &str, name: &str) -> String {
             }
         }
     }
-    // Drop the `temp.` in front of the object name.
-    let lower = text.to_ascii_lowercase();
-    let needle = name.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(offset) = lower[from..].find(&needle) {
-        let at = from + offset;
-        if at >= 5 && &lower[at - 5..at] == "temp." {
-            text.replace_range(at - 5..at, "");
-            break;
-        }
-        from = at + needle.len();
-    }
     text
+}
+
+/// Drops `schema.` from the object name in a CREATE statement.
+///
+/// The first `schema.name` token pair is the object's own name: for a trigger
+/// this is the trigger name, leaving `ON schema.table` and view bodies alone.
+fn strip_object_schema(sql: &str, schema: &str, name: &str) -> String {
+    fn token_matches(kind: &TokenKind, expected: &str) -> bool {
+        match kind {
+            TokenKind::Ident(text) => text.eq_ignore_ascii_case(expected),
+            TokenKind::Keyword(keyword) => keyword
+                .identifier_text()
+                .is_some_and(|text| text.eq_ignore_ascii_case(expected)),
+            _ => false,
+        }
+    }
+    let Ok(tokens) = lexer::tokenize(sql) else {
+        return sql.to_owned();
+    };
+    for index in 1..tokens.len().saturating_sub(1) {
+        if matches!(tokens[index].kind, TokenKind::Punct(Punct::Dot))
+            && token_matches(&tokens[index - 1].kind, schema)
+            && token_matches(&tokens[index + 1].kind, name)
+        {
+            let mut text = sql.to_owned();
+            text.replace_range(tokens[index - 1].start..tokens[index + 1].start, "");
+            return text;
+        }
+    }
+    sql.to_owned()
 }
 
 struct Parser<'a> {
@@ -1184,7 +1202,9 @@ impl<'a> Parser<'a> {
                 (TableSource::Table(name), schema)
             }
         };
-        let alias = if !self.peek_is_window_clause()
+        let returning_boundary = self.in_insert && self.peek_is_word("returning");
+        let alias = if !returning_boundary
+            && !self.peek_is_window_clause()
             && !(self.peek_is_word("indexed")
                 && (self.peek_at_is_keyword(1, Keyword::By) || self.peek_at_is_word(1, "not")))
             && !(self.peek_is_keyword(Keyword::Not) && self.peek_at_is_word(1, "indexed"))

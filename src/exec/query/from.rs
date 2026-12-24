@@ -36,6 +36,9 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
                 Affinity::Integer,
                 Affinity::Text,
             ],
+            types: ["TEXT", "TEXT", "TEXT", "INT", "TEXT"]
+                .map(|name| Some(name.to_owned()))
+                .to_vec(),
             alias_indices: Vec::new(),
             indexes: Vec::new(),
             index_names: Vec::new(),
@@ -81,6 +84,11 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
                 .iter()
                 .map(|column| Affinity::of_type(Some(&column.decl_type)))
                 .collect(),
+            types: vtab_schema
+                .columns
+                .iter()
+                .map(|column| (!column.decl_type.is_empty()).then(|| column.decl_type.clone()))
+                .collect(),
             alias_indices: Vec::new(),
             indexes: Vec::new(),
             index_names: Vec::new(),
@@ -122,6 +130,11 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
                 .columns
                 .iter()
                 .map(|column| Affinity::of_type(Some(&column.decl_type)))
+                .collect(),
+            types: vtab_schema
+                .columns
+                .iter()
+                .map(|column| (!column.decl_type.is_empty()).then(|| column.decl_type.clone()))
                 .collect(),
             alias_indices: Vec::new(),
             indexes: Vec::new(),
@@ -189,6 +202,11 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
         columns,
         collations,
         affinities,
+        types: def
+            .columns
+            .iter()
+            .map(|column| column.type_name.clone())
+            .collect(),
         alias_indices,
         indexes,
         index_names: entries
@@ -234,12 +252,15 @@ pub(in crate::exec) fn scan_table(
             });
         }
         return Ok(Source {
-            tables: vec![SourceTable::new(
-                info.name.clone(),
-                info.columns.clone(),
-                info.collations.clone(),
-                info.affinities.clone(),
-            )],
+            tables: vec![
+                SourceTable::new(
+                    info.name.clone(),
+                    info.columns.clone(),
+                    info.collations.clone(),
+                    info.affinities.clone(),
+                )
+                .with_types(info.types.clone()),
+            ],
             rows,
         });
     }
@@ -248,12 +269,15 @@ pub(in crate::exec) fn scan_table(
         && let Some(rows) = covering_scan(pager, info, filter, order, needed)?
     {
         return Ok(Source {
-            tables: vec![SourceTable::new(
-                info.name.clone(),
-                info.columns.clone(),
-                info.collations.clone(),
-                info.affinities.clone(),
-            )],
+            tables: vec![
+                SourceTable::new(
+                    info.name.clone(),
+                    info.columns.clone(),
+                    info.collations.clone(),
+                    info.affinities.clone(),
+                )
+                .with_types(info.types.clone()),
+            ],
             rows: rows
                 .into_iter()
                 .map(|(rowid, values)| SourceRow {
@@ -307,6 +331,7 @@ pub(in crate::exec) fn scan_table(
                 info.collations.clone(),
                 info.affinities.clone(),
             )
+            .with_types(info.types.clone())
             .with_rowid(true),
         ],
         rows,
@@ -1137,12 +1162,16 @@ pub(in crate::exec) fn normalize_query(pager: &mut Pager, query: &mut Query) -> 
     }
 }
 
-pub(in crate::exec) fn resolve_views_query(pager: &mut Pager, query: &mut Query) -> Result<()> {
+fn resolve_views_query_in(
+    pager: &mut Pager,
+    query: &mut Query,
+    default: Option<ViewDatabase>,
+) -> Result<()> {
     match query {
-        Query::Select(select) => resolve_views(pager, select),
+        Query::Select(select) => resolve_views_in(pager, select, default),
         Query::Compound(compound) => {
             for part in &mut compound.parts {
-                resolve_views(pager, part)?;
+                resolve_views_in(pager, part, default)?;
             }
             Ok(())
         }
@@ -1151,6 +1180,53 @@ pub(in crate::exec) fn resolve_views_query(pager: &mut Pager, query: &mut Query)
 
 /// Replaces views in the FROM clause with their definitions.
 pub(in crate::exec) fn resolve_views(pager: &mut Pager, select: &mut Select) -> Result<()> {
+    resolve_views_in(pager, select, None)
+}
+
+/// Which database a relation reference resolves against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewDatabase {
+    Main,
+    Temp,
+    Attached(usize),
+}
+
+fn find_relation(entries: &[schema::SchemaEntry], name: &str) -> Option<schema::SchemaEntry> {
+    entries
+        .iter()
+        .find(|entry| {
+            matches!(entry.kind.as_str(), "table" | "view") && entry.name.eq_ignore_ascii_case(name)
+        })
+        .cloned()
+}
+
+/// Schema entries of an attached database, or none when it is gone.
+fn attached_entries(pager: &mut Pager, index: usize) -> Result<Vec<schema::SchemaEntry>> {
+    match pager.attached_mut(index) {
+        Some(sub) => Ok(schema::load(sub)?.as_ref().clone()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The attached database's name, used to qualify names inside its views.
+fn attached_name(pager: &Pager, index: usize) -> Option<String> {
+    pager
+        .attached_databases()
+        .get(index)
+        .map(|database| database.name().to_owned())
+}
+
+/// Replaces views in the FROM clause with their definitions.
+///
+/// `default` is the attached database an unqualified name belongs to, set
+/// while expanding a view defined there: SQLite resolves every unqualified
+/// table name inside such a view against the view's own database.
+#[allow(clippy::too_many_lines)]
+fn resolve_views_in(
+    pager: &mut Pager,
+    select: &mut Select,
+    default: Option<ViewDatabase>,
+) -> Result<()> {
     // One schema read per invocation, shared by every FROM item. TEMP views
     // shadow main ones for unqualified names.
     let entries = schema::load(pager)?;
@@ -1161,63 +1237,95 @@ pub(in crate::exec) fn resolve_views(pager: &mut Pager, select: &mut Select) -> 
                 // Resolve views inside a derived table while the enclosing
                 // view is still on the stack, so cycles through subqueries are
                 // caught instead of recursing forever at execution time.
-                resolve_views_query(pager, inner)?;
+                resolve_views_query_in(pager, inner, default)?;
                 continue;
             }
             TableSource::RecursiveCte(cte) => {
-                resolve_views_query(pager, &mut cte.initial)?;
-                resolve_views_query(pager, &mut cte.term)?;
+                resolve_views_query_in(pager, &mut cte.initial, default)?;
+                resolve_views_query_in(pager, &mut cte.term, default)?;
                 continue;
             }
             TableSource::Function { .. } | TableSource::TableValuedFunction { .. } => continue,
             TableSource::Join(tables) => {
                 for table in tables {
                     if let TableSource::Subquery(inner) = &mut table.source {
-                        resolve_views_query(pager, inner)?;
+                        resolve_views_query_in(pager, inner, default)?;
                     }
                 }
                 continue;
             }
             TableSource::Table(_) | TableSource::CteRef(_) => {}
         }
-        let from_temp = table_ref
-            .schema
-            .as_deref()
-            .is_some_and(|schema| schema.eq_ignore_ascii_case("temp"));
-        if table_ref.schema.is_some() && !from_temp {
-            // A qualified name is resolved against that database directly;
-            // view expansion is only wired for main and temp.
-            continue;
-        }
         let TableSource::Table(name) = &table_ref.source else {
             continue;
         };
         let name = name.clone();
-        let find_relation = |entries: &[schema::SchemaEntry]| {
-            entries
-                .iter()
-                .find(|entry| {
-                    matches!(entry.kind.as_str(), "table" | "view")
-                        && entry.name.eq_ignore_ascii_case(&name)
-                })
-                .cloned()
-        };
-        let entry = if from_temp {
-            temp_entries
-                .as_deref()
-                .and_then(|entries| find_relation(entries))
-        } else {
-            temp_entries
-                .as_deref()
-                .and_then(|entries| find_relation(entries))
-                .or_else(|| find_relation(&entries))
+        let explicit = table_ref.schema.as_deref();
+        let (entry, origin) = match explicit {
+            Some(schema) if schema.eq_ignore_ascii_case("main") => {
+                (find_relation(&entries, &name), Some(ViewDatabase::Main))
+            }
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => (
+                temp_entries
+                    .as_deref()
+                    .and_then(|entries| find_relation(entries, &name)),
+                Some(ViewDatabase::Temp),
+            ),
+            Some(schema) => match pager.attached_index(schema) {
+                Some(index) => (
+                    find_relation(&attached_entries(pager, index)?, &name),
+                    Some(ViewDatabase::Attached(index)),
+                ),
+                None => (None, None),
+            },
+            None => match default {
+                Some(ViewDatabase::Main) => {
+                    (find_relation(&entries, &name), Some(ViewDatabase::Main))
+                }
+                Some(ViewDatabase::Temp) => (
+                    temp_entries
+                        .as_deref()
+                        .and_then(|entries| find_relation(entries, &name)),
+                    Some(ViewDatabase::Temp),
+                ),
+                Some(ViewDatabase::Attached(index)) => (
+                    find_relation(&attached_entries(pager, index)?, &name),
+                    Some(ViewDatabase::Attached(index)),
+                ),
+                None => {
+                    let mut found = temp_entries
+                        .as_deref()
+                        .and_then(|entries| find_relation(entries, &name))
+                        .map(|entry| (entry, ViewDatabase::Temp));
+                    if found.is_none() {
+                        found =
+                            find_relation(&entries, &name).map(|entry| (entry, ViewDatabase::Main));
+                    }
+                    let mut index = 0;
+                    while found.is_none() && index < pager.attached_databases().len() {
+                        found = find_relation(&attached_entries(pager, index)?, &name)
+                            .map(|entry| (entry, ViewDatabase::Attached(index)));
+                        index += 1;
+                    }
+                    match found {
+                        Some((entry, origin)) => (Some(entry), Some(origin)),
+                        None => (None, None),
+                    }
+                }
+            },
         };
         // Only the winning relation expands when it is a view: a TEMP table
         // shadows a main view of the same name.
         let Some(entry) = entry.filter(|entry| entry.kind == "view") else {
             continue;
         };
-        if pager.view_active(&entry.name) {
+        let view_key = match origin {
+            Some(ViewDatabase::Main) => format!("main:{}", entry.name),
+            Some(ViewDatabase::Temp) => format!("temp:{}", entry.name),
+            Some(ViewDatabase::Attached(index)) => format!("attached{index}:{}", entry.name),
+            None => entry.name.clone(),
+        };
+        if pager.view_active(&view_key) {
             return Err(Error::Message(format!(
                 "view {} is circularly defined",
                 entry.name
@@ -1228,9 +1336,40 @@ pub(in crate::exec) fn resolve_views(pager: &mut Pager, select: &mut Select) -> 
         };
         let view = parser::parse_view_def(sql)?;
 
+        // The database the view lives in, whose names its body resolves
+        // against. TEMP views may reference any database; every other view is
+        // bound to the database that holds it.
+        let defining = match origin {
+            Some(ViewDatabase::Main) if pager.logical_name().eq_ignore_ascii_case("temp") => {
+                // When the TEMP database is the active pager its MAIN schema
+                // holds TEMP views, which may reference the whole connection.
+                None
+            }
+            Some(ViewDatabase::Main) => Some(ViewDatabase::Main),
+            Some(ViewDatabase::Attached(index)) => Some(ViewDatabase::Attached(index)),
+            _ => None,
+        };
         let mut body = *view.select;
-        pager.push_view(entry.name.clone());
-        let result = normalize_query(pager, &mut body);
+        if let Some(database) = defining {
+            // CTE references must be expanded before names are qualified: a
+            // CTE name is not a table of the defining database.
+            let mut resolver = CteResolver::default();
+            resolver.resolve_query(&mut body)?;
+            let schema_name = match database {
+                ViewDatabase::Main => Some("main".to_owned()),
+                ViewDatabase::Attached(index) => attached_name(pager, index),
+                ViewDatabase::Temp => None,
+            };
+            if let Some(schema_name) = schema_name {
+                qualify_query(&mut body, &schema_name);
+            }
+        }
+        pager.push_view(view_key);
+        let result = if defining.is_some() {
+            resolve_views_query_in(pager, &mut body, defining)
+        } else {
+            normalize_query(pager, &mut body)
+        };
         pager.pop_view();
         result?;
 
@@ -1243,6 +1382,286 @@ pub(in crate::exec) fn resolve_views(pager: &mut Pager, select: &mut Select) -> 
         table_ref.source = TableSource::Subquery(Box::new(body));
     }
     Ok(())
+}
+
+/// Rewrites every table reference in `query`, including those in nested
+/// subqueries and expressions.
+pub(in crate::exec) fn rewrite_query_tables(
+    query: &mut Query,
+    rewrite: &mut dyn FnMut(&mut TableRef),
+) {
+    match query {
+        Query::Select(select) => rewrite_select_tables(select, rewrite),
+        Query::Compound(compound) => {
+            if let Some(with) = &mut compound.with {
+                for cte in &mut with.ctes {
+                    rewrite_query_tables(&mut cte.body, rewrite);
+                }
+            }
+            for part in &mut compound.parts {
+                rewrite_select_tables(part, rewrite);
+            }
+            for term in &mut compound.order_by {
+                rewrite_expr_tables(&mut term.expr, rewrite);
+            }
+            if let Some(expr) = &mut compound.limit {
+                rewrite_expr_tables(expr, rewrite);
+            }
+            if let Some(expr) = &mut compound.offset {
+                rewrite_expr_tables(expr, rewrite);
+            }
+        }
+    }
+}
+
+fn rewrite_select_tables(select: &mut Select, rewrite: &mut dyn FnMut(&mut TableRef)) {
+    if let Some(with) = &mut select.with {
+        for cte in &mut with.ctes {
+            rewrite_query_tables(&mut cte.body, rewrite);
+        }
+    }
+    for table in &mut select.from {
+        rewrite_table_ref_tables(table, rewrite);
+    }
+    for item in &mut select.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            rewrite_expr_tables(expr, rewrite);
+        }
+    }
+    if let Some(filter) = &mut select.filter {
+        rewrite_expr_tables(filter, rewrite);
+    }
+    for group in &mut select.group_by {
+        rewrite_expr_tables(group, rewrite);
+    }
+    if let Some(having) = &mut select.having {
+        rewrite_expr_tables(having, rewrite);
+    }
+    for def in &mut select.window_defs {
+        rewrite_window_tables(&mut def.spec, rewrite);
+    }
+    for term in &mut select.order_by {
+        rewrite_expr_tables(&mut term.expr, rewrite);
+    }
+    if let Some(limit) = &mut select.limit {
+        rewrite_expr_tables(limit, rewrite);
+    }
+    if let Some(offset) = &mut select.offset {
+        rewrite_expr_tables(offset, rewrite);
+    }
+    if let Some(rows) = &mut select.values {
+        for row in rows {
+            for expr in row {
+                rewrite_expr_tables(expr, rewrite);
+            }
+        }
+    }
+}
+
+/// Rewrites one FROM item and everything nested inside it.
+pub(in crate::exec) fn rewrite_table_ref_tables(
+    table: &mut TableRef,
+    rewrite: &mut dyn FnMut(&mut TableRef),
+) {
+    rewrite(table);
+    if let Some(on) = &mut table.on {
+        rewrite_expr_tables(on, rewrite);
+    }
+    if let JoinConstraint::On(on) = &mut table.constraint {
+        rewrite_expr_tables(on, rewrite);
+    }
+    match &mut table.source {
+        TableSource::Table(_) | TableSource::CteRef(_) => {}
+        TableSource::Subquery(query) => rewrite_query_tables(query, rewrite),
+        TableSource::RecursiveCte(cte) => {
+            rewrite_query_tables(&mut cte.initial, rewrite);
+            rewrite_query_tables(&mut cte.term, rewrite);
+            for term in &mut cte.order_by {
+                rewrite_expr_tables(&mut term.expr, rewrite);
+            }
+            if let Some(expr) = &mut cte.limit {
+                rewrite_expr_tables(expr, rewrite);
+            }
+            if let Some(expr) = &mut cte.offset {
+                rewrite_expr_tables(expr, rewrite);
+            }
+        }
+        TableSource::Function { args, .. } | TableSource::TableValuedFunction { args, .. } => {
+            for arg in args {
+                rewrite_expr_tables(arg, rewrite);
+            }
+        }
+        TableSource::Join(tables) => {
+            for table in tables {
+                rewrite_table_ref_tables(table, rewrite);
+            }
+        }
+    }
+}
+
+fn rewrite_window_tables(window: &mut WindowSpec, rewrite: &mut dyn FnMut(&mut TableRef)) {
+    for expr in &mut window.partition_by {
+        rewrite_expr_tables(expr, rewrite);
+    }
+    for term in &mut window.order_by {
+        rewrite_expr_tables(&mut term.expr, rewrite);
+    }
+    if let Some(frame) = &mut window.frame {
+        for bound in [&mut frame.start, &mut frame.end] {
+            match bound {
+                FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                    rewrite_expr_tables(expr, rewrite);
+                }
+                FrameBound::UnboundedPreceding
+                | FrameBound::CurrentRow
+                | FrameBound::UnboundedFollowing => {}
+            }
+        }
+    }
+}
+
+/// Rewrites every table reference inside `expr`'s subqueries.
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn rewrite_expr_tables(
+    expr: &mut Expr,
+    rewrite: &mut dyn FnMut(&mut TableRef),
+) {
+    match expr {
+        Expr::Literal(_) | Expr::Parameter(_) | Expr::TriggerValue { .. } | Expr::Column { .. } => {
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => rewrite_expr_tables(expr, rewrite),
+        Expr::Binary { left, right, .. } => {
+            rewrite_expr_tables(left, rewrite);
+            rewrite_expr_tables(right, rewrite);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            rewrite_expr_tables(expr, rewrite);
+            rewrite_expr_tables(low, rewrite);
+            rewrite_expr_tables(high, rewrite);
+        }
+        Expr::InList { expr, list, .. } => {
+            rewrite_expr_tables(expr, rewrite);
+            for item in list {
+                rewrite_expr_tables(item, rewrite);
+            }
+        }
+        Expr::Function { args, order_by, .. } => {
+            for arg in args {
+                rewrite_expr_tables(arg, rewrite);
+            }
+            for term in order_by {
+                rewrite_expr_tables(&mut term.expr, rewrite);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            rewrite_expr_tables(expr, rewrite);
+            rewrite_expr_tables(pattern, rewrite);
+            if let Some(escape) = escape {
+                rewrite_expr_tables(escape, rewrite);
+            }
+        }
+        Expr::Subquery(query) => rewrite_query_tables(query, rewrite),
+        Expr::Exists { subquery, .. } => rewrite_query_tables(subquery, rewrite),
+        Expr::InSubquery { expr, subquery, .. } => {
+            rewrite_expr_tables(expr, rewrite);
+            rewrite_query_tables(subquery, rewrite);
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            rewrite_expr_tables(expr, rewrite);
+            for arg in function_args.iter_mut().flatten() {
+                rewrite_expr_tables(arg, rewrite);
+            }
+        }
+        Expr::Row(items) => {
+            for item in items {
+                rewrite_expr_tables(item, rewrite);
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                rewrite_expr_tables(base, rewrite);
+            }
+            for (when, then) in whens {
+                rewrite_expr_tables(when, rewrite);
+                rewrite_expr_tables(then, rewrite);
+            }
+            if let Some(else_expr) = else_expr {
+                rewrite_expr_tables(else_expr, rewrite);
+            }
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                rewrite_expr_tables(message, rewrite);
+            }
+        }
+        Expr::Filter { function, filter } => {
+            rewrite_expr_tables(function, rewrite);
+            rewrite_expr_tables(filter, rewrite);
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            rewrite_expr_tables(function, rewrite);
+            if let Some(filter) = filter {
+                rewrite_expr_tables(filter, rewrite);
+            }
+            rewrite_window_tables(window, rewrite);
+        }
+    }
+}
+
+/// Qualifies every unqualified table name in `query` with `schema`, the way
+/// SQLite fixes up a view defined in an attached database.
+///
+/// CTE references must already be expanded: only real table names are
+/// qualified.
+fn qualify_query(query: &mut Query, schema: &str) {
+    let schema = schema.to_owned();
+    rewrite_query_tables(query, &mut |table| {
+        if matches!(table.source, TableSource::Table(_)) && table.schema.is_none() {
+            table.schema = Some(schema.clone());
+        }
+    });
+}
+
+/// Turns a table-valued pragma result into a FROM source.
+fn pragma_source(result: QueryResult, alias: &str) -> Source {
+    let width = result.columns.len();
+    Source {
+        tables: vec![SourceTable::new(
+            alias.to_owned(),
+            result.columns,
+            vec![Collation::Binary; width],
+            vec![Affinity::Blob; width],
+        )],
+        rows: result
+            .rows
+            .into_iter()
+            .map(|values| SourceRow {
+                values,
+                rowids: vec![None],
+            })
+            .collect(),
+    }
 }
 
 /// Loads one FROM item, named table or derived subquery.
@@ -1258,19 +1677,18 @@ pub(in crate::exec) fn load_source(
     match &table_ref.source {
         TableSource::Table(_) => {
             let name = table_ref.table_name().unwrap_or_default();
-            // A bare `pragma_<name>` name is how SQLite spells a zero-argument
-            // table-valued PRAGMA function, unless a real table shadows it.
-            if vtab::is_pragma_function(name)
-                && let Err(Error::TableNotFound(_)) =
-                    resolve_table_database(pager, table_ref.schema.as_deref(), name)
+            if table_ref.schema.is_none()
+                && name
+                    .get(.."pragma_".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pragma_"))
             {
-                return vtab::materialize_pragma_function(
-                    pager,
-                    name,
-                    &[],
-                    table_ref.alias.as_deref(),
-                    table_ref.schema.as_deref(),
-                );
+                if let Some(result) = crate::exec::pragma::table_valued(pager, name, &[])? {
+                    return Ok(pragma_source(
+                        result,
+                        table_ref.alias.as_deref().unwrap_or(name),
+                    ));
+                }
+                return Err(Error::TableNotFound(name.to_owned()));
             }
             if let Some(IndexChoice::Index(index)) = &table_ref.indexed_by {
                 let entries = schema::load(pager)?;
@@ -1357,8 +1775,18 @@ fn load_function_source(
             None => eval_constant_query(pager, arg)?,
         });
     }
-    if vtab::is_pragma_function(name) {
-        return vtab::materialize_pragma_function(pager, name, &values, alias, schema);
+    if name.len() > "pragma_".len() && name[.."pragma_".len()].eq_ignore_ascii_case("pragma_") {
+        // A schema qualifier on the function name is the pragma's schema when
+        // no second argument names one.
+        if let Some(schema) = schema
+            && values.len() == 1
+        {
+            values.push(Value::Text(schema.to_owned()));
+        }
+        if let Some(result) = crate::exec::pragma::table_valued(pager, name, &values)? {
+            return Ok(pragma_source(result, alias.unwrap_or(name)));
+        }
+        return Err(Error::TableNotFound(name.to_owned()));
     }
     materialize(
         pager,
@@ -1406,9 +1834,14 @@ pub(in crate::exec) fn load_derived(
     column_aliases: &[String],
     outer: Option<&RowContext<'_>>,
 ) -> Result<Source> {
-    let result = match query {
-        Query::Select(select) => execute_select_with_outer(pager, select, outer)?,
-        Query::Compound(compound) => execute_compound_with_outer(pager, compound, outer)?,
+    // Keep the column metadata: a view's column collations and affinities
+    // come from its defining query.
+    let (result, metas) = match query {
+        Query::Select(select) => {
+            let output = execute_select_output(pager, select, outer)?;
+            (output.result, output.columns)
+        }
+        Query::Compound(compound) => execute_compound_output(pager, compound, outer)?,
     };
     let mut columns = result.columns;
     if !column_aliases.is_empty() {
@@ -1423,6 +1856,25 @@ pub(in crate::exec) fn load_derived(
         columns = column_aliases.to_vec();
     }
     let width = columns.len();
+    let collations = (0..width)
+        .map(|index| {
+            metas
+                .get(index)
+                .and_then(|meta| meta.collation)
+                .unwrap_or_default()
+        })
+        .collect();
+    let affinities = (0..width)
+        .map(|index| {
+            metas
+                .get(index)
+                .and_then(|meta| meta.affinity)
+                .unwrap_or_default()
+        })
+        .collect();
+    let types = (0..width)
+        .map(|index| metas.get(index).map(|meta| meta.type_name.clone()))
+        .collect();
     let rows = result
         .rows
         .into_iter()
@@ -1432,13 +1884,16 @@ pub(in crate::exec) fn load_derived(
         })
         .collect();
     Ok(Source {
-        tables: vec![SourceTable::new(
-            // An unaliased derived table cannot be qualified.
-            alias.unwrap_or("").to_owned(),
-            columns,
-            vec![Collation::Binary; width],
-            vec![Affinity::Blob; width],
-        )],
+        tables: vec![
+            SourceTable::new(
+                // An unaliased derived table cannot be qualified.
+                alias.unwrap_or("").to_owned(),
+                columns,
+                collations,
+                affinities,
+            )
+            .with_types(types),
+        ],
         rows,
     })
 }
@@ -1534,7 +1989,8 @@ pub(in crate::exec) fn load_from_hinted(
                 info.columns.clone(),
                 info.collations.clone(),
                 info.affinities.clone(),
-            );
+            )
+            .with_types(info.types.clone());
             let pairs = using_pairs(table_ref, &source.tables, &right_meta, left_width)?;
             let probe = if probe_safe {
                 probe_for_join(table_ref, &info, &source.tables, &pairs, left_width, filter)

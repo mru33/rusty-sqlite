@@ -516,7 +516,7 @@ pub(in crate::exec) fn execute_insert_view(
     if !insert.upserts.is_empty() {
         return Err(Error::Message("cannot UPSERT a view".to_owned()));
     }
-    let (columns, collations, affinities) = view_column_meta(pager, &insert.table)?;
+    let (columns, collations, affinities, _types) = view_column_meta(pager, &insert.table)?;
     let target_indices: Vec<InsertTarget> = if insert.columns.is_empty() {
         if matches!(insert.source, InsertSource::DefaultValues) {
             Vec::new()

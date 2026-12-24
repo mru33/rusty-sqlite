@@ -4,8 +4,8 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            Compound, CreateTrigger, Expr, Literal, OrderTerm, Query, RaiseAction, Select,
-            SelectItem, Statement, TableRef, TableSource, TriggerEvent, TriggerTiming,
+            Compound, CreateTrigger, Expr, InsertSource, Literal, OrderTerm, Query, RaiseAction,
+            Select, SelectItem, Statement, TableRef, TableSource, TriggerEvent, TriggerTiming,
             UpsertAction, WindowSpec,
         },
         parser,
@@ -266,24 +266,50 @@ pub(super) enum Outcome {
 fn load_triggers(pager: &mut Pager, table: &str) -> Result<Vec<CreateTrigger>> {
     let entries = schema::load(pager)?;
     let temp_entries = pager.temp_schema_entries()?;
-    let matching = |entries: &[schema::SchemaEntry]| {
-        entries
+    // When this pager is itself the connection's TEMP database, the triggers
+    // in its schema are TEMP triggers and still carry their real target.
+    let current_is_temp = pager.logical_name().eq_ignore_ascii_case("temp");
+    let mut triggers = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.kind == "trigger" && entry.table_name.eq_ignore_ascii_case(table))
+    {
+        if current_is_temp
+            && pager
+                .trigger_target(&entry.name)
+                .is_some_and(|target| !target.eq_ignore_ascii_case("temp"))
+        {
+            continue;
+        }
+        let sql = entry
+            .sql
+            .as_deref()
+            .ok_or(Error::InvalidDatabase("trigger without SQL"))?;
+        let mut trigger = parser::parse_trigger_def(sql)?;
+        trigger.temp = current_is_temp;
+        triggers.push(trigger);
+    }
+    if let Some(temp_entries) = &temp_entries {
+        let logical = pager.logical_name().to_owned();
+        for entry in temp_entries
             .iter()
             .filter(|entry| entry.kind == "trigger" && entry.table_name.eq_ignore_ascii_case(table))
-            .map(|entry| {
-                let sql = entry
-                    .sql
-                    .as_deref()
-                    .ok_or(Error::InvalidDatabase("trigger without SQL"))?;
-                parser::parse_trigger_def(sql)
-            })
-            .collect::<Result<Vec<_>>>()
-    };
-    // Main triggers first, then TEMP ones: the caller runs the list in
-    // reverse, which makes TEMP triggers fire before main ones like SQLite.
-    let mut triggers = matching(&entries)?;
-    if let Some(temp_entries) = &temp_entries {
-        triggers.extend(matching(temp_entries)?);
+        {
+            // A TEMP trigger only fires for the database it was attached to.
+            if pager
+                .temp_trigger_target(&entry.name)
+                .is_some_and(|target| !target.eq_ignore_ascii_case(&logical))
+            {
+                continue;
+            }
+            let sql = entry
+                .sql
+                .as_deref()
+                .ok_or(Error::InvalidDatabase("trigger without SQL"))?;
+            let mut trigger = parser::parse_trigger_def(sql)?;
+            trigger.temp = true;
+            triggers.push(trigger);
+        }
     }
     Ok(triggers)
 }
@@ -338,7 +364,8 @@ pub(super) fn fire(
         }
 
         if let Some(when) = &trigger.when {
-            let when = substitute_expr(pager, when, old, new, &[])?;
+            let mut when = substitute_expr(pager, when, old, new, &[])?;
+            rewrite_expr_for_trigger(pager, &mut when, trigger.temp)?;
             let context = RowContext::new(&[]);
             // Resolving a subquery can itself raise, so both steps share
             // the IGNORE handling.
@@ -359,7 +386,7 @@ pub(super) fn fire(
         }
 
         pager.push_trigger(trigger.name.clone());
-        let result = run_body(pager, &trigger.body, old, new);
+        let result = run_body(pager, &trigger.body, old, new, trigger.temp);
         pager.pop_trigger();
         match result {
             Ok(()) => {}
@@ -378,6 +405,7 @@ fn run_body(
     body: &[Statement],
     old: Option<&RowImage>,
     new: Option<&RowImage>,
+    is_temp: bool,
 ) -> Result<()> {
     for statement in body {
         // The parser already refuses RETURNING in a trigger body; keep the
@@ -387,8 +415,264 @@ fn run_body(
                 "cannot use RETURNING in a trigger".to_owned(),
             ));
         }
-        let statement = substitute_statement(pager, statement, old, new, &[])?;
+        let mut statement = substitute_statement(pager, statement, old, new, &[])?;
+        rewrite_statement_for_trigger(pager, &mut statement, is_temp)?;
         executor::execute_statement(pager, &statement)?;
+    }
+    Ok(())
+}
+
+/// Whether `schema` holds a table or view named `name`.
+fn schema_has_table(pager: &mut Pager, schema: &str, name: &str) -> Result<bool> {
+    if schema.eq_ignore_ascii_case("main") {
+        return executor::schema_has_object(pager, name);
+    }
+    if schema.eq_ignore_ascii_case("temp") {
+        return executor::temp_has_object(pager, name);
+    }
+    if let Some(index) = pager.attached_index(schema)
+        && let Some(sub) = pager.attached_mut(index)
+    {
+        return executor::schema_has_object(sub, name);
+    }
+    Ok(false)
+}
+
+/// The current pager schema name an unqualified table reference resolves to in
+/// the connection's logical search order (TEMP, MAIN, attached in order).
+fn resolve_unqualified_schema(pager: &mut Pager, name: &str) -> Result<Option<String>> {
+    let order = pager.connection_logical_order();
+    for logical in order {
+        let schema = if logical.eq_ignore_ascii_case("temp") {
+            if pager.temp_schema_entries()?.is_some() {
+                Some("temp".to_owned())
+            } else {
+                None
+            }
+        } else {
+            pager.schema_for_logical_name(&logical)
+        };
+        let Some(schema) = schema else {
+            continue;
+        };
+        if schema_has_table(pager, &schema, name)? {
+            return Ok(Some(schema));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolves a table reference for a trigger body.
+///
+/// Non-TEMP triggers are bound to the trigger's own database, which is the
+/// current pager's MAIN. TEMP triggers resolve unqualified names against the
+/// whole connection in SQLite's search order.
+fn rewrite_trigger_table_ref(pager: &mut Pager, table: &mut TableRef, is_temp: bool) -> Result<()> {
+    let TableSource::Table(name) = &table.source else {
+        return Ok(());
+    };
+    let name = name.clone();
+    let chosen = match table.schema.as_deref() {
+        Some(schema) => pager
+            .schema_for_logical_name(schema)
+            .or_else(|| Some(schema.to_owned())),
+        None if is_temp => resolve_unqualified_schema(pager, &name)?,
+        None => {
+            if !schema_has_table(pager, "main", &name)? {
+                return Err(Error::TableNotFound(format!(
+                    "{}.{}",
+                    pager.logical_name(),
+                    name
+                )));
+            }
+            Some("main".to_owned())
+        }
+    };
+    if let Some(chosen) = chosen {
+        table.schema = Some(chosen);
+    }
+    Ok(())
+}
+
+fn rewrite_expr_for_trigger(pager: &mut Pager, expr: &mut Expr, is_temp: bool) -> Result<()> {
+    let mut failure: Option<Error> = None;
+    executor::rewrite_expr_tables(expr, &mut |table| {
+        if failure.is_some() {
+            return;
+        }
+        if let Err(err) = rewrite_trigger_table_ref(pager, table, is_temp) {
+            failure = Some(err);
+        }
+    });
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn rewrite_query_for_trigger(pager: &mut Pager, query: &mut Query, is_temp: bool) -> Result<()> {
+    let mut failure: Option<Error> = None;
+    executor::rewrite_query_tables(query, &mut |table| {
+        if failure.is_some() {
+            return;
+        }
+        if let Err(err) = rewrite_trigger_table_ref(pager, table, is_temp) {
+            failure = Some(err);
+        }
+    });
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Rewrites a trigger body statement so its database names and unqualified
+/// tables resolve the way the trigger's own database expects.
+#[allow(clippy::too_many_lines)]
+fn rewrite_statement_for_trigger(
+    pager: &mut Pager,
+    statement: &mut Statement,
+    is_temp: bool,
+) -> Result<()> {
+    let primary_schema = |pager: &mut Pager, table: &str| -> Result<Option<String>> {
+        if is_temp {
+            resolve_unqualified_schema(pager, table)
+        } else {
+            if !schema_has_table(pager, "main", table)? {
+                return Err(Error::TableNotFound(format!(
+                    "{}.{}",
+                    pager.logical_name(),
+                    table
+                )));
+            }
+            Ok(Some("main".to_owned()))
+        }
+    };
+    match statement {
+        Statement::Insert(insert) => {
+            executor::resolve_insert_ctes(insert)?;
+            insert.schema = match insert.schema.as_deref() {
+                Some(schema) => pager
+                    .schema_for_logical_name(schema)
+                    .or_else(|| Some(schema.to_owned())),
+                None => primary_schema(pager, &insert.table)?,
+            };
+            match &mut insert.source {
+                InsertSource::Select(query) => rewrite_query_for_trigger(pager, query, is_temp)?,
+                InsertSource::Values(rows) => {
+                    for row in rows {
+                        for expr in row {
+                            rewrite_expr_for_trigger(pager, expr, is_temp)?;
+                        }
+                    }
+                }
+                InsertSource::DefaultValues => {}
+            }
+            for upsert in &mut insert.upserts {
+                if let Some(filter) = upsert
+                    .target
+                    .as_mut()
+                    .and_then(|target| target.filter.as_mut())
+                {
+                    rewrite_expr_for_trigger(pager, filter, is_temp)?;
+                }
+                match &mut upsert.action {
+                    UpsertAction::DoNothing => {}
+                    UpsertAction::DoUpdate {
+                        assignments,
+                        filter,
+                    } => {
+                        for (_, expr) in assignments {
+                            rewrite_expr_for_trigger(pager, expr, is_temp)?;
+                        }
+                        if let Some(filter) = filter {
+                            rewrite_expr_for_trigger(pager, filter, is_temp)?;
+                        }
+                    }
+                }
+            }
+            for item in &mut insert.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    rewrite_expr_for_trigger(pager, expr, is_temp)?;
+                }
+            }
+        }
+        Statement::Update(update) => {
+            executor::resolve_update_ctes(update)?;
+            update.schema = match update.schema.as_deref() {
+                Some(schema) => pager
+                    .schema_for_logical_name(schema)
+                    .or_else(|| Some(schema.to_owned())),
+                None => primary_schema(pager, &update.table)?,
+            };
+            for assignment in &mut update.assignments {
+                rewrite_expr_for_trigger(pager, &mut assignment.value, is_temp)?;
+            }
+            if let Some(filter) = &mut update.filter {
+                rewrite_expr_for_trigger(pager, filter, is_temp)?;
+            }
+            for table in &mut update.from {
+                let mut query = Query::Select(Select {
+                    with: None,
+                    distinct: false,
+                    items: Vec::new(),
+                    from: vec![table.clone()],
+                    filter: None,
+                    group_by: Vec::new(),
+                    having: None,
+                    window_defs: Vec::new(),
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: None,
+                    values: None,
+                });
+                rewrite_query_for_trigger(pager, &mut query, is_temp)?;
+                if let Query::Select(select) = query
+                    && let Some(rewritten) = select.from.into_iter().next()
+                {
+                    *table = rewritten;
+                }
+            }
+            for item in &mut update.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    rewrite_expr_for_trigger(pager, expr, is_temp)?;
+                }
+            }
+        }
+        Statement::Delete(delete) => {
+            executor::resolve_delete_ctes(delete)?;
+            delete.schema = match delete.schema.as_deref() {
+                Some(schema) => pager
+                    .schema_for_logical_name(schema)
+                    .or_else(|| Some(schema.to_owned())),
+                None => primary_schema(pager, &delete.table)?,
+            };
+            if let Some(filter) = &mut delete.filter {
+                rewrite_expr_for_trigger(pager, filter, is_temp)?;
+            }
+            for item in &mut delete.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    rewrite_expr_for_trigger(pager, expr, is_temp)?;
+                }
+            }
+        }
+        Statement::Select(select) => {
+            let mut query = Query::Select(select.clone());
+            executor::resolve_query_ctes(&mut query)?;
+            rewrite_query_for_trigger(pager, &mut query, is_temp)?;
+            if let Query::Select(rewritten) = query {
+                *select = rewritten;
+            }
+        }
+        Statement::Compound(compound) => {
+            let mut query = Query::Compound(compound.clone());
+            executor::resolve_query_ctes(&mut query)?;
+            rewrite_query_for_trigger(pager, &mut query, is_temp)?;
+            if let Query::Compound(rewritten) = query {
+                *compound = rewritten;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

@@ -150,6 +150,10 @@ impl Pager {
             schema_cache: None,
             table_def_cache: HashMap::new(),
             attached: Vec::new(),
+            logical_name: "main".to_owned(),
+            accessed_in_transaction: false,
+            logical_order: Vec::new(),
+            trigger_targets: HashMap::new(),
             temp: None,
             settings: super::header::PragmaSettings::default(),
             virtual_tables: HashMap::new(),
@@ -205,11 +209,12 @@ impl Pager {
     /// directory.
     pub fn ensure_temp(&mut self) -> Result<&mut Pager> {
         if self.temp.is_none() {
-            let database = if self.settings.temp_store == 2 {
+            let mut database = if self.settings.temp_store == 2 {
                 TempDatabase::memory()?
             } else {
                 TempDatabase::file(temp_file_path(&self.temp_directory()))?
             };
+            "temp".clone_into(&mut database.pager_mut().logical_name);
             self.temp = Some(database);
         }
         Ok(self
@@ -225,6 +230,16 @@ impl Pager {
     /// every temp object disappears.
     pub fn discard_temp(&mut self) {
         self.temp = None;
+    }
+
+    /// Takes the TEMP database container out, preserving its file cleanup.
+    pub(crate) fn take_temp_database(&mut self) -> Option<TempDatabase> {
+        self.temp.take()
+    }
+
+    /// Restores the TEMP database container after a routed statement.
+    pub(crate) fn restore_temp_database(&mut self, temp: TempDatabase) {
+        self.temp = Some(temp);
     }
 
     /// The TEMP schema entries, when the TEMP database exists.
@@ -361,7 +376,7 @@ impl Pager {
 /// file that is removed when the connection closes. Temp objects are never
 /// part of the main database file, so they vanish on reopen just as they do
 /// in SQLite.
-pub(super) struct TempDatabase {
+pub(crate) struct TempDatabase {
     pager: Option<Box<Pager>>,
     file: Option<PathBuf>,
 }
@@ -384,12 +399,23 @@ impl TempDatabase {
         })
     }
 
-    fn pager(&self) -> &Pager {
+    pub(super) fn pager(&self) -> &Pager {
         self.pager.as_ref().expect("temp database is open")
     }
 
-    fn pager_mut(&mut self) -> &mut Pager {
+    pub(super) fn pager_mut(&mut self) -> &mut Pager {
         self.pager.as_mut().expect("temp database is open")
+    }
+
+    /// Takes the TEMP pager out while a routed statement uses it as the active
+    /// database.
+    pub(crate) fn take_pager(&mut self) -> Option<Pager> {
+        self.pager.take().map(|pager| *pager)
+    }
+
+    /// Puts the TEMP pager back after a routed statement finishes.
+    pub(crate) fn put_pager(&mut self, pager: Pager) {
+        self.pager = Some(Box::new(pager));
     }
 }
 

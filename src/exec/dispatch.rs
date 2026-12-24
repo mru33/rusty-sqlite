@@ -60,6 +60,12 @@ pub(in crate::exec) fn execute_parsed(
     // Text comparisons and encodings follow the database's encoding for the
     // whole statement, including nested subqueries and triggers.
     let _encoding = crate::storage::record::enter_text_encoding(pager.header().text_encoding);
+    if let Statement::CreateView(create) = statement {
+        validate_create_view(create)?;
+    }
+    if let Statement::CreateTrigger(create) = statement {
+        validate_create_trigger(create)?;
+    }
     if is_transaction_control(statement)
         || matches!(
             statement,
@@ -77,7 +83,7 @@ pub(in crate::exec) fn execute_parsed(
         return match execute_statement(pager, statement) {
             Ok(result) => {
                 if let Err(err) = finish_statement_foreign_keys(pager)
-                    .and_then(|()| check_commit_foreign_keys(pager))
+                    .and_then(|()| check_commit_foreign_keys_all(pager))
                 {
                     let _ = pager.rollback();
                     return Err(err);
@@ -141,6 +147,18 @@ pub(in crate::exec) fn execute_parsed(
             Err(err)
         }
     }
+}
+
+/// Checks pending foreign keys of the main database and every attached
+/// database before a commit.
+fn check_commit_foreign_keys_all(pager: &mut Pager) -> Result<()> {
+    check_commit_foreign_keys(pager)?;
+    for index in 0..pager.attached_databases().len() {
+        if let Some(sub) = pager.attached_mut(index) {
+            check_commit_foreign_keys(sub)?;
+        }
+    }
+    Ok(())
 }
 
 pub(in crate::exec) fn raise_action(err: &Error) -> Option<RaiseAction> {
@@ -220,6 +238,69 @@ pub(in crate::exec) fn execute_statement(
     };
     pager.leave_statement();
     result
+}
+
+/// Rejects a non-TEMP view whose body names another database.
+///
+/// SQLite binds every unqualified name in a view to the view's own database,
+/// so a view in MAIN or an attached database may only reference that database;
+/// TEMP views may reference any database.
+fn validate_create_view(create: &crate::sql::ast::CreateView) -> Result<()> {
+    let own_schema = create.schema.as_deref().unwrap_or("main");
+    if own_schema.eq_ignore_ascii_case("temp") {
+        return Ok(());
+    }
+    let mut query = (*create.select).clone();
+    let mut other: Option<String> = None;
+    rewrite_query_tables(&mut query, &mut |table| {
+        if other.is_some() || !matches!(table.source, TableSource::Table(_)) {
+            return;
+        }
+        if let Some(schema) = &table.schema
+            && !schema.eq_ignore_ascii_case(own_schema)
+        {
+            other = Some(schema.clone());
+        }
+    });
+    if let Some(schema) = other {
+        return Err(Error::Message(format!(
+            "view {} cannot reference objects in database {schema}",
+            create.name
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects a non-TEMP trigger whose target lies in another database, or whose
+/// body qualifies a DML target.
+fn validate_create_trigger(create: &crate::sql::ast::CreateTrigger) -> Result<()> {
+    let own_schema = create.schema.as_deref().unwrap_or("main");
+    if create.temp || own_schema.eq_ignore_ascii_case("temp") {
+        return Ok(());
+    }
+    if let Some(schema) = &create.table_schema
+        && !schema.eq_ignore_ascii_case(own_schema)
+    {
+        return Err(Error::Message(format!(
+            "trigger {} cannot reference objects in database {schema}",
+            create.name
+        )));
+    }
+    for body_statement in &create.body {
+        let qualified = match body_statement {
+            Statement::Insert(insert) => insert.schema.is_some(),
+            Statement::Update(update) => update.schema.is_some(),
+            Statement::Delete(delete) => delete.schema.is_some(),
+            _ => false,
+        };
+        if qualified {
+            return Err(Error::Message(
+                "qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -327,12 +408,7 @@ fn execute_statement_inner(pager: &mut Pager, statement: &Statement) -> Result<Q
             })
         }
         Statement::Commit => {
-            check_commit_foreign_keys(pager)?;
-            for index in 0..pager.attached_databases().len() {
-                if let Some(sub) = pager.attached_mut(index) {
-                    check_commit_foreign_keys(sub)?;
-                }
-            }
+            check_commit_foreign_keys_all(pager)?;
             pager.commit_transaction()?;
             Ok(QueryResult {
                 columns: Vec::new(),
@@ -633,26 +709,36 @@ fn execute_in_other_database(
     pager: &mut Pager,
     statement: &Statement,
 ) -> Result<Option<QueryResult>> {
+    // A TEMP trigger always lives in the TEMP schema, even when it targets a
+    // table or view in MAIN or an attached database.
+    if let Statement::CreateTrigger(create) = statement
+        && (create.temp
+            || create
+                .schema
+                .as_deref()
+                .is_some_and(|schema| schema.eq_ignore_ascii_case("temp")))
+    {
+        execute_create_temp_trigger(pager, create)?;
+        return Ok(Some(empty_result()));
+    }
     let Some(target) = statement_target_of(pager, statement)? else {
         return Ok(None);
     };
-    // A TEMP trigger on a main table is written into the TEMP schema while
-    // its target is resolved in main.
-    if target == DatabaseTarget::Temp
-        && let Statement::CreateTrigger(create) = statement
-        && !temp_has_object(pager, &create.table)?
-        && schema_has_object(pager, &create.table)?
-    {
-        execute_create_temp_trigger_on_main(pager, create)?;
-        return Ok(Some(empty_result()));
-    }
+    // Expand CTEs and evaluate uncorrelated cross-database subqueries first.
+    let mut prepared = statement.clone();
+    prepare_routed_statement(pager, target, &mut prepared)?;
+    let target_schema = match target {
+        DatabaseTarget::Temp => Some("temp".to_owned()),
+        DatabaseTarget::Attached(index) => pager
+            .attached_databases()
+            .get(index)
+            .map(|database| database.name().to_owned()),
+        DatabaseTarget::Main => None,
+    };
     // INSERT ... SELECT: SQLite resolves the source query against the whole
     // connection (main first), not against the target database, so evaluate it
     // here and insert its rows into the target database.
-    if let Statement::Insert(insert) = statement {
-        // The source of an INSERT sees the whole connection (TEMP, main and
-        // attached), while the target database alone cannot. Evaluate it here
-        // and hand the rows to the target as literals.
+    if let Statement::Insert(insert) = &mut prepared {
         let evaluated = match &insert.source {
             InsertSource::Select(query) => Some(execute_query(pager, query)?.rows),
             InsertSource::Values(rows) => {
@@ -669,21 +755,429 @@ fn execute_in_other_database(
             InsertSource::DefaultValues => None,
         };
         if let Some(rows) = evaluated {
-            let values: Vec<Vec<Expr>> = rows
-                .into_iter()
-                .map(|row| {
-                    row.into_iter()
-                        .map(|value| Expr::Literal(literal_value(value)))
-                        .collect()
-                })
-                .collect();
-            let mut inner = insert.clone();
-            inner.schema = None;
-            inner.source = InsertSource::Values(values);
-            return execute_on_database(pager, target, &Statement::Insert(inner)).map(Some);
+            insert.source = InsertSource::Values(
+                rows.into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|value| Expr::Literal(literal_value(value)))
+                            .collect()
+                    })
+                    .collect(),
+            );
         }
     }
-    execute_on_database(pager, target, statement).map(Some)
+
+    match target {
+        DatabaseTarget::Attached(index) => {
+            let target_name = target_schema
+                .clone()
+                .ok_or_else(|| Error::TableNotFound(String::new()))?;
+            let main_alias = unique_main_alias(pager);
+            rewrite_bridged_statement(pager, target, &target_name, &main_alias, &mut prepared)?;
+            execute_on_attached_database(pager, index, &main_alias, &prepared).map(Some)
+        }
+        DatabaseTarget::Temp => execute_on_temp_database(pager, &prepared)
+            .map_err(|err| match err {
+                Error::TableNotFound(name) if !name.contains('.') => {
+                    Error::TableNotFound(format!("temp.{name}"))
+                }
+                other => other,
+            })
+            .map(Some),
+        DatabaseTarget::Main => unreachable!("main is never routed"),
+    }
+}
+
+/// A database name for the original main database while it is lent to an
+/// attached database, unique among the connection's attached names.
+fn unique_main_alias(pager: &Pager) -> String {
+    let mut alias = "__rusty_main".to_owned();
+    while pager
+        .attached_databases()
+        .iter()
+        .any(|database| database.name().eq_ignore_ascii_case(&alias))
+    {
+        alias.push('_');
+    }
+    alias
+}
+
+/// Resolves an unqualified table name against the whole connection, in
+/// SQLite's TEMP, MAIN, attached order.
+fn resolve_connection_table(pager: &mut Pager, name: &str) -> Result<Option<DatabaseTarget>> {
+    if temp_has_object(pager, name)? {
+        return Ok(Some(DatabaseTarget::Temp));
+    }
+    if schema_has_object(pager, name)? {
+        return Ok(Some(DatabaseTarget::Main));
+    }
+    for index in 0..pager.attached_databases().len() {
+        if let Some(sub) = pager.attached_mut(index)
+            && schema_has_object(sub, name)?
+        {
+            return Ok(Some(DatabaseTarget::Attached(index)));
+        }
+    }
+    Ok(None)
+}
+
+/// Rewrites table references in `statement` so they resolve the same way when
+/// the statement runs inside the attached target, where the target is MAIN
+/// and the rest of the connection is attached under aliases.
+fn rewrite_bridged_statement(
+    pager: &mut Pager,
+    target: DatabaseTarget,
+    target_name: &str,
+    main_alias: &str,
+    statement: &mut Statement,
+) -> Result<()> {
+    match statement {
+        Statement::Insert(insert) => {
+            for upsert in &mut insert.upserts {
+                if let Some(filter) = upsert
+                    .target
+                    .as_mut()
+                    .and_then(|target| target.filter.as_mut())
+                {
+                    rewrite_expr_for_bridge(pager, filter, target, target_name, main_alias)?;
+                }
+                match &mut upsert.action {
+                    UpsertAction::DoNothing => {}
+                    UpsertAction::DoUpdate {
+                        assignments,
+                        filter,
+                    } => {
+                        for (_, expr) in assignments {
+                            rewrite_expr_for_bridge(pager, expr, target, target_name, main_alias)?;
+                        }
+                        if let Some(filter) = filter {
+                            rewrite_expr_for_bridge(
+                                pager,
+                                filter,
+                                target,
+                                target_name,
+                                main_alias,
+                            )?;
+                        }
+                    }
+                }
+            }
+            for item in &mut insert.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    rewrite_expr_for_bridge(pager, expr, target, target_name, main_alias)?;
+                }
+            }
+        }
+        Statement::Update(update) => {
+            for assignment in &mut update.assignments {
+                rewrite_expr_for_bridge(
+                    pager,
+                    &mut assignment.value,
+                    target,
+                    target_name,
+                    main_alias,
+                )?;
+            }
+            if let Some(filter) = &mut update.filter {
+                rewrite_expr_for_bridge(pager, filter, target, target_name, main_alias)?;
+            }
+            for table in &mut update.from {
+                rewrite_table_ref_all(pager, table, target, target_name, main_alias)?;
+            }
+            for item in &mut update.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    rewrite_expr_for_bridge(pager, expr, target, target_name, main_alias)?;
+                }
+            }
+        }
+        Statement::Delete(delete) => {
+            if let Some(filter) = &mut delete.filter {
+                rewrite_expr_for_bridge(pager, filter, target, target_name, main_alias)?;
+            }
+            for item in &mut delete.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    rewrite_expr_for_bridge(pager, expr, target, target_name, main_alias)?;
+                }
+            }
+        }
+        Statement::CreateTableAs(create) => {
+            let mut failure: Option<Error> = None;
+            rewrite_query_tables(&mut create.select, &mut |table| {
+                if failure.is_some() {
+                    return;
+                }
+                if let Err(err) =
+                    rewrite_bridged_table_ref(pager, table, target, target_name, main_alias)
+                {
+                    failure = Some(err);
+                }
+            });
+            if let Some(err) = failure {
+                return Err(err);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn rewrite_expr_for_bridge(
+    pager: &mut Pager,
+    expr: &mut Expr,
+    target: DatabaseTarget,
+    target_name: &str,
+    main_alias: &str,
+) -> Result<()> {
+    let mut failure: Option<Error> = None;
+    rewrite_expr_tables(expr, &mut |table| {
+        if failure.is_some() {
+            return;
+        }
+        if let Err(err) = rewrite_bridged_table_ref(pager, table, target, target_name, main_alias) {
+            failure = Some(err);
+        }
+    });
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn rewrite_table_ref_all(
+    pager: &mut Pager,
+    table: &mut TableRef,
+    target: DatabaseTarget,
+    target_name: &str,
+    main_alias: &str,
+) -> Result<()> {
+    let mut failure: Option<Error> = None;
+    rewrite_table_ref_tables(table, &mut |table| {
+        if failure.is_some() {
+            return;
+        }
+        if let Err(err) = rewrite_bridged_table_ref(pager, table, target, target_name, main_alias) {
+            failure = Some(err);
+        }
+    });
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Rewrites one table reference to name its database in the bridged pager.
+fn rewrite_bridged_table_ref(
+    pager: &mut Pager,
+    table: &mut TableRef,
+    target: DatabaseTarget,
+    target_name: &str,
+    main_alias: &str,
+) -> Result<()> {
+    let TableSource::Table(name) = &table.source else {
+        return Ok(());
+    };
+    let name = name.clone();
+    let chosen = match table.schema.as_deref() {
+        Some(schema) => {
+            if schema.eq_ignore_ascii_case(target_name) {
+                Some("main".to_owned())
+            } else if schema.eq_ignore_ascii_case("main") {
+                Some(main_alias.to_owned())
+            } else if schema.eq_ignore_ascii_case("temp") {
+                if target == DatabaseTarget::Temp {
+                    Some("main".to_owned())
+                } else {
+                    Some("temp".to_owned())
+                }
+            } else {
+                None
+            }
+        }
+        None => match resolve_connection_table(pager, &name)? {
+            Some(DatabaseTarget::Temp) => {
+                if target == DatabaseTarget::Temp {
+                    Some("main".to_owned())
+                } else {
+                    Some("temp".to_owned())
+                }
+            }
+            Some(DatabaseTarget::Main) => Some(main_alias.to_owned()),
+            Some(DatabaseTarget::Attached(index)) => {
+                if target == DatabaseTarget::Attached(index) {
+                    Some("main".to_owned())
+                } else {
+                    Some(
+                        pager
+                            .attached_databases()
+                            .get(index)
+                            .map(|database| database.name().to_owned())
+                            .ok_or_else(|| Error::TableNotFound(name.clone()))?,
+                    )
+                }
+            }
+            None => None,
+        },
+    };
+    if let Some(chosen) = chosen {
+        table.schema = Some(chosen);
+    }
+    Ok(())
+}
+
+/// Runs `statement` on an attached database while lending it the rest of the
+/// connection: the original main database becomes an attached alias, the
+/// other attached databases keep their names, and the connection's TEMP
+/// database moves along so TEMP names and TEMP triggers still resolve.
+fn execute_on_attached_database(
+    pager: &mut Pager,
+    index: usize,
+    main_alias: &str,
+    statement: &Statement,
+) -> Result<QueryResult> {
+    let foreign_keys = pager.foreign_keys();
+    let defer_foreign_keys = pager.defer_foreign_keys();
+    let recursive_triggers = pager.recursive_triggers();
+    let in_transaction = pager.in_transaction();
+    let logical_order = pager.connection_logical_order();
+    let mut original = std::mem::replace(pager, Pager::open_memory()?);
+    let Some((target_name, mut sub)) = original.take_attached_database(index) else {
+        *pager = original;
+        return Err(Error::TableNotFound(String::new()));
+    };
+    original.transfer_temp_to(&mut sub);
+    let siblings = original.take_all_attached_databases();
+    sub.push_attached_database(main_alias.to_owned(), original);
+    for (name, sibling) in siblings {
+        sub.push_attached_database(name, sibling);
+    }
+    sub.set_connection_logical_order(logical_order);
+    let inner = without_schema(statement);
+    let result = (|| -> Result<QueryResult> {
+        let _encoding = crate::storage::record::enter_text_encoding(sub.header().text_encoding);
+        sub.set_foreign_keys(foreign_keys);
+        sub.set_defer_foreign_keys(defer_foreign_keys);
+        sub.set_recursive_triggers(recursive_triggers);
+        let owns_transaction = !in_transaction && sub.is_writable() && may_write(&inner);
+        if owns_transaction {
+            sub.begin()?;
+        }
+        let result = execute_statement_on_target(&mut sub, &inner).and_then(|value| {
+            finish_statement_foreign_keys(&mut sub)?;
+            if owns_transaction {
+                sub.commit_transaction()?;
+            }
+            Ok(value)
+        });
+        if result.is_err() && owns_transaction {
+            let _ = sub.rollback();
+        }
+        result
+    })();
+
+    // Restore the original connection layout, even when the statement failed.
+    if let Some(alias_index) = sub.attached_index(main_alias)
+        && let Some((_, mut original)) = sub.take_attached_database(alias_index)
+    {
+        let siblings = sub.take_all_attached_databases();
+        sub.transfer_temp_to(&mut original);
+        for (name, sibling) in siblings {
+            original.push_attached_database(name, sibling);
+        }
+        if in_transaction {
+            sub.mark_accessed();
+        }
+        original.insert_attached_database(index, target_name, sub);
+        *pager = original;
+    }
+    result
+}
+
+/// Runs `statement` on the connection's TEMP database while lending it the
+/// rest of the connection: MAIN becomes an attached alias, the other attached
+/// databases keep their names, and TEMP becomes the active MAIN.
+fn execute_on_temp_database(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
+    let foreign_keys = pager.foreign_keys();
+    let defer_foreign_keys = pager.defer_foreign_keys();
+    let recursive_triggers = pager.recursive_triggers();
+    let in_transaction = pager.in_transaction();
+    let logical_order = pager.connection_logical_order();
+    let main_alias = unique_main_alias(pager);
+    let mut original = std::mem::replace(pager, Pager::open_memory()?);
+    if original.in_transaction() {
+        original.sync_temp_transaction()?;
+    }
+    let Some(mut temp) = original.take_temp_database() else {
+        *pager = original;
+        return Err(Error::Message("unknown database temp".to_owned()));
+    };
+    let Some(mut sub) = temp.take_pager() else {
+        original.restore_temp_database(temp);
+        *pager = original;
+        return Err(Error::Message("unknown database temp".to_owned()));
+    };
+    let siblings = original.take_all_attached_databases();
+    sub.push_attached_database(main_alias.clone(), original);
+    for (name, sibling) in siblings {
+        sub.push_attached_database(name, sibling);
+    }
+    sub.set_connection_logical_order(logical_order);
+    let inner = without_schema(statement);
+    let result = (|| -> Result<QueryResult> {
+        let _encoding = crate::storage::record::enter_text_encoding(sub.header().text_encoding);
+        sub.set_foreign_keys(foreign_keys);
+        sub.set_defer_foreign_keys(defer_foreign_keys);
+        sub.set_recursive_triggers(recursive_triggers);
+        let owns_transaction = !in_transaction && sub.is_writable() && may_write(&inner);
+        if owns_transaction {
+            sub.begin()?;
+        }
+        let result = execute_statement_on_target(&mut sub, &inner).and_then(|value| {
+            finish_statement_foreign_keys(&mut sub)?;
+            if owns_transaction {
+                sub.commit_transaction()?;
+            }
+            Ok(value)
+        });
+        if result.is_err() && owns_transaction {
+            let _ = sub.rollback();
+        }
+        result
+    })();
+
+    if let Some(alias_index) = sub.attached_index(&main_alias)
+        && let Some((_, mut original)) = sub.take_attached_database(alias_index)
+    {
+        let siblings = sub.take_all_attached_databases();
+        for (name, sibling) in siblings {
+            original.push_attached_database(name, sibling);
+        }
+        temp.put_pager(sub);
+        original.restore_temp_database(temp);
+        *pager = original;
+    }
+    result
+}
+
+/// Runs a statement on the pager of a routed database without routing its
+/// primary target again, so a TEMP table that shadows the target's name does
+/// not capture the statement.
+fn execute_statement_on_target(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
+    pager.enter_statement();
+    let prepared = if matches!(
+        statement,
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+    ) {
+        sequence::snapshot(pager)
+    } else {
+        Ok(())
+    };
+    let result = prepared.and_then(|()| execute_statement_inner(pager, statement));
+    let result = match result {
+        Ok(value) => sequence::finish_statement(pager).map(|()| value),
+        Err(err) => Err(err),
+    };
+    pager.leave_statement();
+    result
 }
 
 /// The AST literal for a stored value.
@@ -695,58 +1189,6 @@ fn literal_value(value: Value) -> Literal {
         Value::Text(value) => Literal::Text(value),
         Value::Blob(value) => Literal::Blob(value),
     }
-}
-
-/// Runs `statement` on the target database.
-fn execute_on_database(
-    pager: &mut Pager,
-    target: DatabaseTarget,
-    statement: &Statement,
-) -> Result<QueryResult> {
-    let inner = without_schema(statement);
-    let foreign_keys = pager.foreign_keys();
-    let defer_foreign_keys = pager.defer_foreign_keys();
-    let recursive_triggers = pager.recursive_triggers();
-    let in_transaction = pager.in_transaction();
-    if target == DatabaseTarget::Temp {
-        // The TEMP database may have been created after BEGIN.
-        pager.sync_temp_transaction()?;
-    }
-    let result = with_database(pager, target, |sub| {
-        // The target database can have its own text encoding.
-        let _encoding = crate::storage::record::enter_text_encoding(sub.header().text_encoding);
-        sub.set_foreign_keys(foreign_keys);
-        sub.set_defer_foreign_keys(defer_foreign_keys);
-        sub.set_recursive_triggers(recursive_triggers);
-        // A read-only main database never opens a transaction, so a writable
-        // target database runs the statement in its own.
-        let owns_transaction = !in_transaction && sub.is_writable() && may_write(&inner);
-        if owns_transaction {
-            sub.begin()?;
-        }
-        let result = execute_statement(sub, &inner).and_then(|value| {
-            finish_statement_foreign_keys(sub)?;
-            if owns_transaction {
-                sub.commit_transaction()?;
-            }
-            Ok(value)
-        });
-        if result.is_err() && owns_transaction {
-            let _ = sub.rollback();
-        }
-        result
-    });
-    // Inside the TEMP database its schema is the main one, so restore the
-    // qualifier in errors that name a missing object.
-    if target == DatabaseTarget::Temp {
-        return result.map_err(|err| match err {
-            Error::TableNotFound(name) if !name.contains('.') => {
-                Error::TableNotFound(format!("temp.{name}"))
-            }
-            other => other,
-        });
-    }
-    result
 }
 
 /// Resolves an explicit schema qualifier to a target database.
@@ -918,6 +1360,746 @@ fn without_schema(statement: &Statement) -> Statement {
         _ => {}
     }
     statement
+}
+
+/// Prepares a statement routed to an attached database before it runs there.
+///
+/// CTEs are expanded and subqueries that touch another database are evaluated
+/// on the whole connection, because the target database alone cannot see
+/// them. The target database's own subqueries are left to the sub-pager.
+fn prepare_routed_statement(
+    pager: &mut Pager,
+    target: DatabaseTarget,
+    statement: &mut Statement,
+) -> Result<()> {
+    match statement {
+        Statement::Insert(insert) => {
+            resolve_insert_ctes(insert)?;
+            for upsert in &mut insert.upserts {
+                if let Some(filter) = upsert
+                    .target
+                    .as_mut()
+                    .and_then(|target| target.filter.as_mut())
+                {
+                    pre_evaluate_expr(pager, target, filter, true)?;
+                }
+                match &mut upsert.action {
+                    UpsertAction::DoNothing => {}
+                    UpsertAction::DoUpdate {
+                        assignments,
+                        filter,
+                    } => {
+                        for (_, expr) in assignments {
+                            pre_evaluate_expr(pager, target, expr, true)?;
+                        }
+                        if let Some(filter) = filter {
+                            pre_evaluate_expr(pager, target, filter, true)?;
+                        }
+                    }
+                }
+            }
+            for item in &mut insert.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    pre_evaluate_expr(pager, target, expr, true)?;
+                }
+            }
+        }
+        Statement::Update(update) => {
+            resolve_update_ctes(update)?;
+            for assignment in &mut update.assignments {
+                pre_evaluate_expr(pager, target, &mut assignment.value, false)?;
+            }
+            if let Some(filter) = &mut update.filter {
+                pre_evaluate_expr(pager, target, filter, false)?;
+            }
+            for item in &mut update.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    pre_evaluate_expr(pager, target, expr, true)?;
+                }
+            }
+        }
+        Statement::Delete(delete) => {
+            resolve_delete_ctes(delete)?;
+            if let Some(filter) = &mut delete.filter {
+                pre_evaluate_expr(pager, target, filter, false)?;
+            }
+            for item in &mut delete.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    pre_evaluate_expr(pager, target, expr, true)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Replaces subqueries of `expr` that are uncorrelated and reach another
+/// database with their values, evaluated on the whole connection.
+#[allow(clippy::too_many_lines)]
+fn pre_evaluate_expr(
+    pager: &mut Pager,
+    target: DatabaseTarget,
+    expr: &mut Expr,
+    only_other: bool,
+) -> Result<()> {
+    match expr {
+        Expr::Subquery(query) => {
+            if can_pre_evaluate(pager, target, query, only_other) {
+                let result = execute_query(pager, query)?;
+                let width = result.columns.len();
+                if width != 1 {
+                    return Err(Error::Message(format!(
+                        "sub-select returns {width} columns - expected 1"
+                    )));
+                }
+                let value = result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                *expr = Expr::Literal(literal_value(value));
+            }
+        }
+        Expr::Exists { subquery, not } => {
+            if can_pre_evaluate(pager, target, subquery, only_other) {
+                let exists = !execute_query(pager, subquery)?.rows.is_empty();
+                *expr = Expr::Literal(Literal::Integer(i64::from(exists != *not)));
+            }
+        }
+        Expr::InSubquery {
+            expr: inner,
+            subquery,
+            not,
+        } => {
+            pre_evaluate_expr(pager, target, inner, only_other)?;
+            if can_pre_evaluate(pager, target, subquery, only_other) {
+                let result = execute_query(pager, subquery)?;
+                let width = result.columns.len();
+                if width != 1 {
+                    return Err(Error::Message(format!(
+                        "sub-select returns {width} columns - expected 1"
+                    )));
+                }
+                let list = result
+                    .rows
+                    .into_iter()
+                    .map(|row| {
+                        Expr::Literal(literal_value(row.into_iter().next().unwrap_or(Value::Null)))
+                    })
+                    .collect();
+                let inner = std::mem::replace(inner, Box::new(Expr::Literal(Literal::Null)));
+                *expr = Expr::InList {
+                    expr: inner,
+                    list,
+                    not: *not,
+                };
+            }
+        }
+        Expr::Literal(_) | Expr::Parameter(_) | Expr::TriggerValue { .. } | Expr::Column { .. } => {
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => pre_evaluate_expr(pager, target, expr, only_other)?,
+        Expr::Binary { left, right, .. } => {
+            pre_evaluate_expr(pager, target, left, only_other)?;
+            pre_evaluate_expr(pager, target, right, only_other)?;
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            pre_evaluate_expr(pager, target, expr, only_other)?;
+            pre_evaluate_expr(pager, target, low, only_other)?;
+            pre_evaluate_expr(pager, target, high, only_other)?;
+        }
+        Expr::InList { expr, list, .. } => {
+            pre_evaluate_expr(pager, target, expr, only_other)?;
+            for item in list {
+                pre_evaluate_expr(pager, target, item, only_other)?;
+            }
+        }
+        Expr::Function { args, order_by, .. } => {
+            for arg in args {
+                pre_evaluate_expr(pager, target, arg, only_other)?;
+            }
+            for term in order_by {
+                pre_evaluate_expr(pager, target, &mut term.expr, only_other)?;
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            pre_evaluate_expr(pager, target, expr, only_other)?;
+            pre_evaluate_expr(pager, target, pattern, only_other)?;
+            if let Some(escape) = escape {
+                pre_evaluate_expr(pager, target, escape, only_other)?;
+            }
+        }
+        Expr::Row(items) => {
+            for item in items {
+                pre_evaluate_expr(pager, target, item, only_other)?;
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                pre_evaluate_expr(pager, target, base, only_other)?;
+            }
+            for (when, then) in whens {
+                pre_evaluate_expr(pager, target, when, only_other)?;
+                pre_evaluate_expr(pager, target, then, only_other)?;
+            }
+            if let Some(else_expr) = else_expr {
+                pre_evaluate_expr(pager, target, else_expr, only_other)?;
+            }
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                pre_evaluate_expr(pager, target, message, only_other)?;
+            }
+        }
+        Expr::Filter { function, filter } => {
+            pre_evaluate_expr(pager, target, function, only_other)?;
+            pre_evaluate_expr(pager, target, filter, only_other)?;
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            pre_evaluate_expr(pager, target, function, only_other)?;
+            if let Some(filter) = filter {
+                pre_evaluate_expr(pager, target, filter, only_other)?;
+            }
+            for item in &mut window.partition_by {
+                pre_evaluate_expr(pager, target, item, only_other)?;
+            }
+            for term in &mut window.order_by {
+                pre_evaluate_expr(pager, target, &mut term.expr, only_other)?;
+            }
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            pre_evaluate_expr(pager, target, expr, only_other)?;
+            for arg in function_args.iter_mut().flatten() {
+                pre_evaluate_expr(pager, target, arg, only_other)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a subquery can be evaluated ahead of the routed statement: it must
+/// be uncorrelated and reach a database the target pager cannot see.
+fn can_pre_evaluate(
+    pager: &mut Pager,
+    target: DatabaseTarget,
+    query: &mut Query,
+    only_other: bool,
+) -> bool {
+    if query_has_outer_ref(pager, query, &[]).unwrap_or(true) {
+        return false;
+    }
+    !only_other || query_touches_other_database(pager, target, query)
+}
+
+/// Whether `query` reads any database other than `target`.
+fn query_touches_other_database(
+    pager: &mut Pager,
+    target: DatabaseTarget,
+    query: &mut Query,
+) -> bool {
+    let mut other = false;
+    rewrite_query_tables(query, &mut |table| {
+        if other {
+            return;
+        }
+        if let TableSource::Table(name) = &table.source {
+            match resolve_table_database(pager, table.schema.as_deref(), name) {
+                Ok(database) => {
+                    if database != target {
+                        other = true;
+                    }
+                }
+                Err(_) => other = true,
+            }
+        }
+    });
+    other
+}
+
+/// One relation visible to a query, for deciding whether a subquery is
+/// correlated.
+#[derive(Clone)]
+struct ScopeRelation {
+    name: String,
+    columns: Option<Vec<String>>,
+}
+
+/// Whether `query` may reference a name from outside itself.
+///
+/// `outer` holds the relations of enclosing queries. A reference that cannot
+/// be resolved inside the query is treated as an outer reference, which keeps
+/// the answer conservative.
+fn query_has_outer_ref(pager: &mut Pager, query: &Query, outer: &[ScopeRelation]) -> Result<bool> {
+    match query {
+        Query::Select(select) => select_has_outer_ref(pager, select, outer),
+        Query::Compound(compound) => {
+            let mut scope = outer.to_vec();
+            let outer_len = outer.to_vec().len();
+            if let Some(with) = &compound.with {
+                for cte in &with.ctes {
+                    if query_has_outer_ref(pager, &cte.body, outer)? {
+                        return Ok(true);
+                    }
+                    scope.push(ScopeRelation {
+                        name: cte.name.clone(),
+                        columns: None,
+                    });
+                }
+            }
+            for part in &compound.parts {
+                if select_has_outer_ref(pager, part, &scope)? {
+                    return Ok(true);
+                }
+            }
+            for term in &compound.order_by {
+                if expr_has_outer_ref(pager, &term.expr, &scope, outer_len)? {
+                    return Ok(true);
+                }
+            }
+            for expr in compound.limit.iter().chain(compound.offset.iter()) {
+                if expr_has_outer_ref(pager, expr, &scope, outer_len)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn select_has_outer_ref(
+    pager: &mut Pager,
+    select: &Select,
+    outer: &[ScopeRelation],
+) -> Result<bool> {
+    let outer_len = outer.len();
+    let mut scope = outer.to_vec();
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            if query_has_outer_ref(pager, &cte.body, outer)? {
+                return Ok(true);
+            }
+            let columns = if cte.columns.is_empty() {
+                query_output_columns(pager, &cte.body)?
+            } else {
+                Some(cte.columns.clone())
+            };
+            scope.push(ScopeRelation {
+                name: cte.name.clone(),
+                columns,
+            });
+        }
+    }
+    let cte_scope = scope.clone();
+    for table in &select.from {
+        collect_from_relations(pager, table, &cte_scope, &mut scope)?;
+    }
+    for table in &select.from {
+        if from_item_has_outer_ref(pager, table, &cte_scope, &scope, outer_len)? {
+            return Ok(true);
+        }
+    }
+    for item in &select.items {
+        if let SelectItem::Expr { expr, .. } = item
+            && expr_has_outer_ref(pager, expr, &scope, outer_len)?
+        {
+            return Ok(true);
+        }
+    }
+    for expr in select
+        .filter
+        .iter()
+        .chain(select.group_by.iter())
+        .chain(select.having.iter())
+        .chain(select.order_by.iter().map(|term| &term.expr))
+        .chain(select.limit.iter())
+        .chain(select.offset.iter())
+    {
+        if expr_has_outer_ref(pager, expr, &scope, outer_len)? {
+            return Ok(true);
+        }
+    }
+    for def in &select.window_defs {
+        for expr in def
+            .spec
+            .partition_by
+            .iter()
+            .chain(def.spec.order_by.iter().map(|term| &term.expr))
+        {
+            if expr_has_outer_ref(pager, expr, &scope, outer_len)? {
+                return Ok(true);
+            }
+        }
+    }
+    if let Some(rows) = &select.values {
+        for expr in rows.iter().flatten() {
+            if expr_has_outer_ref(pager, expr, &scope, outer_len)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn from_item_has_outer_ref(
+    pager: &mut Pager,
+    table: &TableRef,
+    cte_scope: &[ScopeRelation],
+    scope: &[ScopeRelation],
+    outer_len: usize,
+) -> Result<bool> {
+    if let Some(on) = &table.on
+        && expr_has_outer_ref(pager, on, scope, outer_len)?
+    {
+        return Ok(true);
+    }
+    match &table.source {
+        TableSource::Join(tables) => {
+            for table in tables {
+                if from_item_has_outer_ref(pager, table, cte_scope, scope, outer_len)? {
+                    return Ok(true);
+                }
+            }
+        }
+        TableSource::Subquery(query) => {
+            // A FROM subquery cannot see its siblings.
+            if query_has_outer_ref(pager, query, cte_scope)? {
+                return Ok(true);
+            }
+        }
+        TableSource::RecursiveCte(cte) => {
+            if query_has_outer_ref(pager, &cte.initial, cte_scope)? {
+                return Ok(true);
+            }
+            let mut recursive_scope = cte_scope.to_vec();
+            recursive_scope.push(ScopeRelation {
+                name: cte.name.clone(),
+                columns: None,
+            });
+            if query_has_outer_ref(pager, &cte.term, &recursive_scope)? {
+                return Ok(true);
+            }
+        }
+        TableSource::Function { args, .. } | TableSource::TableValuedFunction { args, .. } => {
+            for arg in args {
+                if expr_has_outer_ref(pager, arg, scope, outer_len)? {
+                    return Ok(true);
+                }
+            }
+        }
+        TableSource::Table(_) | TableSource::CteRef(_) => {}
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn expr_has_outer_ref(
+    pager: &mut Pager,
+    expr: &Expr,
+    scope: &[ScopeRelation],
+    outer_len: usize,
+) -> Result<bool> {
+    let _ = outer_len;
+    Ok(match expr {
+        Expr::Column { table, name } => !column_resolves(scope, table.as_deref(), name),
+        Expr::Literal(_) | Expr::Parameter(_) | Expr::TriggerValue { .. } => false,
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => expr_has_outer_ref(pager, expr, scope, outer_len)?,
+        Expr::Binary { left, right, .. } => {
+            expr_has_outer_ref(pager, left, scope, outer_len)?
+                || expr_has_outer_ref(pager, right, scope, outer_len)?
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_outer_ref(pager, expr, scope, outer_len)?
+                || expr_has_outer_ref(pager, low, scope, outer_len)?
+                || expr_has_outer_ref(pager, high, scope, outer_len)?
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_outer_ref(pager, expr, scope, outer_len)?
+                || list.iter().try_fold(false, |found, item| {
+                    Ok::<bool, Error>(found || expr_has_outer_ref(pager, item, scope, outer_len)?)
+                })?
+        }
+        Expr::Function { args, order_by, .. } => {
+            let mut found = false;
+            for arg in args {
+                found = found || expr_has_outer_ref(pager, arg, scope, outer_len)?;
+            }
+            for term in order_by {
+                found = found || expr_has_outer_ref(pager, &term.expr, scope, outer_len)?;
+            }
+            found
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            expr_has_outer_ref(pager, expr, scope, outer_len)?
+                || expr_has_outer_ref(pager, pattern, scope, outer_len)?
+                || match escape {
+                    Some(escape) => expr_has_outer_ref(pager, escape, scope, outer_len)?,
+                    None => false,
+                }
+        }
+        Expr::Subquery(query) => query_has_outer_ref(pager, query, scope)?,
+        Expr::Exists { subquery, .. } => query_has_outer_ref(pager, subquery, scope)?,
+        Expr::InSubquery { expr, subquery, .. } => {
+            expr_has_outer_ref(pager, expr, scope, outer_len)?
+                || query_has_outer_ref(pager, subquery, scope)?
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            expr_has_outer_ref(pager, expr, scope, outer_len)?
+                || match function_args {
+                    Some(args) => {
+                        let mut found = false;
+                        for arg in args {
+                            found = found || expr_has_outer_ref(pager, arg, scope, outer_len)?;
+                        }
+                        found
+                    }
+                    None => false,
+                }
+        }
+        Expr::Row(items) => {
+            let mut found = false;
+            for item in items {
+                found = found || expr_has_outer_ref(pager, item, scope, outer_len)?;
+            }
+            found
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            let mut found = match base {
+                Some(base) => expr_has_outer_ref(pager, base, scope, outer_len)?,
+                None => false,
+            };
+            for (when, then) in whens {
+                found = found
+                    || expr_has_outer_ref(pager, when, scope, outer_len)?
+                    || expr_has_outer_ref(pager, then, scope, outer_len)?;
+            }
+            if let Some(else_expr) = else_expr {
+                found = found || expr_has_outer_ref(pager, else_expr, scope, outer_len)?;
+            }
+            found
+        }
+        Expr::Raise { message, .. } => match message {
+            Some(message) => expr_has_outer_ref(pager, message, scope, outer_len)?,
+            None => false,
+        },
+        Expr::Filter { function, filter } => {
+            expr_has_outer_ref(pager, function, scope, outer_len)?
+                || expr_has_outer_ref(pager, filter, scope, outer_len)?
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            let mut found = expr_has_outer_ref(pager, function, scope, outer_len)?;
+            if let Some(filter) = filter {
+                found = found || expr_has_outer_ref(pager, filter, scope, outer_len)?;
+            }
+            for expr in &window.partition_by {
+                found = found || expr_has_outer_ref(pager, expr, scope, outer_len)?;
+            }
+            for term in &window.order_by {
+                found = found || expr_has_outer_ref(pager, &term.expr, scope, outer_len)?;
+            }
+            found
+        }
+    })
+}
+
+/// Whether a column reference resolves in `scope`.
+fn column_resolves(scope: &[ScopeRelation], table: Option<&str>, name: &str) -> bool {
+    for relation in scope.iter().rev() {
+        match table {
+            Some(qualifier) => {
+                if relation.name.eq_ignore_ascii_case(qualifier) {
+                    return true;
+                }
+            }
+            None => match &relation.columns {
+                Some(columns) => {
+                    if columns
+                        .iter()
+                        .any(|column| column.eq_ignore_ascii_case(name))
+                    {
+                        return true;
+                    }
+                }
+                // Unknown columns could hide the name, so the answer would be
+                // a guess: report a possible outer reference instead.
+                None => return false,
+            },
+        }
+    }
+    table.is_none() && eval::is_rowid_name(name) && !scope.is_empty()
+}
+
+fn collect_from_relations(
+    pager: &mut Pager,
+    table: &TableRef,
+    scope: &[ScopeRelation],
+    out: &mut Vec<ScopeRelation>,
+) -> Result<()> {
+    if let TableSource::Join(tables) = &table.source {
+        for table in tables {
+            collect_from_relations(pager, table, scope, out)?;
+        }
+        return Ok(());
+    }
+    let name = table
+        .alias
+        .clone()
+        .or_else(|| table.table_name().map(str::to_owned))
+        .unwrap_or_default();
+    let columns = table_ref_columns(pager, table, scope)?;
+    out.push(ScopeRelation { name, columns });
+    Ok(())
+}
+
+fn table_ref_columns(
+    pager: &mut Pager,
+    table: &TableRef,
+    scope: &[ScopeRelation],
+) -> Result<Option<Vec<String>>> {
+    let mut columns = match &table.source {
+        TableSource::Table(name) => table_scope_columns(pager, table.schema.as_deref(), name)?,
+        TableSource::Subquery(query) => query_output_columns(pager, query)?,
+        TableSource::RecursiveCte(cte) => {
+            if cte.columns.is_empty() {
+                query_output_columns(pager, &cte.initial)?
+            } else {
+                Some(cte.columns.clone())
+            }
+        }
+        TableSource::CteRef(name) => scope
+            .iter()
+            .rev()
+            .find(|relation| relation.name.eq_ignore_ascii_case(name))
+            .and_then(|relation| relation.columns.clone()),
+        TableSource::Function { .. }
+        | TableSource::TableValuedFunction { .. }
+        | TableSource::Join(_) => None,
+    };
+    if let Some(columns) = &mut columns {
+        for (index, alias) in table.column_aliases.iter().enumerate() {
+            if index < columns.len() {
+                columns[index].clone_from(alias);
+            } else {
+                columns.push(alias.clone());
+            }
+        }
+    }
+    Ok(columns)
+}
+
+/// The column names of a named table, looked up in its database.
+fn table_scope_columns(
+    pager: &mut Pager,
+    schema: Option<&str>,
+    name: &str,
+) -> Result<Option<Vec<String>>> {
+    if name.eq_ignore_ascii_case("sqlite_schema") || name.eq_ignore_ascii_case("sqlite_master") {
+        return Ok(Some(
+            ["type", "name", "tbl_name", "rootpage", "sql"]
+                .map(str::to_owned)
+                .to_vec(),
+        ));
+    }
+    let Ok(target) = resolve_table_database(pager, schema, name) else {
+        return Ok(None);
+    };
+    with_database(pager, target, |sub| {
+        Ok(sub.table_def(name)?.map(|def| {
+            def.columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect()
+        }))
+    })
+}
+
+/// Output column names of a query, when they can be known statically.
+fn query_output_columns(pager: &mut Pager, query: &Query) -> Result<Option<Vec<String>>> {
+    match query {
+        Query::Select(select) => select_output_columns(pager, select),
+        Query::Compound(compound) => match compound.parts.first() {
+            Some(first) => select_output_columns(pager, first),
+            None => Ok(Some(Vec::new())),
+        },
+    }
+}
+
+fn select_output_columns(pager: &mut Pager, select: &Select) -> Result<Option<Vec<String>>> {
+    if let Some(rows) = &select.values {
+        let width = rows.first().map_or(0, Vec::len);
+        return Ok(Some(
+            (1..=width).map(|index| format!("column{index}")).collect(),
+        ));
+    }
+    let mut from_relations = Vec::new();
+    for table in &select.from {
+        collect_from_relations(pager, table, &[], &mut from_relations)?;
+    }
+    let mut columns = Vec::new();
+    for item in &select.items {
+        match item {
+            SelectItem::Expr { expr, alias } => {
+                columns.push(alias.clone().unwrap_or_else(|| output_name(expr)));
+            }
+            SelectItem::Wildcard(qualifier) => {
+                for relation in &from_relations {
+                    if qualifier
+                        .as_deref()
+                        .is_some_and(|qualifier| !relation.name.eq_ignore_ascii_case(qualifier))
+                    {
+                        continue;
+                    }
+                    match &relation.columns {
+                        Some(relation_columns) => columns.extend(relation_columns.iter().cloned()),
+                        None => return Ok(None),
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(columns))
 }
 
 /// Runs `ATTACH`: evaluates the file expression and opens the database.

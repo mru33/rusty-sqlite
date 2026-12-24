@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs::File,
+    io::Read,
     path::Path,
     time::{Duration, Instant},
 };
@@ -16,11 +17,30 @@ use crate::{
 };
 
 use super::{
-    Pager,
+    MAGIC, Pager,
     header::{Header, clamp_database_size, initialize_database, read_header},
     journal::{JOURNAL_SECTOR_SIZE, journal_path, recover_hot_journal},
     wal_index::prepare_wal_index,
 };
+
+/// Whether the database header on disk marks the file as WAL mode.
+///
+/// SQLite keeps the WAL flag in page 1 even when the `-wal` file is absent
+/// (for example after the last connection checkpointed and removed it), so
+/// the header is consulted as well as the log file's existence.
+fn header_is_wal(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut bytes = [0u8; 100];
+    if file.read_exact(&mut bytes).is_err() {
+        return false;
+    }
+    if &bytes[0..16] != MAGIC {
+        return false;
+    }
+    bytes[18] == 2 || bytes[19] == 2
+}
 
 impl Drop for Pager {
     fn drop(&mut self) {
@@ -52,6 +72,22 @@ impl Pager {
     /// keeps a shared database lock for its whole lifetime: that excludes a
     /// checkpoint (which needs the exclusive lock) but not a WAL writer.
     pub fn open_with_config(path: impl AsRef<Path>, config: LockConfig) -> Result<Self> {
+        if let Some(text) = path.as_ref().to_str()
+            && let Some(spec) = super::attach::parse_uri(text)?
+        {
+            return match spec.mode {
+                super::attach::UriMode::Memory => Self::open_memory(),
+                _ => Self::open_plain_with_config(Path::new(&spec.path), config),
+            };
+        }
+        Self::open_plain_with_config(path, config)
+    }
+
+    /// Opens a plain filesystem path read-only.
+    pub(super) fn open_plain_with_config(
+        path: impl AsRef<Path>,
+        config: LockConfig,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let vfs = StdVfs;
         let mut file = vfs.open(&path, OpenFlags::READ_ONLY)?;
@@ -69,21 +105,32 @@ impl Pager {
             ));
         }
 
-        let wal = Wal::read(&path, None)?;
+        let mut wal = Wal::read(&path, None)?;
+        // A header that says WAL with no frames on disk (the log is absent or
+        // empty) is still a WAL-mode database. A non-empty but unusable log
+        // keeps the historical fallback to the main database.
+        let header_wal = wal.is_none()
+            && header_is_wal(&path)
+            && std::fs::metadata(wal::wal_path(&path)).map_or(true, |metadata| metadata.len() == 0);
         let mut header = match wal.as_ref().and_then(|wal| wal.page(1)) {
             // The WAL's page 1 is authoritative: the main file may be
             // frozen at the last checkpoint.
             Some(page) => Header::parse(page)?,
             None => read_header(&mut file)?,
         };
+        if header_wal {
+            wal = Some(Wal::empty(header.page_size));
+        }
         if let Some(wal) = &wal {
             if wal.page_size() != header.page_size {
                 return Err(Error::InvalidDatabase(
                     "WAL page size does not match the database",
                 ));
             }
-            // The WAL is authoritative for the database size.
-            header.database_size_pages = wal.db_size();
+            if wal.mx_frame() > 0 {
+                // The WAL is authoritative for the database size.
+                header.database_size_pages = wal.db_size();
+            }
         }
 
         if wal.is_none() {
@@ -133,6 +180,10 @@ impl Pager {
             schema_cache: None,
             table_def_cache: HashMap::new(),
             attached: Vec::new(),
+            logical_name: "main".to_owned(),
+            accessed_in_transaction: false,
+            logical_order: Vec::new(),
+            trigger_targets: HashMap::new(),
             temp: None,
             settings: super::header::PragmaSettings::default(),
             virtual_tables: HashMap::new(),
@@ -148,6 +199,39 @@ impl Pager {
     /// Opens a database for reading and writing, creating it with the given
     /// page size and reserved space if it is missing or empty.
     pub fn open_or_create_with(
+        path: impl AsRef<Path>,
+        page_size: u32,
+        reserved_space: u8,
+    ) -> Result<Self> {
+        if let Some(text) = path.as_ref().to_str()
+            && let Some(spec) = super::attach::parse_uri(text)?
+        {
+            let path = Path::new(&spec.path);
+            if spec.mode == super::attach::UriMode::Memory {
+                return Self::open_memory_with(page_size, reserved_space);
+            }
+            if spec.immutable {
+                return Self::open_plain_with_config(path, LockConfig::default());
+            }
+            return match spec.mode {
+                super::attach::UriMode::Memory => unreachable!("handled above"),
+                super::attach::UriMode::ReadOnly => {
+                    Self::open_plain_with_config(path, LockConfig::default())
+                }
+                super::attach::UriMode::ReadWrite => {
+                    Self::open_rw_plain_with_config(path, LockConfig::default())
+                }
+                super::attach::UriMode::ReadWriteCreate => {
+                    Self::open_or_create_plain_with(path, page_size, reserved_space)
+                }
+            };
+        }
+        Self::open_or_create_plain_with(path, page_size, reserved_space)
+    }
+
+    /// Opens a plain filesystem path for reading and writing, creating it with
+    /// the given page size and reserved space if it is missing or empty.
+    fn open_or_create_plain_with(
         path: impl AsRef<Path>,
         page_size: u32,
         reserved_space: u8,
@@ -168,7 +252,7 @@ impl Pager {
                 }
                 vfs.unlock(&file)?;
                 drop(file);
-                Self::open_rw(path)
+                Self::open_rw_plain_with_config(path, LockConfig::default())
             }
             Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 // An existing empty file (created by another tool) is
@@ -181,7 +265,7 @@ impl Pager {
                     }
                     vfs.unlock(&file)?;
                 }
-                Self::open_rw(path)
+                Self::open_rw_plain_with_config(path, LockConfig::default())
             }
             Err(err) => Err(err),
         }
@@ -209,14 +293,41 @@ impl Pager {
     ///
     /// The busy timeout applies while each lock is acquired.
     pub fn open_rw_with_config(path: impl AsRef<Path>, config: LockConfig) -> Result<Self> {
+        if let Some(text) = path.as_ref().to_str()
+            && let Some(spec) = super::attach::parse_uri(text)?
+        {
+            let path = Path::new(&spec.path);
+            if spec.mode == super::attach::UriMode::Memory {
+                return Self::open_memory();
+            }
+            if spec.immutable {
+                return Self::open_plain_with_config(path, config);
+            }
+            return match spec.mode {
+                super::attach::UriMode::Memory => unreachable!("handled above"),
+                super::attach::UriMode::ReadOnly => Self::open_plain_with_config(path, config),
+                super::attach::UriMode::ReadWrite => Self::open_rw_plain_with_config(path, config),
+                super::attach::UriMode::ReadWriteCreate => {
+                    Self::open_or_create_plain_with(path, 4096, 0)
+                }
+            };
+        }
+        Self::open_rw_plain_with_config(path, config)
+    }
+
+    /// Opens a plain filesystem path for reading and writing.
+    pub(super) fn open_rw_plain_with_config(
+        path: impl AsRef<Path>,
+        config: LockConfig,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let has_wal = std::fs::metadata(wal::wal_path(&path)).is_ok();
+        let has_wal = std::fs::metadata(wal::wal_path(&path)).is_ok() || header_is_wal(&path);
 
         let vfs = StdVfs;
         // WAL first: only one writer may hold it, and a waiting writer must
         // not hold the database lock a checkpoint needs to upgrade.
         let wal_lock = if has_wal {
-            let lock = vfs.open(&wal::wal_path(&path), OpenFlags::READ_WRITE)?;
+            let lock = vfs.open(&wal::wal_path(&path), OpenFlags::CREATE)?;
             acquire_file_lock(vfs, &lock, FileLock::Exclusive, config)?;
             Some(lock)
         } else {
@@ -314,6 +425,10 @@ impl Pager {
             schema_cache: None,
             table_def_cache: HashMap::new(),
             attached: Vec::new(),
+            logical_name: "main".to_owned(),
+            accessed_in_transaction: false,
+            logical_order: Vec::new(),
+            trigger_targets: HashMap::new(),
             temp: None,
             settings: super::header::PragmaSettings::default(),
             virtual_tables: HashMap::new(),

@@ -92,12 +92,12 @@ pub(in crate::exec) fn execute_create_trigger(
     finish(pager)
 }
 
-/// Creates a TEMP trigger on a table that lives in main.
+/// Creates a TEMP trigger on a table or view in any database.
 ///
 /// The target is resolved against the whole connection, but the trigger row
-/// is written into the TEMP schema. Routing the statement to the temp pager
-/// would hide main's tables, so it is handled here.
-pub(in crate::exec) fn execute_create_temp_trigger_on_main(
+/// is written into the TEMP schema. Routing the statement to the target pager
+/// would hide the TEMP schema, so it is handled here.
+pub(in crate::exec) fn execute_create_temp_trigger(
     pager: &mut Pager,
     create: &CreateTrigger,
 ) -> Result<()> {
@@ -121,11 +121,29 @@ pub(in crate::exec) fn execute_create_temp_trigger_on_main(
             create.name
         )));
     }
-    let entries = schema::load(pager)?;
-    let Some(target) = entries.iter().find(|entry| {
-        matches!(entry.kind.as_str(), "table" | "view")
-            && entry.name.eq_ignore_ascii_case(&create.table)
-    }) else {
+    let target_database = match create.table_schema.as_deref() {
+        Some(schema) if schema.eq_ignore_ascii_case("main") => DatabaseTarget::Main,
+        Some(schema) if schema.eq_ignore_ascii_case("temp") => {
+            pager.ensure_temp()?;
+            DatabaseTarget::Temp
+        }
+        Some(schema) => match pager.attached_index(schema) {
+            Some(index) => DatabaseTarget::Attached(index),
+            None => return Err(Error::Message(format!("unknown database {schema}"))),
+        },
+        None => resolve_table_database(pager, None, &create.table)?,
+    };
+    let target = with_database(pager, target_database, |sub| {
+        let entries = schema::load(sub)?;
+        Ok(entries
+            .iter()
+            .find(|entry| {
+                matches!(entry.kind.as_str(), "table" | "view")
+                    && entry.name.eq_ignore_ascii_case(&create.table)
+            })
+            .cloned())
+    })?;
+    let Some(target) = target else {
         return Err(Error::TableNotFound(create.table.clone()));
     };
     if target.name.to_ascii_lowercase().starts_with("sqlite_") {
@@ -149,7 +167,16 @@ pub(in crate::exec) fn execute_create_temp_trigger_on_main(
         }
         _ => {}
     }
+    if create.body.is_empty() {
+        return Err(Error::Syntax {
+            message: "near \"END\": syntax error".to_owned(),
+            offset: 0,
+        });
+    }
 
+    let target_logical = with_database(pager, target_database, |sub| {
+        Ok(sub.logical_name().to_owned())
+    })?;
     let temp = pager.ensure_temp()?;
     let schema_rowid = max_rowid(temp, 1)?
         .checked_add(1)
@@ -160,12 +187,13 @@ pub(in crate::exec) fn execute_create_temp_trigger_on_main(
             Value::Text(create.name.clone()),
             Value::Text(create.table.clone()),
             Value::Integer(0),
-            Value::Text(create.sql.clone()),
+            Value::Text(crate::exec::alter::strip_if_not_exists(&create.sql)),
         ],
         temp.header().text_encoding,
     );
     BtreeWriter::table(temp, 1).insert_row(schema_rowid, &payload)?;
     temp.bump_schema_cookie();
+    temp.set_trigger_target(&create.name, &target_logical);
     finish(temp)
 }
 
@@ -199,6 +227,7 @@ pub(in crate::exec) fn execute_drop_trigger(
         }
         kept.push((rowid, values));
     }
+    pager.remove_trigger_target(&drop_trigger.name);
 
     free::free_children(pager, 1)?;
     let encoding = pager.header().text_encoding;

@@ -70,9 +70,12 @@ impl Pager {
     /// The attached database at `index`.
     #[must_use]
     pub fn attached_mut(&mut self, index: usize) -> Option<&mut Pager> {
-        self.attached
-            .get_mut(index)
-            .map(AttachedDatabase::pager_mut)
+        let in_transaction = self.in_transaction;
+        let database = self.attached.get_mut(index)?;
+        if in_transaction {
+            database.pager.accessed_in_transaction = true;
+        }
+        Some(database.pager_mut())
     }
 
     /// The attached database at `index`.
@@ -86,6 +89,84 @@ impl Pager {
     pub fn attached_named_mut(&mut self, name: &str) -> Option<&mut Pager> {
         let index = self.attached_index(name)?;
         self.attached_mut(index)
+    }
+
+    /// Marks this database as read or written during the current
+    /// transaction, so DETACH refuses while the transaction is active.
+    pub(crate) fn mark_accessed(&mut self) {
+        self.accessed_in_transaction = true;
+    }
+
+    /// The database name this pager had in the user's connection.
+    #[must_use]
+    pub(crate) fn logical_name(&self) -> &str {
+        &self.logical_name
+    }
+
+    /// The connection's logical database search order: TEMP first, then MAIN,
+    /// then attached databases in attach order.
+    #[must_use]
+    pub(crate) fn connection_logical_order(&self) -> Vec<String> {
+        if !self.logical_order.is_empty() {
+            return self.logical_order.clone();
+        }
+        let mut order = vec!["temp".to_owned(), self.logical_name.clone()];
+        for database in &self.attached {
+            order.push(database.pager.logical_name.clone());
+        }
+        order
+    }
+
+    /// Records the connection's logical database search order while this
+    /// pager is used as the active routed database.
+    pub(crate) fn set_connection_logical_order(&mut self, order: Vec<String>) {
+        self.logical_order = order;
+    }
+
+    /// The name this database has in the current pager's schema namespace,
+    /// given the logical name used in SQL.
+    #[must_use]
+    pub(crate) fn schema_for_logical_name(&self, logical: &str) -> Option<String> {
+        if logical.eq_ignore_ascii_case(&self.logical_name) {
+            return Some("main".to_owned());
+        }
+        if logical.eq_ignore_ascii_case("temp") && self.temp.is_some() {
+            return Some("temp".to_owned());
+        }
+        for database in &self.attached {
+            if logical.eq_ignore_ascii_case(&database.pager.logical_name)
+                || logical.eq_ignore_ascii_case(&database.name)
+            {
+                return Some(database.name.clone());
+            }
+        }
+        None
+    }
+
+    /// Records the target database of a TEMP trigger stored in this pager.
+    pub(crate) fn set_trigger_target(&mut self, trigger: &str, target: &str) {
+        self.trigger_targets
+            .insert(trigger.to_owned(), target.to_owned());
+    }
+
+    /// Forgets the target database of a dropped TEMP trigger.
+    pub(crate) fn remove_trigger_target(&mut self, trigger: &str) {
+        self.trigger_targets.remove(trigger);
+    }
+
+    /// The target database of a trigger stored in this pager's schema, when
+    /// it is a TEMP trigger that was moved here from the connection's TEMP
+    /// database.
+    #[must_use]
+    pub(crate) fn trigger_target(&self, trigger: &str) -> Option<String> {
+        self.trigger_targets.get(trigger).cloned()
+    }
+
+    /// The target database of a TEMP trigger in this pager's TEMP schema.
+    #[must_use]
+    pub(crate) fn temp_trigger_target(&self, trigger: &str) -> Option<String> {
+        let temp = self.temp.as_ref()?;
+        temp.pager().trigger_targets.get(trigger).cloned()
     }
 
     /// Checks that `name` may be used for a new attached database.
@@ -107,12 +188,31 @@ impl Pager {
     /// Attaches the database file at `path`, opening it for reading and
     /// writing (creating it when it does not exist yet).
     ///
+    /// A `file:` URI is understood: `mode=ro|rw|rwc|memory` picks the access
+    /// mode and other query parameters are accepted (the ones this engine
+    /// cannot honour, like `cache` and `immutable`, only affect sharing and
+    /// locking, which the whole-file VFS already narrows).
+    ///
     /// The name is checked the way SQLite checks it: `main` and `temp` are
     /// reserved, names are case-insensitive, and at most [`MAX_ATTACHED`]
     /// databases may be attached.
     pub fn attach(&mut self, name: &str, path: impl AsRef<Path>) -> Result<()> {
         self.check_attach_name(name)?;
-        let path = path.as_ref();
+        let original = path.as_ref().to_string_lossy().into_owned();
+        let uri = parse_uri(&original)?;
+        let is_uri = uri.is_some();
+        let spec = match uri {
+            Some(spec) => spec,
+            None => UriSpec {
+                path: original.clone(),
+                mode: UriMode::ReadWriteCreate,
+                immutable: false,
+            },
+        };
+        if spec.mode == UriMode::Memory {
+            return self.attach_memory(name);
+        }
+        let path = Path::new(&spec.path);
         // This pager locks its files for its whole lifetime with whole-file
         // advisory locks, which conflict even within one process. Attaching
         // the same file twice would deadlock, so refuse it instead.
@@ -124,12 +224,33 @@ impl Pager {
         }
         // SQLite's default busy timeout is zero: a locked attached database
         // fails immediately instead of hanging the connection.
-        let pager = if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0) {
-            let mut config = LockConfig::default();
-            config.set_busy_timeout(Some(Duration::ZERO));
-            Pager::open_rw_with_config(path, config)?
+        let mut config = LockConfig::default();
+        config.set_busy_timeout(Some(Duration::ZERO));
+        let opened = if spec.immutable {
+            Pager::open_plain_with_config(path, config)
         } else {
-            Pager::open_or_create(path)?
+            match spec.mode {
+                UriMode::ReadOnly => Pager::open_plain_with_config(path, config),
+                UriMode::ReadWrite => Pager::open_rw_plain_with_config(path, config),
+                UriMode::ReadWriteCreate => {
+                    if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0) {
+                        Pager::open_rw_plain_with_config(path, config)
+                    } else {
+                        Pager::open_or_create(path)
+                    }
+                }
+                UriMode::Memory => unreachable!("handled above"),
+            }
+        };
+        let pager = match opened {
+            Ok(pager) => pager,
+            // SQLite names the URI it could not open.
+            Err(_) if is_uri => {
+                return Err(Error::Message(format!(
+                    "unable to open database: {original}"
+                )));
+            }
+            Err(err) => return Err(err),
         };
         self.attach_pager(name, pager)
     }
@@ -152,9 +273,54 @@ impl Pager {
                 .any(|database| same(database.pager.path.as_deref()))
     }
 
+    /// Removes the attached database at `index`, returning its name and pager.
+    ///
+    /// Used when a statement routed to an attached database needs to lend the
+    /// rest of the connection to that database for the duration of the
+    /// statement.
+    pub(crate) fn take_attached_database(&mut self, index: usize) -> Option<(String, Pager)> {
+        if index >= self.attached.len() {
+            return None;
+        }
+        let database = self.attached.remove(index);
+        Some((database.name, database.pager))
+    }
+
+    /// Removes and returns every attached database, in attach order.
+    pub(crate) fn take_all_attached_databases(&mut self) -> Vec<(String, Pager)> {
+        std::mem::take(&mut self.attached)
+            .into_iter()
+            .map(|database| (database.name, database.pager))
+            .collect()
+    }
+
+    /// Adds an already open pager to the attached list without name checks.
+    pub(crate) fn push_attached_database(&mut self, name: String, pager: Pager) {
+        self.attached.push(AttachedDatabase { name, pager });
+    }
+
+    /// Inserts an already open pager into the attached list at `index`.
+    pub(crate) fn insert_attached_database(&mut self, index: usize, name: String, pager: Pager) {
+        let index = index.min(self.attached.len());
+        self.attached
+            .insert(index, AttachedDatabase { name, pager });
+    }
+
+    /// Moves this pager's TEMP database to `target`.
+    pub(crate) fn transfer_temp_to(&mut self, target: &mut Pager) {
+        target.temp = self.temp.take();
+        if let Some(temp) = &mut target.temp {
+            "temp".clone_into(&mut temp.pager_mut().logical_name);
+        }
+    }
+
     /// Attaches an already opened pager under `name`.
     pub fn attach_pager(&mut self, name: &str, mut pager: Pager) -> Result<()> {
         self.check_attach_name(name)?;
+        name.clone_into(&mut pager.logical_name);
+        if !self.logical_order.is_empty() {
+            self.logical_order.push(name.to_owned());
+        }
         // A database attached inside a transaction joins it, and mirrors the
         // open savepoints so ROLLBACK TO can still reach it.
         if self.in_transaction {
@@ -184,7 +350,7 @@ impl Pager {
             return Err(Error::Message(format!("no such database: {name}")));
         };
         let database = &mut self.attached[index];
-        if database.pager.has_uncommitted_changes() {
+        if database.pager.has_uncommitted_changes() || database.pager.accessed_in_transaction {
             return Err(Error::Message(format!("database {name} is locked")));
         }
         // Closing a WAL database checkpoints it, like SQLite's close does.
@@ -192,6 +358,10 @@ impl Pager {
             let _ = database.pager.checkpoint();
         }
         self.attached.remove(index);
+        if !self.logical_order.is_empty() {
+            self.logical_order
+                .retain(|database| !database.eq_ignore_ascii_case(name));
+        }
         Ok(())
     }
 
@@ -224,6 +394,128 @@ impl Pager {
         }
         rows
     }
+}
+
+/// How a URI filename asks the database to be opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UriMode {
+    ReadOnly,
+    ReadWrite,
+    ReadWriteCreate,
+    Memory,
+}
+
+/// A decoded `file:` URI filename.
+pub(crate) struct UriSpec {
+    pub(crate) path: String,
+    pub(crate) mode: UriMode,
+    pub(crate) immutable: bool,
+}
+
+/// Parses a `file:` URI, or returns `None` for an ordinary filename.
+///
+/// SQLite ignores query parameters it does not know; `mode`, `cache` and
+/// `vfs` are validated.
+pub(crate) fn parse_uri(input: &str) -> Result<Option<UriSpec>> {
+    let Some(rest) = input.strip_prefix("file:") else {
+        return Ok(None);
+    };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (before_query, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (rest, ""),
+    };
+    // `file://host/path`: only an empty authority or `localhost` is allowed,
+    // matching SQLite's Unix VFS.
+    let raw_path = match before_query.strip_prefix("//") {
+        Some(after) => {
+            let (authority, path) = match after.find('/') {
+                Some(slash) => (&after[..slash], &after[slash..]),
+                None => (after, ""),
+            };
+            if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+                return Err(Error::Message(format!(
+                    "invalid uri authority: {authority}"
+                )));
+            }
+            path
+        }
+        None => before_query,
+    };
+    let mut path = percent_decode(raw_path);
+    // SQLite paths are C strings: an encoded NUL ends the path.
+    if let Some(nul) = path.find('\0') {
+        path.truncate(nul);
+    }
+    let mut mode = UriMode::ReadWriteCreate;
+    let mut immutable = false;
+    for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
+        let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        match key {
+            "mode" => {
+                mode = match value {
+                    "ro" => UriMode::ReadOnly,
+                    "rw" => UriMode::ReadWrite,
+                    "rwc" => UriMode::ReadWriteCreate,
+                    "memory" => UriMode::Memory,
+                    other => {
+                        return Err(Error::Message(format!("no such access mode: {other}")));
+                    }
+                };
+            }
+            "cache" => {
+                if !matches!(value, "shared" | "private") {
+                    return Err(Error::Message(format!("no such cache mode: {value}")));
+                }
+            }
+            "immutable" => {
+                immutable = if value.starts_with(|c: char| c.is_ascii_digit()) {
+                    value.parse::<i64>().unwrap_or(0) != 0
+                } else {
+                    matches!(value.to_ascii_lowercase().as_str(), "on" | "yes" | "true")
+                };
+            }
+            "vfs" if !matches!(value, "unix" | "unix-none" | "unix-dotfile" | "unix-excl") => {
+                return Err(Error::Message(format!("no such vfs: {value}")));
+            }
+            _ => {}
+        }
+    }
+    // An empty path is SQLite's temporary in-memory database, whatever mode
+    // was requested.
+    if path.is_empty() {
+        mode = UriMode::Memory;
+    }
+    Ok(Some(UriSpec {
+        path,
+        mode,
+        immutable,
+    }))
+}
+
+/// Decodes `%XX` escapes in a URI path.
+///
+/// Malformed escapes are kept literally, like SQLite's URI decoder.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes
+                .get(index + 1..index + 3)
+                .and_then(|pair| std::str::from_utf8(pair).ok())
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+            if let Some(value) = hex {
+                decoded.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// Whether two paths name the same file, resolving symlinks when they exist.
@@ -317,6 +609,7 @@ impl Pager {
             } else if database.pager.has_pending_write() {
                 database.pager.discard();
             }
+            database.pager.accessed_in_transaction = false;
         }
         Ok(())
     }
@@ -419,6 +712,9 @@ impl Pager {
         if !main_participates && !main_simple {
             self.savepoints.clear();
         }
+        for database in &mut self.attached {
+            database.pager.accessed_in_transaction = false;
+        }
         Ok(())
     }
 
@@ -481,7 +777,9 @@ fn prepare_journal_commit(pager: &mut Pager) -> Result<()> {
         ));
     }
     if !pager.writable {
-        return Err(Error::Unsupported("committing a read-only database"));
+        return Err(Error::Message(
+            "attempt to write a readonly database".to_owned(),
+        ));
     }
     if !pager.dirty.is_empty() && pager.is_auto_vacuum() {
         pager.auto_vacuum_commit()?;

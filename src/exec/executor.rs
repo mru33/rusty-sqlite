@@ -165,6 +165,8 @@ pub(in crate::exec) struct SourceTable {
     columns: Vec<String>,
     collations: Vec<Collation>,
     affinities: Vec<Affinity>,
+    /// Declared column types, `None` when the source did not declare one.
+    types: Vec<Option<String>>,
     /// Columns hidden from `*` and unqualified lookup by `USING`/`NATURAL`.
     hidden: Vec<bool>,
     /// Columns hidden from `*` only (virtual-table hidden columns).
@@ -193,6 +195,7 @@ impl SourceTable {
             columns,
             collations,
             affinities,
+            types: vec![None; width],
             hidden: vec![false; width],
             wildcard_hidden: vec![false; width],
             merged: vec![None; width],
@@ -204,6 +207,15 @@ impl SourceTable {
     /// Attaches the auxiliary-function context of a scanned cursor.
     fn with_aux(mut self, aux: Option<Rc<dyn crate::ext::Auxiliary>>) -> Self {
         self.aux = aux;
+        self
+    }
+
+    /// Sets the declared type of each column.
+    fn with_types(mut self, types: Vec<Option<String>>) -> Self {
+        let width = self.columns.len();
+        let mut types = types;
+        types.resize(width, None);
+        self.types = types;
         self
     }
 
@@ -390,10 +402,12 @@ impl SubqueryHooks for ExecutorHooks<'_> {
 }
 
 /// One output column's metadata, used when a subquery result is compared.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(in crate::exec) struct ColumnMeta {
     affinity: Option<Affinity>,
     collation: Option<Collation>,
+    /// Declared type name for `PRAGMA table_info` on a view.
+    type_name: String,
 }
 
 /// A select's rows plus the metadata of each output column.
@@ -925,6 +939,8 @@ pub(in crate::exec) struct TableInfo {
     columns: Vec<String>,
     collations: Vec<Collation>,
     affinities: Vec<Affinity>,
+    /// Declared column types, `None` when the table did not declare one.
+    types: Vec<Option<String>>,
     alias_indices: Vec<usize>,
     indexes: Vec<IndexInfo>,
     /// Index name per index root page, for `sqlite_stat1` lookups.
@@ -1769,6 +1785,11 @@ pub(in crate::exec) fn resolve_update_ctes(update: &mut Update) -> Result<()> {
 /// Resolves the CTEs of a `DELETE` (from a leading `WITH`) in its parts.
 pub(in crate::exec) fn resolve_delete_ctes(delete: &mut Delete) -> Result<()> {
     CteResolver::default().resolve_delete(delete)
+}
+
+/// Resolves the CTEs of a query (from a leading `WITH`).
+pub(in crate::exec) fn resolve_query_ctes(query: &mut Query) -> Result<()> {
+    CteResolver::default().resolve_query(query)
 }
 
 #[cfg(test)]

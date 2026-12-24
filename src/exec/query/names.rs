@@ -1064,16 +1064,78 @@ pub(in crate::exec) fn output_column_metas(
                     metas.push(ColumnMeta {
                         affinity: table.affinities.get(index).copied(),
                         collation: table.collations.get(index).copied(),
+                        type_name: table
+                            .types
+                            .get(index)
+                            .cloned()
+                            .flatten()
+                            .unwrap_or_else(|| "BLOB".to_owned()),
                     });
                 }
             }
-            SelectItem::Expr { expr, .. } => metas.push(ColumnMeta {
-                affinity: eval::expression_affinity(expr, &context),
-                collation: Some(eval::sort_collation(expr, &context)),
-            }),
+            SelectItem::Expr { expr, .. } => {
+                let affinity = eval::expression_affinity(expr, &context).or_else(|| match expr {
+                    Expr::Cast { type_name, .. } => Some(Affinity::of_type(Some(type_name))),
+                    _ => None,
+                });
+                metas.push(ColumnMeta {
+                    affinity,
+                    collation: Some(eval::sort_collation(expr, &context)),
+                    type_name: expression_type_name(expr, &source.tables),
+                });
+            }
         }
     }
     metas
+}
+
+/// The declared type name SQLite reports for an expression in a view.
+///
+/// A bare column carries its source column's declared type, defaulting to
+/// `BLOB` when the column was not typed; a CAST reports its target affinity's
+/// canonical name; every other expression has no declared type.
+fn expression_type_name(expr: &Expr, tables: &[SourceTable]) -> String {
+    match expr {
+        Expr::Column { table, name } => {
+            for source in tables {
+                if table
+                    .as_deref()
+                    .is_some_and(|qualifier| !source.name.eq_ignore_ascii_case(qualifier))
+                {
+                    continue;
+                }
+                let Some(index) = source
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .position(|(index, column)| {
+                        !source.hidden.get(index).copied().unwrap_or(false)
+                            && column.eq_ignore_ascii_case(name)
+                    })
+                else {
+                    continue;
+                };
+                return source
+                    .types
+                    .get(index)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| "BLOB".to_owned());
+            }
+            "BLOB".to_owned()
+        }
+        Expr::Cast { type_name, .. } => match Affinity::of_type(Some(type_name)) {
+            Affinity::Text => "TEXT".to_owned(),
+            Affinity::Numeric => "NUM".to_owned(),
+            Affinity::Integer => "INT".to_owned(),
+            Affinity::Real => "REAL".to_owned(),
+            Affinity::Blob => "BLOB".to_owned(),
+        },
+        Expr::Parenthesized(inner) | Expr::Collate { expr: inner, .. } => {
+            expression_type_name(inner, tables)
+        }
+        _ => String::new(),
+    }
 }
 
 /// The name SQLite gives an output column.

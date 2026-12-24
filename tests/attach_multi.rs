@@ -302,6 +302,31 @@ fn detach_rules() {
 }
 
 #[test]
+fn detach_after_reading_in_a_transaction_is_locked() {
+    assert_error_matches_oracle("detach-read-locked", |fixtures| {
+        let aux = fixtures.aux.display();
+        format!(
+            "ATTACH '{aux}' AS aux; \
+             BEGIN; \
+             SELECT * FROM aux.t; \
+             DETACH aux; \
+             COMMIT;"
+        )
+    });
+    assert_write_matches_oracle("detach-read-release", |fixtures| {
+        let aux = fixtures.aux.display();
+        format!(
+            "ATTACH '{aux}' AS aux; \
+             BEGIN; \
+             SELECT * FROM aux.t; \
+             ROLLBACK; \
+             DETACH aux; \
+             PRAGMA database_list;"
+        )
+    });
+}
+
+#[test]
 fn memory_and_empty_attach() {
     assert_write_matches_oracle("memory", |_fixtures| {
         "ATTACH ':memory:' AS mem; \

@@ -32,6 +32,34 @@ pub(in crate::exec) fn execute_select_with_outer(
     result
 }
 
+/// Runs a SELECT, keeping each output column's collation and affinity.
+///
+/// The vectorized path only reports rows, so this always uses the scalar path
+/// when the metadata matters (derived tables and views).
+pub(in crate::exec) fn execute_select_output(
+    pager: &mut Pager,
+    select: &Select,
+    outer: Option<&RowContext<'_>>,
+) -> Result<SelectOutput> {
+    if outer.is_some() {
+        return execute_select_scalar(pager, select, outer);
+    }
+    let owns_cache = SUBQUERY_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_none() {
+            *cache = Some(HashMap::new());
+            true
+        } else {
+            false
+        }
+    });
+    let result = execute_select_scalar(pager, select, outer);
+    if owns_cache {
+        SUBQUERY_CACHE.with(|cache| *cache.borrow_mut() = None);
+    }
+    result
+}
+
 pub(in crate::exec) fn execute_select_inner(
     pager: &mut Pager,
     select: &Select,

@@ -179,7 +179,23 @@ pub(in crate::exec) fn execute_create_table_as(
             create.name
         )));
     }
-    let result = execute_query(pager, &create.select)?;
+    let (result, metas) = match &*create.select {
+        Query::Select(select) => {
+            let output = execute_select_output(pager, select, None)?;
+            (output.result, output.columns)
+        }
+        Query::Compound(compound) => execute_compound_output(pager, compound, None)?,
+    };
+    let ctas_type = |meta: &ColumnMeta| -> Option<String> {
+        match meta.affinity {
+            Some(Affinity::Text) => Some("TEXT".to_owned()),
+            Some(Affinity::Numeric) => Some("NUM".to_owned()),
+            Some(Affinity::Integer) => Some("INT".to_owned()),
+            Some(Affinity::Real) => Some("REAL".to_owned()),
+            Some(Affinity::Blob) | None => None,
+        }
+    };
+    let column_types: Vec<Option<String>> = metas.iter().map(ctas_type).collect();
 
     let mut names: Vec<String> = Vec::new();
     for (index, column) in result.columns.iter().enumerate() {
@@ -202,11 +218,12 @@ pub(in crate::exec) fn execute_create_table_as(
     let def = TableDef {
         columns: names
             .iter()
-            .map(|name| ColumnDef {
+            .enumerate()
+            .map(|(index, name)| ColumnDef {
                 name: name.clone(),
                 rowid_alias: false,
                 collation: None,
-                type_name: None,
+                type_name: column_types.get(index).cloned().flatten(),
                 generated: None,
             })
             .collect(),
@@ -225,7 +242,13 @@ pub(in crate::exec) fn execute_create_table_as(
         create.name,
         names
             .iter()
-            .map(|name| ctas_name(name))
+            .enumerate()
+            .map(
+                |(index, name)| match column_types.get(index).cloned().flatten() {
+                    Some(type_name) => format!("{} {type_name}", ctas_name(name)),
+                    None => ctas_name(name),
+                }
+            )
             .collect::<Vec<_>>()
             .join(",")
     );

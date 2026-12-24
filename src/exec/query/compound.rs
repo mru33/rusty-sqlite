@@ -2,6 +2,43 @@
 use super::*;
 use crate::sql::ast::NullsOrder;
 
+/// Combines the declared type of a compound result column across two SELECTs.
+///
+/// SQLite keeps the leftmost type when every branch has the same affinity
+/// family (all TEXT or all numeric); a mix, or a branch without a type beside
+/// a typed one, yields BLOB; all untyped branches stay empty.
+fn combine_compound_type(left: &ColumnMeta, right: &ColumnMeta) -> String {
+    if left.type_name.is_empty() && right.type_name.is_empty() {
+        return String::new();
+    }
+    let left_affinity = left.affinity.unwrap_or_default();
+    let right_affinity = right.affinity.unwrap_or_default();
+    if left.type_name.is_empty() {
+        return match right_affinity {
+            Affinity::Integer => "INT".to_owned(),
+            Affinity::Real => "REAL".to_owned(),
+            Affinity::Numeric => "NUM".to_owned(),
+            Affinity::Text | Affinity::Blob => "BLOB".to_owned(),
+        };
+    }
+    if right.type_name.is_empty() {
+        return if left_affinity == Affinity::Text {
+            "BLOB".to_owned()
+        } else {
+            left.type_name.clone()
+        };
+    }
+    if left_affinity == Affinity::Blob || right_affinity == Affinity::Blob {
+        return "BLOB".to_owned();
+    }
+    let left_text = left_affinity == Affinity::Text;
+    let right_text = right_affinity == Affinity::Text;
+    if left_text != right_text {
+        return "BLOB".to_owned();
+    }
+    left.type_name.clone()
+}
+
 pub(in crate::exec) fn execute_compound(
     pager: &mut Pager,
     compound: &Compound,
@@ -31,14 +68,22 @@ pub(in crate::exec) fn execute_compound_output(
 
     let first = execute_select_scalar(pager, &compound.parts[0], outer)?;
     let mut result = first.result;
-    let column_metas = first.columns;
-    let collations: Vec<Collation> = column_metas
-        .iter()
-        .map(|meta| meta.collation.unwrap_or_default())
-        .collect();
-    let encoding = pager.header().text_encoding;
+    let mut column_metas = first.columns;
+    let mut encoding = pager.header().text_encoding;
     for (op, part) in compound.ops.iter().zip(&compound.parts[1..]) {
-        let next = execute_select_scalar(pager, part, outer)?.result;
+        let next_output = execute_select_scalar(pager, part, outer)?;
+        for (meta, other) in column_metas.iter_mut().zip(&next_output.columns) {
+            meta.type_name = combine_compound_type(meta, other);
+            if meta.collation.is_none() {
+                meta.collation = other.collation;
+            }
+        }
+        encoding = pager.header().text_encoding;
+        let next = next_output.result;
+        let collations: Vec<Collation> = column_metas
+            .iter()
+            .map(|meta| meta.collation.unwrap_or_default())
+            .collect();
         if next.columns.len() != result.columns.len() {
             return Err(Error::Constraint(format!(
                 "SELECTs to the left and right of {} do not have the same number of result columns",
@@ -81,6 +126,10 @@ pub(in crate::exec) fn execute_compound_output(
         };
     }
 
+    let collations: Vec<Collation> = column_metas
+        .iter()
+        .map(|meta| meta.collation.unwrap_or_default())
+        .collect();
     if !compound.order_by.is_empty() {
         let mut terms = Vec::with_capacity(compound.order_by.len());
         for term in &compound.order_by {

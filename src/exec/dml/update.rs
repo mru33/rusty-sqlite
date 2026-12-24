@@ -728,7 +728,7 @@ pub(in crate::exec) fn execute_update_view(
     if !trigger::has(pager, &update.table, TriggerTiming::InsteadOf, &event)? {
         return Err(cannot_modify_view(&update.table));
     }
-    let (columns, collations, affinities) = view_column_meta(pager, &update.table)?;
+    let (columns, collations, affinities, _types) = view_column_meta(pager, &update.table)?;
     for column in update
         .assignments
         .iter()

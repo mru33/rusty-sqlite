@@ -38,16 +38,17 @@ pub(in crate::exec) fn column_affinities(def: &TableDef) -> Vec<Affinity> {
         .collect()
 }
 
-/// A view's column names with the collation and affinity of each output
-/// expression, as OLD/NEW images and `RETURNING` need them.
+/// A view's column names, collations, affinities and declared types.
+pub(in crate::exec) type ViewColumnMeta = (Vec<String>, Vec<Collation>, Vec<Affinity>, Vec<String>);
+
+/// A view's column names with the collation, affinity and declared type of
+/// each output expression, as OLD/NEW images, `RETURNING` and
+/// `PRAGMA table_info` need them.
 ///
 /// The view's own query is run (with no rows) rather than `SELECT * FROM
 /// view`: a derived table currently reports every column as BINARY, which
 /// would lose the collations the trigger images must carry.
-pub(in crate::exec) fn view_column_meta(
-    pager: &mut Pager,
-    view: &str,
-) -> Result<(Vec<String>, Vec<Collation>, Vec<Affinity>)> {
+pub(in crate::exec) fn view_column_meta(pager: &mut Pager, view: &str) -> Result<ViewColumnMeta> {
     let entries = schema::load(pager)?;
     let entry = entries
         .iter()
@@ -58,16 +59,18 @@ pub(in crate::exec) fn view_column_meta(
         .as_deref()
         .ok_or(Error::InvalidDatabase("view without SQL"))?;
     let definition = parser::parse_view_def(sql)?;
-    let mut select = match *definition.select {
-        Query::Select(select) => select,
-        Query::Compound(compound) => compound
-            .parts
-            .first()
-            .cloned()
-            .ok_or(Error::InvalidDatabase("empty compound view query"))?,
+    let output = match *definition.select {
+        Query::Select(mut select) => {
+            select.limit = Some(Expr::Literal(Literal::Integer(0)));
+            execute_select_scalar(pager, &select, None)?
+        }
+        Query::Compound(mut compound) => {
+            compound.limit = Some(Expr::Literal(Literal::Integer(0)));
+            compound.offset = None;
+            let (result, columns) = execute_compound_output(pager, &compound, None)?;
+            SelectOutput { result, columns }
+        }
     };
-    select.limit = Some(Expr::Literal(Literal::Integer(0)));
-    let output = execute_select_scalar(pager, &select, None)?;
     let mut columns = output.result.columns.clone();
     if !definition.columns.is_empty() {
         columns.clone_from(&definition.columns);
@@ -83,6 +86,28 @@ pub(in crate::exec) fn view_column_meta(
             .columns
             .iter()
             .map(|meta| meta.affinity.unwrap_or_default())
+            .collect(),
+        output
+            .columns
+            .iter()
+            .map(|meta| meta.type_name.clone())
+            .collect(),
+    ))
+}
+
+/// A view's output column names and declared types, as `PRAGMA table_info`
+/// reports them.
+pub(in crate::exec) fn view_column_details(
+    pager: &mut Pager,
+    view: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let output = execute_select_output(pager, &view_select(view, None, true), None)?;
+    Ok((
+        output.result.columns,
+        output
+            .columns
+            .into_iter()
+            .map(|meta| meta.type_name)
             .collect(),
     ))
 }

@@ -239,7 +239,7 @@ pub(in crate::exec) fn execute_delete_view(
     if !trigger::has(pager, &delete.table, TriggerTiming::InsteadOf, &event)? {
         return Err(cannot_modify_view(&delete.table));
     }
-    let (columns, collations, affinities) = view_column_meta(pager, &delete.table)?;
+    let (columns, collations, affinities, _types) = view_column_meta(pager, &delete.table)?;
     let rows = execute_select(
         pager,
         &view_select(&delete.table, delete.filter.as_ref(), false),

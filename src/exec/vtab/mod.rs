@@ -5,7 +5,6 @@ mod dbstat;
 mod fts;
 mod fts5;
 mod json;
-mod pragma;
 mod rtree;
 mod series;
 mod tables;
@@ -14,7 +13,6 @@ pub(in crate::exec) use fts5::{
     auxiliary as fts5_auxiliary, clear_state as fts5_clear_state,
     match_active_row as fts5_match_active_row, match_value as fts5_match_value,
 };
-pub(in crate::exec) use pragma::{is_pragma_function, materialize_pragma_function};
 pub(in crate::exec) use rtree::rtreecheck;
 
 use crate::{

@@ -170,6 +170,7 @@ pub(in crate::exec) fn join_with_lookup(
             info.collations.clone(),
             info.affinities.clone(),
         )
+        .with_types(info.types.clone())
         .with_rowid(!info.without_rowid),
     );
     left.rows = rows;

@@ -141,6 +141,18 @@ pub struct Pager {
     table_def_cache: HashMap<String, Rc<TableDef>>,
     /// Databases attached to this connection, in attach order, read-only.
     attached: Vec<AttachedDatabase>,
+    /// The name this database had in the user's connection (`main`, `temp`
+    /// or its ATTACH name), kept across temporary connection bridges.
+    logical_name: String,
+    /// Whether this database was read or written during the current
+    /// transaction, which makes DETACH refuse with `database is locked`.
+    accessed_in_transaction: bool,
+    /// The connection's logical database order while this pager is lent to a
+    /// routed statement, so name resolution still matches the root connection.
+    logical_order: Vec<String>,
+    /// Target database of each TEMP trigger stored in this database's TEMP
+    /// schema, by trigger name.
+    trigger_targets: HashMap<String, String>,
     /// The TEMP database, created on first use and discarded when
     /// `PRAGMA temp_store` changes or the connection closes.
     temp: Option<memory::TempDatabase>,
@@ -571,7 +583,9 @@ impl Pager {
             ));
         }
         if !self.writable {
-            return Err(Error::Unsupported("writing to a read-only database"));
+            return Err(Error::Message(
+                "attempt to write a readonly database".to_owned(),
+            ));
         }
         if page_number == 0 {
             return Err(Error::InvalidDatabase("page numbers are 1-based"));
@@ -599,8 +613,8 @@ impl Pager {
             ));
         }
         if !self.writable {
-            return Err(Error::Unsupported(
-                "allocating pages in a read-only database",
+            return Err(Error::Message(
+                "attempt to write a readonly database".to_owned(),
             ));
         }
         if self.header.freelist_pages > 0

@@ -31,7 +31,7 @@ pub(in crate::exec) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Res
                 .next()
                 .and_then(|row| row.into_iter().next())
                 .unwrap_or(Value::Null);
-            Expr::Literal(subquery_literal(value, ColumnMeta::default()))
+            Expr::Literal(subquery_literal(value, &ColumnMeta::default()))
         }
         Expr::Exists { subquery, not } => {
             let exists = !execute_query(pager, subquery)?.rows.is_empty();
@@ -61,7 +61,7 @@ pub(in crate::exec) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Res
                 if let Some(value) = row.into_iter().next() {
                     list.push(Expr::Literal(subquery_literal(
                         value,
-                        ColumnMeta::default(),
+                        &ColumnMeta::default(),
                     )));
                 }
             }
@@ -227,7 +227,7 @@ pub(in crate::exec) fn resolve_subqueries(expr: &Expr, pager: &mut Pager) -> Res
 /// Wraps a subquery result so it keeps the result column's affinity and
 /// collation. It is always annotated, even without metadata, so an integer
 /// result is never mistaken for an ORDER BY / GROUP BY ordinal.
-pub(in crate::exec) fn subquery_literal(value: Value, meta: ColumnMeta) -> Literal {
+pub(in crate::exec) fn subquery_literal(value: Value, meta: &ColumnMeta) -> Literal {
     Literal::SubqueryValue {
         value: Box::new(value_to_literal(value)),
         affinity: meta
