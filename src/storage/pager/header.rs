@@ -320,15 +320,22 @@ pub(super) fn initialize_database(
     Ok(())
 }
 
-/// Trusts the header's page count only when it is self-consistent and fits
-/// the file, like SQLite.
+/// Resolves the header's page count against the file size, like SQLite's
+/// `lockBtree`.
+///
+/// The in-header size is only trusted when it is self-consistent (the
+/// version-valid-for number equals the change counter) and non-zero;
+/// otherwise the file size, rounded up to whole pages, is used. A valid
+/// in-header size larger than the file is corruption: SQLite rejects it with
+/// `SQLITE_CORRUPT` instead of silently hiding the missing pages.
 pub(super) fn clamp_database_size(header: &mut Header, file: &File) -> Result<()> {
-    let file_pages = file.metadata()?.len() / u64::from(header.page_size);
-    if header.version_valid_for != header.change_counter
-        || header.database_size_pages == 0
-        || u64::from(header.database_size_pages) > file_pages
-    {
-        header.database_size_pages = u32::try_from(file_pages.max(1)).unwrap_or(u32::MAX);
+    let file_bytes = file.metadata()?.len();
+    let page_size = u64::from(header.page_size).max(1);
+    let file_pages = file_bytes.div_ceil(page_size);
+    if header.version_valid_for != header.change_counter || header.database_size_pages == 0 {
+        header.database_size_pages = u32::try_from(file_pages).unwrap_or(u32::MAX);
+    } else if u64::from(header.database_size_pages) > file_pages {
+        return Err(Error::InvalidDatabase("database disk image is malformed"));
     }
     Ok(())
 }

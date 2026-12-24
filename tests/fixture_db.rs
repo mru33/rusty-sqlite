@@ -413,22 +413,26 @@ fn corrupt_truncated_db_is_detected() {
     }
 }
 
-/// GAP: the header claims 255 pages but the file has 3. SQLite rejects the
-/// file as malformed; we clamp the header size to the file and happily read
-/// every row, and our integrity check even answers "ok". That silently hides
-/// corruption, so this test is ignored until the header mismatch is reported.
+/// The header claims 255 pages but the file has 3. SQLite rejects the file as
+/// malformed instead of trusting the header or silently clamping it to the
+/// file size.
 #[test]
-#[ignore = "corrupt-header.db is silently accepted: the header page count is clamped to the file size, so integrity_check says ok while SQLite reports malformed"]
 fn corrupt_header_db_is_reported() {
     let Some(db) = fixture("corrupt-header.db") else {
         return;
     };
-    let mut pager = Pager::open(&db).expect("the file opens");
-    let report = match executor::execute(&mut pager, "PRAGMA integrity_check") {
-        Ok(result) => render(&result.rows),
+    let report = match Pager::open(&db) {
+        Ok(mut pager) => match executor::execute(&mut pager, "PRAGMA integrity_check") {
+            Ok(result) => render(&result.rows),
+            Err(error) => error.to_string(),
+        },
         Err(error) => error.to_string(),
     };
     assert_ne!(report.trim(), "ok", "a malformed header was accepted");
+    assert!(
+        report.to_lowercase().contains("malformed"),
+        "the malformed header was not reported as such: {report}"
+    );
     if oracle_available() {
         let oracle = sqlite3_lenient(&db, "PRAGMA integrity_check;");
         assert!(

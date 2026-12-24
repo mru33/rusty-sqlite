@@ -88,7 +88,12 @@ fn temp_dir(name: &str) -> PathBuf {
 
 /// Runs a `PRAGMA` through our executor and flattens every row to text.
 fn check(db: &Path, pragma: &str) -> Vec<String> {
-    let mut pager = Pager::open(db).expect("failed to open the database");
+    let mut pager = match Pager::open(db) {
+        Ok(pager) => pager,
+        // A file whose header no longer fits the file (for example a truncated
+        // database) is rejected at open, just like SQLite's corrupt error.
+        Err(error) => return vec![format!("error: {error}")],
+    };
     let result = executor::execute(&mut pager, &format!("PRAGMA {pragma}"))
         .expect("the integrity check itself failed");
     result
