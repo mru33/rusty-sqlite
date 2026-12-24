@@ -141,11 +141,10 @@ impl Pager {
         let free_pages = self.header.freelist_pages;
         let db_pages = self.db_size_pages;
         let page_size = self.header.page_size;
-        let remove = self
-            .autovacuum_pages
-            .as_mut()
-            .map(|callback| callback.autovacuum_pages("main", db_pages, free_pages, page_size))
-            .unwrap_or(free_pages);
+        let remove = match self.autovacuum_pages.as_mut() {
+            Some(callback) => callback.autovacuum_pages("main", db_pages, free_pages, page_size),
+            None => free_pages,
+        };
         if remove == 0 {
             return Ok(());
         }

@@ -294,6 +294,86 @@ fn change_counters_and_last_rowid() {
 }
 
 #[test]
+fn registered_collation_orders_rows() {
+    unsafe extern "C" fn reverse(
+        _arg: *mut core::ffi::c_void,
+        n1: core::ffi::c_int,
+        a: *const core::ffi::c_void,
+        n2: core::ffi::c_int,
+        b: *const core::ffi::c_void,
+    ) -> core::ffi::c_int {
+        // SAFETY: the engine passes n valid bytes for each text argument.
+        let left = unsafe { std::slice::from_raw_parts(a.cast::<u8>(), n1.max(0) as usize) };
+        // SAFETY: as above.
+        let right = unsafe { std::slice::from_raw_parts(b.cast::<u8>(), n2.max(0) as usize) };
+        match right.cmp(left) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
+    }
+
+    // SAFETY: handles come from the API; the callback is valid forever.
+    unsafe {
+        let db = open_memory();
+        let name = c("REVERSE");
+        assert_eq!(
+            sqlite3_create_collation_v2(
+                db,
+                name.as_ptr(),
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(reverse),
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(
+            exec(db, "CREATE TABLE t(x TEXT COLLATE REVERSE)"),
+            SQLITE_OK
+        );
+        assert_eq!(
+            exec(db, "INSERT INTO t VALUES ('a'),('b'),('c')"),
+            SQLITE_OK
+        );
+
+        let sql = c("SELECT x FROM t ORDER BY x");
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK
+        );
+        let mut rows = Vec::new();
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            // The current row has one text column; the enclosing block is
+            // unsafe.
+            let text = CStr::from_ptr(sqlite3_column_text(stmt, 0).cast());
+            rows.push(text.to_string_lossy().into_owned());
+        }
+        sqlite3_finalize(stmt);
+        assert_eq!(rows, ["c", "b", "a"]);
+
+        // Unregistering makes the name unknown to later statements.
+        assert_eq!(
+            sqlite3_create_collation_v2(
+                db,
+                name.as_ptr(),
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(
+            exec(db, "SELECT x FROM t ORDER BY x"),
+            rusty_sqlite_ffi::SQLITE_ERROR
+        );
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
 fn registered_scalar_function_is_callable() {
     unsafe extern "C" fn triple(
         context: *mut sqlite3_context,

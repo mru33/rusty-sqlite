@@ -3,7 +3,11 @@
 //! A record is a header of serial types followed by the values' bodies.
 //! See <https://sqlite.org/fileformat2.html#record_format>.
 
-use std::{cell::Cell, cmp::Ordering};
+use std::{
+    cell::{Cell, RefCell},
+    cmp::Ordering,
+    rc::Rc,
+};
 
 use crate::{
     error::{Error, Result},
@@ -43,6 +47,102 @@ impl Drop for TextEncodingGuard {
     }
 }
 
+/// A host comparison function.
+type CollationCallback = Rc<dyn Fn(&[u8], &[u8]) -> Ordering>;
+
+/// A collation registered by the host at run time.
+struct CustomCollation {
+    /// Name, leaked so [`Collation::name`] can return a `&'static str`.
+    name: &'static str,
+    compare: CollationCallback,
+}
+
+thread_local! {
+    /// Registered custom collations by id. An entry is `None` after
+    /// unregistration, so live [`Collation::Custom`] values fall back to
+    /// BINARY instead of calling a dangling callback.
+    static CUSTOM_COLLATIONS: RefCell<Vec<Option<CustomCollation>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Registers a host collation under `name` and returns its handle.
+///
+/// A name that is already registered (case-insensitively) is replaced, so
+/// existing handles start using the new callback.
+pub fn register_collation(name: &str, compare: CollationCallback) -> Collation {
+    CUSTOM_COLLATIONS.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let existing = registry.iter().position(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| entry.name.eq_ignore_ascii_case(name))
+        });
+        if let Some(index) = existing {
+            if let Some(entry) = registry[index].as_mut() {
+                entry.compare = compare;
+            }
+            return Collation::Custom(u32::try_from(index).unwrap_or(u32::MAX));
+        }
+        registry.push(Some(CustomCollation {
+            name: Box::leak(name.to_ascii_uppercase().into_boxed_str()),
+            compare,
+        }));
+        Collation::Custom(u32::try_from(registry.len() - 1).unwrap_or(u32::MAX))
+    })
+}
+
+/// Removes every host collation registered under `name`.
+pub fn unregister_collation(name: &str) {
+    CUSTOM_COLLATIONS.with(|registry| {
+        for entry in registry.borrow_mut().iter_mut() {
+            if entry
+                .as_ref()
+                .is_some_and(|entry| entry.name.eq_ignore_ascii_case(name))
+            {
+                *entry = None;
+            }
+        }
+    });
+}
+
+/// Names of the host collations currently registered, in registration order.
+#[must_use]
+pub fn custom_collation_names() -> Vec<&'static str> {
+    CUSTOM_COLLATIONS.with(|registry| {
+        registry
+            .borrow()
+            .iter()
+            .filter_map(|entry| entry.as_ref().map(|entry| entry.name))
+            .collect()
+    })
+}
+
+/// The name and callback of a registered collation, if it is still live.
+fn custom_collation(id: u32) -> Option<(&'static str, CollationCallback)> {
+    CUSTOM_COLLATIONS.with(|registry| {
+        let registry = registry.borrow();
+        registry
+            .get(id as usize)
+            .and_then(Option::as_ref)
+            .map(|entry| (entry.name, Rc::clone(&entry.compare)))
+    })
+}
+
+/// The handle of a registered collation by name.
+fn custom_collation_by_name(name: &str) -> Option<Collation> {
+    CUSTOM_COLLATIONS.with(|registry| {
+        registry
+            .borrow()
+            .iter()
+            .position(|entry| {
+                entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.name.eq_ignore_ascii_case(name))
+            })
+            .map(|index| Collation::Custom(u32::try_from(index).unwrap_or(u32::MAX)))
+    })
+}
+
 /// A SQLite value (one of the five storage classes).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -73,6 +173,8 @@ pub enum Collation {
     /// BINARY, except embedded digit runs compare as unsigned integers
     /// (SQLite's `uint` collation).
     Uint,
+    /// A collation registered by the host at run time, by registry id.
+    Custom(u32),
 }
 
 /// The built-in collations in the order SQLite registers them, which is the
@@ -95,7 +197,7 @@ impl Collation {
             "RTRIM" => Some(Self::RTrim),
             "DECIMAL" => Some(Self::Decimal),
             "UINT" => Some(Self::Uint),
-            _ => None,
+            _ => custom_collation_by_name(name),
         }
     }
 
@@ -108,6 +210,7 @@ impl Collation {
             Self::RTrim => "RTRIM",
             Self::Decimal => "decimal",
             Self::Uint => "uint",
+            Self::Custom(id) => custom_collation(id).map_or("BINARY", |(name, _)| name),
         }
     }
 
@@ -120,6 +223,11 @@ impl Collation {
             Self::NoCase => nocase_compare(left, right),
             Self::Decimal => decimal_compare(left, right),
             Self::Uint => uint_compare(left, right),
+            Self::Custom(id) => match custom_collation(id) {
+                Some((_, compare)) => compare(left, right),
+                // The collation was unregistered: fall back to BINARY.
+                None => left.cmp(right),
+            },
         }
     }
 
@@ -142,6 +250,11 @@ impl Collation {
             // the UTF-8 form whatever the database encoding.
             (Self::Decimal, _) => decimal_compare(left.as_bytes(), right.as_bytes()),
             (Self::Uint, _) => uint_compare(left.as_bytes(), right.as_bytes()),
+            // Host collations receive the UTF-8 text.
+            (Self::Custom(id), _) => match custom_collation(id) {
+                Some((_, compare)) => compare(left.as_bytes(), right.as_bytes()),
+                None => left.as_bytes().cmp(right.as_bytes()),
+            },
         }
     }
 }

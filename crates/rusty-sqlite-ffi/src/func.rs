@@ -13,11 +13,18 @@
 //! implemented for the callback side of the ABI.
 
 use core::ffi::{c_char, c_int, c_void};
-use std::ffi::{CStr, CString};
+use std::{
+    cmp::Ordering,
+    ffi::{CStr, CString},
+    rc::Rc,
+};
 
 use rusty_sqlite::{
     Result,
-    storage::{pager::DynamicFunctions, record::Value},
+    storage::{
+        pager::DynamicFunctions,
+        record::{Value, register_collation, unregister_collation},
+    },
 };
 
 use crate::{
@@ -342,8 +349,10 @@ pub unsafe extern "C" fn sqlite3_create_collation16(
 /// Registers a collation, or removes one when `x_compare` is NULL
 /// (`sqlite3_create_collation_v2`).
 ///
-/// The engine's collations are a closed set (`BINARY`, `NOCASE`, `RTRIM`), so
-/// a registered collation is stored but not consulted by comparisons yet.
+/// The engine resolves the name through its collation registry, so a
+/// registered collation is used by `ORDER BY`, comparisons, indexes and
+/// `DISTINCT`/`GROUP BY` immediately. Unregistering makes later statements
+/// that name it fail with `no such collation sequence`.
 ///
 /// # Safety
 ///
@@ -372,18 +381,36 @@ pub unsafe extern "C" fn sqlite3_create_collation_v2(
         return SQLITE_MISUSE;
     };
     let key = name.to_ascii_uppercase();
-    if x_compare.is_none() {
+    let Some(x_compare) = x_compare else {
+        // Dropping the entry runs its xDestroy; the engine then stops
+        // resolving the name.
         db.collations.remove(&key);
+        unregister_collation(&key);
         return SQLITE_OK;
-    }
+    };
     db.collations.insert(
-        key,
+        key.clone(),
         CollationEntry {
             app_data,
-            x_compare,
+            x_compare: Some(x_compare),
             x_destroy,
         },
     );
+    let compare = move |left: &[u8], right: &[u8]| -> Ordering {
+        // SAFETY: x_compare and app_data were registered by the C caller and
+        // stay valid until xDestroy runs; the slices live for the call.
+        let order = unsafe {
+            x_compare(
+                app_data,
+                c_int::try_from(left.len()).unwrap_or(c_int::MAX),
+                left.as_ptr().cast(),
+                c_int::try_from(right.len()).unwrap_or(c_int::MAX),
+                right.as_ptr().cast(),
+            )
+        };
+        order.cmp(&0)
+    };
+    register_collation(&key, Rc::new(compare));
     SQLITE_OK
 }
 

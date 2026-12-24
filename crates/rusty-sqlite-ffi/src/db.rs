@@ -111,6 +111,10 @@ pub struct sqlite3 {
 impl Drop for sqlite3 {
     fn drop(&mut self) {
         self.reset_filename_object();
+        // Stop resolving the collations before their xDestroy runs.
+        for name in self.collations.keys() {
+            rusty_sqlite::storage::record::unregister_collation(name);
+        }
         for (_, (pointer, destructor)) in self.clientdata.drain() {
             if let Some(destructor) = destructor
                 && !pointer.is_null()
