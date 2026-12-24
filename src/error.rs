@@ -39,6 +39,8 @@ pub enum Error {
     },
     /// A SQL function does not exist.
     Function(String),
+    /// A SQL function was called with the wrong number of arguments.
+    FunctionArity(String),
     /// A collation does not exist.
     Collation(String),
     /// A runtime error with a SQLite-style message.
@@ -78,6 +80,9 @@ impl fmt::Display for Error {
                 write!(f, "constraint failed: {message}")
             }
             Self::Function(name) => write!(f, "no such function: {name}"),
+            Self::FunctionArity(name) => {
+                write!(f, "wrong number of arguments to function {name}()")
+            }
             Self::Collation(name) => write!(f, "no such collation sequence: {name}"),
             Self::Message(message) => write!(f, "{message}"),
             Self::Raise { action, message } => {

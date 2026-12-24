@@ -91,12 +91,17 @@ pub(super) fn hex(name: &str, args: &[Value]) -> Result<Value> {
 /// `iif()`.
 pub(super) fn iif(name: &str, args: &[Value]) -> Result<Value> {
     match args {
-        [condition, then, otherwise] => Ok(if truthy(condition) {
+        [condition, then] => Ok(if truthy(condition) {
+            then.clone()
+        } else {
+            Value::Null
+        }),
+        [condition, then, otherwise, ..] => Ok(if truthy(condition) {
             then.clone()
         } else {
             otherwise.clone()
         }),
-        _ => Err(Error::Function(name.to_owned())),
+        _ => Err(Error::FunctionArity(name.to_owned())),
     }
 }
 

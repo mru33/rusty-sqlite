@@ -2777,6 +2777,12 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.parse_function_call("glob".to_owned())
             }
+            TokenKind::Keyword(Keyword::If)
+                if matches!(self.peek(), TokenKind::Punct(Punct::LParen)) =>
+            {
+                self.advance();
+                self.parse_function_call("if".to_owned())
+            }
             TokenKind::Keyword(keyword) => match keyword.identifier_text() {
                 Some(name) => Ok(Expr::Column {
                     table: None,

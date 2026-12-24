@@ -379,3 +379,45 @@ fn trigger_pseudo_table_error_text_matches_reference() {
         &[],
     );
 }
+
+#[test]
+fn wrong_argument_counts_report_the_reference_message() {
+    compare_script(
+        "arity",
+        &[],
+        &[
+            "SELECT abs(1,2)",
+            "SELECT abs()",
+            "SELECT upper()",
+            "SELECT count(1,2)",
+            "SELECT sum()",
+            "SELECT group_concat()",
+            "SELECT coalesce(1)",
+            "SELECT ifnull(1)",
+            "SELECT ifnull(1,2,3)",
+            "SELECT concat()",
+            "SELECT instr()",
+            "SELECT replace('a')",
+            "SELECT likelihood(NULL)",
+            "SELECT nosuchfunction(1)",
+        ],
+    );
+}
+
+#[test]
+fn conditional_functions_accept_the_reference_arity() {
+    compare_script(
+        "conditional",
+        &[],
+        &[
+            "SELECT if(1,2,3)",
+            "SELECT if(0,2,3)",
+            "SELECT if(1,2)",
+            "SELECT if(1,2,3,4)",
+            "SELECT iif(1,2)",
+            "SELECT iif(1,2,3)",
+            "SELECT iif(0,2,3)",
+            "SELECT iif(1,2,3,4)",
+        ],
+    );
+}
