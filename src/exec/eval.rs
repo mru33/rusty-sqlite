@@ -214,14 +214,6 @@ pub trait SubqueryHooks {
         Ok(())
     }
 
-    /// Calls a host-registered scalar function, when one matches.
-    ///
-    /// Returning None falls back to the engine's built-in functions.
-    fn call_function(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>> {
-        let _ = (name, args);
-        None
-    }
-
     /// Resolves a collation name, asking the host for unknown ones.
     fn resolve_collation(&mut self, name: &str) -> Option<Collation> {
         Collation::from_name(name)
@@ -239,8 +231,10 @@ pub trait SubqueryHooks {
         first_row_only: bool,
     ) -> Result<(Vec<SubqueryColumn>, Vec<Vec<Value>>)>;
 
-    /// Evaluates a function that needs access to the database, if this hook
-    /// provides one.
+    /// Evaluates a function that needs access to the database, or that the
+    /// host registered at run time, if this hook provides one.
+    ///
+    /// Returning None falls back to the engine's built-in functions.
     fn call_function(&mut self, _name: &str, _args: &[Value]) -> Option<Result<Value>> {
         None
     }

@@ -84,6 +84,7 @@ impl Pager {
     }
 
     /// Opens a plain filesystem path read-only.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn open_plain_with_config(
         path: impl AsRef<Path>,
         config: LockConfig,
@@ -328,6 +329,7 @@ impl Pager {
     }
 
     /// Opens a plain filesystem path for reading and writing.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn open_rw_plain_with_config(
         path: impl AsRef<Path>,
         config: LockConfig,

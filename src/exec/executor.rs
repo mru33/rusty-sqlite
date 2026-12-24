@@ -330,6 +330,9 @@ pub(in crate::exec) struct ExecutorHooks<'a> {
 
 impl SubqueryHooks for ExecutorHooks<'_> {
     fn call_function(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>> {
+        if let Some(result) = self.pager.call_dynamic(name, args) {
+            return Some(result);
+        }
         if name.eq_ignore_ascii_case("rtreecheck") {
             Some(vtab::rtreecheck(self.pager, args))
         } else {
@@ -339,10 +342,6 @@ impl SubqueryHooks for ExecutorHooks<'_> {
 
     fn check_control(&mut self) -> Result<()> {
         self.pager.exec_check()
-    }
-
-    fn call_function(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>> {
-        self.pager.call_dynamic(name, args)
     }
 
     fn resolve_collation(&mut self, name: &str) -> Option<Collation> {
