@@ -1,6 +1,8 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+use crate::storage::pager::Pager;
+
 pub(in crate::exec) fn affinity_name(affinity: Affinity) -> &'static str {
     match affinity {
         Affinity::Blob => "BLOB",
@@ -92,7 +94,27 @@ pub(in crate::exec) fn same_collation(left: Option<&str>, right: Option<&str>) -
 }
 
 /// Resolves each column's declared collation, defaulting to BINARY.
-pub(in crate::exec) fn column_collations(def: &TableDef) -> Result<Vec<Collation>> {
+///
+/// Unknown names are offered to the host's `collation_needed` callback first.
+pub(in crate::exec) fn column_collations(
+    pager: &mut Pager,
+    def: &TableDef,
+) -> Result<Vec<Collation>> {
+    def.columns
+        .iter()
+        .map(|column| match column.collation.as_deref() {
+            Some(name) => pager
+                .resolve_collation("main", name)
+                .ok_or_else(|| Error::Collation(name.to_owned())),
+            None => Ok(Collation::default()),
+        })
+        .collect()
+}
+
+/// Resolves each column's declared collation without a connection.
+///
+/// Used where no pager is available, so `collation_needed` cannot run.
+pub(in crate::exec) fn column_collations_known(def: &TableDef) -> Result<Vec<Collation>> {
     def.columns
         .iter()
         .map(|column| match column.collation.as_deref() {
@@ -102,6 +124,14 @@ pub(in crate::exec) fn column_collations(def: &TableDef) -> Result<Vec<Collation
             None => Ok(Collation::default()),
         })
         .collect()
+}
+
+/// Resolves a collation name without a connection.
+pub(in crate::exec) fn resolve_collation_known(name: Option<&str>) -> Result<Collation> {
+    match name {
+        Some(name) => Collation::from_name(name).ok_or_else(|| Error::Collation(name.to_owned())),
+        None => Ok(Collation::default()),
+    }
 }
 
 /// Declared collation of a column expression over source tables.
@@ -137,9 +167,16 @@ pub(in crate::exec) fn table_column_collation(
 }
 
 /// Resolves a collation name, defaulting to BINARY.
-pub(in crate::exec) fn resolve_collation(name: Option<&str>) -> Result<Collation> {
+///
+/// Unknown names are offered to the host's `collation_needed` callback first.
+pub(in crate::exec) fn resolve_collation(
+    pager: &mut Pager,
+    name: Option<&str>,
+) -> Result<Collation> {
     match name {
-        Some(name) => Collation::from_name(name).ok_or_else(|| Error::Collation(name.to_owned())),
+        Some(name) => pager
+            .resolve_collation("main", name)
+            .ok_or_else(|| Error::Collation(name.to_owned())),
         None => Ok(Collation::default()),
     }
 }

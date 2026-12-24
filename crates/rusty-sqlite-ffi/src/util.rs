@@ -804,34 +804,64 @@ pub unsafe extern "C" fn sqlite3_db_release_memory(_db: *mut sqlite3) -> c_int {
 
 /// Deprecated profiling callback registration (`sqlite3_profile`).
 ///
-/// Profiling is not supported; returns NULL (no previous argument).
+/// Installs the callback invoked with the SQL text and execution time in
+/// nanoseconds after each statement runs. Returns the previous argument, or
+/// NULL. Passing NULL removes the callback.
 ///
 /// # Safety
 ///
-/// The callback and argument follow SQLite's contract; neither is invoked.
+/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
+/// function pointer and `argument` must stay valid while registered.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_profile(
-    _db: *mut sqlite3,
-    _callback: Option<unsafe extern "C" fn(*mut c_void, *const c_char, u64)>,
-    _argument: *mut c_void,
+    db: *mut sqlite3,
+    callback: Option<unsafe extern "C" fn(*mut c_void, *const c_char, u64)>,
+    argument: *mut c_void,
 ) -> *mut c_void {
-    ptr::null_mut()
+    if db.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: db is live per the caller contract.
+    let db = unsafe { &mut *db };
+    let previous = db
+        .profile_legacy
+        .take()
+        .map_or(ptr::null_mut(), |(_, argument)| argument);
+    if let Some(callback) = callback {
+        db.profile_legacy = Some((callback, argument));
+    }
+    previous
 }
 
 /// Deprecated tracing callback registration (`sqlite3_trace`).
 ///
-/// Use `sqlite3_trace_v2` instead; this returns NULL (no previous argument).
+/// Installs the callback invoked with the SQL text just before a statement
+/// first runs. Returns the previous argument, or NULL. Passing NULL removes
+/// the callback.
 ///
 /// # Safety
 ///
-/// The callback and argument follow SQLite's contract; neither is invoked.
+/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
+/// function pointer and `argument` must stay valid while registered.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_trace(
-    _db: *mut sqlite3,
-    _callback: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
-    _argument: *mut c_void,
+    db: *mut sqlite3,
+    callback: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+    argument: *mut c_void,
 ) -> *mut c_void {
-    ptr::null_mut()
+    if db.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: db is live per the caller contract.
+    let db = unsafe { &mut *db };
+    let previous = db
+        .trace_legacy
+        .take()
+        .map_or(ptr::null_mut(), |(_, argument)| argument);
+    if let Some(callback) = callback {
+        db.trace_legacy = Some((callback, argument));
+    }
+    previous
 }
 
 /// Test-only control interface (`sqlite3_test_control`).

@@ -149,7 +149,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         ));
     }
     let affinities = column_affinities(&def);
-    let collations = column_collations(&def)?;
+    let collations = column_collations(pager, &def)?;
     let columns: Vec<String> = def
         .columns
         .iter()
@@ -329,6 +329,14 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                         }
                     }
                 }
+                pager.notify_preupdate(
+                    crate::storage::pager::ChangeOp::Insert,
+                    &table_name,
+                    rowid,
+                    rowid,
+                    None,
+                    Some(&resolved),
+                );
                 let payload = encode_stored(&def, &values, pager.header().text_encoding);
                 BtreeWriter::table(pager, root).insert_row(rowid, &payload)?;
                 insert_index_entries(pager, &indexes, &resolved, Some(rowid), &def)?;
@@ -401,6 +409,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     return Err(Error::Conflict {
                         action: other,
                         message,
+                        primary_key: matches!(source, ConflictSource::Rowid),
                     });
                 }
             }
@@ -408,6 +417,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
         if inserted {
             eval::record_row_change();
+            pager.notify_update(crate::storage::pager::ChangeOp::Insert, &table_name, rowid);
             eval::record_last_insert(rowid);
             check_child_foreign_keys(pager, &table_name, &def, &resolved, None)?;
             if !insert.returning.is_empty() {

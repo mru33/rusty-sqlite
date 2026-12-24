@@ -43,7 +43,7 @@ use std::{
 };
 
 use super::{
-    record::Value,
+    record::{Collation, Value},
     schema::SchemaEntry,
     vfs::{FileLock, LockConfig},
     wal::Wal,
@@ -160,6 +160,162 @@ pub struct Pager {
     settings: header::PragmaSettings,
     /// Live virtual-table instances, keyed by table name.
     virtual_tables: HashMap<String, Box<dyn crate::ext::Table>>,
+    /// Host callbacks consulted while a statement runs (`sqlite3_interrupt`
+    /// and `sqlite3_progress_handler`).
+    exec_control: Option<ExecControl>,
+    /// Nesting depth of statement execution, so the callbacks are consulted
+    /// for execution only (not while preparing, which also reads pages).
+    exec_running: u32,
+    /// Host notifications for row changes and transaction end
+    /// (`sqlite3_update_hook`, `sqlite3_commit_hook`, `sqlite3_rollback_hook`).
+    change_hooks: Option<Box<dyn ChangeHooks>>,
+    /// Functions registered by the host at run time
+    /// (`sqlite3_create_function*`).
+    dynamic_functions: Option<Box<dyn DynamicFunctions>>,
+    /// Page-cache statistics for `sqlite3_db_status`.
+    cache_hits: i64,
+    cache_misses: i64,
+    cache_writes: i64,
+    cache_peak_pages: i64,
+    /// Host callback deciding how much auto-vacuum removes
+    /// (`sqlite3_autovacuum_pages`).
+    autovacuum_pages: Option<Box<dyn AutovacuumPages>>,
+    /// Host callback that supplies unknown collations
+    /// (`sqlite3_collation_needed`).
+    collation_needed: Option<Box<dyn CollationNeeded>>,
+    /// Loops recorded for `sqlite3_stmt_scanstatus`.
+    scan_stats: Vec<ScanStat>,
+}
+
+/// One executor loop recorded for `sqlite3_stmt_scanstatus`.
+#[derive(Debug, Clone, Default)]
+pub struct ScanStat {
+    /// Name of the table or subquery the loop scans.
+    pub name: String,
+    /// Number of times the loop was entered.
+    pub n_loop: i64,
+    /// Number of rows visited through the loop.
+    pub n_visit: i64,
+    /// Index of the enclosing loop.
+    pub parent: Option<usize>,
+}
+
+/// Host callback that supplies a collation the engine does not know.
+///
+/// Installed through [`Pager::set_collation_needed`]; the C API layer maps it
+/// to `sqlite3_collation_needed`.
+pub trait CollationNeeded {
+    /// Called with the database name and the unknown collation name. The
+    /// host is expected to register the collation before returning.
+    fn collation_needed(&mut self, database: &str, name: &str);
+}
+
+/// Host callback that decides how many free pages auto-vacuum removes.
+///
+/// Installed through [`Pager::set_autovacuum_pages`].
+pub trait AutovacuumPages {
+    /// Returns the number of free pages to remove.
+    ///
+    /// `0` keeps every free page (no auto-vacuum) and a value greater than or
+    /// equal to `free_pages` removes them all, matching SQLite.
+    fn autovacuum_pages(
+        &mut self,
+        database: &str,
+        db_pages: u32,
+        free_pages: u32,
+        page_size: u32,
+    ) -> u32;
+}
+
+/// Host-registered SQL functions, consulted before the built-in registry.
+///
+/// Installed through [`Pager::set_dynamic_functions`] by the C API layer.
+pub trait DynamicFunctions {
+    /// Calls a function registered by the host.
+    ///
+    /// Returns None when no function matches the name and argument count, so
+    /// the engine falls back to its built-in registry.
+    fn call(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>>;
+}
+
+/// The kind of row change reported to [`ChangeHooks::update`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeOp {
+    /// A row was inserted.
+    Insert,
+    /// A row was updated.
+    Update,
+    /// A row was deleted.
+    Delete,
+}
+
+/// One about-to-change row, passed to [`ChangeHooks::preupdate`].
+///
+/// `old` holds the row before the change (update, delete) and `new` the row
+/// after it (insert, update); `depth` counts the triggers and foreign key
+/// actions on the stack. `key1` is the initial rowid and `key2` the final
+/// rowid where SQLite defines them.
+pub struct PreupdateEvent<'a> {
+    /// The kind of change.
+    pub op: ChangeOp,
+    /// Database name (`main` for this pager).
+    pub database: &'a str,
+    /// Table being changed.
+    pub table: &'a str,
+    /// Initial rowid.
+    pub key1: i64,
+    /// Final rowid.
+    pub key2: i64,
+    /// Trigger and foreign-key nesting depth.
+    pub depth: usize,
+    /// Row image before the change.
+    pub old: Option<&'a [Value]>,
+    /// Row image after the change.
+    pub new: Option<&'a [Value]>,
+}
+
+/// Host callbacks for row changes and transaction end.
+///
+/// Installed through [`Pager::set_change_hooks`] by the C API layer. The
+/// callbacks must not modify the connection that is running the statement,
+/// matching SQLite's contract for these hooks.
+pub trait ChangeHooks {
+    /// A row in `table` changed; `rowid` is the rowid after the change.
+    fn update(&mut self, op: ChangeOp, database: &str, table: &str, rowid: i64);
+    /// A row is about to change.
+    fn preupdate(&mut self, event: &PreupdateEvent<'_>);
+    /// Data was committed to the WAL; `frames` is the log size after the
+    /// commit.
+    ///
+    /// Returns the callback's result code, or None when no WAL hook is
+    /// registered (the pager then applies its automatic checkpoint policy).
+    fn wal(&mut self, database: &str, frames: u32) -> Option<i32> {
+        let _ = (database, frames);
+        None
+    }
+    /// A transaction is about to commit. Returning false converts the
+    /// commit into a rollback.
+    fn commit(&mut self) -> bool;
+    /// A transaction was rolled back (including a commit aborted by a
+    /// commit hook).
+    fn rollback(&mut self);
+}
+
+/// Host callbacks that can stop a running statement.
+///
+/// Installed through [`Pager::set_exec_control`] by the C API layer; the
+/// executor consults them with [`Pager::exec_check`].
+pub struct ExecControl {
+    /// Returns true once `sqlite3_interrupt` has been called.
+    pub interrupted: Box<dyn Fn() -> bool>,
+    /// Progress callback; returns false to abort (`sqlite3_progress_handler`
+    /// when the C callback returned non-zero).
+    pub progress: Option<Box<dyn FnMut() -> bool>>,
+    /// Checks between two progress calls (the `N` of
+    /// `sqlite3_progress_handler`).
+    pub interval: u32,
+    /// Checks left until the next progress call.
+    pub countdown: u32,
 }
 
 /// One AUTOINCREMENT counter, kept for the duration of a statement.
@@ -522,15 +678,18 @@ impl Pager {
 
     /// Reads a single page by number (1-based).
     pub fn read_page(&mut self, page_number: u32) -> Result<Vec<u8>> {
+        self.exec_check()?;
         if page_number == 0 {
             return Err(Error::InvalidDatabase("page numbers are 1-based"));
         }
         // Staged or cached pages are newer than the WAL snapshot.
         if let Some(page) = self.cache.get(&page_number) {
+            self.cache_hits += 1;
             let page = page.as_ref().clone();
             self.touch_cached(page_number);
             return Ok(page);
         }
+        self.cache_misses += 1;
         // Committed WAL frames take precedence over the main file.
         if let Some(wal) = &self.wal
             && let Some(page) = wal.page(page_number)
@@ -600,6 +759,7 @@ impl Pager {
         }
         // Mark the page dirty before it enters the cache so eviction can
         // never drop the just-written page.
+        self.cache_writes += 1;
         self.dirty.insert(page_number);
         self.insert_cached(page_number, Rc::new(data.to_vec()));
         Ok(())
@@ -790,6 +950,333 @@ impl Pager {
         self.writable
     }
 
+    /// Installs (or removes) the host execution-control callbacks.
+    ///
+    /// The C API layer uses this for `sqlite3_interrupt` and
+    /// `sqlite3_progress_handler`; `None` removes them.
+    pub fn set_exec_control(&mut self, control: Option<ExecControl>) {
+        self.exec_control = control;
+    }
+
+    /// Consults the execution-control callbacks.
+    ///
+    /// Called by the executor between operations. Returns
+    /// [`Error::Interrupted`] when `sqlite3_interrupt` was called or a
+    /// progress callback asked to abort.
+    pub fn exec_check(&mut self) -> Result<()> {
+        if self.exec_running == 0 {
+            return Ok(());
+        }
+        let Some(control) = &mut self.exec_control else {
+            return Ok(());
+        };
+        if (control.interrupted)() {
+            return Err(Error::Interrupted);
+        }
+        let Some(progress) = &mut control.progress else {
+            return Ok(());
+        };
+        if control.countdown == 0 {
+            control.countdown = control.interval.max(1) - 1;
+            if !progress() {
+                return Err(Error::Interrupted);
+            }
+        } else {
+            control.countdown -= 1;
+        }
+        Ok(())
+    }
+
+    /// Marks the start of statement execution, enabling [`Self::exec_check`].
+    pub fn begin_exec(&mut self) {
+        self.exec_running = self.exec_running.saturating_add(1);
+    }
+
+    /// Marks the end of statement execution.
+    pub fn end_exec(&mut self) {
+        self.exec_running = self.exec_running.saturating_sub(1);
+    }
+
+    /// Installs (or removes) the row-change and transaction-end callbacks.
+    pub fn set_change_hooks(&mut self, hooks: Option<Box<dyn ChangeHooks>>) {
+        self.change_hooks = hooks;
+    }
+
+    /// Installs (or removes) the host-registered SQL functions.
+    pub fn set_dynamic_functions(&mut self, functions: Option<Box<dyn DynamicFunctions>>) {
+        self.dynamic_functions = functions;
+    }
+
+    /// Installs (or removes) the auto-vacuum page-count callback.
+    pub fn set_autovacuum_pages(&mut self, callback: Option<Box<dyn AutovacuumPages>>) {
+        self.autovacuum_pages = callback;
+    }
+
+    /// Installs (or removes) the unknown-collation callback.
+    pub fn set_collation_needed(&mut self, callback: Option<Box<dyn CollationNeeded>>) {
+        self.collation_needed = callback;
+    }
+
+    /// The loops recorded since the last reset
+    /// (`sqlite3_stmt_scanstatus`).
+    #[must_use]
+    pub fn scan_stats(&self) -> &[ScanStat] {
+        &self.scan_stats
+    }
+
+    /// Clears the recorded loops (`sqlite3_stmt_scanstatus_reset`).
+    pub fn reset_scan_stats(&mut self) {
+        self.scan_stats.clear();
+    }
+
+    /// Records a completed loop, merging with an earlier loop of the same
+    /// name and parent; returns its index.
+    pub fn record_scan(&mut self, name: &str, parent: Option<usize>, visits: i64) -> usize {
+        if let Some(index) = self
+            .scan_stats
+            .iter()
+            .position(|stat| stat.name == name && stat.parent == parent)
+        {
+            self.scan_stats[index].n_visit += visits;
+            return index;
+        }
+        let index = self.scan_stats.len();
+        self.scan_stats.push(ScanStat {
+            name: name.to_owned(),
+            n_loop: 1,
+            n_visit: visits,
+            parent,
+        });
+        index
+    }
+
+    /// Resolves a collation name, asking the host for unknown ones.
+    ///
+    /// Returns None when the name is still unknown after the host callback,
+    /// so the caller reports `no such collation sequence`.
+    pub fn resolve_collation(&mut self, database: &str, name: &str) -> Option<Collation> {
+        if let Some(collation) = Collation::from_name(name) {
+            return Some(collation);
+        }
+        let callback = self.collation_needed.as_mut()?;
+        callback.collation_needed(database, name);
+        Collation::from_name(name)
+    }
+
+    /// Calls a host-registered function, if one matches.
+    pub fn call_dynamic(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>> {
+        self.dynamic_functions
+            .as_mut()
+            .and_then(|functions| functions.call(name, args))
+    }
+
+    /// Reports one inserted, updated or deleted row to the host.
+    ///
+    /// Only rowid tables report changes, as SQLite documents; the database
+    /// name is `main` for this pager.
+    pub fn notify_update(&mut self, op: ChangeOp, table: &str, rowid: i64) {
+        if let Some(hooks) = &mut self.change_hooks {
+            hooks.update(op, "main", table, rowid);
+        }
+    }
+
+    /// Whether the open transaction has written anything.
+    ///
+    /// SQLite only runs the commit hook for write transactions, so a
+    /// read-only statement in autocommit mode must not fire it.
+    fn has_writes(&self) -> bool {
+        self.has_uncommitted_changes()
+            || self
+                .attached
+                .iter()
+                .any(|database| database.pager().has_writes())
+    }
+
+    /// Page-cache counters: hits, misses, writes, current pages and peak
+    /// pages (`sqlite3_db_status`).
+    #[must_use]
+    pub fn cache_counters(&self) -> (i64, i64, i64, i64, i64) {
+        (
+            self.cache_hits,
+            self.cache_misses,
+            self.cache_writes,
+            self.cache.len() as i64,
+            self.cache_peak_pages,
+        )
+    }
+
+    /// Resets the cumulative page-cache counters.
+    pub fn reset_cache_counters(&mut self) {
+        self.cache_hits = 0;
+        self.cache_misses = 0;
+        self.cache_writes = 0;
+        self.cache_peak_pages = self.cache.len() as i64;
+    }
+
+    /// Bytes of schema metadata currently cached.
+    #[must_use]
+    pub fn schema_memory_used(&self) -> i64 {
+        let mut total = 0i64;
+        if let Some((_, entries)) = &self.schema_cache {
+            for entry in entries.iter() {
+                let sql = entry.sql.as_ref().map_or(0, String::len);
+                total += (entry.kind.len()
+                    + entry.name.len()
+                    + entry.table_name.len()
+                    + sql
+                    + std::mem::size_of::<SchemaEntry>()) as i64;
+            }
+        }
+        for definition in self.table_def_cache.values() {
+            total += (definition
+                .columns
+                .iter()
+                .map(|column| column.name.len())
+                .sum::<usize>()
+                + std::mem::size_of::<TableDef>()) as i64;
+        }
+        total
+    }
+
+    /// Database page size in bytes.
+    #[must_use]
+    pub fn page_size(&self) -> u32 {
+        self.header.page_size
+    }
+
+    /// Deferred foreign key checks outstanding (`sqlite3_db_status`).
+    #[must_use]
+    pub fn deferred_foreign_keys(&self) -> usize {
+        self.pending_foreign_keys
+            .iter()
+            .filter(|check| check.deferred)
+            .count()
+    }
+
+    /// Sets the busy timeout used when waiting for file locks.
+    ///
+    /// `None` waits forever, `Some(Duration::ZERO)` fails immediately.
+    pub fn set_lock_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.lock_config.set_busy_timeout(timeout);
+    }
+
+    /// The current database file lock level, numbered like SQLite's
+    /// `SQLITE_LOCK_*` constants (`1` shared, `4` exclusive).
+    #[must_use]
+    pub fn lock_state(&self) -> i32 {
+        match self.db_lock {
+            FileLock::Shared => 1,
+            FileLock::Exclusive => 4,
+        }
+    }
+
+    /// Extends the database file to at least `size` bytes.
+    ///
+    /// Used by `sqlite3_file_control(SQLITE_FCNTL_SIZE_HINT)`: it is only a
+    /// hint, so shrinking is not done (the file may hold committed pages).
+    pub fn size_hint(&mut self, size: u64) -> Result<()> {
+        let current = self.file.metadata()?.len();
+        if size > current {
+            self.file.set_len(size)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the database file to durable storage
+    /// (`sqlite3_file_control(SQLITE_FCNTL_SYNC)`).
+    pub fn sync_file(&self) -> Result<()> {
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// The OS file descriptor of the database file, when the platform has
+    /// one (`sqlite3_file_control(SQLITE_FCNTL_FILE_POINTER)`).
+    #[must_use]
+    pub fn file_descriptor(&self) -> i32 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            self.file.as_raw_fd()
+        }
+        #[cfg(not(unix))]
+        {
+            -1
+        }
+    }
+
+    /// Writes every dirty page to the database file without committing.
+    ///
+    /// The rollback journal already holds the original pages, so a crash
+    /// still rolls the transaction back. In WAL mode uncommitted pages are
+    /// left in the cache: the log only becomes durable at commit, and
+    /// committed data is already on disk.
+    pub fn cache_flush(&mut self) -> Result<()> {
+        for database in &mut self.attached {
+            database.pager_mut().cache_flush()?;
+        }
+        if self.is_memory() || self.wal.is_some() || self.dirty.is_empty() {
+            return Ok(());
+        }
+        let order: Vec<u32> = self.dirty.iter().copied().collect();
+        self.write_dirty_pages(&order)
+    }
+
+    /// Frames in the WAL and already checkpointed frames, when the
+    /// connection uses a write-ahead log.
+    #[must_use]
+    pub fn wal_frames(&self) -> Option<(u32, u32)> {
+        let wal = self.wal.as_ref()?;
+        let backfilled = wal.index().map_or(0, super::wal::WalIndex::n_backfill);
+        Some((wal.mx_frame(), backfilled))
+    }
+
+    /// Reports one about-to-change row to the host.
+    ///
+    /// `key1` is the initial rowid (undefined for inserts) and `key2` the
+    /// final one (undefined for deletes).
+    pub fn notify_preupdate(
+        &mut self,
+        op: ChangeOp,
+        table: &str,
+        key1: i64,
+        key2: i64,
+        old: Option<&[Value]>,
+        new: Option<&[Value]>,
+    ) {
+        let depth = self.trigger_stack.len() + self.foreign_key_depth;
+        if let Some(hooks) = &mut self.change_hooks {
+            hooks.preupdate(&PreupdateEvent {
+                op,
+                database: "main",
+                table,
+                key1,
+                key2,
+                depth,
+                old,
+                new,
+            });
+        }
+    }
+
+    /// Runs the commit hook; returns false when it converted the commit into
+    /// a rollback.
+    fn notify_commit(&mut self) -> bool {
+        if !self.has_writes() {
+            return true;
+        }
+        match &mut self.change_hooks {
+            Some(hooks) => hooks.commit(),
+            None => true,
+        }
+    }
+
+    /// Runs the rollback hook after a transaction was rolled back.
+    fn notify_rollback(&mut self) {
+        if let Some(hooks) = &mut self.change_hooks {
+            hooks.rollback();
+        }
+    }
+
     /// Opens an explicit transaction.
     pub fn begin(&mut self) -> Result<()> {
         if self.in_transaction {
@@ -832,6 +1319,7 @@ impl Pager {
         let reset = self.reset_virtual_tables();
         self.in_transaction = false;
         self.reset_foreign_key_state();
+        self.notify_rollback();
         reset
     }
 
@@ -970,7 +1458,18 @@ impl Pager {
     }
 
     /// Commits all staged pages, updating the database header.
+    ///
+    /// A commit hook may veto the commit; it is then converted into a
+    /// rollback, as SQLite documents, and an error is returned.
     pub fn commit(&mut self) -> Result<()> {
+        if !self.notify_commit() {
+            if self.in_transaction {
+                self.rollback()?;
+            } else {
+                self.discard();
+            }
+            return Err(Error::Message("commit aborted by commit hook".to_owned()));
+        }
         if !self.attached.is_empty() || self.temp.is_some() {
             return self.commit_multi();
         }

@@ -1329,20 +1329,24 @@ fn compile_options() -> QueryResult {
 /// `PRAGMA collation_list`: the collations this engine implements, in the
 /// order SQLite registers them.
 fn collation_list() -> QueryResult {
-    let collations = crate::storage::record::BUILTIN_COLLATIONS;
-    result(
-        &["seq", "name"],
-        collations
-            .iter()
-            .enumerate()
-            .map(|(seq, collation)| {
-                vec![
-                    Value::Integer(seq as i64),
-                    Value::Text(collation_name(*collation).to_owned()),
-                ]
-            })
-            .collect(),
-    )
+    let mut rows: Vec<Vec<Value>> = crate::storage::record::BUILTIN_COLLATIONS
+        .iter()
+        .enumerate()
+        .map(|(seq, collation)| {
+            vec![
+                Value::Integer(seq as i64),
+                Value::Text(collation_name(*collation).to_owned()),
+            ]
+        })
+        .collect();
+    // Host-registered collations follow the built-ins.
+    for name in crate::storage::record::custom_collation_names() {
+        rows.push(vec![
+            Value::Integer(rows.len() as i64),
+            Value::Text(name.to_owned()),
+        ]);
+    }
+    result(&["seq", "name"], rows)
 }
 
 /// `PRAGMA module_list`: virtual table modules registered on this connection.

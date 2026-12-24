@@ -132,7 +132,7 @@ fn index_matches(
         .iter()
         .map(|column| column.name.clone())
         .collect();
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let affinities = column_affinities(def);
     let table = eval::TableRow {
         name: "",

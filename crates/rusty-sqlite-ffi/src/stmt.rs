@@ -32,8 +32,9 @@ use crate::{
     db::sqlite3,
     error::{
         SQLITE_DONE, SQLITE_ERROR, SQLITE_INTERRUPT, SQLITE_MISUSE, SQLITE_OK, SQLITE_RANGE,
-        SQLITE_ROW, SQLITE_TOOBIG, code_for, cstring, message_for,
+        SQLITE_ROW, SQLITE_TOOBIG, code_for, cstring,
     },
+    hooks::{SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW, SQLITE_TRACE_STMT},
     memory::alloc_bytes,
     sqlite3_destructor_type,
     value::{
@@ -95,6 +96,9 @@ pub struct sqlite3_stmt {
     runs: u64,
     /// Cached normalized SQL (`sqlite3_normalized_sql`).
     normalized: Option<CString>,
+    /// Strings handed out by `sqlite3_stmt_scanstatus` (NAME, EXPLAIN), kept
+    /// alive until the statement is reset or finalized.
+    scan_cache: Vec<CString>,
 }
 
 impl Drop for sqlite3_stmt {
@@ -165,6 +169,7 @@ impl sqlite3_stmt {
             readonly: true,
             runs: 0,
             normalized: None,
+            scan_cache: Vec::new(),
         }
     }
 
@@ -219,15 +224,33 @@ impl sqlite3_stmt {
     }
 }
 
+impl sqlite3_stmt {
+    /// Approximate heap bytes held by this statement (`sqlite3_db_status`).
+    pub(crate) fn memory_used(&self) -> usize {
+        let row_cells: usize = self.rows.iter().map(Vec::len).sum();
+        self.sql.len()
+            + self.exec_sql.len()
+            + self
+                .column_names
+                .iter()
+                .map(|name| name.as_bytes().len() + 1)
+                .sum::<usize>()
+            + self.column_names16.iter().map(Vec::len).sum::<usize>()
+            + row_cells * std::mem::size_of::<Value>()
+            + self.slots.len() * std::mem::size_of::<Option<Value>>()
+            + std::mem::size_of::<Self>()
+    }
+}
+
 /// Sets an error on both the statement and (when available) its connection.
 fn set_error(stmt: &mut sqlite3_stmt, code: c_int, message: impl AsRef<str>) -> c_int {
     stmt.last_code = code;
-    if !stmt.db.is_null() {
-        // SAFETY: the connection outlives its statements per the C API
-        // contract; stmt.db was set from a live handle at prepare time.
-        unsafe { (*stmt.db).set_error(code, message) };
+    if stmt.db.is_null() {
+        return code;
     }
-    code
+    // SAFETY: the connection outlives its statements per the C API
+    // contract; stmt.db was set from a live handle at prepare time.
+    unsafe { (*stmt.db).report_error(code, message) }
 }
 
 /// Looks up a mutable statement, or `None` for a NULL handle.
@@ -326,6 +349,39 @@ fn scan_statement_end(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
+/// Finds the byte offset of an identifier in SQL, for `sqlite3_error_offset`
+/// on an unknown-column error. For a qualified name, the qualifier's position
+/// is reported when present.
+fn identifier_offset(sql: &str, name: &str) -> Option<usize> {
+    let (target, qualified) = match name.rsplit_once('.') {
+        Some((table, column)) => (column, Some(table)),
+        None => (name, None),
+    };
+    let Ok(tokens) = lexer::tokenize(sql) else {
+        return None;
+    };
+    if let Some(table) = qualified {
+        let mut index = 0usize;
+        while index + 2 < tokens.len() {
+            if let (
+                TokenKind::Ident(ident),
+                TokenKind::Punct(rusty_sqlite::sql::lexer::Punct::Dot),
+                TokenKind::Ident(column),
+            ) = (&tokens[index].kind, &tokens[index + 1].kind, &tokens[index + 2].kind)
+                && ident.eq_ignore_ascii_case(table)
+                && column.eq_ignore_ascii_case(target)
+            {
+                return Some(tokens[index].start);
+            }
+            index += 1;
+        }
+    }
+    tokens.iter().find_map(|token| match &token.kind {
+        TokenKind::Ident(ident) if ident.eq_ignore_ascii_case(target) => Some(token.start),
+        _ => None,
+    })
+}
+
 /// Rejects parameter numbers outside SQLite's `?1`..`?32766` range.
 fn check_index(index: u32) -> Result<(), String> {
     if index == 0 || index > 32_766 {
@@ -387,7 +443,7 @@ fn statement_readonly(statement: &Statement) -> bool {
     match statement {
         Statement::Select(_)
         | Statement::Compound(_)
-        | Statement::Begin
+        | Statement::Begin(_)
         | Statement::Commit
         | Statement::Rollback
         | Statement::Savepoint(_)
@@ -510,8 +566,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         && max >= 0
         && bytes.len() > max as usize
     {
-        db_ref.set_error(SQLITE_TOOBIG, "SQL statement is too long");
-        return SQLITE_TOOBIG;
+        return db_ref.report_error(SQLITE_TOOBIG, "string or blob too big");
     }
 
     let Ok(sql) = str::from_utf8(bytes) else {
@@ -529,40 +584,45 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
     let tokens = match lexer::tokenize(statement_sql) {
         Ok(tokens) => tokens,
         Err(err) => {
-            let code = code_for(&err);
-            db_ref.set_error(code, message_for(&err));
-            return code;
+            return db_ref.set_engine_error(&err);
         }
     };
     if tokens
         .iter()
         .all(|token| matches!(token.kind, TokenKind::Eof))
     {
+        db_ref.clear_error();
         return SQLITE_OK;
     }
 
     let parsed = match parser::parse_statement(statement_sql) {
         Ok(statement) => statement,
         Err(err) => {
-            let code = code_for(&err);
-            db_ref.set_error(code, message_for(&err));
-            return code;
+            return db_ref.set_engine_error(&err);
         }
     };
+
+    if let Err(code) = crate::authorize::check_authorizer(db_ref, &parsed) {
+        return db_ref.visible_code(code);
+    }
+    if let Err((code, message)) = crate::limits::check_statement_limits(db_ref, &parsed) {
+        return db_ref.report_error(code, message);
+    }
 
     let (param_count, param_names) = match analyze_params(&tokens) {
         Ok(parameters) => parameters,
         Err(message) => {
-            db_ref.set_error(SQLITE_ERROR, message);
-            return SQLITE_ERROR;
+            return db_ref.report_error(SQLITE_ERROR, message);
         }
     };
     if let Some(max) = limit(db_ref, SQLITE_LIMIT_VARIABLE_NUMBER)
         && max >= 0
         && param_count > max
     {
-        db_ref.set_error(SQLITE_TOOBIG, "too many SQL variables");
-        return SQLITE_TOOBIG;
+        return db_ref.report_error(
+            SQLITE_ERROR,
+            format!("variable number must be between ?1 and ?{max}"),
+        );
     }
 
     // The engine reports no change count. For ordinary rowid tables, run the
@@ -619,6 +679,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         db_ref.stmts = raw;
         *pp_stmt = raw;
     }
+    db_ref.clear_error();
     SQLITE_OK
 }
 
@@ -795,11 +856,16 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         return SQLITE_MISUSE;
     }
     // SAFETY: the connection outlives its statements per the C API contract.
-    let interrupted = unsafe { (*stmt.db).interrupted };
+    let interrupted = unsafe {
+        (*stmt.db)
+            .interrupted
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
     if interrupted {
         // SAFETY: as above.
         let db = unsafe { &mut *stmt.db };
-        db.interrupted = false;
+        db.interrupted
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         db.set_error(SQLITE_INTERRUPT, "interrupted");
         stmt.failed = true;
         stmt.last_code = SQLITE_INTERRUPT;
@@ -819,11 +885,21 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         // SAFETY: the connection outlives its statements per the C API
         // contract; stmt.db was set from a live handle at prepare time.
         let db = unsafe { &mut *stmt.db };
+        let stmt_pointer = (stmt as *mut sqlite3_stmt).cast::<c_void>();
+        db.trace(
+            SQLITE_TRACE_STMT,
+            stmt_pointer,
+            stmt.sql_c.as_ptr().cast_mut().cast(),
+        );
+        db.trace_statement(stmt.sql_c.as_ptr());
+        crate::session::refresh_sessions(db);
+        let started = std::time::Instant::now();
         let mut wait = BusyWait::new();
         let outcome = loop {
             let Some(pager) = db.pager.as_mut() else {
                 return SQLITE_MISUSE;
             };
+            pager.reset_scan_stats();
             match executor::execute_with_params(pager, &sql, &params) {
                 Err(err) if code_for(&err) == crate::SQLITE_BUSY && retry_busy(db, &mut wait) => {
                     continue;
@@ -831,6 +907,13 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
                 other => break other,
             }
         };
+        let mut elapsed = i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        db.trace(
+            SQLITE_TRACE_PROFILE,
+            stmt_pointer,
+            (&raw mut elapsed).cast(),
+        );
+        db.profile_statement(stmt.sql_c.as_ptr(), u64::try_from(elapsed).unwrap_or(u64::MAX));
         match outcome {
             Ok(result) => {
                 let returning = !result.columns.is_empty();
@@ -883,13 +966,26 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
                 }
             }
             Err(err) => {
-                let code = code_for(&err);
-                let message = message_for(&err);
+                if code_for(&err) == SQLITE_INTERRUPT {
+                    // The interrupt has taken effect; clear it so the next
+                    // statement runs normally and `sqlite3_is_interrupted`
+                    // reports false again.
+                    db.interrupted
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                let visible = db.set_engine_error(&err);
+                if db.last_error_offset < 0
+                    && stmt.readonly
+                    && let rusty_sqlite::Error::NoSuchColumn(name) = &err
+                    && let Some(offset) = identifier_offset(&stmt.sql, name)
+                {
+                    db.last_error_offset = c_int::try_from(offset).unwrap_or(c_int::MAX);
+                }
+                let code = db.last_code;
                 stmt.failed = true;
                 stmt.executed = true;
                 stmt.last_code = code;
-                db.set_error(code, message);
-                return code;
+                return visible;
             }
         }
     }
@@ -898,11 +994,16 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         // An interrupt also stops a statement that is midway through a
         // result set.
         // SAFETY: the connection outlives its statements per the C API.
-        let interrupted = unsafe { (*stmt.db).interrupted };
+        let interrupted = unsafe {
+            (*stmt.db)
+                .interrupted
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
         if interrupted {
             // SAFETY: as above.
             let db = unsafe { &mut *stmt.db };
-            db.interrupted = false;
+            db.interrupted
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             db.set_error(SQLITE_INTERRUPT, "interrupted");
             stmt.failed = true;
             stmt.last_code = SQLITE_INTERRUPT;
@@ -912,6 +1013,14 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         stmt.next_row += 1;
         stmt.current = Some(index);
         stmt.refresh_caches();
+        // The row is fully readable when the trace callback runs.
+        // SAFETY: the connection outlives its statements per the C API.
+        let db = unsafe { &mut *stmt.db };
+        db.trace(
+            SQLITE_TRACE_ROW,
+            (stmt as *mut sqlite3_stmt).cast(),
+            std::ptr::null_mut(),
+        );
         SQLITE_ROW
     } else {
         stmt.done = true;
@@ -943,7 +1052,9 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
     };
     let db = statement.db;
     // Unlink from the connection's statement registry.
-    if !db.is_null() {
+    let visible = if db.is_null() {
+        code
+    } else {
         // SAFETY: the connection outlives its statements per the C contract.
         let handle = unsafe { &mut *db };
         if statement.prev.is_null() {
@@ -956,14 +1067,19 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
             // SAFETY: next is a live statement of the same connection.
             unsafe { (*statement.next).prev = statement.prev };
         }
-    }
+        let visible = handle.visible_code(code);
+        if code == SQLITE_OK {
+            handle.clear_error();
+        }
+        visible
+    };
     drop(statement);
     // A connection closed with sqlite3_close_v2 is freed when the last
     // statement goes away.
     // SAFETY: db is still live (zombie) or was a normal connection that the
     // caller has not freed while this statement existed.
     unsafe { crate::db::finish_zombie(db) };
-    code
+    visible
 }
 
 /// Resets a statement so it can run again (`sqlite3_reset`).
@@ -980,7 +1096,12 @@ pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
         return SQLITE_MISUSE;
     };
-    let code = stmt.last_code;
+    let code = if stmt.db.is_null() {
+        stmt.last_code
+    } else {
+        // SAFETY: the connection outlives its statements per the C API contract.
+        unsafe { (*stmt.db).visible_code(stmt.last_code) }
+    };
     stmt.rows.clear();
     stmt.next_row = 0;
     stmt.current = None;
@@ -994,6 +1115,7 @@ pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     stmt.text16_cache.clear();
     stmt.blob_cache.clear();
     stmt.value_cache.clear();
+    stmt.scan_cache.clear();
     code
 }
 
@@ -1557,7 +1679,7 @@ fn bind_value(stmt: &mut sqlite3_stmt, index: c_int, value: Value) -> c_int {
             Value::Null | Value::Integer(_) | Value::Real(_) => 0,
         };
         if length > max as usize {
-            return SQLITE_TOOBIG;
+            return set_error(stmt, SQLITE_TOOBIG, "string or blob too big");
         }
     }
     stmt.clear_pointer(index);
@@ -1575,8 +1697,8 @@ fn bind_value(stmt: &mut sqlite3_stmt, index: c_int, value: Value) -> c_int {
 /// The pointer and its destructor are stored on the statement; the engine's
 /// value model has no pointer type, so the SQL parameter evaluates to NULL.
 /// The destructor runs when the binding is replaced, cleared, or the statement
-/// is finalized. Because functions cannot be dispatched from SQL yet, the
-/// pointer cannot be observed by a callback (see `sqlite3_value_pointer`).
+/// is finalized. The engine's value model has no pointer type, so the pointer
+/// cannot be observed by a SQL callback (see `sqlite3_value_pointer`).
 ///
 /// # Safety
 ///
@@ -1872,7 +1994,7 @@ pub unsafe extern "C" fn sqlite3_bind_zeroblob64(
         return SQLITE_MISUSE;
     };
     let Ok(length) = usize::try_from(n) else {
-        return crate::SQLITE_TOOBIG;
+        return set_error(stmt, SQLITE_TOOBIG, "string or blob too big");
     };
     if let Some(max) = limit(unsafe { &*stmt.db }, SQLITE_LIMIT_LENGTH)
         && max >= 0
@@ -2309,9 +2431,7 @@ pub unsafe extern "C" fn sqlite3_table_column_metadata(
                 .and_then(|row| row.first())
                 .map(Value::to_cli_string),
             Err(err) => {
-                let code = code_for(&err);
-                db.set_error(code, message_for(&err));
-                return code;
+                return db.set_engine_error(&err);
             }
         }
     };
@@ -2415,4 +2535,153 @@ pub unsafe extern "C" fn sqlite3_transfer_bindings(
         to.pointers[index] = pointer.take();
     }
     SQLITE_OK
+}
+
+/// `sqlite3_stmt_scanstatus` op: number of times the loop ran.
+pub const SQLITE_SCANSTAT_NLOOP: c_int = 0;
+/// `sqlite3_stmt_scanstatus` op: number of rows visited.
+pub const SQLITE_SCANSTAT_NVISIT: c_int = 1;
+/// `sqlite3_stmt_scanstatus` op: estimated rows.
+pub const SQLITE_SCANSTAT_EST: c_int = 2;
+/// `sqlite3_stmt_scanstatus` op: loop name.
+pub const SQLITE_SCANSTAT_NAME: c_int = 3;
+/// `sqlite3_stmt_scanstatus` op: loop description.
+pub const SQLITE_SCANSTAT_EXPLAIN: c_int = 4;
+/// `sqlite3_stmt_scanstatus` op: SELECT id.
+pub const SQLITE_SCANSTAT_SELECTID: c_int = 5;
+/// `sqlite3_stmt_scanstatus` op: enclosing loop id.
+pub const SQLITE_SCANSTAT_PARENTID: c_int = 6;
+/// `sqlite3_stmt_scanstatus` op: cycles spent.
+pub const SQLITE_SCANSTAT_NCYCLE: c_int = 7;
+/// `sqlite3_stmt_scanstatus_v2` flag: include complex queries.
+pub const SQLITE_SCANSTAT_COMPLEX: c_int = 0x0001;
+
+/// Status of one loop of a statement's query plan
+/// (`sqlite3_stmt_scanstatus`).
+///
+/// Returns non-zero when the requested status was written, zero when the
+/// loop index or status code is not available. The loops recorded are the
+/// table scans the executor ran, with their visit counts and nesting.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live statement and `out` must be NULL or point to
+/// the type the status code expects (`int`, `double`, `char *` or
+/// `sqlite3_int64`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_scanstatus(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    op: c_int,
+    out: *mut c_void,
+) -> c_int {
+    // SAFETY: forwarded contract from the caller; flags are ignored.
+    unsafe { sqlite3_stmt_scanstatus_v2(stmt, index, op, 0, out) }
+}
+
+/// Like [`sqlite3_stmt_scanstatus`] with a flags argument
+/// (`sqlite3_stmt_scanstatus_v2`).
+///
+/// # Safety
+///
+/// See [`sqlite3_stmt_scanstatus`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_scanstatus_v2(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    op: c_int,
+    _flags: c_int,
+    out: *mut c_void,
+) -> c_int {
+    // SAFETY: stmt is NULL or valid per the caller contract.
+    let Some(statement) = (unsafe { stmt_mut(stmt) }) else {
+        return 0;
+    };
+    if out.is_null() || statement.db.is_null() {
+        return 0;
+    }
+    // SAFETY: the connection outlives its statements per the C API contract.
+    let db = unsafe { &mut *statement.db };
+    let Some(pager) = db.pager.as_ref() else {
+        return 0;
+    };
+    let Ok(index) = usize::try_from(index) else {
+        return 0;
+    };
+    let Some(stat) = pager.scan_stats().get(index) else {
+        return 0;
+    };
+    match op {
+        SQLITE_SCANSTAT_NLOOP => {
+            // SAFETY: out points to an int per the status code contract.
+            unsafe { *out.cast::<c_int>() = c_int::try_from(stat.n_loop).unwrap_or(c_int::MAX) };
+        }
+        SQLITE_SCANSTAT_NVISIT => {
+            // SAFETY: as above.
+            unsafe { *out.cast::<c_int>() = c_int::try_from(stat.n_visit).unwrap_or(c_int::MAX) };
+        }
+        SQLITE_SCANSTAT_EST => {
+            // No planner estimate exists; the visited count is the best
+            // available figure.
+            // SAFETY: out points to a double per the status code contract.
+            unsafe { *out.cast::<f64>() = stat.n_visit as f64 };
+        }
+        SQLITE_SCANSTAT_NAME | SQLITE_SCANSTAT_EXPLAIN => {
+            let text = if op == SQLITE_SCANSTAT_NAME {
+                stat.name.clone()
+            } else {
+                format!("SCAN {}", stat.name)
+            };
+            statement
+                .scan_cache
+                .push(CString::new(text).unwrap_or_default());
+            let pointer = statement
+                .scan_cache
+                .last()
+                .map_or(std::ptr::null(), |text| text.as_ptr());
+            // SAFETY: out points to a char* per the status code contract; the
+            // string lives in the statement cache.
+            unsafe { *out.cast::<*const c_char>() = pointer };
+        }
+        SQLITE_SCANSTAT_SELECTID => {
+            // SAFETY: out points to an int per the status code contract.
+            unsafe { *out.cast::<c_int>() = 0 };
+        }
+        SQLITE_SCANSTAT_PARENTID => {
+            let parent = stat
+                .parent
+                .map_or(-1, |parent| c_int::try_from(parent).unwrap_or(c_int::MAX));
+            // SAFETY: out points to an int per the status code contract.
+            unsafe { *out.cast::<c_int>() = parent };
+        }
+        SQLITE_SCANSTAT_NCYCLE => {
+            // SAFETY: out points to a sqlite3_int64 per the status code
+            // contract.
+            unsafe { *out.cast::<i64>() = 0 };
+        }
+        _ => return 0,
+    }
+    1
+}
+
+/// Resets a statement's scan statistics (`sqlite3_stmt_scanstatus_reset`).
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_scanstatus_reset(stmt: *mut sqlite3_stmt) {
+    // SAFETY: stmt is NULL or valid per the caller contract.
+    let Some(statement) = (unsafe { stmt_mut(stmt) }) else {
+        return;
+    };
+    statement.scan_cache.clear();
+    if statement.db.is_null() {
+        return;
+    }
+    // SAFETY: the connection outlives its statements per the C API contract.
+    let db = unsafe { &mut *statement.db };
+    if let Some(pager) = db.pager.as_mut() {
+        pager.reset_scan_stats();
+    }
 }

@@ -206,6 +206,19 @@ pub struct SubqueryColumn {
 /// The executor implements this by running a query against the pager; plain
 /// expression evaluation has no way to run SQL and rejects subqueries.
 pub trait SubqueryHooks {
+    /// Consults the host execution-control callbacks, when the host has any.
+    ///
+    /// The executor calls this between operations so `sqlite3_interrupt` and
+    /// progress handlers can stop a long-running statement.
+    fn check_control(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Resolves a collation name, asking the host for unknown ones.
+    fn resolve_collation(&mut self, name: &str) -> Option<Collation> {
+        Collation::from_name(name)
+    }
+
     /// Runs `query` in the scope `context`.
     ///
     /// Returns one metadata entry per result column and the rows. With
@@ -218,8 +231,10 @@ pub trait SubqueryHooks {
         first_row_only: bool,
     ) -> Result<(Vec<SubqueryColumn>, Vec<Vec<Value>>)>;
 
-    /// Evaluates a function that needs access to the database, if this hook
-    /// provides one.
+    /// Evaluates a function that needs access to the database, or that the
+    /// host registered at run time, if this hook provides one.
+    ///
+    /// Returning None falls back to the engine's built-in functions.
     fn call_function(&mut self, _name: &str, _args: &[Value]) -> Option<Result<Value>> {
         None
     }
@@ -302,6 +317,7 @@ pub fn eval_with(
         expr = inner.as_ref();
     }
     let _guard = DepthGuard::enter()?;
+    hooks.check_control()?;
     Ok(match expr {
         Expr::Literal(literal) | Expr::TriggerValue { literal, .. } => literal_value(literal),
         Expr::Parameter(_) => Value::Null,
@@ -339,7 +355,7 @@ pub fn eval_with(
         }
         Expr::Row(_) => return Err(Error::Message("row value misused".to_owned())),
         Expr::Collate { expr, collation } => {
-            if Collation::from_name(collation).is_none() {
+            if hooks.resolve_collation(collation).is_none() {
                 return Err(Error::Collation(collation.clone()));
             }
             eval_with(expr, context, hooks)?
@@ -1723,11 +1739,12 @@ fn eval_operand(
             expr,
         } => eval_operand(expr, context, hooks),
         Expr::Collate { expr, collation } => {
-            if Collation::from_name(collation).is_none() {
+            let resolved = hooks.resolve_collation(collation);
+            if resolved.is_none() {
                 return Err(Error::Collation(collation.clone()));
             }
             let mut operand = eval_operand(expr, context, hooks)?;
-            operand.collation = Collation::from_name(collation);
+            operand.collation = resolved;
             Ok(operand)
         }
         _ => Ok(Operand {

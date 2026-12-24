@@ -23,7 +23,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let filter = update.filter.as_ref();
 
-    let collations = column_collations(&def)?;
+    let collations = column_collations(pager, &def)?;
     let affinities = column_affinities(&def);
     let indexes = load_indexes(pager, &update.table, &def)?;
     let assigned: Vec<String> = update
@@ -314,6 +314,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     return Err(Error::Conflict {
                         action: other,
                         message,
+                        primary_key: true,
                     });
                 }
             }
@@ -384,6 +385,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     return Err(Error::Conflict {
                         action: other,
                         message,
+                        primary_key: false,
                     });
                 }
             }
@@ -410,11 +412,24 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             }
         }
 
+        pager.notify_preupdate(
+            crate::storage::pager::ChangeOp::Update,
+            &update.table,
+            rowid,
+            new_rowid,
+            Some(&current),
+            Some(&resolved),
+        );
         insert_index_entries(pager, &indexes, &resolved, Some(new_rowid), &def)?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         let payload = encode_stored(&def, &new_values, pager.header().text_encoding);
         BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;
         eval::record_row_change();
+        pager.notify_update(
+            crate::storage::pager::ChangeOp::Update,
+            &update.table,
+            new_rowid,
+        );
         check_child_foreign_keys(
             pager,
             &update.table,
@@ -464,7 +479,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
     let _changes = eval::DmlGuard::enter();
     let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
     let filter = update.filter.as_ref();
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let affinities = column_affinities(def);
     let indexes = load_indexes(pager, &update.table, def)?;
     let assigned: Vec<String> = update
@@ -651,12 +666,13 @@ pub(in crate::exec) fn execute_update_without_rowid(
                 other => {
                     let message =
                         match without_rowid_source_error(source, &update.table, def, &indexes) {
-                            Error::Constraint(message) => message,
+                            Error::Constraint(message) | Error::PrimaryKey(message) => message,
                             other => return Err(other),
                         };
                     return Err(Error::Conflict {
                         action: other,
                         message,
+                        primary_key: matches!(source, ConflictSource::Rowid),
                     });
                 }
             }
@@ -665,6 +681,14 @@ pub(in crate::exec) fn execute_update_without_rowid(
             continue;
         }
 
+        pager.notify_preupdate(
+            crate::storage::pager::ChangeOp::Update,
+            &update.table,
+            0,
+            0,
+            Some(&after_before),
+            Some(&new_values),
+        );
         // A no-op UPDATE keeps the stored row and its index entries.
         let unchanged = without_rowid_same_pk(def, &key_info, &after_before, &new_values)
             && without_rowid_payload(def, &after_before, pager.header().text_encoding)

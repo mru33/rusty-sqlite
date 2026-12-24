@@ -148,6 +148,15 @@ pub(in crate::exec) fn execute_parsed(
     pager: &mut Pager,
     statement: &Statement,
 ) -> Result<QueryResult> {
+    // Execution control (interrupt, progress) is consulted only while a
+    // statement runs, not while it is prepared.
+    pager.begin_exec();
+    let result = execute_parsed_inner(pager, statement);
+    pager.end_exec();
+    result
+}
+
+fn execute_parsed_inner(pager: &mut Pager, statement: &Statement) -> Result<QueryResult> {
     // `now` must be the same for every date/time function in the statement.
     let _now = eval::functions::date::StatementNowGuard::enter();
     // Shell extension functions keep per-statement state (stmtrand).
@@ -310,6 +319,7 @@ pub(in crate::exec) fn execute_statement(
     statement: &Statement,
 ) -> Result<QueryResult> {
     vtab::fts5_clear_state();
+    pager.exec_check()?;
     // Every statement level is tracked so nested trigger programs share the
     // outermost statement's AUTOINCREMENT counters, and only that outermost
     // level writes them back to sqlite_sequence.
@@ -613,7 +623,7 @@ fn execute_reindex(pager: &mut Pager, schema: Option<&str>, name: Option<&str>) 
     {
         return Ok(());
     }
-    if schema.is_none() && Collation::from_name(name).is_some() {
+    if schema.is_none() && pager.resolve_collation("main", name).is_some() {
         return Ok(());
     }
     Err(Error::Message(

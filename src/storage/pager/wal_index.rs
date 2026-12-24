@@ -153,6 +153,21 @@ impl Pager {
         self.savepoints.clear();
         self.original_pages = self.db_size_pages;
 
+        // A registered WAL hook replaces the automatic checkpoint policy,
+        // as SQLite documents. Its error code propagates even though the
+        // commit already happened.
+        let frames = self.wal.as_ref().map_or(0, Wal::mx_frame);
+        let hook_code = self
+            .change_hooks
+            .as_mut()
+            .and_then(|hooks| hooks.wal("main", frames));
+        if let Some(code) = hook_code {
+            if code != 0 {
+                return Err(Error::Callback(code));
+            }
+            return Ok(());
+        }
+
         // Bound the log's growth like SQLite's automatic checkpoint. A
         // failed checkpoint keeps the WAL authoritative, so it loses
         // nothing.

@@ -26,12 +26,16 @@ pub enum Error {
     AmbiguousColumn(String),
     /// A constraint was violated.
     Constraint(String),
+    /// A primary key or rowid constraint was violated.
+    PrimaryKey(String),
     /// A constraint was violated under an explicit conflict action.
     Conflict {
         /// How the statement should react.
         action: crate::sql::ast::ConflictAction,
         /// The SQLite-style constraint message.
         message: String,
+        /// Whether the conflict was on the primary key or rowid.
+        primary_key: bool,
     },
     /// A SQL function does not exist.
     Function(String),
@@ -48,6 +52,11 @@ pub enum Error {
     },
     /// The database is full (`SQLITE_FULL`).
     Full,
+    /// Execution was aborted by `sqlite3_interrupt` or a progress handler
+    /// (`SQLITE_INTERRUPT`).
+    Interrupted,
+    /// A host callback returned an error code (opaque to the engine).
+    Callback(i32),
 }
 
 impl fmt::Display for Error {
@@ -63,7 +72,9 @@ impl fmt::Display for Error {
             Self::TableNotFound(name) => write!(f, "no such table: {name}"),
             Self::NoSuchColumn(name) => write!(f, "no such column: {name}"),
             Self::AmbiguousColumn(name) => write!(f, "ambiguous column name: {name}"),
-            Self::Constraint(message) | Self::Conflict { message, .. } => {
+            Self::Constraint(message)
+            | Self::PrimaryKey(message)
+            | Self::Conflict { message, .. } => {
                 write!(f, "constraint failed: {message}")
             }
             Self::Function(name) => write!(f, "no such function: {name}"),
@@ -77,6 +88,8 @@ impl fmt::Display for Error {
                 }
             }
             Self::Full => write!(f, "database or disk is full"),
+            Self::Interrupted => write!(f, "interrupted"),
+            Self::Callback(code) => write!(f, "callback failed with code {code}"),
         }
     }
 }

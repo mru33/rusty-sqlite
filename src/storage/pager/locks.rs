@@ -84,6 +84,7 @@ impl Pager {
     }
 
     /// Opens a plain filesystem path read-only.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn open_plain_with_config(
         path: impl AsRef<Path>,
         config: LockConfig,
@@ -187,6 +188,17 @@ impl Pager {
             temp: None,
             settings: super::header::PragmaSettings::default(),
             virtual_tables: HashMap::new(),
+            exec_control: None,
+            exec_running: 0,
+            change_hooks: None,
+            dynamic_functions: None,
+            cache_hits: 0,
+            cache_misses: 0,
+            cache_writes: 0,
+            cache_peak_pages: 0,
+            autovacuum_pages: None,
+            collation_needed: None,
+            scan_stats: Vec::new(),
         })
     }
 
@@ -292,6 +304,7 @@ impl Pager {
     /// the WAL never holds the database lock that a checkpoint needs.
     ///
     /// The busy timeout applies while each lock is acquired.
+    #[allow(clippy::too_many_lines)]
     pub fn open_rw_with_config(path: impl AsRef<Path>, config: LockConfig) -> Result<Self> {
         if let Some(text) = path.as_ref().to_str()
             && let Some(spec) = super::attach::parse_uri(text)?
@@ -316,6 +329,7 @@ impl Pager {
     }
 
     /// Opens a plain filesystem path for reading and writing.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn open_rw_plain_with_config(
         path: impl AsRef<Path>,
         config: LockConfig,
@@ -432,6 +446,17 @@ impl Pager {
             temp: None,
             settings: super::header::PragmaSettings::default(),
             virtual_tables: HashMap::new(),
+            exec_control: None,
+            exec_running: 0,
+            change_hooks: None,
+            dynamic_functions: None,
+            cache_hits: 0,
+            cache_misses: 0,
+            cache_writes: 0,
+            cache_peak_pages: 0,
+            autovacuum_pages: None,
+            collation_needed: None,
+            scan_stats: Vec::new(),
         })
     }
 }

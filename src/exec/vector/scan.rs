@@ -16,6 +16,8 @@ use crate::{
 /// What a [`TableScan`] reads.
 #[derive(Debug, Clone)]
 pub struct ScanSpec {
+    /// Table name, for `sqlite3_stmt_scanstatus`.
+    pub name: String,
     /// Root page of the table b-tree.
     pub root: u32,
     /// Number of declared columns.
@@ -39,6 +41,7 @@ impl ScanSpec {
     #[must_use]
     pub fn new(root: u32, columns: usize) -> Self {
         Self {
+            name: String::new(),
             root,
             columns,
             alias_indices: Vec::new(),
@@ -132,6 +135,13 @@ impl BatchSource for TableScan {
 
         if rows.is_empty() {
             return Ok(None);
+        }
+        if !self.spec.name.is_empty() {
+            pager.record_scan(
+                &self.spec.name,
+                None,
+                i64::try_from(rows.len()).unwrap_or(i64::MAX),
+            );
         }
         Ok(Some(Batch::from_rows(&rows)))
     }

@@ -421,7 +421,7 @@ pub(in crate::exec) fn alter_add_column(
             new_column.name
         )));
     }
-    resolve_collation(new_column.collation.as_deref())?;
+    resolve_collation(pager, new_column.collation.as_deref())?;
     if def.strict {
         match new_column.type_name.as_deref() {
             None => {

@@ -7,18 +7,23 @@
 
 use std::ffi::{CStr, CString};
 use std::ptr;
+use std::sync::Mutex;
 
 use rusty_sqlite_ffi::{
-    SQLITE_ABORT, SQLITE_DONE, SQLITE_MISUSE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_TEXT,
-    SQLITE_UTF8, sqlite3, sqlite3_bind_int, sqlite3_bind_parameter_index,
+    SQLITE_ABORT, SQLITE_DONE, SQLITE_MISUSE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW,
+    SQLITE_SCANSTAT_EXPLAIN, SQLITE_SCANSTAT_NAME, SQLITE_SCANSTAT_NLOOP, SQLITE_SCANSTAT_NVISIT,
+    SQLITE_TEXT, SQLITE_UTF8, sqlite3, sqlite3_bind_int, sqlite3_bind_parameter_index,
     sqlite3_bind_parameter_name, sqlite3_bind_text, sqlite3_bind_value, sqlite3_bind_zeroblob,
-    sqlite3_busy_timeout, sqlite3_changes, sqlite3_close, sqlite3_column_blob,
-    sqlite3_column_bytes, sqlite3_column_database_name, sqlite3_column_decltype,
-    sqlite3_column_double, sqlite3_column_int, sqlite3_column_int64, sqlite3_column_text,
-    sqlite3_column_type, sqlite3_column_value, sqlite3_create_collation_v2,
-    sqlite3_create_function_v2, sqlite3_data_count, sqlite3_exec, sqlite3_expanded_sql,
-    sqlite3_finalize, sqlite3_free, sqlite3_last_insert_rowid, sqlite3_open, sqlite3_prepare_v2,
-    sqlite3_sql, sqlite3_step, sqlite3_stmt, sqlite3_total_changes,
+    sqlite3_busy_timeout, sqlite3_changes, sqlite3_close, sqlite3_collation_needed,
+    sqlite3_column_blob, sqlite3_column_bytes, sqlite3_column_database_name,
+    sqlite3_column_decltype, sqlite3_column_double, sqlite3_column_int, sqlite3_column_int64,
+    sqlite3_column_text, sqlite3_column_type, sqlite3_column_value, sqlite3_context,
+    sqlite3_context_db_handle, sqlite3_create_collation_v2, sqlite3_create_function_v2, sqlite3_create_window_function,
+    sqlite3_data_count, sqlite3_errmsg, sqlite3_exec, sqlite3_expanded_sql, sqlite3_finalize,
+    sqlite3_free, sqlite3_last_insert_rowid, sqlite3_open, sqlite3_overload_function,
+    sqlite3_prepare_v2, sqlite3_result_int64, sqlite3_sql, sqlite3_step, sqlite3_stmt,
+    sqlite3_stmt_scanstatus, sqlite3_stmt_scanstatus_reset, sqlite3_total_changes,
+    sqlite3_user_data, sqlite3_value, sqlite3_value_int64,
 };
 
 fn c(sql: &str) -> CString {
@@ -292,6 +297,424 @@ fn change_counters_and_last_rowid() {
     }
 }
 
+static NEEDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+unsafe extern "C" fn case_insensitive_compare(
+    _arg: *mut core::ffi::c_void,
+    n1: core::ffi::c_int,
+    a: *const core::ffi::c_void,
+    n2: core::ffi::c_int,
+    b: *const core::ffi::c_void,
+) -> core::ffi::c_int {
+    // SAFETY: the engine passes n valid bytes for each text argument.
+    let left = unsafe { std::slice::from_raw_parts(a.cast::<u8>(), n1.max(0) as usize) };
+    // SAFETY: as above.
+    let right = unsafe { std::slice::from_raw_parts(b.cast::<u8>(), n2.max(0) as usize) };
+    let left = String::from_utf8_lossy(left).to_ascii_lowercase();
+    let right = String::from_utf8_lossy(right).to_ascii_lowercase();
+    match left.cmp(&right) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+unsafe extern "C" fn on_collation_needed(
+    _arg: *mut core::ffi::c_void,
+    db: *mut sqlite3,
+    encoding: core::ffi::c_int,
+    name: *const core::ffi::c_char,
+) {
+    assert_eq!(encoding, SQLITE_UTF8);
+    // SAFETY: the engine passes a NUL-terminated name for the call.
+    let name = unsafe { CStr::from_ptr(name) };
+    let owned = name.to_string_lossy().into_owned();
+    NEEDED.lock().unwrap().push(owned.clone());
+    let c_name = CString::new(owned).unwrap();
+    // SAFETY: the connection and strings are valid during the callback; the
+    // callback registers the collation the C contract expects.
+    assert_eq!(
+        unsafe {
+            sqlite3_create_collation_v2(
+                db,
+                c_name.as_ptr(),
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(case_insensitive_compare),
+                None,
+            )
+        },
+        SQLITE_OK
+    );
+}
+
+#[test]
+fn scanstatus_reports_table_loops() {
+    // SAFETY: handles come from the API and out-pointers are live locals.
+    unsafe {
+        let db = open_memory();
+        assert_eq!(exec(db, "CREATE TABLE t(a)"), SQLITE_OK);
+        assert_eq!(exec(db, "INSERT INTO t VALUES (1),(2),(3)"), SQLITE_OK);
+
+        let sql = c("SELECT a FROM t WHERE a > 1");
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK
+        );
+        // Nothing is recorded before the statement runs.
+        let mut loop_count = -1;
+        assert_eq!(
+            sqlite3_stmt_scanstatus(stmt, 0, SQLITE_SCANSTAT_NLOOP, (&raw mut loop_count).cast()),
+            0
+        );
+        while sqlite3_step(stmt) == SQLITE_ROW {}
+
+        assert_eq!(
+            sqlite3_stmt_scanstatus(stmt, 0, SQLITE_SCANSTAT_NLOOP, (&raw mut loop_count).cast()),
+            1
+        );
+        assert_eq!(loop_count, 1);
+        let mut visit_count = -1;
+        assert_eq!(
+            sqlite3_stmt_scanstatus(
+                stmt,
+                0,
+                SQLITE_SCANSTAT_NVISIT,
+                (&raw mut visit_count).cast()
+            ),
+            1
+        );
+        assert_eq!(visit_count, 3);
+
+        let mut name: *const std::ffi::c_char = ptr::null();
+        assert_eq!(
+            sqlite3_stmt_scanstatus(stmt, 0, SQLITE_SCANSTAT_NAME, (&raw mut name).cast()),
+            1
+        );
+        assert_eq!(CStr::from_ptr(name).to_bytes(), b"t");
+        let mut explain: *const std::ffi::c_char = ptr::null();
+        assert_eq!(
+            sqlite3_stmt_scanstatus(stmt, 0, SQLITE_SCANSTAT_EXPLAIN, (&raw mut explain).cast()),
+            1
+        );
+        assert_eq!(CStr::from_ptr(explain).to_bytes(), b"SCAN t");
+
+        // An out-of-range loop index is unavailable.
+        assert_eq!(
+            sqlite3_stmt_scanstatus(
+                stmt,
+                99,
+                SQLITE_SCANSTAT_NLOOP,
+                (&raw mut loop_count).cast()
+            ),
+            0
+        );
+        // Resetting discards the recorded loops.
+        sqlite3_stmt_scanstatus_reset(stmt);
+        assert_eq!(
+            sqlite3_stmt_scanstatus(stmt, 0, SQLITE_SCANSTAT_NLOOP, (&raw mut loop_count).cast()),
+            0
+        );
+        sqlite3_finalize(stmt);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn overload_function_registers_an_invalid_placeholder() {
+    unsafe extern "C" fn square(
+        context: *mut sqlite3_context,
+        argc: core::ffi::c_int,
+        argv: *mut *mut sqlite3_value,
+    ) {
+        let mut value = 0;
+        if argc == 1 && !argv.is_null() {
+            // SAFETY: the engine passes argc valid argument pointers.
+            value = unsafe { sqlite3_value_int64(*argv) };
+        }
+        // SAFETY: context is the live invocation context.
+        unsafe { sqlite3_result_int64(context, value * value) };
+    }
+
+    // SAFETY: handles come from the API; the callback is valid forever.
+    unsafe {
+        let db = open_memory();
+        let name = c("overloaded");
+        assert_eq!(sqlite3_overload_function(db, name.as_ptr(), 1), SQLITE_OK);
+        // A second declaration for the same name and arity is a no-op.
+        assert_eq!(sqlite3_overload_function(db, name.as_ptr(), 1), SQLITE_OK);
+
+        // Calling the placeholder reports SQLite's "requested context" error.
+        assert_eq!(
+            exec(db, "SELECT overloaded(1)"),
+            rusty_sqlite_ffi::SQLITE_ERROR
+        );
+        let message = CStr::from_ptr(sqlite3_errmsg(db))
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            message.contains("unable to use function overloaded"),
+            "{message}"
+        );
+
+        // A real implementation replaces the placeholder.
+        assert_eq!(
+            sqlite3_create_function_v2(
+                db,
+                name.as_ptr(),
+                1,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(square),
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(exec(db, "SELECT overloaded(3)"), SQLITE_OK);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn collation_needed_registers_the_missing_collation() {
+    // SAFETY: handles come from the API; callbacks are valid forever.
+    unsafe {
+        let db = open_memory();
+        NEEDED.lock().unwrap().clear();
+        assert_eq!(
+            sqlite3_collation_needed(db, ptr::null_mut(), Some(on_collation_needed)),
+            SQLITE_OK
+        );
+        let sql = c("SELECT 'abc' = 'ABC' COLLATE AUTO");
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK
+        );
+        assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+        assert_eq!(sqlite3_column_int64(stmt, 0), 1);
+        sqlite3_finalize(stmt);
+        assert_eq!(NEEDED.lock().unwrap().as_slice(), ["AUTO"]);
+
+        // Once registered, the callback is not asked again.
+        assert_eq!(exec(db, "SELECT 'abc' = 'ABC' COLLATE AUTO"), SQLITE_OK);
+        assert_eq!(NEEDED.lock().unwrap().len(), 1);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn registered_collation_orders_rows() {
+    unsafe extern "C" fn reverse(
+        _arg: *mut core::ffi::c_void,
+        n1: core::ffi::c_int,
+        a: *const core::ffi::c_void,
+        n2: core::ffi::c_int,
+        b: *const core::ffi::c_void,
+    ) -> core::ffi::c_int {
+        // SAFETY: the engine passes n valid bytes for each text argument.
+        let left = unsafe { std::slice::from_raw_parts(a.cast::<u8>(), n1.max(0) as usize) };
+        // SAFETY: as above.
+        let right = unsafe { std::slice::from_raw_parts(b.cast::<u8>(), n2.max(0) as usize) };
+        match right.cmp(left) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
+    }
+
+    // SAFETY: handles come from the API; the callback is valid forever.
+    unsafe {
+        let db = open_memory();
+        let name = c("REVERSE");
+        assert_eq!(
+            sqlite3_create_collation_v2(
+                db,
+                name.as_ptr(),
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(reverse),
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(
+            exec(db, "CREATE TABLE t(x TEXT COLLATE REVERSE)"),
+            SQLITE_OK
+        );
+        assert_eq!(
+            exec(db, "INSERT INTO t VALUES ('a'),('b'),('c')"),
+            SQLITE_OK
+        );
+
+        let sql = c("SELECT x FROM t ORDER BY x");
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK
+        );
+        let mut rows = Vec::new();
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            // The current row has one text column; the enclosing block is
+            // unsafe.
+            let text = CStr::from_ptr(sqlite3_column_text(stmt, 0).cast());
+            rows.push(text.to_string_lossy().into_owned());
+        }
+        sqlite3_finalize(stmt);
+        assert_eq!(rows, ["c", "b", "a"]);
+
+        // Unregistering makes the name unknown to later statements.
+        assert_eq!(
+            sqlite3_create_collation_v2(
+                db,
+                name.as_ptr(),
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(
+            exec(db, "SELECT x FROM t ORDER BY x"),
+            rusty_sqlite_ffi::SQLITE_ERROR
+        );
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn registered_scalar_function_is_callable() {
+    unsafe extern "C" fn triple(
+        context: *mut sqlite3_context,
+        argc: core::ffi::c_int,
+        argv: *mut *mut sqlite3_value,
+    ) {
+        let mut value = 0;
+        if argc == 1 && !argv.is_null() {
+            // SAFETY: the engine passes argc valid argument pointers.
+            value = unsafe { sqlite3_value_int64(*argv) };
+        }
+        // SAFETY: context is the live invocation context.
+        unsafe { sqlite3_result_int64(context, value * 3) };
+    }
+    unsafe extern "C" fn app_data(
+        context: *mut sqlite3_context,
+        _argc: core::ffi::c_int,
+        _argv: *mut *mut sqlite3_value,
+    ) {
+        // SAFETY: context is the live invocation context.
+        let pointer = unsafe { sqlite3_user_data(context) } as i64;
+        unsafe { sqlite3_result_int64(context, pointer) };
+    }
+    unsafe extern "C" fn db_pointer(
+        context: *mut sqlite3_context,
+        _argc: core::ffi::c_int,
+        _argv: *mut *mut sqlite3_value,
+    ) {
+        // SAFETY: context is the live invocation context.
+        let db = unsafe { sqlite3_context_db_handle(context) } as usize as i64;
+        unsafe { sqlite3_result_int64(context, db) };
+    }
+
+    /// Runs `sql` and returns the first column of its first row.
+    unsafe fn first_int(db: *mut sqlite3, sql: &str) -> i64 {
+        let sql = c(sql);
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        // SAFETY: db is live and the out-pointers are writable locals.
+        assert_eq!(
+            unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) },
+            SQLITE_OK
+        );
+        // SAFETY: stmt is live until finalized.
+        assert_eq!(unsafe { sqlite3_step(stmt) }, SQLITE_ROW);
+        let value = unsafe { sqlite3_column_int64(stmt, 0) };
+        unsafe { sqlite3_finalize(stmt) };
+        value
+    }
+
+    // SAFETY: handles come from the API; the callbacks are valid forever.
+    unsafe {
+        let db = open_memory();
+        let name = c("triple");
+        assert_eq!(
+            sqlite3_create_function_v2(
+                db,
+                name.as_ptr(),
+                1,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(triple),
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(first_int(db, "SELECT triple(7)"), 21);
+        // Registered functions see their application data and connection.
+        let data = c("appdata");
+        assert_eq!(
+            sqlite3_create_function_v2(
+                db,
+                data.as_ptr(),
+                0,
+                SQLITE_UTF8,
+                42usize as *mut core::ffi::c_void,
+                Some(app_data),
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(first_int(db, "SELECT appdata()"), 42);
+        let pointer = c("dbpointer");
+        assert_eq!(
+            sqlite3_create_function_v2(
+                db,
+                pointer.as_ptr(),
+                0,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(db_pointer),
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(first_int(db, "SELECT dbpointer()"), db as usize as i64);
+
+        // Wrong arity is not the registered function: "no such function".
+        assert_eq!(
+            exec(db, "SELECT triple(1, 2)"),
+            rusty_sqlite_ffi::SQLITE_ERROR
+        );
+
+        // Unregistering removes it.
+        assert_eq!(
+            sqlite3_create_function_v2(
+                db,
+                name.as_ptr(),
+                1,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                None,
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(exec(db, "SELECT triple(7)"), rusty_sqlite_ffi::SQLITE_ERROR);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
 #[test]
 fn function_and_collation_registration() {
     unsafe extern "C" fn scalar(
@@ -425,6 +848,62 @@ fn column_text_of_text_value() {
         );
         assert_eq!(sqlite3_column_bytes(stmt, 0), 3);
         assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn window_function_registration_is_stored_and_destroyed() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static DESTROYED: AtomicI32 = AtomicI32::new(0);
+    unsafe extern "C" fn step(
+        _ctx: *mut sqlite3_context,
+        _argc: core::ffi::c_int,
+        _argv: *mut *mut sqlite3_value,
+    ) {
+    }
+    unsafe extern "C" fn value(ctx: *mut sqlite3_context) {
+        // SAFETY: ctx is the live invocation context.
+        unsafe { sqlite3_result_int64(ctx, 0) };
+    }
+    unsafe extern "C" fn destroy(_pointer: *mut core::ffi::c_void) {
+        DESTROYED.fetch_add(1, Ordering::SeqCst);
+    }
+    // SAFETY: handles come from the API; callbacks are valid for the process.
+    unsafe {
+        let db = open_memory();
+        let name = c("mywin");
+        assert_eq!(
+            sqlite3_create_window_function(
+                db,
+                name.as_ptr(),
+                1,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(step),
+                Some(value),
+                Some(value),
+                Some(step),
+                Some(destroy),
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(
+            sqlite3_create_window_function(
+                db,
+                name.as_ptr(),
+                1,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert!(DESTROYED.load(Ordering::SeqCst) >= 1);
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }
 }

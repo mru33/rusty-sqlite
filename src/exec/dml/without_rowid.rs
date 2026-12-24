@@ -146,7 +146,7 @@ pub(in crate::exec) fn without_rowid_key_info(
         }
         seen.push((pk.column, collation.clone()));
         fields.push(KeyField::new(
-            resolve_collation(collation.as_deref())?,
+            resolve_collation_known(collation.as_deref())?,
             pk.descending,
         ));
     }
@@ -186,7 +186,7 @@ pub(in crate::exec) fn without_rowid_pk_error(def: &TableDef, table: &str) -> Er
         .iter()
         .map(|&column| def.columns[column].name.clone())
         .collect();
-    unique_constraint_error(table, &columns)
+    primary_key_constraint_error(table, &columns)
 }
 
 /// Rejects WITHOUT ROWID primary keys the current key comparison cannot
@@ -409,7 +409,7 @@ pub(in crate::exec) fn replace_delete_without_rowid_row(
     values: &[Value],
     fire: bool,
 ) -> Result<bool> {
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let old_image = RowImage::collated(columns.to_vec(), values.to_vec(), None, collations);
     let event = TriggerEvent::Delete;
     if fire
@@ -465,7 +465,7 @@ pub(in crate::exec) fn without_rowid_upsert_update(
         .iter()
         .map(|column| column.name.clone())
         .collect();
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let affinities = column_affinities(def);
     let excluded_hidden = vec![true; columns.len()];
     let scope = [
@@ -650,7 +650,7 @@ pub(in crate::exec) fn execute_insert_without_rowid(
             .collect::<Result<_>>()?
     };
     let affinities = column_affinities(def);
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let columns: Vec<String> = def
         .columns
         .iter()
@@ -756,6 +756,14 @@ pub(in crate::exec) fn execute_insert_without_rowid(
                 }
             }
             let Some((source, conflict_values)) = hit else {
+                pager.notify_preupdate(
+                    crate::storage::pager::ChangeOp::Insert,
+                    table_name,
+                    0,
+                    0,
+                    None,
+                    Some(&values),
+                );
                 let payload = without_rowid_payload(def, &values, pager.header().text_encoding);
                 BtreeWriter::index_with_key_info(pager, root, table_key.clone())
                     .insert_entry(&payload)?;
@@ -813,12 +821,13 @@ pub(in crate::exec) fn execute_insert_without_rowid(
                 other => {
                     let message =
                         match without_rowid_source_error(source, table_name, def, &indexes) {
-                            Error::Constraint(message) => message,
+                            Error::Constraint(message) | Error::PrimaryKey(message) => message,
                             other => return Err(other),
                         };
                     return Err(Error::Conflict {
                         action: other,
                         message,
+                        primary_key: matches!(source, ConflictSource::Rowid),
                     });
                 }
             }

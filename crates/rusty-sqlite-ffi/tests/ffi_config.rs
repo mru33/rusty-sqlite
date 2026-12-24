@@ -9,10 +9,11 @@ use std::sync::{
 };
 
 use rusty_sqlite_ffi::{
-    SQLITE_CONFIG_LOG, SQLITE_OK, SQLITE_TXN_NONE, SQLITE_TXN_READ, sqlite3, sqlite3_close,
-    sqlite3_config, sqlite3_errcode, sqlite3_errmsg, sqlite3_exec, sqlite3_get_autocommit,
-    sqlite3_get_clientdata, sqlite3_interrupt, sqlite3_is_interrupted, sqlite3_log, sqlite3_open,
-    sqlite3_set_clientdata, sqlite3_set_errmsg, sqlite3_txn_state,
+    SQLITE_CONFIG_LOG, SQLITE_INTERRUPT, SQLITE_OK, SQLITE_TXN_NONE, SQLITE_TXN_READ, sqlite3,
+    sqlite3_close, sqlite3_config, sqlite3_errcode, sqlite3_errmsg, sqlite3_exec,
+    sqlite3_get_autocommit, sqlite3_get_clientdata, sqlite3_interrupt, sqlite3_is_interrupted,
+    sqlite3_log, sqlite3_open, sqlite3_progress_handler, sqlite3_set_clientdata,
+    sqlite3_set_errmsg, sqlite3_txn_state,
 };
 
 fn c(text: &str) -> CString {
@@ -49,6 +50,12 @@ fn autocommit_txn_state_and_interrupt() {
         assert_eq!(exec(db, "BEGIN"), SQLITE_OK);
         assert_eq!(sqlite3_get_autocommit(db), 0);
         assert_eq!(sqlite3_txn_state(db, ptr::null()), SQLITE_TXN_READ);
+        assert_eq!(exec(db, "CREATE TABLE t(a)"), rusty_sqlite_ffi::SQLITE_OK);
+        assert_eq!(exec(db, "INSERT INTO t VALUES(1)"), rusty_sqlite_ffi::SQLITE_OK);
+        assert_eq!(
+            sqlite3_txn_state(db, ptr::null()),
+            rusty_sqlite_ffi::SQLITE_TXN_WRITE
+        );
         assert_eq!(exec(db, "COMMIT"), SQLITE_OK);
         assert_eq!(sqlite3_get_autocommit(db), 1);
 
@@ -105,6 +112,73 @@ fn set_errmsg_overrides_diagnostics() {
             SQLITE_OK
         );
         assert!(!CStr::from_ptr(sqlite3_errmsg(db)).to_bytes().is_empty());
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+static PROGRESS_CALLS: AtomicI32 = AtomicI32::new(0);
+
+unsafe extern "C" fn progress_count(_argument: *mut std::ffi::c_void) -> i32 {
+    PROGRESS_CALLS.fetch_add(1, Ordering::SeqCst);
+    0
+}
+
+unsafe extern "C" fn progress_abort(_argument: *mut std::ffi::c_void) -> i32 {
+    PROGRESS_CALLS.fetch_add(1, Ordering::SeqCst);
+    1
+}
+
+unsafe extern "C" fn progress_interrupt(argument: *mut std::ffi::c_void) -> i32 {
+    // SAFETY: the test registers the connection itself as the argument and it
+    // stays open for the whole statement.
+    unsafe { sqlite3_interrupt(argument.cast()) };
+    0
+}
+
+#[test]
+fn progress_handler_runs_and_aborts() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+        assert_eq!(exec(db, "CREATE TABLE t(a)"), SQLITE_OK);
+        assert_eq!(
+            exec(
+                db,
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<200) \
+                 INSERT INTO t SELECT x FROM c"
+            ),
+            SQLITE_OK
+        );
+
+        // A callback that keeps returning 0 observes the statement.
+        PROGRESS_CALLS.store(0, Ordering::SeqCst);
+        sqlite3_progress_handler(db, 1, Some(progress_count), ptr::null_mut());
+        assert_eq!(exec(db, "SELECT a FROM t WHERE a > 0"), SQLITE_OK);
+        // The callback runs repeatedly while the statement scans rows, not
+        // only once at statement entry.
+        assert!(PROGRESS_CALLS.load(Ordering::SeqCst) > 1);
+
+        // A non-zero return aborts the running statement.
+        PROGRESS_CALLS.store(0, Ordering::SeqCst);
+        sqlite3_progress_handler(db, 1, Some(progress_abort), ptr::null_mut());
+        assert_eq!(
+            exec(db, "SELECT count(*) FROM t WHERE a > 0"),
+            SQLITE_INTERRUPT
+        );
+        assert!(PROGRESS_CALLS.load(Ordering::SeqCst) > 0);
+
+        // Interrupting from inside the callback also stops the statement, and
+        // the interrupt flag is cleared once it has taken effect.
+        sqlite3_progress_handler(db, 1, Some(progress_interrupt), db.cast());
+        assert_eq!(
+            exec(db, "SELECT count(*) FROM t WHERE a > 0"),
+            SQLITE_INTERRUPT
+        );
+        assert_eq!(sqlite3_is_interrupted(db), 0);
+
+        // Removing the handler restores normal execution.
+        sqlite3_progress_handler(db, 0, None, ptr::null_mut());
+        assert_eq!(exec(db, "SELECT count(*) FROM t"), SQLITE_OK);
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }
 }

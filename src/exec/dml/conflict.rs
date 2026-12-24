@@ -2,12 +2,21 @@
 use super::*;
 
 pub(in crate::exec) fn unique_constraint_error(table: &str, columns: &[String]) -> Error {
+    Error::Constraint(unique_constraint_message(table, columns))
+}
+
+/// The UNIQUE constraint error for a primary key or rowid conflict.
+pub(in crate::exec) fn primary_key_constraint_error(table: &str, columns: &[String]) -> Error {
+    Error::PrimaryKey(unique_constraint_message(table, columns))
+}
+
+fn unique_constraint_message(table: &str, columns: &[String]) -> String {
     let list = columns
         .iter()
         .map(|column| format!("{table}.{column}"))
         .collect::<Vec<_>>()
         .join(", ");
-    Error::Constraint(format!("UNIQUE constraint failed: {list}"))
+    format!("UNIQUE constraint failed: {list}")
 }
 
 /// Checks the rowid alias first, then the unique indexes newest-first.
@@ -24,7 +33,7 @@ pub(in crate::exec) fn check_rowid_conflict(
             || "rowid".to_owned(),
             |index| def.columns[index].name.clone(),
         );
-        return Err(unique_constraint_error(table, &[column]));
+        return Err(primary_key_constraint_error(table, &[column]));
     }
     Ok(())
 }
@@ -294,7 +303,7 @@ pub(in crate::exec) fn upsert_update(
         .iter()
         .map(|column| column.name.clone())
         .collect();
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let affinities = column_affinities(def);
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let existing_resolved = image_values(existing_values, alias_index, existing_rowid);
@@ -444,10 +453,19 @@ pub(in crate::exec) fn upsert_update(
     }
     delete_index_entries(pager, indexes, &current, Some(existing_rowid), def)?;
     check_index_conflicts(pager, indexes, &resolved, table, def)?;
+    pager.notify_preupdate(
+        crate::storage::pager::ChangeOp::Update,
+        table,
+        existing_rowid,
+        new_rowid,
+        Some(&existing_resolved),
+        Some(&resolved),
+    );
     insert_index_entries(pager, indexes, &resolved, Some(new_rowid), def)?;
     BtreeWriter::table(pager, root).delete_row(existing_rowid)?;
     let payload = encode_stored(def, &new_values, pager.header().text_encoding);
     BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;
+    pager.notify_update(crate::storage::pager::ChangeOp::Update, table, new_rowid);
     check_child_foreign_keys(pager, table, def, &resolved, Some(&assigned_indices))?;
     parent_foreign_key_actions(pager, table, def, &current, Some(&resolved))?;
 
@@ -482,7 +500,16 @@ pub(in crate::exec) fn upsert_update(
 /// Turns a constraint error into one carrying a conflict action.
 pub(in crate::exec) fn as_conflict(err: Error, action: ConflictAction) -> Error {
     match err {
-        Error::Constraint(message) => Error::Conflict { action, message },
+        Error::Constraint(message) => Error::Conflict {
+            action,
+            message,
+            primary_key: false,
+        },
+        Error::PrimaryKey(message) => Error::Conflict {
+            action,
+            message,
+            primary_key: true,
+        },
         other => other,
     }
 }

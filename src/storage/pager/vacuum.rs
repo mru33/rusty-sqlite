@@ -134,7 +134,26 @@ impl Pager {
             // map has to follow the b-tree.
             return self.rebuild_pointer_map();
         }
-        self.vacuum_steps(None).map(|_removed| ())
+        if self.autovacuum_pages.is_none() {
+            // Default behaviour: vacuum every free page.
+            return self.vacuum_steps(None).map(|_removed| ());
+        }
+        let free_pages = self.header.freelist_pages;
+        let db_pages = self.db_size_pages;
+        let page_size = self.header.page_size;
+        let remove = match self.autovacuum_pages.as_mut() {
+            Some(callback) => callback.autovacuum_pages("main", db_pages, free_pages, page_size),
+            None => free_pages,
+        };
+        if remove == 0 {
+            return Ok(());
+        }
+        let cap = if remove >= free_pages {
+            None
+        } else {
+            Some(remove)
+        };
+        self.vacuum_steps(cap).map(|_removed| ())
     }
 
     /// Removes up to `max_pages` pages from the end of the database,

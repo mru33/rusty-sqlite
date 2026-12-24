@@ -198,7 +198,7 @@ pub(in crate::exec) fn compute_generated(
         .iter()
         .map(|column| column.name.clone())
         .collect();
-    let collations = column_collations(def)?;
+    let collations = column_collations_known(def)?;
     let affinities = column_affinities(def);
     let alias = def.columns.iter().position(|column| column.rowid_alias);
     let saved_alias = alias.and_then(|index| values.get(index).cloned());
@@ -347,7 +347,7 @@ pub(in crate::exec) fn check_constraints(
         .map(|column| column.name.clone())
         .collect();
     let affinities = column_affinities(def);
-    let collations = column_collations(def)?;
+    let collations = column_collations_known(def)?;
     let scope = [TableRow {
         name: table,
         columns: &columns,

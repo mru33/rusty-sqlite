@@ -21,7 +21,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
     let filter = delete.filter.as_ref();
 
     let indexes = load_indexes(pager, &delete.table, &def)?;
-    let collations = column_collations(&def)?;
+    let collations = column_collations(pager, &def)?;
     let affinities = column_affinities(&def);
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let event = TriggerEvent::Delete;
@@ -91,9 +91,22 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         let Some(current) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
             continue;
         };
+        pager.notify_preupdate(
+            crate::storage::pager::ChangeOp::Delete,
+            &delete.table,
+            rowid,
+            0,
+            Some(&current),
+            None,
+        );
         delete_index_entries(pager, &indexes, &current, Some(rowid), &def)?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         eval::record_row_change();
+        pager.notify_update(
+            crate::storage::pager::ChangeOp::Delete,
+            &delete.table,
+            rowid,
+        );
         parent_foreign_key_actions(pager, &delete.table, &def, &current, None)?;
         if !delete.returning.is_empty() {
             returned.push(eval_returning(
@@ -135,7 +148,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
     let _changes = eval::DmlGuard::enter();
     let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
     let filter = delete.filter.as_ref();
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let affinities = column_affinities(def);
     // WHERE is evaluated once against the snapshot; the primary keys it
     // selects are then processed against the live tree one at a time.
@@ -198,6 +211,14 @@ pub(in crate::exec) fn execute_delete_without_rowid(
         let Some(current) = without_rowid_lookup(pager, root, def, &values)? else {
             continue;
         };
+        pager.notify_preupdate(
+            crate::storage::pager::ChangeOp::Delete,
+            &delete.table,
+            0,
+            0,
+            Some(&current),
+            None,
+        );
         delete_without_rowid_row(pager, root, def, &indexes, &current)?;
         eval::record_row_change();
         parent_foreign_key_actions(pager, &delete.table, def, &current, None)?;

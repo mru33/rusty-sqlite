@@ -1,10 +1,13 @@
-//! Connection configuration: `sqlite3_db_config`, limits, interrupt and the
-//! busy-handler registration.
+//! Connection configuration: `sqlite3_db_config`, limits, interrupt,
+//! progress handlers, busy-handler registration, diagnostics, file controls
+//! and db status.
 //!
-//! The engine does not expose a busy handler, a limits table, or an interrupt
-//! flag, so this module keeps them on the FFI connection. Limits that the FFI
-//! layer can enforce itself (SQL text length and parameter count) are checked
-//! in the statement layer; the rest are recorded and documented as advisory.
+//! Limits are stored per connection. The statement layer enforces SQL text
+//! length, variable number, column count, expression depth, compound terms,
+//! function arguments and attached databases; bindings and zeroblobs enforce
+//! the blob length limit. The remaining limit categories are recorded for
+//! `sqlite3_limit` queries. Interrupt and progress callbacks are wired into
+//! the pager through [`Pager::set_exec_control`].
 
 use core::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -80,8 +83,8 @@ pub(crate) fn default_limits() -> [c_int; LIMIT_COUNT] {
         2000,
         1000,
         500,
-        250_000,
-        127,
+        250_000_000,
+        1000,
         10,
         50_000,
         32_766,
@@ -230,9 +233,12 @@ pub unsafe extern "C" fn sqlite3_db_config(
 /// Changes or queries a connection limit (`sqlite3_limit`).
 ///
 /// A negative `new_value` queries without changing anything. Out-of-range
-/// limit ids return -1. The FFI layer enforces `SQLITE_LIMIT_SQL_LENGTH` while
-/// preparing and `SQLITE_LIMIT_VARIABLE_NUMBER` while binding; the engine has
-/// no limits hook for the others, so they are recorded per connection only.
+/// limit ids return -1. The FFI layer enforces the prepare-time limits
+/// (`SQLITE_LIMIT_SQL_LENGTH`, `SQLITE_LIMIT_VARIABLE_NUMBER`,
+/// `SQLITE_LIMIT_COLUMN`, `SQLITE_LIMIT_EXPR_DEPTH`,
+/// `SQLITE_LIMIT_COMPOUND_SELECT`, `SQLITE_LIMIT_FUNCTION_ARG`,
+/// `SQLITE_LIMIT_ATTACHED`) and `SQLITE_LIMIT_LENGTH` on bindings; the other
+/// categories are recorded per connection.
 ///
 /// # Safety
 ///
@@ -258,21 +264,64 @@ pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, id: c_int, new_value: c
 
 /// Aborts running statements (`sqlite3_interrupt`).
 ///
-/// The engine executes a statement as one call, so the flag is checked when
-/// the next statement starts (or before the next result row): that step then
-/// returns `SQLITE_INTERRUPT`. A statement already inside the engine finishes
-/// first because the core exposes no interruption hook.
+/// The flag is shared with the pager, so the statement currently running stops
+/// between operations and returns `SQLITE_INTERRUPT`; a statement that has not
+/// started yet is stopped before its first operation. As SQLite documents, an
+/// interrupted statement may still leave partial changes behind unless it runs
+/// inside a transaction.
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection.
+/// `db` must be NULL or a live connection. It is safe to call this from
+/// another thread while the connection is in use, as long as the connection is
+/// not closed concurrently.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_interrupt(db: *mut sqlite3) {
     if db.is_null() {
         return;
     }
+    // SAFETY: db is a live handle per the caller contract. The flag is
+    // atomic, so a concurrent reader sees the store.
+    let handle = unsafe { &*db };
+    handle
+        .interrupted
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Registers a progress-handler callback (`sqlite3_progress_handler`).
+///
+/// The callback is invoked every `n` engine operations while a statement runs,
+/// with `arg` as its argument. A non-zero return aborts the statement with
+/// `SQLITE_INTERRUPT`. A NULL callback, or `n` less than one, removes the
+/// handler, as SQLite documents.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
+/// function pointer and `arg` must stay valid while it is registered.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_progress_handler(
+    db: *mut sqlite3,
+    n: c_int,
+    callback: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    arg: *mut c_void,
+) {
+    if db.is_null() {
+        return;
+    }
     // SAFETY: db is a live handle per the caller contract.
-    unsafe { &mut *db }.interrupted = true;
+    let handle = unsafe { &mut *db };
+    match callback {
+        Some(callback) if n > 0 => {
+            handle.progress_handler = Some((callback, arg));
+            handle.progress_ops = n;
+        }
+        _ => {
+            handle.progress_handler = None;
+            handle.progress_ops = 0;
+        }
+    }
+    handle.refresh_exec_control();
 }
 
 /// Registers a busy-handler callback (`sqlite3_busy_handler`).
@@ -303,9 +352,9 @@ pub unsafe extern "C" fn sqlite3_busy_handler(
 
 /// Enables or disables extended result codes (`sqlite3_extended_result_codes`).
 ///
-/// The engine only produces primary codes, so this is recorded and returned
-/// by `sqlite3_errcode` unchanged; `sqlite3_extended_errcode` is still equal
-/// to the primary code.
+/// When enabled, `sqlite3_errcode` and public API return codes are extended
+/// codes such as `SQLITE_CONSTRAINT_UNIQUE`; `sqlite3_extended_errcode`
+/// always reports the extended code.
 ///
 /// # Safety
 ///
@@ -351,8 +400,7 @@ pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, name: *const c_ch
 /// The filename of an open database (`sqlite3_db_filename`).
 ///
 /// Returns the cached NUL-terminated path, or NULL for an unknown database
-/// name. `:memory:` connections report the private temporary file the engine
-/// uses; an actual in-memory pager would report an empty string.
+/// name. In-memory connections report an empty string, as SQLite does.
 ///
 /// # Safety
 ///
@@ -375,44 +423,60 @@ pub unsafe extern "C" fn sqlite3_db_filename(
     {
         return core::ptr::null();
     }
-    if db.filename_c.is_none() {
+    if db.filename_object.is_null() {
         let path = db
             .backing_path()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
-        db.filename_c = Some(cstring(path));
+        let database = cstring(path.clone());
+        let journal = cstring(format!("{path}-journal"));
+        let wal = cstring(format!("{path}-wal"));
+        // SAFETY: every string is valid and the parameter list is empty.
+        db.filename_object = unsafe {
+            crate::filename::sqlite3_create_filename(
+                database.as_ptr(),
+                journal.as_ptr(),
+                wal.as_ptr(),
+                0,
+                core::ptr::null_mut(),
+            )
+        };
     }
-    db.filename_c
-        .as_ref()
-        .map_or(core::ptr::null(), |name| name.as_ptr())
+    db.filename_object
 }
 
 /// The OS error of the most recent I/O failure (`sqlite3_system_errno`).
 ///
-/// The engine's `Error::Io` value is not retained on the connection, so this
-/// returns 0.
+/// Returns 0 when the most recent error did not come from the operating
+/// system.
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_system_errno(db: *mut sqlite3) -> c_int {
-    let _ = db;
-    0
+    if db.is_null() {
+        return 0;
+    }
+    // SAFETY: db is a live connection per the caller contract.
+    unsafe { &*db }.last_system_errno
 }
 
 /// Byte offset of the most recent syntax error (`sqlite3_error_offset`).
 ///
-/// The engine does not report token offsets, so this returns -1 ("no
-/// offset available").
+/// Returns the byte offset the engine reported for a syntax error, or -1
+/// when the most recent error has no offset available.
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_error_offset(db: *mut sqlite3) -> c_int {
-    let _ = db;
-    -1
+    if db.is_null() {
+        return -1;
+    }
+    // SAFETY: db is a live connection per the caller contract.
+    unsafe { &*db }.last_error_offset
 }
 
 /// `sqlite3_txn_state` value: no transaction is open.
@@ -443,9 +507,9 @@ pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
 
 /// Transaction state of a schema (`sqlite3_txn_state`).
 ///
-/// The pager tracks only whether a transaction is open, not whether it has
-/// written, so an open transaction reports `SQLITE_TXN_READ`. A schema other
-/// than `main` reports -1.
+/// Reports `SQLITE_TXN_WRITE` when the open transaction has uncommitted
+/// writes, `SQLITE_TXN_READ` for a read transaction and `SQLITE_TXN_NONE`
+/// outside a transaction. A schema other than `main` reports -1.
 ///
 /// # Safety
 ///
@@ -466,7 +530,13 @@ pub unsafe extern "C" fn sqlite3_txn_state(db: *mut sqlite3, schema: *const c_ch
     // SAFETY: db is a live handle per the caller contract.
     let db = unsafe { &*db };
     match db.pager.as_ref() {
-        Some(pager) if pager.in_transaction() => SQLITE_TXN_READ,
+        Some(pager) if pager.in_transaction() => {
+            if pager.has_uncommitted_changes() {
+                SQLITE_TXN_WRITE
+            } else {
+                SQLITE_TXN_READ
+            }
+        }
         _ => SQLITE_TXN_NONE,
     }
 }
@@ -483,7 +553,11 @@ pub unsafe extern "C" fn sqlite3_is_interrupted(db: *mut sqlite3) -> c_int {
         return 0;
     }
     // SAFETY: db is a live handle per the caller contract.
-    c_int::from(unsafe { &*db }.interrupted)
+    c_int::from(
+        unsafe { &*db }
+            .interrupted
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Client data previously registered under `name`
@@ -642,4 +716,488 @@ pub unsafe extern "C" fn sqlite3_log(
     // SAFETY: the callback and argument were registered together and the
     // message is NUL-terminated.
     unsafe { callback(arg, error_code, message.as_ptr()) };
+}
+
+/// `sqlite3_file_control` op: report the current lock level.
+pub const SQLITE_FCNTL_LOCKSTATE: c_int = 1;
+/// `sqlite3_file_control` op: report the last OS error number.
+pub const SQLITE_FCNTL_LAST_ERRNO: c_int = 4;
+/// `sqlite3_file_control` op: hint the file size.
+pub const SQLITE_FCNTL_SIZE_HINT: c_int = 5;
+/// `sqlite3_file_control` op: report the OS file handle.
+pub const SQLITE_FCNTL_FILE_POINTER: c_int = 7;
+/// `sqlite3_file_control` op: flush file contents.
+pub const SQLITE_FCNTL_SYNC: c_int = 8;
+/// `sqlite3_file_control` op: the sync was omitted.
+pub const SQLITE_FCNTL_SYNC_OMITTED: c_int = 9;
+/// `sqlite3_file_control` op: report the temporary file name.
+pub const SQLITE_FCNTL_TEMPNAME: c_int = 11;
+/// `sqlite3_file_control` op: report the memory-mapped size.
+pub const SQLITE_FCNTL_MMAP_SIZE: c_int = 18;
+/// `sqlite3_file_control` op: report whether the WAL is kept after close.
+pub const SQLITE_FCNTL_PERSIST_WAL: c_int = 17;
+/// `sqlite3_file_control` op: report the VFS name.
+pub const SQLITE_FCNTL_VFSNAME: c_int = 20;
+/// `sqlite3_file_control` op: report the WAL block size.
+pub const SQLITE_FCNTL_WAL_BLOCK_SIZE: c_int = 16;
+
+/// Lock level: no lock held.
+pub const SQLITE_LOCK_NONE: c_int = 0;
+/// Lock level: shared lock.
+pub const SQLITE_LOCK_SHARED: c_int = 1;
+/// Lock level: reserved lock.
+pub const SQLITE_LOCK_RESERVED: c_int = 2;
+/// Lock level: pending lock.
+pub const SQLITE_LOCK_PENDING: c_int = 3;
+/// Lock level: exclusive lock.
+pub const SQLITE_LOCK_EXCLUSIVE: c_int = 4;
+
+/// Flushes dirty pages to disk without committing (`sqlite3_db_cacheflush`).
+///
+/// Returns `SQLITE_OK` when every dirty page reached the file, or the first
+/// error code. In WAL mode uncommitted pages are not written (the log is
+/// atomic at commit); committed data is already durable.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_cacheflush(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    let outcome = match db.pager.as_mut() {
+        Some(pager) => pager.cache_flush(),
+        None => return SQLITE_MISUSE,
+    };
+    match outcome {
+        Ok(()) => SQLITE_OK,
+        Err(err) => {
+            let code = crate::error::code_for(&err);
+            db.set_error(code, crate::error::message_for(&err));
+            code
+        }
+    }
+}
+
+/// Sets the timeout for blocking WAL locks (`sqlite3_setlk_timeout`).
+///
+/// `0` disables blocking, `-1` waits indefinitely and a positive value is a
+/// timeout in milliseconds. The value configures the pager's lock wait, like
+/// the busy timeout does for rollback-mode locks.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_setlk_timeout(
+    db: *mut sqlite3,
+    milliseconds: c_int,
+    _flags: c_int,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    let timeout = match milliseconds {
+        0 => Some(std::time::Duration::ZERO),
+        value if value < 0 => None,
+        value => Some(std::time::Duration::from_millis(value as u64)),
+    };
+    if let Some(pager) = db.pager.as_mut() {
+        pager.set_lock_timeout(timeout);
+    }
+    SQLITE_OK
+}
+
+/// Sends a control message to the database file's VFS layer
+/// (`sqlite3_file_control`).
+///
+/// Handles the operations this storage layer can answer
+/// ([`SQLITE_FCNTL_LOCKSTATE`], [`SQLITE_FCNTL_SIZE_HINT`],
+/// [`SQLITE_FCNTL_SYNC`], [`SQLITE_FCNTL_FILE_POINTER`],
+/// [`SQLITE_FCNTL_MMAP_SIZE`], [`SQLITE_FCNTL_PERSIST_WAL`],
+/// [`SQLITE_FCNTL_VFSNAME`], [`SQLITE_FCNTL_TEMPNAME`],
+/// [`SQLITE_FCNTL_WAL_BLOCK_SIZE`] and [`SQLITE_FCNTL_LAST_ERRNO`]); every
+/// other op returns `SQLITE_NOTFOUND`, as SQLite documents for a VFS that
+/// does not recognise it.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `name` must be NULL or a valid C
+/// string; `arg` must point to the type each op expects (or be NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_file_control(
+    db: *mut sqlite3,
+    name: *const c_char,
+    op: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    use crate::SQLITE_NOTFOUND;
+
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    if !name.is_null() {
+        // SAFETY: name is a valid C string per the caller contract.
+        let name = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
+        if !name.is_empty() && !name.eq_ignore_ascii_case(b"main") {
+            db.set_error(SQLITE_ERROR, "unknown database");
+            return SQLITE_ERROR;
+        }
+    }
+    let Some(pager) = db.pager.as_mut() else {
+        return SQLITE_MISUSE;
+    };
+    match op {
+        SQLITE_FCNTL_LOCKSTATE => {
+            if arg.is_null() {
+                return SQLITE_MISUSE;
+            }
+            // SAFETY: arg points to an int per the op contract.
+            unsafe { *arg.cast::<c_int>() = pager.lock_state() };
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_LAST_ERRNO => {
+            if !arg.is_null() {
+                // SAFETY: arg points to an int per the op contract.
+                unsafe { *arg.cast::<c_int>() = 0 };
+            }
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_SIZE_HINT => {
+            let size = if arg.is_null() {
+                0
+            } else {
+                // SAFETY: arg points to a sqlite3_int64 per the op contract.
+                u64::try_from(unsafe { *arg.cast::<i64>() }).unwrap_or(0)
+            };
+            match pager.size_hint(size) {
+                Ok(()) => SQLITE_OK,
+                Err(err) => crate::error::code_for(&err),
+            }
+        }
+        SQLITE_FCNTL_SYNC | SQLITE_FCNTL_SYNC_OMITTED => match pager.sync_file() {
+            Ok(()) => SQLITE_OK,
+            Err(err) => crate::error::code_for(&err),
+        },
+        SQLITE_FCNTL_FILE_POINTER => {
+            if arg.is_null() {
+                return SQLITE_MISUSE;
+            }
+            // SAFETY: arg points to an int per the op contract.
+            unsafe { *arg.cast::<c_int>() = pager.file_descriptor() };
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_MMAP_SIZE => {
+            if !arg.is_null() {
+                // SAFETY: arg points to a sqlite3_int64 per the op contract.
+                unsafe { *arg.cast::<i64>() = 0 };
+            }
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_PERSIST_WAL => {
+            if !arg.is_null() {
+                // SAFETY: arg points to an int per the op contract.
+                unsafe { *arg.cast::<c_int>() = 0 };
+            }
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_WAL_BLOCK_SIZE => {
+            if !arg.is_null() {
+                // SAFETY: arg points to an int per the op contract.
+                unsafe { *arg.cast::<c_int>() = 0 };
+            }
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_VFSNAME => {
+            if arg.is_null() {
+                return SQLITE_MISUSE;
+            }
+            // The caller frees the string with sqlite3_free.
+            let text = crate::memory::alloc_bytes(b"unix\0");
+            // SAFETY: arg points to a char* per the op contract.
+            unsafe { *arg.cast::<*mut c_char>() = text };
+            if text.is_null() {
+                crate::SQLITE_NOMEM
+            } else {
+                SQLITE_OK
+            }
+        }
+        SQLITE_FCNTL_TEMPNAME => {
+            if arg.is_null() {
+                return SQLITE_MISUSE;
+            }
+            let path = pager
+                .path()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut bytes = cstring(path).into_bytes_with_nul();
+            bytes.shrink_to_fit();
+            let text = crate::memory::alloc_bytes(&bytes);
+            // SAFETY: arg points to a char* per the op contract.
+            unsafe { *arg.cast::<*mut c_char>() = text };
+            if text.is_null() {
+                crate::SQLITE_NOMEM
+            } else {
+                SQLITE_OK
+            }
+        }
+        _ => SQLITE_NOTFOUND,
+    }
+}
+
+/// `sqlite3_db_status` op: lookaside slots in use (no lookaside allocator).
+pub const SQLITE_DBSTATUS_LOOKASIDE_USED: c_int = 0;
+/// `sqlite3_db_status` op: bytes of page-cache memory.
+pub const SQLITE_DBSTATUS_CACHE_USED: c_int = 1;
+/// `sqlite3_db_status` op: bytes of schema metadata.
+pub const SQLITE_DBSTATUS_SCHEMA_USED: c_int = 2;
+/// `sqlite3_db_status` op: bytes held by prepared statements.
+pub const SQLITE_DBSTATUS_STMT_USED: c_int = 3;
+/// `sqlite3_db_status` op: lookaside cache hits (no lookaside allocator).
+pub const SQLITE_DBSTATUS_LOOKASIDE_HIT: c_int = 4;
+/// `sqlite3_db_status` op: lookaside misses by size (no lookaside allocator).
+pub const SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE: c_int = 5;
+/// `sqlite3_db_status` op: lookaside misses by capacity (no lookaside allocator).
+pub const SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL: c_int = 6;
+/// `sqlite3_db_status` op: page-cache hits.
+pub const SQLITE_DBSTATUS_CACHE_HIT: c_int = 7;
+/// `sqlite3_db_status` op: page-cache misses.
+pub const SQLITE_DBSTATUS_CACHE_MISS: c_int = 8;
+/// `sqlite3_db_status` op: page-cache writes.
+pub const SQLITE_DBSTATUS_CACHE_WRITE: c_int = 9;
+/// `sqlite3_db_status` op: deferred foreign key checks outstanding.
+pub const SQLITE_DBSTATUS_DEFERRED_FKS: c_int = 10;
+/// `sqlite3_db_status` op: shared page-cache memory (no shared cache).
+pub const SQLITE_DBSTATUS_CACHE_USED_SHARED: c_int = 11;
+/// `sqlite3_db_status` op: pages spilled to disk.
+pub const SQLITE_DBSTATUS_CACHE_SPILL: c_int = 12;
+/// `sqlite3_db_status` op: bytes spilled to temporary files.
+pub const SQLITE_DBSTATUS_TEMPBUF_SPILL: c_int = 13;
+/// `sqlite3_db_status` op: largest defined status.
+pub const SQLITE_DBSTATUS_MAX: c_int = 13;
+
+/// Connection memory and cache statistics (`sqlite3_db_status64`).
+///
+/// `current` and `highwater` receive the counters for `op`; `reset` clears the
+/// cumulative page-cache counters afterwards. Unknown ops return
+/// `SQLITE_ERROR`.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; the out-pointers must be NULL or
+/// writable for one `sqlite3_int64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_status64(
+    db: *mut sqlite3,
+    op: c_int,
+    current: *mut i64,
+    highwater: *mut i64,
+    reset: c_int,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    let mut current_value = 0i64;
+    let highwater_value = 0i64;
+    match op {
+        SQLITE_DBSTATUS_LOOKASIDE_USED
+        | SQLITE_DBSTATUS_LOOKASIDE_HIT
+        | SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE
+        | SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL
+        | SQLITE_DBSTATUS_CACHE_USED_SHARED
+        | SQLITE_DBSTATUS_CACHE_SPILL
+        | SQLITE_DBSTATUS_TEMPBUF_SPILL => {}
+        SQLITE_DBSTATUS_CACHE_USED => {
+            if let Some(pager) = db.pager.as_ref() {
+                let (_, _, _, pages, _) = pager.cache_counters();
+                current_value = pages * i64::from(pager.page_size());
+            }
+        }
+        SQLITE_DBSTATUS_SCHEMA_USED => {
+            if let Some(pager) = db.pager.as_ref() {
+                current_value = pager.schema_memory_used();
+            }
+        }
+        SQLITE_DBSTATUS_STMT_USED => {
+            let mut statement = db.stmts;
+            while !statement.is_null() {
+                // SAFETY: the linked list only holds live statements.
+                current_value +=
+                    i64::try_from(unsafe { (*statement).memory_used() }).unwrap_or(i64::MAX);
+                // SAFETY: as above.
+                statement = unsafe { (*statement).next };
+            }
+        }
+        SQLITE_DBSTATUS_CACHE_HIT | SQLITE_DBSTATUS_CACHE_MISS | SQLITE_DBSTATUS_CACHE_WRITE => {
+            if let Some(pager) = db.pager.as_ref() {
+                let (hits, misses, writes, _, _) = pager.cache_counters();
+                current_value = match op {
+                    SQLITE_DBSTATUS_CACHE_HIT => hits,
+                    SQLITE_DBSTATUS_CACHE_MISS => misses,
+                    _ => writes,
+                };
+            }
+        }
+        SQLITE_DBSTATUS_DEFERRED_FKS => {
+            if let Some(pager) = db.pager.as_ref() {
+                current_value = i64::try_from(pager.deferred_foreign_keys()).unwrap_or(i64::MAX);
+            }
+        }
+        _ => return SQLITE_ERROR,
+    }
+    if !current.is_null() {
+        // SAFETY: writable per the caller contract.
+        unsafe { *current = current_value };
+    }
+    if !highwater.is_null() {
+        // SAFETY: writable per the caller contract.
+        unsafe { *highwater = highwater_value };
+    }
+    if reset != 0
+        && matches!(
+            op,
+            SQLITE_DBSTATUS_CACHE_HIT | SQLITE_DBSTATUS_CACHE_MISS | SQLITE_DBSTATUS_CACHE_WRITE
+        )
+        && let Some(pager) = db.pager.as_mut()
+    {
+        pager.reset_cache_counters();
+    }
+    SQLITE_OK
+}
+
+/// Connection memory and cache statistics (`sqlite3_db_status`).
+///
+/// The 32-bit form of [`sqlite3_db_status64`], saturating at `INT_MAX`.
+///
+/// # Safety
+///
+/// See [`sqlite3_db_status64`]; the out-pointers are `int` here.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_status(
+    db: *mut sqlite3,
+    op: c_int,
+    current: *mut c_int,
+    highwater: *mut c_int,
+    reset: c_int,
+) -> c_int {
+    let mut current64 = 0i64;
+    let mut highwater64 = 0i64;
+    // SAFETY: forwarded contract from the caller with local out-pointers.
+    let code =
+        unsafe { sqlite3_db_status64(db, op, &raw mut current64, &raw mut highwater64, reset) };
+    if code == SQLITE_OK {
+        if !current.is_null() {
+            // SAFETY: writable per the caller contract.
+            unsafe { *current = c_int::try_from(current64).unwrap_or(c_int::MAX) };
+        }
+        if !highwater.is_null() {
+            // SAFETY: writable per the caller contract.
+            unsafe { *highwater = c_int::try_from(highwater64).unwrap_or(c_int::MAX) };
+        }
+    }
+    code
+}
+
+/// An auto-vacuum page-count callback (`sqlite3_autovacuum_pages`).
+pub type AutovacuumCallback =
+    unsafe extern "C" fn(*mut c_void, *const c_char, u32, u32, u32) -> u32;
+
+/// A registered auto-vacuum callback with its argument and destructor.
+pub struct AutovacuumEntry {
+    callback: Option<AutovacuumCallback>,
+    arg: *mut c_void,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+impl Drop for AutovacuumEntry {
+    fn drop(&mut self) {
+        if let Some(destructor) = self.destructor.take() {
+            // SAFETY: the destructor was registered with this argument and
+            // runs once, when the entry is replaced or the connection dies.
+            unsafe { destructor(self.arg) };
+        }
+    }
+}
+
+/// Forwards the pager's auto-vacuum decision to the C callback.
+struct AutovacuumBridge {
+    callback: AutovacuumCallback,
+    arg: *mut c_void,
+}
+
+impl rusty_sqlite::storage::pager::AutovacuumPages for AutovacuumBridge {
+    fn autovacuum_pages(
+        &mut self,
+        database: &str,
+        db_pages: u32,
+        free_pages: u32,
+        page_size: u32,
+    ) -> u32 {
+        let database = cstring(database);
+        // SAFETY: the callback and argument were registered by the C caller
+        // and stay valid while registered.
+        unsafe { (self.callback)(self.arg, database.as_ptr(), db_pages, free_pages, page_size) }
+    }
+}
+
+/// Reinstalls the auto-vacuum callback from the connection state.
+pub(crate) fn refresh_autovacuum_pages(db: &mut sqlite3) {
+    let bridge = db.autovacuum_pages.as_ref().and_then(|entry| {
+        entry.callback.map(|callback| AutovacuumBridge {
+            callback,
+            arg: entry.arg,
+        })
+    });
+    if let Some(pager) = db.pager.as_mut() {
+        pager.set_autovacuum_pages(bridge.map(|bridge| {
+            Box::new(bridge) as Box<dyn rusty_sqlite::storage::pager::AutovacuumPages>
+        }));
+    }
+}
+
+/// Registers the auto-vacuum page-count callback (`sqlite3_autovacuum_pages`).
+///
+/// The callback decides how many free pages auto-vacuum removes: 0 disables
+/// it and a value at least the free page count removes them all. The
+/// destructor runs when the callback is replaced or the connection closes,
+/// even when the callback is NULL, matching SQLite.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `callback` and `destructor` must be
+/// NULL or valid function pointers, and `arg` must be usable by them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_autovacuum_pages(
+    db: *mut sqlite3,
+    callback: Option<AutovacuumCallback>,
+    arg: *mut c_void,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> c_int {
+    if db.is_null() {
+        if let Some(destructor) = destructor {
+            // SAFETY: the caller supplied both and expects the destructor to
+            // run when the registration cannot be stored.
+            unsafe { destructor(arg) };
+        }
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    // Replacing the entry runs the previous destructor.
+    db.autovacuum_pages = Some(AutovacuumEntry {
+        callback,
+        arg,
+        destructor,
+    });
+    refresh_autovacuum_pages(db);
+    SQLITE_OK
 }

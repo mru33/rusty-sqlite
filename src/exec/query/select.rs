@@ -324,6 +324,7 @@ pub(in crate::exec) fn execute_select_scalar(
 
     let mut rows: Vec<KeyedRow> = Vec::new();
     for (row_index, eval_row) in eval_rows.iter().enumerate() {
+        pager.exec_check()?;
         let order_keys = order_terms
             .iter()
             .zip(&order_collations)
@@ -559,6 +560,7 @@ pub(in crate::exec) fn vector_input(
     bounds: Option<(Option<i64>, Option<i64>)>,
 ) -> Result<VectorInput> {
     let mut spec = ScanSpec::new(info.root, info.columns.len());
+    spec.name.clone_from(&info.name);
     spec.alias_indices.clone_from(&info.alias_indices);
     spec.affinities.clone_from(&info.affinities);
     for (index, expr) in &info.defaults {
