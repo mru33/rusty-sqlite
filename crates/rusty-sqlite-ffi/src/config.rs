@@ -934,3 +934,158 @@ pub unsafe extern "C" fn sqlite3_file_control(
         _ => SQLITE_NOTFOUND,
     }
 }
+
+/// `sqlite3_db_status` op: lookaside slots in use (no lookaside allocator).
+pub const SQLITE_DBSTATUS_LOOKASIDE_USED: c_int = 0;
+/// `sqlite3_db_status` op: bytes of page-cache memory.
+pub const SQLITE_DBSTATUS_CACHE_USED: c_int = 1;
+/// `sqlite3_db_status` op: bytes of schema metadata.
+pub const SQLITE_DBSTATUS_SCHEMA_USED: c_int = 2;
+/// `sqlite3_db_status` op: bytes held by prepared statements.
+pub const SQLITE_DBSTATUS_STMT_USED: c_int = 3;
+/// `sqlite3_db_status` op: lookaside cache hits (no lookaside allocator).
+pub const SQLITE_DBSTATUS_LOOKASIDE_HIT: c_int = 4;
+/// `sqlite3_db_status` op: lookaside misses by size (no lookaside allocator).
+pub const SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE: c_int = 5;
+/// `sqlite3_db_status` op: lookaside misses by capacity (no lookaside allocator).
+pub const SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL: c_int = 6;
+/// `sqlite3_db_status` op: page-cache hits.
+pub const SQLITE_DBSTATUS_CACHE_HIT: c_int = 7;
+/// `sqlite3_db_status` op: page-cache misses.
+pub const SQLITE_DBSTATUS_CACHE_MISS: c_int = 8;
+/// `sqlite3_db_status` op: page-cache writes.
+pub const SQLITE_DBSTATUS_CACHE_WRITE: c_int = 9;
+/// `sqlite3_db_status` op: deferred foreign key checks outstanding.
+pub const SQLITE_DBSTATUS_DEFERRED_FKS: c_int = 10;
+/// `sqlite3_db_status` op: shared page-cache memory (no shared cache).
+pub const SQLITE_DBSTATUS_CACHE_USED_SHARED: c_int = 11;
+/// `sqlite3_db_status` op: pages spilled to disk.
+pub const SQLITE_DBSTATUS_CACHE_SPILL: c_int = 12;
+/// `sqlite3_db_status` op: bytes spilled to temporary files.
+pub const SQLITE_DBSTATUS_TEMPBUF_SPILL: c_int = 13;
+/// `sqlite3_db_status` op: largest defined status.
+pub const SQLITE_DBSTATUS_MAX: c_int = 13;
+
+/// Connection memory and cache statistics (`sqlite3_db_status64`).
+///
+/// `current` and `highwater` receive the counters for `op`; `reset` clears the
+/// cumulative page-cache counters afterwards. Unknown ops return
+/// `SQLITE_ERROR`.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; the out-pointers must be NULL or
+/// writable for one `sqlite3_int64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_status64(
+    db: *mut sqlite3,
+    op: c_int,
+    current: *mut i64,
+    highwater: *mut i64,
+    reset: c_int,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    let mut current_value = 0i64;
+    let highwater_value = 0i64;
+    match op {
+        SQLITE_DBSTATUS_LOOKASIDE_USED
+        | SQLITE_DBSTATUS_LOOKASIDE_HIT
+        | SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE
+        | SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL
+        | SQLITE_DBSTATUS_CACHE_USED_SHARED
+        | SQLITE_DBSTATUS_CACHE_SPILL
+        | SQLITE_DBSTATUS_TEMPBUF_SPILL => {}
+        SQLITE_DBSTATUS_CACHE_USED => {
+            if let Some(pager) = db.pager.as_ref() {
+                let (_, _, _, pages, _) = pager.cache_counters();
+                current_value = pages * i64::from(pager.page_size());
+            }
+        }
+        SQLITE_DBSTATUS_SCHEMA_USED => {
+            if let Some(pager) = db.pager.as_ref() {
+                current_value = pager.schema_memory_used();
+            }
+        }
+        SQLITE_DBSTATUS_STMT_USED => {
+            let mut statement = db.stmts;
+            while !statement.is_null() {
+                // SAFETY: the linked list only holds live statements.
+                current_value +=
+                    i64::try_from(unsafe { (*statement).memory_used() }).unwrap_or(i64::MAX);
+                // SAFETY: as above.
+                statement = unsafe { (*statement).next };
+            }
+        }
+        SQLITE_DBSTATUS_CACHE_HIT | SQLITE_DBSTATUS_CACHE_MISS | SQLITE_DBSTATUS_CACHE_WRITE => {
+            if let Some(pager) = db.pager.as_ref() {
+                let (hits, misses, writes, _, _) = pager.cache_counters();
+                current_value = match op {
+                    SQLITE_DBSTATUS_CACHE_HIT => hits,
+                    SQLITE_DBSTATUS_CACHE_MISS => misses,
+                    _ => writes,
+                };
+            }
+        }
+        SQLITE_DBSTATUS_DEFERRED_FKS => {
+            if let Some(pager) = db.pager.as_ref() {
+                current_value = i64::try_from(pager.deferred_foreign_keys()).unwrap_or(i64::MAX);
+            }
+        }
+        _ => return SQLITE_ERROR,
+    }
+    if !current.is_null() {
+        // SAFETY: writable per the caller contract.
+        unsafe { *current = current_value };
+    }
+    if !highwater.is_null() {
+        // SAFETY: writable per the caller contract.
+        unsafe { *highwater = highwater_value };
+    }
+    if reset != 0
+        && matches!(
+            op,
+            SQLITE_DBSTATUS_CACHE_HIT | SQLITE_DBSTATUS_CACHE_MISS | SQLITE_DBSTATUS_CACHE_WRITE
+        )
+        && let Some(pager) = db.pager.as_mut()
+    {
+        pager.reset_cache_counters();
+    }
+    SQLITE_OK
+}
+
+/// Connection memory and cache statistics (`sqlite3_db_status`).
+///
+/// The 32-bit form of [`sqlite3_db_status64`], saturating at `INT_MAX`.
+///
+/// # Safety
+///
+/// See [`sqlite3_db_status64`]; the out-pointers are `int` here.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_status(
+    db: *mut sqlite3,
+    op: c_int,
+    current: *mut c_int,
+    highwater: *mut c_int,
+    reset: c_int,
+) -> c_int {
+    let mut current64 = 0i64;
+    let mut highwater64 = 0i64;
+    // SAFETY: forwarded contract from the caller with local out-pointers.
+    let code =
+        unsafe { sqlite3_db_status64(db, op, &raw mut current64, &raw mut highwater64, reset) };
+    if code == SQLITE_OK {
+        if !current.is_null() {
+            // SAFETY: writable per the caller contract.
+            unsafe { *current = c_int::try_from(current64).unwrap_or(c_int::MAX) };
+        }
+        if !highwater.is_null() {
+            // SAFETY: writable per the caller contract.
+            unsafe { *highwater = c_int::try_from(highwater64).unwrap_or(c_int::MAX) };
+        }
+    }
+    code
+}

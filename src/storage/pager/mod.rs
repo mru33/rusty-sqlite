@@ -172,6 +172,11 @@ pub struct Pager {
     /// Functions registered by the host at run time
     /// (`sqlite3_create_function*`).
     dynamic_functions: Option<Box<dyn DynamicFunctions>>,
+    /// Page-cache statistics for `sqlite3_db_status`.
+    cache_hits: i64,
+    cache_misses: i64,
+    cache_writes: i64,
+    cache_peak_pages: i64,
 }
 
 /// Host-registered SQL functions, consulted before the built-in registry.
@@ -631,10 +636,12 @@ impl Pager {
         }
         // Staged or cached pages are newer than the WAL snapshot.
         if let Some(page) = self.cache.get(&page_number) {
+            self.cache_hits += 1;
             let page = page.as_ref().clone();
             self.touch_cached(page_number);
             return Ok(page);
         }
+        self.cache_misses += 1;
         // Committed WAL frames take precedence over the main file.
         if let Some(wal) = &self.wal
             && let Some(page) = wal.page(page_number)
@@ -704,6 +711,7 @@ impl Pager {
         }
         // Mark the page dirty before it enters the cache so eviction can
         // never drop the just-written page.
+        self.cache_writes += 1;
         self.dirty.insert(page_number);
         self.insert_cached(page_number, Rc::new(data.to_vec()));
         Ok(())
@@ -978,6 +986,67 @@ impl Pager {
                 .attached
                 .iter()
                 .any(|database| database.pager().has_writes())
+    }
+
+    /// Page-cache counters: hits, misses, writes, current pages and peak
+    /// pages (`sqlite3_db_status`).
+    #[must_use]
+    pub fn cache_counters(&self) -> (i64, i64, i64, i64, i64) {
+        (
+            self.cache_hits,
+            self.cache_misses,
+            self.cache_writes,
+            self.cache.len() as i64,
+            self.cache_peak_pages,
+        )
+    }
+
+    /// Resets the cumulative page-cache counters.
+    pub fn reset_cache_counters(&mut self) {
+        self.cache_hits = 0;
+        self.cache_misses = 0;
+        self.cache_writes = 0;
+        self.cache_peak_pages = self.cache.len() as i64;
+    }
+
+    /// Bytes of schema metadata currently cached.
+    #[must_use]
+    pub fn schema_memory_used(&self) -> i64 {
+        let mut total = 0i64;
+        if let Some((_, entries)) = &self.schema_cache {
+            for entry in entries.iter() {
+                let sql = entry.sql.as_ref().map_or(0, String::len);
+                total += (entry.kind.len()
+                    + entry.name.len()
+                    + entry.table_name.len()
+                    + sql
+                    + std::mem::size_of::<SchemaEntry>()) as i64;
+            }
+        }
+        for definition in self.table_def_cache.values() {
+            total += (definition
+                .columns
+                .iter()
+                .map(|column| column.name.len())
+                .sum::<usize>()
+                + std::mem::size_of::<TableDef>()) as i64;
+        }
+        total
+    }
+
+    /// Database page size in bytes.
+    #[must_use]
+    pub fn page_size(&self) -> u32 {
+        self.header.page_size
+    }
+
+    /// Deferred foreign key checks outstanding (`sqlite3_db_status`).
+    #[must_use]
+    pub fn deferred_foreign_keys(&self) -> usize {
+        self.pending_foreign_keys
+            .iter()
+            .filter(|check| check.deferred)
+            .count()
     }
 
     /// Sets the busy timeout used when waiting for file locks.

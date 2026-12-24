@@ -220,6 +220,24 @@ impl sqlite3_stmt {
     }
 }
 
+impl sqlite3_stmt {
+    /// Approximate heap bytes held by this statement (`sqlite3_db_status`).
+    pub(crate) fn memory_used(&self) -> usize {
+        let row_cells: usize = self.rows.iter().map(Vec::len).sum();
+        self.sql.len()
+            + self.exec_sql.len()
+            + self
+                .column_names
+                .iter()
+                .map(|name| name.as_bytes().len() + 1)
+                .sum::<usize>()
+            + self.column_names16.iter().map(Vec::len).sum::<usize>()
+            + row_cells * std::mem::size_of::<Value>()
+            + self.slots.len() * std::mem::size_of::<Option<Value>>()
+            + std::mem::size_of::<Self>()
+    }
+}
+
 /// Sets an error on both the statement and (when available) its connection.
 fn set_error(stmt: &mut sqlite3_stmt, code: c_int, message: impl AsRef<str>) -> c_int {
     stmt.last_code = code;

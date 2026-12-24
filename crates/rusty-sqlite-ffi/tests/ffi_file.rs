@@ -6,9 +6,11 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 
 use rusty_sqlite_ffi::{
-    SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_VFSNAME, SQLITE_LOCK_EXCLUSIVE,
-    SQLITE_LOCK_NONE, SQLITE_NOTFOUND, SQLITE_OK, sqlite3, sqlite3_close, sqlite3_db_cacheflush,
-    sqlite3_exec, sqlite3_file_control, sqlite3_free, sqlite3_open, sqlite3_setlk_timeout,
+    SQLITE_DBSTATUS_CACHE_MISS, SQLITE_DBSTATUS_CACHE_USED, SQLITE_DBSTATUS_STMT_USED,
+    SQLITE_ERROR, SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_VFSNAME,
+    SQLITE_LOCK_EXCLUSIVE, SQLITE_LOCK_NONE, SQLITE_NOTFOUND, SQLITE_OK, sqlite3, sqlite3_close,
+    sqlite3_db_cacheflush, sqlite3_db_status, sqlite3_exec, sqlite3_file_control, sqlite3_finalize,
+    sqlite3_free, sqlite3_open, sqlite3_prepare_v2, sqlite3_setlk_timeout, sqlite3_stmt,
 };
 
 fn c(text: &str) -> CString {
@@ -39,6 +41,97 @@ unsafe fn exec(db: *mut sqlite3, sql: &str) -> i32 {
     let sql = c(sql);
     // SAFETY: db is live, sql is NUL-terminated, no callback/errmsg.
     unsafe { sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()) }
+}
+
+#[test]
+fn db_status_reports_cache_and_statement_memory() {
+    let path = temp_db_path("status");
+    let name = c(path.to_str().unwrap());
+    // SAFETY: handles come from the API and pointers are to live locals.
+    unsafe {
+        let mut db: *mut sqlite3 = ptr::null_mut();
+        assert_eq!(sqlite3_open(name.as_ptr(), &mut db), SQLITE_OK);
+        assert_eq!(exec(db, "CREATE TABLE t(a)"), SQLITE_OK);
+        assert_eq!(exec(db, "INSERT INTO t VALUES (1),(2),(3)"), SQLITE_OK);
+
+        let mut current = -1;
+        let mut highwater = -1;
+        assert_eq!(
+            sqlite3_db_status(
+                db,
+                SQLITE_DBSTATUS_CACHE_USED,
+                &mut current,
+                &mut highwater,
+                0
+            ),
+            SQLITE_OK
+        );
+        assert!(current > 0);
+        assert_eq!(highwater, 0);
+
+        // A live prepared statement counts towards STMT_USED.
+        let sql = c("SELECT * FROM t");
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK
+        );
+        assert_eq!(
+            sqlite3_db_status(
+                db,
+                SQLITE_DBSTATUS_STMT_USED,
+                &mut current,
+                &mut highwater,
+                0
+            ),
+            SQLITE_OK
+        );
+        assert!(current > 0);
+        sqlite3_finalize(stmt);
+
+        // Cache misses accumulate and a reset clears them.
+        assert_eq!(exec(db, "SELECT * FROM t"), SQLITE_OK);
+        assert_eq!(
+            sqlite3_db_status(
+                db,
+                SQLITE_DBSTATUS_CACHE_MISS,
+                &mut current,
+                &mut highwater,
+                0
+            ),
+            SQLITE_OK
+        );
+        assert!(current > 0);
+        assert_eq!(
+            sqlite3_db_status(
+                db,
+                SQLITE_DBSTATUS_CACHE_MISS,
+                &mut current,
+                &mut highwater,
+                1
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(
+            sqlite3_db_status(
+                db,
+                SQLITE_DBSTATUS_CACHE_MISS,
+                &mut current,
+                &mut highwater,
+                0
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(current, 0);
+
+        // Unknown status codes are an error.
+        assert_eq!(
+            sqlite3_db_status(db, 999, &mut current, &mut highwater, 0),
+            SQLITE_ERROR
+        );
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+    remove_db(&path);
 }
 
 #[test]

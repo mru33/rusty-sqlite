@@ -20,6 +20,7 @@ impl Pager {
         if is_new {
             self.cache_ring.push_back(page_number);
         }
+        self.cache_peak_pages = self.cache_peak_pages.max(self.cache.len() as i64);
         self.evict_to_limit();
     }
 

@@ -323,6 +323,25 @@ int sqlite3_error_offset(sqlite3 *db);
 int sqlite3_db_cacheflush(sqlite3 *db);
 int sqlite3_setlk_timeout(sqlite3 *db, int ms, int flags);
 int sqlite3_file_control(sqlite3 *db, const char *zDbName, int op, void *pArg);
+int sqlite3_db_status(sqlite3 *db, int op, int *pCur, int *pHiwtr, int resetFlg);
+int sqlite3_db_status64(sqlite3 *db, int op, sqlite3_int64 *pCur,
+                       sqlite3_int64 *pHiwtr, int resetFlg);
+
+#define SQLITE_DBSTATUS_LOOKASIDE_USED 0
+#define SQLITE_DBSTATUS_CACHE_USED 1
+#define SQLITE_DBSTATUS_SCHEMA_USED 2
+#define SQLITE_DBSTATUS_STMT_USED 3
+#define SQLITE_DBSTATUS_LOOKASIDE_HIT 4
+#define SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE 5
+#define SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL 6
+#define SQLITE_DBSTATUS_CACHE_HIT 7
+#define SQLITE_DBSTATUS_CACHE_MISS 8
+#define SQLITE_DBSTATUS_CACHE_WRITE 9
+#define SQLITE_DBSTATUS_DEFERRED_FKS 10
+#define SQLITE_DBSTATUS_CACHE_USED_SHARED 11
+#define SQLITE_DBSTATUS_CACHE_SPILL 12
+#define SQLITE_DBSTATUS_TEMPBUF_SPILL 13
+#define SQLITE_DBSTATUS_MAX 13
 
 #define SQLITE_FCNTL_LOCKSTATE 1
 #define SQLITE_FCNTL_LAST_ERRNO 4

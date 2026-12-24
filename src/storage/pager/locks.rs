@@ -191,6 +191,10 @@ impl Pager {
             exec_running: 0,
             change_hooks: None,
             dynamic_functions: None,
+            cache_hits: 0,
+            cache_misses: 0,
+            cache_writes: 0,
+            cache_peak_pages: 0,
         })
     }
 
@@ -440,6 +444,10 @@ impl Pager {
             exec_running: 0,
             change_hooks: None,
             dynamic_functions: None,
+            cache_hits: 0,
+            cache_misses: 0,
+            cache_writes: 0,
+            cache_peak_pages: 0,
         })
     }
 }
