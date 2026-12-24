@@ -29,6 +29,14 @@ pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Decompresses a raw DEFLATE stream (RFC 1951), as stored in ZIP entries.
+pub fn raw_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = BitReader::new(data);
+    let mut out = Vec::new();
+    inflate(&mut reader, &mut out)?;
+    Ok(out)
+}
+
 /// Adler-32 checksum used by the zlib trailer.
 fn adler32(data: &[u8]) -> u32 {
     const MOD: u32 = 65_521;

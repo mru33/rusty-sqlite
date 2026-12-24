@@ -81,3 +81,4 @@ pub fn split_statements(sql: &str) -> Vec<String> {
     }
     out
 }
+pub mod vtab;

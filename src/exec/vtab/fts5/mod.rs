@@ -22,8 +22,8 @@ use crate::{
         executor,
     },
     ext::{
-        Column, Constraint, ConstraintOp, Cursor, Hidden, IndexInfo, Module, OrderBy, ShadowTable,
-        Table, TableSchema,
+        Column, Constraint, ConstraintOp, Cursor, IndexInfo, Module, OrderBy, ShadowTable, Table,
+        TableSchema,
     },
     sql::ast::Expr,
     storage::{pager::Pager, record::Value, varint},
@@ -177,11 +177,7 @@ impl Config {
             .iter()
             .map(|name| Column::new(name.clone(), ""))
             .collect();
-        columns.push(Column {
-            name: table.to_owned(),
-            decl_type: "BLOB".to_owned(),
-            hidden: Hidden::Hidden,
-        });
+        columns.push(Column::hidden(table.to_owned(), "BLOB"));
         columns.push(Column::hidden("rank", ""));
         TableSchema::new(columns)
     }

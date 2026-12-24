@@ -1652,9 +1652,9 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
                     Value::Integer(index as i64),
                     Value::Text(column.name.clone()),
                     Value::Text(column.decl_type.clone()),
-                    Value::Integer(0),
+                    Value::Integer(i64::from(column.not_null)),
                     Value::Null,
-                    Value::Integer(0),
+                    Value::Integer(i64::from(column.primary_key)),
                 ];
                 if extended {
                     row.push(Value::Integer(i64::from(
@@ -1705,9 +1705,9 @@ fn table_info_of_table(
                     Value::Integer(index as i64),
                     Value::Text(column.name.clone()),
                     Value::Text(column.decl_type.clone()),
-                    Value::Integer(0),
+                    Value::Integer(i64::from(column.not_null)),
                     Value::Null,
-                    Value::Integer(0),
+                    Value::Integer(i64::from(column.primary_key)),
                 ];
                 if extended {
                     row.push(Value::Integer(i64::from(

@@ -32,6 +32,10 @@ pub struct Column {
     pub decl_type: String,
     /// Visibility of the column.
     pub hidden: Hidden,
+    /// Whether the column is declared `NOT NULL`.
+    pub not_null: bool,
+    /// Whether the column is part of the primary key.
+    pub primary_key: bool,
 }
 
 impl Column {
@@ -42,6 +46,8 @@ impl Column {
             name: name.into(),
             decl_type: decl_type.into(),
             hidden: Hidden::No,
+            not_null: false,
+            primary_key: false,
         }
     }
 
@@ -52,7 +58,23 @@ impl Column {
             name: name.into(),
             decl_type: decl_type.into(),
             hidden: Hidden::Hidden,
+            not_null: false,
+            primary_key: false,
         }
+    }
+
+    /// Marks the column as part of the primary key.
+    #[must_use]
+    pub fn primary_key(mut self) -> Self {
+        self.primary_key = true;
+        self
+    }
+
+    /// Marks the column as `NOT NULL`.
+    #[must_use]
+    pub fn not_null(mut self) -> Self {
+        self.not_null = true;
+        self
     }
 }
 
@@ -78,10 +100,15 @@ impl TableSchema {
         let columns = def
             .columns
             .iter()
-            .map(|column| Column {
+            .enumerate()
+            .map(|(index, column)| Column {
                 name: column.name.clone(),
                 decl_type: column.type_name.clone().unwrap_or_default(),
                 hidden: Hidden::No,
+                not_null: def.not_null.contains(&index)
+                    || (def.without_rowid && def.primary_key.iter().any(|key| key.column == index)),
+                primary_key: column.rowid_alias
+                    || def.primary_key.iter().any(|key| key.column == index),
             })
             .collect();
         Ok(Self { columns })

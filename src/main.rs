@@ -203,6 +203,7 @@ macro_rules! outln {
 }
 
 fn main() -> ExitCode {
+    cli::vtab::register();
     let mut options_done = false;
     let mut args = Vec::new();
     for arg in std::env::args().skip(1) {

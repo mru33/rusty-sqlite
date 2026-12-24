@@ -1,12 +1,14 @@
 //! Virtual-table execution glue: connecting modules, planning constraints
 //! and materializing rows into an executor [`Source`].
 
+mod bytecode;
 mod dbstat;
 mod fts;
 mod fts5;
 mod json;
 mod rtree;
 mod series;
+mod stmt;
 mod tables;
 mod zipfile;
 
@@ -15,6 +17,7 @@ pub(in crate::exec) use fts5::{
     match_active_row as fts5_match_active_row, match_value as fts5_match_value,
 };
 pub(in crate::exec) use rtree::rtreecheck;
+pub(in crate::exec) use stmt::{ActiveStatement, enter_statement};
 
 use crate::{
     ext::{
@@ -484,7 +487,10 @@ pub static FTS5: fts5::Fts5 = fts5::Fts5;
 pub static FTS5VOCAB: fts5::Fts5Vocab = fts5::Fts5Vocab;
 /// `zipfile`.
 pub static ZIPFILE: zipfile::Zipfile = zipfile::Zipfile;
-
+/// `sqlite_stmt`.
+pub static SQLITE_STMT: stmt::SqliteStmt = stmt::SqliteStmt;
+/// `bytecode()`.
+pub static BYTECODE: bytecode::Bytecode = bytecode::Bytecode;
 /// Registers the modules built into the engine.
 pub(in crate::exec) fn ensure_builtins() {
     ext::register_module(&TOY);
@@ -502,6 +508,8 @@ pub(in crate::exec) fn ensure_builtins() {
     ext::register_module(&FTS5VOCAB);
     ext::register_module(&fts::FTS3);
     ext::register_module(&fts::FTS4);
+    ext::register_module(&SQLITE_STMT);
+    ext::register_module(&BYTECODE);
 }
 
 /// The parsed form of a `CREATE VIRTUAL TABLE` schema row.

@@ -19,7 +19,95 @@ pub fn execute(pager: &mut Pager, sql: &str) -> Result<QueryResult> {
 pub fn execute_with_params(pager: &mut Pager, sql: &str, params: &Params) -> Result<QueryResult> {
     let mut statement = parser::parse_statement(sql)?;
     bind_parameters(&mut statement, params);
+    let _active = enter_statement(ActiveStatement {
+        sql: sql.to_owned(),
+        ncol: statement_width(pager, &statement),
+        readonly: statement_readonly(&statement),
+    });
     execute_parsed(pager, &statement)
+}
+
+/// Whether a statement only reads the database, for `sqlite_stmt.ro`.
+fn statement_readonly(statement: &Statement) -> bool {
+    match statement {
+        Statement::Select(_)
+        | Statement::Compound(_)
+        | Statement::Explain {
+            query_plan: true, ..
+        }
+        | Statement::Begin(_)
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::Release(_)
+        | Statement::RollbackTo(_) => true,
+        Statement::Explain { statement, .. } => statement_readonly(statement),
+        _ => false,
+    }
+}
+
+/// Result-column count of a statement when it can be known without running
+/// it; used by `sqlite_stmt.ncol`.
+fn statement_width(pager: &mut Pager, statement: &Statement) -> i64 {
+    match statement {
+        Statement::Select(select) => select_width(pager, select),
+        Statement::Compound(compound) => compound
+            .parts
+            .first()
+            .map_or(0, |select| select_width(pager, select)),
+        _ => 0,
+    }
+}
+
+fn select_width(pager: &mut Pager, select: &Select) -> i64 {
+    if let Some(values) = &select.values {
+        return values.first().map_or(0, |row| row.len() as i64);
+    }
+    let mut width = 0i64;
+    for item in &select.items {
+        match item {
+            SelectItem::Expr { .. } => width += 1,
+            SelectItem::Wildcard(qualifier) => {
+                let mut wildcard = 0i64;
+                for table_ref in &select.from {
+                    let source_name = match &table_ref.source {
+                        TableSource::Table(name)
+                        | TableSource::TableValuedFunction { name, .. } => name.as_str(),
+                        _ => continue,
+                    };
+                    if let Some(qualifier) = qualifier
+                        && !qualifier.eq_ignore_ascii_case(source_name)
+                        && !table_ref
+                            .alias
+                            .as_deref()
+                            .is_some_and(|alias| qualifier.eq_ignore_ascii_case(alias))
+                    {
+                        continue;
+                    }
+                    if let TableSource::Table(name) = &table_ref.source
+                        && let Ok(Some(def)) = pager.table_def(name)
+                    {
+                        wildcard += def.columns.len() as i64;
+                        continue;
+                    }
+                    ensure_builtins();
+                    if let Some(module) = crate::ext::find_module(source_name)
+                        && module.eponymous()
+                        && let Ok(schema) =
+                            vtab::table_schema(pager, module.name(), source_name, &[])
+                    {
+                        wildcard += schema
+                            .columns
+                            .iter()
+                            .filter(|column| column.hidden == crate::ext::Hidden::No)
+                            .count() as i64;
+                    }
+                }
+                width += wildcard;
+            }
+        }
+    }
+    width
 }
 
 /// Executes every statement in `sql`, in order, returning each result.
@@ -46,6 +134,11 @@ pub fn execute_all_with_params(
     let mut results = Vec::new();
     while let Some(mut statement) = statements.next_statement()? {
         bind_parameters(&mut statement, params);
+        let _active = enter_statement(ActiveStatement {
+            sql: sql.to_owned(),
+            ncol: statement_width(pager, &statement),
+            readonly: statement_readonly(&statement),
+        });
         results.push(execute_parsed(pager, &statement)?);
     }
     Ok(results)

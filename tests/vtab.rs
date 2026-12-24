@@ -1,4 +1,10 @@
-//! Virtual tables: framework, `json_each`/`json_tree` and `generate_series`.
+//! Virtual tables: framework, `json_each`/`json_tree`, `generate_series` and
+//! the shell-only modules.
+
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use rusty_sqlite::{
     exec::executor::{self, QueryResult},
@@ -175,7 +181,22 @@ fn generate_series_matches_sqlite() {
 fn module_list_and_table_info() {
     let mut pager = memory();
     let names = values(&mut pager, "PRAGMA module_list");
-    assert!(names.contains(&Value::Text("generate_series".to_owned())));
+    for name in [
+        "generate_series",
+        "dbstat",
+        "sqlite_dbpage",
+        "tables_used",
+        "rtree",
+        "rtree_i32",
+        "geopoly",
+        "sqlite_stmt",
+        "bytecode",
+    ] {
+        assert!(
+            names.contains(&Value::Text(name.to_owned())),
+            "module_list misses {name}"
+        );
+    }
     // json_each/json_tree are eponymous-only and omitted, like SQLite.
     assert!(!names.contains(&Value::Text("json_each".to_owned())));
 
@@ -517,4 +538,303 @@ fn named_virtual_table_column_metadata() {
     assert_eq!(all.len(), 2);
     assert_eq!(all[1][1], Value::Text("arg".to_owned()));
     assert_eq!(all[1][6], Value::Integer(1));
+}
+
+fn run_program(program: &str, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run {program}: {error}"));
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn run_cli(db: &Path, sql: &str) -> (bool, String, String) {
+    let db_text = db.to_string_lossy().into_owned();
+    run_program(env!("CARGO_BIN_EXE_rusty-sqlite"), &[&db_text, sql])
+}
+
+fn run_oracle(db: &Path, sql: &str) -> (bool, String, String) {
+    let db_text = db.to_string_lossy().into_owned();
+    run_program("no rust/sqlite3", &[&db_text, sql])
+}
+
+fn assert_same_as_oracle(db: &Path, sql: &str) {
+    let (ours_ok, ours_out, ours_err) = run_cli(db, sql);
+    let (oracle_ok, oracle_out, oracle_err) = run_oracle(db, sql);
+    assert!(ours_ok, "{sql}: {ours_err}");
+    assert!(oracle_ok, "{sql}: {oracle_err}");
+    assert_eq!(ours_out, oracle_out, "{sql}");
+}
+
+fn assert_error_same_as_oracle(sql: &str, expected: &str) {
+    let (ours_ok, _, ours_err) = run_cli(Path::new(":memory:"), sql);
+    let (oracle_ok, _, oracle_err) = run_oracle(Path::new(":memory:"), sql);
+    assert!(!ours_ok, "{sql} must fail");
+    assert!(!oracle_ok, "{sql} must fail in the oracle");
+    assert!(ours_err.contains(expected), "{sql}: {ours_err}");
+    assert!(oracle_err.contains(expected), "{sql}: {oracle_err}");
+    assert_eq!(
+        ours_err.trim().rsplit(": ").next().unwrap_or_default(),
+        oracle_err.trim().rsplit(": ").next().unwrap_or_default(),
+        "{sql}"
+    );
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("rusty-sqlite-vtab-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn shell_only_modules_are_registered_in_the_cli() {
+    let (ours_ok, ours_out, ours_err) = run_cli(Path::new(":memory:"), "PRAGMA module_list;");
+    assert!(ours_ok, "{ours_err}");
+    let (oracle_ok, oracle_out, oracle_err) =
+        run_oracle(Path::new(":memory:"), "PRAGMA module_list;");
+    assert!(oracle_ok, "{oracle_err}");
+    let ours: Vec<&str> = ours_out.lines().collect();
+    let oracle: Vec<&str> = oracle_out.lines().collect();
+    for module in [
+        "sqlite_stmt",
+        "bytecode",
+        "fsdir",
+        "zipfile",
+        "completion",
+        "rtree",
+        "rtree_i32",
+        "geopoly",
+    ] {
+        assert!(ours.contains(&module), "our module_list misses {module}");
+        assert!(
+            oracle.contains(&module),
+            "oracle module_list misses {module}"
+        );
+    }
+}
+
+#[test]
+fn module_table_info_matches_oracle() {
+    for module in ["sqlite_stmt", "bytecode", "fsdir", "zipfile", "completion"] {
+        for pragma in ["table_info", "table_xinfo"] {
+            let query = format!("PRAGMA {pragma}({module});");
+            assert_same_as_oracle(Path::new(":memory:"), &query);
+        }
+    }
+}
+
+#[test]
+fn fsdir_matches_oracle() {
+    let dir = temp_dir("fsdir");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+    std::fs::write(dir.join("empty"), b"").unwrap();
+    std::fs::write(dir.join("sub/b.txt"), b"x").unwrap();
+    let path = dir.to_string_lossy().into_owned();
+    let query =
+        format!("SELECT name, mode, mtime, quote(data), level FROM fsdir('{path}') ORDER BY name;");
+    assert_same_as_oracle(Path::new(":memory:"), &query);
+    let relative = format!(
+        "SELECT name, level, quote(path), quote(dir) FROM fsdir('sub', '{path}') ORDER BY name;"
+    );
+    assert_same_as_oracle(Path::new(":memory:"), &relative);
+    let level = format!("SELECT name, level FROM fsdir('{path}') WHERE level <= 2 ORDER BY name;");
+    assert_same_as_oracle(Path::new(":memory:"), &level);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fsdir_error_messages_match_oracle() {
+    assert_error_same_as_oracle(
+        "SELECT * FROM fsdir(NULL);",
+        "table function fsdir requires a non-NULL argument",
+    );
+    assert_error_same_as_oracle(
+        "SELECT * FROM fsdir('/no/such/fsdir/path');",
+        "cannot stat file: /no/such/fsdir/path",
+    );
+}
+
+#[test]
+fn completion_matches_oracle() {
+    for query in [
+        "SELECT candidate, prefix, quote(wholeline), phase FROM completion('sel');",
+        "SELECT candidate, prefix, quote(wholeline), phase FROM completion('');",
+        "SELECT candidate, prefix, quote(wholeline), phase FROM completion(NULL, 'SELECT * FROM at');",
+        "SELECT count(*) FROM completion;",
+        "SELECT phase, count(*) FROM completion GROUP BY phase ORDER BY phase;",
+    ] {
+        assert_same_as_oracle(Path::new(":memory:"), query);
+    }
+
+    let dir = temp_dir("completion");
+    let db = dir.join("test.db");
+    let setup = "CREATE TABLE atable(xyz INTEGER, second TEXT); \
+                 CREATE VIEW v AS SELECT xyz FROM atable; \
+                 CREATE INDEX idx_a ON atable(xyz);";
+    let (ok, _, err) = run_cli(&db, setup);
+    assert!(ok, "{err}");
+    for query in [
+        "SELECT candidate, phase FROM completion('at');",
+        "SELECT candidate, phase FROM completion('xyz');",
+        "SELECT candidate, phase FROM completion('');",
+        "SELECT phase, count(*) FROM completion GROUP BY phase ORDER BY phase;",
+    ] {
+        assert_same_as_oracle(&db, query);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Builds a small ZIP archive with a stored file, a directory and a deflated
+/// file (`"hello world"` compressed raw DEFLATE is `cb 48 cd c9 c9 07 00`).
+fn build_zip() -> Vec<u8> {
+    struct Entry<'a> {
+        name: &'a str,
+        size: u32,
+        compressed: &'a [u8],
+        method: u16,
+        mode: u32,
+    }
+    let deflated: [u8; 7] = [0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+    let entries = [
+        Entry {
+            name: "hello.txt",
+            size: 11,
+            compressed: b"hello world",
+            method: 0,
+            mode: 0o100_644,
+        },
+        Entry {
+            name: "dir/",
+            size: 0,
+            compressed: b"",
+            method: 0,
+            mode: 0o040_755,
+        },
+        Entry {
+            name: "dir/data.txt",
+            size: 11,
+            compressed: &deflated,
+            method: 8,
+            mode: 0o100_644,
+        },
+    ];
+    let dos_time: u16 = (3 << 11) | (4 << 5) | (6 / 2);
+    let dos_date: u16 = ((2020 - 1980) << 9) | (1 << 5) | 2;
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for entry in &entries {
+        let offset = out.len() as u32;
+        push_u32(&mut out, 0x0403_4b50);
+        push_u16(&mut out, 20);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, entry.method);
+        push_u16(&mut out, dos_time);
+        push_u16(&mut out, dos_date);
+        push_u32(&mut out, 0);
+        push_u32(&mut out, entry.compressed.len() as u32);
+        push_u32(&mut out, entry.size);
+        push_u16(&mut out, entry.name.len() as u16);
+        push_u16(&mut out, 0);
+        out.extend_from_slice(entry.name.as_bytes());
+        out.extend_from_slice(entry.compressed);
+
+        push_u32(&mut central, 0x0201_4b50);
+        push_u16(&mut central, 0x031e);
+        push_u16(&mut central, 20);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, entry.method);
+        push_u16(&mut central, dos_time);
+        push_u16(&mut central, dos_date);
+        push_u32(&mut central, 0);
+        push_u32(&mut central, entry.compressed.len() as u32);
+        push_u32(&mut central, entry.size);
+        push_u16(&mut central, entry.name.len() as u16);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u32(&mut central, entry.mode << 16);
+        push_u32(&mut central, offset);
+        central.extend_from_slice(entry.name.as_bytes());
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    push_u32(&mut out, 0x0605_4b50);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, entries.len() as u16);
+    push_u16(&mut out, entries.len() as u16);
+    push_u32(&mut out, cd_size);
+    push_u32(&mut out, cd_offset);
+    push_u16(&mut out, 0);
+    out
+}
+
+#[test]
+fn zipfile_matches_oracle() {
+    let dir = temp_dir("zipfile");
+    let zip = dir.join("test.zip");
+    std::fs::write(&zip, build_zip()).unwrap();
+    let zip_path = zip.to_string_lossy().into_owned();
+    for query in [
+        format!(
+            "SELECT name, mode, mtime, sz, method, quote(rawdata), quote(data) \
+             FROM zipfile('{zip_path}') ORDER BY name;"
+        ),
+        format!("SELECT name, length(data), method, z FROM zipfile('{zip_path}') ORDER BY name;"),
+        format!(
+            "SELECT typeof(name), typeof(mode), typeof(mtime), typeof(sz), \
+                    typeof(rawdata), typeof(data), typeof(method), typeof(z) \
+             FROM zipfile('{zip_path}') ORDER BY name;"
+        ),
+    ] {
+        assert_same_as_oracle(Path::new(":memory:"), &query);
+    }
+
+    let create = format!(
+        "CREATE VIRTUAL TABLE z USING zipfile('{zip_path}'); \
+         SELECT name, sz FROM z ORDER BY name;"
+    );
+    let ours_db = dir.join("ours.db");
+    let oracle_db = dir.join("oracle.db");
+    let (ours_ok, ours_out, ours_err) = run_cli(&ours_db, &create);
+    let (oracle_ok, oracle_out, oracle_err) = run_oracle(&oracle_db, &create);
+    assert!(ours_ok, "{ours_err}");
+    assert!(oracle_ok, "{oracle_err}");
+    assert_eq!(ours_out, oracle_out);
+    assert_same_as_oracle(&ours_db, "SELECT name, sz FROM z ORDER BY name;");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zipfile_error_messages_match_oracle() {
+    assert_error_same_as_oracle(
+        "SELECT * FROM zipfile('/no/such/zipfile.zip');",
+        "cannot open file: /no/such/zipfile.zip",
+    );
+    assert_error_same_as_oracle("SELECT * FROM zipfile(NULL);", "cannot open file:");
+    assert_error_same_as_oracle(
+        "SELECT * FROM zipfile(x'');",
+        "cannot find end of central directory record",
+    );
+    assert_error_same_as_oracle(
+        "SELECT * FROM zipfile;",
+        "zipfile() function requires an argument",
+    );
 }

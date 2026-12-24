@@ -41,7 +41,7 @@ pub struct ZipfileCursor {
 
 fn zipfile_schema() -> TableSchema {
     TableSchema::new(vec![
-        Column::new("name", ""),
+        Column::new("name", "").primary_key().not_null(),
         Column::new("mode", ""),
         Column::new("mtime", ""),
         Column::new("sz", ""),

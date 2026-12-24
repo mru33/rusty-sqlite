@@ -175,6 +175,8 @@ impl RtreeTable {
             name: "distance".to_owned(),
             decl_type: "REAL".to_owned(),
             hidden: Hidden::NotUsed,
+            not_null: false,
+            primary_key: false,
         });
         Ok(Self {
             name: name.to_owned(),
