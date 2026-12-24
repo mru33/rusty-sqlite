@@ -158,6 +158,16 @@ fn error_offset_reports_syntax_positions_and_success_clears_error() {
         assert_eq!(exec(db, "INSERT INTO t VALUES(1)"), SQLITE_CONSTRAINT);
         assert_eq!(sqlite3_error_offset(db), -1);
 
+        // An unknown column in a SELECT reports the column token's offset.
+        let sql = c("SELECT nosuch FROM t");
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK
+        );
+        assert_eq!(sqlite3_step(stmt), SQLITE_ERROR);
+        assert_eq!(sqlite3_error_offset(db), 7);
+        assert_eq!(rusty_sqlite_ffi::sqlite3_finalize(stmt), SQLITE_ERROR);
+
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }
 }

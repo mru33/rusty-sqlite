@@ -349,6 +349,39 @@ fn scan_statement_end(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
+/// Finds the byte offset of an identifier in SQL, for `sqlite3_error_offset`
+/// on an unknown-column error. For a qualified name, the qualifier's position
+/// is reported when present.
+fn identifier_offset(sql: &str, name: &str) -> Option<usize> {
+    let (target, qualified) = match name.rsplit_once('.') {
+        Some((table, column)) => (column, Some(table)),
+        None => (name, None),
+    };
+    let Ok(tokens) = lexer::tokenize(sql) else {
+        return None;
+    };
+    if let Some(table) = qualified {
+        let mut index = 0usize;
+        while index + 2 < tokens.len() {
+            if let (
+                TokenKind::Ident(ident),
+                TokenKind::Punct(rusty_sqlite::sql::lexer::Punct::Dot),
+                TokenKind::Ident(column),
+            ) = (&tokens[index].kind, &tokens[index + 1].kind, &tokens[index + 2].kind)
+                && ident.eq_ignore_ascii_case(table)
+                && column.eq_ignore_ascii_case(target)
+            {
+                return Some(tokens[index].start);
+            }
+            index += 1;
+        }
+    }
+    tokens.iter().find_map(|token| match &token.kind {
+        TokenKind::Ident(ident) if ident.eq_ignore_ascii_case(target) => Some(token.start),
+        _ => None,
+    })
+}
+
 /// Rejects parameter numbers outside SQLite's `?1`..`?32766` range.
 fn check_index(index: u32) -> Result<(), String> {
     if index == 0 || index > 32_766 {
@@ -941,6 +974,13 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                 }
                 let visible = db.set_engine_error(&err);
+                if db.last_error_offset < 0
+                    && stmt.readonly
+                    && let rusty_sqlite::Error::NoSuchColumn(name) = &err
+                    && let Some(offset) = identifier_offset(&stmt.sql, name)
+                {
+                    db.last_error_offset = c_int::try_from(offset).unwrap_or(c_int::MAX);
+                }
                 let code = db.last_code;
                 stmt.failed = true;
                 stmt.executed = true;

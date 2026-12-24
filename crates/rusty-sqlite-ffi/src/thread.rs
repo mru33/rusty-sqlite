@@ -342,6 +342,8 @@ pub unsafe extern "C" fn sqlite3_mutex_notheld(mutex: *const sqlite3_mutex) -> c
 /// `db` must be NULL or a live connection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_db_mutex(db: *mut crate::sqlite3) -> *mut sqlite3_mutex {
-    let _ = db;
+    if db.is_null() {
+        return core::ptr::null_mut();
+    }
     static_mutex(0)
 }

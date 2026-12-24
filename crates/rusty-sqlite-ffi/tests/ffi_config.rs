@@ -50,6 +50,12 @@ fn autocommit_txn_state_and_interrupt() {
         assert_eq!(exec(db, "BEGIN"), SQLITE_OK);
         assert_eq!(sqlite3_get_autocommit(db), 0);
         assert_eq!(sqlite3_txn_state(db, ptr::null()), SQLITE_TXN_READ);
+        assert_eq!(exec(db, "CREATE TABLE t(a)"), rusty_sqlite_ffi::SQLITE_OK);
+        assert_eq!(exec(db, "INSERT INTO t VALUES(1)"), rusty_sqlite_ffi::SQLITE_OK);
+        assert_eq!(
+            sqlite3_txn_state(db, ptr::null()),
+            rusty_sqlite_ffi::SQLITE_TXN_WRITE
+        );
         assert_eq!(exec(db, "COMMIT"), SQLITE_OK);
         assert_eq!(sqlite3_get_autocommit(db), 1);
 

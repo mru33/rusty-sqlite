@@ -539,7 +539,7 @@ impl Pager {
     /// An in-memory database keeps every page dirty for its whole life (the
     /// cache is the database), so its changes are detected by comparing with
     /// the baseline snapshot instead.
-    pub(super) fn has_uncommitted_changes(&self) -> bool {
+    pub fn has_uncommitted_changes(&self) -> bool {
         if self.journal.is_some() {
             return true;
         }

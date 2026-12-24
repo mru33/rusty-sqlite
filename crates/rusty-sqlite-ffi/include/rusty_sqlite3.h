@@ -325,6 +325,10 @@ void sqlite3_result_pointer(sqlite3_context *ctx, void *pointer,
 void *sqlite3_aggregate_context(sqlite3_context *ctx, int nBytes);
 void *sqlite3_user_data(sqlite3_context *ctx);
 sqlite3 *sqlite3_context_db_handle(sqlite3_context *ctx);
+void *sqlite3_get_auxdata(sqlite3_context *ctx, int N);
+void sqlite3_set_auxdata(sqlite3_context *ctx, int N, void *pAux,
+                         void (*xDelete)(void *));
+const char *sqlite3_normalized_sql(sqlite3_stmt *stmt);
 
 /* Memory */
 void *sqlite3_malloc(int n);
@@ -594,7 +598,9 @@ int sqlite3_value_nochange(sqlite3_value *value);
 
 /* String builder and printf */
 char *sqlite3_mprintf(const char *zFormat, ...);
+char *sqlite3_vmprintf(const char *zFormat, ...);
 int sqlite3_snprintf(int n, char *zBuf, const char *zFormat, ...);
+int sqlite3_vsnprintf(int n, char *zBuf, const char *zFormat, ...);
 sqlite3_str *sqlite3_str_new(sqlite3 *db);
 char *sqlite3_str_finish(sqlite3_str *str);
 void sqlite3_str_free(sqlite3_str *str);
@@ -602,6 +608,7 @@ void sqlite3_str_append(sqlite3_str *str, const char *z, int n);
 void sqlite3_str_appendall(sqlite3_str *str, const char *z);
 void sqlite3_str_appendchar(sqlite3_str *str, int n, char c);
 void sqlite3_str_appendf(sqlite3_str *str, const char *zFormat, ...);
+void sqlite3_str_vappendf(sqlite3_str *str, const char *zFormat, ...);
 int sqlite3_str_length(sqlite3_str *str);
 const char *sqlite3_str_value(sqlite3_str *str);
 int sqlite3_str_errcode(sqlite3_str *str);

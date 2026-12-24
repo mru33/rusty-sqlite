@@ -507,9 +507,9 @@ pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
 
 /// Transaction state of a schema (`sqlite3_txn_state`).
 ///
-/// The pager tracks only whether a transaction is open, not whether it has
-/// written, so an open transaction reports `SQLITE_TXN_READ`. A schema other
-/// than `main` reports -1.
+/// Reports `SQLITE_TXN_WRITE` when the open transaction has uncommitted
+/// writes, `SQLITE_TXN_READ` for a read transaction and `SQLITE_TXN_NONE`
+/// outside a transaction. A schema other than `main` reports -1.
 ///
 /// # Safety
 ///
@@ -530,7 +530,13 @@ pub unsafe extern "C" fn sqlite3_txn_state(db: *mut sqlite3, schema: *const c_ch
     // SAFETY: db is a live handle per the caller contract.
     let db = unsafe { &*db };
     match db.pager.as_ref() {
-        Some(pager) if pager.in_transaction() => SQLITE_TXN_READ,
+        Some(pager) if pager.in_transaction() => {
+            if pager.has_uncommitted_changes() {
+                SQLITE_TXN_WRITE
+            } else {
+                SQLITE_TXN_READ
+            }
+        }
         _ => SQLITE_TXN_NONE,
     }
 }
