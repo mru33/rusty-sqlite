@@ -84,14 +84,14 @@ pub(in crate::exec) fn execute_compound_output(
     if !compound.order_by.is_empty() {
         let mut terms = Vec::with_capacity(compound.order_by.len());
         for term in &compound.order_by {
-            terms.push((
-                order_column_index(&term.expr, &result.columns)?,
-                term.descending,
-                term.nulls,
-            ));
+            let index = order_column_index(&term.expr, &result.columns)?;
+            let collation = eval::explicit_collation(&term.expr)
+                .or_else(|| collations.get(index).copied())
+                .unwrap_or_default();
+            terms.push((index, term.descending, term.nulls, collation));
         }
         result.rows.sort_by(|left, right| {
-            for (index, descending, nulls) in &terms {
+            for (index, descending, nulls, collation) in &terms {
                 if let Some(nulls) = nulls {
                     let left_null = left[*index].is_null();
                     let right_null = right[*index].is_null();
@@ -108,9 +108,8 @@ pub(in crate::exec) fn execute_compound_output(
                         };
                     }
                 }
-                let collation = collations.get(*index).copied().unwrap_or_default();
                 let ordering =
-                    left[*index].sort_cmp_with_encoding(&right[*index], collation, encoding);
+                    left[*index].sort_cmp_with_encoding(&right[*index], *collation, encoding);
                 let ordering = if *descending {
                     ordering.reverse()
                 } else {
@@ -175,6 +174,10 @@ pub(in crate::exec) fn compound_op_name(op: CompoundOp) -> &'static str {
 }
 
 pub(in crate::exec) fn order_column_index(expr: &Expr, columns: &[String]) -> Result<usize> {
+    let mut expr = expr;
+    while let Expr::Collate { expr: inner, .. } = expr {
+        expr = inner;
+    }
     if let Expr::Column { table: None, name } = expr
         && let Some(index) = columns
             .iter()

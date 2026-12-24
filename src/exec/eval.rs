@@ -1250,7 +1250,7 @@ fn comparison(
 }
 
 /// A collation written explicitly on an expression.
-fn explicit_collation(expr: &Expr) -> Option<Collation> {
+pub(crate) fn explicit_collation(expr: &Expr) -> Option<Collation> {
     match expr {
         Expr::Collate { collation, .. } => Collation::from_name(collation),
         Expr::Parenthesized(inner) => explicit_collation(inner),
@@ -1802,28 +1802,84 @@ pub fn numeric(value: &Value) -> Option<Num> {
 }
 
 /// SQLite's numeric conversion of text: the longest numeric prefix, or 0.
+///
+/// Like `sqlite3AtoF`, the only special spelling accepted is `Inf` (any
+/// case, after an optional sign and leading whitespace) and it must be the
+/// whole remainder of the string. `NaN` and `Infinity` are not numbers.
 fn text_to_num(text: &str) -> Num {
-    let trimmed = text.trim_start();
-    if !trimmed
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
-    {
-        return Num::Int(0);
+    let trimmed = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, unsigned) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    if unsigned.eq_ignore_ascii_case("inf") {
+        return Num::Real(if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
     }
-    for end in (1..=trimmed.len()).rev() {
-        if !trimmed.is_char_boundary(end) {
-            continue;
-        }
-        let prefix = &trimmed[..end];
-        if let Ok(value) = prefix.parse::<i64>() {
-            return Num::Int(value);
-        }
-        if let Ok(value) = prefix.parse::<f64>() {
-            return Num::Real(value);
-        }
+    let Some(end) = numeric_prefix_len(trimmed) else {
+        return Num::Int(0);
+    };
+    let prefix = &trimmed[..end];
+    if let Ok(value) = prefix.parse::<i64>() {
+        return Num::Int(value);
+    }
+    if let Ok(value) = prefix.parse::<f64>() {
+        return Num::Real(value);
     }
     Num::Int(0)
+}
+
+/// Length in bytes of the longest prefix of `text` that is an ordinary
+/// decimal number (`[+-]digits[.digits][e[+-]digits]`), or `None` when no
+/// prefix starts one.
+fn numeric_prefix_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    if matches!(bytes.get(index), Some(b'+' | b'-')) {
+        index += 1;
+    }
+    let mut digits = 0;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+        digits += 1;
+    }
+    if bytes.get(index) == Some(&b'.') {
+        let dot = index;
+        index += 1;
+        let mut fraction = 0;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+            fraction += 1;
+        }
+        if digits == 0 && fraction == 0 {
+            index = dot;
+        } else {
+            digits += fraction;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let before_exponent = index;
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        let mut exponent = index + 1;
+        if matches!(bytes.get(exponent), Some(b'+' | b'-')) {
+            exponent += 1;
+        }
+        let exponent_start = exponent;
+        while bytes.get(exponent).is_some_and(u8::is_ascii_digit) {
+            exponent += 1;
+        }
+        if exponent > exponent_start {
+            index = exponent;
+        } else {
+            index = before_exponent;
+        }
+    }
+    Some(index)
 }
 
 fn negate(value: &Value) -> Value {

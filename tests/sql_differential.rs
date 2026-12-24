@@ -5,8 +5,10 @@
 
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use rusty_sqlite::{
@@ -52,7 +54,15 @@ fn ours(db: &Path, sql: &str) -> String {
 }
 
 fn setup(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rusty-sqlite-sql-{}-{name}", std::process::id()));
+    // Tests in one binary run as threads, so the directory needs a per-call
+    // serial number: two tests sharing one path would delete each other's
+    // database while the other engine is reading it.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "rusty-sqlite-sql-{}-{name}-{serial}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).unwrap();
     let db = dir.join("diff.db");
     let _ = fs::remove_file(&db);
@@ -818,21 +828,43 @@ fn ours_checked(db: &Path, sql: &str) -> Result<String, String> {
     }
 }
 
-/// Cases we know we do not match yet. Kept ignored instead of asserting the
-/// wrong output, so enabling one is a deliberate act after fixing the gap.
-/// See the "Known gaps" section of COMPAT.md.
+/// Runs the reference CLI with the SQL on standard input, so the shell's
+/// command-line argument parsing cannot reinterpret the text.
+fn sqlite3_stdin(db: &Path, sql: &str) -> String {
+    let mut child = Command::new(SQLITE3)
+        .arg(db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run the reference sqlite3");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin was piped")
+        .write_all(format!("{sql};\n").as_bytes())
+        .expect("failed to write SQL to sqlite3");
+    let output = child.wait_with_output().expect("sqlite3 did not finish");
+    assert!(
+        output.status.success(),
+        "sqlite3 failed for {sql:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("sqlite3 output is not UTF-8")
+}
+
+/// Cases that used to be known gaps and now match the reference engine:
+/// GLOB and its character classes, NULLS FIRST/LAST, VALUES in CTEs,
+/// COLLATE in GROUP BY/DISTINCT/compound selects and ORDER BY ordinals,
+/// `CAST('inf' AS REAL)`, and numeric literals with underscores.
 #[test]
-#[ignore = "known gaps: GLOB, NULLS FIRST/LAST, VALUES in CTEs, \
-            COLLATE in GROUP BY/DISTINCT/compound, blob-to-text CAST, \
-            CAST('inf'), numeric literals with underscores"]
-fn known_gaps_differ_from_reference_sqlite() {
+fn resolved_gaps_match_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
     }
     let db = setup_select();
     let queries = [
-        // GROUP BY, DISTINCT and compound selects still compare as BINARY.
         "SELECT DISTINCT x FROM words ORDER BY x",
         "SELECT x, count(*) FROM words GROUP BY x ORDER BY x",
         "SELECT s, count(*) FROM coll GROUP BY s ORDER BY s, rowid",
@@ -840,29 +872,63 @@ fn known_gaps_differ_from_reference_sqlite() {
         "SELECT s FROM coll UNION SELECT s FROM coll ORDER BY s",
         "SELECT s FROM coll UNION ALL SELECT s FROM coll ORDER BY s",
         "SELECT s FROM coll INTERSECT SELECT s FROM coll ORDER BY s",
-        // ORDER BY an expression with an explicit COLLATE.
         "SELECT s || 'z' FROM coll ORDER BY 1 COLLATE NOCASE",
-        // GLOB is not implemented.
+        "SELECT s || 'z' FROM coll ORDER BY 1 COLLATE BINARY",
+        "SELECT s FROM coll UNION ALL SELECT s FROM coll ORDER BY 1 COLLATE BINARY",
         "SELECT 'abc' GLOB 'a*', 'abc' GLOB 'A*', 'abc' GLOB 'a?c', 'abc' GLOB '[a-c]bc', 'abc' GLOB '[^a]bc'",
-        "SELECT 'a*b' GLOB 'a[*]b', 'a[b' GLOB 'a[[]b",
+        "SELECT 'a*b' GLOB 'a[*]b', 'a[b' GLOB 'a[[]b'",
         "SELECT 'A' GLOB 'a', 'A' LIKE 'a'",
         "SELECT '' GLOB '*', '' GLOB '?', 'a' GLOB ''",
         "SELECT x FROM words WHERE x GLOB 'a*' ORDER BY rowid",
-        // NULLS FIRST/LAST is not parsed.
         "SELECT x FROM tnull ORDER BY x NULLS FIRST",
         "SELECT x FROM tnull ORDER BY x DESC NULLS LAST",
-        // VALUES is not accepted as a CTE body.
         "WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n*2 FROM c WHERE n < 100) SELECT * FROM c",
-        // Blob-to-text CAST keeps invalid bytes instead of the raw byte string.
-        "SELECT length(CAST(x'00ff' AS TEXT)), hex(CAST(x'00ff' AS TEXT)), typeof(CAST(x'00ff' AS TEXT))",
-        // Only the leading "inf" spelling is recognized as infinity.
         "SELECT CAST('inf' AS REAL), CAST('-inf' AS REAL), CAST('Infinity' AS REAL)",
-        // Numeric literals with underscores.
+        "SELECT CAST('inf' AS REAL), CAST('INF' AS REAL), CAST('+inf' AS REAL), CAST(' inf' AS REAL)",
+        "SELECT CAST('inf' AS NUMERIC), typeof(CAST('inf' AS NUMERIC)), 'inf' + 0, 'nan' + 0",
+        "SELECT CAST('inf ' AS REAL), CAST('inf' AS INTEGER), CAST('1e' AS REAL), CAST('.' AS REAL)",
         "SELECT 1_000, 1_000.5",
     ];
     let mut failures = Vec::new();
     for query in queries {
-        let expected = sqlite3(&db, query);
+        let expected = sqlite3_stdin(&db, query);
+        match ours_checked(&db, query) {
+            Ok(actual) if actual.trim_end() == expected.trim_end() => {}
+            Ok(actual) => failures.push(format!(
+                "query: {query}\n  ours:     {actual:?}\n  sqlite:   {expected:?}"
+            )),
+            Err(error) => failures.push(format!(
+                "query: {query}\n  ours:     error: {error}\n  sqlite:   {expected:?}"
+            )),
+        }
+    }
+
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "resolved-gap differential mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+/// Cases we know we do not match yet. Kept ignored instead of asserting the
+/// wrong output, so enabling one is a deliberate act after fixing the gap.
+/// See the "Known gaps" section of COMPAT.md.
+#[test]
+#[ignore = "known gap: blob-to-text CAST of invalid UTF-8 keeps replacement characters instead of the raw byte string"]
+fn known_gaps_differ_from_reference_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup_select();
+    let queries = [
+        // Blob-to-text CAST keeps invalid bytes instead of the raw byte string.
+        "SELECT length(CAST(x'00ff' AS TEXT)), hex(CAST(x'00ff' AS TEXT)), typeof(CAST(x'00ff' AS TEXT))",
+    ];
+    let mut failures = Vec::new();
+    for query in queries {
+        let expected = sqlite3_stdin(&db, query);
         match ours_checked(&db, query) {
             Ok(actual) if actual.trim_end() == expected.trim_end() => {}
             Ok(actual) => failures.push(format!(

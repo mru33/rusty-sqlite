@@ -75,6 +75,25 @@ pub(in crate::exec) fn metadata_scope(tables: &[SourceTable]) -> Vec<TableRow<'_
         .collect()
 }
 
+/// Splits an explicit trailing `COLLATE name` off an ORDER BY term.
+fn split_collate(expr: &Expr) -> (Option<&str>, &Expr) {
+    match expr {
+        Expr::Collate { expr, collation } => (Some(collation.as_str()), expr),
+        other => (None, other),
+    }
+}
+
+/// Puts an explicit `COLLATE name` back onto a resolved ORDER BY term.
+fn with_collate(expr: Expr, collation: Option<&str>) -> Expr {
+    match collation {
+        Some(collation) => Expr::Collate {
+            expr: Box::new(expr),
+            collation: collation.to_owned(),
+        },
+        None => expr,
+    }
+}
+
 /// Resolves an ORDER BY term, expanding ordinals that point into a
 /// wildcard to a column reference.
 pub(in crate::exec) fn resolve_order_term(
@@ -82,7 +101,8 @@ pub(in crate::exec) fn resolve_order_term(
     select: &Select,
     source: &Source,
 ) -> Result<Expr> {
-    if let Expr::Literal(Literal::Integer(ordinal)) = expr
+    let (collation, inner) = split_collate(expr);
+    if let Expr::Literal(Literal::Integer(ordinal)) = inner
         && let Ok(index) = usize::try_from(*ordinal)
     {
         let mut position = 0usize;
@@ -91,13 +111,14 @@ pub(in crate::exec) fn resolve_order_term(
                 SelectItem::Wildcard(qualifier) => {
                     let width = wildcard_columns(&source.tables, qualifier.as_deref())?.len();
                     if index > position && index <= position + width {
-                        return order_column_expr(&source.tables, index - 1 - position);
+                        return order_column_expr(&source.tables, index - 1 - position)
+                            .map(|expr| with_collate(expr, collation));
                     }
                     position += width;
                 }
                 SelectItem::Expr { expr, .. } => {
                     if index == position + 1 {
-                        return Ok(expr.clone());
+                        return Ok(with_collate(expr.clone(), collation));
                     }
                     position += 1;
                 }
@@ -170,7 +191,8 @@ pub(in crate::exec) fn merge_to_expr(tables: &[SourceTable], merge: &MergeExpr) 
 
 /// Resolves ORDER BY aliases and ordinals to the underlying expressions.
 pub(in crate::exec) fn resolve_order_expr(expr: &Expr, select: &Select) -> Result<Expr> {
-    if let Expr::Column { table: None, name } = expr {
+    let (collation, inner) = split_collate(expr);
+    if let Expr::Column { table: None, name } = inner {
         for item in &select.items {
             if let SelectItem::Expr {
                 expr,
@@ -178,16 +200,16 @@ pub(in crate::exec) fn resolve_order_expr(expr: &Expr, select: &Select) -> Resul
             } = item
                 && alias.eq_ignore_ascii_case(name)
             {
-                return Ok(expr.clone());
+                return Ok(with_collate(expr.clone(), collation));
             }
         }
     }
-    if let Expr::Literal(Literal::Integer(ordinal)) = expr
+    if let Expr::Literal(Literal::Integer(ordinal)) = inner
         && let Ok(index) = usize::try_from(*ordinal)
         && (1..=select.items.len()).contains(&index)
     {
         return match &select.items[index - 1] {
-            SelectItem::Expr { expr, .. } => Ok(expr.clone()),
+            SelectItem::Expr { expr, .. } => Ok(with_collate(expr.clone(), collation)),
             SelectItem::Wildcard(_) => Err(Error::Unsupported("ORDER BY on a wildcard column")),
         };
     }
