@@ -58,6 +58,7 @@ pub(crate) fn code_for(err: &Error) -> c_int {
         Error::Constraint(_) | Error::Conflict { .. } => SQLITE_CONSTRAINT,
         Error::Full => SQLITE_FULL,
         Error::Interrupted => SQLITE_INTERRUPT,
+        Error::Callback(code) => *code,
         Error::Unsupported(_)
         | Error::Syntax { .. }
         | Error::TableNotFound(_)

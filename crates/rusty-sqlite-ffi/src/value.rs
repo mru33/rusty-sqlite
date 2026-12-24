@@ -180,6 +180,34 @@ impl Drop for sqlite3_context {
     }
 }
 
+impl sqlite3_context {
+    /// Creates the context for one function invocation.
+    pub(crate) fn new(db: *mut crate::db::sqlite3, user_data: *mut c_void) -> Self {
+        Self {
+            db,
+            user_data,
+            result: Value::Null,
+            error: None,
+            error_code: 0,
+            subtype: 0,
+            aux: None,
+            auxdata: std::collections::HashMap::new(),
+            pointer: None,
+        }
+    }
+
+    /// Returns what the callback produced: its value, or its error.
+    pub(crate) fn take_result(&mut self) -> rusty_sqlite::error::Result<Value> {
+        if let Some(error) = self.error.take() {
+            return Err(rusty_sqlite::Error::Message(error));
+        }
+        if self.error_code != 0 {
+            return Err(rusty_sqlite::Error::Callback(self.error_code));
+        }
+        Ok(std::mem::replace(&mut self.result, Value::Null))
+    }
+}
+
 /// The C text representation of a value, NUL-terminated.
 pub(crate) fn value_text_bytes(value: &Value) -> Option<Vec<u8>> {
     let mut bytes = match value {

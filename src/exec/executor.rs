@@ -341,6 +341,10 @@ impl SubqueryHooks for ExecutorHooks<'_> {
         self.pager.exec_check()
     }
 
+    fn call_function(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>> {
+        self.pager.call_dynamic(name, args)
+    }
+
     fn run(
         &mut self,
         query: &Query,

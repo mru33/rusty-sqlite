@@ -1,22 +1,99 @@
 //! User-defined functions, aggregates and collations.
 //!
-//! The C API lets an application register callbacks on a connection. The
-//! rusty-sqlite engine currently has a closed, compile-time function and
-//! collation registry with no extension hook, so these callbacks are stored
-//! (and destroyed with the connection, exactly like SQLite) but the engine
-//! cannot dispatch them yet. Calls to a registered function therefore still
-//! report `no such function`, and a registered collation is not consulted.
+//! The C API lets an application register callbacks on a connection.
+//! Registered scalar functions (`xFunc`) are dispatched by the engine: the
+//! pager consults them before its built-in registry (see
+//! [`refresh_dynamic_functions`]). Aggregates (`xStep`/`xFinal`) and window
+//! functions are stored, and destroyed with the connection exactly like
+//! SQLite, but the executor does not drive them yet, so calling one reports
+//! `no such function`. A registered collation is likewise stored but not
+//! consulted by comparisons.
+//!
 //! `sqlite3_value_*`/`sqlite3_result_*` in [`crate::value`] are fully
-//! implemented so the callback side of the ABI is ready for that hook.
+//! implemented for the callback side of the ABI.
 
 use core::ffi::{c_char, c_int, c_void};
 use std::ffi::{CStr, CString};
+
+use rusty_sqlite::{
+    Result,
+    storage::{pager::DynamicFunctions, record::Value},
+};
 
 use crate::{
     SQLITE_MISUSE, SQLITE_OK,
     db::sqlite3,
     value::{sqlite3_context, sqlite3_value},
 };
+
+/// Forwards dynamically registered scalar functions to their C callbacks.
+struct DynamicFunctionSet {
+    /// Connection passed to the callback through `sqlite3_context_db_handle`.
+    db: *mut sqlite3,
+    /// `(lower case name, argument count, encoding rank, xFunc, app data)`,
+    /// sorted so the entry with the best encoding comes last and wins.
+    functions: Vec<(String, c_int, u8, XFunc, *mut c_void)>,
+}
+
+/// Preference between registered encodings: UTF-8 wins, then ANY, then the
+/// generic UTF-16, then the byte-order-specific ones.
+fn encoding_rank(text_rep: c_int) -> u8 {
+    match text_rep {
+        crate::SQLITE_UTF8 => 3,
+        crate::SQLITE_ANY => 2,
+        crate::SQLITE_UTF16 => 1,
+        _ => 0,
+    }
+}
+
+impl DynamicFunctions for DynamicFunctionSet {
+    fn call(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>> {
+        let arg_count = c_int::try_from(args.len()).ok()?;
+        let (_, _, _, x_func, app_data) =
+            self.functions
+                .iter()
+                .rev()
+                .find(|(entry_name, n_arg, _, x_func, _)| {
+                    entry_name.eq_ignore_ascii_case(name)
+                        && (*n_arg == arg_count || *n_arg == -1)
+                        && x_func.is_some()
+                })?;
+        let x_func = (*x_func)?;
+        let mut values: Vec<sqlite3_value> = args.iter().cloned().map(sqlite3_value::new).collect();
+        let mut pointers: Vec<*mut sqlite3_value> =
+            values.iter_mut().map(std::ptr::from_mut).collect();
+        let mut context = sqlite3_context::new(self.db, *app_data);
+        // SAFETY: the callback was registered by the C caller and receives
+        // exactly `arg_count` argument pointers.
+        unsafe { x_func(&mut context, arg_count, pointers.as_mut_ptr()) };
+        Some(context.take_result())
+    }
+}
+
+/// Reinstalls the dynamic scalar functions from the registrations on `db`.
+pub(crate) fn refresh_dynamic_functions(db: &mut sqlite3) {
+    let db_pointer = db as *mut sqlite3;
+    let mut functions: Vec<(String, c_int, u8, XFunc, *mut c_void)> = db
+        .functions
+        .iter()
+        .map(|((name, n_arg, text_rep), entry)| {
+            (
+                name.clone(),
+                *n_arg,
+                encoding_rank(*text_rep),
+                entry.x_func,
+                entry.app_data,
+            )
+        })
+        .collect();
+    functions.sort_by(|left, right| (&left.0, left.1, left.2).cmp(&(&right.0, right.1, right.2)));
+    if let Some(pager) = db.pager.as_mut() {
+        pager.set_dynamic_functions(Some(Box::new(DynamicFunctionSet {
+            db: db_pointer,
+            functions,
+        })));
+    }
+}
 
 /// A scalar function implementation (`xFunc`).
 pub type XFunc = Option<unsafe extern "C" fn(*mut sqlite3_context, c_int, *mut *mut sqlite3_value)>;
@@ -33,9 +110,6 @@ pub type XCompare =
 /// One registered function or aggregate.
 pub struct FunctionEntry {
     pub(crate) app_data: *mut c_void,
-    // Kept for a future engine dispatch hook (see the module docs); nothing
-    // calls them yet.
-    #[allow(dead_code)]
     pub(crate) x_func: XFunc,
     #[allow(dead_code)]
     pub(crate) x_step: XStep,
@@ -98,9 +172,9 @@ unsafe fn required_name(text: *const c_char) -> Option<String> {
 /// `xStep`/`xFinal`, is `SQLITE_MISUSE`. `xDestroy` is called when the entry is
 /// replaced or the connection closes.
 ///
-/// Because the engine has no function-dispatch hook yet, a successfully
-/// registered function is stored but cannot be called from SQL; see the
-/// module documentation.
+/// Registered scalar functions are callable from SQL immediately.
+/// Aggregates and window functions are stored but not driven by the executor
+/// yet; see the module documentation.
 ///
 /// # Safety
 ///
@@ -150,6 +224,7 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
     if x_func.is_none() && x_step.is_none() && x_final.is_none() {
         // Removing an entry drops it, which runs its xDestroy.
         db.functions.remove(&key);
+        refresh_dynamic_functions(db);
         return SQLITE_OK;
     }
     db.functions.insert(
@@ -162,6 +237,7 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
             x_destroy,
         },
     );
+    refresh_dynamic_functions(db);
     SQLITE_OK
 }
 

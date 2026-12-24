@@ -169,6 +169,20 @@ pub struct Pager {
     /// Host notifications for row changes and transaction end
     /// (`sqlite3_update_hook`, `sqlite3_commit_hook`, `sqlite3_rollback_hook`).
     change_hooks: Option<Box<dyn ChangeHooks>>,
+    /// Functions registered by the host at run time
+    /// (`sqlite3_create_function*`).
+    dynamic_functions: Option<Box<dyn DynamicFunctions>>,
+}
+
+/// Host-registered SQL functions, consulted before the built-in registry.
+///
+/// Installed through [`Pager::set_dynamic_functions`] by the C API layer.
+pub trait DynamicFunctions {
+    /// Calls a function registered by the host.
+    ///
+    /// Returns None when no function matches the name and argument count, so
+    /// the engine falls back to its built-in registry.
+    fn call(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>>;
 }
 
 /// The kind of row change reported to [`ChangeHooks::update`].
@@ -217,6 +231,15 @@ pub trait ChangeHooks {
     fn update(&mut self, op: ChangeOp, database: &str, table: &str, rowid: i64);
     /// A row is about to change.
     fn preupdate(&mut self, event: &PreupdateEvent<'_>);
+    /// Data was committed to the WAL; `frames` is the log size after the
+    /// commit.
+    ///
+    /// Returns the callback's result code, or None when no WAL hook is
+    /// registered (the pager then applies its automatic checkpoint policy).
+    fn wal(&mut self, database: &str, frames: u32) -> Option<i32> {
+        let _ = (database, frames);
+        None
+    }
     /// A transaction is about to commit. Returning false converts the
     /// commit into a rollback.
     fn commit(&mut self) -> bool;
@@ -923,6 +946,18 @@ impl Pager {
         self.change_hooks = hooks;
     }
 
+    /// Installs (or removes) the host-registered SQL functions.
+    pub fn set_dynamic_functions(&mut self, functions: Option<Box<dyn DynamicFunctions>>) {
+        self.dynamic_functions = functions;
+    }
+
+    /// Calls a host-registered function, if one matches.
+    pub fn call_dynamic(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>> {
+        self.dynamic_functions
+            .as_mut()
+            .and_then(|functions| functions.call(name, args))
+    }
+
     /// Reports one inserted, updated or deleted row to the host.
     ///
     /// Only rowid tables report changes, as SQLite documents; the database
@@ -943,6 +978,15 @@ impl Pager {
                 .attached
                 .iter()
                 .any(|database| database.pager().has_writes())
+    }
+
+    /// Frames in the WAL and already checkpointed frames, when the
+    /// connection uses a write-ahead log.
+    #[must_use]
+    pub fn wal_frames(&self) -> Option<(u32, u32)> {
+        let wal = self.wal.as_ref()?;
+        let backfilled = wal.index().map_or(0, super::wal::WalIndex::n_backfill);
+        Some((wal.mx_frame(), backfilled))
     }
 
     /// Reports one about-to-change row to the host.

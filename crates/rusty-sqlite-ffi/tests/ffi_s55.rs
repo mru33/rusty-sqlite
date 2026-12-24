@@ -24,7 +24,7 @@ use rusty_sqlite_ffi::{
     sqlite3_mutex_alloc, sqlite3_mutex_enter, sqlite3_mutex_held, sqlite3_mutex_leave,
     sqlite3_mutex_try, sqlite3_open, sqlite3_prepare_v2, sqlite3_preupdate_hook,
     sqlite3_rollback_hook, sqlite3_serialize, sqlite3_step, sqlite3_stmt, sqlite3_threadsafe,
-    sqlite3_update_hook, sqlite3_value, sqlite3_wal_hook,
+    sqlite3_update_hook, sqlite3_wal_hook,
 };
 
 fn c(text: &str) -> CString {

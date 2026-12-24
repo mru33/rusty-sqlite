@@ -83,6 +83,7 @@ struct ChangeHookBridge {
     preupdate: Option<(PreupdateCallback, *mut c_void)>,
     commit: Option<(CommitCallback, *mut c_void)>,
     rollback: Option<(RollbackCallback, *mut c_void)>,
+    wal: Option<(WalCallback, *mut c_void)>,
 }
 
 /// Row images of the pre-update callback that is currently running.
@@ -166,6 +167,22 @@ impl ChangeHooks for ChangeHookBridge {
         drop(state);
     }
 
+    fn wal(&mut self, database: &str, frames: u32) -> Option<c_int> {
+        let (callback, arg) = self.wal?;
+        let database = CString::new(database).unwrap_or_default();
+        // SAFETY: the callback and its argument were registered by the C
+        // caller and stay valid while registered; db is the connection that
+        // registered them.
+        Some(unsafe {
+            callback(
+                arg,
+                self.db,
+                database.as_ptr(),
+                c_int::try_from(frames).unwrap_or(c_int::MAX),
+            )
+        })
+    }
+
     fn commit(&mut self) -> bool {
         let Some((callback, arg)) = self.commit else {
             return true;
@@ -203,6 +220,7 @@ pub(crate) fn refresh_change_hooks(db: &mut sqlite3) {
         .rollback_hook
         .as_ref()
         .map(|hook| (hook.callback, hook.arg));
+    let wal = db.wal_hook.as_ref().map(|hook| (hook.callback, hook.arg));
     if let Some(pager) = db.pager.as_mut() {
         pager.set_change_hooks(Some(Box::new(ChangeHookBridge {
             db: db_pointer,
@@ -210,6 +228,7 @@ pub(crate) fn refresh_change_hooks(db: &mut sqlite3) {
             preupdate,
             commit,
             rollback,
+            wal,
         })));
     }
 }
@@ -345,6 +364,7 @@ pub unsafe extern "C" fn sqlite3_wal_hook(
     if let Some(callback) = callback {
         db.wal_hook = Some(WalHook { callback, arg });
     }
+    refresh_change_hooks(db);
     previous
 }
 
@@ -524,8 +544,8 @@ pub unsafe extern "C" fn sqlite3_trace_v2(
 
 /// Sets the WAL auto-checkpoint threshold in pages (`sqlite3_wal_autocheckpoint`).
 ///
-/// The value is stored; the pager performs its own automatic checkpoint when
-/// the log grows, so the FFI threshold is not consulted.
+/// Like SQLite, this replaces any registered WAL hook with the built-in
+/// automatic checkpoint behaviour; a threshold of 0 or less disables it.
 ///
 /// # Safety
 ///
@@ -536,15 +556,34 @@ pub unsafe extern "C" fn sqlite3_wal_autocheckpoint(db: *mut sqlite3, n: c_int) 
         return SQLITE_MISUSE;
     }
     // SAFETY: db is a live handle per the caller contract.
-    unsafe { &mut *db }.wal_autocheckpoint = n.max(0);
+    let db = unsafe { &mut *db };
+    db.wal_autocheckpoint = n.max(0);
+    db.wal_hook = None;
+    if let Some(pager) = db.pager.as_mut() {
+        pager.settings_mut().wal_autocheckpoint = u32::try_from(n.max(0)).unwrap_or(0);
+    }
+    refresh_change_hooks(db);
     SQLITE_OK
 }
 
+/// Checkpoint mode: do not wait for readers (`sqlite3_wal_checkpoint_v2`).
+pub const SQLITE_CHECKPOINT_PASSIVE: c_int = 0;
+/// Checkpoint mode: wait for readers and writers.
+pub const SQLITE_CHECKPOINT_FULL: c_int = 1;
+/// Checkpoint mode: also wait until readers use the database file only.
+pub const SQLITE_CHECKPOINT_RESTART: c_int = 2;
+/// Checkpoint mode: also truncate the log.
+pub const SQLITE_CHECKPOINT_TRUNCATE: c_int = 3;
+/// Checkpoint mode: checkpoint nothing, only report the counts.
+pub const SQLITE_CHECKPOINT_NOOP: c_int = 4;
+
 /// Checkpoints a WAL database (`sqlite3_wal_checkpoint_v2`).
 ///
-/// Calls the pager's real checkpoint. `pn_log` and `pn_ckpt` receive 0 on
-/// success because the pager does not report frame counts. The `mode`
-/// argument is accepted; TRUNCATE/RESTART behave like PASSIVE.
+/// Calls the pager's real checkpoint, which writes every committed frame
+/// back and restarts the log, so RESTART and TRUNCATE are satisfied and
+/// PASSIVE/FULL are accepted with that same effect. `pn_log` receives the
+/// log size in frames before the checkpoint and `pn_ckpt` the number of
+/// frames checkpointed; both are -1 when the database is not in WAL mode.
 ///
 /// # Safety
 ///
@@ -554,7 +593,7 @@ pub unsafe extern "C" fn sqlite3_wal_autocheckpoint(db: *mut sqlite3, n: c_int) 
 pub unsafe extern "C" fn sqlite3_wal_checkpoint_v2(
     db: *mut sqlite3,
     z_db: *const c_char,
-    _mode: c_int,
+    mode: c_int,
     pn_log: *mut c_int,
     pn_ckpt: *mut c_int,
 ) -> c_int {
@@ -579,19 +618,38 @@ pub unsafe extern "C" fn sqlite3_wal_checkpoint_v2(
             return SQLITE_ERROR;
         }
     }
+    if !(SQLITE_CHECKPOINT_PASSIVE..=SQLITE_CHECKPOINT_NOOP).contains(&mode) {
+        db.set_error(SQLITE_MISUSE, "invalid checkpoint mode");
+        return SQLITE_MISUSE;
+    }
     let Some(pager) = db.pager.as_mut() else {
         db.set_error(SQLITE_MISUSE, "database connection is not open");
         return SQLITE_MISUSE;
     };
+    let Some((frames, backfilled)) = pager.wal_frames() else {
+        // Not in WAL mode: SQLITE_OK with the counts left at -1.
+        return SQLITE_OK;
+    };
+    if mode == SQLITE_CHECKPOINT_NOOP {
+        if !pn_log.is_null() {
+            // SAFETY: writable per the caller contract.
+            unsafe { *pn_log = c_int::try_from(frames).unwrap_or(c_int::MAX) };
+        }
+        if !pn_ckpt.is_null() {
+            // SAFETY: writable per the caller contract.
+            unsafe { *pn_ckpt = c_int::try_from(backfilled).unwrap_or(c_int::MAX) };
+        }
+        return SQLITE_OK;
+    }
     match pager.checkpoint() {
         Ok(()) => {
             if !pn_log.is_null() {
                 // SAFETY: writable per the caller contract.
-                unsafe { *pn_log = 0 };
+                unsafe { *pn_log = c_int::try_from(frames).unwrap_or(c_int::MAX) };
             }
             if !pn_ckpt.is_null() {
                 // SAFETY: writable per the caller contract.
-                unsafe { *pn_ckpt = 0 };
+                unsafe { *pn_ckpt = c_int::try_from(frames).unwrap_or(c_int::MAX) };
             }
             SQLITE_OK
         }

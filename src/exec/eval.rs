@@ -214,6 +214,14 @@ pub trait SubqueryHooks {
         Ok(())
     }
 
+    /// Calls a host-registered scalar function, when one matches.
+    ///
+    /// Returning None falls back to the engine's built-in functions.
+    fn call_function(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>> {
+        let _ = (name, args);
+        None
+    }
+
     /// Runs `query` in the scope `context`.
     ///
     /// Returns one metadata entry per result column and the rows. With

@@ -9,13 +9,14 @@ use std::sync::{
 };
 
 use rusty_sqlite_ffi::{
-    SQLITE_DELETE, SQLITE_ERROR, SQLITE_INSERT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_OK, SQLITE_ROW,
-    SQLITE_TEXT, SQLITE_TRACE_CLOSE, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW, SQLITE_TRACE_STMT,
-    SQLITE_UPDATE, sqlite3, sqlite3_close, sqlite3_commit_hook, sqlite3_exec, sqlite3_finalize,
-    sqlite3_open, sqlite3_prepare_v2, sqlite3_preupdate_count, sqlite3_preupdate_depth,
-    sqlite3_preupdate_hook, sqlite3_preupdate_new, sqlite3_preupdate_old, sqlite3_rollback_hook,
-    sqlite3_step, sqlite3_trace_v2, sqlite3_update_hook, sqlite3_value, sqlite3_value_int64,
-    sqlite3_value_text, sqlite3_value_type,
+    SQLITE_BUSY, SQLITE_CHECKPOINT_NOOP, SQLITE_CHECKPOINT_PASSIVE, SQLITE_DELETE, SQLITE_ERROR,
+    SQLITE_INSERT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_TEXT,
+    SQLITE_TRACE_CLOSE, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW, SQLITE_TRACE_STMT, SQLITE_UPDATE,
+    sqlite3, sqlite3_close, sqlite3_commit_hook, sqlite3_exec, sqlite3_finalize, sqlite3_open,
+    sqlite3_prepare_v2, sqlite3_preupdate_count, sqlite3_preupdate_depth, sqlite3_preupdate_hook,
+    sqlite3_preupdate_new, sqlite3_preupdate_old, sqlite3_rollback_hook, sqlite3_step,
+    sqlite3_trace_v2, sqlite3_update_hook, sqlite3_value, sqlite3_value_int64, sqlite3_value_text,
+    sqlite3_value_type, sqlite3_wal_checkpoint_v2, sqlite3_wal_hook,
 };
 
 fn c(text: &str) -> CString {
@@ -302,6 +303,108 @@ fn preupdate_hook_reports_row_images() {
 
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }
+}
+
+static WAL_EVENTS: Mutex<Vec<(String, i32)>> = Mutex::new(Vec::new());
+
+unsafe extern "C" fn on_wal(
+    _arg: *mut c_void,
+    _db: *mut sqlite3,
+    database: *const c_char,
+    frames: c_int,
+) -> c_int {
+    // SAFETY: the engine passes a NUL-terminated database name for the call.
+    let database = unsafe { CStr::from_ptr(database) }
+        .to_string_lossy()
+        .into_owned();
+    WAL_EVENTS.lock().unwrap().push((database, frames));
+    SQLITE_OK
+}
+
+unsafe extern "C" fn on_wal_fail(
+    _arg: *mut c_void,
+    _db: *mut sqlite3,
+    _database: *const c_char,
+    _frames: c_int,
+) -> c_int {
+    SQLITE_BUSY
+}
+
+fn temp_db_path(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "rusty-sqlite-ffi-{tag}-{}-{nanos}.db",
+        std::process::id()
+    ))
+}
+
+fn remove_db(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+    }
+}
+
+#[test]
+fn wal_hook_and_checkpoint_counts() {
+    let path = temp_db_path("wal");
+    let name = c(path.to_str().unwrap());
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let mut db: *mut sqlite3 = ptr::null_mut();
+        assert_eq!(sqlite3_open(name.as_ptr(), &mut db), SQLITE_OK);
+        assert_eq!(exec(db, "PRAGMA journal_mode=WAL"), SQLITE_OK);
+        assert_eq!(exec(db, "CREATE TABLE t(a)"), SQLITE_OK);
+
+        WAL_EVENTS.lock().unwrap().clear();
+        let arg = 0x99usize as *mut c_void;
+        assert!(sqlite3_wal_hook(db, Some(on_wal), arg).is_null());
+        assert_eq!(exec(db, "INSERT INTO t VALUES (1)"), SQLITE_OK);
+        {
+            let events = WAL_EVENTS.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].0, "main");
+            assert!(events[0].1 > 0);
+        }
+
+        // NOOP only reports the counts; a real checkpoint checkpoints all.
+        let mut log = -2;
+        let mut ckpt = -2;
+        assert_eq!(
+            sqlite3_wal_checkpoint_v2(db, ptr::null(), SQLITE_CHECKPOINT_NOOP, &mut log, &mut ckpt),
+            SQLITE_OK
+        );
+        assert!(log > 0);
+        let mut log2 = -2;
+        let mut ckpt2 = -2;
+        assert_eq!(
+            sqlite3_wal_checkpoint_v2(
+                db,
+                ptr::null(),
+                SQLITE_CHECKPOINT_PASSIVE,
+                &mut log2,
+                &mut ckpt2
+            ),
+            SQLITE_OK
+        );
+        assert!(log2 > 0);
+        assert_eq!(ckpt2, log2);
+
+        // A hook error propagates even though the commit already happened.
+        assert_eq!(sqlite3_wal_hook(db, Some(on_wal_fail), arg), arg);
+        assert_eq!(exec(db, "INSERT INTO t VALUES (2)"), SQLITE_BUSY);
+        // Removing the hook restores automatic checkpointing.
+        assert_eq!(sqlite3_wal_hook(db, None, ptr::null_mut()), arg);
+        assert_eq!(exec(db, "INSERT INTO t VALUES (3)"), SQLITE_OK);
+
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+    remove_db(&path);
 }
 
 static VETO: AtomicI32 = AtomicI32::new(0);

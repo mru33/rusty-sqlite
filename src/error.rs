@@ -51,6 +51,8 @@ pub enum Error {
     /// Execution was aborted by `sqlite3_interrupt` or a progress handler
     /// (`SQLITE_INTERRUPT`).
     Interrupted,
+    /// A host callback returned an error code (opaque to the engine).
+    Callback(i32),
 }
 
 impl fmt::Display for Error {
@@ -81,6 +83,7 @@ impl fmt::Display for Error {
             }
             Self::Full => write!(f, "database or disk is full"),
             Self::Interrupted => write!(f, "interrupted"),
+            Self::Callback(code) => write!(f, "callback failed with code {code}"),
         }
     }
 }

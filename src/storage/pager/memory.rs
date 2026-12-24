@@ -160,6 +160,7 @@ impl Pager {
             exec_control: None,
             exec_running: 0,
             change_hooks: None,
+            dynamic_functions: None,
         })
     }
 

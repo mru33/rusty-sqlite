@@ -367,6 +367,11 @@ int sqlite3_trace_v2(sqlite3 *db, unsigned int mask,
 #define SQLITE_TRACE_PROFILE 0x02
 #define SQLITE_TRACE_ROW 0x04
 #define SQLITE_TRACE_CLOSE 0x08
+#define SQLITE_CHECKPOINT_PASSIVE 0
+#define SQLITE_CHECKPOINT_FULL 1
+#define SQLITE_CHECKPOINT_RESTART 2
+#define SQLITE_CHECKPOINT_TRUNCATE 3
+#define SQLITE_CHECKPOINT_NOOP 4
 int sqlite3_wal_autocheckpoint(sqlite3 *db, int n);
 int sqlite3_wal_checkpoint(sqlite3 *db, const char *zDb);
 int sqlite3_wal_checkpoint_v2(sqlite3 *db, const char *zDb, int eMode,

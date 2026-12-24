@@ -15,10 +15,11 @@ use rusty_sqlite_ffi::{
     sqlite3_busy_timeout, sqlite3_changes, sqlite3_close, sqlite3_column_blob,
     sqlite3_column_bytes, sqlite3_column_database_name, sqlite3_column_decltype,
     sqlite3_column_double, sqlite3_column_int, sqlite3_column_int64, sqlite3_column_text,
-    sqlite3_column_type, sqlite3_column_value, sqlite3_create_collation_v2,
-    sqlite3_create_function_v2, sqlite3_data_count, sqlite3_exec, sqlite3_expanded_sql,
-    sqlite3_finalize, sqlite3_free, sqlite3_last_insert_rowid, sqlite3_open, sqlite3_prepare_v2,
-    sqlite3_sql, sqlite3_step, sqlite3_stmt, sqlite3_total_changes,
+    sqlite3_column_type, sqlite3_column_value, sqlite3_context, sqlite3_context_db_handle,
+    sqlite3_create_collation_v2, sqlite3_create_function_v2, sqlite3_data_count, sqlite3_exec,
+    sqlite3_expanded_sql, sqlite3_finalize, sqlite3_free, sqlite3_last_insert_rowid, sqlite3_open,
+    sqlite3_prepare_v2, sqlite3_result_int64, sqlite3_sql, sqlite3_step, sqlite3_stmt,
+    sqlite3_total_changes, sqlite3_user_data, sqlite3_value, sqlite3_value_int64,
 };
 
 fn c(sql: &str) -> CString {
@@ -288,6 +289,135 @@ fn change_counters_and_last_rowid() {
         assert_eq!(sqlite3_changes(db), 1);
 
         assert_eq!(sqlite3_busy_timeout(db, 250), SQLITE_OK);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn registered_scalar_function_is_callable() {
+    unsafe extern "C" fn triple(
+        context: *mut sqlite3_context,
+        argc: core::ffi::c_int,
+        argv: *mut *mut sqlite3_value,
+    ) {
+        let mut value = 0;
+        if argc == 1 && !argv.is_null() {
+            // SAFETY: the engine passes argc valid argument pointers.
+            value = unsafe { sqlite3_value_int64(*argv) };
+        }
+        // SAFETY: context is the live invocation context.
+        unsafe { sqlite3_result_int64(context, value * 3) };
+    }
+    unsafe extern "C" fn app_data(
+        context: *mut sqlite3_context,
+        _argc: core::ffi::c_int,
+        _argv: *mut *mut sqlite3_value,
+    ) {
+        // SAFETY: context is the live invocation context.
+        let pointer = unsafe { sqlite3_user_data(context) } as i64;
+        unsafe { sqlite3_result_int64(context, pointer) };
+    }
+    unsafe extern "C" fn db_pointer(
+        context: *mut sqlite3_context,
+        _argc: core::ffi::c_int,
+        _argv: *mut *mut sqlite3_value,
+    ) {
+        // SAFETY: context is the live invocation context.
+        let db = unsafe { sqlite3_context_db_handle(context) } as usize as i64;
+        unsafe { sqlite3_result_int64(context, db) };
+    }
+
+    /// Runs `sql` and returns the first column of its first row.
+    unsafe fn first_int(db: *mut sqlite3, sql: &str) -> i64 {
+        let sql = c(sql);
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        // SAFETY: db is live and the out-pointers are writable locals.
+        assert_eq!(
+            unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) },
+            SQLITE_OK
+        );
+        // SAFETY: stmt is live until finalized.
+        assert_eq!(unsafe { sqlite3_step(stmt) }, SQLITE_ROW);
+        let value = unsafe { sqlite3_column_int64(stmt, 0) };
+        unsafe { sqlite3_finalize(stmt) };
+        value
+    }
+
+    // SAFETY: handles come from the API; the callbacks are valid forever.
+    unsafe {
+        let db = open_memory();
+        let name = c("triple");
+        assert_eq!(
+            sqlite3_create_function_v2(
+                db,
+                name.as_ptr(),
+                1,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(triple),
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(first_int(db, "SELECT triple(7)"), 21);
+        // Registered functions see their application data and connection.
+        let data = c("appdata");
+        assert_eq!(
+            sqlite3_create_function_v2(
+                db,
+                data.as_ptr(),
+                0,
+                SQLITE_UTF8,
+                42usize as *mut core::ffi::c_void,
+                Some(app_data),
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(first_int(db, "SELECT appdata()"), 42);
+        let pointer = c("dbpointer");
+        assert_eq!(
+            sqlite3_create_function_v2(
+                db,
+                pointer.as_ptr(),
+                0,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(db_pointer),
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(first_int(db, "SELECT dbpointer()"), db as usize as i64);
+
+        // Wrong arity is not the registered function: "no such function".
+        assert_eq!(
+            exec(db, "SELECT triple(1, 2)"),
+            rusty_sqlite_ffi::SQLITE_ERROR
+        );
+
+        // Unregistering removes it.
+        assert_eq!(
+            sqlite3_create_function_v2(
+                db,
+                name.as_ptr(),
+                1,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                None,
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(exec(db, "SELECT triple(7)"), rusty_sqlite_ffi::SQLITE_ERROR);
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }
 }
