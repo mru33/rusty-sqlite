@@ -25,6 +25,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
     let affinities = column_affinities(&def);
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let event = TriggerEvent::Delete;
+    trigger::ensure_autoinc_counters(pager, &delete.table, &trigger::Event::Delete)?;
     let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
     // SQLite evaluates WHERE once, while building the rowid list, and never
@@ -181,6 +182,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
 
     let indexes = load_indexes(pager, &delete.table, def)?;
     let event = TriggerEvent::Delete;
+    trigger::ensure_autoinc_counters(pager, &delete.table, &trigger::Event::Delete)?;
     let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
     let mut returned = Vec::new();
@@ -257,6 +259,7 @@ pub(in crate::exec) fn execute_delete_view(
     delete: &Delete,
 ) -> Result<QueryResult> {
     let event = TriggerEvent::Delete;
+    trigger::ensure_autoinc_counters(pager, &delete.table, &trigger::Event::Delete)?;
     if !trigger::has(pager, &delete.table, TriggerTiming::InsteadOf, &event)? {
         return Err(cannot_modify_view(&delete.table));
     }

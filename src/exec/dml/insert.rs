@@ -173,6 +173,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let input_rows = insert_input_rows(pager, insert, target_indices.len())?;
 
     let event = TriggerEvent::Insert;
+    trigger::ensure_autoinc_counters(pager, &table_name, &trigger::Event::Insert)?;
     let before = trigger::has(pager, &table_name, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &table_name, TriggerTiming::After, &event)?;
     let mut returned = Vec::new();
@@ -520,6 +521,7 @@ pub(in crate::exec) fn execute_insert_view(
     insert: &Insert,
 ) -> Result<QueryResult> {
     let event = TriggerEvent::Insert;
+    trigger::ensure_autoinc_counters(pager, &insert.table, &trigger::Event::Insert)?;
     if !trigger::has(pager, &insert.table, TriggerTiming::InsteadOf, &event)? {
         return Err(cannot_modify_view(&insert.table));
     }

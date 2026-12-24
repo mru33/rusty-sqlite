@@ -32,6 +32,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         .flat_map(|assignment| assignment.columns.iter().cloned())
         .collect();
     let event = TriggerEvent::Update(&assigned);
+    trigger::ensure_autoinc_counters(pager, &update.table, &trigger::Event::Update(&assigned))?;
     let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &update.table, TriggerTiming::After, &event)?;
     let action = update.conflict.unwrap_or(ConflictAction::Abort);
@@ -488,6 +489,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
         .flat_map(|assignment| assignment.columns.iter().cloned())
         .collect();
     let event = TriggerEvent::Update(&assigned);
+    trigger::ensure_autoinc_counters(pager, &update.table, &trigger::Event::Update(&assigned))?;
     let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &update.table, TriggerTiming::After, &event)?;
     let action = update.conflict.unwrap_or(ConflictAction::Abort);
@@ -749,6 +751,7 @@ pub(in crate::exec) fn execute_update_view(
         .flat_map(|assignment| assignment.columns.iter().cloned())
         .collect();
     let event = TriggerEvent::Update(&assigned);
+    trigger::ensure_autoinc_counters(pager, &update.table, &trigger::Event::Update(&assigned))?;
     if !trigger::has(pager, &update.table, TriggerTiming::InsteadOf, &event)? {
         return Err(cannot_modify_view(&update.table));
     }
