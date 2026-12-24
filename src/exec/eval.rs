@@ -222,6 +222,11 @@ pub trait SubqueryHooks {
         None
     }
 
+    /// Resolves a collation name, asking the host for unknown ones.
+    fn resolve_collation(&mut self, name: &str) -> Option<Collation> {
+        Collation::from_name(name)
+    }
+
     /// Runs `query` in the scope `context`.
     ///
     /// Returns one metadata entry per result column and the rows. With
@@ -356,7 +361,7 @@ pub fn eval_with(
         }
         Expr::Row(_) => return Err(Error::Message("row value misused".to_owned())),
         Expr::Collate { expr, collation } => {
-            if Collation::from_name(collation).is_none() {
+            if hooks.resolve_collation(collation).is_none() {
                 return Err(Error::Collation(collation.clone()));
             }
             eval_with(expr, context, hooks)?
@@ -1740,11 +1745,12 @@ fn eval_operand(
             expr,
         } => eval_operand(expr, context, hooks),
         Expr::Collate { expr, collation } => {
-            if Collation::from_name(collation).is_none() {
+            let resolved = hooks.resolve_collation(collation);
+            if resolved.is_none() {
                 return Err(Error::Collation(collation.clone()));
             }
             let mut operand = eval_operand(expr, context, hooks)?;
-            operand.collation = Collation::from_name(collation);
+            operand.collation = resolved;
             Ok(operand)
         }
         _ => Ok(Operand {

@@ -149,7 +149,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         ));
     }
     let affinities = column_affinities(&def);
-    let collations = column_collations(&def)?;
+    let collations = column_collations(pager, &def)?;
     let columns: Vec<String> = def
         .columns
         .iter()

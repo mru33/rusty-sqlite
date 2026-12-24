@@ -294,7 +294,7 @@ pub(in crate::exec) fn upsert_update(
         .iter()
         .map(|column| column.name.clone())
         .collect();
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let affinities = column_affinities(def);
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let existing_resolved = image_values(existing_values, alias_index, existing_rowid);

@@ -43,7 +43,7 @@ use std::{
 };
 
 use super::{
-    record::Value,
+    record::{Collation, Value},
     schema::SchemaEntry,
     vfs::{FileLock, LockConfig},
     wal::Wal,
@@ -180,6 +180,19 @@ pub struct Pager {
     /// Host callback deciding how much auto-vacuum removes
     /// (`sqlite3_autovacuum_pages`).
     autovacuum_pages: Option<Box<dyn AutovacuumPages>>,
+    /// Host callback that supplies unknown collations
+    /// (`sqlite3_collation_needed`).
+    collation_needed: Option<Box<dyn CollationNeeded>>,
+}
+
+/// Host callback that supplies a collation the engine does not know.
+///
+/// Installed through [`Pager::set_collation_needed`]; the C API layer maps it
+/// to `sqlite3_collation_needed`.
+pub trait CollationNeeded {
+    /// Called with the database name and the unknown collation name. The
+    /// host is expected to register the collation before returning.
+    fn collation_needed(&mut self, database: &str, name: &str);
 }
 
 /// Host callback that decides how many free pages auto-vacuum removes.
@@ -982,6 +995,24 @@ impl Pager {
     /// Installs (or removes) the auto-vacuum page-count callback.
     pub fn set_autovacuum_pages(&mut self, callback: Option<Box<dyn AutovacuumPages>>) {
         self.autovacuum_pages = callback;
+    }
+
+    /// Installs (or removes) the unknown-collation callback.
+    pub fn set_collation_needed(&mut self, callback: Option<Box<dyn CollationNeeded>>) {
+        self.collation_needed = callback;
+    }
+
+    /// Resolves a collation name, asking the host for unknown ones.
+    ///
+    /// Returns None when the name is still unknown after the host callback,
+    /// so the caller reports `no such collation sequence`.
+    pub fn resolve_collation(&mut self, database: &str, name: &str) -> Option<Collation> {
+        if let Some(collation) = Collation::from_name(name) {
+            return Some(collation);
+        }
+        let callback = self.collation_needed.as_mut()?;
+        callback.collation_needed(database, name);
+        Collation::from_name(name)
     }
 
     /// Calls a host-registered function, if one matches.

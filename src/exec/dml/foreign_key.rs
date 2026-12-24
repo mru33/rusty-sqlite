@@ -192,7 +192,7 @@ pub(in crate::exec) fn resolve_parent_key(
     let mut fields = Vec::with_capacity(columns.len());
     for &column in &columns {
         fields.push(KeyField::new(
-            resolve_collation(def.columns[column].collation.as_deref())?,
+            resolve_collation(pager, def.columns[column].collation.as_deref())?,
             false,
         ));
     }

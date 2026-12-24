@@ -456,3 +456,106 @@ pub unsafe extern "C" fn sqlite3_create_collation(
     // SAFETY: forwarded contract from the caller.
     unsafe { sqlite3_create_collation_v2(db, name, text_rep, app_data, x_compare, None) }
 }
+
+/// A collation-needed callback (`sqlite3_collation_needed`).
+pub type CollationNeededCallback =
+    unsafe extern "C" fn(*mut c_void, *mut sqlite3, c_int, *const c_char);
+
+/// Forwards unknown collation names to the C callback.
+struct CollationNeededBridge {
+    db: *mut sqlite3,
+    callback: CollationNeededCallback,
+    arg: *mut c_void,
+    /// Whether the callback expects a UTF-16 name
+    /// (`sqlite3_collation_needed16`).
+    utf16: bool,
+}
+
+impl rusty_sqlite::storage::pager::CollationNeeded for CollationNeededBridge {
+    fn collation_needed(&mut self, _database: &str, name: &str) {
+        if self.utf16 {
+            let mut units: Vec<u16> = name.encode_utf16().collect();
+            units.push(0);
+            // SAFETY: the callback and argument were registered by the C
+            // caller and stay valid; the UTF-16 name is NUL-terminated.
+            unsafe {
+                (self.callback)(
+                    self.arg,
+                    self.db,
+                    crate::SQLITE_UTF16,
+                    units.as_ptr().cast(),
+                );
+            }
+        } else {
+            let name = CString::new(name).unwrap_or_default();
+            // SAFETY: as above; the name is NUL-terminated UTF-8.
+            unsafe { (self.callback)(self.arg, self.db, crate::SQLITE_UTF8, name.as_ptr()) };
+        }
+    }
+}
+
+/// Reinstalls the unknown-collation callback from the connection state.
+pub(crate) fn refresh_collation_needed(db: &mut sqlite3) {
+    let db_pointer = db as *mut sqlite3;
+    let bridge = db
+        .collation_needed
+        .map(|(callback, arg, utf16)| CollationNeededBridge {
+            db: db_pointer,
+            callback,
+            arg,
+            utf16,
+        });
+    if let Some(pager) = db.pager.as_mut() {
+        pager.set_collation_needed(bridge.map(|bridge| {
+            Box::new(bridge) as Box<dyn rusty_sqlite::storage::pager::CollationNeeded>
+        }));
+    }
+}
+
+/// Registers a callback for unknown collations (`sqlite3_collation_needed`).
+///
+/// The callback is invoked with the connection, `SQLITE_UTF8` and the unknown
+/// collation name; it is expected to register the collation with
+/// `sqlite3_create_collation`. A NULL callback removes it.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
+/// function pointer and `arg` must stay valid while it is registered.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_collation_needed(
+    db: *mut sqlite3,
+    arg: *mut c_void,
+    callback: Option<CollationNeededCallback>,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    db.collation_needed = callback.map(|callback| (callback, arg, false));
+    refresh_collation_needed(db);
+    SQLITE_OK
+}
+
+/// Registers a callback for unknown collations, with a UTF-16 name
+/// (`sqlite3_collation_needed16`).
+///
+/// # Safety
+///
+/// See [`sqlite3_collation_needed`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_collation_needed16(
+    db: *mut sqlite3,
+    arg: *mut c_void,
+    callback: Option<CollationNeededCallback>,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    db.collation_needed = callback.map(|callback| (callback, arg, true));
+    refresh_collation_needed(db);
+    SQLITE_OK
+}

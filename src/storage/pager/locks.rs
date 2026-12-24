@@ -196,6 +196,7 @@ impl Pager {
             cache_writes: 0,
             cache_peak_pages: 0,
             autovacuum_pages: None,
+            collation_needed: None,
         })
     }
 
@@ -450,6 +451,7 @@ impl Pager {
             cache_writes: 0,
             cache_peak_pages: 0,
             autovacuum_pages: None,
+            collation_needed: None,
         })
     }
 }

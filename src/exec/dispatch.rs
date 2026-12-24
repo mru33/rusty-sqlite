@@ -623,7 +623,7 @@ fn execute_reindex(pager: &mut Pager, schema: Option<&str>, name: Option<&str>) 
     {
         return Ok(());
     }
-    if schema.is_none() && Collation::from_name(name).is_some() {
+    if schema.is_none() && pager.resolve_collation("main", name).is_some() {
         return Ok(());
     }
     Err(Error::Message(

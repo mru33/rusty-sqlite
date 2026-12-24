@@ -345,6 +345,10 @@ impl SubqueryHooks for ExecutorHooks<'_> {
         self.pager.call_dynamic(name, args)
     }
 
+    fn resolve_collation(&mut self, name: &str) -> Option<Collation> {
+        self.pager.resolve_collation("main", name)
+    }
+
     fn run(
         &mut self,
         query: &Query,

@@ -23,7 +23,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let filter = update.filter.as_ref();
 
-    let collations = column_collations(&def)?;
+    let collations = column_collations(pager, &def)?;
     let affinities = column_affinities(&def);
     let indexes = load_indexes(pager, &update.table, &def)?;
     let assigned: Vec<String> = update
@@ -477,7 +477,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
     let _changes = eval::DmlGuard::enter();
     let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
     let filter = update.filter.as_ref();
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let affinities = column_affinities(def);
     let indexes = load_indexes(pager, &update.table, def)?;
     let assigned: Vec<String> = update

@@ -132,8 +132,9 @@ pub use filename::{
     sqlite3_filename_wal, sqlite3_free_filename,
 };
 pub use func::{
-    XCompare, XDestroy, XFinal, XFunc, XStep, sqlite3_create_collation,
-    sqlite3_create_collation_v2, sqlite3_create_function, sqlite3_create_function_v2,
+    CollationNeededCallback, XCompare, XDestroy, XFinal, XFunc, XStep, sqlite3_collation_needed,
+    sqlite3_collation_needed16, sqlite3_create_collation, sqlite3_create_collation_v2,
+    sqlite3_create_function, sqlite3_create_function_v2,
 };
 pub use func::{sqlite3_create_collation16, sqlite3_create_function16};
 pub use hooks::{

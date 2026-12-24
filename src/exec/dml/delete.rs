@@ -21,7 +21,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
     let filter = delete.filter.as_ref();
 
     let indexes = load_indexes(pager, &delete.table, &def)?;
-    let collations = column_collations(&def)?;
+    let collations = column_collations(pager, &def)?;
     let affinities = column_affinities(&def);
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let event = TriggerEvent::Delete;
@@ -148,7 +148,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
     let _changes = eval::DmlGuard::enter();
     let (columns, rows) = load_without_rowid_rows(pager, root, def)?;
     let filter = delete.filter.as_ref();
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let affinities = column_affinities(def);
     // WHERE is evaluated once against the snapshot; the primary keys it
     // selects are then processed against the live tree one at a time.

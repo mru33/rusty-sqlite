@@ -164,7 +164,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
         .iter()
         .map(|column| column.name.clone())
         .collect();
-    let collations = column_collations(&def)?;
+    let collations = column_collations(pager, &def)?;
     let affinities = column_affinities(&def);
     let alias_indices: Vec<usize> = def
         .columns
@@ -3842,7 +3842,7 @@ pub(in crate::exec) fn term_key_field(
             .get(column)
             .and_then(|column| column.collation.as_deref())
     });
-    Ok(KeyField::new(resolve_collation(name)?, descending))
+    Ok(KeyField::new(resolve_collation_known(name)?, descending))
 }
 
 /// Primary key fields appended to a WITHOUT ROWID index, inheriting the
@@ -3862,7 +3862,10 @@ pub(in crate::exec) fn pk_suffix_fields(
         }) {
             continue;
         }
-        let field = KeyField::new(resolve_collation(collation.as_deref())?, pk.descending);
+        let field = KeyField::new(
+            resolve_collation_known(collation.as_deref())?,
+            pk.descending,
+        );
         suffix.push((pk.column, field));
     }
     Ok(suffix)

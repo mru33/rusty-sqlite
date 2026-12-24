@@ -146,7 +146,7 @@ pub(in crate::exec) fn without_rowid_key_info(
         }
         seen.push((pk.column, collation.clone()));
         fields.push(KeyField::new(
-            resolve_collation(collation.as_deref())?,
+            resolve_collation_known(collation.as_deref())?,
             pk.descending,
         ));
     }
@@ -650,7 +650,7 @@ pub(in crate::exec) fn execute_insert_without_rowid(
             .collect::<Result<_>>()?
     };
     let affinities = column_affinities(def);
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let columns: Vec<String> = def
         .columns
         .iter()

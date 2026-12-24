@@ -7,6 +7,7 @@
 
 use std::ffi::{CStr, CString};
 use std::ptr;
+use std::sync::Mutex;
 
 use rusty_sqlite_ffi::{
     SQLITE_ABORT, SQLITE_DONE, SQLITE_MISUSE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_TEXT,
@@ -15,7 +16,8 @@ use rusty_sqlite_ffi::{
     sqlite3_busy_timeout, sqlite3_changes, sqlite3_close, sqlite3_column_blob,
     sqlite3_column_bytes, sqlite3_column_database_name, sqlite3_column_decltype,
     sqlite3_column_double, sqlite3_column_int, sqlite3_column_int64, sqlite3_column_text,
-    sqlite3_column_type, sqlite3_column_value, sqlite3_context, sqlite3_context_db_handle,
+    sqlite3_collation_needed, sqlite3_column_type, sqlite3_column_value, sqlite3_context,
+    sqlite3_context_db_handle,
     sqlite3_create_collation_v2, sqlite3_create_function_v2, sqlite3_data_count, sqlite3_exec,
     sqlite3_expanded_sql, sqlite3_finalize, sqlite3_free, sqlite3_last_insert_rowid, sqlite3_open,
     sqlite3_prepare_v2, sqlite3_result_int64, sqlite3_sql, sqlite3_step, sqlite3_stmt,
@@ -289,6 +291,88 @@ fn change_counters_and_last_rowid() {
         assert_eq!(sqlite3_changes(db), 1);
 
         assert_eq!(sqlite3_busy_timeout(db, 250), SQLITE_OK);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+static NEEDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+unsafe extern "C" fn case_insensitive_compare(
+    _arg: *mut core::ffi::c_void,
+    n1: core::ffi::c_int,
+    a: *const core::ffi::c_void,
+    n2: core::ffi::c_int,
+    b: *const core::ffi::c_void,
+) -> core::ffi::c_int {
+    // SAFETY: the engine passes n valid bytes for each text argument.
+    let left = unsafe { std::slice::from_raw_parts(a.cast::<u8>(), n1.max(0) as usize) };
+    // SAFETY: as above.
+    let right = unsafe { std::slice::from_raw_parts(b.cast::<u8>(), n2.max(0) as usize) };
+    let left = String::from_utf8_lossy(left).to_ascii_lowercase();
+    let right = String::from_utf8_lossy(right).to_ascii_lowercase();
+    match left.cmp(&right) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+unsafe extern "C" fn on_collation_needed(
+    _arg: *mut core::ffi::c_void,
+    db: *mut sqlite3,
+    encoding: core::ffi::c_int,
+    name: *const core::ffi::c_char,
+) {
+    assert_eq!(encoding, SQLITE_UTF8);
+    // SAFETY: the engine passes a NUL-terminated name for the call.
+    let name = unsafe { CStr::from_ptr(name) };
+    let owned = name.to_string_lossy().into_owned();
+    NEEDED.lock().unwrap().push(owned.clone());
+    let c_name = CString::new(owned).unwrap();
+    // SAFETY: the connection and strings are valid during the callback; the
+    // callback registers the collation the C contract expects.
+    assert_eq!(
+        unsafe {
+            sqlite3_create_collation_v2(
+                db,
+                c_name.as_ptr(),
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(case_insensitive_compare),
+                None,
+            )
+        },
+        SQLITE_OK
+    );
+}
+
+#[test]
+fn collation_needed_registers_the_missing_collation() {
+    // SAFETY: handles come from the API; callbacks are valid forever.
+    unsafe {
+        let db = open_memory();
+        NEEDED.lock().unwrap().clear();
+        assert_eq!(
+            sqlite3_collation_needed(db, ptr::null_mut(), Some(on_collation_needed)),
+            SQLITE_OK
+        );
+        let sql = c("SELECT 'abc' = 'ABC' COLLATE AUTO");
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK
+        );
+        assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+        assert_eq!(sqlite3_column_int64(stmt, 0), 1);
+        sqlite3_finalize(stmt);
+        assert_eq!(NEEDED.lock().unwrap().as_slice(), ["AUTO"]);
+
+        // Once registered, the callback is not asked again.
+        assert_eq!(
+            exec(db, "SELECT 'abc' = 'ABC' COLLATE AUTO"),
+            SQLITE_OK
+        );
+        assert_eq!(NEEDED.lock().unwrap().len(), 1);
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }
 }
