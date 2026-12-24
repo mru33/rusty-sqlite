@@ -161,6 +161,12 @@ pub use serialize::{
     SQLITE_SERIALIZE_NOCOPY, sqlite3_deserialize, sqlite3_serialize,
 };
 pub use stmt::{
+    SQLITE_SCANSTAT_COMPLEX, SQLITE_SCANSTAT_EST, SQLITE_SCANSTAT_EXPLAIN, SQLITE_SCANSTAT_NAME,
+    SQLITE_SCANSTAT_NCYCLE, SQLITE_SCANSTAT_NLOOP, SQLITE_SCANSTAT_NVISIT,
+    SQLITE_SCANSTAT_PARENTID, SQLITE_SCANSTAT_SELECTID, sqlite3_stmt_scanstatus,
+    sqlite3_stmt_scanstatus_reset, sqlite3_stmt_scanstatus_v2,
+};
+pub use stmt::{
     sqlite3_bind_blob, sqlite3_bind_blob64, sqlite3_bind_double, sqlite3_bind_int,
     sqlite3_bind_int64, sqlite3_bind_null, sqlite3_bind_parameter_count,
     sqlite3_bind_parameter_index, sqlite3_bind_parameter_name, sqlite3_bind_pointer,

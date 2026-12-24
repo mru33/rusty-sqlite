@@ -485,6 +485,20 @@ int sqlite3_stmt_readonly(sqlite3_stmt *stmt);
 int sqlite3_stmt_isexplain(sqlite3_stmt *stmt);
 int sqlite3_stmt_explain(sqlite3_stmt *stmt, int mode);
 int sqlite3_stmt_status(sqlite3_stmt *stmt, int op, int resetFlag);
+int sqlite3_stmt_scanstatus(sqlite3_stmt *stmt, int index, int op, void *out);
+int sqlite3_stmt_scanstatus_v2(sqlite3_stmt *stmt, int index, int op,
+                               int flags, void *out);
+void sqlite3_stmt_scanstatus_reset(sqlite3_stmt *stmt);
+
+#define SQLITE_SCANSTAT_NLOOP 0
+#define SQLITE_SCANSTAT_NVISIT 1
+#define SQLITE_SCANSTAT_EST 2
+#define SQLITE_SCANSTAT_NAME 3
+#define SQLITE_SCANSTAT_EXPLAIN 4
+#define SQLITE_SCANSTAT_SELECTID 5
+#define SQLITE_SCANSTAT_PARENTID 6
+#define SQLITE_SCANSTAT_NCYCLE 7
+#define SQLITE_SCANSTAT_COMPLEX 0x0001
 int sqlite3_transfer_bindings(sqlite3_stmt *from, sqlite3_stmt *to);
 
 #define SQLITE_STMTSTATUS_FULLSCAN_STEP 1

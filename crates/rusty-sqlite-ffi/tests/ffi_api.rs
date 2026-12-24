@@ -10,8 +10,9 @@ use std::ptr;
 use std::sync::Mutex;
 
 use rusty_sqlite_ffi::{
-    SQLITE_ABORT, SQLITE_DONE, SQLITE_MISUSE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_TEXT,
-    SQLITE_UTF8, sqlite3, sqlite3_bind_int, sqlite3_bind_parameter_index,
+    SQLITE_ABORT, SQLITE_DONE, SQLITE_MISUSE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW,
+    SQLITE_SCANSTAT_EXPLAIN, SQLITE_SCANSTAT_NAME, SQLITE_SCANSTAT_NLOOP, SQLITE_SCANSTAT_NVISIT,
+    SQLITE_TEXT, SQLITE_UTF8, sqlite3, sqlite3_bind_int, sqlite3_bind_parameter_index,
     sqlite3_bind_parameter_name, sqlite3_bind_text, sqlite3_bind_value, sqlite3_bind_zeroblob,
     sqlite3_busy_timeout, sqlite3_changes, sqlite3_close, sqlite3_collation_needed,
     sqlite3_column_blob, sqlite3_column_bytes, sqlite3_column_database_name,
@@ -21,7 +22,8 @@ use rusty_sqlite_ffi::{
     sqlite3_data_count, sqlite3_errmsg, sqlite3_exec, sqlite3_expanded_sql, sqlite3_finalize,
     sqlite3_free, sqlite3_last_insert_rowid, sqlite3_open, sqlite3_overload_function,
     sqlite3_prepare_v2, sqlite3_result_int64, sqlite3_sql, sqlite3_step, sqlite3_stmt,
-    sqlite3_total_changes, sqlite3_user_data, sqlite3_value, sqlite3_value_int64,
+    sqlite3_stmt_scanstatus, sqlite3_stmt_scanstatus_reset, sqlite3_total_changes,
+    sqlite3_user_data, sqlite3_value, sqlite3_value_int64,
 };
 
 fn c(sql: &str) -> CString {
@@ -344,6 +346,79 @@ unsafe extern "C" fn on_collation_needed(
         },
         SQLITE_OK
     );
+}
+
+#[test]
+fn scanstatus_reports_table_loops() {
+    // SAFETY: handles come from the API and out-pointers are live locals.
+    unsafe {
+        let db = open_memory();
+        assert_eq!(exec(db, "CREATE TABLE t(a)"), SQLITE_OK);
+        assert_eq!(exec(db, "INSERT INTO t VALUES (1),(2),(3)"), SQLITE_OK);
+
+        let sql = c("SELECT a FROM t WHERE a > 1");
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK
+        );
+        // Nothing is recorded before the statement runs.
+        let mut loop_count = -1;
+        assert_eq!(
+            sqlite3_stmt_scanstatus(stmt, 0, SQLITE_SCANSTAT_NLOOP, (&raw mut loop_count).cast()),
+            0
+        );
+        while sqlite3_step(stmt) == SQLITE_ROW {}
+
+        assert_eq!(
+            sqlite3_stmt_scanstatus(stmt, 0, SQLITE_SCANSTAT_NLOOP, (&raw mut loop_count).cast()),
+            1
+        );
+        assert_eq!(loop_count, 1);
+        let mut visit_count = -1;
+        assert_eq!(
+            sqlite3_stmt_scanstatus(
+                stmt,
+                0,
+                SQLITE_SCANSTAT_NVISIT,
+                (&raw mut visit_count).cast()
+            ),
+            1
+        );
+        assert_eq!(visit_count, 3);
+
+        let mut name: *const std::ffi::c_char = ptr::null();
+        assert_eq!(
+            sqlite3_stmt_scanstatus(stmt, 0, SQLITE_SCANSTAT_NAME, (&raw mut name).cast()),
+            1
+        );
+        assert_eq!(CStr::from_ptr(name).to_bytes(), b"t");
+        let mut explain: *const std::ffi::c_char = ptr::null();
+        assert_eq!(
+            sqlite3_stmt_scanstatus(stmt, 0, SQLITE_SCANSTAT_EXPLAIN, (&raw mut explain).cast()),
+            1
+        );
+        assert_eq!(CStr::from_ptr(explain).to_bytes(), b"SCAN t");
+
+        // An out-of-range loop index is unavailable.
+        assert_eq!(
+            sqlite3_stmt_scanstatus(
+                stmt,
+                99,
+                SQLITE_SCANSTAT_NLOOP,
+                (&raw mut loop_count).cast()
+            ),
+            0
+        );
+        // Resetting discards the recorded loops.
+        sqlite3_stmt_scanstatus_reset(stmt);
+        assert_eq!(
+            sqlite3_stmt_scanstatus(stmt, 0, SQLITE_SCANSTAT_NLOOP, (&raw mut loop_count).cast()),
+            0
+        );
+        sqlite3_finalize(stmt);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
 }
 
 #[test]

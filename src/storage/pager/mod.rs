@@ -183,6 +183,21 @@ pub struct Pager {
     /// Host callback that supplies unknown collations
     /// (`sqlite3_collation_needed`).
     collation_needed: Option<Box<dyn CollationNeeded>>,
+    /// Loops recorded for `sqlite3_stmt_scanstatus`.
+    scan_stats: Vec<ScanStat>,
+}
+
+/// One executor loop recorded for `sqlite3_stmt_scanstatus`.
+#[derive(Debug, Clone, Default)]
+pub struct ScanStat {
+    /// Name of the table or subquery the loop scans.
+    pub name: String,
+    /// Number of times the loop was entered.
+    pub n_loop: i64,
+    /// Number of rows visited through the loop.
+    pub n_visit: i64,
+    /// Index of the enclosing loop.
+    pub parent: Option<usize>,
 }
 
 /// Host callback that supplies a collation the engine does not know.
@@ -1000,6 +1015,39 @@ impl Pager {
     /// Installs (or removes) the unknown-collation callback.
     pub fn set_collation_needed(&mut self, callback: Option<Box<dyn CollationNeeded>>) {
         self.collation_needed = callback;
+    }
+
+    /// The loops recorded since the last reset
+    /// (`sqlite3_stmt_scanstatus`).
+    #[must_use]
+    pub fn scan_stats(&self) -> &[ScanStat] {
+        &self.scan_stats
+    }
+
+    /// Clears the recorded loops (`sqlite3_stmt_scanstatus_reset`).
+    pub fn reset_scan_stats(&mut self) {
+        self.scan_stats.clear();
+    }
+
+    /// Records a completed loop, merging with an earlier loop of the same
+    /// name and parent; returns its index.
+    pub fn record_scan(&mut self, name: &str, parent: Option<usize>, visits: i64) -> usize {
+        if let Some(index) = self
+            .scan_stats
+            .iter()
+            .position(|stat| stat.name == name && stat.parent == parent)
+        {
+            self.scan_stats[index].n_visit += visits;
+            return index;
+        }
+        let index = self.scan_stats.len();
+        self.scan_stats.push(ScanStat {
+            name: name.to_owned(),
+            n_loop: 1,
+            n_visit: visits,
+            parent,
+        });
+        index
     }
 
     /// Resolves a collation name, asking the host for unknown ones.

@@ -320,6 +320,11 @@ pub(in crate::exec) fn scan_table(
             rowids: vec![Some(rowid)],
         });
     }
+    pager.record_scan(
+        &info.name,
+        None,
+        i64::try_from(rows.len()).unwrap_or(i64::MAX),
+    );
 
     Ok(Source {
         tables: vec![
@@ -353,6 +358,12 @@ fn scan_without_rowid(pager: &mut Pager, info: &TableInfo) -> Result<Source> {
             rowids: vec![None],
         });
     }
+    drop(cursor);
+    pager.record_scan(
+        &info.name,
+        None,
+        i64::try_from(rows.len()).unwrap_or(i64::MAX),
+    );
     Ok(Source {
         tables: vec![SourceTable::new(
             info.name.clone(),

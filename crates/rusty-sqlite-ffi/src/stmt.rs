@@ -96,6 +96,9 @@ pub struct sqlite3_stmt {
     runs: u64,
     /// Cached normalized SQL (`sqlite3_normalized_sql`).
     normalized: Option<CString>,
+    /// Strings handed out by `sqlite3_stmt_scanstatus` (NAME, EXPLAIN), kept
+    /// alive until the statement is reset or finalized.
+    scan_cache: Vec<CString>,
 }
 
 impl Drop for sqlite3_stmt {
@@ -166,6 +169,7 @@ impl sqlite3_stmt {
             readonly: true,
             runs: 0,
             normalized: None,
+            scan_cache: Vec::new(),
         }
     }
 
@@ -855,6 +859,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
             let Some(pager) = db.pager.as_mut() else {
                 return SQLITE_MISUSE;
             };
+            pager.reset_scan_stats();
             match executor::execute_with_params(pager, &sql, &params) {
                 Err(err) if code_for(&err) == crate::SQLITE_BUSY && retry_busy(db, &mut wait) => {
                     continue;
@@ -1051,6 +1056,7 @@ pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     stmt.text16_cache.clear();
     stmt.blob_cache.clear();
     stmt.value_cache.clear();
+    stmt.scan_cache.clear();
     code
 }
 
@@ -2472,4 +2478,153 @@ pub unsafe extern "C" fn sqlite3_transfer_bindings(
         to.pointers[index] = pointer.take();
     }
     SQLITE_OK
+}
+
+/// `sqlite3_stmt_scanstatus` op: number of times the loop ran.
+pub const SQLITE_SCANSTAT_NLOOP: c_int = 0;
+/// `sqlite3_stmt_scanstatus` op: number of rows visited.
+pub const SQLITE_SCANSTAT_NVISIT: c_int = 1;
+/// `sqlite3_stmt_scanstatus` op: estimated rows.
+pub const SQLITE_SCANSTAT_EST: c_int = 2;
+/// `sqlite3_stmt_scanstatus` op: loop name.
+pub const SQLITE_SCANSTAT_NAME: c_int = 3;
+/// `sqlite3_stmt_scanstatus` op: loop description.
+pub const SQLITE_SCANSTAT_EXPLAIN: c_int = 4;
+/// `sqlite3_stmt_scanstatus` op: SELECT id.
+pub const SQLITE_SCANSTAT_SELECTID: c_int = 5;
+/// `sqlite3_stmt_scanstatus` op: enclosing loop id.
+pub const SQLITE_SCANSTAT_PARENTID: c_int = 6;
+/// `sqlite3_stmt_scanstatus` op: cycles spent.
+pub const SQLITE_SCANSTAT_NCYCLE: c_int = 7;
+/// `sqlite3_stmt_scanstatus_v2` flag: include complex queries.
+pub const SQLITE_SCANSTAT_COMPLEX: c_int = 0x0001;
+
+/// Status of one loop of a statement's query plan
+/// (`sqlite3_stmt_scanstatus`).
+///
+/// Returns non-zero when the requested status was written, zero when the
+/// loop index or status code is not available. The loops recorded are the
+/// table scans the executor ran, with their visit counts and nesting.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live statement and `out` must be NULL or point to
+/// the type the status code expects (`int`, `double`, `char *` or
+/// `sqlite3_int64`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_scanstatus(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    op: c_int,
+    out: *mut c_void,
+) -> c_int {
+    // SAFETY: forwarded contract from the caller; flags are ignored.
+    unsafe { sqlite3_stmt_scanstatus_v2(stmt, index, op, 0, out) }
+}
+
+/// Like [`sqlite3_stmt_scanstatus`] with a flags argument
+/// (`sqlite3_stmt_scanstatus_v2`).
+///
+/// # Safety
+///
+/// See [`sqlite3_stmt_scanstatus`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_scanstatus_v2(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    op: c_int,
+    _flags: c_int,
+    out: *mut c_void,
+) -> c_int {
+    // SAFETY: stmt is NULL or valid per the caller contract.
+    let Some(statement) = (unsafe { stmt_mut(stmt) }) else {
+        return 0;
+    };
+    if out.is_null() || statement.db.is_null() {
+        return 0;
+    }
+    // SAFETY: the connection outlives its statements per the C API contract.
+    let db = unsafe { &mut *statement.db };
+    let Some(pager) = db.pager.as_ref() else {
+        return 0;
+    };
+    let Ok(index) = usize::try_from(index) else {
+        return 0;
+    };
+    let Some(stat) = pager.scan_stats().get(index) else {
+        return 0;
+    };
+    match op {
+        SQLITE_SCANSTAT_NLOOP => {
+            // SAFETY: out points to an int per the status code contract.
+            unsafe { *out.cast::<c_int>() = c_int::try_from(stat.n_loop).unwrap_or(c_int::MAX) };
+        }
+        SQLITE_SCANSTAT_NVISIT => {
+            // SAFETY: as above.
+            unsafe { *out.cast::<c_int>() = c_int::try_from(stat.n_visit).unwrap_or(c_int::MAX) };
+        }
+        SQLITE_SCANSTAT_EST => {
+            // No planner estimate exists; the visited count is the best
+            // available figure.
+            // SAFETY: out points to a double per the status code contract.
+            unsafe { *out.cast::<f64>() = stat.n_visit as f64 };
+        }
+        SQLITE_SCANSTAT_NAME | SQLITE_SCANSTAT_EXPLAIN => {
+            let text = if op == SQLITE_SCANSTAT_NAME {
+                stat.name.clone()
+            } else {
+                format!("SCAN {}", stat.name)
+            };
+            statement
+                .scan_cache
+                .push(CString::new(text).unwrap_or_default());
+            let pointer = statement
+                .scan_cache
+                .last()
+                .map_or(std::ptr::null(), |text| text.as_ptr());
+            // SAFETY: out points to a char* per the status code contract; the
+            // string lives in the statement cache.
+            unsafe { *out.cast::<*const c_char>() = pointer };
+        }
+        SQLITE_SCANSTAT_SELECTID => {
+            // SAFETY: out points to an int per the status code contract.
+            unsafe { *out.cast::<c_int>() = 0 };
+        }
+        SQLITE_SCANSTAT_PARENTID => {
+            let parent = stat
+                .parent
+                .map_or(-1, |parent| c_int::try_from(parent).unwrap_or(c_int::MAX));
+            // SAFETY: out points to an int per the status code contract.
+            unsafe { *out.cast::<c_int>() = parent };
+        }
+        SQLITE_SCANSTAT_NCYCLE => {
+            // SAFETY: out points to a sqlite3_int64 per the status code
+            // contract.
+            unsafe { *out.cast::<i64>() = 0 };
+        }
+        _ => return 0,
+    }
+    1
+}
+
+/// Resets a statement's scan statistics (`sqlite3_stmt_scanstatus_reset`).
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_scanstatus_reset(stmt: *mut sqlite3_stmt) {
+    // SAFETY: stmt is NULL or valid per the caller contract.
+    let Some(statement) = (unsafe { stmt_mut(stmt) }) else {
+        return;
+    };
+    statement.scan_cache.clear();
+    if statement.db.is_null() {
+        return;
+    }
+    // SAFETY: the connection outlives its statements per the C API contract.
+    let db = unsafe { &mut *statement.db };
+    if let Some(pager) = db.pager.as_mut() {
+        pager.reset_scan_stats();
+    }
 }
