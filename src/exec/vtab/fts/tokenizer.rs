@@ -273,7 +273,7 @@ pub(crate) fn porter_stem(word: &str) -> String {
         if index < 2 || !cons(bytes, index) || cons(bytes, index - 1) || !cons(bytes, index - 2) {
             return false;
         }
-        !matches!(bytes[index], b'w' | b'x' | b'y')
+        !matches!(bytes[index], b'w'..=b'y')
     }
 
     let mut buffer = bytes.to_vec();

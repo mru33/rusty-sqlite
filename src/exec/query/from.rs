@@ -272,7 +272,8 @@ pub(in crate::exec) fn scan_table(
                     info.collations.clone(),
                     info.affinities.clone(),
                 )
-                .with_types(info.types.clone()),
+                .with_types(info.types.clone())
+                .with_rowid(true),
             ],
             rows: rows
                 .into_iter()

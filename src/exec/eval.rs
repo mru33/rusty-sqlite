@@ -2169,7 +2169,7 @@ fn negate(value: &Value) -> Value {
         None => Value::Null,
         Some(Num::Int(value)) => value
             .checked_neg()
-            .map_or_else(|| Value::Real(-(value as f64)), Value::Integer),
+            .map_or(Value::Real(-(value as f64)), Value::Integer),
         Some(Num::Real(value)) => real_result(-value),
     }
 }
