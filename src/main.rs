@@ -22,6 +22,8 @@ use std::{
 
 mod cli;
 
+use cli::modes::{Mode, ModeState, Titles};
+
 use rusty_sqlite::{
     exec::{executor, params::Params},
     sql::{
@@ -95,6 +97,12 @@ macro_rules! errln {
             eprintln!("{message}");
         }
     }};
+}
+
+/// Reports a CLI error through the same channel as `errln!` (used by the
+/// output-mode module).
+pub fn report_cli_error(message: &str) {
+    errln!("{message}");
 }
 
 /// Runs `f` against the current output stream, ignoring a closed pipe.
@@ -370,6 +378,9 @@ fn run_statement(
             settings.timer = TimerMode::Off;
         }
     }
+    if let Some(saved) = settings.mode_once.take() {
+        settings.mode = saved;
+    }
     result
 }
 
@@ -419,7 +430,7 @@ fn run_statement_inner(
             if explain && !result.columns.is_empty() {
                 print_explain(&result);
             } else {
-                print_result(&result, settings);
+                cli::modes::print_result(&result, &settings.mode, settings.titles_override);
             }
             if settings.www_active {
                 write_stdout(b"</TABLE>\n<PRE>");
@@ -479,24 +490,18 @@ struct TestcaseState {
 /// Session state shared by the REPL, dot-commands and `.read` files.
 #[allow(clippy::struct_excessive_bools)]
 struct Settings {
-    /// Header setting; `None` uses the output mode's default.
-    headers: Option<Titles>,
-    mode: Mode,
-    /// Table name used by `insert` mode (`.mode insert TABLE`).
-    insert_table: Option<String>,
+    /// Output mode and its options.
+    mode: ModeState,
+    /// Named modes saved with `.mode --tag`.
+    saved_modes: Vec<(String, ModeState)>,
+    /// Output mode saved by `.mode --once`.
+    mode_once: Option<ModeState>,
     /// How `EXPLAIN` output is formatted (`.explain on|off|auto`).
     explain: ExplainMode,
     /// `.bail`, `.echo` and `.changes`.
     flags: Flags,
     /// `.timer`: print statement timings.
     timer: TimerMode,
-    /// `.nullvalue`: text used for NULL results.
-    nullvalue: String,
-    /// `.separator`: column and row separators.
-    col_separator: String,
-    row_separator: String,
-    /// `.width`: per-column widths (0 auto, negative right-justify).
-    widths: Vec<i32>,
     /// File name shown by `.show` (empty for a temporary database).
     db_filename: String,
     /// A `.once` redirect is active: 1 until the next command, 2 right after
@@ -530,7 +535,7 @@ struct Settings {
     /// A `.excel` or `.www` capture waiting for the next command to finish.
     pending_launch: Option<PendingLaunch>,
     /// Output settings saved while a capture is active.
-    saved_mode: Option<(Mode, String, String)>,
+    saved_mode: Option<ModeState>,
     /// `.www --plain`: keep the current output mode inside the HTML wrapper.
     www_plain: bool,
     /// `.www` (not `--plain`): wrap each statement's rows in an HTML table.
@@ -576,19 +581,12 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            headers: None,
-            mode: Mode::List,
-            insert_table: None,
+            mode: ModeState::default(),
+            saved_modes: Vec::new(),
+            mode_once: None,
             explain: ExplainMode::Auto,
             flags: Flags::default(),
             timer: TimerMode::Off,
-            nullvalue: Mode::List.default_nullvalue().to_owned(),
-            col_separator: Mode::List.default_col_separator().unwrap_or("|").to_owned(),
-            row_separator: Mode::List
-                .default_row_separator()
-                .unwrap_or("\n")
-                .to_owned(),
-            widths: Vec::new(),
             db_filename: String::new(),
             once_pending: 0,
             parameters: Vec::new(),
@@ -718,260 +716,6 @@ enum ExplainMode {
     Off,
 }
 
-/// Output formats supported by `.mode`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    List,
-    Csv,
-    Column,
-    Tabs,
-    Quote,
-    Ascii,
-    Box,
-    Html,
-    Insert,
-    Json,
-    Line,
-    Markdown,
-    Table,
-    Tcl,
-}
-
-impl Mode {
-    fn parse(name: &str) -> Option<Self> {
-        match name {
-            "list" => Some(Self::List),
-            "csv" => Some(Self::Csv),
-            "column" => Some(Self::Column),
-            "tabs" => Some(Self::Tabs),
-            "quote" => Some(Self::Quote),
-            "ascii" => Some(Self::Ascii),
-            "box" => Some(Self::Box),
-            "html" => Some(Self::Html),
-            "insert" => Some(Self::Insert),
-            "json" => Some(Self::Json),
-            "line" => Some(Self::Line),
-            "markdown" => Some(Self::Markdown),
-            "table" => Some(Self::Table),
-            "tcl" => Some(Self::Tcl),
-            _ => None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::List => "list",
-            Self::Csv => "csv",
-            Self::Column => "column",
-            Self::Tabs => "tabs",
-            Self::Quote => "quote",
-            Self::Ascii => "ascii",
-            Self::Box => "box",
-            Self::Html => "html",
-            Self::Insert => "insert",
-            Self::Json => "json",
-            Self::Line => "line",
-            Self::Markdown => "markdown",
-            Self::Table => "table",
-            Self::Tcl => "tcl",
-        }
-    }
-
-    /// Default NULL rendering when the mode is selected.
-    fn default_nullvalue(self) -> &'static str {
-        match self {
-            Self::Quote | Self::Insert => "NULL",
-            Self::Json | Self::Html => "null",
-            Self::Tcl => "\"\"",
-            _ => "",
-        }
-    }
-
-    /// Default column separator when the mode is selected (modes without one
-    /// keep the previous separator, like the shell).
-    fn default_col_separator(self) -> Option<&'static str> {
-        match self {
-            Self::List => Some("|"),
-            Self::Csv | Self::Quote => Some(","),
-            Self::Tabs => Some("\t"),
-            Self::Ascii => Some("\u{1f}"),
-            Self::Line => Some(": "),
-            Self::Tcl => Some(" "),
-            _ => None,
-        }
-    }
-
-    /// Default row separator when the mode is selected.
-    fn default_row_separator(self) -> Option<&'static str> {
-        match self {
-            Self::List | Self::Tabs | Self::Quote | Self::Line | Self::Tcl => Some("\n"),
-            Self::Csv => Some("\r\n"),
-            Self::Ascii => Some("\u{1e}"),
-            _ => None,
-        }
-    }
-}
-
-fn print_result(result: &executor::QueryResult, settings: &Settings) {
-    // Column mode shows headers unless told otherwise; the others hide
-    // them by default.
-    let show_headers = !result.columns.is_empty()
-        && match settings.headers {
-            Some(Titles::Yes | Titles::Always) => true,
-            Some(Titles::No) | None => false,
-        };
-    match settings.mode {
-        Mode::List => print_list(result, show_headers, settings),
-        Mode::Tabs | Mode::Csv => print_delimited(result, show_headers, settings),
-        Mode::Quote => print_quote(result, show_headers, settings),
-        mode => print_modern(result, mode, settings),
-    }
-}
-
-/// List mode: raw text is written, but control characters become caret
-/// notation (`^A`) and blobs keep their bytes (no lossy UTF-8).
-fn print_list(result: &executor::QueryResult, show_headers: bool, settings: &Settings) {
-    let column_separator = settings.col_separator.as_bytes();
-    let row_separator = settings.row_separator.as_bytes();
-    let mut out = Vec::new();
-    if show_headers {
-        for (index, column) in result.columns.iter().enumerate() {
-            if index > 0 {
-                out.extend_from_slice(column_separator);
-            }
-            out.extend_from_slice(column.as_bytes());
-        }
-        out.extend_from_slice(row_separator);
-    }
-    for row in &result.rows {
-        for (index, value) in row.iter().enumerate() {
-            if index > 0 {
-                out.extend_from_slice(column_separator);
-            }
-            match value {
-                Value::Null => out.extend_from_slice(settings.nullvalue.as_bytes()),
-                Value::Integer(_) | Value::Real(_) => {
-                    out.extend_from_slice(value.to_cli_string().as_bytes());
-                }
-                Value::Text(text) => {
-                    let bytes = text.as_bytes();
-                    out.extend_from_slice(&escape_control(&bytes[..c_string_len(bytes)]));
-                }
-                Value::Blob(bytes) => out.extend_from_slice(&escape_control(bytes)),
-            }
-        }
-        out.extend_from_slice(row_separator);
-    }
-    write_stdout(&out);
-}
-
-/// Escapes control bytes the way the shell does: caret notation, but tabs,
-/// newlines and CRLF are left alone.
-fn escape_control(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        let keep = byte > 0x1f
-            || byte == b'\t'
-            || byte == b'\n'
-            || (byte == b'\r' && bytes.get(index + 1) == Some(&b'\n'));
-        if keep {
-            out.push(byte);
-        } else {
-            out.push(b'^');
-            out.push(0x40 + byte);
-        }
-        index += 1;
-    }
-    out
-}
-
-/// CSV and tabs modes: RFC 4180 quoting with the shell's extended rules,
-/// using the mode's separator and row terminator.
-fn print_delimited(result: &executor::QueryResult, show_headers: bool, settings: &Settings) {
-    let column_separator = settings.col_separator.as_bytes();
-    let row_separator = settings.row_separator.as_bytes();
-    let separator = column_separator.first().copied().unwrap_or(0);
-    let mut out = Vec::new();
-    if show_headers {
-        for (index, column) in result.columns.iter().enumerate() {
-            if index > 0 {
-                out.extend_from_slice(column_separator);
-            }
-            csv_field(&mut out, column.as_bytes(), true, separator);
-        }
-        out.extend_from_slice(row_separator);
-    }
-    for row in &result.rows {
-        for (index, value) in row.iter().enumerate() {
-            if index > 0 {
-                out.extend_from_slice(column_separator);
-            }
-            match value {
-                Value::Null => out.extend_from_slice(settings.nullvalue.as_bytes()),
-                Value::Integer(_) | Value::Real(_) => {
-                    csv_field(&mut out, value.to_cli_string().as_bytes(), false, separator);
-                }
-                Value::Text(text) => {
-                    let bytes = text.as_bytes();
-                    csv_field(&mut out, &bytes[..c_string_len(bytes)], true, separator);
-                }
-                Value::Blob(bytes) => csv_field(&mut out, bytes, false, separator),
-            }
-        }
-        out.extend_from_slice(row_separator);
-    }
-    write_stdout(&out);
-}
-
-/// Whether a byte forces CSV quoting: controls, space, quotes, DEL and any
-/// non-ASCII byte (the shell's `qrfCsvQuote` table).
-fn csv_needs_quote(byte: u8) -> bool {
-    byte <= 0x20 || byte == b'"' || byte == b'\'' || byte == 0x7f || byte >= 0x80
-}
-
-fn csv_field(out: &mut Vec<u8>, bytes: &[u8], quote_empty: bool, separator: u8) {
-    let needs = (quote_empty && bytes.is_empty())
-        || bytes.iter().any(|byte| csv_needs_quote(*byte))
-        || bytes.contains(&separator);
-    if needs {
-        out.push(b'"');
-        for byte in bytes {
-            if *byte == b'"' {
-                out.push(b'"');
-            }
-            out.push(*byte);
-        }
-        out.push(b'"');
-    } else {
-        out.extend_from_slice(bytes);
-    }
-}
-
-/// Quote mode: values rendered as SQL, using `%#Q` quoting for text.
-fn print_quote(result: &executor::QueryResult, show_headers: bool, settings: &Settings) {
-    let mut out = String::new();
-    if show_headers {
-        let cells: Vec<String> = result
-            .columns
-            .iter()
-            .map(|column| quote_text(column))
-            .collect();
-        out.push_str(&cells.join(&settings.col_separator));
-        out.push_str(&settings.row_separator);
-    }
-    for row in &result.rows {
-        let cells: Vec<String> = row
-            .iter()
-            .map(|value| quote_value(value, &settings.nullvalue))
-            .collect();
-        out.push_str(&cells.join(&settings.col_separator));
-        out.push_str(&settings.row_separator);
-    }
-    write_stdout(out.as_bytes());
-}
-
 /// SQL quoting like `%#Q`: control characters switch to `unistr('...')`
 /// with doubled backslashes and `\u00XX` escapes; otherwise only single
 /// quotes are doubled.
@@ -1009,6 +753,10 @@ fn quote_value(value: &Value, null: &str) -> String {
             format!("x'{hex}'")
         }
     }
+}
+
+fn spaces(out: &mut Vec<u8>, count: usize) {
+    out.resize(out.len() + count, b' ');
 }
 
 /// Display width of a string, counting wide characters as two.
@@ -1103,887 +851,6 @@ fn is_wide(value: u32) -> bool {
             | 0x1f900..=0x1f9ff
             | 0x20000..=0x3fffd
     )
-}
-
-// ---------------------------------------------------------------------------
-// Additional output modes: ascii, box, html, insert, json, line, markdown,
-// table and tcl. They follow the reference shell's query-result formatter.
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Titles {
-    No,
-    Yes,
-    Always,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TextEncoding {
-    Plain,
-    Sql,
-    Html,
-    Tcl,
-    Json,
-}
-
-/// Default header behaviour of a mode (`Always` keeps the header even when
-/// the query returns no rows).
-fn titles_for(settings: &Settings) -> Titles {
-    if let Some(titles) = settings.titles_override {
-        return titles;
-    }
-    match settings.headers {
-        Some(titles) => titles,
-        None => match settings.mode {
-            Mode::Box | Mode::Column | Mode::Html | Mode::Markdown | Mode::Table => Titles::Always,
-            _ => Titles::No,
-        },
-    }
-}
-
-/// Length of a C string: everything before the first NUL byte.
-fn c_string_len(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(bytes.len())
-}
-
-fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &byte in bytes {
-        out.push(HEX[usize::from(byte >> 4)]);
-        out.push(HEX[usize::from(byte & 0xf)]);
-    }
-}
-
-fn html_encode(out: &mut Vec<u8>, bytes: &[u8]) {
-    for &byte in bytes {
-        match byte {
-            b'>' => out.extend_from_slice(b"&gt;"),
-            b'&' => out.extend_from_slice(b"&amp;"),
-            b'<' => out.extend_from_slice(b"&lt;"),
-            b'"' => out.extend_from_slice(b"&quot;"),
-            b'\'' => out.extend_from_slice(b"&#39;"),
-            _ => out.push(byte),
-        }
-    }
-}
-
-/// Shared by Tcl and JSON text quoting: the opening quote has been written.
-fn quoted_text(out: &mut Vec<u8>, bytes: &[u8], json: bool) {
-    for &byte in bytes {
-        match byte {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            0x0c => out.extend_from_slice(b"\\f"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            byte if byte < 0x20 => {
-                if json {
-                    out.extend_from_slice(b"\\u00");
-                    push_hex(out, &[byte]);
-                } else {
-                    out.push(b'\\');
-                    out.push(b'0' + ((byte >> 6) & 3));
-                    out.push(b'0' + ((byte >> 3) & 7));
-                    out.push(b'0' + (byte & 7));
-                }
-            }
-            byte => out.push(byte),
-        }
-    }
-}
-
-fn tcl_text(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.push(b'"');
-    quoted_text(out, bytes, false);
-    out.push(b'"');
-}
-
-fn json_text(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.push(b'"');
-    quoted_text(out, bytes, true);
-    out.push(b'"');
-}
-
-fn tcl_blob(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.push(b'"');
-    for &byte in bytes {
-        out.push(b'\\');
-        out.push(b'0' + ((byte >> 6) & 3));
-        out.push(b'0' + ((byte >> 3) & 7));
-        out.push(b'0' + (byte & 7));
-    }
-    out.push(b'"');
-}
-
-fn json_blob(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.push(b'"');
-    for &byte in bytes {
-        out.extend_from_slice(b"\\u00");
-        push_hex(out, &[byte]);
-    }
-    out.push(b'"');
-}
-
-/// Encodes a TEXT value. All text encodings stop at the first NUL byte, like
-/// the C strings the shell works with.
-fn encode_text(text: &str, enc: TextEncoding) -> Vec<u8> {
-    let bytes = text.as_bytes();
-    let bytes = &bytes[..c_string_len(bytes)];
-    let mut out = Vec::with_capacity(bytes.len());
-    match enc {
-        TextEncoding::Plain => out.extend_from_slice(bytes),
-        TextEncoding::Sql => {
-            let text = std::str::from_utf8(bytes).unwrap_or_default();
-            out.extend_from_slice(quote_text(text).as_bytes());
-        }
-        TextEncoding::Html => html_encode(&mut out, bytes),
-        TextEncoding::Tcl => tcl_text(&mut out, bytes),
-        TextEncoding::Json => json_text(&mut out, bytes),
-    }
-    out = escape_control(&out);
-    out
-}
-
-/// Encodes a BLOB value; unlike text, every byte is processed.
-fn encode_blob(bytes: &[u8], enc: TextEncoding) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    match enc {
-        TextEncoding::Plain => out.extend_from_slice(bytes),
-        TextEncoding::Sql => {
-            out.extend_from_slice(b"x'");
-            push_hex(&mut out, bytes);
-            out.push(b'\'');
-        }
-        TextEncoding::Html => html_encode(&mut out, &bytes[..c_string_len(bytes)]),
-        TextEncoding::Tcl => tcl_blob(&mut out, bytes),
-        TextEncoding::Json => json_blob(&mut out, bytes),
-    }
-    escape_control(&out)
-}
-
-fn encode_null(enc: TextEncoding, null: &str) -> Vec<u8> {
-    if enc == TextEncoding::Html {
-        let mut out = Vec::new();
-        html_encode(&mut out, null.as_bytes());
-        out
-    } else {
-        null.as_bytes().to_vec()
-    }
-}
-
-/// REAL formatting for the shell's formats; JSON and SQL turn infinities into
-/// the shell's large literal and NaN into null.
-fn format_real_cli(value: f64, enc: TextEncoding) -> String {
-    if value.is_nan() {
-        return match enc {
-            TextEncoding::Json => "null".to_owned(),
-            TextEncoding::Sql => "NULL".to_owned(),
-            _ => Value::Real(value).to_cli_string(),
-        };
-    }
-    if value.is_infinite() {
-        return match enc {
-            TextEncoding::Json | TextEncoding::Sql => {
-                if value > 0.0 {
-                    "9.0e+999".to_owned()
-                } else {
-                    "-9.0e+999".to_owned()
-                }
-            }
-            _ => Value::Real(value).to_cli_string(),
-        };
-    }
-    Value::Real(value).to_cli_string()
-}
-
-fn render_value(value: &Value, enc: TextEncoding, null: &str) -> Vec<u8> {
-    match value {
-        Value::Null => encode_null(enc, null),
-        Value::Integer(number) => number.to_string().into_bytes(),
-        Value::Real(number) => format_real_cli(*number, enc).into_bytes(),
-        Value::Text(text) => encode_text(text, enc),
-        Value::Blob(bytes) => encode_blob(bytes, enc),
-    }
-}
-
-fn spaces(out: &mut Vec<u8>, count: usize) {
-    out.resize(out.len() + count, b' ');
-}
-
-/// List-like modes: one record per line with a column and row separator.
-fn print_simple(
-    result: &executor::QueryResult,
-    enc: TextEncoding,
-    titles: Titles,
-    column_separator: &[u8],
-    row_separator: &[u8],
-    null: &str,
-) {
-    if result.columns.is_empty() {
-        return;
-    }
-    let mut out = Vec::new();
-    let show_title = match titles {
-        Titles::Always => true,
-        Titles::Yes => !result.rows.is_empty(),
-        Titles::No => false,
-    };
-    if show_title {
-        for (index, column) in result.columns.iter().enumerate() {
-            if index > 0 {
-                out.extend_from_slice(column_separator);
-            }
-            out.extend_from_slice(&encode_text(column, enc));
-        }
-        out.extend_from_slice(row_separator);
-    }
-    for row in &result.rows {
-        for (index, value) in row.iter().enumerate() {
-            if index > 0 {
-                out.extend_from_slice(column_separator);
-            }
-            out.extend_from_slice(&render_value(value, enc, null));
-        }
-        out.extend_from_slice(row_separator);
-    }
-    write_stdout(&out);
-}
-
-fn print_html(result: &executor::QueryResult, titles: Titles, null: &str) {
-    if result.columns.is_empty() {
-        return;
-    }
-    let mut out = Vec::new();
-    let show_title = match titles {
-        Titles::Always => true,
-        Titles::Yes => !result.rows.is_empty(),
-        Titles::No => false,
-    };
-    if show_title {
-        out.extend_from_slice(b"<tr>");
-        for column in &result.columns {
-            out.extend_from_slice(b"\n<th>");
-            out.extend_from_slice(&encode_text(column, TextEncoding::Html));
-        }
-        out.extend_from_slice(b"\n</tr>\n");
-    }
-    for row in &result.rows {
-        out.extend_from_slice(b"<tr>");
-        for value in row {
-            out.extend_from_slice(b"\n<td>");
-            out.extend_from_slice(&render_value(value, TextEncoding::Html, null));
-        }
-        out.extend_from_slice(b"\n</tr>\n");
-    }
-    write_stdout(&out);
-}
-
-fn print_json(result: &executor::QueryResult, null: &str) {
-    if result.columns.is_empty() || result.rows.is_empty() {
-        return;
-    }
-    let mut out = Vec::new();
-    out.push(b'[');
-    for (row_index, row) in result.rows.iter().enumerate() {
-        if row_index > 0 {
-            out.extend_from_slice(b",\n");
-        }
-        out.push(b'{');
-        for (index, value) in row.iter().enumerate() {
-            if index > 0 {
-                out.push(b',');
-            }
-            let name = result.columns.get(index).map_or("", String::as_str);
-            out.extend_from_slice(&encode_text(name, TextEncoding::Json));
-            out.push(b':');
-            out.extend_from_slice(&render_value(value, TextEncoding::Json, null));
-        }
-        out.push(b'}');
-    }
-    out.extend_from_slice(b"]\n");
-    write_stdout(&out);
-}
-
-fn print_insert(result: &executor::QueryResult, titles: Titles, settings: &Settings) {
-    if result.columns.is_empty() {
-        return;
-    }
-    let table = settings.insert_table.as_deref().unwrap_or("tab");
-    let quoted_table = quote_identifier(table);
-    let mut out = Vec::new();
-    for row in &result.rows {
-        out.extend_from_slice(b"INSERT INTO ");
-        out.extend_from_slice(quoted_table.as_bytes());
-        if titles != Titles::No {
-            out.push(b'(');
-            for (index, column) in result.columns.iter().enumerate() {
-                if index > 0 {
-                    out.push(b',');
-                }
-                out.extend_from_slice(quote_identifier(column).as_bytes());
-            }
-            out.push(b')');
-        }
-        out.extend_from_slice(b" VALUES(");
-        for (index, value) in row.iter().enumerate() {
-            if index > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(&render_value(value, TextEncoding::Sql, &settings.nullvalue));
-        }
-        out.extend_from_slice(b");\n");
-    }
-    write_stdout(&out);
-}
-
-/// Line mode: `name: value`, one column per line, blank line between records,
-/// continuation lines indented past the label.
-fn print_line(result: &executor::QueryResult, settings: &Settings) {
-    if result.columns.is_empty() {
-        return;
-    }
-    let mx = result
-        .columns
-        .iter()
-        .map(|name| line_width(name))
-        .max()
-        .unwrap_or(0);
-    let separator = &settings.col_separator;
-    let mut out = Vec::new();
-    for (row_index, row) in result.rows.iter().enumerate() {
-        if row_index > 0 {
-            out.push(b'\n');
-        }
-        for (index, value) in row.iter().enumerate() {
-            let name = result.columns.get(index).map_or("", String::as_str);
-            let width = line_width(name);
-            spaces(&mut out, mx - width);
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(separator.as_bytes());
-            let rendered = render_value(value, TextEncoding::Plain, &settings.nullvalue);
-            let mut rest = rendered.as_slice();
-            let mut first = true;
-            loop {
-                let end = rest
-                    .iter()
-                    .position(|&byte| byte == b'\n')
-                    .unwrap_or(rest.len());
-                if !first {
-                    spaces(&mut out, mx + separator.len());
-                }
-                first = false;
-                out.extend_from_slice(&rest[..end]);
-                out.push(b'\n');
-                if end == rest.len() {
-                    break;
-                }
-                rest = &rest[end + 1..];
-                if rest.is_empty() {
-                    break;
-                }
-            }
-        }
-    }
-    write_stdout(&out);
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GridStyle {
-    Box,
-    Table,
-    Markdown,
-    Column,
-}
-
-struct GridCell {
-    /// Rendered lines with tabs expanded, plus each line's display width.
-    lines: Vec<(Vec<u8>, usize)>,
-    numeric: bool,
-}
-
-/// Decodes one UTF-8 character leniently: invalid bytes advance by one and
-/// report U+0000 (they are given a display width of one).
-fn decode_utf8(bytes: &[u8]) -> (u32, usize) {
-    let first = bytes[0];
-    if first & 0xe0 == 0xc0 && bytes.get(1).is_some_and(|b| b & 0xc0 == 0x80) {
-        let value = (u32::from(first & 0x1f) << 6) | u32::from(bytes[1] & 0x3f);
-        return (value, 2);
-    }
-    if first & 0xf0 == 0xe0
-        && bytes.get(1).is_some_and(|b| b & 0xc0 == 0x80)
-        && bytes.get(2).is_some_and(|b| b & 0xc0 == 0x80)
-    {
-        let value = (u32::from(first & 0x0f) << 12)
-            | (u32::from(bytes[1] & 0x3f) << 6)
-            | u32::from(bytes[2] & 0x3f);
-        return (value, 3);
-    }
-    if first & 0xf8 == 0xf0
-        && bytes.get(1).is_some_and(|b| b & 0xc0 == 0x80)
-        && bytes.get(2).is_some_and(|b| b & 0xc0 == 0x80)
-        && bytes.get(3).is_some_and(|b| b & 0xc0 == 0x80)
-    {
-        let value = (u32::from(first & 0x07) << 18)
-            | (u32::from(bytes[1] & 0x3f) << 12)
-            | (u32::from(bytes[2] & 0x3f) << 6)
-            | u32::from(bytes[3] & 0x3f);
-        return (value, 4);
-    }
-    (0, 1)
-}
-
-/// Expands tabs to 8-column stops and computes the display width.
-fn expand_tabs_bytes(line: &[u8]) -> (Vec<u8>, usize) {
-    let mut out = Vec::with_capacity(line.len());
-    let mut width = 0usize;
-    let mut index = 0;
-    while index < line.len() {
-        let byte = line[index];
-        if byte == b'\t' {
-            let next = (width + 8) & !7;
-            spaces(&mut out, next - width);
-            width = next;
-            index += 1;
-        } else if byte < 0x80 {
-            out.push(byte);
-            width += 1;
-            index += 1;
-        } else {
-            let (value, len) = decode_utf8(&line[index..]);
-            out.extend_from_slice(&line[index..index + len]);
-            width += if len == 1 {
-                1
-            } else {
-                char_width(char::from_u32(value).unwrap_or('\u{fffd}'))
-            };
-            index += len;
-        }
-    }
-    (out, width)
-}
-
-fn make_grid_cell(bytes: &[u8], numeric: bool) -> GridCell {
-    let mut parts: Vec<&[u8]> = bytes.split(|&byte| byte == b'\n').collect();
-    if bytes.last() == Some(&b'\n') {
-        parts.pop();
-    }
-    if parts.is_empty() {
-        parts.push(&[]);
-    }
-    let lines = parts
-        .into_iter()
-        .map(|line| {
-            let line = if line.last() == Some(&b'\r') {
-                &line[..line.len() - 1]
-            } else {
-                line
-            };
-            expand_tabs_bytes(line)
-        })
-        .collect();
-    GridCell { lines, numeric }
-}
-
-fn box_separator(
-    out: &mut Vec<u8>,
-    widths: &[usize],
-    left: &str,
-    middle: &str,
-    right: &str,
-    double: bool,
-) {
-    out.extend_from_slice(left.as_bytes());
-    for (index, width) in widths.iter().enumerate() {
-        if index > 0 {
-            out.extend_from_slice(middle.as_bytes());
-        }
-        let dash = if double { "═" } else { "─" };
-        for _ in 0..(width + 2) {
-            out.extend_from_slice(dash.as_bytes());
-        }
-    }
-    out.extend_from_slice(right.as_bytes());
-    out.push(b'\n');
-}
-
-fn ascii_separator(out: &mut Vec<u8>, widths: &[usize], junction: u8) {
-    out.push(junction);
-    for (index, width) in widths.iter().enumerate() {
-        if index > 0 {
-            out.push(junction);
-        }
-        out.resize(out.len() + width + 2, b'-');
-    }
-    out.push(junction);
-    out.push(b'\n');
-}
-
-/// Dashed underline used by column mode under the title row.
-fn column_separator(out: &mut Vec<u8>, widths: &[usize]) {
-    for (index, width) in widths.iter().enumerate() {
-        out.resize(out.len() + width, b'-');
-        if index + 1 < widths.len() {
-            out.extend_from_slice(b"  ");
-        } else {
-            out.push(b'\n');
-        }
-    }
-}
-
-fn render_grid_row(
-    out: &mut Vec<u8>,
-    row: &[GridCell],
-    widths: &[usize],
-    right: &[bool],
-    title: bool,
-    style: GridStyle,
-) {
-    let (row_start, column_separator, row_separator): (&[u8], &[u8], &[u8]) = match style {
-        GridStyle::Box => ("│ ".as_bytes(), " │ ".as_bytes(), " │\n".as_bytes()),
-        GridStyle::Table | GridStyle::Markdown => {
-            ("| ".as_bytes(), " | ".as_bytes(), " |\n".as_bytes())
-        }
-        GridStyle::Column => (&[][..], "  ".as_bytes(), "\n".as_bytes()),
-    };
-    let height = row.iter().map(|cell| cell.lines.len()).max().unwrap_or(1);
-    for line_index in 0..height {
-        out.extend_from_slice(row_start);
-        for column in 0..widths.len() {
-            let (bytes, width) = row
-                .get(column)
-                .and_then(|cell| cell.lines.get(line_index))
-                .map_or((&[][..], 0), |(bytes, width)| (bytes.as_slice(), *width));
-            let padding = widths[column].saturating_sub(width);
-            let numeric = !title
-                && (row.get(column).is_some_and(|cell| cell.numeric)
-                    || right.get(column).copied().unwrap_or(false));
-            if title {
-                let left = padding / 2;
-                spaces(out, left);
-                out.extend_from_slice(bytes);
-                spaces(out, padding - left);
-            } else if numeric {
-                spaces(out, padding);
-                out.extend_from_slice(bytes);
-            } else {
-                out.extend_from_slice(bytes);
-                spaces(out, padding);
-            }
-            if column + 1 < widths.len() {
-                out.extend_from_slice(column_separator);
-            } else {
-                if style == GridStyle::Column {
-                    while out.last() == Some(&b' ') {
-                        out.pop();
-                    }
-                }
-                out.extend_from_slice(row_separator);
-            }
-        }
-    }
-}
-
-/// Byte length and display width of the character starting at `index`.
-fn char_at(line: &[u8], index: usize) -> (usize, usize) {
-    let byte = line[index];
-    if byte < 0x80 {
-        (1, char_width(char::from(byte)))
-    } else {
-        let (value, len) = decode_utf8(&line[index..]);
-        let width = if len == 1 {
-            1
-        } else {
-            char_width(char::from_u32(value).unwrap_or('\u{fffd}'))
-        };
-        (len, width)
-    }
-}
-
-fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
-}
-
-fn display_width(bytes: &[u8]) -> usize {
-    let mut index = 0;
-    let mut width = 0;
-    while index < bytes.len() {
-        let (len, cells) = char_at(bytes, index);
-        width += cells;
-        index += len;
-    }
-    width
-}
-
-/// Breaks one rendered line into segments no wider than `width` display
-/// columns, preferring word boundaries like the shell's `qrfWrapLine`.
-fn wrap_line(line: &[u8], width: usize) -> Vec<(Vec<u8>, usize)> {
-    if width == 0 {
-        return vec![(line.to_vec(), 0)];
-    }
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start < line.len() {
-        let mut index = start;
-        let mut used = 0usize;
-        let mut last;
-        loop {
-            if index >= line.len() {
-                last = 0;
-                break;
-            }
-            last = line[index];
-            if last >= 0x80 {
-                let (len, cells) = char_at(line, index);
-                if used + cells > width {
-                    break;
-                }
-                index += len;
-                used += cells;
-            } else if last >= b' ' {
-                if used == width {
-                    break;
-                }
-                index += 1;
-                used += 1;
-            } else if last == 0 || last == b'\n' {
-                break;
-            } else if last == b'\r' && line.get(index + 1) == Some(&b'\n') {
-                index += 1;
-                last = b'\n';
-                break;
-            } else if last == b'\t' {
-                let cells = 8 - (used & 7);
-                if used + cells > width {
-                    break;
-                }
-                index += 1;
-                used += cells;
-            } else if used == width {
-                break;
-            } else {
-                index += 1;
-                used += 1;
-            }
-        }
-
-        let mut end = index;
-        let mut segment_width = used;
-        if last != 0 && last != b'\n' && end < line.len() && !is_space(line[end]) {
-            // Back up to a word boundary when one is close enough.
-            let half = (end / 2) as i32;
-            let mut k = end as i32 - 1;
-            while k >= half {
-                if is_space(line[k as usize]) {
-                    break;
-                }
-                k -= 1;
-            }
-            if k < half && half > 0 {
-                k = end as i32;
-                while k >= half {
-                    let left = line[(k as usize) - 1];
-                    let right = line.get(k as usize).copied().unwrap_or(0);
-                    if left.is_ascii_alphanumeric() != right.is_ascii_alphanumeric()
-                        && (right & 0xc0) != 0x80
-                    {
-                        break;
-                    }
-                    k -= 1;
-                }
-            }
-            if k >= half {
-                end = k as usize;
-                segment_width = display_width(&line[start..end]);
-            }
-        }
-        out.push((line[start..end].to_vec(), segment_width));
-        let mut next = end;
-        while next < line.len() && matches!(line[next], b' ' | b'\t' | b'\r') {
-            next += 1;
-        }
-        start = next.max(start + 1).min(line.len());
-    }
-    if out.is_empty() {
-        out.push((Vec::new(), 0));
-    }
-    out
-}
-
-/// Computes column widths (honouring `.width`), right-justification flags,
-/// and wraps every cell to its column width.
-fn layout_grid(rows: &mut [Vec<GridCell>], settings: &Settings) -> (Vec<usize>, Vec<bool>) {
-    let columns = rows.first().map_or(0, Vec::len);
-    let mut widths = vec![0usize; columns];
-    for row in rows.iter() {
-        for (index, cell) in row.iter().enumerate() {
-            if index < widths.len() {
-                for (_, width) in &cell.lines {
-                    widths[index] = widths[index].max(*width);
-                }
-            }
-        }
-    }
-    // `.width` overrides the computed width; a negative value also
-    // right-justifies that column.
-    let mut right = vec![false; columns];
-    for (index, width) in settings.widths.iter().enumerate().take(columns) {
-        if *width != 0 {
-            widths[index] = width.unsigned_abs() as usize;
-            right[index] = *width < 0;
-        }
-    }
-    for row in rows.iter_mut() {
-        for (index, cell) in row.iter_mut().enumerate() {
-            let width = widths.get(index).copied().unwrap_or(0);
-            if width > 0 {
-                let mut lines = Vec::new();
-                for (bytes, _) in &cell.lines {
-                    lines.extend(wrap_line(bytes, width));
-                }
-                cell.lines = lines;
-            }
-        }
-    }
-    (widths, right)
-}
-
-fn print_grid(
-    result: &executor::QueryResult,
-    style: GridStyle,
-    titles: Titles,
-    settings: &Settings,
-) {
-    if result.columns.is_empty() {
-        return;
-    }
-    let data_rows = result.rows.len();
-    if data_rows == 0 && titles != Titles::Always {
-        return;
-    }
-    let mut rows: Vec<Vec<GridCell>> = Vec::new();
-    if titles != Titles::No {
-        rows.push(
-            result
-                .columns
-                .iter()
-                .map(|column| make_grid_cell(&encode_text(column, TextEncoding::Plain), false))
-                .collect(),
-        );
-    }
-    for row in &result.rows {
-        rows.push(
-            row.iter()
-                .map(|value| {
-                    make_grid_cell(
-                        &render_value(value, TextEncoding::Plain, &settings.nullvalue),
-                        matches!(value, Value::Integer(_) | Value::Real(_)),
-                    )
-                })
-                .collect(),
-        );
-    }
-
-    let (widths, right) = layout_grid(&mut rows, settings);
-    let multiline = rows.iter().flatten().any(|cell| cell.lines.len() > 1);
-
-    let mut out = Vec::new();
-    match style {
-        GridStyle::Box => box_separator(&mut out, &widths, "╭", "┬", "╮", false),
-        GridStyle::Table => ascii_separator(&mut out, &widths, b'+'),
-        GridStyle::Markdown | GridStyle::Column => {}
-    }
-
-    for (index, row) in rows.iter().enumerate() {
-        render_grid_row(
-            &mut out,
-            row,
-            &widths,
-            &right,
-            titles != Titles::No && index == 0,
-            style,
-        );
-        if index + 1 >= rows.len() {
-            continue;
-        }
-        if index == 0 && titles != Titles::No {
-            match style {
-                GridStyle::Box => box_separator(&mut out, &widths, "╞", "╪", "╡", true),
-                GridStyle::Table => ascii_separator(&mut out, &widths, b'+'),
-                GridStyle::Markdown => ascii_separator(&mut out, &widths, b'|'),
-                GridStyle::Column => column_separator(&mut out, &widths),
-            }
-        } else if multiline {
-            match style {
-                GridStyle::Box => box_separator(&mut out, &widths, "├", "┼", "┤", false),
-                GridStyle::Table => ascii_separator(&mut out, &widths, b'+'),
-                GridStyle::Markdown => {}
-                GridStyle::Column => {
-                    while out.last() == Some(&b' ') {
-                        out.pop();
-                    }
-                    out.push(b'\n');
-                }
-            }
-        }
-    }
-
-    match style {
-        GridStyle::Box => {
-            if data_rows > 0 {
-                box_separator(&mut out, &widths, "╰", "┴", "╯", false);
-            } else {
-                box_separator(&mut out, &widths, "╘", "╧", "╛", true);
-            }
-        }
-        GridStyle::Table => ascii_separator(&mut out, &widths, b'+'),
-        GridStyle::Markdown => {
-            if data_rows == 0 {
-                ascii_separator(&mut out, &widths, b'|');
-            }
-        }
-        GridStyle::Column => {
-            if data_rows == 0 {
-                column_separator(&mut out, &widths);
-            }
-        }
-    }
-    write_stdout(&out);
-}
-
-fn print_modern(result: &executor::QueryResult, mode: Mode, settings: &Settings) {
-    let titles = titles_for(settings);
-    let null = settings.nullvalue.as_str();
-    match mode {
-        Mode::Ascii => print_simple(
-            result,
-            TextEncoding::Plain,
-            titles,
-            settings.col_separator.as_bytes(),
-            settings.row_separator.as_bytes(),
-            null,
-        ),
-        Mode::Box => print_grid(result, GridStyle::Box, titles, settings),
-        Mode::Column => print_grid(result, GridStyle::Column, titles, settings),
-        Mode::Html => print_html(result, titles, null),
-        Mode::Insert => print_insert(result, titles, settings),
-        Mode::Json => print_json(result, null),
-        Mode::Line => print_line(result, settings),
-        Mode::Markdown => print_grid(result, GridStyle::Markdown, titles, settings),
-        Mode::Table => print_grid(result, GridStyle::Table, titles, settings),
-        Mode::Tcl => print_simple(
-            result,
-            TextEncoding::Tcl,
-            titles,
-            settings.col_separator.as_bytes(),
-            settings.row_separator.as_bytes(),
-            null,
-        ),
-        _ => {}
-    }
 }
 
 const EXPLAIN_WIDTHS: [usize; 8] = [4, 13, 4, 4, 4, 13, 2, 13];
@@ -2434,10 +1301,8 @@ fn finish_command(settings: &mut Settings) {
                 settings.www_active = false;
                 settings.www_plain = false;
                 settings.titles_override = None;
-                if let Some((mode, column, row)) = settings.saved_mode.take() {
+                if let Some(mode) = settings.saved_mode.take() {
                     settings.mode = mode;
-                    settings.col_separator = column;
-                    settings.row_separator = row;
                 }
             } else {
                 reset_output();
@@ -3133,6 +1998,7 @@ fn print_detailed_help(name: &str) -> bool {
     match name {
         "archive" => print_archive_help(),
         "filectrl" => print_filectrl_help_text(),
+        "mode" => cli::modes::print_help(),
         "session" => print_session_help(),
         "sha3sum" => print_sha3sum_help(),
         _ => return false,
@@ -3278,29 +2144,26 @@ fn dot_command(
         }
         "indexes" => return Ok(dot_indexes(pager, settings, &args)),
         "schema" => return Ok(dot_schema(pager, &args)),
-        "mode" => return Ok(set_mode(settings, &args)),
+        "mode" => return Ok(set_mode(settings, &args, line)),
         "explain" => set_explain(settings, argument),
         "headers" => {
             if args.len() != 2 {
                 eprintln!("Usage: .headers off|on|always");
                 return Ok(DotResult::Error);
             }
-            match argument {
-                Some(value) if value.eq_ignore_ascii_case("always") => {
-                    settings.headers = Some(Titles::Always);
-                }
-                Some(value) => {
-                    settings.headers = Some(if boolean_value(value) {
-                        Titles::Yes
-                    } else {
-                        Titles::No
-                    });
-                }
-                None => {
-                    eprintln!("Usage: .headers off|on|always");
-                    return Ok(DotResult::Error);
-                }
-            }
+            let Some(value) = argument else {
+                eprintln!("Usage: .headers off|on|always");
+                return Ok(DotResult::Error);
+            };
+            settings
+                .mode
+                .set_headers(if value.eq_ignore_ascii_case("always") {
+                    Titles::Always
+                } else if boolean_value(value) {
+                    Titles::Yes
+                } else {
+                    Titles::No
+                });
         }
         "read" => {
             let Some(target) = argument else {
@@ -3543,10 +2406,10 @@ fn dot_separator(settings: &mut Settings, args: &[String]) -> DotResult {
         // Like the shell, still apply whatever arguments were given.
     }
     if let Some(column) = args.get(1) {
-        settings.col_separator.clone_from(column);
+        settings.mode.col_separator.clone_from(column);
     }
     if let Some(row) = args.get(2) {
-        settings.row_separator.clone_from(row);
+        settings.mode.row_separator.clone_from(row);
     }
     if bad_count {
         DotResult::Error
@@ -3558,7 +2421,7 @@ fn dot_separator(settings: &mut Settings, args: &[String]) -> DotResult {
 /// Handles `.nullvalue STRING`.
 fn dot_nullvalue(settings: &mut Settings, args: &[String]) -> DotResult {
     if args.len() == 2 {
-        settings.nullvalue.clone_from(&args[1]);
+        settings.mode.nullvalue.clone_from(&args[1]);
         DotResult::Continue
     } else {
         errln!("Usage: .nullvalue STRING");
@@ -3568,7 +2431,7 @@ fn dot_nullvalue(settings: &mut Settings, args: &[String]) -> DotResult {
 
 /// Handles `.width NUM1 NUM2 ...`; no arguments clears the widths.
 fn dot_width(settings: &mut Settings, args: &[String]) {
-    settings.widths = args[1..]
+    settings.mode.widths = args[1..]
         .iter()
         .map(|arg| {
             let width = shell_integer(arg).unwrap_or(0);
@@ -3604,7 +2467,7 @@ fn dot_show(settings: &Settings, args: &[String]) -> DotResult {
         errln!("Usage: .show");
         return DotResult::Error;
     }
-    let headers = match titles_for(settings) {
+    let headers = match settings.mode.titles {
         Titles::Always => "always",
         Titles::Yes => "on",
         Titles::No => "off",
@@ -3624,26 +2487,26 @@ fn dot_show(settings: &Settings, args: &[String]) -> DotResult {
     outln!("{:>12}: {}", "eqp", "off");
     outln!("{:>12}: {explain}", "explain");
     outln!("{:>12}: {headers}", "headers");
-    outln!("{:>12}: {}", "mode", settings.mode.name());
+    outln!("{:>12}: {}", "mode", settings.mode.mode.name());
     outln!(
         "{:>12}: {}",
         "nullvalue",
-        output_c_string(&settings.nullvalue)
+        output_c_string(&settings.mode.nullvalue)
     );
     outln!("{:>12}: {output}", "output");
     outln!(
         "{:>12}: {}",
         "colseparator",
-        output_c_string(&settings.col_separator)
+        output_c_string(&settings.mode.col_separator)
     );
     outln!(
         "{:>12}: {}",
         "rowseparator",
-        output_c_string(&settings.row_separator)
+        output_c_string(&settings.mode.row_separator)
     );
     outln!("{:>12}: {}", "stats", "off");
     let mut width = String::new();
-    for value in &settings.widths {
+    for value in &settings.mode.widths {
         let _ = write!(width, "{value} ");
     }
     outln!("{:>12}: {width}", "width");
@@ -3736,11 +2599,7 @@ fn start_capture(settings: &mut Settings, extension: &str) -> std::io::Result<st
     flush_stdout();
     let path = capture_path(extension);
     let file = File::create(&path)?;
-    settings.saved_mode = Some((
-        settings.mode,
-        settings.col_separator.clone(),
-        settings.row_separator.clone(),
-    ));
+    settings.saved_mode = Some(settings.mode.clone());
     let name = path.display().to_string();
     OUTPUT.with(|out| *out.borrow_mut() = (OutputTarget::File(BufWriter::new(file)), name));
     Ok(path)
@@ -3766,9 +2625,7 @@ fn dot_excel(settings: &mut Settings, args: &[String]) -> DotResult {
     if bom {
         write_stdout(b"\xef\xbb\xbf");
     }
-    settings.mode = Mode::Csv;
-    ",".clone_into(&mut settings.col_separator);
-    "\r\n".clone_into(&mut settings.row_separator);
+    settings.mode.apply_mode(Mode::Csv);
     settings.pending_launch = Some(PendingLaunch {
         path,
         kind: LaunchKind::Excel,
@@ -3800,10 +2657,10 @@ fn dot_www(settings: &mut Settings, args: &[String]) -> DotResult {
         write_stdout(b"<!DOCTYPE html>\n<BODY>\n<PLAINTEXT>\n");
     } else {
         write_stdout(b"<!DOCTYPE html>\n<HTML><BODY><PRE>\n");
-        if settings.headers.is_none() {
+        if !settings.mode.header_override {
             settings.titles_override = Some(Titles::No);
         }
-        settings.mode = Mode::Html;
+        settings.mode.apply_mode(Mode::Html);
     }
     settings.pending_launch = Some(PendingLaunch {
         path,
@@ -3885,181 +2742,22 @@ fn dot_open(
     Ok(DotResult::Continue)
 }
 
-/// Handles `.mode MODE [TABLE]`.
-#[allow(clippy::too_many_lines)]
-fn set_mode(settings: &mut Settings, args: &[String]) -> DotResult {
-    if args.len() == 1 {
-        let titles = match settings.headers {
-            Some(Titles::No) | None => "",
-            Some(Titles::Yes | Titles::Always) => " --titles on",
-        };
-        if settings.mode == Mode::Insert {
-            outln!(
-                ".mode insert --tablename {}{titles}",
-                output_c_string(settings.insert_table.as_deref().unwrap_or(""))
-            );
-        } else {
-            outln!(".mode {}{titles}", settings.mode.name());
-        }
-        return DotResult::Continue;
+/// Handles `.mode MODE [OPTIONS]`.
+fn set_mode(settings: &mut Settings, args: &[String], line: &str) -> DotResult {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let location = error_location(settings);
+    if cli::modes::mode_command(
+        &mut settings.mode,
+        &mut settings.saved_modes,
+        &mut settings.mode_once,
+        args,
+        line,
+        &location,
+    ) {
+        DotResult::Continue
+    } else {
+        DotResult::Error
     }
-
-    let mut index = 1;
-    let mut mode_seen = false;
-    let mut titles_before_mode = false;
-    let mut changed = false;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg.starts_with('-') {
-            let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
-            match option {
-                Some("list") => {
-                    outln!(
-                        "available modes: ascii box c column count csv html insert jatom jobject json line list markdown off psql qbox quote split table tabs tcl www batch tty"
-                    );
-                    changed = true;
-                    index += 1;
-                }
-                Some("null") => {
-                    let Some(value) = args.get(index + 1) else {
-                        dot_arg_error(settings, args, index, "missing argument");
-                        return DotResult::Error;
-                    };
-                    settings.nullvalue.clone_from(value);
-                    changed = true;
-                    index += 2;
-                }
-                Some("colsep") => {
-                    let Some(value) = args.get(index + 1) else {
-                        dot_arg_error(settings, args, index, "missing argument");
-                        return DotResult::Error;
-                    };
-                    settings.col_separator.clone_from(value);
-                    changed = true;
-                    index += 2;
-                }
-                Some("rowsep") => {
-                    let Some(value) = args.get(index + 1) else {
-                        dot_arg_error(settings, args, index, "missing argument");
-                        return DotResult::Error;
-                    };
-                    settings.row_separator.clone_from(value);
-                    changed = true;
-                    index += 2;
-                }
-                Some("tablename") => {
-                    let Some(value) = args.get(index + 1) else {
-                        dot_arg_error(settings, args, index, "missing argument");
-                        return DotResult::Error;
-                    };
-                    settings.insert_table = Some(value.clone());
-                    changed = true;
-                    index += 2;
-                }
-                Some("titles" | "title") => {
-                    let Some(value) = args.get(index + 1) else {
-                        dot_arg_error(settings, args, index, "missing argument");
-                        return DotResult::Error;
-                    };
-                    settings.headers = match value.to_ascii_lowercase().as_str() {
-                        "off" | "no" | "0" => Some(Titles::No),
-                        "on" | "yes" | "1" => Some(Titles::Yes),
-                        "always" => Some(Titles::Always),
-                        "auto" => None,
-                        _ => {
-                            dot_arg_error(settings, args, index + 1, "bad --titles value");
-                            return DotResult::Error;
-                        }
-                    };
-                    if !mode_seen {
-                        titles_before_mode = true;
-                    }
-                    changed = true;
-                    index += 2;
-                }
-                Some("reset") => {
-                    settings.headers = None;
-                    settings
-                        .mode
-                        .default_nullvalue()
-                        .clone_into(&mut settings.nullvalue);
-                    if let Some(separator) = settings.mode.default_col_separator() {
-                        separator.clone_into(&mut settings.col_separator);
-                    }
-                    if let Some(separator) = settings.mode.default_row_separator() {
-                        separator.clone_into(&mut settings.row_separator);
-                    }
-                    settings.insert_table = None;
-                    changed = true;
-                    index += 1;
-                }
-                Some(
-                    "quote" | "noquote" | "wrap" | "ww" | "wordwrap" | "widths" | "width" | "align"
-                    | "border" | "escape" | "blob" | "blob-quote" | "limits" | "charlimit"
-                    | "linelimit" | "titlelimit" | "multiinsert" | "ifmt" | "fpfmt" | "sw"
-                    | "screenwidth" | "rowcount" | "textjsonb" | "tag",
-                ) => {
-                    // Accepted for compatibility; these affect formatting details
-                    // that the shell's core modes already implement as defaults.
-                    changed = true;
-                    index += 1;
-                    if args.get(index).is_some_and(|value| !value.starts_with('-')) {
-                        index += 1;
-                    }
-                }
-                _ => {
-                    dot_arg_error(settings, args, index, "bad option");
-                    errln!(
-                        "{} Use \".help .mode\" for more info",
-                        error_location(settings)
-                    );
-                    return DotResult::Error;
-                }
-            }
-        } else if !mode_seen {
-            let Some(mode) = Mode::parse(arg) else {
-                dot_arg_error(settings, args, index, "unknown mode");
-                errln!(
-                    "{} Use \".help .mode\" for more info",
-                    error_location(settings)
-                );
-                return DotResult::Error;
-            };
-            settings.mode = mode;
-            if titles_before_mode {
-                settings.headers = None;
-            }
-            // A mode change resets the settings that mode defines; modes without
-            // a separator keep the previous one, like the shell.
-            mode.default_nullvalue().clone_into(&mut settings.nullvalue);
-            if let Some(separator) = mode.default_col_separator() {
-                separator.clone_into(&mut settings.col_separator);
-            }
-            if let Some(separator) = mode.default_row_separator() {
-                separator.clone_into(&mut settings.row_separator);
-            }
-            mode_seen = true;
-            changed = true;
-            index += 1;
-            // (Legacy) a non-option argument right after the mode is the
-            // table name for insert mode and is consumed for every mode.
-            if args.get(index).is_some_and(|value| !value.starts_with('-')) {
-                if mode == Mode::Insert {
-                    settings.insert_table = Some(args[index].clone());
-                }
-                index += 1;
-            }
-        } else {
-            dot_arg_error(settings, args, index, "bad argument");
-            errln!(
-                "{} Use \".help .mode\" for more info",
-                error_location(settings)
-            );
-            return DotResult::Error;
-        }
-    }
-    let _ = changed;
-    DotResult::Continue
 }
 
 /// Handles `.explain on|off|auto`.
@@ -7674,7 +6372,7 @@ fn dot_import(pager: &mut Pager, settings: &Settings, args: &[String]) -> DotRes
         return DotResult::Error;
     };
     let text = String::from_utf8_lossy(&content);
-    let rows = parse_import_rows(&text, &settings.col_separator);
+    let rows = parse_import_rows(&text, &settings.mode.col_separator);
     let quoted = quote_identifier(table);
 
     let mut columns = match executor::execute(pager, &format!("SELECT * FROM {quoted} LIMIT 0")) {

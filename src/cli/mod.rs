@@ -3,6 +3,7 @@
 pub mod diskused;
 pub mod expert;
 pub mod inflate;
+pub mod modes;
 pub mod regex;
 pub mod sha3;
 
