@@ -178,23 +178,30 @@ fn expression_index_is_refused_and_table_stays_usable() {
 }
 
 #[test]
-fn unique_index_is_refused_and_table_stays_usable() {
+fn unique_index_is_enforced_and_table_stays_usable() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
     }
-    let (db, err) = refusal(
-        "unique-index",
-        "CREATE TABLE u(a)",
-        "CREATE UNIQUE INDEX ui ON u(a)",
-    );
-    assert!(
-        matches!(err, Error::Unsupported(_)),
-        "expected Unsupported, got {err:?}"
-    );
+    let db = fresh_db("unique-index");
+    {
+        let mut pager = Pager::open_rw(&db).expect("failed to open the database");
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE u(a); CREATE UNIQUE INDEX ui ON u(a); INSERT INTO u VALUES (1);",
+        )
+        .expect("setup failed");
+        let err = executor::execute(&mut pager, "INSERT INTO u VALUES (1)")
+            .expect_err("a duplicate value must be rejected");
+        assert!(
+            err.to_string().contains("UNIQUE constraint failed: u.a"),
+            "unexpected error: {err}"
+        );
+    }
+    assert_integrity(&db);
     assert_table_usable(
         &db,
-        "INSERT INTO u VALUES (1), (1)",
+        "INSERT INTO u VALUES (2)",
         "SELECT count(*) FROM u",
         "2",
     );

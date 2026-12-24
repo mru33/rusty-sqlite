@@ -42,7 +42,7 @@ pub(in crate::exec) fn load_indexes(
             continue;
         };
         let create = parser::parse_index_def(sql)?;
-        if create.unique || create.filter.is_some() {
+        if create.filter.is_some() {
             // Partial indexes are kept in the schema but not used for reads.
             continue;
         }
@@ -62,7 +62,7 @@ pub(in crate::exec) fn load_indexes(
             root: entry.root_page,
             column_indices,
             key_info,
-            unique: false,
+            unique: create.unique,
             pk_suffix,
         });
     }
@@ -198,6 +198,59 @@ pub(in crate::exec) fn index_key_exists(
     key_exists(pager, index.root, key, &index.key_info)
 }
 
+/// Fills a freshly created index tree from the table. For a unique index the
+/// first duplicate key fails the statement with SQLite's constraint message,
+/// leaving the statement rollback to remove the new tree.
+#[allow(clippy::too_many_arguments)]
+fn populate_index(
+    pager: &mut Pager,
+    def: &TableDef,
+    table_root: u32,
+    index_root: u32,
+    column_indices: &[usize],
+    pk_suffix: &[usize],
+    key_info: &KeyInfo,
+    unique: bool,
+    table_name: &str,
+) -> Result<()> {
+    let encoding = pager.header().text_encoding;
+    let unique_columns: Vec<String> = column_indices
+        .iter()
+        .map(|&index| def.columns[index].name.clone())
+        .collect();
+    if def.without_rowid {
+        for values in load_without_rowid_rows(pager, table_root, def)?.1 {
+            if unique
+                && let Some(key) = index_key(&values, column_indices)
+                && key_exists(pager, index_root, &key, key_info)?
+            {
+                return Err(unique_constraint_error(table_name, &unique_columns));
+            }
+            let mut entry: Vec<Value> = column_indices
+                .iter()
+                .map(|&index| values[index].clone())
+                .collect();
+            entry.extend(pk_suffix.iter().map(|&index| values[index].clone()));
+            BtreeWriter::index_with_key_info(pager, index_root, key_info.clone())
+                .insert_entry(&record::encode_with(&entry, encoding))?;
+        }
+    } else {
+        for (rowid, values) in load_rows_with_alias(pager, table_root, def)?.1 {
+            if unique
+                && let Some(key) = index_key(&values, column_indices)
+                && key_exists(pager, index_root, &key, key_info)?
+            {
+                return Err(unique_constraint_error(table_name, &unique_columns));
+            }
+            let payload =
+                record::encode_with(&index_record(column_indices, &values, rowid), encoding);
+            BtreeWriter::index_with_key_info(pager, index_root, key_info.clone())
+                .insert_entry(&payload)?;
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
     ensure_writable_schema(pager, create.schema.as_deref())?;
     if create.table.eq_ignore_ascii_case("sqlite_master")
@@ -226,8 +279,8 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
             internal.name
         )));
     }
-    if create.unique {
-        return Err(Error::Unsupported("UNIQUE indexes"));
+    if create.unique && create.filter.is_some() {
+        return Err(Error::Unsupported("UNIQUE partial indexes"));
     }
     let entries = schema::load(pager)?;
     if create.name.to_ascii_lowercase().starts_with("sqlite_") {
@@ -263,24 +316,17 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
     let (key_info, pk_suffix) = index_key_info(&def, &terms, encoding)?;
 
     let index_root = btree_write::create_empty_tree(pager, btree_write::TreeKind::Index)?;
-    if def.without_rowid {
-        for values in load_without_rowid_rows(pager, table_root, &def)?.1 {
-            let mut entry: Vec<Value> = column_indices
-                .iter()
-                .map(|&index| values[index].clone())
-                .collect();
-            entry.extend(pk_suffix.iter().map(|&index| values[index].clone()));
-            BtreeWriter::index_with_key_info(pager, index_root, key_info.clone())
-                .insert_entry(&record::encode_with(&entry, encoding))?;
-        }
-    } else {
-        for (rowid, values) in load_rows_with_alias(pager, table_root, &def)?.1 {
-            let payload =
-                record::encode_with(&index_record(&column_indices, &values, rowid), encoding);
-            BtreeWriter::index_with_key_info(pager, index_root, key_info.clone())
-                .insert_entry(&payload)?;
-        }
-    }
+    populate_index(
+        pager,
+        &def,
+        table_root,
+        index_root,
+        &column_indices,
+        &pk_suffix,
+        &key_info,
+        create.unique,
+        &create.table,
+    )?;
 
     let schema_rowid = max_rowid(pager, 1)?
         .checked_add(1)

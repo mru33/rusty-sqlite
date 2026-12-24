@@ -25,7 +25,7 @@ current source and checked-in tests.
 | `INSERT` (incl. `SELECT` and `DEFAULT VALUES`) | done | tests/write_path.rs |
 | `UPDATE`, `DELETE` | done | tests/write_path.rs |
 | Indexes | done: create, maintain, equality and range lookup, covering and ordered scans, DESC/NOCASE keys and partial indexes; expression indexes are rejected at parse time | tests/write_path.rs, tests/keyinfo.rs, tests/planner_range.rs |
-| `UNIQUE` / `PRIMARY KEY` constraints | done for rowid tables; DESC/NOCASE autoindexes accept writes. `CREATE UNIQUE INDEX` is not implemented | tests/write_path.rs, tests/keyinfo.rs |
+| `UNIQUE` / `PRIMARY KEY` constraints | done for rowid tables; DESC/NOCASE autoindexes accept writes; explicit `CREATE UNIQUE INDEX` is created, enforced on every write path, and used for reads (UNIQUE partial indexes are refused) | tests/write_path.rs, tests/keyinfo.rs, tests/unique_index.rs |
 | `AUTOINCREMENT` + `sqlite_sequence` | done | tests/autoincrement.rs |
 | Joins | done: comma, INNER, LEFT, CROSS, RIGHT, FULL, NATURAL, USING | tests/sql_differential.rs, tests/joins.rs |
 | Aggregates, `GROUP BY`, `HAVING` | done; aggregates support `DISTINCT` | tests/sql_differential.rs |

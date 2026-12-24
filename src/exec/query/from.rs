@@ -1615,7 +1615,7 @@ pub(in crate::exec) fn readable_indexes(
         let Ok(create) = parser::parse_index_def(sql) else {
             continue;
         };
-        if create.unique || create.filter.is_some() {
+        if create.filter.is_some() {
             continue;
         }
         let mut column_indices = Vec::with_capacity(create.columns.len());
@@ -1639,7 +1639,7 @@ pub(in crate::exec) fn readable_indexes(
                 root: entry.root_page,
                 column_indices,
                 key_info,
-                unique: false,
+                unique: create.unique,
                 pk_suffix,
             });
         }

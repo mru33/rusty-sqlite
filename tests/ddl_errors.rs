@@ -156,15 +156,6 @@ fn refusal(dir: &TempDir, setup: &str, sql: &str) -> Error {
     err
 }
 
-/// A refusal where we are deliberately stricter than SQLite.
-fn refusal_only_ours(dir: &TempDir, setup: &str, sql: &str) -> Error {
-    let err = ours_refusal(dir, setup, sql);
-    if let Some(accepted) = reference_accepts(dir, setup, sql) {
-        assert!(accepted, "reference SQLite also rejected {sql:?}");
-    }
-    err
-}
-
 /// Runs `setup` then `sql`, which both engines accept.
 fn accepted(dir: &TempDir, setup: &str, sql: &str) {
     let db = dir.db();
@@ -415,14 +406,34 @@ fn create_index_duplicate_column_is_accepted() {
 }
 
 #[test]
-fn create_unique_index_is_refused() {
-    // REFUSAL: we do not support UNIQUE indexes yet, but SQLite creates one.
+fn create_unique_index_is_accepted() {
     let dir = TempDir::new("create-unique-index");
-    let err = refusal_only_ours(&dir, "CREATE TABLE t(a)", "CREATE UNIQUE INDEX i ON t(a)");
-    assert!(
-        matches!(err, Error::Unsupported(_)),
-        "expected Unsupported, got {err:?}"
-    );
+    accepted(&dir, "CREATE TABLE t(a)", "CREATE UNIQUE INDEX i ON t(a)");
+}
+
+#[test]
+fn create_unique_index_on_duplicate_data_fails() {
+    let dir = TempDir::new("create-unique-index-duplicate");
+    let db = dir.db();
+    {
+        let mut pager = Pager::open_or_create(&db).expect("failed to open the database");
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a); INSERT INTO t VALUES (1), (1);",
+        )
+        .expect("setup failed");
+        let err = executor::execute(&mut pager, "CREATE UNIQUE INDEX i ON t(a)")
+            .expect_err("duplicate data must reject the unique index");
+        assert!(
+            err.to_string().contains("UNIQUE constraint failed: t.a"),
+            "unexpected error: {err}"
+        );
+        let rows = executor::execute(&mut pager, "SELECT count(*) FROM t").unwrap();
+        assert_eq!(rows.rows[0][0].to_cli_string(), "2");
+        let indexes = executor::execute(&mut pager, "PRAGMA index_list(t)").unwrap();
+        assert!(indexes.rows.is_empty(), "the failed index must not remain");
+    }
+    assert_integrity(&db);
 }
 
 // ---------------------------------------------------------------------------

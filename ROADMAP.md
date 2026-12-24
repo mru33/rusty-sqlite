@@ -59,7 +59,7 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 
 1. FTS3/4/5, R-Tree/Geopoly and zipfile virtual-table modules (the framework
    and several built-in modules exist).
-2. `CREATE UNIQUE INDEX`, then expression indexes (partial indexes work).
+2. Expression indexes (partial indexes work).
 3. Byte-range locking interoperable with `sqlite3` (needs an audited unsafe VFS
    or a dependency) and auto-vacuum pointer maps.
 4. Finish the C API surface compatible with `libsqlite3`: the VFS surface,
@@ -83,11 +83,8 @@ Each item below was re-checked against SQLite 3.55.0; fixed items were removed.
   rowids, `RIGHT`/`FULL` merged metadata and ambiguity errors.
 
 ### Indexes
-- `CREATE UNIQUE INDEX` is rejected with "not implemented: UNIQUE indexes";
-  `UNIQUE` table constraints work. Internal-table checks (such as
-  `table sqlite_sequence may not be indexed`) are reported first
-  (`tests/sequence_parity.rs`, `tests/ddl_errors.rs`).
-- Expression indexes are rejected at parse time (partial indexes work).
+- Expression indexes are rejected at parse time (partial indexes and unique
+  indexes work; UNIQUE partial indexes are refused).
 
 ### Triggers
 - `new.*` error text differs.
@@ -151,8 +148,6 @@ Concurrency limits that need a live second process or reader to observe:
 ## Coverage / test gaps
 
 High risk first:
-- `CREATE UNIQUE INDEX` (rejected as not implemented; refusal pinned in
-  `tests/refusals.rs` and `tests/ddl_errors.rs`).
 - WITHOUT ROWID writes with DESC/collated PK, secondary indexes and
   PK-changing UPDATE.
 - The remaining WAL/`-shm` corners: passive checkpointing with live readers,
