@@ -5,8 +5,10 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 
 use rusty_sqlite_ffi::{
-    SQLITE_EMPTY, SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK, sqlite3, sqlite3_complete, sqlite3_exec,
-    sqlite3_finalize, sqlite3_free, sqlite3_free_table, sqlite3_get_table, sqlite3_incomplete,
+    SQLITE_EMPTY, SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK, sqlite3, sqlite3_close, sqlite3_complete,
+    sqlite3_create_filename, sqlite3_db_filename, sqlite3_exec, sqlite3_filename_database,
+    sqlite3_filename_journal, sqlite3_filename_wal, sqlite3_finalize, sqlite3_free,
+    sqlite3_free_filename, sqlite3_free_table, sqlite3_get_table, sqlite3_incomplete,
     sqlite3_keyword_check, sqlite3_keyword_count, sqlite3_keyword_name, sqlite3_normalized_sql,
     sqlite3_open, sqlite3_prepare_v2, sqlite3_randomness, sqlite3_sleep, sqlite3_stmt,
     sqlite3_table_column_metadata, sqlite3_uri_boolean, sqlite3_uri_int64, sqlite3_uri_key,
@@ -23,6 +25,86 @@ unsafe fn open_memory() -> *mut sqlite3 {
     // SAFETY: name is a valid C string and db is writable.
     assert_eq!(unsafe { sqlite3_open(name.as_ptr(), &mut db) }, SQLITE_OK);
     db
+}
+
+#[test]
+fn filename_objects_expose_their_parts() {
+    // SAFETY: every argument is a valid C string or writable pointer.
+    unsafe {
+        let database = c("file:test.db");
+        let journal = c("test.db-journal");
+        let wal = c("test.db-wal");
+        let mode = c("mode=ro");
+        let cache = c("cache=shared");
+        let mut parameters = [mode.as_ptr(), cache.as_ptr()];
+        let filename = sqlite3_create_filename(
+            database.as_ptr(),
+            journal.as_ptr(),
+            wal.as_ptr(),
+            2,
+            parameters.as_mut_ptr(),
+        );
+        assert!(!filename.is_null());
+        assert_eq!(
+            CStr::from_ptr(sqlite3_filename_database(filename))
+                .to_str()
+                .unwrap(),
+            "file:test.db?mode=ro&cache=shared"
+        );
+        assert_eq!(
+            CStr::from_ptr(sqlite3_filename_journal(filename))
+                .to_str()
+                .unwrap(),
+            "test.db-journal"
+        );
+        assert_eq!(
+            CStr::from_ptr(sqlite3_filename_wal(filename))
+                .to_str()
+                .unwrap(),
+            "test.db-wal"
+        );
+        // URI parameters supplied at creation are visible through uri_*.
+        assert_eq!(
+            CStr::from_ptr(sqlite3_uri_parameter(filename, c("mode").as_ptr()))
+                .to_str()
+                .unwrap(),
+            "ro"
+        );
+        sqlite3_free_filename(filename);
+
+        // Missing journal/WAL names are derived from the database name.
+        let filename = sqlite3_create_filename(
+            database.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+        );
+        assert_eq!(
+            CStr::from_ptr(sqlite3_filename_journal(filename))
+                .to_str()
+                .unwrap(),
+            "file:test.db-journal"
+        );
+        assert_eq!(
+            CStr::from_ptr(sqlite3_filename_wal(filename))
+                .to_str()
+                .unwrap(),
+            "file:test.db-wal"
+        );
+        sqlite3_free_filename(filename);
+
+        // A connection's filename is a filename object too.
+        let db = open_memory();
+        let name = sqlite3_db_filename(db, ptr::null());
+        assert!(!name.is_null());
+        assert_eq!(sqlite3_filename_database(name), name);
+        let journal = CStr::from_ptr(sqlite3_filename_journal(name))
+            .to_string_lossy()
+            .into_owned();
+        assert!(journal.ends_with("-journal"), "{journal}");
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
 }
 
 #[test]

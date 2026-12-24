@@ -60,6 +60,7 @@ mod config;
 mod db;
 mod error;
 mod exec;
+mod filename;
 mod func;
 mod hooks;
 mod memory;
@@ -112,6 +113,10 @@ pub use error::{
     SQLITE_READONLY, SQLITE_ROW, SQLITE_TOOBIG,
 };
 pub use exec::{ExecCallback, sqlite3_exec};
+pub use filename::{
+    sqlite3_create_filename, sqlite3_filename_database, sqlite3_filename_journal,
+    sqlite3_filename_wal, sqlite3_free_filename,
+};
 pub use func::{
     XCompare, XDestroy, XFinal, XFunc, XStep, sqlite3_create_collation,
     sqlite3_create_collation_v2, sqlite3_create_function, sqlite3_create_function_v2,

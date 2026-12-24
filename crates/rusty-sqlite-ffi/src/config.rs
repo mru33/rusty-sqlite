@@ -418,16 +418,26 @@ pub unsafe extern "C" fn sqlite3_db_filename(
     {
         return core::ptr::null();
     }
-    if db.filename_c.is_none() {
+    if db.filename_object.is_null() {
         let path = db
             .backing_path()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
-        db.filename_c = Some(cstring(path));
+        let database = cstring(path.clone());
+        let journal = cstring(format!("{path}-journal"));
+        let wal = cstring(format!("{path}-wal"));
+        // SAFETY: every string is valid and the parameter list is empty.
+        db.filename_object = unsafe {
+            crate::filename::sqlite3_create_filename(
+                database.as_ptr(),
+                journal.as_ptr(),
+                wal.as_ptr(),
+                0,
+                core::ptr::null_mut(),
+            )
+        };
     }
-    db.filename_c
-        .as_ref()
-        .map_or(core::ptr::null(), |name| name.as_ptr())
+    db.filename_object
 }
 
 /// The OS error of the most recent I/O failure (`sqlite3_system_errno`).

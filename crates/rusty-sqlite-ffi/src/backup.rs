@@ -188,7 +188,7 @@ impl sqlite3_backup {
         remove_sidecars(&self.dest_path);
         std::fs::rename(&self.temp_path, &self.dest_path)?;
         dest.pager = Some(Pager::open_or_create(&self.dest_path)?);
-        dest.filename_c = None;
+        dest.reset_filename_object();
         Ok(())
     }
 }

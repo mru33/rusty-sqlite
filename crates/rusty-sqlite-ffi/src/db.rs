@@ -89,7 +89,7 @@ pub struct sqlite3 {
     /// when the connection closes.
     pub(crate) deserialize_buffer: *mut c_void,
     /// Cached NUL-terminated backing path for `sqlite3_db_filename`.
-    pub(crate) filename_c: Option<CString>,
+    pub(crate) filename_object: *mut c_char,
     /// Head of the doubly linked list of prepared statements that have not
     /// been finalized yet (`sqlite3_next_stmt`, `sqlite3_close`).
     pub(crate) stmts: *mut sqlite3_stmt,
@@ -108,6 +108,7 @@ pub struct sqlite3 {
 
 impl Drop for sqlite3 {
     fn drop(&mut self) {
+        self.reset_filename_object();
         for (_, (pointer, destructor)) in self.clientdata.drain() {
             if let Some(destructor) = destructor
                 && !pointer.is_null()
@@ -156,12 +157,22 @@ impl sqlite3 {
             preupdate_hook: None,
             wal_autocheckpoint: 1000,
             deserialize_buffer: std::ptr::null_mut(),
-            filename_c: None,
+            filename_object: std::ptr::null_mut(),
             stmts: std::ptr::null_mut(),
             zombie: false,
             last_error16: None,
             clientdata: HashMap::new(),
             metadata_cache: HashMap::new(),
+        }
+    }
+
+    /// Frees the cached filename object, if any.
+    pub(crate) fn reset_filename_object(&mut self) {
+        if !self.filename_object.is_null() {
+            // SAFETY: the object came from sqlite3_create_filename and is
+            // freed exactly once.
+            unsafe { crate::filename::sqlite3_free_filename(self.filename_object) };
+            self.filename_object = std::ptr::null_mut();
         }
     }
 

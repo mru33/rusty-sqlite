@@ -413,6 +413,16 @@ const char *sqlite3_compileoption_get(int n);
 typedef struct sqlite3_str sqlite3_str;
 typedef const char *sqlite3_filename;
 
+/* Filename objects */
+sqlite3_filename sqlite3_create_filename(const char *zDatabase,
+                                        const char *zJournal,
+                                        const char *zWal, int nParam,
+                                        const char **azParam);
+void sqlite3_free_filename(sqlite3_filename z);
+const char *sqlite3_filename_database(sqlite3_filename z);
+const char *sqlite3_filename_journal(sqlite3_filename z);
+const char *sqlite3_filename_wal(sqlite3_filename z);
+
 /* Connection and statement lifecycle */
 int sqlite3_close_v2(sqlite3 *db);
 sqlite3_stmt *sqlite3_next_stmt(sqlite3 *db, sqlite3_stmt *stmt);

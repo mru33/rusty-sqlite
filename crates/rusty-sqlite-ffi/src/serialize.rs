@@ -197,7 +197,7 @@ pub unsafe extern "C" fn sqlite3_deserialize(
     match reopened {
         Ok(pager) => {
             db.pager = Some(pager);
-            db.filename_c = None;
+            db.reset_filename_object();
         }
         Err(err) => {
             let code = crate::error::code_for(&err);
