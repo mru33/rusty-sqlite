@@ -293,15 +293,10 @@ fn create_candidates_for_select(
         if !scan.eq.is_empty() {
             definitions.push((scan.eq.clone(), scan.eq.len(), 2, 0));
         }
-        // The reference creates range candidates in reverse constraint order.
-        // Our planner prefers the first-created index on a pure range scan, so
-        // there we create them in source order instead, while the verbose
-        // listing still follows the reference.
-        let range_order: Vec<usize> = if scan.eq.is_empty() {
-            (0..scan.ranges.len()).collect()
-        } else {
-            (0..scan.ranges.len()).rev().collect()
-        };
+        // The reference creates range candidates in reverse constraint order,
+        // and the planner prefers the most recently created index when the
+        // candidates cost the same.
+        let range_order: Vec<usize> = (0..scan.ranges.len()).rev().collect();
         for range_index in range_order {
             let range = &scan.ranges[range_index];
             let mut columns: Vec<Constraint> = scan

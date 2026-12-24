@@ -113,15 +113,15 @@ fn stat1_rounding_and_empty_tables_match_the_oracle() {
 }
 
 #[test]
-fn stat4_samples_guide_skewed_index_selection() {
+fn stat4_is_only_filled_when_the_table_exists() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
     }
     let db = setup("stat4");
     // Both `a` and `b` have 3 distinct values, so sqlite_stat1 gives the same
-    // average (334) for both. The skewed samples show a=1 matches only 5 rows
-    // while b=0 matches 500, so only stat4 can pick `ia`.
+    // average (334) for both and the reference build picks `ib` for the
+    // skewed query.
     let seed = "CREATE TABLE t(a, b);\
         INSERT INTO t SELECT 0, value%3 FROM generate_series(1,990);\
         INSERT INTO t SELECT 1, 0 FROM generate_series(991,995);\
@@ -136,21 +136,20 @@ fn stat4_samples_guide_skewed_index_selection() {
         executor::execute(&mut pager, "ANALYZE").expect("ANALYZE failed");
     }
 
-    let samples = ours(
-        &ours_db,
-        "SELECT idx, neq, nlt, ndlt FROM sqlite_stat4 WHERE idx='ia' ORDER BY nlt",
-    );
-    assert_eq!(
-        samples, "ia|990|0|0\nia|5|990|1\nia|5|995|2",
-        "unexpected stat4 samples"
+    // The reference build has no sampled-statistics table, so ANALYZE does
+    // not create one here either.
+    let tables = ours(&ours_db, "SELECT name FROM sqlite_schema ORDER BY name");
+    assert!(
+        !tables.contains("sqlite_stat4"),
+        "unexpected sqlite_stat4 table: {tables:?}"
     );
 
     let query = "SELECT count(*) FROM t WHERE a=1 AND b=0";
     assert_eq!(ours(&ours_db, query), sqlite3(&db, query).trim_end());
     let plan = our_details(&ours_db, "SELECT * FROM t WHERE a=1 AND b=0");
     assert!(
-        plan.iter().any(|detail| detail.contains("USING INDEX ia")),
-        "stat4 should choose the selective index, got {plan:?}"
+        plan.iter().any(|detail| detail.contains("USING INDEX ib")),
+        "the plan should match the reference build, got {plan:?}"
     );
     let _ = fs::remove_dir_all(db.parent().unwrap());
 }

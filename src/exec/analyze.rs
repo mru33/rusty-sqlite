@@ -79,21 +79,28 @@ pub fn analyze(
 
     let stat_root = ensure_stat_table(pager, STAT1, "CREATE TABLE sqlite_stat1(tbl,idx,stat)")?;
     clear_stat_rows(pager, stat_root, &tables, only_index.as_ref())?;
-    let sample_root = ensure_stat_table(
-        pager,
-        STAT4,
-        "CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)",
-    )?;
-    clear_stat_rows(pager, sample_root, &tables, only_index.as_ref())?;
+    // The sampled statistics table is an optional build feature: SQLite only
+    // creates it when it is compiled with sample statistics. It is filled in
+    // here when the database already has the table, and left out otherwise.
+    let sample_root = match stat_table_root(pager, STAT4) {
+        Ok(root) => {
+            clear_stat_rows(pager, root, &tables, only_index.as_ref())?;
+            Some(root)
+        }
+        Err(_) => None,
+    };
 
     let mut next_rowid = crate::storage::btree::max_rowid(pager, stat_root)?
         .unwrap_or(0)
         .checked_add(1)
         .ok_or(Error::Full)?;
-    let mut next_rowid4 = crate::storage::btree::max_rowid(pager, sample_root)?
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or(Error::Full)?;
+    let mut next_rowid4 = match sample_root {
+        Some(root) => crate::storage::btree::max_rowid(pager, root)?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(Error::Full)?,
+        None => 0,
+    };
     for table_entry in &tables {
         let Some(def) = pager.table_def(&table_entry.name)? else {
             continue;
@@ -324,7 +331,7 @@ fn insert_stat_row(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn insert_samples(
     pager: &mut Pager,
-    sample_root: u32,
+    sample_root: Option<u32>,
     next_rowid: &mut i64,
     table: &str,
     index: &str,
@@ -335,6 +342,9 @@ fn insert_samples(
     if prefix == 0 {
         return Ok(());
     }
+    let Some(sample_root) = sample_root else {
+        return Ok(());
+    };
     let encoding = pager.header().text_encoding;
     let mut entries: Vec<Vec<Value>> = Vec::new();
     let mut cursor = IndexCursor::seek(pager, root, &[])?;

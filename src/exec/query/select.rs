@@ -794,10 +794,18 @@ pub(in crate::exec) fn vector_expr_supported(expr: &Expr, info: &TableInfo) -> b
             vector_expr_supported(expr, info)
                 && list.iter().all(|item| vector_expr_supported(item, info))
         }
-        Expr::Function { name, args, .. } => {
+        Expr::Function {
+            name,
+            args,
+            order_by,
+            ..
+        } => {
             // A window-only function without OVER is an error the old path
             // reports precisely; do not turn it into "no such function".
             !is_window_only_function(name)
+                // An aggregate with its own ORDER BY folds the rows in that
+                // order, which the vectorized path does not reproduce.
+                && (!eval::is_aggregate(name, args.len()) || order_by.is_empty())
                 && args.iter().all(|arg| vector_expr_supported(arg, info))
         }
         Expr::Like {

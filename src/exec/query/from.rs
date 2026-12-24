@@ -568,7 +568,7 @@ impl NeededColumns {
                     self.add(item);
                 }
             }
-            Expr::Function { args, .. } => {
+            Expr::Function { args, order_by, .. } => {
                 for arg in args {
                     // `count(*)` reads no column.
                     if let Expr::Column { name, .. } = arg
@@ -577,6 +577,11 @@ impl NeededColumns {
                         continue;
                     }
                     self.add(arg);
+                }
+                // An aggregate with its own ORDER BY reads the ordering
+                // columns too.
+                for term in order_by {
+                    self.add(&term.expr);
                 }
             }
             Expr::Like {
