@@ -57,6 +57,7 @@ pub(crate) fn code_for(err: &Error) -> c_int {
         Error::InvalidDatabase(_) => SQLITE_NOTADB,
         Error::Constraint(_) | Error::Conflict { .. } => SQLITE_CONSTRAINT,
         Error::Full => SQLITE_FULL,
+        Error::Interrupted => SQLITE_INTERRUPT,
         Error::Unsupported(_)
         | Error::Syntax { .. }
         | Error::TableNotFound(_)

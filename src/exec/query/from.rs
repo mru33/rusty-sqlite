@@ -310,6 +310,7 @@ pub(in crate::exec) fn scan_table(
     };
 
     for (rowid, fields) in scanned {
+        pager.exec_check()?;
         let values = match info.def.as_ref() {
             Some(def) => decode_row(def, &fields, Some(rowid))?,
             None => fields,

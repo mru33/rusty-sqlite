@@ -206,6 +206,14 @@ pub struct SubqueryColumn {
 /// The executor implements this by running a query against the pager; plain
 /// expression evaluation has no way to run SQL and rejects subqueries.
 pub trait SubqueryHooks {
+    /// Consults the host execution-control callbacks, when the host has any.
+    ///
+    /// The executor calls this between operations so `sqlite3_interrupt` and
+    /// progress handlers can stop a long-running statement.
+    fn check_control(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Runs `query` in the scope `context`.
     ///
     /// Returns one metadata entry per result column and the rows. With
@@ -302,6 +310,7 @@ pub fn eval_with(
         expr = inner.as_ref();
     }
     let _guard = DepthGuard::enter()?;
+    hooks.check_control()?;
     Ok(match expr {
         Expr::Literal(literal) | Expr::TriggerValue { literal, .. } => literal_value(literal),
         Expr::Parameter(_) => Value::Null,

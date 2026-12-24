@@ -258,21 +258,64 @@ pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, id: c_int, new_value: c
 
 /// Aborts running statements (`sqlite3_interrupt`).
 ///
-/// The engine executes a statement as one call, so the flag is checked when
-/// the next statement starts (or before the next result row): that step then
-/// returns `SQLITE_INTERRUPT`. A statement already inside the engine finishes
-/// first because the core exposes no interruption hook.
+/// The flag is shared with the pager, so the statement currently running stops
+/// between operations and returns `SQLITE_INTERRUPT`; a statement that has not
+/// started yet is stopped before its first operation. As SQLite documents, an
+/// interrupted statement may still leave partial changes behind unless it runs
+/// inside a transaction.
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection.
+/// `db` must be NULL or a live connection. It is safe to call this from
+/// another thread while the connection is in use, as long as the connection is
+/// not closed concurrently.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_interrupt(db: *mut sqlite3) {
     if db.is_null() {
         return;
     }
+    // SAFETY: db is a live handle per the caller contract. The flag is
+    // atomic, so a concurrent reader sees the store.
+    let handle = unsafe { &*db };
+    handle
+        .interrupted
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Registers a progress-handler callback (`sqlite3_progress_handler`).
+///
+/// The callback is invoked every `n` engine operations while a statement runs,
+/// with `arg` as its argument. A non-zero return aborts the statement with
+/// `SQLITE_INTERRUPT`. A NULL callback, or `n` less than one, removes the
+/// handler, as SQLite documents.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
+/// function pointer and `arg` must stay valid while it is registered.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_progress_handler(
+    db: *mut sqlite3,
+    n: c_int,
+    callback: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    arg: *mut c_void,
+) {
+    if db.is_null() {
+        return;
+    }
     // SAFETY: db is a live handle per the caller contract.
-    unsafe { &mut *db }.interrupted = true;
+    let handle = unsafe { &mut *db };
+    match callback {
+        Some(callback) if n > 0 => {
+            handle.progress_handler = Some((callback, arg));
+            handle.progress_ops = n;
+        }
+        _ => {
+            handle.progress_handler = None;
+            handle.progress_ops = 0;
+        }
+    }
+    handle.refresh_exec_control();
 }
 
 /// Registers a busy-handler callback (`sqlite3_busy_handler`).
@@ -483,7 +526,11 @@ pub unsafe extern "C" fn sqlite3_is_interrupted(db: *mut sqlite3) -> c_int {
         return 0;
     }
     // SAFETY: db is a live handle per the caller contract.
-    c_int::from(unsafe { &*db }.interrupted)
+    c_int::from(
+        unsafe { &*db }
+            .interrupted
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Client data previously registered under `name`

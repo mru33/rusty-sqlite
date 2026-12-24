@@ -324,6 +324,7 @@ pub(in crate::exec) fn execute_select_scalar(
 
     let mut rows: Vec<KeyedRow> = Vec::new();
     for (row_index, eval_row) in eval_rows.iter().enumerate() {
+        pager.exec_check()?;
         let order_keys = order_terms
             .iter()
             .zip(&order_collations)

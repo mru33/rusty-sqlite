@@ -387,7 +387,7 @@ fn statement_readonly(statement: &Statement) -> bool {
     match statement {
         Statement::Select(_)
         | Statement::Compound(_)
-        | Statement::Begin
+        | Statement::Begin(_)
         | Statement::Commit
         | Statement::Rollback
         | Statement::Savepoint(_)
@@ -795,11 +795,16 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         return SQLITE_MISUSE;
     }
     // SAFETY: the connection outlives its statements per the C API contract.
-    let interrupted = unsafe { (*stmt.db).interrupted };
+    let interrupted = unsafe {
+        (*stmt.db)
+            .interrupted
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
     if interrupted {
         // SAFETY: as above.
         let db = unsafe { &mut *stmt.db };
-        db.interrupted = false;
+        db.interrupted
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         db.set_error(SQLITE_INTERRUPT, "interrupted");
         stmt.failed = true;
         stmt.last_code = SQLITE_INTERRUPT;
@@ -885,6 +890,13 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
             Err(err) => {
                 let code = code_for(&err);
                 let message = message_for(&err);
+                if code == SQLITE_INTERRUPT {
+                    // The interrupt has taken effect; clear it so the next
+                    // statement runs normally and `sqlite3_is_interrupted`
+                    // reports false again.
+                    db.interrupted
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
                 stmt.failed = true;
                 stmt.executed = true;
                 stmt.last_code = code;
@@ -898,11 +910,16 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         // An interrupt also stops a statement that is midway through a
         // result set.
         // SAFETY: the connection outlives its statements per the C API.
-        let interrupted = unsafe { (*stmt.db).interrupted };
+        let interrupted = unsafe {
+            (*stmt.db)
+                .interrupted
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
         if interrupted {
             // SAFETY: as above.
             let db = unsafe { &mut *stmt.db };
-            db.interrupted = false;
+            db.interrupted
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             db.set_error(SQLITE_INTERRUPT, "interrupted");
             stmt.failed = true;
             stmt.last_code = SQLITE_INTERRUPT;

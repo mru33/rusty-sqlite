@@ -6,8 +6,8 @@ use std::{
     ffi::{CStr, CString},
     path::{Path, PathBuf},
     sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -61,8 +61,14 @@ pub struct sqlite3 {
     pub(crate) limits: [c_int; crate::config::LIMIT_COUNT],
     /// Boolean configuration switches set through `sqlite3_db_config`.
     pub(crate) config: HashMap<c_int, c_int>,
-    /// Set by `sqlite3_interrupt`; the next statement step reports it.
-    pub(crate) interrupted: bool,
+    /// Set by `sqlite3_interrupt`; shared with the pager so the statement
+    /// currently running stops between operations, not just the next one.
+    pub(crate) interrupted: Arc<AtomicBool>,
+    /// Progress callback and its argument (`sqlite3_progress_handler`).
+    pub(crate) progress_handler: Option<(unsafe extern "C" fn(*mut c_void) -> c_int, *mut c_void)>,
+    /// Operations between two progress callbacks (`sqlite3_progress_handler`
+    /// `N`); zero disables the handler.
+    pub(crate) progress_ops: c_int,
     /// Whether `sqlite3_errcode` should report extended codes.
     pub(crate) extended_result_codes: bool,
     /// Update hook and its argument.
@@ -136,7 +142,9 @@ impl sqlite3 {
             collations: HashMap::new(),
             limits: crate::config::default_limits(),
             config: HashMap::new(),
-            interrupted: false,
+            interrupted: Arc::new(AtomicBool::new(false)),
+            progress_handler: None,
+            progress_ops: 0,
             extended_result_codes: false,
             update_hook: None,
             commit_hook: None,
@@ -166,6 +174,35 @@ impl sqlite3 {
         self.temp_path
             .as_deref()
             .or_else(|| self.pager.as_ref().and_then(Pager::path))
+    }
+
+    /// Reinstalls the pager execution-control callbacks from the current
+    /// connection state.
+    ///
+    /// Called after opening and whenever `sqlite3_progress_handler` changes.
+    /// The interrupt flag is shared (`Arc`) with `sqlite3_interrupt`, so a
+    /// running statement sees it between operations.
+    pub(crate) fn refresh_exec_control(&mut self) {
+        let interrupted = Arc::clone(&self.interrupted);
+        let progress =
+            self.progress_handler
+                .filter(|_| self.progress_ops > 0)
+                .map(|(callback, arg)| {
+                    Box::new(move || {
+                        // SAFETY: the callback was registered by the C caller and
+                        // stays valid until it is replaced or the connection dies.
+                        unsafe { callback(arg) == 0 }
+                    }) as Box<dyn FnMut() -> bool>
+                });
+        let interval = u32::try_from(self.progress_ops).unwrap_or(u32::MAX).max(1);
+        if let Some(pager) = self.pager.as_mut() {
+            pager.set_exec_control(Some(rusty_sqlite::storage::pager::ExecControl {
+                interrupted: Box::new(move || interrupted.load(Ordering::Relaxed)),
+                progress,
+                interval,
+                countdown: interval - 1,
+            }));
+        }
     }
 }
 
@@ -234,6 +271,7 @@ fn open(filename: Option<&str>, flags: c_int) -> (Box<sqlite3>, c_int) {
     match result {
         Ok(pager) => {
             handle.pager = Some(pager);
+            handle.refresh_exec_control();
             (handle, SQLITE_OK)
         }
         Err(err) => {

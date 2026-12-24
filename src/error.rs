@@ -48,6 +48,9 @@ pub enum Error {
     },
     /// The database is full (`SQLITE_FULL`).
     Full,
+    /// Execution was aborted by `sqlite3_interrupt` or a progress handler
+    /// (`SQLITE_INTERRUPT`).
+    Interrupted,
 }
 
 impl fmt::Display for Error {
@@ -77,6 +80,7 @@ impl fmt::Display for Error {
                 }
             }
             Self::Full => write!(f, "database or disk is full"),
+            Self::Interrupted => write!(f, "interrupted"),
         }
     }
 }

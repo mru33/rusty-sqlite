@@ -157,6 +157,8 @@ impl Pager {
             temp: None,
             settings: super::header::PragmaSettings::default(),
             virtual_tables: HashMap::new(),
+            exec_control: None,
+            exec_running: 0,
         })
     }
 

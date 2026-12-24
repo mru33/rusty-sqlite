@@ -308,6 +308,8 @@ int sqlite3_db_config(sqlite3 *db, int op, ...);
 int sqlite3_limit(sqlite3 *db, int id, int newVal);
 void sqlite3_interrupt(sqlite3 *db);
 int sqlite3_busy_handler(sqlite3 *db, int (*callback)(void *), void *arg);
+void sqlite3_progress_handler(sqlite3 *db, int n, int (*callback)(void *),
+                              void *arg);
 int sqlite3_extended_result_codes(sqlite3 *db, int onoff);
 int sqlite3_db_readonly(sqlite3 *db, const char *zDbName);
 const char *sqlite3_db_filename(sqlite3 *db, const char *zDbName);

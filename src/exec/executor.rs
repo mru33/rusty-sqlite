@@ -337,6 +337,10 @@ impl SubqueryHooks for ExecutorHooks<'_> {
         }
     }
 
+    fn check_control(&mut self) -> Result<()> {
+        self.pager.exec_check()
+    }
+
     fn run(
         &mut self,
         query: &Query,

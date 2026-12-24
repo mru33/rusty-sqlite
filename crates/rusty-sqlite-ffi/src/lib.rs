@@ -95,8 +95,8 @@ pub use config::{
     SQLITE_TXN_NONE, SQLITE_TXN_READ, SQLITE_TXN_WRITE, sqlite3_busy_handler, sqlite3_db_config,
     sqlite3_db_filename, sqlite3_db_readonly, sqlite3_error_offset, sqlite3_extended_result_codes,
     sqlite3_get_autocommit, sqlite3_get_clientdata, sqlite3_interrupt, sqlite3_is_interrupted,
-    sqlite3_limit, sqlite3_log, sqlite3_set_clientdata, sqlite3_set_errmsg, sqlite3_system_errno,
-    sqlite3_txn_state,
+    sqlite3_limit, sqlite3_log, sqlite3_progress_handler, sqlite3_set_clientdata,
+    sqlite3_set_errmsg, sqlite3_system_errno, sqlite3_txn_state,
 };
 pub use db::{
     sqlite3, sqlite3_busy_timeout, sqlite3_changes, sqlite3_changes64, sqlite3_close,

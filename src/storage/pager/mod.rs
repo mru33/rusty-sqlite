@@ -160,6 +160,29 @@ pub struct Pager {
     settings: header::PragmaSettings,
     /// Live virtual-table instances, keyed by table name.
     virtual_tables: HashMap<String, Box<dyn crate::ext::Table>>,
+    /// Host callbacks consulted while a statement runs (`sqlite3_interrupt`
+    /// and `sqlite3_progress_handler`).
+    exec_control: Option<ExecControl>,
+    /// Nesting depth of statement execution, so the callbacks are consulted
+    /// for execution only (not while preparing, which also reads pages).
+    exec_running: u32,
+}
+
+/// Host callbacks that can stop a running statement.
+///
+/// Installed through [`Pager::set_exec_control`] by the C API layer; the
+/// executor consults them with [`Pager::exec_check`].
+pub struct ExecControl {
+    /// Returns true once `sqlite3_interrupt` has been called.
+    pub interrupted: Box<dyn Fn() -> bool>,
+    /// Progress callback; returns false to abort (`sqlite3_progress_handler`
+    /// when the C callback returned non-zero).
+    pub progress: Option<Box<dyn FnMut() -> bool>>,
+    /// Checks between two progress calls (the `N` of
+    /// `sqlite3_progress_handler`).
+    pub interval: u32,
+    /// Checks left until the next progress call.
+    pub countdown: u32,
 }
 
 /// One AUTOINCREMENT counter, kept for the duration of a statement.
@@ -522,6 +545,7 @@ impl Pager {
 
     /// Reads a single page by number (1-based).
     pub fn read_page(&mut self, page_number: u32) -> Result<Vec<u8>> {
+        self.exec_check()?;
         if page_number == 0 {
             return Err(Error::InvalidDatabase("page numbers are 1-based"));
         }
@@ -788,6 +812,53 @@ impl Pager {
     #[must_use]
     pub fn is_writable(&self) -> bool {
         self.writable
+    }
+
+    /// Installs (or removes) the host execution-control callbacks.
+    ///
+    /// The C API layer uses this for `sqlite3_interrupt` and
+    /// `sqlite3_progress_handler`; `None` removes them.
+    pub fn set_exec_control(&mut self, control: Option<ExecControl>) {
+        self.exec_control = control;
+    }
+
+    /// Consults the execution-control callbacks.
+    ///
+    /// Called by the executor between operations. Returns
+    /// [`Error::Interrupted`] when `sqlite3_interrupt` was called or a
+    /// progress callback asked to abort.
+    pub fn exec_check(&mut self) -> Result<()> {
+        if self.exec_running == 0 {
+            return Ok(());
+        }
+        let Some(control) = &mut self.exec_control else {
+            return Ok(());
+        };
+        if (control.interrupted)() {
+            return Err(Error::Interrupted);
+        }
+        let Some(progress) = &mut control.progress else {
+            return Ok(());
+        };
+        if control.countdown == 0 {
+            control.countdown = control.interval.max(1) - 1;
+            if !progress() {
+                return Err(Error::Interrupted);
+            }
+        } else {
+            control.countdown -= 1;
+        }
+        Ok(())
+    }
+
+    /// Marks the start of statement execution, enabling [`Self::exec_check`].
+    pub fn begin_exec(&mut self) {
+        self.exec_running = self.exec_running.saturating_add(1);
+    }
+
+    /// Marks the end of statement execution.
+    pub fn end_exec(&mut self) {
+        self.exec_running = self.exec_running.saturating_sub(1);
     }
 
     /// Opens an explicit transaction.
