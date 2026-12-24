@@ -1,10 +1,13 @@
-//! Connection configuration: `sqlite3_db_config`, limits, interrupt and the
-//! busy-handler registration.
+//! Connection configuration: `sqlite3_db_config`, limits, interrupt,
+//! progress handlers, busy-handler registration, diagnostics, file controls
+//! and db status.
 //!
-//! The engine does not expose a busy handler, a limits table, or an interrupt
-//! flag, so this module keeps them on the FFI connection. Limits that the FFI
-//! layer can enforce itself (SQL text length and parameter count) are checked
-//! in the statement layer; the rest are recorded and documented as advisory.
+//! Limits are stored per connection. The statement layer enforces SQL text
+//! length, variable number, column count, expression depth, compound terms,
+//! function arguments and attached databases; bindings and zeroblobs enforce
+//! the blob length limit. The remaining limit categories are recorded for
+//! `sqlite3_limit` queries. Interrupt and progress callbacks are wired into
+//! the pager through [`Pager::set_exec_control`].
 
 use core::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -230,9 +233,12 @@ pub unsafe extern "C" fn sqlite3_db_config(
 /// Changes or queries a connection limit (`sqlite3_limit`).
 ///
 /// A negative `new_value` queries without changing anything. Out-of-range
-/// limit ids return -1. The FFI layer enforces `SQLITE_LIMIT_SQL_LENGTH` while
-/// preparing and `SQLITE_LIMIT_VARIABLE_NUMBER` while binding; the engine has
-/// no limits hook for the others, so they are recorded per connection only.
+/// limit ids return -1. The FFI layer enforces the prepare-time limits
+/// (`SQLITE_LIMIT_SQL_LENGTH`, `SQLITE_LIMIT_VARIABLE_NUMBER`,
+/// `SQLITE_LIMIT_COLUMN`, `SQLITE_LIMIT_EXPR_DEPTH`,
+/// `SQLITE_LIMIT_COMPOUND_SELECT`, `SQLITE_LIMIT_FUNCTION_ARG`,
+/// `SQLITE_LIMIT_ATTACHED`) and `SQLITE_LIMIT_LENGTH` on bindings; the other
+/// categories are recorded per connection.
 ///
 /// # Safety
 ///
@@ -346,9 +352,9 @@ pub unsafe extern "C" fn sqlite3_busy_handler(
 
 /// Enables or disables extended result codes (`sqlite3_extended_result_codes`).
 ///
-/// The engine only produces primary codes, so this is recorded and returned
-/// by `sqlite3_errcode` unchanged; `sqlite3_extended_errcode` is still equal
-/// to the primary code.
+/// When enabled, `sqlite3_errcode` and public API return codes are extended
+/// codes such as `SQLITE_CONSTRAINT_UNIQUE`; `sqlite3_extended_errcode`
+/// always reports the extended code.
 ///
 /// # Safety
 ///
@@ -394,8 +400,7 @@ pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, name: *const c_ch
 /// The filename of an open database (`sqlite3_db_filename`).
 ///
 /// Returns the cached NUL-terminated path, or NULL for an unknown database
-/// name. `:memory:` connections report the private temporary file the engine
-/// uses; an actual in-memory pager would report an empty string.
+/// name. In-memory connections report an empty string, as SQLite does.
 ///
 /// # Safety
 ///

@@ -859,6 +859,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
             stmt.sql_c.as_ptr().cast_mut().cast(),
         );
         db.trace_statement(stmt.sql_c.as_ptr());
+        crate::session::refresh_sessions(db);
         let started = std::time::Instant::now();
         let mut wait = BusyWait::new();
         let outcome = loop {
@@ -1656,8 +1657,8 @@ fn bind_value(stmt: &mut sqlite3_stmt, index: c_int, value: Value) -> c_int {
 /// The pointer and its destructor are stored on the statement; the engine's
 /// value model has no pointer type, so the SQL parameter evaluates to NULL.
 /// The destructor runs when the binding is replaced, cleared, or the statement
-/// is finalized. Because functions cannot be dispatched from SQL yet, the
-/// pointer cannot be observed by a callback (see `sqlite3_value_pointer`).
+/// is finalized. The engine's value model has no pointer type, so the pointer
+/// cannot be observed by a SQL callback (see `sqlite3_value_pointer`).
 ///
 /// # Safety
 ///

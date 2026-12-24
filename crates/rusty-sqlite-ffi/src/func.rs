@@ -3,11 +3,15 @@
 //! The C API lets an application register callbacks on a connection.
 //! Registered scalar functions (`xFunc`) are dispatched by the engine: the
 //! pager consults them before its built-in registry (see
-//! [`refresh_dynamic_functions`]). Aggregates (`xStep`/`xFinal`) and window
-//! functions are stored, and destroyed with the connection exactly like
-//! SQLite, but the executor does not drive them yet, so calling one reports
-//! `no such function`. A registered collation is likewise stored but not
-//! consulted by comparisons.
+//! [`refresh_dynamic_functions`]). Registered collations are installed in the
+//! engine's collation registry and used by comparisons, ORDER BY, indexes,
+//! DISTINCT and GROUP BY, and unknown collations can be resolved through
+//! `sqlite3_collation_needed*`.
+//!
+//! Aggregates (`xStep`/`xFinal`) and window functions are stored and
+//! destroyed with the connection exactly like SQLite, but the executor still
+//! uses its built-in aggregate implementations, so calling a dynamically
+//! registered aggregate reports `no such function`.
 //!
 //! `sqlite3_value_*`/`sqlite3_result_*` in [`crate::value`] are fully
 //! implemented for the callback side of the ABI.

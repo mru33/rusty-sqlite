@@ -180,7 +180,7 @@ pub unsafe extern "C" fn sqlite3_deserialize(
         match Pager::open_memory_image(image) {
             Ok(pager) => {
                 db.pager = Some(pager);
-                db.reset_filename_object();
+                db.refresh_after_pager_replace();
             }
             Err(err) => {
                 let code = if matches!(err, rusty_sqlite::Error::InvalidDatabase(_)) {
@@ -219,7 +219,7 @@ pub unsafe extern "C" fn sqlite3_deserialize(
         match reopened {
             Ok(pager) => {
                 db.pager = Some(pager);
-                db.reset_filename_object();
+                db.refresh_after_pager_replace();
             }
             Err(err) => {
                 let code = crate::error::code_for(&err);

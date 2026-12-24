@@ -7,41 +7,23 @@
 //!
 //! # Scope
 //!
-//! Implemented for real:
-//!
-//! - connection handling: [`sqlite3_open`], [`sqlite3_open_v2`],
-//!   [`sqlite3_close`]
-//! - diagnostics: `sqlite3_errmsg`, `sqlite3_errstr`, `sqlite3_errcode`,
-//!   `sqlite3_extended_errcode`
-//! - statement lifecycle: `sqlite3_prepare_v2`, `sqlite3_step`,
-//!   `sqlite3_finalize`, `sqlite3_reset`
-//! - execution: [`sqlite3_exec`] with its callback, plus [`sqlite3_free`]
-//! - column access: `sqlite3_column_count`, `sqlite3_data_count`,
-//!   `sqlite3_column_name`, `sqlite3_column_type`, `sqlite3_column_text`,
-//!   `sqlite3_column_int`, `sqlite3_column_int64`, `sqlite3_column_double`,
-//!   `sqlite3_column_blob`, `sqlite3_column_bytes`, `sqlite3_column_value`
-//!   and the origin/decltype family
-//! - parameter binding: `sqlite3_bind_null`, `sqlite3_bind_int`,
-//!   `sqlite3_bind_int64`, `sqlite3_bind_double`, `sqlite3_bind_text`,
-//!   `sqlite3_bind_blob`, `sqlite3_bind_value`, `sqlite3_bind_zeroblob`,
-//!   `sqlite3_bind_parameter_count`, `sqlite3_bind_parameter_index`,
-//!   `sqlite3_bind_parameter_name`, `sqlite3_clear_bindings`
-//! - change counters: `sqlite3_changes`, `sqlite3_total_changes`,
-//!   `sqlite3_last_insert_rowid`, `sqlite3_busy_timeout`,
-//!   `sqlite3_busy_handler`
-//! - function/collation registration and the `sqlite3_value_*` /
-//!   `sqlite3_result_*` callback surface
-//! - backup ([`sqlite3_backup_init`]), incremental blob I/O
-//!   ([`sqlite3_blob_open`]), [`sqlite3_serialize`]/[`sqlite3_deserialize`],
-//!   `sqlite3_db_config`, `sqlite3_limit`, `sqlite3_interrupt`, hook
-//!   registration, thread modes/mutexes and the UTF-16 accessor variants
+//! Implemented for real: connection and statement lifecycle (including
+//! deferred close and the statement registry), diagnostics with extended
+//! result codes, byte offsets and OS error numbers, UTF-8/UTF-16 accessors,
+//! bindings, result values, scalar user-defined functions, custom collations
+//! and collation-needed callbacks, update/commit/rollback/pre-update/WAL/
+//! trace/authorizer hooks, progress handlers and mid-statement interrupts,
+//! per-connection limits, backup, incremental blob I/O, serialize/deserialize
+//! for file and in-memory pagers, filename objects, file controls, db status,
+//! autovacuum page callbacks, heap accounting, real mutexes, and a session
+//! extension that records and applies changesets.
 //!
 //! Deliberately *not* faked: unsupported calls and impossible states return
-//! `SQLITE_MISUSE` or `SQLITE_ERROR` with a message on the connection
-//! instead of pretending to succeed. The engine has no hook to dispatch
-//! registered functions or collations yet, so registration stores them but
-//! SQL calls still report `no such function`; see the crate README. The VFS
-//! surface is not implemented.
+//! `SQLITE_MISUSE`, `SQLITE_ERROR` or another specific error code with a
+//! message on the connection instead of pretending to succeed. Dynamic
+//! aggregate/window function dispatch, the VFS extension surface and the
+//! session diff/streaming APIs are documented limitations in the crate
+//! README; the header exposes exactly the implemented surface.
 //!
 //! # Memory model
 //!
@@ -67,6 +49,7 @@ mod hooks;
 mod limits;
 mod memory;
 mod serialize;
+mod session;
 mod stmt;
 mod str;
 mod thread;
@@ -170,6 +153,22 @@ pub use memory::{
     sqlite3_hard_heap_limit64, sqlite3_malloc, sqlite3_malloc64, sqlite3_memory_highwater,
     sqlite3_memory_used, sqlite3_msize, sqlite3_realloc, sqlite3_realloc64, sqlite3_release_memory,
     sqlite3_soft_heap_limit64, sqlite3_status, sqlite3_status64,
+};
+pub use session::{
+    ConflictCallback, SQLITE_CHANGESET_ABORT, SQLITE_CHANGESET_CONFLICT,
+    SQLITE_CHANGESET_CONSTRAINT, SQLITE_CHANGESET_DATA, SQLITE_CHANGESET_FOREIGN_KEY,
+    SQLITE_CHANGESET_NOTFOUND, SQLITE_CHANGESET_OMIT, SQLITE_CHANGESET_REPLACE,
+    SQLITE_CHANGESETSTART_INVERT, SQLITE_SESSION_CONFIG_STRMSIZE, SQLITE_SESSION_OBJCONFIG_ROWID,
+    SQLITE_SESSION_OBJCONFIG_SIZE, TableFilterCallback, sqlite3_changeset_iter,
+    sqlite3changeset_apply, sqlite3changeset_apply_v2,
+    sqlite3changeset_apply_v3, sqlite3changeset_conflict, sqlite3changeset_fk_conflicts,
+    sqlite3changeset_finalize, sqlite3changeset_invert, sqlite3changeset_new,
+    sqlite3changeset_next, sqlite3changeset_old, sqlite3changeset_op, sqlite3changeset_pk,
+    sqlite3changeset_start, sqlite3changeset_start_v2, sqlite3_session, sqlite3session_attach,
+    sqlite3session_changeset, sqlite3session_changeset_size, sqlite3session_create,
+    sqlite3session_delete, sqlite3session_diff, sqlite3session_enable, sqlite3session_indirect,
+    sqlite3session_isempty, sqlite3session_memory_used, sqlite3session_object_config,
+    sqlite3session_config, sqlite3session_patchset, sqlite3session_table_filter,
 };
 pub use serialize::{
     SQLITE_DESERIALIZE_FREEONCLOSE, SQLITE_DESERIALIZE_READONLY, SQLITE_DESERIALIZE_RESIZEABLE,

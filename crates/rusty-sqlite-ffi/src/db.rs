@@ -116,6 +116,8 @@ pub struct sqlite3 {
     pub(crate) metadata_cache: HashMap<(String, String), (Option<CString>, CString)>,
     /// Authorizer callback and argument (`sqlite3_set_authorizer`).
     pub(crate) authorizer: Option<(crate::authorize::AuthorizerFn, *mut c_void)>,
+    /// Live session objects attached to this connection.
+    pub(crate) sessions: Vec<*mut crate::session::sqlite3_session>,
 }
 
 impl Drop for sqlite3 {
@@ -185,6 +187,7 @@ impl sqlite3 {
             clientdata: HashMap::new(),
             metadata_cache: HashMap::new(),
             authorizer: None,
+            sessions: Vec::new(),
         }
     }
 
@@ -289,6 +292,17 @@ impl sqlite3 {
         }
     }
 
+    /// Reinstalls every callback bridge after the pager was replaced or
+    /// opened, and drops any cached filename object.
+    pub(crate) fn refresh_after_pager_replace(&mut self) {
+        self.refresh_exec_control();
+        crate::hooks::refresh_change_hooks(self);
+        crate::func::refresh_dynamic_functions(self);
+        crate::config::refresh_autovacuum_pages(self);
+        crate::func::refresh_collation_needed(self);
+        self.reset_filename_object();
+    }
+
     pub(crate) fn refresh_exec_control(&mut self) {
         let interrupted = Arc::clone(&self.interrupted);
         let progress =
@@ -344,11 +358,7 @@ fn open(filename: Option<&str>, flags: c_int) -> (Box<sqlite3>, c_int) {
     match result {
         Ok(pager) => {
             handle.pager = Some(pager);
-            handle.refresh_exec_control();
-            crate::hooks::refresh_change_hooks(&mut handle);
-            crate::func::refresh_dynamic_functions(&mut handle);
-            crate::config::refresh_autovacuum_pages(&mut handle);
-            crate::func::refresh_collation_needed(&mut handle);
+            handle.refresh_after_pager_replace();
             (handle, SQLITE_OK)
         }
         Err(err) => {

@@ -205,7 +205,7 @@ impl sqlite3_backup {
         } else {
             dest.pager = Some(Pager::open_memory_image(&self.image)?);
         }
-        dest.reset_filename_object();
+        dest.refresh_after_pager_replace();
         Ok(())
     }
 }

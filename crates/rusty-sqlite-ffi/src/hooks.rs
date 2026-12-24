@@ -1,13 +1,10 @@
-//! Callback registration: update, commit, rollback, WAL and pre-update hooks.
+//! Callback registration: update, commit, rollback, WAL, pre-update and
+//! trace-v2 hooks.
 //!
-//! The update, commit and rollback hooks are invoked by the engine: the
-//! pager reports row changes and transaction end through
-//! [`ChangeHooks`], and the bridge below calls the registered C function.
-//!
-//! Still missing core hooks, precisely:
-//! - before/after row images for `sqlite3_preupdate_hook`;
-//! - a WAL-append notification carrying the database name and frame count for
-//!   `sqlite3_wal_hook`.
+//! The pager reports row changes, about-to-change row images, transaction
+//! end and WAL appends through [`ChangeHooks`], and the bridge below calls
+//! the registered C functions. Trace callbacks are driven by the statement
+//! execution path in `stmt.rs`.
 //!
 //! As SQLite documents, a hook callback must not modify the database
 //! connection that invoked it.
@@ -79,6 +76,8 @@ struct ChangeHookBridge {
     /// Connection passed to the pre-update callback; stable for the life of
     /// the handle.
     db: *mut sqlite3,
+    /// Sessions recording changes on this connection.
+    sessions: Vec<*mut crate::session::sqlite3_session>,
     update: Option<(UpdateCallback, *mut c_void)>,
     preupdate: Option<(PreupdateCallback, *mut c_void)>,
     commit: Option<(CommitCallback, *mut c_void)>,
@@ -124,6 +123,11 @@ impl ChangeHooks for ChangeHookBridge {
     }
 
     fn preupdate(&mut self, event: &PreupdateEvent<'_>) {
+        for session in &self.sessions {
+            // SAFETY: every pointer is a live session of this connection and
+            // is removed from the list when deleted.
+            unsafe { crate::session::record_event(*session, event) };
+        }
         let Some((callback, arg)) = self.preupdate else {
             return;
         };
@@ -224,6 +228,7 @@ pub(crate) fn refresh_change_hooks(db: &mut sqlite3) {
     if let Some(pager) = db.pager.as_mut() {
         pager.set_change_hooks(Some(Box::new(ChangeHookBridge {
             db: db_pointer,
+            sessions: db.sessions.clone(),
             update,
             preupdate,
             commit,
