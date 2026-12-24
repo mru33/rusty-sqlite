@@ -353,8 +353,20 @@ void *sqlite3_wal_hook(
 void *sqlite3_preupdate_hook(
     sqlite3 *db,
     void (*xPreupdate)(void *, sqlite3 *, int, const char *, const char *,
-                      sqlite3_int64, sqlite3_value *, sqlite3_value *),
+                      sqlite3_int64, sqlite3_int64),
     void *arg);
+int sqlite3_preupdate_old(sqlite3 *db, int index, sqlite3_value **value);
+int sqlite3_preupdate_new(sqlite3 *db, int index, sqlite3_value **value);
+int sqlite3_preupdate_count(sqlite3 *db);
+int sqlite3_preupdate_depth(sqlite3 *db);
+int sqlite3_preupdate_blobwrite(sqlite3 *db);
+int sqlite3_trace_v2(sqlite3 *db, unsigned int mask,
+                    int (*xTrace)(unsigned int, void *, void *, void *),
+                    void *arg);
+#define SQLITE_TRACE_STMT 0x01
+#define SQLITE_TRACE_PROFILE 0x02
+#define SQLITE_TRACE_ROW 0x04
+#define SQLITE_TRACE_CLOSE 0x08
 int sqlite3_wal_autocheckpoint(sqlite3 *db, int n);
 int sqlite3_wal_checkpoint(sqlite3 *db, const char *zDb);
 int sqlite3_wal_checkpoint_v2(sqlite3 *db, const char *zDb, int eMode,

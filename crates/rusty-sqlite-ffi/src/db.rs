@@ -69,6 +69,8 @@ pub struct sqlite3 {
     /// Operations between two progress callbacks (`sqlite3_progress_handler`
     /// `N`); zero disables the handler.
     pub(crate) progress_ops: c_int,
+    /// Event mask, callback and argument of `sqlite3_trace_v2`.
+    pub(crate) trace_v2: Option<(u32, crate::hooks::TraceCallback, *mut c_void)>,
     /// Whether `sqlite3_errcode` should report extended codes.
     pub(crate) extended_result_codes: bool,
     /// Update hook and its argument.
@@ -145,6 +147,7 @@ impl sqlite3 {
             interrupted: Arc::new(AtomicBool::new(false)),
             progress_handler: None,
             progress_ops: 0,
+            trace_v2: None,
             extended_result_codes: false,
             update_hook: None,
             commit_hook: None,
@@ -182,6 +185,20 @@ impl sqlite3 {
     /// Called after opening and whenever `sqlite3_progress_handler` changes.
     /// The interrupt flag is shared (`Arc`) with `sqlite3_interrupt`, so a
     /// running statement sees it between operations.
+    /// Invokes the `sqlite3_trace_v2` callback when `event` is masked in.
+    ///
+    /// `p` and `x` are the event payloads described by the C API.
+    pub(crate) fn trace(&mut self, event: u32, p: *mut c_void, x: *mut c_void) {
+        if let Some((mask, callback, arg)) = self.trace_v2
+            && mask & event != 0
+        {
+            // SAFETY: the callback and its argument were registered by the C
+            // caller and stay valid until replaced; payloads follow the C
+            // contract of each event.
+            unsafe { callback(event, arg, p, x) };
+        }
+    }
+
     pub(crate) fn refresh_exec_control(&mut self) {
         let interrupted = Arc::clone(&self.interrupted);
         let progress =
@@ -437,10 +454,15 @@ pub(crate) unsafe fn finish_zombie(db: *mut sqlite3) {
         return;
     }
     // SAFETY: db is a live handle per the caller contract.
-    let handle = unsafe { &*db };
+    let handle = unsafe { &mut *db };
     if !handle.zombie || !handle.stmts.is_null() {
         return;
     }
+    handle.trace(
+        crate::hooks::SQLITE_TRACE_CLOSE,
+        db.cast(),
+        std::ptr::null_mut(),
+    );
     let temp_path = handle.temp_path.clone();
     // SAFETY: the connection is unreachable from C after close_v2 and has no
     // statements left, so this is the single owning Box.
@@ -474,6 +496,11 @@ pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
         );
         return SQLITE_BUSY;
     }
+    handle.trace(
+        crate::hooks::SQLITE_TRACE_CLOSE,
+        db.cast(),
+        std::ptr::null_mut(),
+    );
     let temp_path = handle.temp_path.clone();
     // SAFETY: db came from Box::into_raw, has no live statements, and is
     // closed once per contract.

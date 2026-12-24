@@ -444,6 +444,14 @@ pub(in crate::exec) fn upsert_update(
     }
     delete_index_entries(pager, indexes, &current, Some(existing_rowid), def)?;
     check_index_conflicts(pager, indexes, &resolved, table, def)?;
+    pager.notify_preupdate(
+        crate::storage::pager::ChangeOp::Update,
+        table,
+        existing_rowid,
+        new_rowid,
+        Some(&existing_resolved),
+        Some(&resolved),
+    );
     insert_index_entries(pager, indexes, &resolved, Some(new_rowid), def)?;
     BtreeWriter::table(pager, root).delete_row(existing_rowid)?;
     let payload = encode_stored(def, &new_values, pager.header().text_encoding);

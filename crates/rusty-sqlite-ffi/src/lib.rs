@@ -119,8 +119,11 @@ pub use func::{
 pub use func::{sqlite3_create_collation16, sqlite3_create_function16};
 pub use hooks::{
     CommitCallback, PreupdateCallback, RollbackCallback, SQLITE_DELETE, SQLITE_INSERT,
-    SQLITE_UPDATE, UpdateCallback, WalCallback, sqlite3_commit_hook, sqlite3_preupdate_hook,
-    sqlite3_rollback_hook, sqlite3_update_hook, sqlite3_wal_autocheckpoint, sqlite3_wal_checkpoint,
+    SQLITE_TRACE_CLOSE, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW, SQLITE_TRACE_STMT, SQLITE_UPDATE,
+    TraceCallback, UpdateCallback, WalCallback, sqlite3_commit_hook, sqlite3_preupdate_blobwrite,
+    sqlite3_preupdate_count, sqlite3_preupdate_depth, sqlite3_preupdate_hook,
+    sqlite3_preupdate_new, sqlite3_preupdate_old, sqlite3_rollback_hook, sqlite3_trace_v2,
+    sqlite3_update_hook, sqlite3_wal_autocheckpoint, sqlite3_wal_checkpoint,
     sqlite3_wal_checkpoint_v2, sqlite3_wal_hook,
 };
 pub use memory::{

@@ -443,9 +443,8 @@ unsafe extern "C" fn preupdate_cb(
     _op: core::ffi::c_int,
     _dbname: *const core::ffi::c_char,
     _table: *const core::ffi::c_char,
-    _rowid: i64,
-    _old: *mut sqlite3_value,
-    _new: *mut sqlite3_value,
+    _rowid_before: i64,
+    _rowid_after: i64,
 ) {
 }
 

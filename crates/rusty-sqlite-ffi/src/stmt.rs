@@ -34,6 +34,7 @@ use crate::{
         SQLITE_DONE, SQLITE_ERROR, SQLITE_INTERRUPT, SQLITE_MISUSE, SQLITE_OK, SQLITE_RANGE,
         SQLITE_ROW, SQLITE_TOOBIG, code_for, cstring, message_for,
     },
+    hooks::{SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW, SQLITE_TRACE_STMT},
     memory::alloc_bytes,
     sqlite3_destructor_type,
     value::{
@@ -824,6 +825,13 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         // SAFETY: the connection outlives its statements per the C API
         // contract; stmt.db was set from a live handle at prepare time.
         let db = unsafe { &mut *stmt.db };
+        let stmt_pointer = (stmt as *mut sqlite3_stmt).cast::<c_void>();
+        db.trace(
+            SQLITE_TRACE_STMT,
+            stmt_pointer,
+            stmt.sql_c.as_ptr().cast_mut().cast(),
+        );
+        let started = std::time::Instant::now();
         let mut wait = BusyWait::new();
         let outcome = loop {
             let Some(pager) = db.pager.as_mut() else {
@@ -836,6 +844,12 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
                 other => break other,
             }
         };
+        let mut elapsed = i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        db.trace(
+            SQLITE_TRACE_PROFILE,
+            stmt_pointer,
+            (&raw mut elapsed).cast(),
+        );
         match outcome {
             Ok(result) => {
                 let returning = !result.columns.is_empty();
@@ -929,6 +943,14 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         stmt.next_row += 1;
         stmt.current = Some(index);
         stmt.refresh_caches();
+        // The row is fully readable when the trace callback runs.
+        // SAFETY: the connection outlives its statements per the C API.
+        let db = unsafe { &mut *stmt.db };
+        db.trace(
+            SQLITE_TRACE_ROW,
+            (stmt as *mut sqlite3_stmt).cast(),
+            std::ptr::null_mut(),
+        );
         SQLITE_ROW
     } else {
         stmt.done = true;

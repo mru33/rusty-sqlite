@@ -91,6 +91,14 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         let Some(current) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
             continue;
         };
+        pager.notify_preupdate(
+            crate::storage::pager::ChangeOp::Delete,
+            &delete.table,
+            rowid,
+            0,
+            Some(&current),
+            None,
+        );
         delete_index_entries(pager, &indexes, &current, Some(rowid), &def)?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         eval::record_row_change();
@@ -203,6 +211,14 @@ pub(in crate::exec) fn execute_delete_without_rowid(
         let Some(current) = without_rowid_lookup(pager, root, def, &values)? else {
             continue;
         };
+        pager.notify_preupdate(
+            crate::storage::pager::ChangeOp::Delete,
+            &delete.table,
+            0,
+            0,
+            Some(&current),
+            None,
+        );
         delete_without_rowid_row(pager, root, def, &indexes, &current)?;
         eval::record_row_change();
         parent_foreign_key_actions(pager, &delete.table, def, &current, None)?;

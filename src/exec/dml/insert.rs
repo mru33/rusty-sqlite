@@ -329,6 +329,14 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                         }
                     }
                 }
+                pager.notify_preupdate(
+                    crate::storage::pager::ChangeOp::Insert,
+                    &table_name,
+                    rowid,
+                    rowid,
+                    None,
+                    Some(&resolved),
+                );
                 let payload = encode_stored(&def, &values, pager.header().text_encoding);
                 BtreeWriter::table(pager, root).insert_row(rowid, &payload)?;
                 insert_index_entries(pager, &indexes, &resolved, Some(rowid), &def)?;

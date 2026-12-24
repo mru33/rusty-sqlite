@@ -9,8 +9,13 @@ use std::sync::{
 };
 
 use rusty_sqlite_ffi::{
-    SQLITE_DELETE, SQLITE_ERROR, SQLITE_INSERT, SQLITE_OK, SQLITE_UPDATE, sqlite3, sqlite3_close,
-    sqlite3_commit_hook, sqlite3_exec, sqlite3_open, sqlite3_rollback_hook, sqlite3_update_hook,
+    SQLITE_DELETE, SQLITE_ERROR, SQLITE_INSERT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_OK, SQLITE_ROW,
+    SQLITE_TEXT, SQLITE_TRACE_CLOSE, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW, SQLITE_TRACE_STMT,
+    SQLITE_UPDATE, sqlite3, sqlite3_close, sqlite3_commit_hook, sqlite3_exec, sqlite3_finalize,
+    sqlite3_open, sqlite3_prepare_v2, sqlite3_preupdate_count, sqlite3_preupdate_depth,
+    sqlite3_preupdate_hook, sqlite3_preupdate_new, sqlite3_preupdate_old, sqlite3_rollback_hook,
+    sqlite3_step, sqlite3_trace_v2, sqlite3_update_hook, sqlite3_value, sqlite3_value_int64,
+    sqlite3_value_text, sqlite3_value_type,
 };
 
 fn c(text: &str) -> CString {
@@ -101,6 +106,199 @@ fn update_hook_reports_row_changes() {
         sqlite3_update_hook(db, Some(on_update), arg);
         assert_eq!(exec(db, "INSERT INTO w VALUES ('k')"), SQLITE_OK);
         assert_eq!(CHANGES.lock().unwrap().len(), 3);
+
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+static TRACED: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+
+unsafe extern "C" fn on_trace(
+    event: u32,
+    _arg: *mut c_void,
+    _p: *mut c_void,
+    x: *mut c_void,
+) -> c_int {
+    let text = match event {
+        // SAFETY: for STMT, x is the NUL-terminated SQL text.
+        SQLITE_TRACE_STMT => unsafe { CStr::from_ptr(x.cast()) }
+            .to_string_lossy()
+            .into_owned(),
+        // SAFETY: for PROFILE, x points to a sqlite3_int64.
+        SQLITE_TRACE_PROFILE => format!("{}", unsafe { *x.cast::<i64>() }),
+        _ => String::new(),
+    };
+    TRACED.lock().unwrap().push((event, text));
+    0
+}
+
+#[test]
+fn trace_v2_reports_statement_rows_profile_and_close() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+        assert_eq!(exec(db, "CREATE TABLE t(a)"), SQLITE_OK);
+        assert_eq!(exec(db, "INSERT INTO t VALUES (1),(2)"), SQLITE_OK);
+        TRACED.lock().unwrap().clear();
+
+        let mask = SQLITE_TRACE_STMT | SQLITE_TRACE_ROW | SQLITE_TRACE_PROFILE | SQLITE_TRACE_CLOSE;
+        assert_eq!(
+            sqlite3_trace_v2(db, mask, Some(on_trace), ptr::null_mut()),
+            SQLITE_OK
+        );
+
+        let sql = c("SELECT a FROM t");
+        let mut stmt: *mut rusty_sqlite_ffi::sqlite3_stmt = ptr::null_mut();
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK
+        );
+        while sqlite3_step(stmt) == SQLITE_ROW {}
+        sqlite3_finalize(stmt);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+
+        let events = TRACED.lock().unwrap().clone();
+        let kinds: Vec<u32> = events.iter().map(|event| event.0).collect();
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| **kind == SQLITE_TRACE_STMT)
+                .count(),
+            1
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| **kind == SQLITE_TRACE_ROW)
+                .count(),
+            2
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| **kind == SQLITE_TRACE_PROFILE)
+                .count(),
+            1
+        );
+        assert_eq!(kinds.last(), Some(&SQLITE_TRACE_CLOSE));
+        assert!(
+            events
+                .iter()
+                .any(|(kind, text)| *kind == SQLITE_TRACE_STMT && text.contains("SELECT a FROM t"))
+        );
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct PreupdateEvent {
+    operation: i32,
+    depth: i32,
+    count: i32,
+    key1: i64,
+    key2: i64,
+    old: Vec<String>,
+    new: Vec<String>,
+}
+
+static PREUPDATES: Mutex<Vec<PreupdateEvent>> = Mutex::new(Vec::new());
+
+/// Copies column `index` of one row image into a printable string.
+unsafe fn image(db: *mut sqlite3, index: i32, new: bool) -> String {
+    let mut value: *mut sqlite3_value = ptr::null_mut();
+    // SAFETY: db and the slot are valid inside the callback.
+    let code = unsafe {
+        if new {
+            sqlite3_preupdate_new(db, index, &mut value)
+        } else {
+            sqlite3_preupdate_old(db, index, &mut value)
+        }
+    };
+    if code != SQLITE_OK || value.is_null() {
+        return format!("<rc {code}>");
+    }
+    // SAFETY: value points to a protected sqlite3_value for this callback.
+    match unsafe { sqlite3_value_type(value) } {
+        SQLITE_INTEGER => unsafe { sqlite3_value_int64(value) }.to_string(),
+        SQLITE_TEXT => {
+            // SAFETY: a text value is NUL-terminated for this callback.
+            let text = unsafe { CStr::from_ptr(sqlite3_value_text(value).cast()) };
+            text.to_string_lossy().into_owned()
+        }
+        SQLITE_NULL => "NULL".to_owned(),
+        other => format!("<type {other}>"),
+    }
+}
+
+unsafe extern "C" fn on_preupdate(
+    _arg: *mut c_void,
+    db: *mut sqlite3,
+    operation: c_int,
+    _database: *const c_char,
+    _table: *const c_char,
+    key1: i64,
+    key2: i64,
+) {
+    // SAFETY: the accessors are only valid inside this callback, which is
+    // exactly where they are called.
+    unsafe {
+        let count = sqlite3_preupdate_count(db);
+        let depth = sqlite3_preupdate_depth(db);
+        let old = (0..count).map(|index| image(db, index, false)).collect();
+        let new = (0..count).map(|index| image(db, index, true)).collect();
+        PREUPDATES.lock().unwrap().push(PreupdateEvent {
+            operation,
+            depth,
+            count,
+            key1,
+            key2,
+            old,
+            new,
+        });
+    }
+}
+
+#[test]
+fn preupdate_hook_reports_row_images() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+        assert_eq!(
+            exec(db, "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)"),
+            SQLITE_OK
+        );
+        let arg = 0x77usize as *mut c_void;
+        assert!(sqlite3_preupdate_hook(db, Some(on_preupdate), arg).is_null());
+        PREUPDATES.lock().unwrap().clear();
+
+        assert_eq!(exec(db, "INSERT INTO t VALUES (1, 'x')"), SQLITE_OK);
+        assert_eq!(exec(db, "UPDATE t SET b='y' WHERE a=1"), SQLITE_OK);
+        assert_eq!(exec(db, "DELETE FROM t WHERE a=1"), SQLITE_OK);
+
+        let events = PREUPDATES.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].operation, SQLITE_INSERT);
+        assert_eq!(events[0].count, 2);
+        assert_eq!(events[0].depth, 0);
+        assert_eq!(events[0].new, ["1", "x"]);
+        assert_eq!(events[1].operation, SQLITE_UPDATE);
+        assert_eq!(events[1].old, ["1", "x"]);
+        assert_eq!(events[1].new, ["1", "y"]);
+        assert_eq!((events[1].key1, events[1].key2), (1, 1));
+        assert_eq!(events[2].operation, SQLITE_DELETE);
+        assert_eq!(events[2].old, ["1", "y"]);
+        drop(events);
+
+        // The hook can be replaced and removed.
+        assert_eq!(
+            sqlite3_preupdate_hook(db, Some(on_preupdate), ptr::null_mut()),
+            arg
+        );
+        assert_eq!(
+            sqlite3_preupdate_hook(db, None, ptr::null_mut()),
+            ptr::null_mut()
+        );
+        assert_eq!(exec(db, "INSERT INTO t VALUES (2, 'z')"), SQLITE_OK);
+        assert_eq!(PREUPDATES.lock().unwrap().len(), 3);
 
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }

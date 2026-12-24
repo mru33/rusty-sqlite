@@ -756,6 +756,14 @@ pub(in crate::exec) fn execute_insert_without_rowid(
                 }
             }
             let Some((source, conflict_values)) = hit else {
+                pager.notify_preupdate(
+                    crate::storage::pager::ChangeOp::Insert,
+                    table_name,
+                    0,
+                    0,
+                    None,
+                    Some(&values),
+                );
                 let payload = without_rowid_payload(def, &values, pager.header().text_encoding);
                 BtreeWriter::index_with_key_info(pager, root, table_key.clone())
                     .insert_entry(&payload)?;

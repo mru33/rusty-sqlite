@@ -182,6 +182,31 @@ pub enum ChangeOp {
     Delete,
 }
 
+/// One about-to-change row, passed to [`ChangeHooks::preupdate`].
+///
+/// `old` holds the row before the change (update, delete) and `new` the row
+/// after it (insert, update); `depth` counts the triggers and foreign key
+/// actions on the stack. `key1` is the initial rowid and `key2` the final
+/// rowid where SQLite defines them.
+pub struct PreupdateEvent<'a> {
+    /// The kind of change.
+    pub op: ChangeOp,
+    /// Database name (`main` for this pager).
+    pub database: &'a str,
+    /// Table being changed.
+    pub table: &'a str,
+    /// Initial rowid.
+    pub key1: i64,
+    /// Final rowid.
+    pub key2: i64,
+    /// Trigger and foreign-key nesting depth.
+    pub depth: usize,
+    /// Row image before the change.
+    pub old: Option<&'a [Value]>,
+    /// Row image after the change.
+    pub new: Option<&'a [Value]>,
+}
+
 /// Host callbacks for row changes and transaction end.
 ///
 /// Installed through [`Pager::set_change_hooks`] by the C API layer. The
@@ -190,6 +215,8 @@ pub enum ChangeOp {
 pub trait ChangeHooks {
     /// A row in `table` changed; `rowid` is the rowid after the change.
     fn update(&mut self, op: ChangeOp, database: &str, table: &str, rowid: i64);
+    /// A row is about to change.
+    fn preupdate(&mut self, event: &PreupdateEvent<'_>);
     /// A transaction is about to commit. Returning false converts the
     /// commit into a rollback.
     fn commit(&mut self) -> bool;
@@ -916,6 +943,34 @@ impl Pager {
                 .attached
                 .iter()
                 .any(|database| database.pager().has_writes())
+    }
+
+    /// Reports one about-to-change row to the host.
+    ///
+    /// `key1` is the initial rowid (undefined for inserts) and `key2` the
+    /// final one (undefined for deletes).
+    pub fn notify_preupdate(
+        &mut self,
+        op: ChangeOp,
+        table: &str,
+        key1: i64,
+        key2: i64,
+        old: Option<&[Value]>,
+        new: Option<&[Value]>,
+    ) {
+        let depth = self.trigger_stack.len() + self.foreign_key_depth;
+        if let Some(hooks) = &mut self.change_hooks {
+            hooks.preupdate(&PreupdateEvent {
+                op,
+                database: "main",
+                table,
+                key1,
+                key2,
+                depth,
+                old,
+                new,
+            });
+        }
     }
 
     /// Runs the commit hook; returns false when it converted the commit into

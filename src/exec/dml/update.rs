@@ -410,6 +410,14 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             }
         }
 
+        pager.notify_preupdate(
+            crate::storage::pager::ChangeOp::Update,
+            &update.table,
+            rowid,
+            new_rowid,
+            Some(&current),
+            Some(&resolved),
+        );
         insert_index_entries(pager, &indexes, &resolved, Some(new_rowid), &def)?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         let payload = encode_stored(&def, &new_values, pager.header().text_encoding);
@@ -670,6 +678,14 @@ pub(in crate::exec) fn execute_update_without_rowid(
             continue;
         }
 
+        pager.notify_preupdate(
+            crate::storage::pager::ChangeOp::Update,
+            &update.table,
+            0,
+            0,
+            Some(&after_before),
+            Some(&new_values),
+        );
         // A no-op UPDATE keeps the stored row and its index entries.
         let unchanged = without_rowid_same_pk(def, &key_info, &after_before, &new_values)
             && without_rowid_payload(def, &after_before, pager.header().text_encoding)
