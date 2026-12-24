@@ -227,6 +227,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
     })
 }
 
+#[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn scan_table(
     pager: &mut Pager,
     info: &TableInfo,

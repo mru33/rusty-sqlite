@@ -303,6 +303,7 @@ impl Pager {
     /// the WAL never holds the database lock that a checkpoint needs.
     ///
     /// The busy timeout applies while each lock is acquired.
+    #[allow(clippy::too_many_lines)]
     pub fn open_rw_with_config(path: impl AsRef<Path>, config: LockConfig) -> Result<Self> {
         if let Some(text) = path.as_ref().to_str()
             && let Some(spec) = super::attach::parse_uri(text)?

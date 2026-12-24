@@ -409,7 +409,7 @@ pub(in crate::exec) fn replace_delete_without_rowid_row(
     values: &[Value],
     fire: bool,
 ) -> Result<bool> {
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let old_image = RowImage::collated(columns.to_vec(), values.to_vec(), None, collations);
     let event = TriggerEvent::Delete;
     if fire
@@ -465,7 +465,7 @@ pub(in crate::exec) fn without_rowid_upsert_update(
         .iter()
         .map(|column| column.name.clone())
         .collect();
-    let collations = column_collations(def)?;
+    let collations = column_collations(pager, def)?;
     let affinities = column_affinities(def);
     let excluded_hidden = vec![true; columns.len()];
     let scope = [

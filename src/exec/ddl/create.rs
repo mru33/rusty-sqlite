@@ -25,7 +25,7 @@ fn primary_key_count(sql: &str) -> usize {
 /// Checks the parts of a `CREATE TABLE` definition the parser accepts but
 /// SQLite rejects: duplicate column names, unknown collations and more than
 /// one primary-key constraint.
-fn validate_create_table(create: &CreateTable) -> Result<()> {
+fn validate_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
     let mut seen: Vec<&str> = Vec::new();
     for (position, column) in create.def.columns.iter().enumerate() {
         if seen
@@ -38,7 +38,7 @@ fn validate_create_table(create: &CreateTable) -> Result<()> {
             )));
         }
         seen.push(&column.name);
-        resolve_collation(column.collation.as_deref())?;
+        resolve_collation(pager, column.collation.as_deref())?;
         if let Some((_, expr)) = create
             .def
             .defaults
@@ -60,11 +60,11 @@ fn validate_create_table(create: &CreateTable) -> Result<()> {
         }
     }
     for column in &create.def.primary_key {
-        resolve_collation(column.collation.as_deref())?;
+        resolve_collation(pager, column.collation.as_deref())?;
     }
     for auto in &create.def.auto_indexes {
         for column in &auto.columns {
-            resolve_collation(column.collation.as_deref())?;
+            resolve_collation(pager, column.collation.as_deref())?;
         }
     }
     if primary_key_count(&create.sql) > 1 {
@@ -98,7 +98,7 @@ pub(in crate::exec) fn execute_create_table(pager: &mut Pager, create: &CreateTa
             _ => format!("table {} already exists", create.name),
         }));
     }
-    validate_create_table(create)?;
+    validate_create_table(pager, create)?;
     if create.def.without_rowid {
         validate_without_rowid_primary_key(&create.name, &create.def)?;
     }
