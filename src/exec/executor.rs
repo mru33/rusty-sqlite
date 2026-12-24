@@ -945,6 +945,8 @@ impl WindowRun<'_> {
 
 pub(in crate::exec) struct TableInfo {
     name: String,
+    /// Real table name, without the FROM alias, for statistics lookups.
+    source_name: String,
     root: u32,
     columns: Vec<String>,
     collations: Vec<Collation>,
@@ -1603,6 +1605,8 @@ pub(in crate::exec) struct IndexInfo {
     unique: bool,
     /// Primary key columns appended after the key on WITHOUT ROWID tables.
     pk_suffix: Vec<usize>,
+    /// Partial-index filter (`CREATE INDEX ... WHERE expr`).
+    filter: Option<Box<Expr>>,
 }
 
 #[allow(clippy::too_many_lines)]

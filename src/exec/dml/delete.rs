@@ -91,7 +91,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         let Some(current) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
             continue;
         };
-        delete_index_entries(pager, &indexes, &current, Some(rowid))?;
+        delete_index_entries(pager, &indexes, &current, Some(rowid), &def)?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         eval::record_row_change();
         parent_foreign_key_actions(pager, &delete.table, &def, &current, None)?;

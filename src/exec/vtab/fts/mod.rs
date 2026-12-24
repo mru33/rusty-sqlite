@@ -439,13 +439,21 @@ fn write_shadow(pager: &mut Pager, name: &str, rows: &[(i64, Vec<Value>)]) -> Re
     let root =
         table_root(pager, name)?.ok_or_else(|| Error::Message(format!("no such table: {name}")))?;
     let existing = table::scan(pager, root)?;
-    let indexes = match pager.table_def(name)? {
-        Some(def) => crate::exec::executor::load_indexes(pager, name, &def)?,
+    let def = pager.table_def(name)?;
+    let indexes = match &def {
+        Some(def) => crate::exec::executor::load_indexes(pager, name, def)?,
         None => Vec::new(),
     };
     for (rowid, values) in &existing {
         if !indexes.is_empty() {
-            crate::exec::executor::delete_index_entries(pager, &indexes, values, Some(*rowid))?;
+            let def = def.as_ref().expect("indexes require a table definition");
+            crate::exec::executor::delete_index_entries(
+                pager,
+                &indexes,
+                values,
+                Some(*rowid),
+                def,
+            )?;
         }
     }
     let encoding = pager.header().text_encoding;
@@ -459,7 +467,14 @@ fn write_shadow(pager: &mut Pager, name: &str, rows: &[(i64, Vec<Value>)]) -> Re
     drop(writer);
     for (rowid, values) in rows {
         if !indexes.is_empty() {
-            crate::exec::executor::insert_index_entries(pager, &indexes, values, Some(*rowid))?;
+            let def = def.as_ref().expect("indexes require a table definition");
+            crate::exec::executor::insert_index_entries(
+                pager,
+                &indexes,
+                values,
+                Some(*rowid),
+                def,
+            )?;
         }
     }
     Ok(())

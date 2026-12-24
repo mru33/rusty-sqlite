@@ -254,7 +254,7 @@ pub(in crate::exec) fn replace_delete_row(
     {
         return Ok(false);
     }
-    delete_index_entries(pager, indexes, &resolved, Some(rowid))?;
+    delete_index_entries(pager, indexes, &resolved, Some(rowid), def)?;
     BtreeWriter::table(pager, root).delete_row(rowid)?;
     // A REPLACE delete runs the parent-side foreign key actions, like a
     // DELETE statement does.
@@ -442,9 +442,9 @@ pub(in crate::exec) fn upsert_update(
     if new_rowid != existing_rowid {
         check_rowid_conflict(pager, root, new_rowid, table, alias_index, def)?;
     }
-    delete_index_entries(pager, indexes, &current, Some(existing_rowid))?;
+    delete_index_entries(pager, indexes, &current, Some(existing_rowid), def)?;
     check_index_conflicts(pager, indexes, &resolved, table, def)?;
-    insert_index_entries(pager, indexes, &resolved, Some(new_rowid))?;
+    insert_index_entries(pager, indexes, &resolved, Some(new_rowid), def)?;
     BtreeWriter::table(pager, root).delete_row(existing_rowid)?;
     let payload = encode_stored(def, &new_values, pager.header().text_encoding);
     BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;

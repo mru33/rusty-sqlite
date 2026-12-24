@@ -24,6 +24,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
                 .alias
                 .clone()
                 .unwrap_or_else(|| "sqlite_schema".to_owned()),
+            source_name: "sqlite_schema".to_owned(),
             root: 1,
             columns: ["type", "name", "tbl_name", "rootpage", "sql"]
                 .map(str::to_owned)
@@ -72,6 +73,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
                 .alias
                 .clone()
                 .unwrap_or_else(|| table_name.to_owned()),
+            source_name: table_name.to_owned(),
             root: 0,
             columns: vtab_schema
                 .columns
@@ -123,6 +125,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
                 .alias
                 .clone()
                 .unwrap_or_else(|| table_name.to_owned()),
+            source_name: entry.name.clone(),
             root: 0,
             columns,
             collations: vec![Collation::Binary; width],
@@ -198,6 +201,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
             .alias
             .clone()
             .unwrap_or_else(|| table_name.to_owned()),
+        source_name: entry.name.clone(),
         root: entry.root_page,
         columns,
         collations,
@@ -234,23 +238,13 @@ pub(in crate::exec) fn scan_table(
         return scan_named(pager, vtab, &info.name, filter);
     }
     let mut rows = Vec::new();
-    let encoding = pager.header().text_encoding;
 
     if info.without_rowid {
-        // A WITHOUT ROWID table is an index b-tree whose records hold the
-        // primary key columns first, then the remaining columns.
-        let mut cursor = IndexCursor::seek(pager, info.root, &[])?;
-        while let Some(entry) = cursor.next_row() {
-            let fields = record::parse_with(&entry?, encoding)?;
-            let values = match info.def.as_ref() {
-                Some(def) => decode_row(def, &fields, None)?,
-                None => fields,
-            };
-            rows.push(SourceRow {
-                values,
-                rowids: vec![None],
-            });
-        }
+        return scan_without_rowid(pager, info);
+    }
+
+    if let Some(probes) = filter.and_then(|filter| or_probes(filter, info, needed)) {
+        let rows = or_scan_rows(pager, info, &probes)?;
         return Ok(Source {
             tables: vec![
                 SourceTable::new(
@@ -259,7 +253,8 @@ pub(in crate::exec) fn scan_table(
                     info.collations.clone(),
                     info.affinities.clone(),
                 )
-                .with_types(info.types.clone()),
+                .with_types(info.types.clone())
+                .with_rowid(true),
             ],
             rows,
         });
@@ -288,11 +283,13 @@ pub(in crate::exec) fn scan_table(
         });
     }
 
-    let range = filter.and_then(|filter| best_index_range(filter, info));
+    let range = filter.and_then(|filter| best_index_range(filter, info, needed, Some(order)));
     let ordered = order_index(
         order,
         info,
         range.as_ref().map(|(index, plan)| (*index, plan)),
+        filter,
+        needed,
     );
     let scanned = if let Some((start, end)) = filter.and_then(|filter| rowid_bounds(filter, info)) {
         table::scan_range(pager, info.root, start, end)?
@@ -338,6 +335,81 @@ pub(in crate::exec) fn scan_table(
     })
 }
 
+/// Rows of a WITHOUT ROWID table: an index b-tree whose records hold the
+/// primary key columns first, then the remaining columns.
+fn scan_without_rowid(pager: &mut Pager, info: &TableInfo) -> Result<Source> {
+    let encoding = pager.header().text_encoding;
+    let mut rows = Vec::new();
+    let mut cursor = IndexCursor::seek(pager, info.root, &[])?;
+    while let Some(entry) = cursor.next_row() {
+        let fields = record::parse_with(&entry?, encoding)?;
+        let values = match info.def.as_ref() {
+            Some(def) => decode_row(def, &fields, None)?,
+            None => fields,
+        };
+        rows.push(SourceRow {
+            values,
+            rowids: vec![None],
+        });
+    }
+    Ok(Source {
+        tables: vec![SourceTable::new(
+            info.name.clone(),
+            info.columns.clone(),
+            info.collations.clone(),
+            info.affinities.clone(),
+        )],
+        rows,
+    })
+}
+
+/// Rows produced by an OR-by-union plan.
+fn or_scan_rows(
+    pager: &mut Pager,
+    info: &TableInfo,
+    probes: &[OrProbe<'_>],
+) -> Result<Vec<SourceRow>> {
+    let mut rowids = Vec::new();
+    if probes.len() == 1 {
+        if let Some(OrProbe::Index(index, plan)) = probes.first() {
+            // A merged IN-style scan keeps the index order SQLite returns.
+            rowids = index_rowids(pager, index, Some(plan))?;
+        }
+    } else {
+        // Branches run in OR order and each keeps its index order; a rowid
+        // seen by an earlier branch is not repeated.
+        let mut seen = std::collections::HashSet::new();
+        for probe in probes {
+            let branch: Vec<i64> = match probe {
+                OrProbe::Index(index, plan) => index_rowids(pager, index, Some(plan))?,
+                OrProbe::Rowid { start, end } => table::scan_range(pager, info.root, *start, *end)?
+                    .into_iter()
+                    .map(|(rowid, _)| rowid)
+                    .collect(),
+            };
+            for rowid in branch {
+                if seen.insert(rowid) {
+                    rowids.push(rowid);
+                }
+            }
+        }
+    }
+    let mut rows = Vec::with_capacity(rowids.len());
+    for rowid in rowids {
+        if let Some(fields) = table::lookup(pager, info.root, rowid)? {
+            let values = match info.def.as_ref() {
+                Some(def) => decode_row(def, &fields, Some(rowid))?,
+                None => fields,
+            };
+            rows.push(SourceRow {
+                values,
+                rowids: vec![Some(rowid)],
+            });
+        }
+    }
+    Ok(rows)
+}
+
 pub(in crate::exec) fn load_table(
     pager: &mut Pager,
     table_ref: &TableRef,
@@ -352,6 +424,8 @@ pub(in crate::exec) fn load_table(
 /// A probe derived from comparison constraints on one index.
 #[derive(Clone)]
 pub(in crate::exec) struct RangePlan {
+    /// Leading index columns with no usable constraint, walked by skip-scan.
+    skip: usize,
     /// Values fixed by equality on the index's leading columns.
     equality: Vec<Value>,
     /// Exclusive/inclusive lower bound on the first column after them.
@@ -371,11 +445,23 @@ pub(in crate::exec) struct RangePlan {
 
 impl RangePlan {
     fn seek_probe(&self) -> Vec<Value> {
+        if self.skip > 0 {
+            // A skip-scan has no fixed leading prefix to seek with: it walks
+            // the index and repeats the probe for every skipped value.
+            return Vec::new();
+        }
         let mut probe = self.equality.clone();
-        if let Some((lower, _)) = &self.lower {
+        if !self.descending_range
+            && let Some((lower, _)) = &self.lower
+        {
             probe.push(lower.clone());
         }
         probe
+    }
+
+    /// Number of leading index columns walked without a constraint.
+    pub(in crate::exec) fn skip(&self) -> usize {
+        self.skip
     }
 
     fn has_range(&self) -> bool {
@@ -410,14 +496,23 @@ pub(in crate::exec) struct NeededColumns {
     wildcard: bool,
     /// Referenced column names.
     names: BTreeSet<String>,
-    /// An expression the collector does not understand (subquery, window).
+    /// An expression the collector does not understand (window).
     unsupported: bool,
+    /// Lower-case FROM names of the outer query, used to tell correlated
+    /// subquery references from columns local to the subquery.
+    outer_tables: BTreeSet<String>,
 }
 
 impl NeededColumns {
     /// Collects the columns read by a single-table SELECT.
     pub(in crate::exec) fn collect(select: &Select) -> Self {
         let mut needed = Self::default();
+        for table_ref in &select.from {
+            let name = table_ref.display_name();
+            if !name.is_empty() {
+                needed.outer_tables.insert(name.to_ascii_lowercase());
+            }
+        }
         for item in &select.items {
             match item {
                 SelectItem::Wildcard(_) => needed.wildcard = true,
@@ -520,19 +615,32 @@ impl NeededColumns {
                 self.add(function);
                 self.add(filter);
             }
-            Expr::Subquery(_)
-            | Expr::Exists { .. }
-            | Expr::InSubquery { .. }
-            | Expr::InTable { .. }
-            | Expr::Row(_)
-            | Expr::Window { .. } => self.unsupported = true,
+            Expr::Subquery(query) => collect_query_columns(query, self),
+            Expr::Exists { subquery, .. } => collect_query_columns(subquery, self),
+            Expr::InSubquery { expr, subquery, .. } => {
+                self.add(expr);
+                collect_query_columns(subquery, self);
+            }
+            Expr::InTable { .. } | Expr::Row(_) | Expr::Window { .. } => self.unsupported = true,
         }
     }
 
     /// Whether `index` holds every value the query reads.
     pub(in crate::exec) fn covered_by(&self, info: &TableInfo, index: &IndexInfo) -> bool {
-        if self.wildcard || self.unsupported || info.without_rowid {
+        if self.unsupported || info.without_rowid {
             return false;
+        }
+        if self.wildcard {
+            // `*` reads every non-rowid column; rowid aliases come from the
+            // index record's trailing rowid.
+            for column in 0..info.columns.len() {
+                if info.alias_indices.contains(&column) {
+                    continue;
+                }
+                if !index.column_indices.contains(&column) {
+                    return false;
+                }
+            }
         }
         for name in &self.names {
             if let Some(column) = info
@@ -555,6 +663,62 @@ impl NeededColumns {
     }
 }
 
+/// Names of tables in a query, including nested derived tables.
+fn collect_query_table_names(query: &Query, names: &mut BTreeSet<String>) {
+    let select = match query {
+        Query::Select(select) => select,
+        Query::Compound(compound) => {
+            for part in &compound.parts {
+                collect_query_table_names(&Query::Select(part.clone()), names);
+            }
+            return;
+        }
+    };
+    for table_ref in &select.from {
+        let name = table_ref.display_name();
+        if !name.is_empty() {
+            names.insert(name.to_ascii_lowercase());
+        }
+        match &table_ref.source {
+            TableSource::Subquery(inner) => collect_query_table_names(inner, names),
+            TableSource::Join(tables) => {
+                for table in tables {
+                    let name = table.display_name();
+                    if !name.is_empty() {
+                        names.insert(name.to_ascii_lowercase());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Adds every column inside a subquery that may refer to the outer query to
+/// the needed set. Columns qualified by a subquery-local table (or
+/// unqualified columns when a local table shadows an outer name) are ignored.
+fn collect_query_columns(query: &Query, needed: &mut NeededColumns) {
+    let mut inner_tables = BTreeSet::new();
+    collect_query_table_names(query, &mut inner_tables);
+    let overlapping = needed
+        .outer_tables
+        .iter()
+        .any(|name| inner_tables.contains(name));
+    visit_query(query, &mut |table, name| {
+        if name == "*" {
+            return;
+        }
+        if let Some(qualifier) = table {
+            if inner_tables.contains(&qualifier.to_ascii_lowercase()) {
+                return;
+            }
+        } else if overlapping {
+            return;
+        }
+        needed.names.insert(name.to_owned());
+    });
+}
+
 /// Constraints gathered on one index column.
 #[derive(Default)]
 struct ColumnBounds {
@@ -565,6 +729,7 @@ struct ColumnBounds {
 }
 
 /// One comparison extracted from a WHERE conjunct.
+#[derive(PartialEq)]
 enum Comparison {
     Eq(Value),
     IsNull,
@@ -572,6 +737,16 @@ enum Comparison {
     GtEq(Value),
     Lt(Value),
     LtEq(Value),
+}
+
+/// Name of a plain column operand, looking through parentheses and explicit
+/// `COLLATE` wrappers (`a COLLATE NOCASE` still probes column `a`).
+fn column_operand(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Column { name, .. } => Some(name.as_str()),
+        Expr::Collate { expr, .. } | Expr::Parenthesized(expr) => column_operand(expr),
+        _ => None,
+    }
 }
 
 /// Reads `column <op> constant` (or the mirrored form) from a conjunct,
@@ -588,9 +763,10 @@ fn comparison_term<'a>(
         return None;
     }
     let collation = comparison_collation(left, right, columns, collations);
-    let (column, op, value_expr) = if let Expr::Column { name, .. } = &**left {
-        (name.as_str(), *op, &**right)
-    } else if let Expr::Column { name, .. } = &**right {
+    let (column, op, value_expr) = if let Some(column) = column_operand(left) {
+        (column, *op, &**right)
+    } else {
+        let column = column_operand(right)?;
         let flipped = match op {
             BinaryOp::Gt => BinaryOp::Lt,
             BinaryOp::GtEq => BinaryOp::LtEq,
@@ -598,9 +774,7 @@ fn comparison_term<'a>(
             BinaryOp::LtEq => BinaryOp::GtEq,
             other => *other,
         };
-        (name.as_str(), flipped, &**left)
-    } else {
-        return None;
+        (column, flipped, &**left)
     };
     let value = eval_constant(value_expr).ok()?;
     let comparison = match op {
@@ -656,10 +830,14 @@ fn tighten_upper(
 /// field is left to the full scan, which returns exactly the same rows.
 #[allow(clippy::too_many_lines, clippy::single_match_else)]
 fn range_plan(filter: &Expr, info: &TableInfo, index: &IndexInfo) -> Option<RangePlan> {
+    if !index_applies(info, index, Some(filter)) {
+        return None;
+    }
     let mut bounds: Vec<Option<ColumnBounds>> =
         (0..index.column_indices.len()).map(|_| None).collect();
     let mut mark_descending = false;
     for conjunct in split_conjuncts(filter) {
+        let conjunct = peel(conjunct);
         let in_operand = match conjunct {
             Expr::InList {
                 expr, not: false, ..
@@ -670,10 +848,11 @@ fn range_plan(filter: &Expr, info: &TableInfo, index: &IndexInfo) -> Option<Rang
             _ => None,
         };
         if let Some(operand) = in_operand
-            && let Expr::Column { name, .. } = operand
+            && let Some(name) = column_operand(operand)
             && let Some(position) = index_position(info, index, name)
             && index.key_info.field(position).collation
-                == column_declared_collation(operand, &info.columns, &info.collations)
+                == explicit_collation(operand)
+                    .or_else(|| column_declared_collation(operand, &info.columns, &info.collations))
                     .unwrap_or_default()
         {
             bounds[position]
@@ -688,17 +867,12 @@ fn range_plan(filter: &Expr, info: &TableInfo, index: &IndexInfo) -> Option<Rang
                 high,
                 not: false,
             } => {
-                let Expr::Column { name, .. } = &**expr else {
+                let Some(name) = column_operand(expr) else {
                     continue;
                 };
                 let Some(position) = index_position(info, index, name) else {
                     continue;
                 };
-                if index.key_info.field(position).descending {
-                    bounds[position].get_or_insert_with(ColumnBounds::default);
-                    mark_descending = true;
-                    continue;
-                }
                 let collation = comparison_collation(expr, low, &info.columns, &info.collations);
                 if index.key_info.field(position).collation != collation {
                     continue;
@@ -713,6 +887,10 @@ fn range_plan(filter: &Expr, info: &TableInfo, index: &IndexInfo) -> Option<Rang
                 let affinity = info.affinities.get(index.column_indices[position]).copied();
                 let low = eval::apply_optional_affinity(low, affinity);
                 let high = eval::apply_optional_affinity(high, affinity);
+                let descending = index.key_info.field(position).descending;
+                if descending {
+                    mark_descending = true;
+                }
                 let entry = bounds[position].get_or_insert_with(ColumnBounds::default);
                 entry.lower = Some(tighten_lower(entry.lower.take(), low, true, collation));
                 entry.upper = Some(tighten_upper(entry.upper.take(), high, true, collation));
@@ -730,6 +908,18 @@ fn range_plan(filter: &Expr, info: &TableInfo, index: &IndexInfo) -> Option<Rang
                     continue;
                 }
                 let affinity = info.affinities.get(index.column_indices[position]).copied();
+                let descending = index.key_info.field(position).descending;
+                if descending
+                    && matches!(
+                        comparison,
+                        Comparison::Gt(_)
+                            | Comparison::GtEq(_)
+                            | Comparison::Lt(_)
+                            | Comparison::LtEq(_)
+                    )
+                {
+                    mark_descending = true;
+                }
                 let entry = bounds[position].get_or_insert_with(ColumnBounds::default);
                 match comparison {
                     Comparison::Eq(value) => {
@@ -737,10 +927,6 @@ fn range_plan(filter: &Expr, info: &TableInfo, index: &IndexInfo) -> Option<Rang
                     }
                     Comparison::IsNull => entry.equality = Some(Value::Null),
                     Comparison::Gt(value) => {
-                        if index.key_info.field(position).descending {
-                            mark_descending = true;
-                            continue;
-                        }
                         let value = eval::apply_optional_affinity(value, affinity);
                         if value.is_null() {
                             continue;
@@ -749,10 +935,6 @@ fn range_plan(filter: &Expr, info: &TableInfo, index: &IndexInfo) -> Option<Rang
                             Some(tighten_lower(entry.lower.take(), value, false, collation));
                     }
                     Comparison::GtEq(value) => {
-                        if index.key_info.field(position).descending {
-                            mark_descending = true;
-                            continue;
-                        }
                         let value = eval::apply_optional_affinity(value, affinity);
                         if value.is_null() {
                             continue;
@@ -761,10 +943,6 @@ fn range_plan(filter: &Expr, info: &TableInfo, index: &IndexInfo) -> Option<Rang
                             Some(tighten_lower(entry.lower.take(), value, true, collation));
                     }
                     Comparison::Lt(value) => {
-                        if index.key_info.field(position).descending {
-                            mark_descending = true;
-                            continue;
-                        }
                         let value = eval::apply_optional_affinity(value, affinity);
                         if value.is_null() {
                             continue;
@@ -773,10 +951,6 @@ fn range_plan(filter: &Expr, info: &TableInfo, index: &IndexInfo) -> Option<Rang
                             Some(tighten_upper(entry.upper.take(), value, false, collation));
                     }
                     Comparison::LtEq(value) => {
-                        if index.key_info.field(position).descending {
-                            mark_descending = true;
-                            continue;
-                        }
                         let value = eval::apply_optional_affinity(value, affinity);
                         if value.is_null() {
                             continue;
@@ -789,7 +963,47 @@ fn range_plan(filter: &Expr, info: &TableInfo, index: &IndexInfo) -> Option<Rang
         }
     }
 
+    // A plain range scan starts at the first column; a skip-scan starts at a
+    // later column fixed by equality and walks the skipped prefix. SQLite only
+    // considers the latter when the skipped prefix has few distinct values
+    // (many rows per value), which `sqlite_stat1` reports.
+    let mut best: Option<(RangePlan, (usize, bool, i64))> = None;
+    for skip in 0..bounds.len() {
+        if skip > 0
+            && index_name(info, index)
+                .and_then(|name| info.stats.index_prefix_rows(name, skip))
+                .unwrap_or(0)
+                < 18
+        {
+            continue;
+        }
+        let Some(mut plan) = assemble_range_plan(&bounds, skip) else {
+            continue;
+        };
+        plan.descending_range = mark_descending;
+        if plan.equality.is_empty() && !plan.has_range() && !plan.in_list && !plan.descending_range
+        {
+            continue;
+        }
+        let score = (
+            plan.equality.len(),
+            plan.has_range(),
+            -estimate_range(info, index, &plan),
+        );
+        if best.as_ref().is_none_or(|(_, current)| score > *current) {
+            best = Some((plan, score));
+        }
+    }
+    best.map(|(plan, _)| plan)
+}
+
+/// Assembles the constraints used from `skip` onward into a [`RangePlan`].
+///
+/// Position `skip` must carry an equality (or `IN`) constraint for a
+/// skip-scan; a plain scan may start with a range instead.
+fn assemble_range_plan(bounds: &[Option<ColumnBounds>], skip: usize) -> Option<RangePlan> {
     let mut plan = RangePlan {
+        skip,
         equality: Vec::new(),
         lower: None,
         upper: None,
@@ -797,20 +1011,30 @@ fn range_plan(filter: &Expr, info: &TableInfo, index: &IndexInfo) -> Option<Rang
         descending_range: false,
         in_list: false,
     };
-    for entry in bounds.iter().flatten() {
+    let mut start = skip;
+    if skip > 0 {
+        let entry = bounds.get(skip)?.as_ref()?;
+        if let Some(value) = &entry.equality {
+            plan.null_equality |= value.is_null();
+            plan.equality.push(value.clone());
+        } else if entry.in_list {
+            plan.in_list = true;
+        } else {
+            return None;
+        }
+        start = skip + 1;
+    }
+    for entry in bounds.iter().skip(start) {
+        let Some(entry) = entry else { break };
         if let Some(value) = &entry.equality {
             plan.null_equality |= value.is_null();
             plan.equality.push(value.clone());
         } else {
             plan.lower.clone_from(&entry.lower);
             plan.upper.clone_from(&entry.upper);
-            plan.in_list = entry.in_list;
+            plan.in_list |= entry.in_list;
             break;
         }
-    }
-    plan.descending_range = mark_descending;
-    if plan.equality.is_empty() && !plan.has_range() && !plan.descending_range && !plan.in_list {
-        return None;
     }
     Some(plan)
 }
@@ -834,11 +1058,38 @@ pub(in crate::exec) fn index_name<'a>(info: &'a TableInfo, index: &IndexInfo) ->
 
 /// Estimated rows a range probe visits, from `sqlite_stat1` when available.
 fn estimate_range(info: &TableInfo, index: &IndexInfo, plan: &RangePlan) -> i64 {
-    let base = index_name(info, index)
-        .and_then(|name| info.stats.index_prefix_rows(name, plan.equality.len()))
-        .or_else(|| info.stats.table_rows(&info.name))
+    let name = index_name(info, index);
+    let entries = name
+        .and_then(|name| info.stats.index_prefix_rows(name, 0))
+        .or_else(|| info.stats.table_rows(&info.source_name))
         .unwrap_or(1_000_000);
-    if plan.has_range() && !plan.descending_range {
+    let base = if plan.skip > 0 {
+        // Each skipped value costs one seek, then the equality prefix is
+        // probed: charge both the number of seeks and the matching rows.
+        let per_prefix = name
+            .and_then(|name| info.stats.index_prefix_rows(name, plan.skip))
+            .unwrap_or(entries)
+            .max(1);
+        let seeks = (entries + per_prefix - 1) / per_prefix;
+        let matches = name
+            .and_then(|name| {
+                info.stats
+                    .index_prefix_rows(name, plan.skip + plan.equality.len())
+            })
+            .unwrap_or(1);
+        seeks.saturating_add(matches)
+    } else if !plan.equality.is_empty() {
+        name.and_then(|name| {
+            info.stats
+                .equality_rows(name, &index.key_info, &plan.equality)
+        })
+        .or_else(|| name.and_then(|name| info.stats.index_prefix_rows(name, plan.equality.len())))
+        .unwrap_or(entries)
+    } else {
+        name.and_then(|name| info.stats.index_prefix_rows(name, 0))
+            .unwrap_or(entries)
+    };
+    if plan.has_range() {
         (base / 4).max(1)
     } else {
         base
@@ -846,126 +1097,357 @@ fn estimate_range(info: &TableInfo, index: &IndexInfo, plan: &RangePlan) -> i64 
 }
 
 /// Chooses the most selective usable index probe: most equality columns
-/// first, then a range, then the smallest estimated row count.
+/// first, then a range/IN constraint, then the smallest estimated row count,
+/// then a covering index, a narrower index, and finally the index created
+/// last (SQLite's tie-breaking order).
 #[allow(clippy::type_complexity)]
 pub(in crate::exec) fn best_index_range<'a>(
     filter: &Expr,
     info: &'a TableInfo,
+    needed: Option<&NeededColumns>,
+    order: Option<&[(Expr, bool)]>,
 ) -> Option<(&'a IndexInfo, RangePlan)> {
-    let mut best: Option<(&IndexInfo, RangePlan, (usize, bool, i64, i64))> = None;
-    for index in &info.indexes {
+    let mut best: Option<(&IndexInfo, RangePlan, (usize, i64, i64, i64, i64, i64, i64))> = None;
+    let analyzed = info.stats.table_rows(&info.source_name).is_some();
+    for (position, index) in info.indexes.iter().enumerate() {
         let Some(plan) = range_plan(filter, info, index) else {
             continue;
         };
-        // A pure range scan reads every entry of the index, so a narrower
-        // index is cheaper. With equality terms SQLite prefers the index
-        // created last, which the schema order gives us.
-        let width = if (plan.equality.is_empty() || plan.null_equality) && !plan.in_list {
+        let covered = needed.is_some_and(|needed| needed.covered_by(info, index));
+        let constrained = plan.has_range() || plan.in_list;
+        let order_match = order
+            .and_then(|order| index_order_match(index, Some(&plan), order, info))
+            .map_or(0, |(_, matched)| matched as i64);
+        // With ANALYZE data SQLite penalizes wider indexes; without it, a
+        // pure range/IS NULL still prefers the narrower index while plain
+        // equality and IN ties go to the newest matching index.
+        let width = if analyzed || plan.null_equality || (plan.equality.is_empty() && !plan.in_list)
+        {
             -(index.column_indices.len() as i64)
         } else {
             0
         };
         let score = (
             plan.equality.len(),
-            plan.has_range(),
+            i64::from(constrained),
+            order_match,
             -estimate_range(info, index, &plan),
+            i64::from(covered),
             width,
+            position as i64,
         );
-        let better = match best.as_ref() {
-            None => true,
-            Some((_, _, current)) => {
-                score > *current
-                    || (score == *current
-                        && (!plan.equality.is_empty() || plan.in_list)
-                        && !plan.null_equality)
-            }
-        };
-        if better {
+        if best.as_ref().is_none_or(|(_, _, current)| score > *current) {
             best = Some((index, plan, score));
         }
     }
     best.map(|(index, plan, _)| (index, plan))
 }
 
-/// Whether ORDER BY can read rows straight from an index, and whether that
-/// means walking it backwards.
+/// One branch of an OR-by-union plan.
+pub(in crate::exec) enum OrProbe<'a> {
+    /// Probe an index with a range plan.
+    Index(&'a IndexInfo, RangePlan),
+    /// Walk a rowid range (including the INTEGER PRIMARY KEY).
+    Rowid {
+        start: Option<i64>,
+        end: Option<i64>,
+    },
+}
+
+/// Strips redundant parentheses around an expression.
+fn peel(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Parenthesized(inner) => peel(inner),
+        _ => expr,
+    }
+}
+
+/// Splits a WHERE clause at top-level `OR`s.
+fn split_disjuncts(expr: &Expr) -> Vec<&Expr> {
+    match peel(expr) {
+        Expr::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => {
+            let mut branches = split_disjuncts(left);
+            branches.extend(split_disjuncts(right));
+            branches
+        }
+        other => vec![other],
+    }
+}
+
+/// Branch plans for SQLite's OR-by-union optimization, or `None` when any
+/// branch cannot use an index.
+///
+/// Branches probing the same index through one equality column are merged
+/// into a single `IN`-style scan, which SQLite also does.
+pub(in crate::exec) fn or_probes<'a>(
+    filter: &Expr,
+    info: &'a TableInfo,
+    needed: Option<&NeededColumns>,
+) -> Option<Vec<OrProbe<'a>>> {
+    let branches = split_disjuncts(filter);
+    if branches.len() < 2 {
+        return None;
+    }
+    let mut probes = Vec::with_capacity(branches.len());
+    for branch in branches {
+        if let Some((index, plan)) = best_index_range(branch, info, needed, None) {
+            probes.push(OrProbe::Index(index, plan));
+        } else if let Some((start, end)) = rowid_bounds(branch, info) {
+            probes.push(OrProbe::Rowid { start, end });
+        } else {
+            return None;
+        }
+    }
+    if let Some(OrProbe::Index(first_index, first_plan)) = probes.first() {
+        let merge = probes.len() >= 2
+            && probes.iter().all(|probe| match probe {
+                OrProbe::Index(index, plan) => {
+                    index.root == first_index.root
+                        && plan.skip == first_plan.skip
+                        && plan.equality.len() == 1
+                        && plan.lower.is_none()
+                        && plan.upper.is_none()
+                        && !plan.in_list
+                }
+                OrProbe::Rowid { .. } => false,
+            });
+        if merge {
+            let mut plan = first_plan.clone();
+            plan.equality.clear();
+            plan.in_list = true;
+            return Some(vec![OrProbe::Index(first_index, plan)]);
+        }
+    }
+    Some(probes)
+}
+
+/// Longest leading prefix of `order` that `index` can supply (on its own or
+/// reversed), returning whether the index must be walked backwards and how
+/// many non-constant ORDER BY terms matched.
 ///
 /// Equality constraints on leading index columns are a fixed prefix, so
 /// ORDER BY may start matching after them: `WHERE a = 1 ORDER BY b DESC` can
 /// walk an `(a, b)` index backwards.
+fn index_order_match(
+    index: &IndexInfo,
+    plan: Option<&RangePlan>,
+    order: &[(Expr, bool)],
+    info: &TableInfo,
+) -> Option<(bool, usize)> {
+    let offset = match plan {
+        Some(plan) if plan.skip == 0 => plan.equality.len(),
+        _ => 0,
+    };
+    let effective: Vec<&(Expr, bool)> = order
+        .iter()
+        .filter(|(expr, _)| !order_term_constant(expr, info, index, plan))
+        .collect();
+    if effective.is_empty() {
+        return None;
+    }
+    let mut reverse: Option<bool> = None;
+    let mut matched = 0usize;
+    for (position, (expr, descending)) in effective.iter().enumerate() {
+        let position = offset + position;
+        let Some(column) = order_term_column(expr, info) else {
+            break;
+        };
+        if index.column_indices.get(position) != Some(&column) {
+            break;
+        }
+        let term_collation = explicit_collation(expr)
+            .or_else(|| info.collations.get(column).copied())
+            .unwrap_or_default();
+        if index.key_info.field(position).collation != term_collation {
+            break;
+        }
+        let needs_reverse = *descending != index.key_info.field(position).descending;
+        match reverse {
+            None => reverse = Some(needs_reverse),
+            Some(current) if current == needs_reverse => {}
+            Some(_) => break,
+        }
+        matched += 1;
+    }
+    if matched == 0 {
+        None
+    } else {
+        Some((reverse.unwrap_or(false), matched))
+    }
+}
+
+/// Whether ORDER BY can read rows straight from an index, and whether that
+/// means walking it backwards.
 pub(in crate::exec) fn order_index<'a>(
     order: &[(Expr, bool)],
     info: &'a TableInfo,
     range: Option<(&IndexInfo, &RangePlan)>,
+    filter: Option<&Expr>,
+    needed: Option<&NeededColumns>,
 ) -> Option<(&'a IndexInfo, bool)> {
     if order.is_empty() {
         return None;
     }
-    let mut best: Option<(&IndexInfo, bool, usize)> = None;
-    for index in &info.indexes {
-        let offset = match range {
-            Some((range_index, plan)) if range_index.root == index.root => plan.equality.len(),
-            _ => 0,
-        };
-        if order.len() + offset > index.column_indices.len() {
+    let mut best: Option<(&IndexInfo, bool, usize, bool, i64, usize)> = None;
+    for (position, index) in info.indexes.iter().enumerate() {
+        if !index_applies(info, index, filter) {
             continue;
         }
-        let mut forward = true;
-        let mut reverse = true;
-        for (position, (expr, descending)) in order.iter().enumerate() {
-            let position = offset + position;
-            let Expr::Column { table, name } = expr else {
-                forward = false;
-                reverse = false;
-                break;
-            };
+        if let Some((range_index, _)) = range
+            && range_index.root != index.root
+        {
+            continue;
+        }
+        let plan = range.map(|(_, plan)| plan);
+        let Some((reverse, matched_len)) = index_order_match(index, plan, order, info) else {
+            continue;
+        };
+        let covered = needed.is_some_and(|needed| needed.covered_by(info, index));
+        let width = index.column_indices.len() as i64;
+        let score = (matched_len, covered, -width, position);
+        if best
+            .as_ref()
+            .is_none_or(|(_, _, best_len, best_cov, best_width, best_pos)| {
+                score > (*best_len, *best_cov, *best_width, *best_pos)
+            })
+        {
+            best = Some((index, reverse, matched_len, covered, width, position));
+        }
+    }
+    best.map(|(index, reverse, _, _, _, _)| (index, reverse))
+}
+
+/// Whether `index` (with an optional equality/range `plan`) already visits
+/// rows in an order that satisfies `order` (in either direction), with fixed
+/// equality terms treated as constant.
+pub(in crate::exec) fn index_orders_terms(
+    index: &IndexInfo,
+    plan: Option<&RangePlan>,
+    order: &[(Expr, bool)],
+    info: &TableInfo,
+) -> bool {
+    if order.is_empty() {
+        return true;
+    }
+    let effective = order
+        .iter()
+        .filter(|(expr, _)| !order_term_constant(expr, info, index, plan))
+        .count();
+    if effective == 0 {
+        return true;
+    }
+    index_order_match(index, plan, order, info).is_some_and(|(_, matched)| matched == effective)
+}
+
+/// Preferred index for a covering scan when no range or order forces one:
+/// the narrowest covering index, preferring the one created last on ties.
+///
+/// A full table scan only uses an index when it is narrower than the stored
+/// table (fewer index columns than non-rowid columns): SQLite still scans
+/// the table when the index is just as wide.
+pub(in crate::exec) fn preferred_covering_index<'a>(
+    info: &'a TableInfo,
+    needed: &NeededColumns,
+    filter: Option<&Expr>,
+) -> Option<&'a IndexInfo> {
+    let stored_columns = (0..info.columns.len())
+        .filter(|column| !info.alias_indices.contains(column))
+        .count();
+    info.indexes
+        .iter()
+        .rev()
+        .filter(|index| {
+            needed.covered_by(info, index)
+                && index.column_indices.len() < stored_columns
+                && index_applies(info, index, filter)
+        })
+        .min_by_key(|index| index.column_indices.len())
+}
+
+/// Column of a plain column reference, honoring a table qualifier and
+/// looking through `COLLATE`/parentheses.
+fn order_term_column(expr: &Expr, info: &TableInfo) -> Option<usize> {
+    match expr {
+        Expr::Collate { expr, .. } | Expr::Parenthesized(expr) => order_term_column(expr, info),
+        Expr::Column { table, name } => {
             if let Some(qualifier) = table
                 && !qualifier.eq_ignore_ascii_case(&info.name)
             {
-                forward = false;
-                reverse = false;
-                break;
+                return None;
             }
-            let Some(column) = info
-                .columns
+            info.columns
                 .iter()
                 .position(|candidate| candidate.eq_ignore_ascii_case(name))
-            else {
-                forward = false;
-                reverse = false;
+        }
+        _ => None,
+    }
+}
+
+/// Whether an equality in `plan` fixes this ORDER BY term to one value, which
+/// makes the term constant and already ordered.
+fn order_term_constant(
+    expr: &Expr,
+    info: &TableInfo,
+    index: &IndexInfo,
+    plan: Option<&RangePlan>,
+) -> bool {
+    let Some(plan) = plan else {
+        return false;
+    };
+    let Some(column) = order_term_column(expr, info) else {
+        return false;
+    };
+    (plan.skip..plan.skip + plan.equality.len())
+        .any(|position| index.column_indices.get(position) == Some(&column))
+}
+
+/// How many leading ORDER BY terms are already satisfied, counting constant
+/// terms and the longest index-ordered prefix. Used for the plan wording.
+pub(in crate::exec) fn order_prefix_len(
+    order: &[(Expr, bool)],
+    info: &TableInfo,
+    range: Option<(&IndexInfo, &RangePlan)>,
+) -> usize {
+    let mut best = 0;
+    for index in &info.indexes {
+        if let Some((range_index, _)) = range
+            && range_index.root != index.root
+        {
+            continue;
+        }
+        let plan = range.map(|(_, plan)| plan);
+        let mut position = match plan {
+            Some(plan) if plan.skip == 0 => plan.equality.len(),
+            _ => 0,
+        };
+        let mut count = 0;
+        for (expr, _) in order {
+            if order_term_constant(expr, info, index, plan) {
+                count += 1;
+                continue;
+            }
+            let Some(column) = order_term_column(expr, info) else {
                 break;
             };
             if index.column_indices.get(position) != Some(&column) {
-                forward = false;
-                reverse = false;
                 break;
             }
             let term_collation = explicit_collation(expr)
                 .or_else(|| info.collations.get(column).copied())
                 .unwrap_or_default();
             if index.key_info.field(position).collation != term_collation {
-                forward = false;
-                reverse = false;
                 break;
             }
-            if *descending == index.key_info.field(position).descending {
-                reverse = false;
-            } else {
-                forward = false;
-            }
+            position += 1;
+            count += 1;
         }
-        let matched = if forward { true } else { reverse };
-        if !matched {
-            continue;
-        }
-        let reverse = !forward;
-        if best.as_ref().is_none_or(|(_, best_reverse, best_len)| {
-            order.len() > *best_len || (order.len() == *best_len && !reverse && *best_reverse)
-        }) {
-            best = Some((index, reverse, order.len()));
-        }
+        best = best.max(count);
     }
-    best.map(|(index, reverse, _)| (index, reverse))
+    best
 }
 
 /// Rowids of an index range (or of the whole index), in index order.
@@ -994,28 +1476,48 @@ fn index_entries(
     while let Some(entry) = cursor.next_row() {
         let values = record::parse_with(&entry?, encoding)?;
         if let Some(plan) = plan {
+            let skip = plan.skip;
             if !plan.equality.is_empty()
-                && index.key_info.compare_prefix(&plan.equality, &values) != Ordering::Equal
+                && compare_key_suffix(&index.key_info, skip, &plan.equality, &values)
+                    != Ordering::Equal
             {
-                break;
-            }
-            if let Some((lower, inclusive)) = &plan.lower {
-                let mut bound = plan.equality.clone();
-                bound.push(lower.clone());
-                let ordering = index.key_info.compare_prefix(&bound, &values);
-                // `Greater` means the entry sorts before the bound (only
-                // possible without a seek), `Equal` is the bound itself.
-                if ordering == Ordering::Greater || (ordering == Ordering::Equal && !inclusive) {
+                // A skip-scan visits other skipped values later; a plain scan
+                // has left the equality prefix for good.
+                if skip > 0 {
                     continue;
                 }
+                break;
             }
-            if let Some((upper, inclusive)) = &plan.upper {
-                let mut bound = plan.equality.clone();
-                bound.push(upper.clone());
-                match index.key_info.compare_prefix(&bound, &values) {
-                    Ordering::Less => break,
-                    Ordering::Equal if !inclusive => break,
-                    _ => {}
+            if !plan.descending_range {
+                if let Some((lower, inclusive)) = &plan.lower {
+                    let mut bound = plan.equality.clone();
+                    bound.push(lower.clone());
+                    let ordering = compare_key_suffix(&index.key_info, skip, &bound, &values);
+                    // `Greater` means the entry sorts before the bound (only
+                    // possible without a seek), `Equal` is the bound itself.
+                    if ordering == Ordering::Greater || (ordering == Ordering::Equal && !inclusive)
+                    {
+                        continue;
+                    }
+                }
+                if let Some((upper, inclusive)) = &plan.upper {
+                    let mut bound = plan.equality.clone();
+                    bound.push(upper.clone());
+                    match compare_key_suffix(&index.key_info, skip, &bound, &values) {
+                        Ordering::Less => {
+                            if skip > 0 {
+                                continue;
+                            }
+                            break;
+                        }
+                        Ordering::Equal if !inclusive => {
+                            if skip > 0 {
+                                continue;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1025,6 +1527,31 @@ fn index_entries(
         }
     }
     Ok(entries)
+}
+
+/// Compares a bound against an index entry starting at key field `offset`,
+/// honoring that field's collation and sort direction.
+fn compare_key_suffix(
+    key_info: &crate::storage::keyinfo::KeyInfo,
+    offset: usize,
+    bound: &[Value],
+    values: &[Value],
+) -> Ordering {
+    for (position, value) in bound.iter().enumerate() {
+        let index = offset + position;
+        let Some(cell) = values.get(index) else {
+            return Ordering::Greater;
+        };
+        let field = key_info.field(index);
+        let mut ordering = value.sort_cmp_with_encoding(cell, field.collation, key_info.encoding());
+        if field.descending {
+            ordering = ordering.reverse();
+        }
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
 }
 
 /// Reads a table through an index that covers every column the query needs,
@@ -1041,11 +1568,13 @@ fn covering_scan(
     if info.without_rowid {
         return Ok(None);
     }
-    let range = filter.and_then(|filter| best_index_range(filter, info));
+    let range = filter.and_then(|filter| best_index_range(filter, info, Some(needed), Some(order)));
     let ordered = order_index(
         order,
         info,
         range.as_ref().map(|(index, plan)| (*index, plan)),
+        filter,
+        Some(needed),
     );
     let chosen = if let Some((index, plan)) = &range {
         let reverse = ordered
@@ -1055,10 +1584,7 @@ fn covering_scan(
     } else if let Some((index, reverse)) = &ordered {
         Some((*index, None, *reverse))
     } else {
-        info.indexes
-            .iter()
-            .find(|index| needed.covered_by(info, index))
-            .map(|index| (index, None, false))
+        preferred_covering_index(info, needed, filter).map(|index| (index, None, false))
     };
     let Some((index, plan, reverse)) = chosen else {
         return Ok(None);
@@ -1114,11 +1640,623 @@ fn index_scan_rows(
     Ok(rows)
 }
 
-/// Expands CTEs and views in a query before it runs.
+/// Expands CTEs and views in a query before it runs, then flattens simple
+/// derived tables into the outer query.
 pub(in crate::exec) fn normalize_select(pager: &mut Pager, select: &mut Select) -> Result<()> {
     let mut resolver = CteResolver::default();
     resolver.resolve_select(select)?;
-    resolve_views(pager, select)
+    resolve_views(pager, select)?;
+    flatten_derived_tables(pager, select)
+}
+
+/// Flattens simple `FROM (SELECT ...)` subqueries into the outer SELECT.
+///
+/// Only subqueries that cannot change the row set are flattened: a single
+/// base table, no DISTINCT/GROUP BY/HAVING/window/aggregate/LIMIT, and a
+/// resolvable result column list. Outer references to the subquery's column
+/// names are rewritten to the underlying expressions.
+fn flatten_derived_tables(pager: &mut Pager, select: &mut Select) -> Result<()> {
+    loop {
+        let mut changed = false;
+        for position in 0..select.from.len() {
+            // Flatten nested derived tables from the inside out first.
+            if let TableSource::Subquery(query) = &mut select.from[position].source
+                && let Query::Select(inner) = query.as_mut()
+                && !inner.from.is_empty()
+            {
+                flatten_derived_tables(pager, inner)?;
+            }
+            if flatten_derived_table(pager, select, position) {
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn flatten_derived_table(pager: &mut Pager, select: &mut Select, position: usize) -> bool {
+    if select.from.len() != 1 {
+        // Joining a flattened base table back in would expose its table name
+        // and columns outside the derived table's namespace.
+        return false;
+    }
+    let outer_ref = select.from[position].clone();
+    let TableSource::Subquery(query) = &outer_ref.source else {
+        return false;
+    };
+    let Query::Select(sub) = query.as_ref() else {
+        return false;
+    };
+    if sub.with.is_some()
+        || sub.values.is_some()
+        || sub.distinct
+        || !sub.group_by.is_empty()
+        || sub.having.is_some()
+        || !sub.window_defs.is_empty()
+        || sub.from.len() != 1
+    {
+        return false;
+    }
+    if !sub.order_by.is_empty() && is_aggregate_query(select) {
+        // The inner ORDER BY feeds the aggregate's input (for example
+        // group_concat); materialize it instead of sorting after grouping.
+        return false;
+    }
+    let has_limit = sub.limit.is_some() || sub.offset.is_some();
+    if has_limit {
+        // LIMIT can only move to the outer query when the outer query is a
+        // plain wrapper around the subquery.
+        let plain_wrapper = select.from.len() == 1
+            && select.filter.is_none()
+            && select.order_by.is_empty()
+            && select.group_by.is_empty()
+            && select.having.is_none()
+            && !select.distinct
+            && select.window_defs.is_empty()
+            && !is_aggregate_query(select)
+            && select.limit.is_none()
+            && select.offset.is_none();
+        if !plain_wrapper {
+            return false;
+        }
+    }
+    let inner_ref = &sub.from[0];
+    if !matches!(inner_ref.source, TableSource::Table(_))
+        || inner_ref.join != JoinKind::Plain
+        || inner_ref.natural
+        || !matches!(inner_ref.constraint, JoinConstraint::None)
+        || !inner_ref.column_aliases.is_empty()
+    {
+        return false;
+    }
+    let Ok(inner_info) = table_info(pager, inner_ref) else {
+        return false;
+    };
+    let inner_alias = inner_ref.display_name().to_owned();
+    let mut outputs: Vec<(String, Expr)> = Vec::new();
+    for item in &sub.items {
+        match item {
+            SelectItem::Wildcard(qualifier) => {
+                if let Some(qualifier) = qualifier
+                    && !qualifier.eq_ignore_ascii_case(&inner_alias)
+                    && !qualifier.eq_ignore_ascii_case(&inner_info.name)
+                {
+                    return false;
+                }
+                for column in &inner_info.columns {
+                    outputs.push((
+                        column.clone(),
+                        Expr::Column {
+                            table: (!inner_alias.is_empty()).then(|| inner_alias.clone()),
+                            name: column.clone(),
+                        },
+                    ));
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                if contains_aggregate(expr) || contains_window(expr) {
+                    return false;
+                }
+                let Some(name) = alias.clone().or_else(|| match expr {
+                    Expr::Column { name, .. } => Some(name.clone()),
+                    _ => None,
+                }) else {
+                    return false;
+                };
+                outputs.push((name, expr.clone()));
+            }
+        }
+    }
+    if outputs.is_empty() {
+        return false;
+    }
+    if !outer_ref.column_aliases.is_empty() {
+        if outer_ref.column_aliases.len() != outputs.len() {
+            return false;
+        }
+        for (output, name) in outputs.iter_mut().zip(&outer_ref.column_aliases) {
+            output.0.clone_from(name);
+        }
+    }
+    let outer_alias = outer_ref.alias.clone();
+    let columns_allowed = |expr: &Expr| {
+        expr_columns_match_outputs(expr, &outputs, outer_alias.as_deref(), &inner_alias)
+    };
+    let mut outer_valid = true;
+    for item in &select.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            outer_valid &= columns_allowed(expr);
+        }
+    }
+    for expr in select
+        .filter
+        .iter()
+        .chain(&select.group_by)
+        .chain(select.having.iter())
+        .chain(select.order_by.iter().map(|term| &term.expr))
+    {
+        outer_valid &= columns_allowed(expr);
+    }
+    if !outer_valid {
+        // A reference to a column the derived table does not expose (for
+        // example `rowid` or a dropped base column) must still be rejected by
+        // the normal derived-table path, not silently resolved after
+        // flattening.
+        return false;
+    }
+
+    let resolve = |table: Option<&str>, name: &str| -> Option<Expr> {
+        let matches_table = match table {
+            Some(qualifier) => {
+                outer_alias
+                    .as_ref()
+                    .is_some_and(|alias| alias.eq_ignore_ascii_case(qualifier))
+                    || (outer_alias.is_none() && inner_alias.eq_ignore_ascii_case(qualifier))
+            }
+            None => true,
+        };
+        if !matches_table {
+            return None;
+        }
+        outputs
+            .iter()
+            .find(|(output, _)| output.eq_ignore_ascii_case(name))
+            .map(|(_, expr)| expr.clone())
+    };
+
+    let mut new_items = Vec::new();
+    for item in std::mem::take(&mut select.items) {
+        match item {
+            SelectItem::Wildcard(_) => {
+                for (name, expr) in &outputs {
+                    let expr = rewrite_expr(expr, &resolve);
+                    new_items.push(SelectItem::Expr {
+                        expr,
+                        alias: Some(name.clone()),
+                    });
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                let original = alias.clone().or_else(|| match &expr {
+                    Expr::Column { name, .. } => Some(name.clone()),
+                    _ => None,
+                });
+                let rewritten = rewrite_expr(&expr, &resolve);
+                let new_alias = if alias.is_none()
+                    && original
+                        .as_deref()
+                        .is_some_and(|name| output_name(&rewritten) != name)
+                {
+                    original
+                } else {
+                    alias
+                };
+                new_items.push(SelectItem::Expr {
+                    expr: rewritten,
+                    alias: new_alias,
+                });
+            }
+        }
+    }
+    select.items = new_items;
+    if let Some(filter) = &select.filter {
+        select.filter = Some(rewrite_expr(filter, &resolve));
+    }
+    if let Some(inner_filter) = &sub.filter {
+        select.filter = Some(match select.filter.take() {
+            Some(outer_filter) => Expr::Binary {
+                left: Box::new(inner_filter.clone()),
+                op: BinaryOp::And,
+                right: Box::new(outer_filter),
+            },
+            None => inner_filter.clone(),
+        });
+    }
+    for expr in &mut select.group_by {
+        *expr = rewrite_expr(expr, &resolve);
+    }
+    if let Some(having) = &select.having {
+        select.having = Some(rewrite_expr(having, &resolve));
+    }
+    for term in &mut select.order_by {
+        term.expr = rewrite_expr(&term.expr, &resolve);
+    }
+    if let Some(limit) = &select.limit {
+        select.limit = Some(rewrite_expr(limit, &resolve));
+    }
+    if let Some(offset) = &select.offset {
+        select.offset = Some(rewrite_expr(offset, &resolve));
+    }
+    for def in &mut select.window_defs {
+        rewrite_window_spec(&mut def.spec, &resolve);
+    }
+    if select.order_by.is_empty() && !sub.order_by.is_empty() {
+        for term in &sub.order_by {
+            if let Ok(expr) = resolve_order_expr(&term.expr, sub) {
+                select.order_by.push(OrderTerm {
+                    expr: rewrite_expr(&expr, &resolve),
+                    ..term.clone()
+                });
+            }
+        }
+    }
+    if has_limit {
+        select.limit.clone_from(&sub.limit);
+        select.offset.clone_from(&sub.offset);
+    }
+    for (index, table) in select.from.iter_mut().enumerate() {
+        if index == position {
+            continue;
+        }
+        if let Some(on) = &table.on {
+            table.on = Some(rewrite_expr(on, &resolve));
+        }
+        if let JoinConstraint::On(expr) = &table.constraint {
+            let rewritten = rewrite_expr(expr, &resolve);
+            table.constraint = JoinConstraint::On(rewritten);
+        }
+    }
+
+    let mut replacement = inner_ref.clone();
+    replacement.join = outer_ref.join;
+    replacement.natural = outer_ref.natural;
+    replacement.constraint = outer_ref.constraint.clone();
+    replacement.on.clone_from(&outer_ref.on);
+    if replacement.on.is_some() {
+        replacement.on = replacement.on.as_ref().map(|on| rewrite_expr(on, &resolve));
+    }
+    if let JoinConstraint::On(expr) = &replacement.constraint {
+        let rewritten = rewrite_expr(expr, &resolve);
+        replacement.constraint = JoinConstraint::On(rewritten);
+    }
+    replacement.indexed_by.clone_from(&outer_ref.indexed_by);
+    select.from[position] = replacement;
+    true
+}
+
+/// Whether every column reference in an outer expression names one of the
+/// derived table's output columns.
+#[allow(clippy::too_many_lines)]
+fn expr_columns_match_outputs(
+    expr: &Expr,
+    outputs: &[(String, Expr)],
+    outer_alias: Option<&str>,
+    inner_alias: &str,
+) -> bool {
+    match expr {
+        Expr::Column { table, name } => {
+            if name == "*" {
+                return true;
+            }
+            let table_matches = match table {
+                None => true,
+                Some(qualifier) => {
+                    outer_alias.is_some_and(|alias| alias.eq_ignore_ascii_case(qualifier))
+                        || (outer_alias.is_none() && inner_alias.eq_ignore_ascii_case(qualifier))
+                }
+            };
+            table_matches
+                && outputs
+                    .iter()
+                    .any(|(output, _)| output.eq_ignore_ascii_case(name))
+        }
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => true,
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => {
+            expr_columns_match_outputs(expr, outputs, outer_alias, inner_alias)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_columns_match_outputs(left, outputs, outer_alias, inner_alias)
+                && expr_columns_match_outputs(right, outputs, outer_alias, inner_alias)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_columns_match_outputs(expr, outputs, outer_alias, inner_alias)
+                && expr_columns_match_outputs(low, outputs, outer_alias, inner_alias)
+                && expr_columns_match_outputs(high, outputs, outer_alias, inner_alias)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_columns_match_outputs(expr, outputs, outer_alias, inner_alias)
+                && list
+                    .iter()
+                    .all(|item| expr_columns_match_outputs(item, outputs, outer_alias, inner_alias))
+        }
+        Expr::Function { args, .. } => args
+            .iter()
+            .all(|arg| expr_columns_match_outputs(arg, outputs, outer_alias, inner_alias)),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            expr_columns_match_outputs(expr, outputs, outer_alias, inner_alias)
+                && expr_columns_match_outputs(pattern, outputs, outer_alias, inner_alias)
+                && escape.as_ref().is_none_or(|escape| {
+                    expr_columns_match_outputs(escape, outputs, outer_alias, inner_alias)
+                })
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            expr_columns_match_outputs(expr, outputs, outer_alias, inner_alias)
+                && !query_references_output(subquery, outputs, outer_alias, inner_alias)
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            expr_columns_match_outputs(expr, outputs, outer_alias, inner_alias)
+                && function_args.as_ref().is_none_or(|args| {
+                    args.iter().all(|arg| {
+                        expr_columns_match_outputs(arg, outputs, outer_alias, inner_alias)
+                    })
+                })
+        }
+        Expr::Row(items) => items
+            .iter()
+            .all(|item| expr_columns_match_outputs(item, outputs, outer_alias, inner_alias)),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_ref().is_none_or(|base| {
+                expr_columns_match_outputs(base, outputs, outer_alias, inner_alias)
+            }) && whens.iter().all(|(when, then)| {
+                expr_columns_match_outputs(when, outputs, outer_alias, inner_alias)
+                    && expr_columns_match_outputs(then, outputs, outer_alias, inner_alias)
+            }) && else_expr.as_ref().is_none_or(|expr| {
+                expr_columns_match_outputs(expr, outputs, outer_alias, inner_alias)
+            })
+        }
+        Expr::Raise { message, .. } => message.as_ref().is_none_or(|message| {
+            expr_columns_match_outputs(message, outputs, outer_alias, inner_alias)
+        }),
+        Expr::Filter { function, filter } => {
+            expr_columns_match_outputs(function, outputs, outer_alias, inner_alias)
+                && expr_columns_match_outputs(filter, outputs, outer_alias, inner_alias)
+        }
+        Expr::Window {
+            function, filter, ..
+        } => {
+            expr_columns_match_outputs(function, outputs, outer_alias, inner_alias)
+                && filter.as_ref().is_none_or(|filter| {
+                    expr_columns_match_outputs(filter, outputs, outer_alias, inner_alias)
+                })
+        }
+        Expr::Subquery(query) => !query_references_output(query, outputs, outer_alias, inner_alias),
+        Expr::Exists { subquery, .. } => {
+            !query_references_output(subquery, outputs, outer_alias, inner_alias)
+        }
+    }
+}
+
+/// Whether a nested subquery refers to a column exposed by the derived table
+/// being flattened (which would require rewriting inside the nested query).
+fn query_references_output(
+    query: &Query,
+    outputs: &[(String, Expr)],
+    outer_alias: Option<&str>,
+    inner_alias: &str,
+) -> bool {
+    let mut found = false;
+    visit_query(query, &mut |table, name| {
+        if name == "*" {
+            return;
+        }
+        let table_matches = match table {
+            None => true,
+            Some(qualifier) => {
+                outer_alias.is_some_and(|alias| alias.eq_ignore_ascii_case(qualifier))
+                    || (outer_alias.is_none() && inner_alias.eq_ignore_ascii_case(qualifier))
+            }
+        };
+        if table_matches
+            && outputs
+                .iter()
+                .any(|(output, _)| output.eq_ignore_ascii_case(name))
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Rewrites column references in an expression through `resolve`.
+#[allow(clippy::too_many_lines)]
+fn rewrite_expr(expr: &Expr, resolve: &impl Fn(Option<&str>, &str) -> Option<Expr>) -> Expr {
+    let recurse = |expr: &Expr| rewrite_expr(expr, resolve);
+    match expr {
+        Expr::Column { table, name } => {
+            resolve(table.as_deref(), name).unwrap_or_else(|| Expr::Column {
+                table: table.clone(),
+                name: name.clone(),
+            })
+        }
+        Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::Parameter(parameter) => Expr::Parameter(parameter.clone()),
+        Expr::TriggerValue {
+            literal,
+            collation,
+            affinity,
+        } => Expr::TriggerValue {
+            literal: literal.clone(),
+            collation: collation.clone(),
+            affinity: affinity.clone(),
+        },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(recurse(expr)),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(recurse(left)),
+            op: *op,
+            right: Box::new(recurse(right)),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => Expr::Between {
+            expr: Box::new(recurse(expr)),
+            low: Box::new(recurse(low)),
+            high: Box::new(recurse(high)),
+            not: *not,
+        },
+        Expr::InList { expr, list, not } => Expr::InList {
+            expr: Box::new(recurse(expr)),
+            list: list.iter().map(&recurse).collect(),
+            not: *not,
+        },
+        Expr::Function {
+            name,
+            args,
+            distinct,
+            order_by,
+        } => Expr::Function {
+            name: name.clone(),
+            args: args.iter().map(&recurse).collect(),
+            distinct: *distinct,
+            order_by: order_by
+                .iter()
+                .map(|term| OrderTerm {
+                    expr: recurse(&term.expr),
+                    ..term.clone()
+                })
+                .collect(),
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => Expr::Like {
+            expr: Box::new(recurse(expr)),
+            pattern: Box::new(recurse(pattern)),
+            escape: escape.as_ref().map(|escape| Box::new(recurse(escape))),
+        },
+        Expr::Subquery(query) => Expr::Subquery(query.clone()),
+        Expr::Exists { subquery, not } => Expr::Exists {
+            subquery: subquery.clone(),
+            not: *not,
+        },
+        Expr::InSubquery {
+            expr,
+            subquery,
+            not,
+        } => Expr::InSubquery {
+            expr: Box::new(recurse(expr)),
+            subquery: subquery.clone(),
+            not: *not,
+        },
+        Expr::InTable {
+            expr,
+            table,
+            function_args,
+            not,
+        } => Expr::InTable {
+            expr: Box::new(recurse(expr)),
+            table: table.clone(),
+            function_args: function_args
+                .as_ref()
+                .map(|args| args.iter().map(&recurse).collect()),
+            not: *not,
+        },
+        Expr::Row(items) => Expr::Row(items.iter().map(&recurse).collect()),
+        Expr::Parenthesized(expr) => Expr::Parenthesized(Box::new(recurse(expr))),
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(recurse(expr)),
+            collation: collation.clone(),
+        },
+        Expr::Cast { expr, type_name } => Expr::Cast {
+            expr: Box::new(recurse(expr)),
+            type_name: type_name.clone(),
+        },
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => Expr::Case {
+            base: base.as_ref().map(|base| Box::new(recurse(base))),
+            whens: whens
+                .iter()
+                .map(|(when, then)| (recurse(when), recurse(then)))
+                .collect(),
+            else_expr: else_expr.as_ref().map(|expr| Box::new(recurse(expr))),
+        },
+        Expr::Raise { action, message } => Expr::Raise {
+            action: *action,
+            message: message.as_ref().map(|message| Box::new(recurse(message))),
+        },
+        Expr::Filter { function, filter } => Expr::Filter {
+            function: Box::new(recurse(function)),
+            filter: Box::new(recurse(filter)),
+        },
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            let mut window = window.clone();
+            rewrite_window_spec(&mut window, resolve);
+            Expr::Window {
+                function: Box::new(recurse(function)),
+                filter: filter.as_ref().map(|filter| Box::new(recurse(filter))),
+                window,
+            }
+        }
+    }
+}
+
+fn rewrite_window_spec(
+    window: &mut WindowSpec,
+    resolve: &impl Fn(Option<&str>, &str) -> Option<Expr>,
+) {
+    for expr in &mut window.partition_by {
+        *expr = rewrite_expr(expr, resolve);
+    }
+    for term in &mut window.order_by {
+        term.expr = rewrite_expr(&term.expr, resolve);
+    }
+    if let Some(frame) = &mut window.frame {
+        for bound in [&mut frame.start, &mut frame.end] {
+            match bound {
+                FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                    **expr = rewrite_expr(expr, resolve);
+                }
+                FrameBound::UnboundedPreceding
+                | FrameBound::CurrentRow
+                | FrameBound::UnboundedFollowing => {}
+            }
+        }
+    }
 }
 
 pub(in crate::exec) fn normalize_compound(
@@ -1898,6 +3036,634 @@ pub(in crate::exec) fn load_derived(
     })
 }
 
+/// A chosen join order and the FROM list rearranged to match it.
+pub(in crate::exec) struct JoinOrder {
+    /// Original FROM positions in execution order.
+    pub order: Vec<usize>,
+    /// FROM items in execution order, with ON constraints reattached to the
+    /// table that completes each equality.
+    pub tables: Vec<TableRef>,
+    /// Constant constraints (from WHERE plus propagation over equi-joins)
+    /// per original FROM position.
+    pub constants: Vec<Option<Expr>>,
+}
+
+/// Resolves a column reference to one table of a FROM list.
+fn resolve_column_table(table: Option<&str>, name: &str, infos: &[TableInfo]) -> Option<usize> {
+    if let Some(qualifier) = table {
+        return infos
+            .iter()
+            .position(|info| info.name.eq_ignore_ascii_case(qualifier));
+    }
+    let matches: Vec<usize> = infos
+        .iter()
+        .enumerate()
+        .filter(|(_, info)| {
+            info.columns
+                .iter()
+                .any(|column| column.eq_ignore_ascii_case(name))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
+}
+
+/// Tables referenced by an expression, or `None` when a reference cannot be
+/// resolved (unqualified ambiguity, unknown table or nested subquery).
+fn expr_table_indices(expr: &Expr, infos: &[TableInfo]) -> Option<BTreeSet<usize>> {
+    let mut tables = BTreeSet::new();
+    walk_expr_tables(expr, infos, &mut tables)?;
+    Some(tables)
+}
+
+fn walk_expr_tables(expr: &Expr, infos: &[TableInfo], tables: &mut BTreeSet<usize>) -> Option<()> {
+    match expr {
+        Expr::Column { table, name } => {
+            let index = resolve_column_table(table.as_deref(), name, infos)?;
+            tables.insert(index);
+        }
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => {}
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => walk_expr_tables(expr, infos, tables)?,
+        Expr::Binary { left, right, .. } => {
+            walk_expr_tables(left, infos, tables)?;
+            walk_expr_tables(right, infos, tables)?;
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            walk_expr_tables(expr, infos, tables)?;
+            walk_expr_tables(low, infos, tables)?;
+            walk_expr_tables(high, infos, tables)?;
+        }
+        Expr::InList { expr, list, .. } => {
+            walk_expr_tables(expr, infos, tables)?;
+            for item in list {
+                walk_expr_tables(item, infos, tables)?;
+            }
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                walk_expr_tables(arg, infos, tables)?;
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            walk_expr_tables(expr, infos, tables)?;
+            walk_expr_tables(pattern, infos, tables)?;
+            if let Some(escape) = escape {
+                walk_expr_tables(escape, infos, tables)?;
+            }
+        }
+        Expr::Row(items) => {
+            for item in items {
+                walk_expr_tables(item, infos, tables)?;
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                walk_expr_tables(base, infos, tables)?;
+            }
+            for (when, then) in whens {
+                walk_expr_tables(when, infos, tables)?;
+                walk_expr_tables(then, infos, tables)?;
+            }
+            if let Some(else_expr) = else_expr {
+                walk_expr_tables(else_expr, infos, tables)?;
+            }
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                walk_expr_tables(message, infos, tables)?;
+            }
+        }
+        Expr::Filter { function, filter } => {
+            walk_expr_tables(function, infos, tables)?;
+            walk_expr_tables(filter, infos, tables)?;
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            walk_expr_tables(expr, infos, tables)?;
+            for arg in function_args.iter().flatten() {
+                walk_expr_tables(arg, infos, tables)?;
+            }
+        }
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::Window { .. } => {
+            return None;
+        }
+    }
+    Some(())
+}
+fn conjoin_expressions(exprs: Vec<Expr>) -> Option<Expr> {
+    let mut iter = exprs.into_iter();
+    let first = iter.next()?;
+    Some(iter.fold(first, |left, right| Expr::Binary {
+        left: Box::new(left),
+        op: BinaryOp::And,
+        right: Box::new(right),
+    }))
+}
+
+/// Estimated number of rows a table produces given constant constraints.
+fn estimate_table_rows(
+    info: &TableInfo,
+    filter: Option<&Expr>,
+    needed: Option<&NeededColumns>,
+) -> i64 {
+    if let Some(filter) = filter {
+        if let Some(bounds) = rowid_bounds(filter, info) {
+            return match bounds {
+                (Some(start), Some(end)) if start == end => 1,
+                (_, Some(_)) | (Some(_), None) => {
+                    (info.stats.table_rows(&info.source_name).unwrap_or(1000) / 10).max(1)
+                }
+                (None, None) => 1,
+            };
+        }
+        if let Some((index, plan)) = best_index_range(filter, info, needed, None) {
+            return estimate_range(info, index, &plan);
+        }
+    }
+    info.stats
+        .table_rows(&info.source_name)
+        .unwrap_or(1_000_000)
+}
+
+/// An equi-join edge between two `(table, column)` pairs.
+type ColumnEdge = ((usize, usize), (usize, usize));
+
+/// Tables in the equality component of one column, following equi-join
+/// edges transitively.
+fn component_tables(edges: &[ColumnEdge], start: (usize, usize)) -> BTreeSet<usize> {
+    let mut tables = BTreeSet::new();
+    let mut seen = vec![start];
+    let mut index = 0usize;
+    while index < seen.len() {
+        let node = seen[index];
+        index += 1;
+        tables.insert(node.0);
+        for &(left, right) in edges {
+            let next = if left == node {
+                right
+            } else if right == node {
+                left
+            } else {
+                continue;
+            };
+            if !seen.contains(&next) {
+                seen.push(next);
+            }
+        }
+    }
+    tables
+}
+
+/// Estimated rows a candidate table produces when probed by equi-joins with
+/// already-joined tables.
+fn estimate_probe_rows(
+    infos: &[TableInfo],
+    candidate: usize,
+    chosen: &[usize],
+    conditions: Option<&Expr>,
+    edges: &[ColumnEdge],
+) -> Option<i64> {
+    let info = &infos[candidate];
+    let equalities = join_equalities(conditions, info);
+    let mut columns = Vec::new();
+    for (expr, column) in equalities {
+        let direct = expr_table_indices(expr, infos)
+            .is_some_and(|tables| tables.iter().all(|table| chosen.contains(table)));
+        let transitive = component_tables(edges, (candidate, column))
+            .iter()
+            .any(|table| chosen.contains(table));
+        if direct || transitive {
+            columns.push(column);
+        }
+    }
+    if columns.is_empty() {
+        return None;
+    }
+    let mut best: Option<i64> = None;
+    for &column in &columns {
+        match lookup_kind(info, column) {
+            Some(Lookup::Rowid) => best = Some(1),
+            Some(Lookup::Index(index)) => {
+                let mut count = 0usize;
+                while count < index.column_indices.len()
+                    && columns.contains(&index.column_indices[count])
+                {
+                    count += 1;
+                }
+                if count > 0 {
+                    let rows = index_name(info, &index)
+                        .and_then(|name| info.stats.index_prefix_rows(name, count))
+                        .unwrap_or_else(|| {
+                            info.stats
+                                .table_rows(&info.source_name)
+                                .unwrap_or(1_000_000)
+                        });
+                    best = Some(best.map_or(rows, |current| current.min(rows)));
+                }
+            }
+            None => {}
+        }
+    }
+    best
+}
+
+/// Chooses a statistics-driven join order for an all-inner join.
+///
+/// Returns `None` when the FROM clause has shapes whose semantics depend on
+/// left-to-right order (outer joins, USING/NATURAL, derived tables) or when
+/// the original order is already optimal.
+#[allow(clippy::too_many_lines)]
+pub(in crate::exec) fn join_order(
+    pager: &mut Pager,
+    from: &[TableRef],
+    filter: Option<&Expr>,
+    needed: Option<&NeededColumns>,
+) -> Option<JoinOrder> {
+    let n = from.len();
+    if n < 2 {
+        return None;
+    }
+    for table_ref in from {
+        if !matches!(table_ref.source, TableSource::Table(_))
+            || table_ref.natural
+            || !matches!(
+                table_ref.constraint,
+                JoinConstraint::None | JoinConstraint::On(_)
+            )
+            || !table_ref.column_aliases.is_empty()
+        {
+            return None;
+        }
+    }
+    // Reorder the leading run of inner joins; a LEFT/RIGHT/FULL join ends
+    // the run and keeps its position relative to the preceding tables.
+    let reorder_len = from
+        .iter()
+        .take_while(|table_ref| {
+            matches!(
+                table_ref.join,
+                JoinKind::Plain | JoinKind::Inner | JoinKind::Cross
+            )
+        })
+        .count();
+    if reorder_len < 2 {
+        return None;
+    }
+    let mut infos = Vec::with_capacity(n);
+    for table_ref in from {
+        let name = table_ref.table_name()?;
+        let Ok(target) = resolve_table_database(pager, table_ref.schema.as_deref(), name) else {
+            return None;
+        };
+        if !target.is_main() {
+            // TEMP and attached tables use separate pagers; keep the written
+            // left-to-right order for those joins.
+            return None;
+        }
+        let Ok(info) = table_info(pager, table_ref) else {
+            return None;
+        };
+        infos.push(info);
+    }
+
+    let mut conditions: Vec<Expr> = Vec::new();
+    for table_ref in &from[..reorder_len] {
+        if let Some(on) = join_on(table_ref) {
+            conditions.push(on.clone());
+        }
+    }
+    let conjuncts: Vec<&Expr> = filter.map(split_conjuncts).unwrap_or_default();
+    for conjunct in &conjuncts {
+        conditions.push((*conjunct).clone());
+    }
+    let combined = conjoin_expressions(conditions.clone());
+
+    // Propagate constant columns across equi-joins so a where-constant on one
+    // table also narrows its join partner.
+    let mut edges: Vec<((usize, usize), (usize, usize))> = Vec::new();
+    let mut constants: std::collections::HashMap<(usize, usize), Value> =
+        std::collections::HashMap::new();
+    for condition in &conditions {
+        for conjunct in split_conjuncts(condition) {
+            let Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } = peel(conjunct)
+            else {
+                continue;
+            };
+            let left_column = match column_operand(left) {
+                Some(name) => {
+                    let table = resolve_column_table(table_qualifier(left), name, &infos);
+                    table.and_then(|table| {
+                        infos[table]
+                            .columns
+                            .iter()
+                            .position(|column| column.eq_ignore_ascii_case(name))
+                            .map(|column| (table, column))
+                    })
+                }
+                None => None,
+            };
+            let right_column = match column_operand(right) {
+                Some(name) => {
+                    let table = resolve_column_table(table_qualifier(right), name, &infos);
+                    table.and_then(|table| {
+                        infos[table]
+                            .columns
+                            .iter()
+                            .position(|column| column.eq_ignore_ascii_case(name))
+                            .map(|column| (table, column))
+                    })
+                }
+                None => None,
+            };
+            match (left_column, right_column) {
+                (Some(left_column), Some(right_column)) => {
+                    edges.push((left_column, right_column));
+                }
+                (Some(column), None) => {
+                    if let Ok(value) = eval_constant(right) {
+                        constants.entry(column).or_insert(value);
+                    }
+                }
+                (None, Some(column)) => {
+                    if let Ok(value) = eval_constant(left) {
+                        constants.entry(column).or_insert(value);
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(left, right) in &edges {
+            if let Some(value) = constants.get(&left).cloned()
+                && let std::collections::hash_map::Entry::Vacant(entry) = constants.entry(right)
+            {
+                let value = eval::apply_optional_affinity(
+                    value,
+                    infos[right.0].affinities.get(right.1).copied(),
+                );
+                entry.insert(value);
+                changed = true;
+            } else if let Some(value) = constants.get(&right).cloned()
+                && let std::collections::hash_map::Entry::Vacant(entry) = constants.entry(left)
+            {
+                let value = eval::apply_optional_affinity(
+                    value,
+                    infos[left.0].affinities.get(left.1).copied(),
+                );
+                entry.insert(value);
+                changed = true;
+            }
+        }
+    }
+
+    let mut table_constants: Vec<Option<Expr>> = vec![None; n];
+    for table in 0..reorder_len {
+        let mut exprs = Vec::new();
+        for ((constant_table, column), value) in &constants {
+            if *constant_table != table {
+                continue;
+            }
+            let name = infos[table]
+                .columns
+                .get(*column)
+                .cloned()
+                .unwrap_or_default();
+            exprs.push(Expr::Binary {
+                left: Box::new(Expr::Column {
+                    table: Some(infos[table].name.clone()),
+                    name,
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(Expr::Literal(value_to_literal(value.clone()))),
+            });
+        }
+        table_constants[table] = conjoin_expressions(exprs);
+    }
+
+    // WHERE conjuncts referencing exactly one table also restrict that table.
+    let mut table_filters: Vec<Vec<Expr>> = vec![Vec::new(); n];
+    for conjunct in &conjuncts {
+        if let Some(tables) = expr_table_indices(conjunct, &infos)
+            && tables.len() == 1
+        {
+            let table = *tables.iter().next().unwrap();
+            table_filters[table].push((*conjunct).clone());
+        }
+    }
+    let table_filters: Vec<Option<Expr>> = table_filters
+        .into_iter()
+        .enumerate()
+        .map(|(table, mut exprs)| {
+            if let Some(constant) = &table_constants[table] {
+                exprs.push(constant.clone());
+            }
+            conjoin_expressions(exprs)
+        })
+        .collect();
+
+    let mut order: Vec<usize> = Vec::with_capacity(reorder_len);
+    let mut remaining: Vec<usize> = (0..reorder_len).collect();
+    while !remaining.is_empty() {
+        let mut best: Option<(usize, i64)> = None;
+        for &candidate in &remaining {
+            let filtered =
+                estimate_table_rows(&infos[candidate], table_filters[candidate].as_ref(), needed);
+            let cost = if order.is_empty() {
+                filtered
+            } else {
+                estimate_probe_rows(&infos, candidate, &order, combined.as_ref(), &edges)
+                    .unwrap_or(filtered)
+                    .min(filtered)
+            };
+            if best.is_none_or(|(_, best_cost)| cost < best_cost) {
+                best = Some((candidate, cost));
+            }
+        }
+        let chosen = best.map_or(remaining[0], |(candidate, _)| candidate);
+        order.push(chosen);
+        remaining.retain(|&candidate| candidate != chosen);
+    }
+    order.extend(reorder_len..n);
+    if order
+        .iter()
+        .enumerate()
+        .all(|(position, &original)| position == original)
+    {
+        return None;
+    }
+    let tables = reorder_tables(from, &order, &infos, &edges, reorder_len)?;
+    Some(JoinOrder {
+        order,
+        tables,
+        constants: table_constants,
+    })
+}
+
+fn table_qualifier(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Column { table, .. } => table.as_deref(),
+        Expr::Collate { expr, .. } | Expr::Parenthesized(expr) => table_qualifier(expr),
+        _ => None,
+    }
+}
+
+/// Rearranges the FROM list into `order` and reattaches each ON constraint to
+/// the table that completes it.
+fn reorder_tables(
+    from: &[TableRef],
+    order: &[usize],
+    infos: &[TableInfo],
+    edges: &[ColumnEdge],
+    reorder_len: usize,
+) -> Option<Vec<TableRef>> {
+    let mut position_of = vec![0usize; from.len()];
+    for (position, &original) in order.iter().enumerate() {
+        position_of[original] = position;
+    }
+    let mut attached: Vec<Vec<Expr>> = vec![Vec::new(); from.len()];
+    for table_ref in from.iter().take(reorder_len) {
+        let Some(on) = join_on(table_ref) else {
+            continue;
+        };
+        let tables = expr_table_indices(on, infos)?;
+        let latest = tables.iter().map(|&table| position_of[table]).max()?;
+        if latest == 0 {
+            // A condition on the first table alone belongs in its scan filter,
+            // which this path does not reorder.
+            return None;
+        }
+        let target = order[latest];
+        attached[target].push(on.clone());
+    }
+    let mut tables = Vec::with_capacity(from.len());
+    for (position, &original) in order.iter().enumerate() {
+        let mut table_ref = from[original].clone();
+        if original >= reorder_len {
+            tables.push(table_ref);
+            continue;
+        }
+        let mut combined = conjoin_expressions(std::mem::take(&mut attached[original]));
+        if combined.is_none() && position > 0 {
+            // A table joined through a transitive equality (A=B AND B=C)
+            // gets an explicit probe equality against an earlier table.
+            let earlier: BTreeSet<usize> = order[..position].iter().copied().collect();
+            'candidate: for column in 0..infos[original].columns.len() {
+                let mut seen = vec![(original, column)];
+                let mut index = 0usize;
+                while index < seen.len() {
+                    let node = seen[index];
+                    index += 1;
+                    if earlier.contains(&node.0) {
+                        let left = Expr::Column {
+                            table: Some(infos[node.0].name.clone()),
+                            name: infos[node.0].columns[node.1].clone(),
+                        };
+                        let right = Expr::Column {
+                            table: Some(infos[original].name.clone()),
+                            name: infos[original].columns[column].clone(),
+                        };
+                        combined = Some(Expr::Binary {
+                            left: Box::new(left),
+                            op: BinaryOp::Eq,
+                            right: Box::new(right),
+                        });
+                        break 'candidate;
+                    }
+                    for &(edge_left, edge_right) in edges {
+                        let next = if edge_left == node {
+                            edge_right
+                        } else if edge_right == node {
+                            edge_left
+                        } else {
+                            continue;
+                        };
+                        if !seen.contains(&next) {
+                            seen.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        table_ref.on.clone_from(&combined);
+        table_ref.constraint = match combined {
+            Some(expr) => JoinConstraint::On(expr),
+            None => JoinConstraint::None,
+        };
+        tables.push(table_ref);
+    }
+    Some(tables)
+}
+
+/// Restores a loaded source's table and column order to the original FROM
+/// order after joining in a reordered sequence.
+fn restore_source_order(source: &mut Source, order: &[usize]) {
+    let n = order.len();
+    if source.tables.len() != n {
+        return;
+    }
+    let mut position_of = vec![0usize; n];
+    for (position, &original) in order.iter().enumerate() {
+        position_of[original] = position;
+    }
+    let widths: Vec<usize> = source
+        .tables
+        .iter()
+        .map(|table| table.columns.len())
+        .collect();
+    let mut slots: Vec<Option<SourceTable>> = std::mem::take(&mut source.tables)
+        .into_iter()
+        .map(Some)
+        .collect();
+    source.tables = (0..n)
+        .map(|original| slots[position_of[original]].take().unwrap())
+        .collect();
+    for row in &mut source.rows {
+        let mut segments: Vec<Vec<Value>> = Vec::with_capacity(n);
+        let mut offset = 0usize;
+        for width in &widths {
+            let end = (offset + *width).min(row.values.len());
+            segments.push(row.values.get(offset..end).unwrap_or(&[]).to_vec());
+            offset += *width;
+        }
+        let mut values = Vec::with_capacity(row.values.len());
+        for original in 0..n {
+            values.extend(segments[position_of[original]].iter().cloned());
+        }
+        row.values = values;
+        if row.rowids.len() == n {
+            let old = row.rowids.clone();
+            row.rowids = (0..n).map(|original| old[position_of[original]]).collect();
+        }
+    }
+}
+
 /// Loads the FROM clause, joining tables left to right.
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn load_from(
@@ -1934,22 +3700,44 @@ pub(in crate::exec) fn load_from_hinted(
         return load_source(pager, &from[0], filter, outer, row_cap, order, needed);
     }
 
-    // Push WHERE conjuncts that only touch the first table into its scan.
-    // RIGHT and FULL joins can keep first-table rows that the WHERE clause
-    // later rejects, so the pushdown would change which rows are NULL-extended.
-    let has_right_or_full = from
+    // Reorder an all-inner join when statistics show a cheaper starting
+    // table; the ON constraints are reattached to the table that completes
+    // them and the result columns are restored to FROM order at the end.
+    let planned = join_order(pager, from, filter, needed);
+    let order_indices: Vec<usize> = planned.as_ref().map_or_else(
+        || (0..from.len()).collect(),
+        |planned| planned.order.clone(),
+    );
+    let tables_ref: Vec<TableRef> = planned
+        .as_ref()
+        .map_or_else(|| from.to_vec(), |planned| planned.tables.clone());
+    let constants: Vec<Option<Expr>> = planned.as_ref().map_or_else(
+        || vec![None; from.len()],
+        |planned| planned.constants.clone(),
+    );
+
+    // Push WHERE conjuncts (and propagated constants) that only touch the
+    // first table into its scan. RIGHT and FULL joins can keep first-table
+    // rows that the WHERE clause later rejects, so the pushdown would change
+    // which rows are NULL-extended.
+    let has_right_or_full = tables_ref
         .iter()
         .skip(1)
         .any(|table| matches!(table.join, JoinKind::Right | JoinKind::Full));
-    let first_filter = if !has_right_or_full && from[0].table_name().is_some() {
-        let first_name = from[0].display_name();
-        let pushed: Vec<&Expr> = filter
+    let first_index = order_indices[0];
+    let first_filter = if !has_right_or_full && tables_ref[0].table_name().is_some() {
+        let first_name = tables_ref[0].display_name();
+        let mut pushed: Vec<Expr> = filter
             .map(split_conjuncts)
             .unwrap_or_default()
             .into_iter()
             .filter(|conjunct| only_references(conjunct, first_name))
+            .cloned()
             .collect();
-        combine_conjuncts(&pushed)
+        if let Some(constant) = &constants[first_index] {
+            pushed.push(constant.clone());
+        }
+        conjoin_expressions(pushed)
     } else {
         None
     };
@@ -1961,8 +3749,9 @@ pub(in crate::exec) fn load_from_hinted(
             rowids: Vec::new(),
         }],
     };
-    for table_ref in from {
-        if source.tables.is_empty() {
+    for (position, table_ref) in tables_ref.iter().enumerate() {
+        let original_index = order_indices[position];
+        if position == 0 {
             source = load_source(
                 pager,
                 table_ref,
@@ -1970,7 +3759,7 @@ pub(in crate::exec) fn load_from_hinted(
                 outer,
                 None,
                 &[],
-                None,
+                needed,
             )?;
             continue;
         }
@@ -2010,13 +3799,18 @@ pub(in crate::exec) fn load_from_hinted(
                 apply_merges(&mut source.tables, &pairs, table_ref.join);
                 continue;
             }
-            let right =
-                with_database(pager, target, |sub| scan_table(sub, &info, None, &[], None))?;
+            let constant_filter = constants[original_index].as_ref();
+            let right = with_database(pager, target, |sub| {
+                scan_table(sub, &info, constant_filter, &[], None)
+            })?;
             source = join(source, right, table_ref, outer, pager)?;
         } else {
             let right = load_source(pager, table_ref, None, outer, None, &[], None)?;
             source = join(source, right, table_ref, outer, pager)?;
         }
+    }
+    if planned.is_some() {
+        restore_source_order(&mut source, &order_indices);
     }
     Ok(source)
 }
@@ -2117,9 +3911,6 @@ pub(in crate::exec) fn readable_indexes(
         let Ok(create) = parser::parse_index_def(sql) else {
             continue;
         };
-        if create.filter.is_some() {
-            continue;
-        }
         let mut column_indices = Vec::with_capacity(create.columns.len());
         let mut terms = Vec::with_capacity(create.columns.len());
         let mut resolved = true;
@@ -2143,6 +3934,7 @@ pub(in crate::exec) fn readable_indexes(
                 key_info,
                 unique: create.unique,
                 pk_suffix,
+                filter: create.filter.clone().map(Box::new),
             });
         }
     }
@@ -2185,6 +3977,74 @@ pub(in crate::exec) fn comparison_collation(
         .or_else(|| column_declared_collation(left, columns, collations))
         .or_else(|| column_declared_collation(right, columns, collations))
         .unwrap_or_default()
+}
+
+/// Whether a partial index's filter is implied by a query filter.
+pub(in crate::exec) fn index_applies(
+    info: &TableInfo,
+    index: &IndexInfo,
+    filter: Option<&Expr>,
+) -> bool {
+    let Some(index_filter) = index.filter.as_deref() else {
+        return true;
+    };
+    let Some(filter) = filter else {
+        return false;
+    };
+    filter_implies(filter, index_filter, info)
+}
+
+/// Top-level AND conjuncts, looking through parentheses.
+fn peeled_conjuncts(expr: &Expr) -> Vec<&Expr> {
+    match peel(expr) {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            let mut conjuncts = peeled_conjuncts(left);
+            conjuncts.extend(peeled_conjuncts(right));
+            conjuncts
+        }
+        other => vec![other],
+    }
+}
+
+/// Whether `query` implies `target` for the planner: every AND-conjunct of
+/// `target` must appear syntactically among the query's conjuncts (mirrored
+/// comparisons and parentheses are normalized). Like SQLite's
+/// `sqlite3ExprImpliesExpr`, this is deliberate: `a = 60` does not prove
+/// `a > 50` even though mathematically it does.
+fn filter_implies(query: &Expr, target: &Expr, info: &TableInfo) -> bool {
+    let query_conjuncts = peeled_conjuncts(query);
+    let target_conjuncts = peeled_conjuncts(target);
+    target_conjuncts
+        .iter()
+        .all(|target| conjunct_implied(&query_conjuncts, target, info))
+}
+
+fn conjunct_implied(query: &[&Expr], target: &Expr, info: &TableInfo) -> bool {
+    let target = peel(target);
+    query.iter().any(|candidate| {
+        let candidate = peel(candidate);
+        if candidate == target {
+            return true;
+        }
+        match (
+            comparison_term(candidate, &info.columns, &info.collations),
+            comparison_term(target, &info.columns, &info.collations),
+        ) {
+            (
+                Some((left_column, left, left_collation)),
+                Some((right_column, right, right_collation)),
+            ) => {
+                left_column.eq_ignore_ascii_case(right_column)
+                    && left == right
+                    && left_collation == right_collation
+            }
+            _ => false,
+        }
+    })
 }
 
 /// Extracts rowid bounds from `rowid BETWEEN ..`, comparisons and their

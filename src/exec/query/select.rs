@@ -516,6 +516,14 @@ pub(in crate::exec) fn try_vector_select(
         collations: info.collations.clone(),
         affinities: info.affinities.clone(),
     };
+    if select
+        .filter
+        .as_ref()
+        .is_some_and(|filter| or_probes(filter, &info, None).is_some())
+    {
+        // OR-by-union returns rows in branch order, not table order.
+        return Ok(None);
+    }
     let bounds = select
         .filter
         .as_ref()
@@ -524,10 +532,16 @@ pub(in crate::exec) fn try_vector_select(
         && select
             .filter
             .as_ref()
-            .is_some_and(|filter| best_index_range(filter, &info).is_some())
+            .is_some_and(|filter| best_index_range(filter, &info, None, None).is_some())
     {
         // An index probe returns rows in index order, which the scan cannot
         // reproduce: keep the old path.
+        return Ok(None);
+    }
+    let needed = NeededColumns::collect(select);
+    if preferred_covering_index(&info, &needed, select.filter.as_ref()).is_some() {
+        // A covering index scan returns rows in index order; the vectorized
+        // scan walks the table in rowid order.
         return Ok(None);
     }
 

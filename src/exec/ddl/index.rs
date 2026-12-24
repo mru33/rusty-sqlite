@@ -38,14 +38,11 @@ pub(in crate::exec) fn load_indexes(
                 key_info,
                 unique: true,
                 pk_suffix,
+                filter: None,
             });
             continue;
         };
         let create = parser::parse_index_def(sql)?;
-        if create.filter.is_some() {
-            // Partial indexes are kept in the schema but not used for reads.
-            continue;
-        }
         let mut column_indices = Vec::with_capacity(create.columns.len());
         let mut terms = Vec::with_capacity(create.columns.len());
         for term in &create.columns {
@@ -64,6 +61,7 @@ pub(in crate::exec) fn load_indexes(
             key_info,
             unique: create.unique,
             pk_suffix,
+            filter: create.filter.clone().map(Box::new),
         });
     }
     Ok(indexes)
@@ -118,13 +116,55 @@ pub(in crate::exec) fn index_record_for(
     record
 }
 
+/// Whether a row belongs in an index, honoring a partial index's filter.
+fn index_matches(
+    pager: &mut Pager,
+    index: &IndexInfo,
+    values: &[Value],
+    rowid: Option<i64>,
+    def: &TableDef,
+) -> Result<bool> {
+    let Some(filter) = index.filter.as_deref() else {
+        return Ok(true);
+    };
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let collations = column_collations(def)?;
+    let affinities = column_affinities(def);
+    let table = eval::TableRow {
+        name: "",
+        columns: &columns,
+        values,
+        collations: &collations,
+        affinities: &affinities,
+        rowid,
+        has_rowid: rowid.is_some(),
+        hidden: &[],
+        merged: Vec::new(),
+        aux: None,
+    };
+    let scope = [table];
+    let context = eval::RowContext::new(&scope);
+    let mut hooks = ExecutorHooks { pager };
+    Ok(eval::is_truthy(&eval::eval_with(
+        filter, &context, &mut hooks,
+    )?))
+}
+
 pub(in crate::exec) fn insert_index_entries(
     pager: &mut Pager,
     indexes: &[IndexInfo],
     values: &[Value],
     rowid: Option<i64>,
+    def: &TableDef,
 ) -> Result<()> {
     for index in indexes {
+        if !index_matches(pager, index, values, rowid, def)? {
+            continue;
+        }
         let payload = record::encode_with(
             &index_record_for(index, values, rowid),
             pager.header().text_encoding,
@@ -140,8 +180,12 @@ pub(in crate::exec) fn delete_index_entries(
     indexes: &[IndexInfo],
     values: &[Value],
     rowid: Option<i64>,
+    def: &TableDef,
 ) -> Result<()> {
     for index in indexes {
+        if !index_matches(pager, index, values, rowid, def)? {
+            continue;
+        }
         let payload = record::encode_with(
             &index_record_for(index, values, rowid),
             pager.header().text_encoding,
@@ -200,7 +244,8 @@ pub(in crate::exec) fn index_key_exists(
 
 /// Fills a freshly created index tree from the table. For a unique index the
 /// first duplicate key fails the statement with SQLite's constraint message,
-/// leaving the statement rollback to remove the new tree.
+/// leaving the statement rollback to remove the new tree. Partial indexes only
+/// include rows matching their filter.
 #[allow(clippy::too_many_arguments)]
 fn populate_index(
     pager: &mut Pager,
@@ -212,14 +257,26 @@ fn populate_index(
     key_info: &KeyInfo,
     unique: bool,
     table_name: &str,
+    filter: Option<&Expr>,
 ) -> Result<()> {
     let encoding = pager.header().text_encoding;
     let unique_columns: Vec<String> = column_indices
         .iter()
         .map(|&index| def.columns[index].name.clone())
         .collect();
+    let filter_index = IndexInfo {
+        root: index_root,
+        column_indices: column_indices.to_vec(),
+        key_info: key_info.clone(),
+        unique,
+        pk_suffix: pk_suffix.to_vec(),
+        filter: filter.cloned().map(Box::new),
+    };
     if def.without_rowid {
         for values in load_without_rowid_rows(pager, table_root, def)?.1 {
+            if !index_matches(pager, &filter_index, &values, None, def)? {
+                continue;
+            }
             if unique
                 && let Some(key) = index_key(&values, column_indices)
                 && key_exists(pager, index_root, &key, key_info)?
@@ -236,6 +293,9 @@ fn populate_index(
         }
     } else {
         for (rowid, values) in load_rows_with_alias(pager, table_root, def)?.1 {
+            if !index_matches(pager, &filter_index, &values, Some(rowid), def)? {
+                continue;
+            }
             if unique
                 && let Some(key) = index_key(&values, column_indices)
                 && key_exists(pager, index_root, &key, key_info)?
@@ -251,6 +311,7 @@ fn populate_index(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIndex) -> Result<()> {
     ensure_writable_schema(pager, create.schema.as_deref())?;
     if create.table.eq_ignore_ascii_case("sqlite_master")
@@ -278,9 +339,6 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
             "table {} may not be indexed",
             internal.name
         )));
-    }
-    if create.unique && create.filter.is_some() {
-        return Err(Error::Unsupported("UNIQUE partial indexes"));
     }
     let entries = schema::load(pager)?;
     if create.name.to_ascii_lowercase().starts_with("sqlite_") {
@@ -326,6 +384,7 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
         &key_info,
         create.unique,
         &create.table,
+        create.filter.as_ref(),
     )?;
 
     let schema_rowid = max_rowid(pager, 1)?

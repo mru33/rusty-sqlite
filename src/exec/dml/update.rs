@@ -319,7 +319,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             }
         }
 
-        delete_index_entries(pager, &indexes, &current, Some(rowid))?;
+        delete_index_entries(pager, &indexes, &current, Some(rowid), &def)?;
         let mut conflicted = false;
         let mut replaced_indexes: Vec<usize> = Vec::new();
         loop {
@@ -341,7 +341,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             };
             match action {
                 ConflictAction::Ignore => {
-                    insert_index_entries(pager, &indexes, &current, Some(rowid))?;
+                    insert_index_entries(pager, &indexes, &current, Some(rowid), &def)?;
                     conflicted = true;
                     break;
                 }
@@ -360,7 +360,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                         alias_index,
                         fire,
                     )? {
-                        insert_index_entries(pager, &indexes, &current, Some(rowid))?;
+                        insert_index_entries(pager, &indexes, &current, Some(rowid), &def)?;
                         let message = ConflictSource::Index(position).message(
                             &update.table,
                             &def,
@@ -374,7 +374,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 other => {
                     // FAIL keeps this row unchanged, so restore the index
                     // entries deleted before the conflict check.
-                    insert_index_entries(pager, &indexes, &current, Some(rowid))?;
+                    insert_index_entries(pager, &indexes, &current, Some(rowid), &def)?;
                     let message = ConflictSource::Index(position).message(
                         &update.table,
                         &def,
@@ -410,7 +410,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             }
         }
 
-        insert_index_entries(pager, &indexes, &resolved, Some(new_rowid))?;
+        insert_index_entries(pager, &indexes, &resolved, Some(new_rowid), &def)?;
         BtreeWriter::table(pager, root).delete_row(rowid)?;
         let payload = encode_stored(&def, &new_values, pager.header().text_encoding);
         BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;

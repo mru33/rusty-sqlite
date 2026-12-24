@@ -270,16 +270,6 @@ pub(in crate::exec) fn only_references(expr: &Expr, table: &str) -> bool {
     }
 }
 
-pub(in crate::exec) fn combine_conjuncts(conjuncts: &[&Expr]) -> Option<Expr> {
-    let mut iter = conjuncts.iter();
-    let first = (*iter.next()?).clone();
-    Some(iter.fold(first, |left, right| Expr::Binary {
-        left: Box::new(left),
-        op: BinaryOp::And,
-        right: Box::new((*right).clone()),
-    }))
-}
-
 /// The (table, local column) holding a global column index.
 pub(in crate::exec) fn locate_column(tables: &[SourceTable], mut global: usize) -> (usize, usize) {
     for (index, table) in tables.iter().enumerate() {

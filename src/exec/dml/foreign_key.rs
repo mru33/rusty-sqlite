@@ -67,6 +67,7 @@ pub(in crate::exec) fn parent_unique_indexes(
                 key_info,
                 unique: true,
                 pk_suffix,
+                filter: None,
             });
             continue;
         }
@@ -82,6 +83,7 @@ pub(in crate::exec) fn parent_unique_indexes(
             key_info,
             unique: true,
             pk_suffix,
+            filter: None,
         });
     }
     for index_entry in entries.iter().filter(|candidate| {
@@ -122,6 +124,7 @@ pub(in crate::exec) fn parent_unique_indexes(
             key_info,
             unique: true,
             pk_suffix,
+            filter: None,
         });
     }
     Ok(indexes)

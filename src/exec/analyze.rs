@@ -1,7 +1,7 @@
-//! `ANALYZE`: populate `sqlite_stat1` with row and index distributions.
+//! `ANALYZE`: populate `sqlite_stat1` and `sqlite_stat4` with row, index
+//! and key-sample distributions.
 //!
-//! The planner reads the same table through [`super::query::Statistics`].
-//! `sqlite_stat4` samples are not collected yet.
+//! The planner reads the same tables through [`super::query::Statistics`].
 
 use crate::{
     error::{Error, Result},
@@ -19,7 +19,10 @@ use super::{QueryResult, index_key_info};
 
 /// Name of the statistics table.
 const STAT1: &str = "sqlite_stat1";
-const STAT1_SQL: &str = "CREATE TABLE sqlite_stat1(tbl,idx,stat)";
+/// Name of the sampled statistics table.
+const STAT4: &str = "sqlite_stat4";
+/// Maximum number of samples collected per index.
+const MAX_SAMPLES: usize = 64;
 
 /// Runs `ANALYZE [schema.]name`.
 ///
@@ -74,10 +77,20 @@ pub fn analyze(
         }
     }
 
-    let stat_root = ensure_stat1(pager)?;
+    let stat_root = ensure_stat_table(pager, STAT1, "CREATE TABLE sqlite_stat1(tbl,idx,stat)")?;
     clear_stat_rows(pager, stat_root, &tables, only_index.as_ref())?;
+    let sample_root = ensure_stat_table(
+        pager,
+        STAT4,
+        "CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)",
+    )?;
+    clear_stat_rows(pager, sample_root, &tables, only_index.as_ref())?;
 
     let mut next_rowid = crate::storage::btree::max_rowid(pager, stat_root)?
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or(Error::Full)?;
+    let mut next_rowid4 = crate::storage::btree::max_rowid(pager, sample_root)?
         .unwrap_or(0)
         .checked_add(1)
         .ok_or(Error::Full)?;
@@ -96,6 +109,10 @@ pub fn analyze(
             .cloned()
             .collect();
         let table_rows = count_table_rows(pager, table_entry, def.without_rowid)?;
+        if table_rows == 0 {
+            // An empty table is omitted from sqlite_stat1/stat4 entirely.
+            continue;
+        }
         if def.without_rowid {
             // The table's own primary-key index is reported under the table
             // name, exactly as SQLite does.
@@ -124,6 +141,16 @@ pub fn analyze(
                         Some(&table_entry.name),
                         &tokens,
                     )?;
+                    insert_samples(
+                        pager,
+                        sample_root,
+                        &mut next_rowid4,
+                        &table_entry.name,
+                        &table_entry.name,
+                        table_entry.root_page,
+                        &key_info,
+                        terms.len(),
+                    )?;
                 }
             }
             for index in &indexes {
@@ -140,6 +167,16 @@ pub fn analyze(
                     &table_entry.name,
                     Some(&index.name),
                     &tokens,
+                )?;
+                insert_samples(
+                    pager,
+                    sample_root,
+                    &mut next_rowid4,
+                    &table_entry.name,
+                    &index.name,
+                    index.root_page,
+                    &key_info,
+                    prefix,
                 )?;
             }
             continue;
@@ -170,6 +207,16 @@ pub fn analyze(
                 Some(&index.name),
                 &tokens,
             )?;
+            insert_samples(
+                pager,
+                sample_root,
+                &mut next_rowid4,
+                &table_entry.name,
+                &index.name,
+                index.root_page,
+                &key_info,
+                prefix,
+            )?;
         }
     }
 
@@ -179,9 +226,9 @@ pub fn analyze(
     })
 }
 
-/// Root page of `sqlite_stat1`, creating the table when it does not exist.
-fn ensure_stat1(pager: &mut Pager) -> Result<u32> {
-    if let Ok(root) = stat1_root(pager) {
+/// Root page of a statistics table, creating it when it does not exist.
+fn ensure_stat_table(pager: &mut Pager, name: &str, sql: &str) -> Result<u32> {
+    if let Ok(root) = stat_table_root(pager, name) {
         return Ok(root);
     }
     let root = create_empty_tree(pager, TreeKind::Table)?;
@@ -191,23 +238,23 @@ fn ensure_stat1(pager: &mut Pager) -> Result<u32> {
         .ok_or(Error::Full)?;
     let payload = record::encode(&[
         Value::Text("table".to_owned()),
-        Value::Text(STAT1.to_owned()),
-        Value::Text(STAT1.to_owned()),
+        Value::Text(name.to_owned()),
+        Value::Text(name.to_owned()),
         Value::Integer(i64::from(root)),
-        Value::Text(STAT1_SQL.to_owned()),
+        Value::Text(sql.to_owned()),
     ]);
     BtreeWriter::table(pager, 1).insert_row(rowid, &payload)?;
     pager.bump_schema_cookie();
     Ok(root)
 }
 
-fn stat1_root(pager: &mut Pager) -> Result<u32> {
+fn stat_table_root(pager: &mut Pager, name: &str) -> Result<u32> {
     let entries = schema::load(pager)?;
     entries
         .iter()
-        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(STAT1))
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(name))
         .map(|entry| entry.root_page)
-        .ok_or_else(|| Error::TableNotFound(STAT1.to_owned()))
+        .ok_or_else(|| Error::TableNotFound(name.to_owned()))
 }
 
 /// Deletes the rows ANALYZE is about to replace.
@@ -266,6 +313,141 @@ fn insert_stat_row(
     ]);
     BtreeWriter::table(pager, stat_root).insert_row(*next_rowid, &payload)?;
     *next_rowid = next_rowid.checked_add(1).ok_or(Error::Full)?;
+    Ok(())
+}
+
+/// Samples an index into `sqlite_stat4`.
+///
+/// Like SQLite, the table keeps one sample from each distinct leading-key
+/// value (up to [`MAX_SAMPLES`]), preferring the most frequent groups, and
+/// records exact prefix counts for each sample.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn insert_samples(
+    pager: &mut Pager,
+    sample_root: u32,
+    next_rowid: &mut i64,
+    table: &str,
+    index: &str,
+    root: u32,
+    key_info: &crate::storage::keyinfo::KeyInfo,
+    prefix: usize,
+) -> Result<()> {
+    if prefix == 0 {
+        return Ok(());
+    }
+    let encoding = pager.header().text_encoding;
+    let mut entries: Vec<Vec<Value>> = Vec::new();
+    let mut cursor = IndexCursor::seek(pager, root, &[])?;
+    while let Some(row) = cursor.next_row() {
+        entries.push(record::parse_with(&row?, encoding)?);
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    // Contiguous groups sharing the first key column.
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < entries.len() {
+        let mut end = start + 1;
+        while end < entries.len()
+            && key_info.compare_prefix(&entries[start][..1], &entries[end])
+                == std::cmp::Ordering::Equal
+        {
+            end += 1;
+        }
+        groups.push((start, end));
+        start = end;
+    }
+    let picked: Vec<usize> = if groups.len() <= MAX_SAMPLES {
+        groups.iter().map(|&(start, _)| start).collect()
+    } else {
+        let mut by_size: Vec<usize> = (0..groups.len()).collect();
+        by_size.sort_by_key(|&position| std::cmp::Reverse(groups[position].1 - groups[position].0));
+        let top = MAX_SAMPLES / 2;
+        let mut chosen = std::collections::BTreeSet::new();
+        for &position in by_size.iter().take(top) {
+            chosen.insert(groups[position].0);
+        }
+        let remaining = MAX_SAMPLES - top;
+        let step = groups.len().div_ceil(remaining).max(1);
+        for position in (0..groups.len()).step_by(step) {
+            if chosen.len() >= MAX_SAMPLES {
+                break;
+            }
+            chosen.insert(groups[position].0);
+        }
+        chosen.into_iter().collect()
+    };
+
+    for position in picked {
+        let sample = &entries[position];
+        let mut neq = Vec::with_capacity(prefix);
+        let mut less = Vec::with_capacity(prefix);
+        let mut distinct_less = Vec::with_capacity(prefix);
+        for width in 1..=prefix {
+            let width = width.min(sample.len());
+            if width == 0 {
+                neq.push(1);
+                less.push(0);
+                distinct_less.push(0);
+                continue;
+            }
+            let prefix_values = &sample[..width];
+            let mut low = position;
+            while low > 0
+                && key_info.compare_prefix(prefix_values, &entries[low - 1])
+                    == std::cmp::Ordering::Equal
+            {
+                low -= 1;
+            }
+            let mut high = position + 1;
+            while high < entries.len()
+                && key_info.compare_prefix(prefix_values, &entries[high])
+                    == std::cmp::Ordering::Equal
+            {
+                high += 1;
+            }
+            neq.push((high - low) as i64);
+            less.push(low as i64);
+            let mut distinct = 0i64;
+            let mut index = 0usize;
+            while index < low {
+                let group = &entries[index];
+                let group_width = width.min(group.len());
+                let group_prefix = &group[..group_width];
+                index += 1;
+                while index < low
+                    && key_info.compare_prefix(group_prefix, &entries[index])
+                        == std::cmp::Ordering::Equal
+                {
+                    index += 1;
+                }
+                distinct += 1;
+            }
+            distinct_less.push(distinct);
+        }
+        let join = |values: &[i64]| {
+            values
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let payload = record::encode_with(
+            &[
+                Value::Text(table.to_owned()),
+                Value::Text(index.to_owned()),
+                Value::Text(join(&neq)),
+                Value::Text(join(&less)),
+                Value::Text(join(&distinct_less)),
+                Value::Blob(record::encode_with(sample, encoding)),
+            ],
+            encoding,
+        );
+        BtreeWriter::table(pager, sample_root).insert_row(*next_rowid, &payload)?;
+        *next_rowid = next_rowid.checked_add(1).ok_or(Error::Full)?;
+    }
     Ok(())
 }
 
@@ -363,11 +545,17 @@ fn index_tokens(
     let mut tokens = Vec::with_capacity(prefix + 1);
     tokens.push(total);
     for count in distinct {
-        if count <= 0 {
-            tokens.push(1);
+        // SQLite rounds up, but keeps an average just above 1 (<= 1.1) at 1
+        // so a slightly skewed column is not over-estimated.
+        let mut value = if count <= 0 {
+            1
         } else {
-            tokens.push((total + count - 1) / count);
+            (total + count - 1) / count
+        };
+        if value == 2 && total * 10 <= count * 11 {
+            value = 1;
         }
+        tokens.push(value);
     }
     Ok(tokens)
 }

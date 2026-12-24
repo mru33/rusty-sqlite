@@ -108,7 +108,7 @@ pub(in crate::exec) fn insert_without_rowid_row(
     let payload = without_rowid_payload(def, values, pager.header().text_encoding);
     let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
     BtreeWriter::index_with_key_info(pager, root, key_info).insert_entry(&payload)?;
-    insert_index_entries(pager, indexes, values, None)
+    insert_index_entries(pager, indexes, values, None, def)
 }
 
 /// Deletes one row from a WITHOUT ROWID table and its secondary indexes.
@@ -119,7 +119,7 @@ pub(in crate::exec) fn delete_without_rowid_row(
     indexes: &[IndexInfo],
     values: &[Value],
 ) -> Result<()> {
-    delete_index_entries(pager, indexes, values, None)?;
+    delete_index_entries(pager, indexes, values, None, def)?;
     let payload = without_rowid_payload(def, values, pager.header().text_encoding);
     let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
     if !BtreeWriter::index_with_key_info(pager, root, key_info).delete_entry(&payload)? {
@@ -759,7 +759,7 @@ pub(in crate::exec) fn execute_insert_without_rowid(
                 let payload = without_rowid_payload(def, &values, pager.header().text_encoding);
                 BtreeWriter::index_with_key_info(pager, root, table_key.clone())
                     .insert_entry(&payload)?;
-                insert_index_entries(pager, &indexes, &values, None)?;
+                insert_index_entries(pager, &indexes, &values, None, def)?;
                 inserted = true;
                 break;
             };
