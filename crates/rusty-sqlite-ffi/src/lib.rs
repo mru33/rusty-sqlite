@@ -99,6 +99,14 @@ pub use config::{
     sqlite3_limit, sqlite3_log, sqlite3_progress_handler, sqlite3_set_clientdata,
     sqlite3_set_errmsg, sqlite3_system_errno, sqlite3_txn_state,
 };
+pub use config::{
+    SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE,
+    SQLITE_FCNTL_MMAP_SIZE, SQLITE_FCNTL_PERSIST_WAL, SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_SYNC,
+    SQLITE_FCNTL_SYNC_OMITTED, SQLITE_FCNTL_TEMPNAME, SQLITE_FCNTL_VFSNAME,
+    SQLITE_FCNTL_WAL_BLOCK_SIZE, SQLITE_LOCK_EXCLUSIVE, SQLITE_LOCK_NONE, SQLITE_LOCK_PENDING,
+    SQLITE_LOCK_RESERVED, SQLITE_LOCK_SHARED, sqlite3_db_cacheflush, sqlite3_file_control,
+    sqlite3_setlk_timeout,
+};
 pub use db::{
     sqlite3, sqlite3_busy_timeout, sqlite3_changes, sqlite3_changes64, sqlite3_close,
     sqlite3_close_v2, sqlite3_db_name, sqlite3_errcode, sqlite3_errmsg, sqlite3_errstr,

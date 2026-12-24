@@ -700,3 +700,237 @@ pub unsafe extern "C" fn sqlite3_log(
     // message is NUL-terminated.
     unsafe { callback(arg, error_code, message.as_ptr()) };
 }
+
+/// `sqlite3_file_control` op: report the current lock level.
+pub const SQLITE_FCNTL_LOCKSTATE: c_int = 1;
+/// `sqlite3_file_control` op: report the last OS error number.
+pub const SQLITE_FCNTL_LAST_ERRNO: c_int = 4;
+/// `sqlite3_file_control` op: hint the file size.
+pub const SQLITE_FCNTL_SIZE_HINT: c_int = 5;
+/// `sqlite3_file_control` op: report the OS file handle.
+pub const SQLITE_FCNTL_FILE_POINTER: c_int = 7;
+/// `sqlite3_file_control` op: flush file contents.
+pub const SQLITE_FCNTL_SYNC: c_int = 8;
+/// `sqlite3_file_control` op: the sync was omitted.
+pub const SQLITE_FCNTL_SYNC_OMITTED: c_int = 9;
+/// `sqlite3_file_control` op: report the temporary file name.
+pub const SQLITE_FCNTL_TEMPNAME: c_int = 11;
+/// `sqlite3_file_control` op: report the memory-mapped size.
+pub const SQLITE_FCNTL_MMAP_SIZE: c_int = 18;
+/// `sqlite3_file_control` op: report whether the WAL is kept after close.
+pub const SQLITE_FCNTL_PERSIST_WAL: c_int = 17;
+/// `sqlite3_file_control` op: report the VFS name.
+pub const SQLITE_FCNTL_VFSNAME: c_int = 20;
+/// `sqlite3_file_control` op: report the WAL block size.
+pub const SQLITE_FCNTL_WAL_BLOCK_SIZE: c_int = 16;
+
+/// Lock level: no lock held.
+pub const SQLITE_LOCK_NONE: c_int = 0;
+/// Lock level: shared lock.
+pub const SQLITE_LOCK_SHARED: c_int = 1;
+/// Lock level: reserved lock.
+pub const SQLITE_LOCK_RESERVED: c_int = 2;
+/// Lock level: pending lock.
+pub const SQLITE_LOCK_PENDING: c_int = 3;
+/// Lock level: exclusive lock.
+pub const SQLITE_LOCK_EXCLUSIVE: c_int = 4;
+
+/// Flushes dirty pages to disk without committing (`sqlite3_db_cacheflush`).
+///
+/// Returns `SQLITE_OK` when every dirty page reached the file, or the first
+/// error code. In WAL mode uncommitted pages are not written (the log is
+/// atomic at commit); committed data is already durable.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_cacheflush(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    let outcome = match db.pager.as_mut() {
+        Some(pager) => pager.cache_flush(),
+        None => return SQLITE_MISUSE,
+    };
+    match outcome {
+        Ok(()) => SQLITE_OK,
+        Err(err) => {
+            let code = crate::error::code_for(&err);
+            db.set_error(code, crate::error::message_for(&err));
+            code
+        }
+    }
+}
+
+/// Sets the timeout for blocking WAL locks (`sqlite3_setlk_timeout`).
+///
+/// `0` disables blocking, `-1` waits indefinitely and a positive value is a
+/// timeout in milliseconds. The value configures the pager's lock wait, like
+/// the busy timeout does for rollback-mode locks.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_setlk_timeout(
+    db: *mut sqlite3,
+    milliseconds: c_int,
+    _flags: c_int,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    let timeout = match milliseconds {
+        0 => Some(std::time::Duration::ZERO),
+        value if value < 0 => None,
+        value => Some(std::time::Duration::from_millis(value as u64)),
+    };
+    if let Some(pager) = db.pager.as_mut() {
+        pager.set_lock_timeout(timeout);
+    }
+    SQLITE_OK
+}
+
+/// Sends a control message to the database file's VFS layer
+/// (`sqlite3_file_control`).
+///
+/// Handles the operations this storage layer can answer
+/// ([`SQLITE_FCNTL_LOCKSTATE`], [`SQLITE_FCNTL_SIZE_HINT`],
+/// [`SQLITE_FCNTL_SYNC`], [`SQLITE_FCNTL_FILE_POINTER`],
+/// [`SQLITE_FCNTL_MMAP_SIZE`], [`SQLITE_FCNTL_PERSIST_WAL`],
+/// [`SQLITE_FCNTL_VFSNAME`], [`SQLITE_FCNTL_TEMPNAME`],
+/// [`SQLITE_FCNTL_WAL_BLOCK_SIZE`] and [`SQLITE_FCNTL_LAST_ERRNO`]); every
+/// other op returns `SQLITE_NOTFOUND`, as SQLite documents for a VFS that
+/// does not recognise it.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `name` must be NULL or a valid C
+/// string; `arg` must point to the type each op expects (or be NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_file_control(
+    db: *mut sqlite3,
+    name: *const c_char,
+    op: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    use crate::SQLITE_NOTFOUND;
+
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    if !name.is_null() {
+        // SAFETY: name is a valid C string per the caller contract.
+        let name = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
+        if !name.is_empty() && !name.eq_ignore_ascii_case(b"main") {
+            db.set_error(SQLITE_ERROR, "unknown database");
+            return SQLITE_ERROR;
+        }
+    }
+    let Some(pager) = db.pager.as_mut() else {
+        return SQLITE_MISUSE;
+    };
+    match op {
+        SQLITE_FCNTL_LOCKSTATE => {
+            if arg.is_null() {
+                return SQLITE_MISUSE;
+            }
+            // SAFETY: arg points to an int per the op contract.
+            unsafe { *arg.cast::<c_int>() = pager.lock_state() };
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_LAST_ERRNO => {
+            if !arg.is_null() {
+                // SAFETY: arg points to an int per the op contract.
+                unsafe { *arg.cast::<c_int>() = 0 };
+            }
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_SIZE_HINT => {
+            let size = if arg.is_null() {
+                0
+            } else {
+                // SAFETY: arg points to a sqlite3_int64 per the op contract.
+                u64::try_from(unsafe { *arg.cast::<i64>() }).unwrap_or(0)
+            };
+            match pager.size_hint(size) {
+                Ok(()) => SQLITE_OK,
+                Err(err) => crate::error::code_for(&err),
+            }
+        }
+        SQLITE_FCNTL_SYNC | SQLITE_FCNTL_SYNC_OMITTED => match pager.sync_file() {
+            Ok(()) => SQLITE_OK,
+            Err(err) => crate::error::code_for(&err),
+        },
+        SQLITE_FCNTL_FILE_POINTER => {
+            if arg.is_null() {
+                return SQLITE_MISUSE;
+            }
+            // SAFETY: arg points to an int per the op contract.
+            unsafe { *arg.cast::<c_int>() = pager.file_descriptor() };
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_MMAP_SIZE => {
+            if !arg.is_null() {
+                // SAFETY: arg points to a sqlite3_int64 per the op contract.
+                unsafe { *arg.cast::<i64>() = 0 };
+            }
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_PERSIST_WAL => {
+            if !arg.is_null() {
+                // SAFETY: arg points to an int per the op contract.
+                unsafe { *arg.cast::<c_int>() = 0 };
+            }
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_WAL_BLOCK_SIZE => {
+            if !arg.is_null() {
+                // SAFETY: arg points to an int per the op contract.
+                unsafe { *arg.cast::<c_int>() = 0 };
+            }
+            SQLITE_OK
+        }
+        SQLITE_FCNTL_VFSNAME => {
+            if arg.is_null() {
+                return SQLITE_MISUSE;
+            }
+            // The caller frees the string with sqlite3_free.
+            let text = crate::memory::alloc_bytes(b"unix\0");
+            // SAFETY: arg points to a char* per the op contract.
+            unsafe { *arg.cast::<*mut c_char>() = text };
+            if text.is_null() {
+                crate::SQLITE_NOMEM
+            } else {
+                SQLITE_OK
+            }
+        }
+        SQLITE_FCNTL_TEMPNAME => {
+            if arg.is_null() {
+                return SQLITE_MISUSE;
+            }
+            let path = pager
+                .path()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut bytes = cstring(path).into_bytes_with_nul();
+            bytes.shrink_to_fit();
+            let text = crate::memory::alloc_bytes(&bytes);
+            // SAFETY: arg points to a char* per the op contract.
+            unsafe { *arg.cast::<*mut c_char>() = text };
+            if text.is_null() {
+                crate::SQLITE_NOMEM
+            } else {
+                SQLITE_OK
+            }
+        }
+        _ => SQLITE_NOTFOUND,
+    }
+}

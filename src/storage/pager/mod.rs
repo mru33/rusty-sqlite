@@ -980,6 +980,74 @@ impl Pager {
                 .any(|database| database.pager().has_writes())
     }
 
+    /// Sets the busy timeout used when waiting for file locks.
+    ///
+    /// `None` waits forever, `Some(Duration::ZERO)` fails immediately.
+    pub fn set_lock_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.lock_config.set_busy_timeout(timeout);
+    }
+
+    /// The current database file lock level, numbered like SQLite's
+    /// `SQLITE_LOCK_*` constants (`1` shared, `4` exclusive).
+    #[must_use]
+    pub fn lock_state(&self) -> i32 {
+        match self.db_lock {
+            FileLock::Shared => 1,
+            FileLock::Exclusive => 4,
+        }
+    }
+
+    /// Extends the database file to at least `size` bytes.
+    ///
+    /// Used by `sqlite3_file_control(SQLITE_FCNTL_SIZE_HINT)`: it is only a
+    /// hint, so shrinking is not done (the file may hold committed pages).
+    pub fn size_hint(&mut self, size: u64) -> Result<()> {
+        let current = self.file.metadata()?.len();
+        if size > current {
+            self.file.set_len(size)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the database file to durable storage
+    /// (`sqlite3_file_control(SQLITE_FCNTL_SYNC)`).
+    pub fn sync_file(&self) -> Result<()> {
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// The OS file descriptor of the database file, when the platform has
+    /// one (`sqlite3_file_control(SQLITE_FCNTL_FILE_POINTER)`).
+    #[must_use]
+    pub fn file_descriptor(&self) -> i32 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            self.file.as_raw_fd()
+        }
+        #[cfg(not(unix))]
+        {
+            -1
+        }
+    }
+
+    /// Writes every dirty page to the database file without committing.
+    ///
+    /// The rollback journal already holds the original pages, so a crash
+    /// still rolls the transaction back. In WAL mode uncommitted pages are
+    /// left in the cache: the log only becomes durable at commit, and
+    /// committed data is already on disk.
+    pub fn cache_flush(&mut self) -> Result<()> {
+        for database in &mut self.attached {
+            database.pager_mut().cache_flush()?;
+        }
+        if self.is_memory() || self.wal.is_some() || self.dirty.is_empty() {
+            return Ok(());
+        }
+        let order: Vec<u32> = self.dirty.iter().copied().collect();
+        self.write_dirty_pages(&order)
+    }
+
     /// Frames in the WAL and already checkpointed frames, when the
     /// connection uses a write-ahead log.
     #[must_use]

@@ -786,6 +786,14 @@ pub unsafe extern "C" fn sqlite3_busy_timeout(db: *mut sqlite3, milliseconds: c_
     // SAFETY: db is a live handle per the caller contract.
     let handle = unsafe { &mut *db };
     handle.busy_timeout_ms = milliseconds.max(0);
+    if let Some(pager) = handle.pager.as_mut() {
+        // The busy timeout also governs file-lock waits.
+        pager.set_lock_timeout(if milliseconds <= 0 {
+            Some(std::time::Duration::ZERO)
+        } else {
+            Some(std::time::Duration::from_millis(milliseconds as u64))
+        });
+    }
     if milliseconds <= 0 {
         // A zero timeout removes the busy handler, like SQLite.
         handle.busy_handler = None;

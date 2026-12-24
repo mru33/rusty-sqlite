@@ -320,6 +320,27 @@ int sqlite3_db_readonly(sqlite3 *db, const char *zDbName);
 const char *sqlite3_db_filename(sqlite3 *db, const char *zDbName);
 int sqlite3_system_errno(sqlite3 *db);
 int sqlite3_error_offset(sqlite3 *db);
+int sqlite3_db_cacheflush(sqlite3 *db);
+int sqlite3_setlk_timeout(sqlite3 *db, int ms, int flags);
+int sqlite3_file_control(sqlite3 *db, const char *zDbName, int op, void *pArg);
+
+#define SQLITE_FCNTL_LOCKSTATE 1
+#define SQLITE_FCNTL_LAST_ERRNO 4
+#define SQLITE_FCNTL_SIZE_HINT 5
+#define SQLITE_FCNTL_FILE_POINTER 7
+#define SQLITE_FCNTL_SYNC 8
+#define SQLITE_FCNTL_SYNC_OMITTED 9
+#define SQLITE_FCNTL_TEMPNAME 11
+#define SQLITE_FCNTL_WAL_BLOCK_SIZE 16
+#define SQLITE_FCNTL_PERSIST_WAL 17
+#define SQLITE_FCNTL_MMAP_SIZE 18
+#define SQLITE_FCNTL_VFSNAME 20
+
+#define SQLITE_LOCK_NONE 0
+#define SQLITE_LOCK_SHARED 1
+#define SQLITE_LOCK_RESERVED 2
+#define SQLITE_LOCK_PENDING 3
+#define SQLITE_LOCK_EXCLUSIVE 4
 
 /* UTF-16 and pointer bindings / columns / values / results */
 int sqlite3_bind_text16(sqlite3_stmt *stmt, int index, const void *value,
