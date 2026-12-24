@@ -69,6 +69,11 @@ pub fn record_last_insert(rowid: i64) {
     });
 }
 
+/// Restores the connection counters (used after nested shadow-table writes).
+pub fn set_connection_stats(stats: ConnectionStats) {
+    CONNECTION_STATS.with(|current| current.set(stats));
+}
+
 /// Resets `changes` when a top-level DML statement starts.
 ///
 /// Nested DML (from triggers) must not reset the counter, so only the
@@ -468,6 +473,20 @@ fn eval_special(
     // `X MATCH Y` is `match(Y, X)`; without an FTS module SQLite
     // registers `match` as an unusable overload, hence this message.
     if op == BinaryOp::Match {
+        if let Expr::Column { table, name } = left {
+            let reference = table.as_deref().unwrap_or(name);
+            if let Some(matched) =
+                crate::exec::executor::vtab::fts5_match_active_row(reference, name, context)
+            {
+                return Ok(Value::Integer(i64::from(matched)));
+            }
+            let pattern = eval_with(right, context, hooks)?;
+            if let Some(result) =
+                crate::exec::executor::vtab::fts5_match_value(reference, name, &pattern, context)
+            {
+                return result.map(|matched| Value::Integer(i64::from(matched)));
+            }
+        }
         if functions::lookup("match").is_none() {
             return Err(Error::Message(
                 "unable to use function MATCH in the requested context".to_owned(),
@@ -655,6 +674,11 @@ fn eval_complex(
             if *not { logical_not(&result) } else { result }
         }
         Expr::Function { name, args, .. } => {
+            if let Some(result) =
+                crate::exec::executor::vtab::fts5_auxiliary(name, args, context, hooks)
+            {
+                return result;
+            }
             let values = args
                 .iter()
                 .map(|arg| eval_with(arg, context, hooks))

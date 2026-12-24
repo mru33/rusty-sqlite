@@ -44,7 +44,7 @@ fn tokens(sql: &str) -> Result<Vec<Token>> {
 
 fn token_name(token: &Token) -> Option<&str> {
     match &token.kind {
-        TokenKind::Ident(name) => Some(name),
+        TokenKind::Ident(name) | TokenKind::String(name) => Some(name),
         TokenKind::Keyword(keyword) => keyword.identifier_text(),
         _ => None,
     }

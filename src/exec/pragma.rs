@@ -1536,6 +1536,7 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
                 .ok_or(Error::Unsupported("this virtual table declaration"))?;
             Some(crate::exec::executor::vtab::table_schema(
                 &create.module,
+                &name,
                 &crate::exec::executor::vtab::stored_args(&create.args),
             )?)
         }
@@ -1544,7 +1545,7 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
             crate::exec::executor::vtab::ensure_builtins();
             match crate::ext::find_module(&name) {
                 Some(module) if module.eponymous() => Some(
-                    crate::exec::executor::vtab::table_schema(module.name(), &[])?,
+                    crate::exec::executor::vtab::table_schema(module.name(), &name, &[])?,
                 ),
                 _ => None,
             }

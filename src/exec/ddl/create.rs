@@ -311,7 +311,7 @@ pub(in crate::exec) fn execute_create_virtual_table(
     }
 
     let args = stored_args(&create.args);
-    let table = super::vtab::create(&create.module, &args)?;
+    let table = super::vtab::create(&create.module, &create.name, &args)?;
     if table.schema().columns.is_empty() {
         return Err(Error::Message("virtual table has no columns".to_owned()));
     }
@@ -321,7 +321,12 @@ pub(in crate::exec) fn execute_create_virtual_table(
         .ok_or_else(|| crate::ext::no_such_module(&create.module))?;
     for shadow in module.shadow_tables(&args) {
         let name = module.shadow_name(&create.name, &shadow.suffix);
-        let sql = format!("CREATE TABLE \"{name}\"({})", shadow.declaration);
+        let (declaration, suffix) = match shadow.declaration.strip_suffix(" WITHOUT ROWID") {
+            Some(declaration) => (declaration, " WITHOUT ROWID"),
+            None => (shadow.declaration.as_str(), ""),
+        };
+        let quoted = name.replace('\'', "''");
+        let sql = format!("CREATE TABLE '{quoted}'({declaration}){suffix}");
         let def = parser::parse_table_def(&sql)?;
         execute_create_table(
             pager,

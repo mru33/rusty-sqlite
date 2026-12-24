@@ -196,6 +196,7 @@ pub(in crate::exec) fn execute_statement(
     pager: &mut Pager,
     statement: &Statement,
 ) -> Result<QueryResult> {
+    vtab::fts5_clear_state();
     // Every statement level is tracked so nested trigger programs share the
     // outermost statement's AUTOINCREMENT counters, and only that outermost
     // level writes them back to sqlite_sequence.

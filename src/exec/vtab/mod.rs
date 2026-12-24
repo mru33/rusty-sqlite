@@ -2,12 +2,17 @@
 //! and materializing rows into an executor [`Source`].
 
 mod dbstat;
+mod fts5;
 mod json;
 mod pragma;
 mod rtree;
 mod series;
 mod tables;
 
+pub(in crate::exec) use fts5::{
+    auxiliary as fts5_auxiliary, clear_state as fts5_clear_state,
+    match_active_row as fts5_match_active_row, match_value as fts5_match_value,
+};
 pub(in crate::exec) use pragma::{is_pragma_function, materialize_pragma_function};
 pub(in crate::exec) use rtree::rtreecheck;
 
@@ -175,6 +180,17 @@ fn eval_row(
     eval::eval(expr, &context)
 }
 
+/// Whether an error from a module means a constraint conflict that
+/// `OR IGNORE` skips. Modules report it either as a constraint error or as a
+/// plain message like SQLite's "constraint failed".
+fn is_ignorable_conflict(error: &Error) -> bool {
+    match error {
+        Error::Constraint(_) => true,
+        Error::Message(message) => message.contains("constraint failed"),
+        _ => false,
+    }
+}
+
 /// The error for a row whose width does not match the INSERT target.
 fn insert_width_error(table: &str, expected: usize, found: usize, named: bool) -> Error {
     if named {
@@ -273,7 +289,7 @@ pub(in crate::exec) fn execute_insert_virtual(
                     eval::record_last_insert(rowid);
                 }
             }
-            Err(error) if ignore && matches!(error, Error::Constraint(_)) => {}
+            Err(error) if ignore && is_ignorable_conflict(&error) => {}
             Err(error) => {
                 outcome = Err(error);
                 break;
@@ -360,7 +376,7 @@ pub(in crate::exec) fn execute_update_virtual(
         args.extend(values);
         match table.update_with_conflict(pager, &args, replace) {
             Ok(_) => eval::record_row_change(),
-            Err(error) if ignore && matches!(error, Error::Constraint(_)) => {}
+            Err(error) if ignore && is_ignorable_conflict(&error) => {}
             Err(error) => {
                 outcome = Err(error);
                 break;
@@ -457,6 +473,10 @@ pub static RTREE: rtree::Rtree = rtree::Rtree { integer: false };
 pub static RTREE_I32: rtree::Rtree = rtree::Rtree { integer: true };
 /// `geopoly`.
 pub static GEOPOLY: rtree::Geopoly = rtree::Geopoly;
+/// `fts5`.
+pub static FTS5: fts5::Fts5 = fts5::Fts5;
+/// `fts5vocab`.
+pub static FTS5VOCAB: fts5::Fts5Vocab = fts5::Fts5Vocab;
 
 /// Registers the modules built into the engine.
 pub(in crate::exec) fn ensure_builtins() {
@@ -470,6 +490,8 @@ pub(in crate::exec) fn ensure_builtins() {
     ext::register_module(&RTREE);
     ext::register_module(&RTREE_I32);
     ext::register_module(&GEOPOLY);
+    ext::register_module(&FTS5);
+    ext::register_module(&FTS5VOCAB);
 }
 
 /// The parsed form of a `CREATE VIRTUAL TABLE` schema row.
@@ -486,28 +508,26 @@ pub(in crate::exec) fn stored_args(args: &[String]) -> Vec<Value> {
     args.iter().map(|arg| Value::Text(arg.clone())).collect()
 }
 
-/// Connects to a module, opening one table instance.
-pub(in crate::exec) fn connect(module: &str, args: &[Value]) -> Result<Box<dyn Table>> {
-    ensure_builtins();
-    let module = ext::find_module(module).ok_or_else(|| ext::no_such_module(module))?;
-    module.connect(args)
-}
-
 /// Creates a new table instance through a module.
-pub(in crate::exec) fn create(module: &str, args: &[Value]) -> Result<Box<dyn Table>> {
+pub(in crate::exec) fn create(module: &str, name: &str, args: &[Value]) -> Result<Box<dyn Table>> {
     ensure_builtins();
     let module = ext::find_module(module).ok_or_else(|| ext::no_such_module(module))?;
     if module.eponymous_only() {
         // SQLite reports an eponymous-only module as missing here.
         return Err(ext::no_such_module(module.name()));
     }
-    module.create(args)
+    module.create_named(name, args)
 }
 
 /// A module's table schema, used by `PRAGMA table_info` and FROM planning.
-pub(in crate::exec) fn table_schema(module: &str, args: &[Value]) -> Result<TableSchema> {
-    let table = connect(module, args)?;
-    Ok(table.schema().clone())
+pub(in crate::exec) fn table_schema(
+    module: &str,
+    name: &str,
+    args: &[Value],
+) -> Result<TableSchema> {
+    ensure_builtins();
+    let module = ext::find_module(module).ok_or_else(|| ext::no_such_module(module))?;
+    module.schema_named(name, args)
 }
 
 /// The live instance of a named virtual table, connected on first use.
@@ -567,7 +587,7 @@ pub(in crate::exec) fn materialize(
     ensure_builtins();
     let module_ref =
         ext::find_module(module_name).ok_or_else(|| ext::no_such_module(module_name))?;
-    let mut table = module_ref.connect_with_pager(pager, connect_args)?;
+    let mut table = module_ref.connect_named(pager, alias, connect_args)?;
     run_table(table.as_mut(), pager, function_args, alias, filter, outer)
 }
 
@@ -665,26 +685,38 @@ pub(in crate::exec) fn scan_named(
     alias: &str,
     filter: Option<&Expr>,
 ) -> Result<Source> {
-    let (schema, plan, mut cursor) = {
-        let table = table_instance(pager, &vtab.table, &vtab.module, &vtab.args)?;
+    let mut table = if let Some(table) = pager.take_virtual_table(&vtab.table) {
+        table
+    } else {
+        ensure_builtins();
+        let module =
+            ext::find_module(&vtab.module).ok_or_else(|| ext::no_such_module(&vtab.module))?;
+        module.connect_named(pager, &vtab.table, &vtab.args)?
+    };
+    let result = (|| -> Result<Source> {
+        table.set_alias(alias);
+        table.refresh(pager)?;
         let schema = table.schema().clone();
         let (constraints, arguments) = build_constraints(&schema, alias, filter, &[]);
         let plan = table.best_index(&constraints, &[])?;
-        let cursor = table.open()?;
-        let _ = arguments;
-        (schema, plan, cursor)
-    };
-    let (_, arguments) = build_constraints(&schema, alias, filter, &[]);
-    let mut args = Vec::new();
-    for position in &plan.used {
-        let Some(Some(expr)) = arguments.get(*position) else {
-            args.push(Value::Null);
-            continue;
-        };
-        args.push(eval_tvf_arg(pager, expr, None)?);
+        let mut cursor = table.open()?;
+        let mut args = Vec::new();
+        for position in &plan.used {
+            let Some(Some(expr)) = arguments.get(*position) else {
+                args.push(Value::Null);
+                continue;
+            };
+            args.push(eval_tvf_arg(pager, expr, None)?);
+        }
+        cursor.filter(plan.idx_num, plan.idx_str.as_deref(), &args)?;
+        source_from_cursor(cursor, &schema, alias)
+    })();
+    if result.is_ok() {
+        pager.put_virtual_table(&vtab.table, table);
+    } else {
+        pager.disconnect_virtual_table(&vtab.table);
     }
-    cursor.filter(plan.idx_num, plan.idx_str.as_deref(), &args)?;
-    source_from_cursor(cursor, &schema, alias)
+    result
 }
 
 /// Plans and runs one connected virtual table.
@@ -696,6 +728,8 @@ pub(in crate::exec) fn run_table(
     filter: Option<&Expr>,
     outer: Option<&RowContext<'_>>,
 ) -> Result<Source> {
+    table.set_alias(alias);
+    table.refresh(pager)?;
     let schema = table.schema().clone();
     let (constraints, arguments) = build_constraints(&schema, alias, filter, function_args);
     let plan = table.best_index(&constraints, &[])?;
@@ -766,6 +800,8 @@ fn constraint_from_expr<'a>(
                 BinaryOp::GtEq => ConstraintOp::Ge,
                 BinaryOp::NotEq => ConstraintOp::Ne,
                 BinaryOp::Match => ConstraintOp::Match,
+                BinaryOp::Glob => ConstraintOp::Glob,
+                BinaryOp::Regexp => ConstraintOp::Regexp,
                 BinaryOp::Is => ConstraintOp::Is,
                 BinaryOp::IsNot => ConstraintOp::IsNot,
                 _ => return None,

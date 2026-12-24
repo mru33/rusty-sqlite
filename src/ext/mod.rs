@@ -199,8 +199,20 @@ pub trait Table {
         Err(Error::Unsupported("writes to virtual tables"))
     }
 
-    /// Applies one row change with access to the database, for modules whose
-    /// storage lives in shadow tables.
+    /// Reloads any state the table keeps in the database before a scan.
+    ///
+    /// The default has nothing to reload.
+    fn refresh(&mut self, _pager: &mut crate::storage::pager::Pager) -> Result<()> {
+        Ok(())
+    }
+
+    /// Sets the alias the table is referenced by in the current query.
+    fn set_alias(&mut self, _alias: &str) {}
+
+    /// Applies one row change with access to the database, for modules that
+    /// keep their state in shadow tables.
+    ///
+    /// The default has no database work to do and delegates to [`Table::update`].
     fn update_with_pager(
         &mut self,
         _pager: &mut crate::storage::pager::Pager,
@@ -210,12 +222,25 @@ pub trait Table {
     }
 
     /// Applies one row change with the statement's conflict action.
+    ///
+    /// For `OR REPLACE` an insert that names an existing rowid deletes that
+    /// row first. Modules with their own replace handling override this.
     fn update_with_conflict(
         &mut self,
         pager: &mut crate::storage::pager::Pager,
         args: &[Value],
-        _replace: bool,
+        replace: bool,
     ) -> Result<Option<i64>> {
+        if replace
+            && args.first().is_some_and(Value::is_null)
+            && args.get(1).is_some_and(|rowid| !rowid.is_null())
+        {
+            let mut delete = vec![Value::Null; args.len()];
+            if let Some(slot) = delete.first_mut() {
+                *slot = args[1].clone();
+            }
+            let _ = self.update_with_pager(pager, &delete)?;
+        }
         self.update_with_pager(pager, args)
     }
 
@@ -316,6 +341,16 @@ pub trait Module {
         args: &[Value],
     ) -> Result<Box<dyn Table>> {
         self.connect_with_pager(pager, args)
+    }
+
+    /// Creates the named virtual table.
+    fn create_named(&self, _table: &str, args: &[Value]) -> Result<Box<dyn Table>> {
+        self.create(args)
+    }
+
+    /// The schema of the named virtual table, without opening a cursor.
+    fn schema_named(&self, _table: &str, args: &[Value]) -> Result<TableSchema> {
+        Ok(self.connect(args)?.schema().clone())
     }
 
     /// Creates a new virtual table.

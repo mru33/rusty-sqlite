@@ -155,6 +155,9 @@ impl<'a> Statements<'a> {
             Statement::CreateTrigger(create) => {
                 create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
             }
+            Statement::CreateVirtualTable(create) => {
+                create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
+            }
             _ => {}
         }
         Ok(Some(statement))
@@ -551,6 +554,29 @@ impl<'a> Parser<'a> {
             return Ok("temp".to_owned());
         }
         self.ident()
+    }
+
+    /// Parses a table name in a CREATE TABLE statement.
+    ///
+    /// SQLite stores shadow tables with their names in single quotes, e.g.
+    /// `CREATE TABLE 't_data'(...)`, so a string token is accepted here as
+    /// the table name.
+    fn create_table_name_part(&mut self) -> Result<String> {
+        if let TokenKind::String(name) = self.peek().clone() {
+            self.advance();
+            return Ok(name);
+        }
+        self.name_part()
+    }
+
+    fn create_table_qualified_name(&mut self) -> Result<(Option<String>, String)> {
+        let mut parts = vec![self.create_table_name_part()?];
+        while self.eat_punct(Punct::Dot) {
+            parts.push(self.create_table_name_part()?);
+        }
+        let name = parts.pop().expect("qualified_name starts with one part");
+        let schema = parts.pop();
+        Ok((schema, name))
     }
 
     /// Parses a possibly dotted name, returning `(schema, name)`.
@@ -3286,7 +3312,7 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let (schema, name) = self.qualified_name()?;
+        let (schema, name) = self.create_table_qualified_name()?;
         let schema = temporary_schema(schema, temp, "table")?;
         if self.eat_keyword(Keyword::As) {
             let select = Box::new(self.parse_subquery_body()?);
