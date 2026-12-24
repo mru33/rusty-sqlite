@@ -6,7 +6,7 @@
 
 use std::{
     fs,
-    io::Write,
+    io::{Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -1114,18 +1114,20 @@ fn vacuum_failure_leaves_the_source_intact_and_an_empty_target() {
             .join(", ");
         executor::execute(&mut pager, &format!("INSERT INTO t VALUES {values}")).unwrap();
     }
-    // Drop the last page: the schema survives but a table page is gone.
-    let length = fs::metadata(&db).unwrap().len();
-    let page_size = fs::read(&db).unwrap()[16..18]
+    // Damage the last page's type byte: the header and schema still load,
+    // but the table b-tree cannot be walked, so VACUUM fails midway.
+    let bytes = fs::read(&db).unwrap();
+    let length = bytes.len();
+    let page_size = bytes[16..18]
         .iter()
-        .fold(0u64, |size, byte| (size << 8) | u64::from(*byte));
+        .fold(0u64, |size, byte| (size << 8) | u64::from(*byte)) as usize;
     assert!(length > page_size, "the test needs a multi-page database");
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&db)
-        .unwrap()
-        .set_len(length - page_size)
+    let last_page_offset = length - page_size;
+    let mut file = fs::OpenOptions::new().write(true).open(&db).unwrap();
+    file.seek(std::io::SeekFrom::Start(last_page_offset as u64))
         .unwrap();
+    file.write_all(&[0xff]).unwrap();
+    file.sync_all().unwrap();
     let corrupt = fs::read(&db).unwrap();
 
     let mut pager = Pager::open_rw(&db).unwrap();
