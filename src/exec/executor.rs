@@ -175,6 +175,9 @@ pub(in crate::exec) struct SourceTable {
     /// WITHOUT ROWID tables). A rowid-capable source keeps that identity even
     /// when a row is NULL-extended by an outer join.
     has_rowid: bool,
+    /// Auxiliary-function context when this source is a virtual table that
+    /// provides one.
+    aux: Option<Rc<dyn crate::ext::Auxiliary>>,
 }
 
 impl SourceTable {
@@ -194,7 +197,14 @@ impl SourceTable {
             wildcard_hidden: vec![false; width],
             merged: vec![None; width],
             has_rowid: false,
+            aux: None,
         }
+    }
+
+    /// Attaches the auxiliary-function context of a scanned cursor.
+    fn with_aux(mut self, aux: Option<Rc<dyn crate::ext::Auxiliary>>) -> Self {
+        self.aux = aux;
+        self
     }
 
     /// Marks the source as backed by a rowid table.

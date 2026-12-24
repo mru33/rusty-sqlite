@@ -66,6 +66,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     hidden: &[],
                     has_rowid: false,
                     merged: Vec::new(),
+                    aux: None,
                 }];
                 scope.extend(row_scope(&source.tables, from_row));
                 let context = RowContext::new(&scope);
@@ -92,6 +93,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 has_rowid: false,
                 hidden: &[],
                 merged: Vec::new(),
+                aux: None,
             }];
             let context = RowContext::new(&scope);
             matched = match filter {
@@ -122,6 +124,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             hidden: &[],
             has_rowid: false,
             merged: Vec::new(),
+            aux: None,
         }];
         if let (Some(source), Some(index)) = (&from_source, from_index)
             && let Some(from_row) = source.rows.get(index)
@@ -493,6 +496,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
                     hidden: &[],
                     has_rowid: false,
                     merged: Vec::new(),
+                    aux: None,
                 }];
                 let context = RowContext::new(&scope);
                 let mut hooks = ExecutorHooks { pager: &mut *pager };
@@ -524,6 +528,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
                 hidden: &[],
                 has_rowid: false,
                 merged: Vec::new(),
+                aux: None,
             }];
             let context = RowContext::new(&scope);
             for assignment in &update.assignments {
@@ -756,6 +761,7 @@ pub(in crate::exec) fn execute_update_view(
                 hidden: &[],
                 has_rowid: false,
                 merged: Vec::new(),
+                aux: None,
             }];
             let context = RowContext::new(&scope);
             for assignment in &update.assignments {

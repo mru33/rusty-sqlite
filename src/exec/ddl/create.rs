@@ -311,7 +311,7 @@ pub(in crate::exec) fn execute_create_virtual_table(
     }
 
     let args = stored_args(&create.args);
-    let table = super::vtab::create(&create.module, &create.name, &args)?;
+    let table = super::vtab::create(pager, &create.name, &create.module, &args)?;
     if table.schema().columns.is_empty() {
         return Err(Error::Message("virtual table has no columns".to_owned()));
     }

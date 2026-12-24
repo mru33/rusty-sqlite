@@ -2,6 +2,7 @@
 //! and materializing rows into an executor [`Source`].
 
 mod dbstat;
+mod fts;
 mod fts5;
 mod json;
 mod pragma;
@@ -140,6 +141,17 @@ fn insert_columns(schema: &TableSchema, written: &[String]) -> Result<Vec<WriteT
         .collect()
 }
 
+/// Converts a value assigned to the rowid pseudo-column.
+fn rowid_value(value: &Value) -> Result<Value> {
+    match value {
+        Value::Null => Ok(Value::Null),
+        _ => match value.apply_affinity(Affinity::Integer) {
+            Value::Integer(rowid) => Ok(Value::Integer(rowid)),
+            _ => Err(Error::Message("datatype mismatch".to_owned())),
+        },
+    }
+}
+
 /// Evaluates an expression against one virtual-table row.
 fn eval_row(
     expr: &Expr,
@@ -159,11 +171,9 @@ fn eval_row(
         .iter()
         .map(|column| affinity_of(&column.decl_type))
         .collect();
-    let hidden: Vec<bool> = schema
-        .columns
-        .iter()
-        .map(|column| column.hidden != Hidden::No)
-        .collect();
+    // Hidden columns of a virtual table are hidden from `SELECT *`, not
+    // from explicit references such as `docid` or `__langid`.
+    let hidden = vec![false; schema.columns.len()];
     let table_row = TableRow {
         name: alias,
         columns: &columns,
@@ -174,6 +184,7 @@ fn eval_row(
         has_rowid: rowid.is_some(),
         hidden: &hidden,
         merged: vec![None; columns.len()],
+        aux: None,
     };
     let tables = [table_row];
     let context = RowContext::new(&tables);
@@ -189,6 +200,13 @@ fn is_ignorable_conflict(error: &Error) -> bool {
         Error::Message(message) => message.contains("constraint failed"),
         _ => false,
     }
+}
+
+/// Evaluates a WHERE filter against one materialized virtual-table row.
+fn eval_source_filter(expr: &Expr, source: &Source, row: &SourceRow) -> Result<Value> {
+    let scope = row_scope(&source.tables, row);
+    let context = RowContext::new(&scope);
+    eval::eval(expr, &context)
 }
 
 /// The error for a row whose width does not match the INSERT target.
@@ -238,7 +256,7 @@ pub(in crate::exec) fn execute_insert_virtual(
                     let value = eval_row(expr, &vtab.table, &schema, &[], None)?;
                     match target {
                         WriteTarget::Column(column) => values[*column] = value,
-                        WriteTarget::Rowid => rowid = value,
+                        WriteTarget::Rowid => rowid = rowid_value(&value)?,
                     }
                 }
                 out.push((rowid, values));
@@ -265,7 +283,7 @@ pub(in crate::exec) fn execute_insert_virtual(
                 for (value, target) in row.into_iter().zip(&targets) {
                     match target {
                         WriteTarget::Column(column) => values[*column] = value,
-                        WriteTarget::Rowid => rowid = value,
+                        WriteTarget::Rowid => rowid = rowid_value(&value)?,
                     }
                 }
                 out.push((rowid, values));
@@ -324,13 +342,7 @@ pub(in crate::exec) fn execute_update_virtual(
     let mut changes = Vec::new();
     for row in &source.rows {
         if let Some(filter) = &update.filter
-            && !eval::is_truthy(&eval_row(
-                filter,
-                &vtab.table,
-                &schema,
-                &row.values,
-                row.rowids.first().copied().flatten(),
-            )?)
+            && !eval::is_truthy(&eval_source_filter(filter, &source, row)?)
         {
             continue;
         }
@@ -358,7 +370,7 @@ pub(in crate::exec) fn execute_update_virtual(
                     .iter()
                     .any(|pseudo| pseudo.eq_ignore_ascii_case(name))
                 {
-                    new_rowid = value;
+                    new_rowid = rowid_value(&value)?;
                 } else {
                     return Err(Error::Message(format!("no such column: {name}")));
                 }
@@ -413,13 +425,7 @@ pub(in crate::exec) fn execute_delete_virtual(
     let mut rowids = Vec::new();
     for row in &source.rows {
         if let Some(filter) = &delete.filter
-            && !eval::is_truthy(&eval_row(
-                filter,
-                &vtab.table,
-                &schema,
-                &row.values,
-                row.rowids.first().copied().flatten(),
-            )?)
+            && !eval::is_truthy(&eval_source_filter(filter, &source, row)?)
         {
             continue;
         }
@@ -492,6 +498,8 @@ pub(in crate::exec) fn ensure_builtins() {
     ext::register_module(&GEOPOLY);
     ext::register_module(&FTS5);
     ext::register_module(&FTS5VOCAB);
+    ext::register_module(&fts::FTS3);
+    ext::register_module(&fts::FTS4);
 }
 
 /// The parsed form of a `CREATE VIRTUAL TABLE` schema row.
@@ -509,43 +517,56 @@ pub(in crate::exec) fn stored_args(args: &[String]) -> Vec<Value> {
 }
 
 /// Creates a new table instance through a module.
-pub(in crate::exec) fn create(module: &str, name: &str, args: &[Value]) -> Result<Box<dyn Table>> {
+pub(in crate::exec) fn create(
+    pager: &mut Pager,
+    table: &str,
+    module: &str,
+    args: &[Value],
+) -> Result<Box<dyn Table>> {
     ensure_builtins();
-    let module = ext::find_module(module).ok_or_else(|| ext::no_such_module(module))?;
-    if module.eponymous_only() {
+    let module_ref = ext::find_module(module).ok_or_else(|| ext::no_such_module(module))?;
+    if module_ref.eponymous_only() {
         // SQLite reports an eponymous-only module as missing here.
-        return Err(ext::no_such_module(module.name()));
+        return Err(ext::no_such_module(module_ref.name()));
     }
-    module.create_named(name, args)
+    module_ref.create_named(pager, table, args)
 }
 
 /// A module's table schema, used by `PRAGMA table_info` and FROM planning.
 pub(in crate::exec) fn table_schema(
+    pager: &mut Pager,
     module: &str,
-    name: &str,
+    table: &str,
     args: &[Value],
 ) -> Result<TableSchema> {
     ensure_builtins();
-    let module = ext::find_module(module).ok_or_else(|| ext::no_such_module(module))?;
-    module.schema_named(name, args)
+    let module_ref = ext::find_module(module).ok_or_else(|| ext::no_such_module(module))?;
+    let instance = module_ref.connect_named(pager, table, args)?;
+    Ok(instance.schema().clone())
 }
 
-/// The live instance of a named virtual table, connected on first use.
-pub(in crate::exec) fn table_instance<'a>(
-    pager: &'a mut Pager,
+/// Runs `f` with a named virtual table removed from the pager, so the call
+/// can borrow the pager and the table at the same time. The instance is put
+/// back even when `f` fails.
+fn with_table<R>(
+    pager: &mut Pager,
     table: &str,
     module: &str,
     args: &[Value],
-) -> Result<&'a mut Box<dyn Table>> {
+    f: impl FnOnce(&mut dyn Table, &mut Pager) -> Result<R>,
+) -> Result<R> {
     if pager.virtual_table(table).is_none() {
         ensure_builtins();
         let module_ref = ext::find_module(module).ok_or_else(|| ext::no_such_module(module))?;
         let instance = module_ref.connect_named(pager, table, args)?;
         pager.connect_virtual_table(table, instance);
     }
-    Ok(pager
-        .virtual_table(table)
-        .expect("the instance was just connected"))
+    let mut instance = pager
+        .take_virtual_table(table)
+        .expect("the instance was just connected or cached");
+    let result = f(instance.as_mut(), pager);
+    pager.put_virtual_table(table, instance);
+    result
 }
 
 /// Takes a table instance out of the pager cache, connecting it if needed.
@@ -567,7 +588,9 @@ pub(in crate::exec) fn table_schema_cached(
     module: &str,
     args: &[Value],
 ) -> Result<TableSchema> {
-    Ok(table_instance(pager, table, module, args)?.schema().clone())
+    with_table(pager, table, module, args, |instance, _pager| {
+        Ok(instance.schema().clone())
+    })
 }
 
 /// Materializes a virtual table or table-valued function.
@@ -587,7 +610,7 @@ pub(in crate::exec) fn materialize(
     ensure_builtins();
     let module_ref =
         ext::find_module(module_name).ok_or_else(|| ext::no_such_module(module_name))?;
-    let mut table = module_ref.connect_named(pager, alias, connect_args)?;
+    let mut table = module_ref.connect_named(pager, module_name, connect_args)?;
     run_table(table.as_mut(), pager, function_args, alias, filter, outer)
 }
 
@@ -655,6 +678,7 @@ fn source_from_cursor(
         });
         cursor.next()?;
     }
+    let aux = cursor.auxiliary();
     let mut source_table = SourceTable::new(
         alias.to_owned(),
         schema
@@ -668,7 +692,9 @@ fn source_from_cursor(
             .iter()
             .map(|column| affinity_of(&column.decl_type))
             .collect(),
-    );
+    )
+    .with_rowid(true)
+    .with_aux(aux);
     for (index, column) in schema.columns.iter().enumerate() {
         source_table.wildcard_hidden[index] = column.hidden != Hidden::No;
     }
@@ -685,38 +711,31 @@ pub(in crate::exec) fn scan_named(
     alias: &str,
     filter: Option<&Expr>,
 ) -> Result<Source> {
-    let mut table = if let Some(table) = pager.take_virtual_table(&vtab.table) {
-        table
-    } else {
-        ensure_builtins();
-        let module =
-            ext::find_module(&vtab.module).ok_or_else(|| ext::no_such_module(&vtab.module))?;
-        module.connect_named(pager, &vtab.table, &vtab.args)?
-    };
-    let result = (|| -> Result<Source> {
-        table.set_alias(alias);
-        table.refresh(pager)?;
-        let schema = table.schema().clone();
-        let (constraints, arguments) = build_constraints(&schema, alias, filter, &[]);
-        let plan = table.best_index(&constraints, &[])?;
-        let mut cursor = table.open()?;
-        let mut args = Vec::new();
-        for position in &plan.used {
-            let Some(Some(expr)) = arguments.get(*position) else {
-                args.push(Value::Null);
-                continue;
-            };
-            args.push(eval_tvf_arg(pager, expr, None)?);
-        }
-        cursor.filter(plan.idx_num, plan.idx_str.as_deref(), &args)?;
-        source_from_cursor(cursor, &schema, alias)
-    })();
-    if result.is_ok() {
-        pager.put_virtual_table(&vtab.table, table);
-    } else {
-        pager.disconnect_virtual_table(&vtab.table);
+    let (schema, plan, mut cursor, arguments) = with_table(
+        pager,
+        &vtab.table,
+        &vtab.module,
+        &vtab.args,
+        |table, pager| {
+            table.set_alias(alias);
+            table.refresh(pager)?;
+            let schema = table.schema().clone();
+            let (constraints, arguments) = build_constraints(&schema, alias, filter, &[]);
+            let plan = table.best_index(&constraints, &[])?;
+            let cursor = table.open_with_pager(pager)?;
+            Ok((schema, plan, cursor, arguments))
+        },
+    )?;
+    let mut args = Vec::new();
+    for position in &plan.used {
+        let Some(Some(expr)) = arguments.get(*position) else {
+            args.push(Value::Null);
+            continue;
+        };
+        args.push(eval_tvf_arg(pager, expr, None)?);
     }
-    result
+    cursor.filter_with_pager(pager, plan.idx_num, plan.idx_str.as_deref(), &args)?;
+    source_from_cursor(cursor, &schema, alias)
 }
 
 /// Plans and runs one connected virtual table.
@@ -733,7 +752,7 @@ pub(in crate::exec) fn run_table(
     let schema = table.schema().clone();
     let (constraints, arguments) = build_constraints(&schema, alias, filter, function_args);
     let plan = table.best_index(&constraints, &[])?;
-    let mut cursor = table.open()?;
+    let mut cursor = table.open_with_pager(pager)?;
 
     let mut args = Vec::new();
     for position in &plan.used {
@@ -743,7 +762,7 @@ pub(in crate::exec) fn run_table(
         };
         args.push(eval_tvf_arg(pager, expr, outer)?);
     }
-    cursor.filter(plan.idx_num, plan.idx_str.as_deref(), &args)?;
+    cursor.filter_with_pager(pager, plan.idx_num, plan.idx_str.as_deref(), &args)?;
     source_from_cursor(cursor, &schema, alias)
 }
 

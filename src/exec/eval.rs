@@ -128,6 +128,9 @@ pub struct TableRow<'a> {
     pub hidden: &'a [bool],
     /// Merged values for join columns, parallel to `columns`.
     pub merged: Vec<Option<MergedValue>>,
+    /// Auxiliary-function context when this table is a virtual table that
+    /// provides one.
+    pub aux: Option<&'a dyn crate::ext::Auxiliary>,
 }
 
 /// A `USING`/`NATURAL` merged column's value and the metadata unqualified
@@ -473,6 +476,9 @@ fn eval_special(
     // `X MATCH Y` is `match(Y, X)`; without an FTS module SQLite
     // registers `match` as an unusable overload, hence this message.
     if op == BinaryOp::Match {
+        if let Some(value) = eval_vtab_match(left, right, context, hooks)? {
+            return Ok(value);
+        }
         if let Expr::Column { table, name } = left {
             let reference = table.as_deref().unwrap_or(name);
             if let Some(matched) =
@@ -503,6 +509,99 @@ fn eval_special(
     let left = eval_with(left, context, hooks)?;
     let right = eval_with(right, context, hooks)?;
     scalar_function("regexp", &[right, left])
+}
+
+/// Evaluates `matchinfo()`, `offsets()` or `snippet()` against a virtual
+/// table named by the first argument. Returns `None` when the call is not an
+/// auxiliary call and should go through the ordinary function registry.
+fn eval_aux_function(
+    name: &str,
+    args: &[Expr],
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Option<Value>> {
+    if !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "matchinfo" | "offsets" | "snippet"
+    ) {
+        return Ok(None);
+    }
+    let Some(Expr::Column {
+        table: None,
+        name: table_name,
+    }) = args.first()
+    else {
+        return Ok(None);
+    };
+    let Some(source) = context
+        .tables
+        .iter()
+        .find(|source| source.name.eq_ignore_ascii_case(table_name))
+    else {
+        return Ok(None);
+    };
+    // Other virtual tables (such as FTS5) may provide the same auxiliary
+    // function names through their own dispatch.
+    let Some(aux) = source.aux else {
+        return Ok(None);
+    };
+    let mut values = Vec::with_capacity(args.len().saturating_sub(1));
+    for arg in &args[1..] {
+        values.push(eval_with(arg, context, hooks)?);
+    }
+    Ok(Some(aux.call(
+        name,
+        source.rowid.unwrap_or(0),
+        source.values,
+        &values,
+    )?))
+}
+
+/// Resolves a `MATCH` predicate against a virtual table with an auxiliary
+/// context. Returns `None` when the left side does not name such a table.
+fn eval_vtab_match(
+    left: &Expr,
+    right: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<Option<Value>> {
+    let Expr::Column { table, name } = left else {
+        return Ok(None);
+    };
+    for source in context.tables {
+        if table
+            .as_deref()
+            .is_some_and(|qualifier| !source.name.eq_ignore_ascii_case(qualifier))
+        {
+            continue;
+        }
+        let Some(aux) = source.aux else {
+            continue;
+        };
+        // `t MATCH ...` names the table (or its hidden table-name column);
+        // `a MATCH ...` names a declared column.
+        let column = if table.is_none() && source.name.eq_ignore_ascii_case(name) {
+            None
+        } else {
+            let Some(index) = source
+                .columns
+                .iter()
+                .position(|column| column.eq_ignore_ascii_case(name))
+            else {
+                continue;
+            };
+            Some(index)
+        };
+        let query = eval_with(right, context, hooks)?;
+        let matched = aux.matches(
+            source.rowid.unwrap_or(0),
+            source.values,
+            column,
+            &query.to_cli_string(),
+        )?;
+        return Ok(Some(Value::Integer(i64::from(matched))));
+    }
+    Ok(None)
 }
 
 #[inline(never)]
@@ -674,6 +773,9 @@ fn eval_complex(
             if *not { logical_not(&result) } else { result }
         }
         Expr::Function { name, args, .. } => {
+            if let Some(value) = eval_aux_function(name, args, context, hooks)? {
+                return Ok(value);
+            }
             if let Some(result) =
                 crate::exec::executor::vtab::fts5_auxiliary(name, args, context, hooks)
             {

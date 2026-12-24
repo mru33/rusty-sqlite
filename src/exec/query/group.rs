@@ -381,6 +381,7 @@ pub(in crate::exec) fn eval_group(
             hidden: &table.hidden,
             has_rowid: false,
             merged: Vec::new(),
+            aux: None,
         })
         .collect();
     let chosen = bare_row

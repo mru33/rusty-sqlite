@@ -66,6 +66,7 @@ impl ColumnLayout {
             hidden: &[],
             has_rowid: false,
             merged: Vec::new(),
+            aux: None,
         }
     }
 }

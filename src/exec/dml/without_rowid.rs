@@ -479,6 +479,7 @@ pub(in crate::exec) fn without_rowid_upsert_update(
             has_rowid: false,
             hidden: &[],
             merged: Vec::new(),
+            aux: None,
         },
         TableRow {
             name: "excluded",
@@ -490,6 +491,7 @@ pub(in crate::exec) fn without_rowid_upsert_update(
             has_rowid: false,
             hidden: &excluded_hidden,
             merged: Vec::new(),
+            aux: None,
         },
     ];
     let context = RowContext::new(&scope);

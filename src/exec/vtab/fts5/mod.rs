@@ -532,7 +532,12 @@ impl Module for Fts5 {
         Ok(Box::new(table))
     }
 
-    fn create_named(&self, table: &str, args: &[Value]) -> Result<Box<dyn Table>> {
+    fn create_named(
+        &self,
+        _pager: &mut Pager,
+        table: &str,
+        args: &[Value],
+    ) -> Result<Box<dyn Table>> {
         let config = Config::parse(args)?;
         let table = Fts5Table {
             table: table.to_owned(),
@@ -2930,7 +2935,12 @@ impl Module for Fts5Vocab {
         Ok(Box::new(table))
     }
 
-    fn create_named(&self, _table: &str, args: &[Value]) -> Result<Box<dyn Table>> {
+    fn create_named(
+        &self,
+        _pager: &mut Pager,
+        _table: &str,
+        args: &[Value],
+    ) -> Result<Box<dyn Table>> {
         let mode = vocab_mode(args)?;
         Ok(Box::new(Fts5VocabTable {
             target: args

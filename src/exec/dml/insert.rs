@@ -482,6 +482,7 @@ pub(in crate::exec) fn eval_returning(
         hidden: &[],
         has_rowid: false,
         merged: Vec::new(),
+        aux: None,
     }];
     let context = RowContext::new(&scope);
     let mut out = Vec::new();

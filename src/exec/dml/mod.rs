@@ -200,6 +200,7 @@ pub(in crate::exec) fn compute_generated(
                 hidden: &[],
                 has_rowid: false,
                 merged: Vec::new(),
+                aux: None,
             }];
             eval::eval(&generated.expr, &RowContext::new(&scope))?
         };
@@ -331,6 +332,7 @@ pub(in crate::exec) fn check_constraints(
         hidden: &[],
         has_rowid: false,
         merged: Vec::new(),
+        aux: None,
     }];
     let context = RowContext::new(&scope);
     for check in &def.checks {

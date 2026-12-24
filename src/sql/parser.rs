@@ -530,6 +530,9 @@ impl<'a> Parser<'a> {
                     "expected an identifier, found Keyword({keyword:?})"
                 )),
             },
+            // SQLite accepts a single-quoted string as an identifier in
+            // schema SQL (its own shadow tables are stored that way).
+            TokenKind::String(name) => Ok(name),
             other => self.syntax(format!("expected an identifier, found {other:?}")),
         }
     }
@@ -4314,7 +4317,7 @@ fn add_auto_index(indexes: &mut Vec<AutoIndex>, candidate: AutoIndex) {
 /// An identifier, including keywords that may double as names.
 fn token_identifier(kind: &TokenKind) -> Option<String> {
     match kind {
-        TokenKind::Ident(name) => Some(name.clone()),
+        TokenKind::Ident(name) | TokenKind::String(name) => Some(name.clone()),
         TokenKind::Keyword(keyword) => keyword.identifier_text().map(str::to_owned),
         _ => None,
     }

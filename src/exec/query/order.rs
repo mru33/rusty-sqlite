@@ -71,6 +71,7 @@ pub(in crate::exec) fn metadata_scope(tables: &[SourceTable]) -> Vec<TableRow<'_
                     })
                 })
                 .collect(),
+            aux: table.aux.as_deref(),
         })
         .collect()
 }

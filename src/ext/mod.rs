@@ -5,7 +5,7 @@
 //! them when a `CREATE VIRTUAL TABLE` row is found in `sqlite_schema` or when
 //! a table-valued function appears in a `FROM` clause.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::{
     error::{Error, Result},
@@ -173,6 +173,31 @@ pub struct IndexInfo {
     pub omit: Vec<usize>,
 }
 
+/// Row-local state for auxiliary functions provided by a virtual table.
+///
+/// A cursor returns one of these when its table supports auxiliary functions
+/// such as FTS3's `matchinfo()`, `offsets()` and `snippet()`. The evaluator
+/// calls [`Auxiliary::call`] with the current row's rowid and column values
+/// when one of those functions names the table as its first argument.
+pub trait Auxiliary {
+    /// Evaluates auxiliary function `name` for one row.
+    fn call(&self, name: &str, rowid: i64, values: &[Value], args: &[Value]) -> Result<Value>;
+
+    /// Evaluates a `MATCH` predicate against one row.
+    ///
+    /// `column` is the index of the column named on the left of `MATCH`, or
+    /// `None` for a table-wide match.
+    fn matches(
+        &self,
+        _rowid: i64,
+        _values: &[Value],
+        _column: Option<usize>,
+        _query: &str,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+}
+
 /// One open virtual-table connection.
 pub trait Table {
     /// The columns this table exposes.
@@ -190,13 +215,15 @@ pub trait Table {
         Ok(())
     }
 
-    /// Applies one row change, mirroring `xUpdate`.
+    /// Opens a cursor with access to the database.
     ///
-    /// The argument vector is `[old rowid, new rowid, columns...]`; a NULL
-    /// old rowid inserts, a NULL new rowid deletes, and both set updates.
-    /// Returns the rowid of an inserted or updated row.
-    fn update(&mut self, _args: &[Value]) -> Result<Option<i64>> {
-        Err(Error::Unsupported("writes to virtual tables"))
+    /// Modules that keep their data in shadow tables override this; the
+    /// default ignores `pager` and calls [`Table::open`].
+    fn open_with_pager(
+        &mut self,
+        _pager: &mut crate::storage::pager::Pager,
+    ) -> Result<Box<dyn Cursor>> {
+        self.open()
     }
 
     /// Reloads any state the table keeps in the database before a scan.
@@ -219,6 +246,15 @@ pub trait Table {
         args: &[Value],
     ) -> Result<Option<i64>> {
         self.update(args)
+    }
+
+    /// Applies one row change, mirroring `xUpdate`.
+    ///
+    /// The argument vector is `[old rowid, new rowid, columns...]`; a NULL
+    /// old rowid inserts, a NULL new rowid deletes, and both set updates.
+    /// Returns the rowid of an inserted or updated row.
+    fn update(&mut self, _args: &[Value]) -> Result<Option<i64>> {
+        Err(Error::Unsupported("writes to virtual tables"))
     }
 
     /// Applies one row change with the statement's conflict action.
@@ -300,6 +336,24 @@ pub trait Cursor {
     /// Starts a scan using the plan chosen by `best_index`.
     fn filter(&mut self, idx_num: i64, idx_str: Option<&str>, args: &[Value]) -> Result<()>;
 
+    /// Starts a scan with access to the database.
+    ///
+    /// The default ignores `pager` and calls [`Cursor::filter`].
+    fn filter_with_pager(
+        &mut self,
+        _pager: &mut crate::storage::pager::Pager,
+        idx_num: i64,
+        idx_str: Option<&str>,
+        args: &[Value],
+    ) -> Result<()> {
+        self.filter(idx_num, idx_str, args)
+    }
+
+    /// The auxiliary-function context for the current scan, if any.
+    fn auxiliary(&self) -> Option<Rc<dyn Auxiliary>> {
+        None
+    }
+
     /// Advances to the next row.
     fn next(&mut self) -> Result<()>;
 
@@ -321,6 +375,35 @@ pub trait Module {
     /// Connects to an existing virtual table.
     fn connect(&self, args: &[Value]) -> Result<Box<dyn Table>>;
 
+    /// Connects to an existing virtual table with its database name and pager.
+    ///
+    /// The default ignores the name and calls [`Module::connect_with_pager`].
+    fn connect_named(
+        &self,
+        pager: &mut crate::storage::pager::Pager,
+        _table: &str,
+        args: &[Value],
+    ) -> Result<Box<dyn Table>> {
+        self.connect_with_pager(pager, args)
+    }
+
+    /// Creates a new virtual table with its database name and pager.
+    ///
+    /// The default ignores the name and calls [`Module::connect_with_pager`].
+    fn create_named(
+        &self,
+        pager: &mut crate::storage::pager::Pager,
+        _table: &str,
+        args: &[Value],
+    ) -> Result<Box<dyn Table>> {
+        self.connect_with_pager(pager, args)
+    }
+
+    /// The schema of the named virtual table, without opening a cursor.
+    fn schema_named(&self, _table: &str, args: &[Value]) -> Result<TableSchema> {
+        Ok(self.connect(args)?.schema().clone())
+    }
+
     /// Connects with access to the database, for modules that inspect pages.
     fn connect_with_pager(
         &self,
@@ -328,29 +411,6 @@ pub trait Module {
         args: &[Value],
     ) -> Result<Box<dyn Table>> {
         self.connect(args)
-    }
-
-    /// Connects to the named virtual table with access to the database.
-    ///
-    /// Modules that keep state in shadow tables use this to learn their own
-    /// schema name.
-    fn connect_named(
-        &self,
-        pager: &mut crate::storage::pager::Pager,
-        _name: &str,
-        args: &[Value],
-    ) -> Result<Box<dyn Table>> {
-        self.connect_with_pager(pager, args)
-    }
-
-    /// Creates the named virtual table.
-    fn create_named(&self, _table: &str, args: &[Value]) -> Result<Box<dyn Table>> {
-        self.create(args)
-    }
-
-    /// The schema of the named virtual table, without opening a cursor.
-    fn schema_named(&self, _table: &str, args: &[Value]) -> Result<TableSchema> {
-        Ok(self.connect(args)?.schema().clone())
     }
 
     /// Creates a new virtual table.

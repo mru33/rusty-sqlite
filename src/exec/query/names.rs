@@ -33,6 +33,7 @@ pub(in crate::exec) fn row_scope<'a>(
             has_rowid: table.has_rowid,
             hidden: &table.hidden,
             merged,
+            aux: table.aux.as_deref(),
         });
         offset += width;
     }

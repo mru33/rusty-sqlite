@@ -44,6 +44,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                     hidden: &[],
                     has_rowid: false,
                     merged: Vec::new(),
+                    aux: None,
                 }];
                 let context = RowContext::new(&scope);
                 let mut hooks = ExecutorHooks { pager: &mut *pager };
@@ -152,6 +153,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
                     hidden: &[],
                     has_rowid: false,
                     merged: Vec::new(),
+                    aux: None,
                 }];
                 let context = RowContext::new(&scope);
                 let mut hooks = ExecutorHooks { pager: &mut *pager };
