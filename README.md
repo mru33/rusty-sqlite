@@ -8,7 +8,7 @@ specification: a feature is accepted only when a differential test passes.
 ## Guarantees
 
 - **Zero third-party dependencies.** Standard library only; `scripts/check-no-deps.sh` enforces it.
-- **No `unsafe`.** `Cargo.toml` sets `unsafe_code = "forbid"`.
+- **No `unsafe` in the engine.** `Cargo.toml` sets `unsafe_code = "forbid"`; only the C ABI crate under `crates/rusty-sqlite-ffi` allows it.
 - **SQLite file-format compatibility.** Databases we create, read and modify
   use SQLite's page layout, header and record encoding, and files we write pass
   the reference `PRAGMA integrity_check`.
@@ -31,16 +31,27 @@ specification: a feature is accepted only when a differential test passes.
   checks and `foreign_key_check`/`foreign_key_list`.
 - **STRICT and GENERATED:** type-checked `STRICT` tables; virtual and stored generated columns.
 - **VACUUM and ALTER:** `VACUUM` (including `VACUUM INTO` and page-size
-  changes); `ALTER TABLE RENAME TO`/`COLUMN` and `ADD`/`DROP COLUMN` on rowid tables.
+  changes); `ALTER TABLE RENAME TO`/`COLUMN` and `ADD`/`DROP COLUMN`, including
+  WITHOUT ROWID and STRICT tables.
 - **Parameters and pragmas:** `?`, `?NNN`, `:name`, `@name`, `$name` via the
-  library API; pragmas for introspection, header settings, integrity checks and `foreign_keys`.
+  library API; every pragma name the reference shell lists is recognised, for
+  introspection, header settings, integrity checks and `foreign_keys`.
+- **Schemas:** writable `ATTACH`/`DETACH` with multi-database transactions and
+  savepoints, a real `TEMP` database whose objects shadow main and attached
+  ones, and schema-qualified names.
+- **Virtual tables:** the framework plus the built-in `dbstat`, `sqlite_dbpage`,
+  `generate_series`, `tables_used`, `json_each`/`json_tree` and `toy` modules.
+- **Encodings:** UTF-8 and UTF-16LE/BE databases are read and written.
+- **Planner:** `ANALYZE` statistics, index range and covering scans, ordered
+  results, join probes and `EXPLAIN QUERY PLAN`.
 - **Storage and CLI:** rollback journal with hot-journal recovery, write-ahead
   log, freelist reuse, new database files and in-memory databases
-  (`Pager::open_memory`); read-only `ATTACH`/`DETACH` with schema-qualified
-  names; a REPL with dot-commands, output modes and multi-statement SQL
-  arguments.
+  (`Pager::open_memory`); a REPL with dot-commands, output modes and
+  multi-statement SQL arguments.
 
-Collation handling and index use are partial; [COMPAT.md](COMPAT.md) has the exact matrix and known gaps.
+Extension modules (FTS, R-Tree, zipfile) and byte-range locking interoperable
+with a live `sqlite3` process are not implemented; [COMPAT.md](COMPAT.md) has
+the exact matrix, the parity dashboard and known gaps.
 
 ## Build and test
 
@@ -64,12 +75,14 @@ rusty-sqlite app.db "SELECT 1 + 1;"       # one or more statements
 rusty-sqlite app.db ".schema" ".dump"     # dot-commands share one session
 ```
 
-The REPL accepts SQL and `.tables`, `.schema [name]`, `.indexes [pattern]`,
-`.mode MODE`, `.headers on|off`, `.explain on|off|auto`, `.read FILE`,
-`.dump [table]`, `.help`, `.quit`. Output modes are `list`, `csv`, `column`,
+The REPL accepts SQL and dot-commands such as `.tables`, `.schema [name]`,
+`.indexes [pattern]`, `.mode MODE`, `.headers on|off`, `.explain on|off|auto`,
+`.read FILE`, `.dump [table]`, `.databases`, `.backup`, `.restore`, `.import`,
+`.shell`, `.timer`, `.help`, `.quit`. Output modes are `list`, `csv`, `column`,
 `tabs`, `quote`, `ascii`, `box`, `html`, `insert`, `json`, `line`, `markdown`,
-`table` and `tcl`. The database file is created when missing. `:memory:` is
-supported by the library (`Pager::open_memory`); the CLI still rejects it.
+`table` and `tcl`. The database file is created when missing. `:memory:`
+opens an in-memory database in both the CLI and the library
+(`Pager::open_memory`).
 
 ## Library
 
@@ -91,7 +104,7 @@ Each statement outside an explicit transaction commits on success; `execute_with
 
 `Pager::open_memory()` opens a private in-memory database with no file,
 journal or WAL; `Pager::open_memory_with(page_size, reserved_space)` chooses
-the page size and reserved space. The CLI does not expose it yet.
+the page size and reserved space. The CLI uses it for `:memory:`.
 
 ## Docker compose experiments
 

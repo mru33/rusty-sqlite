@@ -7,6 +7,8 @@
 #
 # Usage: scripts/oracle-caps.sh [OUTPUT_DIR]
 #   OUTPUT_DIR defaults to tmp/oracle-caps.
+#   SQLITE3_H points at a sqlite3.h to use for the C API list; otherwise the
+#   header shipped with the oracle amalgamation is used when present.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -46,7 +48,38 @@ query "PRAGMA module_list;" | normalise >"$OUT/module_list.txt"
 query "SELECT DISTINCT name FROM pragma_pragma_list;" | normalise >"$OUT/pragma_list.txt"
 query "SELECT DISTINCT name FROM pragma_collation_list;" | normalise >"$OUT/collation_list.txt"
 
+# CLI surface: the dot-commands named by `.help`, and the output modes named by
+# `.mode --list` (both are what a user can discover from the shell itself).
+query ".help" | sed -n 's/^\.\([a-z0-9_]*\).*/\1/p' | normalise >"$OUT/dot_commands.txt"
+query ".mode --list" | sed -n 's/^available modes:[[:space:]]*//p' |
+  tr ' ' '\n' | normalise >"$OUT/output_modes.txt"
+
+# C API reference: every sqlite3_* function declared by sqlite3.h (the
+# declaration lines start with SQLITE_API, so prose mentions in comments do
+# not count). The amalgamation ships the header next to the CLI, so the list
+# normally exists.
+HEADER="${SQLITE3_H:-}"
+if [[ -z "$HEADER" ]]; then
+  for candidate in "no rust/sqlite3.h" "no rust"/sqlite-amalgamation-*/sqlite3.h; do
+    if [[ -f "$candidate" ]]; then
+      HEADER="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -n "$HEADER" && -f "$HEADER" ]]; then
+  grep -E '^SQLITE_API' "$HEADER" |
+    grep -oE 'sqlite3_[a-zA-Z0-9_]+[[:space:]]*\(' |
+    sed -E 's/[[:space:]]*\($//' | normalise >"$OUT/c_api.txt"
+  echo "header=$HEADER" >>"$OUT/oracle.txt"
+else
+  rm -f "$OUT/c_api.txt"
+  echo "c_api: no sqlite3.h found (set SQLITE3_H to measure it)" >&2
+fi
+
 echo "oracle snapshot: $OUT ($(query 'SELECT sqlite_version();'))"
-for area in compile_options function_list module_list pragma_list collation_list; do
+for area in compile_options function_list module_list pragma_list collation_list \
+  dot_commands output_modes c_api; do
+  [[ -f "$OUT/$area.txt" ]] || continue
   printf '  %-18s %s\n' "$area" "$(wc -l <"$OUT/$area.txt")"
 done

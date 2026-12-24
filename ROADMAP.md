@@ -6,120 +6,118 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 
 ## Completed recently
 
+- Writable `ATTACH`/`DETACH`, schema-qualified access and multi-database
+  transactions/savepoints via a super-journal (`tests/attach.rs`,
+  `tests/attach_multi.rs`).
+- A real `TEMP` database: temp tables, views, triggers and indexes that shadow
+  main/attached objects, with transactions and `temp_store` (`tests/temp_db.rs`).
+- Virtual-table framework plus the `dbstat`, `sqlite_dbpage`, `generate_series`,
+  `tables_used`, `json_each`/`json_tree` and `toy` modules, including shadow
+  tables (`tests/vtab.rs`, `tests/json_vtab.rs`).
+- UTF-16LE/BE database read and write, validated in both directions by the
+  oracle (`tests/encoding_utf16.rs`).
+- Planner work: `ANALYZE` statistics, index range and covering scans, ordered
+  results, join probes and `EXPLAIN QUERY PLAN` (`tests/planner_*.rs`).
+- Sibling redistribution in the b-tree balancer: random-order inserts stay
+  within a few percent of SQLite's page count (PERFORMANCE.md).
+- Collations applied to `GROUP BY`, `DISTINCT` and compound selects, plus the
+  `decimal` and `uint` collations (`tests/collation_guards.rs`,
+  `tests/collation_numbers.rs`).
+- Every pragma name the oracle lists is recognised (`PRAGMA pragma_list`).
+- CLI: all 67 of the oracle's `.help` dot-commands are recognised, including
+  archive, session, sha3sum, intck, lint, filectrl, testcase, excel/www and
+  safe-mode helpers; 14 output modes; `:memory:` support (`tests/cli.rs`,
+  `tests/cli_script.rs`, `tests/cli_parity.rs`).
+- C ABI crate `crates/rusty-sqlite-ffi`: 244 of the oracle header's 308
+  `sqlite3_*` functions, including connections, exec, prepare/step,
+  bind/column access, the registration/value surface, backup, blob I/O,
+  serialization, hooks, limits, thread modes and UTF-16 accessors.
+- Parity dashboard (`scripts/parity.sh`, `scripts/oracle-caps.sh`):
+  546/775 names matched across 8 areas, weighted 65.7% against SQLite 3.55.0
+  (COMPAT.md).
 - Recursive CTEs (`tests/recursive.rs`).
-- Read-only `ATTACH`/`DETACH`, schema-qualified names and `PRAGMA database_list`
-  (`tests/attach.rs`).
-- In-memory databases in the library: `Pager::open_memory` /
-  `open_memory_with`, with transactions and savepoints (`tests/memory_db.rs`);
-  the CLI still rejects `:memory:`.
-- C ABI crate `crates/rusty-sqlite-ffi`: connections, exec, prepare/step,
-  bind/column access, the registration/value surface, backup, blob I/O and
-  serialization; VFS access and dispatch of registered functions remain.
+- In-memory databases in the library and CLI: `Pager::open_memory` /
+  `open_memory_with`, with transactions and savepoints; the CLI accepts
+  `:memory:` (`tests/memory_db.rs`, `tests/cli_parity.rs`).
 - Module splits with no behaviour change: `exec/{query,dml,ddl}` plus
   `dispatch.rs`, `eval/functions/`, and `storage/pager/*` plus `storage/vfs/`.
-- Full CLI output-mode set matched against the reference shell
-  (`tests/cli.rs`).
-- `STRICT` enforcement: type validation, storage classes, implicit PK NOT NULL (`tests/strict.rs`).
-- Generated columns: virtual/stored, topological evaluation, restrictions (`tests/generated_columns.rs`).
-- Foreign keys: parse, store, enforce when enabled, actions, deferred checks (`tests/foreign_keys.rs`).
-- `ALTER TABLE`: RENAME TO/COLUMN, ADD/DROP COLUMN on rowid tables (`tests/alter.rs`).
-- Bound parameters `?`, `?NNN`, `:name`, `@name`, `$name` (`tests/params.rs`).
-- Window functions: ranking, value, lag/lead, aggregate windows, frames, FILTER, named windows (`tests/window.rs`).
-- `AUTOINCREMENT` + `sqlite_sequence` (`tests/autoincrement.rs`, `tests/autoincrement_edges.rs`, `tests/sequence_parity.rs`).
-- `WITHOUT ROWID` read/write, DESC/non-BINARY PKs readable (`tests/without_rowid.rs`, `tests/keyinfo.rs`).
-- Savepoints, hot-journal recovery, WAL read/append/checkpoint.
-- Multi-process WAL coordination among rusty-sqlite processes: concurrent
-  readers with one writer, crash-released locks, `-shm` index ownership and
-  checkpoint busy handling (`tests/wal_multiprocess.rs`).
+- `STRICT` enforcement (`tests/strict.rs`), generated columns
+  (`tests/generated_columns.rs`), foreign keys (`tests/foreign_keys.rs`),
+  `ALTER TABLE` (`tests/alter.rs`), bound parameters (`tests/params.rs`),
+  window functions (`tests/window.rs`), `AUTOINCREMENT`
+  (`tests/autoincrement.rs`, `tests/sequence_parity.rs`) and `WITHOUT ROWID`
+  read/write (`tests/without_rowid.rs`, `tests/keyinfo.rs`).
+- Savepoints, hot-journal recovery, WAL read/append/checkpoint and multi-process
+  WAL coordination among rusty-sqlite processes
+  (`tests/wal_multiprocess.rs`).
 - Edge-case suites for aggregates, date/time, foreign keys, VACUUM/DDL errors,
   triggers, ALTER, AUTOINCREMENT, WAL recovery, index probes, CLI scripts,
   pragmas, refusals and limits (`tests/*_edges.rs`, `tests/index_probe.rs`,
   `tests/refusals.rs`, `tests/limit_errors.rs`).
-- Schema caching, first vectorized operators, binary-search seeks, rowid range pushdown, join probe + pushdown, hashed grouping, top-N partition.
 
 ## Priority queue
 
-1. Writable `ATTACH`/`DETACH` (read-only attach works today) and
-   multi-database transactions (super-journal).
-2. `TEMP` tables, views and triggers (a TEMP database; `CREATE TEMP TABLE` currently misroutes to the view parser).
-3. Partial and expression indexes (rejected at parse time today).
-4. `FTS` / `JSON` extensions.
-5. Byte-range locking interoperable with `sqlite3` (needs an audited unsafe VFS
-   or a dependency), UTF-16 / non-UTF8 databases, auto-vacuum pointer maps.
-6. Finish the C API surface compatible with `libsqlite3` (long-term;
-   `crates/rusty-sqlite-ffi` covers the core open/exec/prepare/bind/column
-   surface today, but backup, blob I/O, VFS access and dispatch of registered
-   functions/collations remain).
+1. FTS3/4/5, R-Tree/Geopoly and zipfile virtual-table modules (the framework
+   and several built-in modules exist).
+2. `CREATE UNIQUE INDEX`, then expression indexes (partial indexes work).
+3. Byte-range locking interoperable with `sqlite3` (needs an audited unsafe VFS
+   or a dependency) and auto-vacuum pointer maps.
+4. Finish the C API surface compatible with `libsqlite3`: the VFS surface,
+   dispatch of functions/collations registered through the ABI, and invocation
+   of registered hooks.
+5. The remaining correctness gaps below.
 
 ## Known correctness gaps
+
+Each item below was re-checked against SQLite 3.55.0; fixed items were removed.
 
 ### Subqueries
 - Select aliases inside subqueries are skipped when a nested query reuses the outer table name.
 - Output column names for subquery expressions use a normalized `(SELECT ...)` form, not the original SQL text (needs source spans).
 - Column references inside a subquery are only checked when a row is produced; SQLite resolves them up front.
-- No subquery/expression depth limit: deeply nested input overflows the parser stack (SQLite errors at its 1000 limit).
+- Expression depth is enforced at evaluation (limit 1000, `tests/expr_parity.rs`), but very deep input still aborts with a stack overflow before that error in the CLI (for example 1500 `+` terms or 1001 nested parentheses); SQLite rejects it during parsing.
 
 ### Joins
 - None documented; `tests/joins.rs` and `tests/join_parity.rs` cover the
   `USING`/`NATURAL` affinity and collation rules, index probes, NULL-extended
   rowids, `RIGHT`/`FULL` merged metadata and ambiguity errors.
 
+### Indexes
+- `CREATE UNIQUE INDEX` is rejected with "not implemented: UNIQUE indexes";
+  `UNIQUE` table constraints work. Internal-table checks (such as
+  `table sqlite_sequence may not be indexed`) are reported first
+  (`tests/sequence_parity.rs`, `tests/ddl_errors.rs`).
+- Expression indexes are rejected at parse time (partial indexes work).
+
 ### Triggers
-- Runaway recursive triggers abort with a stack overflow instead of "triggers nested too deep".
-- `RETURNING` is accepted in a trigger body (SQLite: syntax error).
-- `RETURNING` on a view with an INSTEAD OF trigger returns no row.
-- `WITHOUT ROWID` UPDATE/DELETE rebuild discards trigger changes; transient conflicts accepted.
-- DELETE AFTER / RETURNING see post-BEFORE values.
-- INSTEAD OF view triggers and REPLACE delete row images are all-BINARY.
-- CTE names shadow NEW/OLD even when unused and inside their own body.
-- FROM subquery substituted with sibling FROM names; shadowing too eager when the relation lacks the column.
-- OLD/NEW not substituted in upsert clauses or window specs.
-- `RAISE(IGNORE)` inside a `WHEN` subquery bypasses handling.
 - `new.*` error text differs.
 
 ### WITHOUT ROWID
-- UPDATE/DELETE rebuild issues (see triggers).
-- PK uniqueness key not deduplicated like the stored record.
-- Multiple PRIMARY KEY declarations accepted.
-- Error precedence PK vs UNIQUE differs.
-- REAL affinity not restored in the write loader.
-- No-op statements still rebuild everything.
-- DML modifiers (conflict clauses, UPSERT, RETURNING) are silently dropped;
-  `tests/wr_modifiers.rs` pins the current behaviour.
+- None observable. No-op statements still rebuild the table (a performance
+  detail, not a result difference).
 
 ### AUTOINCREMENT
-- `sqlite_sequence`'s own maximum rowid at `i64::MAX` makes SQLite fall back
-  to a random free rowid; we report "database or disk is full".
 - A DML statement that processes no rows still compiles its triggers in
   SQLite, so it can create `sqlite_sequence` rows (seq 0) for AUTOINCREMENT
   tables those triggers insert into; we only create counters when an insert
   actually runs.
 
 ### Window functions
-- `OVER name` on a framed named window wrongly errors.
-- Derived named window cannot add a frame over an implicit frame.
-- `group_concat(x, sep)` uses the first frame row's separator.
-- GROUP BY emits groups in first-seen order, not key order.
-- Bare column in a grouped query does not follow the min/max row.
-- `min`/`max` window aggregates ignore the argument collation.
-- `sum()` reports overflow after a real value arrived.
-- An aggregate in ORDER BY wrongly makes the query aggregate.
-- Frame offsets accept non-constant expressions; frame errors on empty input.
-- ORDER BY alias not visible inside a window.
+- None documented; the window suite matches the oracle for ranking, value,
+  lag/lead, aggregate windows, frames, named windows and `FILTER`
+  (`tests/window.rs`, `tests/window_edges.rs`, `tests/window_exclude.rs`).
 
 ### Date/time
-- `now` is re-read per call instead of once per statement.
 - Quoted `"current_date"` is treated as the keyword function (lexer loses quoting).
-- Non-deterministic date functions are not rejected in CHECK constraints.
-- `localtime` / `utc` are no-ops (needs a careful port of date.c's state machine).
-- `timediff()` is not wired.
+- Non-deterministic date functions in CHECK constraints and generated columns
+  are accepted at CREATE by both engines, but SQLite rejects a later INSERT
+  while we accept it (the DDL comparison is pinned in `tests/datetime_edges.rs`,
+  and `tests/generated_columns.rs` pins `date('now')` at CREATE).
 - `date() OVER ()` reports "no such function" instead of "may not be used as a window function".
 - Unparenthesized non-CURRENT function calls are accepted in DEFAULT.
 
 ### Pager / cache / WAL
-- `PRAGMA schema_version` truncated to i32.
-- `sequence::ensure_table` does not bump the schema cookie.
-- Long-lived `Rc<TableDef>` used across trigger phases.
+Concurrency limits that need a live second process or reader to observe:
 - A `-shm` index from a `sqlite3` process that is stale or foreign is refused
   rather than repaired (deliberate: it may be live).
 - A checkpoint is all-or-nothing and requires all readers to close; SQLite's
@@ -128,68 +126,61 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 
 ### Name resolution / scope
 - Qualified lookup stops at the first same-named source (SQLite: unique match or "ambiguous column name").
-- `rowid` resolution conflates "no rowid" with a NULL-extended rowid (needs a `has_rowid` flag).
 - `rowid` pseudo-column has no INTEGER affinity (`WHERE rowid = '1'` misses).
-- Join equality probe evaluates its operand without the right table and without comparison affinity.
 - Views inherit the enclosing query scope (SQLite resolves a view body on its own).
-- Subquery memo cache key is rebuilt from the AST's Debug form on every evaluation.
 
 ### Collations
-- Not applied to GROUP BY, DISTINCT, compound operators or executor-level index ordering (KeyInfo is threaded through the b-tree but not built by the executor).
+- None documented; `BINARY`, `NOCASE`, `RTRIM`, `decimal` and `uint` match the
+  oracle across comparisons, ordering, grouping, DISTINCT, compound selects and
+  index keys (`tests/collation_guards.rs`, `tests/collation_numbers.rs`).
 
 ### Encodings / values
-- UTF-16 databases are silently misread (mojibake schema names, table not found) instead of a clear Unsupported error; `length()`/`quote()` count past embedded NULs.
 - `i64::MIN` literal parses as unary minus on a REAL: prints a float, `abs()` does not raise overflow, `% -1` is REAL.
 
 ### Storage
-- Sibling redistribution is not implemented, so random-order inserts use more
-  pages than SQLite (218 vs 147 at 20k rows; see PERFORMANCE.md).
-- No expression/subquery depth limit: deeply nested input overflows the stack (SQLite errors at depth 1000).
+- None documented; sibling redistribution is in place and random-order
+  inserts stay within a few percent of SQLite's page count (see PERFORMANCE.md).
 
 ### Misc / CLI
-- Compound SELECT ORDER BY on a tied key breaks ties differently (SQLite orders by full row).
 - `sql_complete` counts the `END` of a `CASE` expression as a trigger's `END`.
-- `PRAGMA synchronous=FULL|OFF|NORMAL` rejected by the parser (numeric levels work).
-- `defer_foreign_keys` outside a transaction resets immediately (SQLite keeps it until the next transaction ends).
-- `.dump` differences: `unistr()` missing, ordering, `sqlite_stat`, options, IF NOT EXISTS deviation.
-- `table_list` misses temp objects/virtual tables; `index_list` partial/expression `unique`; `table_info` view column type text.
-- Oracle path hardcoded as `no rust/sqlite3`; make it env-configurable and fail loudly when it is missing.
+- `.dump` emits `CREATE TABLE IF NOT EXISTS` where SQLite emits plain `CREATE TABLE`.
+- `PRAGMA table_list` omits TEMP and virtual tables; `index_list` reports partial indexes as non-partial; `table_info` on a view returns no rows.
+- Table-valued pragma functions (`SELECT ... FROM pragma_table_info(...)`) are not implemented.
+- The integration tests hardcode `no rust/sqlite3`; the scripts accept `ORACLE`/`SQLITE3_H` overrides.
 
 ## Coverage / test gaps
 
 High risk first:
-- WITHOUT ROWID DML modifiers: conflict clauses, UPSERT target validation and
-  RETURNING are pinned as known gaps in `tests/wr_modifiers.rs`.
+- `CREATE UNIQUE INDEX` (rejected as not implemented; refusal pinned in
+  `tests/refusals.rs` and `tests/ddl_errors.rs`).
 - WITHOUT ROWID writes with DESC/collated PK, secondary indexes and
   PK-changing UPDATE.
 - The remaining WAL/`-shm` corners: passive checkpointing with live readers,
   and interop with a real `sqlite3` WAL process.
-- Trigger recursion limit (`triggers nested too deep`).
-- `.dump` replay and the untested dot-commands.
-- PRAGMA setters and introspection (schema_version, synchronous, cache_size,
-  database_list, table_list, compile_options).
+- `.dump` replay with control characters (needs `unistr()`), and remaining
+  option corners of the dot-commands and output modes.
+- Table-valued pragma functions and the remaining PRAGMA introspection corners
+  (`table_list` with TEMP/virtual tables, `table_info` on views).
 - RETURNING atomicity; numeric boundaries (`abs(i64::MIN)`, `MIN / -1`);
   BLOB end-to-end.
 
 Lower priority:
-- Compound-select ORDER BY tie-breaking (documented gap).
 - Fetch the official sqllogictest corpus in the local gate (`SLT_CORPUS=1`)
   as a broad regression net.
 
 ## Performance plan
 
-100k-row benchmark: PK range at parity or faster; join ~3x; group by ~2x; aggregate/filter/scan 3-7x; ORDER BY is the largest gap. Next steps, in order:
+100k-row benchmark: PK range near parity; join ~7x; group by ~4x; aggregate/filter/scan 3-4x; ORDER BY ~6.5x; join + group by ~22x. Next steps, in order:
 
-1. `Rc<Vec<u8>>` page handles (removes whole-page clones; also shallow savepoint snapshots).
-2. Cursors decoupled from the pager, `seek_to` reuse, binary search over cell pointers.
+1. `Rc<Vec<u8>>` page handles from `Pager::read_page` (the cache and savepoints already share `Rc`s, but callers still receive cloned `Vec<u8>` pages).
+2. Cursors decoupled from the pager and reused across probes (binary search over cell pointers is already in `find_cell`).
 3. Streaming execution (`RowStream` whose `next` takes `&mut Pager`), single-pass aggregates, hashed DISTINCT.
 4. Extend the vector path: ORDER BY, DISTINCT, joins, views/CTEs, WITHOUT ROWID, index probes, LIMIT/OFFSET.
 5. Typed batch columns; CompiledExpr layer (both designed).
-6. Projected record decoding; encoded-record comparison without a full parse.
+6. Encoded-record comparison without a full parse (projected record decoding is already used by the vector scan).
 7. Write-path ownership (no double page copy), batched journal.
 8. Cache eviction and a cheap hasher; savepoint copy-on-write.
-9. Sibling redistribution to close the random-insert page gap (218 vs 147 pages at 20k rows).
-10. Bench-only tooling: PGO release profile, `target-cpu=native`, a profiling step, mutation testing, property tests for record/varint round-trips, CLI snapshot tests.
+9. Bench-only tooling: PGO release profile, `target-cpu=native`, a profiling step, mutation testing, property tests for record/varint round-trips, CLI snapshot tests.
 
 ## Storage / space
 

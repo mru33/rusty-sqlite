@@ -1,10 +1,11 @@
 # Architecture
 
 rusty-sqlite is a SQLite-compatible embedded engine in Rust with **zero
-third-party dependencies** and **no `unsafe`** (`Cargo.toml` sets
-`unsafe_code = "forbid"`; `scripts/check-no-deps.sh` enforces the dependency
-rule). SQLite is the executable specification: features are accepted only when
-a differential test against the reference `sqlite3` in `no rust/` passes.
+third-party dependencies** and **no `unsafe` in the engine** (`Cargo.toml` sets
+`unsafe_code = "forbid"`; only the C ABI crate under `crates/rusty-sqlite-ffi`
+allows it; `scripts/check-no-deps.sh` enforces the dependency rule). SQLite is
+the executable specification: features are accepted only when a differential
+test against the reference `sqlite3` in `no rust/` passes.
 
 ## Layering
 
@@ -55,6 +56,8 @@ Page 1 begins with the 100-byte header parsed by `pager::Header::parse`: magic
 fractions, change counter, database size, freelist trunk/count, schema cookie,
 schema format, text encoding, user version, application id and the SQLite
 version stamp. `Header::usable_size` is the page size minus reserved space.
+The header's text-encoding field is honoured: UTF-8 and UTF-16LE/BE databases
+are decoded on read and encoded on write, while values stay UTF-8 in memory.
 
 **Pager (`src/storage/pager/`).** `Pager` owns the file, the header, the page
 cache, the dirty set, the optional journal and the optional `Wal`. The pager is
@@ -93,18 +96,22 @@ core, with `header.rs`, `cache.rs`, `journal.rs`, `wal_index.rs`, `locks.rs`,
   growing the file; `free_page` pushes onto a trunk page or starts a new trunk.
   `src/storage/free.rs` walks a b-tree and frees all its pages and overflow
   chains (`free_tree`, `free_children`).
-- *Attached databases*: `ATTACH` opens another file read-only through the same
+- *Attached databases*: `ATTACH` opens another file through the same
   connection (up to `MAX_ATTACHED` = 10) and `DETACH` drops it. Unqualified
-  names search main, then attached databases in attach order; schema-qualified
-  queries reach them, `PRAGMA database_list` lists them, and DML/DDL against
-  them is refused because they are read-only.
+  names search main, then attached databases in attach order (TEMP first);
+  schema-qualified queries and writes reach them, `PRAGMA database_list`
+  lists them, and multi-database transactions are coordinated by a
+  super-journal.
+- *TEMP database*: a separate in-connection schema whose objects shadow main
+  and attached ones. It participates in transactions and savepoints and is
+  torn down with the connection (`temp_store` selects memory or a file).
 - *In-memory databases* (`memory.rs`): `Pager::open_memory` /
   `open_memory_with` build a database with no file, journal or WAL. The page
   cache is the database, so every page stays pinned and dirty; the `file`
   field only holds the platform null device. Transactions and savepoints work
   by snapshotting the cache, with a hidden baseline savepoint recording the
-  state a `ROLLBACK` returns to. `VACUUM` is refused. The library supports it;
-  the CLI still rejects `:memory:`.
+  state a `ROLLBACK` returns to. `VACUUM` is refused. Both the library and
+  the CLI (`:memory:`) use it.
 - *VFS and locks* (`src/storage/vfs/`): `StdVfs` wraps the standard file API
   and `locking` coordinates SQLite's lock states in process, while the pager
   uses whole-file advisory locks across processes: exclusive on the database
@@ -132,8 +139,8 @@ page number by copying content into two new children.
 **Records (`src/storage/record.rs`).** `Value` is NULL/INTEGER/REAL/TEXT/BLOB;
 `parse`/`encode` implement the serial-type header plus bodies with the smallest
 integer width. `decode_projected` with `FieldTarget` decodes only wanted fields.
-`compare_records`, `Collation` (BINARY/NOCASE/RTRIM) and `Affinity` implement
-SQLite comparison and type affinity. `varint.rs` reads/encodes 1..9-byte
+`compare_records`, `Collation` (BINARY/NOCASE/RTRIM/decimal/uint) and
+`Affinity` implement SQLite comparison and type affinity. `varint.rs` reads/encodes 1..9-byte
 varints. `table.rs` layers `scan`, `scan_range` and `lookup` over cursors.
 
 **Schema (`src/storage/schema.rs`).** `SchemaEntry` is one `sqlite_schema` row
@@ -166,13 +173,15 @@ cookie-keyed cache; `load_uncached` scans page 1 directly.
    `first_row_only`; `query_references_scope` decides cacheability.
    `EXISTS` gets an injected `LIMIT 1` (`inject_first_row_limit`). DML
    subqueries are still eager (see `COMPAT.md`).
-6. **Plan.** There is no cost-based planner. The executor picks access paths
-   from what it can prove: `rowid_bounds` pushes rowid ranges into
-   `TableCursor::seek`, `equality_probe` uses an index on an equality term,
-   `readable_indexes`/`index_key_info` build index metadata, and
-   `join_with_lookup` probes the right table by rowid or index for
-   equi-joins. Conjuncts are split (`split_conjuncts`) and pushed into the
-   first table (`load_from` receives the filter).
+6. **Plan.** The executor chooses access paths from statistics and provable
+   properties: `rowid_bounds` pushes rowid ranges into `TableCursor::seek`,
+   `best_index_range` picks an index from equality and range terms (using
+   `ANALYZE` counts when present), `equality_probe` handles equality terms,
+   `order_index` can satisfy `ORDER BY`, `readable_indexes`/`index_key_info`
+   build index metadata, and `join_with_lookup` probes the right table by
+   rowid or index for equi-joins. Conjuncts are split (`split_conjuncts`) and
+   pushed into the first table (`load_from` receives the filter).
+   `EXPLAIN QUERY PLAN` (`plan.rs`) describes the same choices.
 7. **Execute.** `execute_select_scalar` loads the FROM scope
    (`load_from`, `load_table`, `scan_table`, `load_derived`), filters, joins
    (`join`, `join_with_lookup`), groups (`group_indices` hashes keys into
@@ -202,7 +211,9 @@ as `ConflictSource`s (`conflict_sources`, `resolve_upsert_target`,
 `RETURNING` (`eval_returning`). Rowid allocation is `RowidAllocator`
 (`AUTOINCREMENT` high-water marks live in `sqlite_sequence`, `sequence.rs`).
 Triggers (`trigger.rs`: `has`, `fire`, `RowImage`, OLD/NEW substitution, up to
-`MAX_DEPTH` = 1000) run around each row. Foreign keys are checked per row
+`MAX_DEPTH` = 32 nested trigger programs; SQLite's limit is 1000, but the
+debug-build stack budget requires the lower cap to report "triggers nested too
+deep" instead of overflowing) run around each row. Foreign keys are checked per row
 (`check_child_foreign_keys`), queued for end-of-statement or COMMIT
 (`verify_pending_foreign_keys`, `check_commit_foreign_keys`), and parent
 actions run in `parent_foreign_key_actions`.
@@ -228,8 +239,9 @@ dot-commands.
   one WAL writer holds the log, and a checkpoint waits for readers. Mixing
   with a `sqlite3` process on the same file is still unsafe, because whole-file
   and byte-range locks do not interact.
-- **No unsafe, no dependencies.** Enforced by the crate lints and
-  `scripts/check-no-deps.sh`.
+- **No unsafe in the engine, no dependencies.** Enforced by the crate lints and
+  `scripts/check-no-deps.sh`; the C ABI crate is the only exception for
+  `unsafe`.
 - **Robustness.** Arbitrary input must return an error, not panic or corrupt
   the file (fuzz suites below).
 
@@ -278,16 +290,24 @@ It is a separate crate (not a workspace member) that depends on `rusty-sqlite`
 by path and builds as `rlib`, `cdylib` and `staticlib`; the C header is
 `include/rusty_sqlite3.h`. It is the only crate in the repository allowed to use
 `unsafe` (`unsafe_code = "allow"` there, `forbid` in the engine), and every
-unsafe block documents its pointer contract. `src/lib.rs` re-exports the API,
-with `db.rs` (connections), `stmt.rs` (prepare/step/bind/columns), `exec.rs`,
-`func.rs` (function and collation registration), `value.rs`, `memory.rs` and
-`error.rs` behind it. Tests are the Rust ABI smoke tests (`ffi_smoke`,
-`ffi_api`) and a C smoke test (`tests/smoke.c`).
+unsafe block documents its pointer contract. `src/lib.rs` re-exports the API
+implemented across `db.rs` (connections), `stmt.rs` (prepare/step/bind/
+columns), `exec.rs`, `func.rs` (function and collation registration),
+`value.rs`, `memory.rs`, `backup.rs`, `blob.rs`, `serialize.rs`, `config.rs`,
+`hooks.rs`, `thread.rs`, `str.rs`, `util.rs`, `version.rs` and `error.rs`.
+Tests are the Rust ABI suites (`ffi_smoke`, `ffi_api`, `ffi_config`,
+`ffi_encoding`, `ffi_lifecycle`, `ffi_memory`, `ffi_s55`, `ffi_str`,
+`ffi_util`) and a C smoke test (`tests/smoke.c`).
 
-The surface is partial: backup, blob I/O, `sqlite3_serialize`/`deserialize`,
-VFS access, `sqlite3_db_config`, limits, hooks, thread modes and
-`sqlite3_interrupt` are not implemented. Registered functions and collations
-are stored but cannot be dispatched because the engine has no extension hook.
+The surface covers 244 of the 308 `sqlite3_*` functions declared by the
+oracle's `sqlite3.h` (see the parity dashboard in `COMPAT.md`): connections, exec,
+prepare/step, bind/column access, the value/result callback surface, backup,
+blob I/O, `sqlite3_serialize`/`deserialize`, `sqlite3_db_config`, limits,
+interrupt, hooks, thread modes and UTF-16 accessors. Remaining limits: there
+is no VFS access surface; registered functions and collations are stored but
+cannot be dispatched because the engine has no extension hook; registered
+update/commit/rollback/preupdate/WAL hooks are stored but not invoked by the
+engine.
 
 ## Tests
 
@@ -306,11 +326,13 @@ are stored but cannot be dispatched because the engine has no extension hook.
 - **Topic suites** (`tests/*.rs`): joins, window(_exclude), conflict,
   upsert_edges, triggers(_edges), foreign_keys(_edges), without_rowid, wr_modifiers,
   strict, generated_columns, alter(_edges), autoincrement(_edges), vacuum(_edges),
-  wal(_recovery), journal, savepoints, pragmas, keyinfo, encoding, integrity, params,
-  cli(_script), limit_errors, recursive, primitives, refusals, index_probe,
-  btree_model, vector, aggregate_edges, datetime_edges, ddl_errors, string_functions,
-  row_values, collation_guards, attach, memory_db, fixture_db, functions, subqueries,
-  parity, locking.
+  wal(_recovery), journal, savepoints, pragmas, keyinfo, encoding(_utf16),
+  integrity, params, cli(_script), limit_errors, recursive, primitives, refusals,
+  index_probe, btree_model, vector, aggregate_edges, datetime_edges, ddl_errors,
+  string_functions, row_values, collation_guards, collation_numbers, attach,
+  attach_multi, temp_db, vtab, json_vtab, planner_analyze, planner_eqp,
+  planner_join, planner_range, grammar_gaps, memory_db, fixture_db, functions,
+  subqueries, parity, locking.
 - **Fuzz**: `tests/fuzz.rs` runs seeded random SQL programs and parser token
   soup, checking no panic, `integrity_check` = ok and a matching in-memory
   model; `FUZZ_SEED`/`FUZZ_ROUNDS` widen or narrow a run.

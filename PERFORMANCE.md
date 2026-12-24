@@ -34,35 +34,32 @@ actually use is ours to decide:
 Success metric: `PRAGMA page_count` after loading the same data as SQLite,
 per workload (many small rows, wide text, indexed columns).
 
-Measured so far (20,000 rows, 4 KiB pages, same records):
+Measured so far (20,000 rows `(id INTEGER PRIMARY KEY, a TEXT, b INTEGER)`
+inserted in a deterministic shuffled order, 4 KiB pages):
 
-- Sequential inserts: SQLite 133 pages, ours 133 (both near-optimal).
-- Random-order inserts: SQLite 147 pages, ours 218.
+- SQLite 108 pages, ours 109 (about 1% larger); the oracle reports
+  `integrity_check` ok on our file.
 
-The random-order gap is the next storage task: SQLite's balancer
-redistributes cells across sibling pages, while ours only splits the
-overflowing page in half. Sibling redistribution should close most of it.
-
-A greedy "keep the left page as full as possible" split was tried and
-rejected: it looks good for appends but produces nearly-empty siblings
-under random insertion (1101 pages for the same data).
+Sibling redistribution is in place, so the old random-order gap is closed;
+only a small difference remains, and it varies with the data distribution.
 
 ## Where speed can improve
 
-- **Indexed joins.** Nested loops are O(n*m); probe the right table by
-  rowid or index instead. This is the first fix: the benchmark join never
-  finished.
-- **Predicate pushdown** so filters shrink inputs before joins.
 - **Streaming execution** for aggregates instead of materializing rows.
-- **Hash grouping** instead of the linear group search (O(n*g) today).
-- **No page copies.** The pager cache hands out clones of whole pages; an
-  `Rc`-based handle or a borrow-based visitor removes that.
+- **ORDER BY / sorting** and the **join + group by** pipeline: the largest
+  measured gaps; top-N and index-ordered results are in place, but the general
+  sort still materializes and compares whole rows.
+- **Row materialization** dominates the scan, filter and aggregate workloads.
+- **No page copies.** The pager cache stores `Rc<Vec<u8>>` and savepoints
+  share those `Rc`s, but `Pager::read_page` still clones the page into a
+  `Vec<u8>` for callers; returning the `Rc` or lending a slice removes that
+  copy.
 - **Metadata caching.** The schema is re-read for every statement.
 - **Fewer allocations** in record decoding and row materialization.
 
 Success metric: wall time relative to `sqlite3` on the benchmark workloads,
 reported honestly. SQLite is extraordinarily optimized; the goal is parity
-or better on our workloads, with the storage win as the differentiator.
+or better on our workloads, with storage efficiency tracked alongside.
 
 ## Benchmark workloads
 
@@ -74,43 +71,50 @@ both.
 ## Measured results
 
 100,000-row benchmark table, 4 KiB pages, release builds, same machine
-(latest run; wall-clock ratios vary run to run):
+(representative run; wall-clock times and ratios vary with machine load):
 
 | Workload | SQLite | rusty-sqlite |
 | --- | --- | --- |
-| aggregate count/sum/avg | 17 ms | 57 ms |
-| full scan (text column) | 20 ms | 136 ms |
-| filter (no index) | 13 ms | 52 ms |
-| primary key range | 8 ms | 7 ms |
-| group by value % 100 | 27 ms | 59 ms |
-| order by text limit 10 | 14 ms | 111 ms |
-| join on rowid | 7 ms | 21 ms |
+| aggregate count/sum/avg | 30 ms | 107 ms |
+| full scan (text column) | 39 ms | 134 ms |
+| filter (no index) | 23 ms | 91 ms |
+| primary key range | 11 ms | 13 ms |
+| group by value % 100 | 63 ms | 267 ms |
+| order by text limit 10 | 36 ms | 235 ms |
+| join on rowid | 17 ms | 123 ms |
+| 4-aggregate group by | 79 ms | 492 ms |
+| join + group by | 33 ms | 715 ms |
+| wide filter + aggregate | 25 ms | 218 ms |
+| order by offset | 107 ms | 281 ms |
 
-- Primary-key range is at parity or faster (rowid range pushdown into the
+- Primary-key range is at parity (11 vs 13 ms; rowid range pushdown into the
   b-tree seek, binary search over cell pointers).
-- Join on rowid went from never finishing (nested loop over 100k x 100k)
-  to ~3x SQLite after index probing, WHERE pushdown into the first join
-  table, and binary-search seeks.
-- Group by is ~2x (hashed grouping); the aggregate, filter and scan
-  workloads are 3-7x, dominated by row materialization and whole-page
-  copies; ORDER BY is the largest remaining gap.
+- Join on rowid is ~7x SQLite (17 vs 123 ms) even with index probing, WHERE
+  pushdown into the first join table and binary-search seeks; join + group by
+  is the largest ratio (33 vs 715 ms).
+- Group by is ~4x (63 vs 267 ms; hashed grouping), the aggregate, filter and
+  scan workloads are 3-4x, and ORDER BY is ~6.5x for text limit 10
+  (36 vs 235 ms). These are dominated by row materialization and whole-page
+  copies.
 - The remaining items in the hotspot audit (Rc page handles, projected
   decoding, streaming execution, cursor reuse) target these.
 
 ## Planned refactors (designed, not yet implemented)
 
-**Zero-copy page handles.** `Pager::read_page` returns a whole-page clone today,
-and a cache miss copies the page twice. The plan: `type Page = Rc<Vec<u8>>`,
-`read_page -> Page` (a refcount bump on a hit, zero-copy on a miss),
-`write_page_owned/shared` so writers insert a new `Rc` and any cursor holding
-the old one keeps its snapshot, and savepoints become shallow clones. Expected
-win is largest on the join workload (two descents per outer row) and on
-savepoint-heavy writes.
+**Zero-copy page handles.** The cache already holds `Rc<Vec<u8>>` and
+savepoint snapshots clone the map of `Rc`s, but `Pager::read_page` returns
+`Vec<u8>` and clones the page on every hit (a miss also copies before caching).
+The plan: `type Page = Rc<Vec<u8>>`, `read_page -> Page` (a refcount bump on a
+hit, zero-copy on a miss), and `write_page_owned`/`write_page_shared` so
+writers insert a new `Rc` and any cursor holding the old one keeps its
+snapshot. Expected win is largest on the join workload (two descents per outer
+row).
 
 **Cursor reuse.** Cursors borrow `&mut Pager` for their whole lifetime, which
-prevents reusing a probe cursor while also reading the table. The plan
-decouples the cursor from the pager (`next_row(&mut Pager)`, `seek_to`) and
-replaces the linear cell scan in `descend_seek` with a binary search.
+prevents reusing a probe cursor while also reading the table; the b-tree seek
+already uses binary search over cell pointers (`find_cell`). The plan decouples
+the cursor from the pager (`next_row(&mut Pager)`, `seek_to`) so a single probe
+cursor can be reused.
 
 **Streaming execution.** The executor materializes rows several times per
 query. The plan replaces the pipeline with a `RowStream` trait whose `next`
