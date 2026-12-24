@@ -839,6 +839,9 @@ pub struct TableRef {
     pub on: Option<Expr>,
     /// Column names given by a view or CTE definition.
     pub column_aliases: Vec<String>,
+    /// Whether this FROM item is an expanded view: a view body resolves on
+    /// its own and never sees the enclosing query's scope.
+    pub is_view: bool,
     /// `INDEXED BY` / `NOT INDEXED` hint.
     pub indexed_by: Option<IndexChoice>,
 }

@@ -1072,8 +1072,26 @@ fn has_sql(sql: &str) -> bool {
     }
 }
 
+// States: 0 NOTHING, 1 START, 2 NORMAL, 3 EXPLAIN, 4 CREATE,
+// 5 TRIGGER, 6 SEMI, 7 END.
+// Tokens: 0 SEMI, 1 OTHER (whitespace is already gone), 2 EXPLAIN,
+// 3 CREATE, 4 TEMP, 5 TRIGGER, 6 END.
+const COMPLETE_TRANS: [[u8; 7]; 8] = [
+    [1, 2, 3, 4, 2, 2, 2],
+    [1, 2, 3, 4, 2, 2, 2],
+    [1, 2, 2, 2, 2, 2, 2],
+    [1, 3, 2, 4, 2, 2, 2],
+    [1, 2, 2, 2, 4, 5, 2],
+    [6, 5, 5, 5, 5, 5, 5],
+    [6, 5, 5, 5, 5, 5, 7],
+    [1, 5, 5, 5, 5, 5, 5],
+];
+
 /// Whether the buffer ends at a statement boundary: a semicolon outside
 /// strings and comments, with no trigger body left open.
+///
+/// Mirrors SQLite's `sqlite3_incomplete()` state machine, so the `END` of a
+/// `CASE` expression inside a trigger body does not close the trigger.
 fn sql_complete(sql: &str) -> bool {
     let Ok(tokens) = rusty_sqlite::sql::lexer::tokenize(sql) else {
         // An unterminated string or comment: wait for more input.
@@ -1091,23 +1109,20 @@ fn sql_complete(sql: &str) -> bool {
         return false;
     }
 
-    // Trigger bodies contain semicolons: wait for the matching END.
-    let upper = sql.trim_start().to_ascii_uppercase();
-    if upper.starts_with("CREATE TRIGGER")
-        || upper.starts_with("CREATE TEMP TRIGGER")
-        || upper.starts_with("CREATE TEMPORARY TRIGGER")
-    {
-        let mut depth = 0i32;
-        for kind in significant {
-            match kind {
-                TokenKind::Keyword(Keyword::Begin) => depth += 1,
-                TokenKind::Keyword(Keyword::End) => depth -= 1,
-                _ => {}
-            }
-        }
-        return depth <= 0;
+    let mut state = 0u8;
+    for kind in significant {
+        let token = match kind {
+            TokenKind::Punct(Punct::Semicolon) => 0,
+            TokenKind::Ident(name) if name.eq_ignore_ascii_case("explain") => 2,
+            TokenKind::Ident(name) if name.eq_ignore_ascii_case("trigger") => 5,
+            TokenKind::Keyword(Keyword::Create) => 3,
+            TokenKind::Keyword(Keyword::Temp | Keyword::Temporary) => 4,
+            TokenKind::Keyword(Keyword::End) => 6,
+            _ => 1,
+        };
+        state = COMPLETE_TRANS[usize::from(state)][token];
     }
-    true
+    state == 1
 }
 
 /// Reads the body of a `.check <<MARK` here-document from `input`.
@@ -3344,18 +3359,23 @@ fn dump_table_rows(
     Ok(())
 }
 
-/// Adds `IF NOT EXISTS` to a dumped `CREATE TABLE`, but only when the table
-/// name is quoted, matching the reference shell.
+/// Adds `IF NOT EXISTS` to dumped table schemas exactly where the sqlite3
+/// shell does: when the stored table name is quoted with `"` or `'`.
 fn rewrite_create_table(sql: &str) -> String {
     let trimmed = sql.trim_start();
-    let Some(rest) = trimmed.strip_prefix("CREATE TABLE ") else {
+    let prefix = "create table ";
+    let Some(rest) = trimmed
+        .get(..prefix.len())
+        .filter(|candidate| candidate.eq_ignore_ascii_case(prefix))
+        .and(trimmed.get(prefix.len()..))
+    else {
         return sql.to_owned();
     };
-    if !matches!(rest.as_bytes().first(), Some(b'\'' | b'"')) {
-        return sql.to_owned();
+    if rest.starts_with('"') || rest.starts_with('\'') {
+        let leading = sql.len() - trimmed.len();
+        return format!("{}CREATE TABLE IF NOT EXISTS {rest}", &sql[..leading]);
     }
-    let offset = sql.len() - trimmed.len() + "CREATE TABLE ".len();
-    format!("{}IF NOT EXISTS {}", &sql[..offset], &sql[offset..])
+    sql.to_owned()
 }
 
 /// Quotes an identifier only when it is not a plain name.

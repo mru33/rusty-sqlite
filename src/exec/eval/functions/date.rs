@@ -5,8 +5,8 @@
 
 use std::cell::Cell;
 
-use crate::error::Result;
-use crate::exec::datetime::{UNIX_EPOCH_JD_MS, date_function};
+use crate::error::{Error, Result};
+use crate::exec::datetime::{UNIX_EPOCH_JD_MS, date_function, non_pure_use};
 use crate::storage::record::Value;
 
 thread_local! {
@@ -14,6 +14,59 @@ thread_local! {
     static STATEMENT_NOW: Cell<Option<i64>> = const { Cell::new(None) };
     /// Nesting of statement execution, so only the outermost captures time.
     static STATEMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// Where the expression being evaluated comes from, for SQLite's ban on
+    /// non-deterministic date/time calls in CHECK constraints and generated
+    /// columns.
+    static DATE_CONTEXT: Cell<DateContext> = const { Cell::new(DateContext::None) };
+}
+
+/// The context an expression is evaluated in, for non-deterministic checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DateContext {
+    None,
+    Check,
+    Generated,
+}
+
+impl DateContext {
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Check => Some("a CHECK constraint"),
+            Self::Generated => Some("a generated column"),
+        }
+    }
+}
+
+/// Restores the previous date-call context when dropped.
+pub struct DateContextGuard {
+    previous: DateContext,
+}
+
+impl DateContextGuard {
+    fn enter(context: DateContext) -> Self {
+        Self {
+            previous: DATE_CONTEXT.with(|cell| cell.replace(context)),
+        }
+    }
+}
+
+impl Drop for DateContextGuard {
+    fn drop(&mut self) {
+        DATE_CONTEXT.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// Marks evaluation of a CHECK constraint's expression.
+#[must_use]
+pub fn check_constraint() -> DateContextGuard {
+    DateContextGuard::enter(DateContext::Check)
+}
+
+/// Marks evaluation of a generated column's expression.
+#[must_use]
+pub fn generated_column() -> DateContextGuard {
+    DateContextGuard::enter(DateContext::Generated)
 }
 
 /// Makes every date/time function in one statement see the same "now".
@@ -45,16 +98,29 @@ impl Drop for StatementNowGuard {
 }
 
 /// All date/time names share this handler.
-#[allow(clippy::unnecessary_wraps)] // The registry requires a uniform Result signature.
 pub(super) fn call(name: &str, args: &[Value]) -> Result<Value> {
     let lower = name.to_ascii_lowercase();
+    let current_keyword = matches!(
+        lower.as_str(),
+        "current_date" | "current_time" | "current_timestamp"
+    );
     let name = match lower.as_str() {
         "current_date" => "date",
         "current_time" => "time",
         "current_timestamp" => "datetime",
         other => other,
     };
-    Ok(date_function(name, &date_arguments(args), current_jd_ms()))
+    let args = date_arguments(args);
+    let now = current_jd_ms();
+    if !current_keyword
+        && let Some(label) = DATE_CONTEXT.with(Cell::get).label()
+        && non_pure_use(name, &args, now)
+    {
+        return Err(Error::Message(format!(
+            "non-deterministic use of {name}() in {label}"
+        )));
+    }
+    Ok(date_function(name, &args, now))
 }
 
 /// The current time as milliseconds since Julian day 0.

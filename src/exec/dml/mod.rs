@@ -215,6 +215,7 @@ pub(in crate::exec) fn compute_generated(
             continue;
         };
         let value = {
+            let _context = eval::functions::date::generated_column();
             let scope = [TableRow {
                 name: "",
                 columns: &columns,
@@ -361,7 +362,11 @@ pub(in crate::exec) fn check_constraints(
     }];
     let context = RowContext::new(&scope);
     for check in &def.checks {
-        let failed = match eval::eval(check, &context)? {
+        let checked = {
+            let _date_context = eval::functions::date::check_constraint();
+            eval::eval(check, &context)?
+        };
+        let failed = match checked {
             Value::Integer(value) => value == 0,
             Value::Real(value) => value == 0.0,
             _ => false,

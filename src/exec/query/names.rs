@@ -742,9 +742,13 @@ fn resolve_select_aliases(
         }
         match &mut table.source {
             // A FROM subquery cannot see its siblings (no LATERAL), only the
-            // enclosing scopes.
+            // enclosing scopes. A view body is resolved on its own.
             TableSource::Subquery(query) => {
-                **query = resolve_query_aliases(pager, query, aliases, shadow)?;
+                if table.is_view {
+                    **query = resolve_query_aliases(pager, query, &[], &HashSet::new())?;
+                } else {
+                    **query = resolve_query_aliases(pager, query, aliases, shadow)?;
+                }
             }
             TableSource::RecursiveCte(cte) => {
                 *cte.initial = resolve_query_aliases(pager, &cte.initial, aliases, shadow)?;

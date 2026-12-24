@@ -11,31 +11,7 @@ pub(in crate::exec) fn is_window_only_function(name: &str) -> bool {
 /// Names of scalar functions in `eval`, used to tell "may not be used as a
 /// window function" from "no such function".
 pub(in crate::exec) fn is_scalar_function(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "abs"
-            | "length"
-            | "lower"
-            | "upper"
-            | "substr"
-            | "substring"
-            | "coalesce"
-            | "ifnull"
-            | "nullif"
-            | "typeof"
-            | "round"
-            | "trim"
-            | "ltrim"
-            | "rtrim"
-            | "replace"
-            | "instr"
-            | "min"
-            | "max"
-            | "quote"
-            | "hex"
-            | "iif"
-            | "concat"
-    )
+    eval::functions::lookup(name).is_some_and(|def| def.handler.is_some())
 }
 
 /// Classifies a window function call, checking its arity and options.

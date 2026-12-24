@@ -53,6 +53,35 @@ pub fn date_function(name: &str, args: &[Value], now_ms: i64) -> Value {
     }
 }
 
+/// Whether a date/time call would read non-deterministic state (the current
+/// time or the host time zone).
+///
+/// SQLite evaluates date/time functions in CHECK constraints and generated
+/// columns through `OP_PureFunc`, so a call that reaches `now`, `subsec`,
+/// `localtime` or `utc` fails with a "non-deterministic use" error.  Invalid
+/// dates that fail before a modifier is reached do not count.
+pub fn non_pure_use(name: &str, args: &[Value], now_ms: i64) -> bool {
+    let mut non_pure = false;
+    match name.to_ascii_lowercase().as_str() {
+        "strftime" => {
+            if !args.is_empty() && value_as_text(&args[0]).is_some() {
+                let _ = is_date_inner(&args[1..], now_ms, &mut non_pure);
+            }
+        }
+        "timediff" => {
+            if args.len() == 2 {
+                let _ = is_date_inner(&args[..1], now_ms, &mut non_pure);
+                let _ = is_date_inner(&args[1..2], now_ms, &mut non_pure);
+            }
+        }
+        "date" | "time" | "datetime" | "julianday" | "unixepoch" => {
+            let _ = is_date_inner(args, now_ms, &mut non_pure);
+        }
+        _ => {}
+    }
+    non_pure
+}
+
 /// Internal date/time state, mirroring SQLite's `DateTime`.
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::struct_excessive_bools)]
@@ -522,7 +551,7 @@ fn parse_yyyy_mm_dd(input: &[u8], p: &mut DateTime) -> bool {
 }
 
 /// Parses any accepted date/time input.  Returns true when parsing fails.
-fn parse_date_or_time(z: &str, p: &mut DateTime, now_ms: i64) -> bool {
+fn parse_date_or_time(z: &str, p: &mut DateTime, now_ms: i64, non_pure: &mut bool) -> bool {
     let b = z.as_bytes();
     if parse_yyyy_mm_dd(b, p) {
         return false;
@@ -531,6 +560,7 @@ fn parse_date_or_time(z: &str, p: &mut DateTime, now_ms: i64) -> bool {
         return false;
     }
     if z.eq_ignore_ascii_case("now") {
+        *non_pure = true;
         return !set_current(p, now_ms);
     }
     if let Some(r) = parse_number(z) {
@@ -538,6 +568,7 @@ fn parse_date_or_time(z: &str, p: &mut DateTime, now_ms: i64) -> bool {
         return false;
     }
     if z.eq_ignore_ascii_case("subsec") || z.eq_ignore_ascii_case("subsecond") {
+        *non_pure = true;
         p.use_subsec = true;
         return !set_current(p, now_ms);
     }
@@ -571,8 +602,13 @@ fn value_as_text(v: &Value) -> Option<String> {
 
 /// Parses the date and all modifiers.  Returns `None` on any error.
 fn is_date(args: &[Value], now_ms: i64) -> Option<DateTime> {
+    is_date_inner(args, now_ms, &mut false)
+}
+
+fn is_date_inner(args: &[Value], now_ms: i64, non_pure: &mut bool) -> Option<DateTime> {
     let mut p = DateTime::default();
     if args.is_empty() {
+        *non_pure = true;
         return set_current(&mut p, now_ms).then_some(p);
     }
     match &args[0] {
@@ -580,14 +616,14 @@ fn is_date(args: &[Value], now_ms: i64) -> Option<DateTime> {
         Value::Real(r) => set_raw_date_number(&mut p, *r),
         other => {
             let z = value_as_text(other)?;
-            if parse_date_or_time(&z, &mut p, now_ms) {
+            if parse_date_or_time(&z, &mut p, now_ms, non_pure) {
                 return None;
             }
         }
     }
     for (i, arg) in args.iter().enumerate().skip(1) {
         let z = value_as_text(arg)?;
-        if parse_modifier(&z, &mut p, i) || p.is_error {
+        if parse_modifier(&z, &mut p, i, non_pure) || p.is_error {
             return None;
         }
     }
@@ -1045,7 +1081,7 @@ fn numeric_modifier(b: &[u8], p: &mut DateTime) -> bool {
 
 /// Applies one modifier.  Returns true on error (including unknown modifiers).
 #[allow(clippy::float_cmp, clippy::too_many_lines)]
-fn parse_modifier(z: &str, p: &mut DateTime, idx: usize) -> bool {
+fn parse_modifier(z: &str, p: &mut DateTime, idx: usize, non_pure: &mut bool) -> bool {
     let b = z.as_bytes();
     let Some(&first) = b.first() else {
         return true;
@@ -1131,6 +1167,7 @@ fn parse_modifier(z: &str, p: &mut DateTime, idx: usize) -> bool {
             if !z.eq_ignore_ascii_case("localtime") {
                 return true;
             }
+            *non_pure = true;
             if !p.is_local {
                 to_localtime(p);
             }
@@ -1154,6 +1191,7 @@ fn parse_modifier(z: &str, p: &mut DateTime, idx: usize) -> bool {
                 return true;
             }
             if z.eq_ignore_ascii_case("utc") {
+                *non_pure = true;
                 if !p.is_utc {
                     apply_utc(p);
                 }

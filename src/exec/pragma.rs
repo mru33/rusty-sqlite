@@ -46,7 +46,7 @@
 //! | `ignore_check_constraints` | implemented-noop | stored; CHECK evaluation has no bypass flag yet |
 //! | `incremental_vacuum` | implemented-real | drives the auto-vacuum page reclaim |
 //! | `index_info` | implemented-real | partial and expression indexes report no rows (gap) |
-//! | `index_list` | implemented-real | the partial flag is always 0 (gap) |
+//! | `index_list` | implemented-real | partial indexes report partial=1 |
 //! | `index_xinfo` | implemented-real | same gap as `index_info` |
 //! | `integrity_check` | implemented-real | |
 //! | `journal_mode` | implemented-real | delete/truncate/persist/memory/wal switch for real; OFF is refused like the oracle |
@@ -72,7 +72,7 @@
 //! | `soft_heap_limit` | implemented-noop | stored and echoed; no allocator limit hook |
 //! | `synchronous` | implemented-real | names and numbers follow SQLite's `(level+1)&7` mapping |
 //! | `table_info` | implemented-real | view columns carry derived types; unqualified lookup searches TEMP, MAIN and attached databases |
-//! | `table_list` | implemented-real | lists MAIN, TEMP and attached databases; virtual tables are missing (gap) |
+//! | `table_list` | implemented-real | lists MAIN, TEMP and attached databases including virtual and shadow tables |
 //! | `table_xinfo` | implemented-real | same gap as `table_info` |
 //! | `temp_store` | implemented-real | MEMORY uses the in-memory pager, FILE a private temp file |
 //! | `temp_store_directory` | implemented-real | where a FILE TEMP database is created |
@@ -611,9 +611,19 @@ fn table_list_pager(
     schema_table: &str,
     filter: Option<&str>,
 ) -> Result<Vec<Vec<Value>>> {
+    let entries = schema::load(pager)?;
+    let mut shadows: Vec<String> = Vec::new();
+    for entry in entries.iter() {
+        if entry.kind == "table"
+            && let Some(sql) = entry.sql.as_deref()
+            && schema::is_create_virtual_table(sql)
+        {
+            shadows.extend(crate::exec::executor::vtab::shadow_names(sql, &entry.name));
+        }
+    }
     let mut rows = Vec::new();
     // Newest object first, like SQLite.
-    for entry in schema::load(pager)?.iter().rev() {
+    for entry in entries.iter().rev() {
         if !matches!(entry.kind.as_str(), "table" | "view") {
             continue;
         }
@@ -621,28 +631,52 @@ fn table_list_pager(
             continue;
         }
         let sql = entry.sql.as_deref();
-        let (ncol, wr, strict) = if entry.kind == "view" {
+        let virtual_table =
+            entry.kind == "table" && sql.is_some_and(schema::is_create_virtual_table);
+        let shadow = entry.kind == "table"
+            && shadows
+                .iter()
+                .any(|shadow| shadow.eq_ignore_ascii_case(&entry.name));
+        let (kind, ncol, wr, strict) = if virtual_table {
+            let ncol = sql
+                .and_then(crate::exec::executor::vtab::parse_virtual_sql)
+                .and_then(|create| {
+                    crate::exec::executor::vtab::table_schema(
+                        pager,
+                        &create.module,
+                        &entry.name,
+                        &crate::exec::executor::vtab::stored_args(&create.args),
+                    )
+                    .ok()
+                })
+                .map_or(0, |schema| {
+                    schema
+                        .columns
+                        .iter()
+                        .filter(|column| column.hidden != crate::ext::Hidden::NotUsed)
+                        .count()
+                });
+            ("virtual", ncol, 0, 0)
+        } else if entry.kind == "view" {
             // Execute the view so wildcards expand.
-            (
-                super::executor::view_columns(pager, &entry.name)
-                    .map_or(0, |columns| columns.len()),
-                0,
-                0,
-            )
+            let ncol = super::executor::view_columns(pager, &entry.name)
+                .map_or(0, |columns| columns.len());
+            ("view", ncol, 0, 0)
         } else {
-            match sql.and_then(|sql| parser::parse_table_def(sql).ok()) {
+            let (ncol, wr, strict) = match sql.and_then(|sql| parser::parse_table_def(sql).ok()) {
                 Some(def) => (
                     def.columns.len(),
                     i64::from(def.without_rowid),
                     i64::from(def.strict),
                 ),
                 None => (0, 0, 0),
-            }
+            };
+            (if shadow { "shadow" } else { "table" }, ncol, wr, strict)
         };
         rows.push(vec![
             Value::Text(schema_name.to_owned()),
             Value::Text(entry.name.clone()),
-            Value::Text(entry.kind.clone()),
+            Value::Text(kind.to_owned()),
             Value::Integer(ncol as i64),
             Value::Integer(wr),
             Value::Integer(strict),
@@ -1789,6 +1823,7 @@ fn index_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
     with_pragma_database(pager, database, |sub| index_list_in(sub, &table_name))
 }
 
+/// `index_list` against one database's schema.
 fn index_list_in(pager: &mut Pager, table_name: &str) -> Result<QueryResult> {
     let columns = ["seq", "name", "unique", "origin", "partial"];
     let entries = schema::load(pager)?;
@@ -1808,8 +1843,10 @@ fn index_list_in(pager: &mut Pager, table_name: &str) -> Result<QueryResult> {
         .filter(|entry| entry.kind == "index" && entry.table_name.eq_ignore_ascii_case(table_name))
     {
         if let Some(sql) = entry.sql.as_deref() {
-            let unique = parser::parse_index_def(sql).is_ok_and(|index| index.unique);
-            explicit.push(index_row(entry.name.clone(), unique, "c"));
+            let parsed = parser::parse_index_def(sql).ok();
+            let unique = parsed.as_ref().is_some_and(|index| index.unique);
+            let partial = parsed.as_ref().is_some_and(|index| index.filter.is_some());
+            explicit.push(index_row(entry.name.clone(), unique, "c", partial));
         } else {
             let number: usize = entry
                 .name
@@ -1824,7 +1861,7 @@ fn index_list_in(pager: &mut Pager, table_name: &str) -> Result<QueryResult> {
                 Some(auto) if auto.origin == IndexOrigin::PrimaryKey => "pk",
                 _ => "u",
             };
-            automatic.push((number, index_row(entry.name.clone(), true, origin)));
+            automatic.push((number, index_row(entry.name.clone(), true, origin, false)));
         }
     }
 
@@ -1847,6 +1884,7 @@ fn index_list_in(pager: &mut Pager, table_name: &str) -> Result<QueryResult> {
                     format!("sqlite_autoindex_{}_{}", table.name, number),
                     true,
                     "pk",
+                    false,
                 ),
             ));
         }
@@ -1865,13 +1903,13 @@ fn index_list_in(pager: &mut Pager, table_name: &str) -> Result<QueryResult> {
 }
 
 /// One `index_list` row before sequencing.
-fn index_row(name: String, unique: bool, origin: &str) -> Vec<Value> {
+fn index_row(name: String, unique: bool, origin: &str, partial: bool) -> Vec<Value> {
     vec![
         Value::Integer(0),
         Value::Text(name),
         Value::Integer(i64::from(unique)),
         Value::Text(origin.to_owned()),
-        Value::Integer(0),
+        Value::Integer(i64::from(partial)),
     ]
 }
 

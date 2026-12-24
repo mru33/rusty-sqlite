@@ -2517,6 +2517,7 @@ fn resolve_views_in(
         table_ref.column_aliases = view.columns;
         // The body runs in the connection's context, not the temp pager's.
         table_ref.schema = None;
+        table_ref.is_view = true;
         table_ref.source = TableSource::Subquery(Box::new(body));
     }
     Ok(())
@@ -2850,7 +2851,7 @@ pub(in crate::exec) fn load_source(
             query,
             table_ref.alias.as_deref(),
             &table_ref.column_aliases,
-            outer,
+            if table_ref.is_view { None } else { outer },
         ),
         TableSource::RecursiveCte(cte) => {
             materialize_recursive(pager, cte, table_ref.alias.as_deref(), outer, row_cap)

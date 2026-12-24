@@ -423,6 +423,20 @@ impl<'a> Parser<'a> {
         &self.tokens[index].kind
     }
 
+    /// Whether the token just consumed by `advance` was written as a quoted
+    /// identifier.
+    ///
+    /// The lexer keeps the unquoted text of `"x"`, `` `x` `` and `[x]` in the
+    /// same token as a bare word, so the source text distinguishes keywords
+    /// like `CURRENT_DATE` from quoted column names with the same spelling.
+    fn consumed_token_is_quoted(&self) -> bool {
+        self.pos
+            .checked_sub(1)
+            .and_then(|index| self.tokens.get(index))
+            .and_then(|token| self.input.as_bytes().get(token.start))
+            .is_some_and(|byte| matches!(byte, b'"' | b'`' | b'['))
+    }
+
     fn start(&self) -> usize {
         self.tokens[self.pos].start
     }
@@ -1279,6 +1293,7 @@ impl<'a> Parser<'a> {
             constraint,
             on,
             column_aliases: Vec::new(),
+            is_view: false,
             indexed_by,
         })
     }
@@ -2770,10 +2785,12 @@ impl<'a> Parser<'a> {
                 None => self.syntax_near(&TokenKind::Keyword(keyword)),
             },
             TokenKind::Ident(name) => {
+                let quoted = self.consumed_token_is_quoted();
                 if is_reserved_isnull(&name) {
                     return self.syntax(format!("near \"{name}\": syntax error"));
                 }
-                if name.eq_ignore_ascii_case("raise")
+                if !quoted
+                    && name.eq_ignore_ascii_case("raise")
                     && matches!(self.peek(), TokenKind::Punct(Punct::LParen))
                 {
                     if !self.in_trigger {
@@ -2830,10 +2847,12 @@ impl<'a> Parser<'a> {
                             name: column,
                         })
                     }
-                } else if matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "current_date" | "current_time" | "current_timestamp"
-                ) {
+                } else if !quoted
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "current_date" | "current_time" | "current_timestamp"
+                    )
+                {
                     Ok(Expr::Function {
                         name: name.to_ascii_lowercase(),
                         args: Vec::new(),
@@ -3587,7 +3606,7 @@ impl<'a> Parser<'a> {
                     }) {
                         not_null.push(column_index);
                     }
-                    if let Some(default) = parse_default(&segment) {
+                    if let Some(default) = parse_default(&segment)? {
                         defaults.push((column_index, default));
                     }
                     if let Some(check) = parse_check(&segment) {
@@ -4455,17 +4474,25 @@ fn parse_generated(name: &str, tokens: &[TokenKind]) -> Result<Option<GeneratedC
 }
 
 /// Extracts the expression after `DEFAULT` in a column definition.
-fn parse_default(tokens: &[TokenKind]) -> Option<Expr> {
+///
+/// SQLite's grammar for a column default is `DEFAULT (expr)` or a bare term:
+/// a literal, a signed numeric literal or `CURRENT_DATE`/`TIME`/`TIMESTAMP`. A
+/// general expression, including any function call other than the CURRENT_*
+/// keywords, requires the outer parentheses.
+fn parse_default(tokens: &[TokenKind]) -> Result<Option<Expr>> {
     // A `SET DEFAULT` foreign key action also starts with DEFAULT; the real
     // column default follows it.
-    let start = tokens.iter().enumerate().position(|(index, token)| {
+    let Some(start) = tokens.iter().enumerate().position(|(index, token)| {
         matches!(token, TokenKind::Keyword(Keyword::Default))
             && !(index > 0
                 && matches!(
                     tokens.get(index - 1),
                     Some(TokenKind::Keyword(Keyword::Set))
                 ))
-    })? + 1;
+    }) else {
+        return Ok(None);
+    };
+    let start = start + 1;
     let mut depth = 0i32;
     let mut end = start;
     while end < tokens.len() {
@@ -4495,9 +4522,67 @@ fn parse_default(tokens: &[TokenKind]) -> Option<Expr> {
         end += 1;
     }
     if end == start {
-        return None;
+        return Ok(None);
     }
-    expression_from_tokens(tokens[start..end].to_vec())
+    let slice = &tokens[start..end];
+    if let Some(token) = invalid_default_token(slice) {
+        return Err(Error::Syntax {
+            message: format!("near \"{}\": syntax error", near_token_text(token)),
+            offset: 0,
+        });
+    }
+    Ok(expression_from_tokens(slice.to_vec()))
+}
+
+/// The first token that makes an unparenthesized column default invalid, or
+/// `None` when the default is a legal `(expr)` or bare term.
+fn invalid_default_token(tokens: &[TokenKind]) -> Option<&TokenKind> {
+    if tokens
+        .first()
+        .is_none_or(|token| !matches!(token, TokenKind::Punct(Punct::LParen)))
+    {
+        match tokens {
+            [] => None,
+            // A single literal, bare identifier or CURRENT_* keyword.
+            [token] => match token {
+                TokenKind::Punct(_) | TokenKind::Parameter(_) => Some(token),
+                _ => None,
+            },
+            // A signed numeric literal, optionally with whitespace after the sign.
+            [
+                TokenKind::Punct(Punct::Plus | Punct::Minus),
+                number,
+                rest @ ..,
+            ] => {
+                if matches!(
+                    number,
+                    TokenKind::Integer(_) | TokenKind::IntegerText { .. } | TokenKind::Real(_)
+                ) {
+                    rest.first()
+                } else {
+                    Some(number)
+                }
+            }
+            [_, second, ..] => Some(second),
+        }
+    } else {
+        // A parenthesized default must end at the matching close parenthesis;
+        // anything after it is the syntax error SQLite reports.
+        let mut depth = 0i32;
+        for (index, token) in tokens.iter().enumerate() {
+            match token {
+                TokenKind::Punct(Punct::LParen) => depth += 1,
+                TokenKind::Punct(Punct::RParen) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return tokens.get(index + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
 }
 
 /// Extracts the parenthesized expression of a `CHECK (...)` clause.

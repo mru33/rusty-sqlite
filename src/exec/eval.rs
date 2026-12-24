@@ -961,6 +961,7 @@ fn in_table_query(table: &str, function_args: Option<&Vec<Expr>>) -> Query {
             constraint: JoinConstraint::None,
             on: None,
             column_aliases: Vec::new(),
+            is_view: false,
             indexed_by: None,
         }],
         filter: None,
@@ -1222,14 +1223,20 @@ fn resolve_column_in_scope(
     context: &RowContext<'_>,
 ) -> Result<Option<Value>> {
     if let Some(qualifier) = table {
-        let Some(source) = context
-            .tables
-            .iter()
-            .find(|source| source.name.eq_ignore_ascii_case(qualifier))
-        else {
-            return Ok(None);
-        };
-        return Ok(raw_column_from(source, name).or_else(|| rowid_from(source, name)));
+        let mut found = None;
+        for source in context.tables {
+            if !source.name.eq_ignore_ascii_case(qualifier) {
+                continue;
+            }
+            if let Some(value) = raw_column_from(source, name).or_else(|| rowid_from(source, name))
+            {
+                if found.is_some() {
+                    return Err(Error::AmbiguousColumn(format!("{qualifier}.{name}")));
+                }
+                found = Some(value);
+            }
+        }
+        return Ok(found);
     }
 
     let mut found = None;
@@ -1289,11 +1296,6 @@ fn visible_column_index(source: &TableRow<'_>, name: &str) -> Option<usize> {
 fn column_collation_of(source: &TableRow<'_>, name: &str) -> Option<Collation> {
     let index = column_index(source, name)?;
     source.collations.get(index).copied()
-}
-
-fn column_affinity_of(source: &TableRow<'_>, name: &str) -> Option<Affinity> {
-    let index = column_index(source, name)?;
-    source.affinities.get(index).copied()
 }
 
 fn rowid_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
@@ -1555,26 +1557,64 @@ pub(crate) fn expression_affinity(expr: &Expr, context: &RowContext<'_>) -> Opti
 fn lookup_affinity(table: Option<&str>, name: &str, context: &RowContext<'_>) -> Option<Affinity> {
     let mut scope = Some(context);
     while let Some(current) = scope {
-        let found = match table {
-            Some(qualifier) => current
+        let found = if let Some(qualifier) = table {
+            let mut found = None;
+            let mut count = 0usize;
+            for source in current
                 .tables
                 .iter()
-                .find(|source| source.name.eq_ignore_ascii_case(qualifier))
-                .and_then(|source| column_affinity_of(source, name)),
-            None => current.tables.iter().find_map(|source| {
-                let index = visible_column_index(source, name)?;
-                source
-                    .merged
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .and_then(|merged| merged.affinity)
-                    .or_else(|| source.affinities.get(index).copied())
-            }),
+                .filter(|source| source.name.eq_ignore_ascii_case(qualifier))
+            {
+                if let Some(affinity) = source_column_affinity(source, name) {
+                    found = Some(affinity);
+                    count += 1;
+                }
+            }
+            if count == 1 { found } else { None }
+        } else {
+            let mut found = None;
+            let mut count = 0usize;
+            for source in current.tables {
+                if let Some(affinity) = visible_source_column_affinity(source, name) {
+                    found = Some(affinity);
+                    count += 1;
+                }
+            }
+            if count == 1 { found } else { None }
         };
         if found.is_some() {
             return found;
         }
         scope = current.outer;
+    }
+    None
+}
+
+/// Affinity of a column (including the rowid pseudo-column) on one source,
+/// qualified lookup rules: hidden columns still resolve.
+fn source_column_affinity(source: &TableRow<'_>, name: &str) -> Option<Affinity> {
+    if let Some(index) = column_index(source, name) {
+        return source.affinities.get(index).copied();
+    }
+    if is_rowid_name(name) && source.has_rowid {
+        return Some(Affinity::Integer);
+    }
+    None
+}
+
+/// Affinity of a column (or the rowid pseudo-column) visible without a
+/// qualifier.
+fn visible_source_column_affinity(source: &TableRow<'_>, name: &str) -> Option<Affinity> {
+    if let Some(index) = visible_column_index(source, name) {
+        return source
+            .merged
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|merged| merged.affinity)
+            .or_else(|| source.affinities.get(index).copied());
+    }
+    if is_rowid_name(name) && source.has_rowid {
+        return Some(Affinity::Integer);
     }
     None
 }

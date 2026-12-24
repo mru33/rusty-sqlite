@@ -367,3 +367,219 @@ fn date_in_check_constraint_matches_reference() {
         failures.join("\n\n")
     );
 }
+
+/// The first error line the reference CLI prints, without its
+/// "Parse error in 2nd command line argument: " style prefix.
+fn sqlite3_error_text(db: &Path, sql: &str) -> Option<String> {
+    let output = Command::new(SQLITE3)
+        .arg(db)
+        .arg(sql)
+        .output()
+        .expect("failed to run the reference sqlite3");
+    if output.status.success() && output.stderr.is_empty() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr.lines().next().unwrap_or("").to_owned();
+    Some(
+        line.split_once(": ")
+            .map_or(line.clone(), |(_, rest)| rest.to_owned()),
+    )
+}
+
+/// Double-quoted `"current_date"` is an ordinary column reference, not the
+/// `CURRENT_DATE` keyword function.
+#[test]
+fn quoted_current_date_is_a_column() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let reference = setup("quoted_ref");
+    let ours_db = setup("quoted_ours");
+    Pager::open_or_create(&ours_db).expect("failed to create the database");
+    let statements = [
+        "CREATE TABLE t(\"current_date\" TEXT, \"current_time\" TEXT, \"current_timestamp\" TEXT)",
+        "INSERT INTO t VALUES('d','t','ts')",
+    ];
+    for statement in statements {
+        assert!(sqlite3_ok(&reference, statement));
+        ours_rw(&ours_db, statement).unwrap();
+    }
+    for query in [
+        "SELECT \"current_date\", \"current_time\", \"current_timestamp\" FROM t",
+        "SELECT \"current_date\" FROM t WHERE \"current_date\" = 'd'",
+    ] {
+        assert_eq!(
+            ours(&ours_db, query).trim_end(),
+            sqlite3(&reference, query).trim_end()
+        );
+    }
+    // Without a matching column the quoted name is still not the keyword.
+    let reference_error = sqlite3_error_text(&reference, "SELECT \"current_date\" FROM (SELECT 1)");
+    assert!(reference_error.is_some());
+    assert!(ours(&ours_db, "SELECT current_date FROM t").len() >= 10);
+    assert!(ours_rw(&ours_db, "SELECT \"current_date\" FROM (SELECT 1)").is_err());
+    let _ = fs::remove_dir_all(reference.parent().unwrap());
+    let _ = fs::remove_dir_all(ours_db.parent().unwrap());
+}
+
+/// Date/time functions that read the clock are rejected while evaluating
+/// CHECK constraints and generated columns, with the reference wording.
+#[test]
+fn non_deterministic_date_use_matches_reference() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let reference = setup("nondet_ref");
+    let ours_db = setup("nondet_ours");
+    Pager::open_or_create(&ours_db).expect("failed to create the database");
+    let statements = [
+        "CREATE TABLE c1(x CHECK(date('now') IS NOT NULL))",
+        "INSERT INTO c1 VALUES(1)",
+        "CREATE TABLE c2(x CHECK(datetime('now') IS NOT NULL))",
+        "INSERT INTO c2 VALUES(1)",
+        "CREATE TABLE c3(x CHECK(date(CURRENT_TIMESTAMP) IS NOT NULL))",
+        "INSERT INTO c3 VALUES(1)",
+        "CREATE TABLE c4(x CHECK(CURRENT_DATE IS NOT NULL))",
+        "INSERT INTO c4 VALUES(1)",
+        "CREATE TABLE c5(d CHECK(date(d) IS NOT NULL))",
+        "INSERT INTO c5 VALUES('now')",
+        "INSERT INTO c5 VALUES('2024-01-01')",
+        "CREATE TABLE c6(x CHECK(date('bogus','localtime') IS NOT NULL))",
+        "INSERT INTO c6 VALUES(1)",
+        "CREATE TABLE g1(a, b AS (date('now')))",
+        "INSERT INTO g1(a) VALUES(1)",
+        "CREATE TABLE g2(a, b AS (time('now')))",
+        "INSERT INTO g2(a) VALUES(1)",
+        "CREATE TABLE g3(a, b AS (datetime('now')))",
+        "INSERT INTO g3(a) VALUES(1)",
+        "CREATE TABLE g4(a, b AS (date(a)))",
+        "INSERT INTO g4(a) VALUES('2024-01-01')",
+    ];
+    let mut failures = Vec::new();
+    for statement in statements {
+        let expected_ok = sqlite3_ok(&reference, statement);
+        let actual = ours_rw(&ours_db, statement);
+        if actual.is_ok() != expected_ok {
+            failures.push(format!(
+                "statement: {statement}\n  ours accepted:   {}\n  sqlite accepted: {expected_ok}",
+                actual.is_ok()
+            ));
+        } else if let Err(error) = actual
+            && let Some(expected) = sqlite3_error_text(&reference, statement)
+        {
+            let comparable =
+                expected.starts_with("non-deterministic") || expected.starts_with("near ");
+            if comparable && error != expected {
+                failures.push(format!(
+                    "statement: {statement}\n  ours:   {error:?}\n  sqlite: {expected:?}"
+                ));
+            }
+        }
+    }
+    for query in [
+        "SELECT count(*) FROM c3",
+        "SELECT count(*) FROM c4",
+        "SELECT * FROM c5 ORDER BY rowid",
+        "SELECT * FROM g4",
+    ] {
+        let expected = sqlite3(&reference, query);
+        let actual = ours(&ours_db, query);
+        if actual.trim_end() != expected.trim_end() {
+            failures.push(format!(
+                "query: {query}\n  ours:   {actual:?}\n  sqlite: {expected:?}"
+            ));
+        }
+    }
+    let _ = fs::remove_dir_all(reference.parent().unwrap());
+    let _ = fs::remove_dir_all(ours_db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "non-deterministic date mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+/// Scalar date/time functions may not be used with an OVER clause.
+#[test]
+fn date_functions_as_window_functions_match_reference() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let db = setup("window");
+    Pager::open_or_create(&db).expect("failed to create the database");
+    for call in [
+        "date('now')",
+        "time()",
+        "datetime()",
+        "julianday()",
+        "unixepoch()",
+        "strftime('%Y','2024-01-01')",
+        "timediff('2024-01-01','2024-01-01')",
+    ] {
+        let sql = format!("SELECT {call} OVER ()");
+        let expected = sqlite3_error_text(&db, &sql).expect("the reference rejects this");
+        let actual = ours_rw(&db, &sql).unwrap_err();
+        assert_eq!(actual, expected, "query: {sql}");
+    }
+    let _ = fs::remove_dir_all(db.parent().unwrap());
+}
+
+/// A column DEFAULT is either parenthesized or a single bare term; SQLite
+/// rejects unparenthesized function calls and operators.
+#[test]
+fn default_grammar_matches_reference() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let reference = setup("default_ref");
+    let ours_db = setup("default_ours");
+    Pager::open_or_create(&ours_db).expect("failed to create the database");
+    let statements = [
+        "CREATE TABLE t1(x DEFAULT date('now'))",
+        "CREATE TABLE t2(x DEFAULT abs(-1))",
+        "CREATE TABLE t3(x DEFAULT random())",
+        "CREATE TABLE t4(x DEFAULT 1+2)",
+        "CREATE TABLE t5(x DEFAULT 'a'||'b')",
+        "CREATE TABLE t6(x DEFAULT (1)+2)",
+        "CREATE TABLE t7(x DEFAULT (date('now')))",
+        "CREATE TABLE t8(x DEFAULT (abs(-1)))",
+        "CREATE TABLE t9(x DEFAULT -1)",
+        "CREATE TABLE t10(x DEFAULT + 1)",
+        "CREATE TABLE t11(x DEFAULT CURRENT_DATE)",
+        "CREATE TABLE t12(x DEFAULT (1 + 2))",
+        "CREATE TABLE t13(x DEFAULT 'abc')",
+        "CREATE TABLE t14(x DEFAULT abc)",
+        "INSERT INTO t7 DEFAULT VALUES",
+        "SELECT x FROM t7",
+    ];
+    let mut failures = Vec::new();
+    for statement in statements {
+        let expected_ok = sqlite3_ok(&reference, statement);
+        let actual = ours_rw(&ours_db, statement);
+        if actual.is_ok() != expected_ok {
+            failures.push(format!(
+                "statement: {statement}\n  ours accepted:   {}\n  sqlite accepted: {expected_ok}",
+                actual.is_ok()
+            ));
+        } else if let Err(error) = actual
+            && let Some(expected) = sqlite3_error_text(&reference, statement)
+            && error != expected
+        {
+            failures.push(format!(
+                "statement: {statement}\n  ours:   {error:?}\n  sqlite: {expected:?}"
+            ));
+        }
+    }
+    let _ = fs::remove_dir_all(reference.parent().unwrap());
+    let _ = fs::remove_dir_all(ours_db.parent().unwrap());
+    assert!(
+        failures.is_empty(),
+        "DEFAULT grammar mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}

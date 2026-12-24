@@ -746,13 +746,13 @@ fn resolve_pseudo(
             name: name.to_owned(),
         });
     }
-    let (side, image) = if qualifier.eq_ignore_ascii_case("old") {
-        ("OLD", old)
+    let image = if qualifier.eq_ignore_ascii_case("old") {
+        old
     } else {
-        ("NEW", new)
+        new
     };
     let Some(image) = image else {
-        return Err(Error::NoSuchColumn(format!("{side}.{name}")));
+        return Err(Error::NoSuchColumn(format!("{qualifier}.{name}")));
     };
     if let Some(index) = image
         .columns
@@ -774,7 +774,7 @@ fn resolve_pseudo(
             affinity: Some("INTEGER".to_owned()),
         });
     }
-    Err(Error::NoSuchColumn(format!("{side}.{name}")))
+    Err(Error::NoSuchColumn(format!("{qualifier}.{name}")))
 }
 
 #[allow(clippy::too_many_lines)]

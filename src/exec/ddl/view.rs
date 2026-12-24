@@ -160,6 +160,7 @@ pub(in crate::exec) fn view_select(view: &str, filter: Option<&Expr>, no_rows: b
             constraint: JoinConstraint::None,
             on: None,
             column_aliases: Vec::new(),
+            is_view: false,
             indexed_by: None,
         }],
         filter: filter.cloned(),
