@@ -38,7 +38,7 @@ current source and checked-in tests.
 | Derived tables | done: `FROM (SELECT ...)` | tests/sql_differential.rs |
 | `LIKE ... ESCAPE` | done | tests/sql_differential.rs |
 | Multi-statement input | done | tests/cli.rs |
-| `PRAGMA` | done: all 66 names the oracle lists are recognised; introspection (including `database_list`), header settings, integrity checks, `foreign_keys`, journal-mode switching (delete/truncate/persist/memory/WAL), and connection settings such as `query_only`, `max_page_count`, `secure_delete`, `wal_autocheckpoint` and `auto_vacuum` on an empty database | tests/sql_differential.rs, tests/pragmas.rs |
+| `PRAGMA` | done: all 66 names the oracle lists are recognised; introspection (including `database_list`), header settings, integrity checks, `foreign_keys`, journal-mode switching (delete/truncate/persist/memory/WAL), and connection settings such as `query_only`, `max_page_count`, `secure_delete`, `wal_autocheckpoint` and `auto_vacuum` on an empty database; table-valued functions (`SELECT ... FROM pragma_table_info('t')`, `pragma_function_list`, ...) | tests/sql_differential.rs, tests/pragmas.rs, tests/pragma_functions.rs |
 | `ATTACH`/`DETACH` | done: writable attach, schema-qualified names, `PRAGMA database_list`, multi-database transactions and savepoints, in-memory and empty attaches, `MAX_ATTACHED` = 10 | tests/attach.rs, tests/attach_multi.rs |
 | `TEMP` database | done: TEMP tables, views, triggers and indexes; TEMP objects shadow main and attached ones; transactions and `temp_store` | tests/temp_db.rs |
 | Virtual tables | done for the framework and the built-in modules `dbstat`, `sqlite_dbpage`, `generate_series`, `tables_used`, `json_each`/`json_tree` and `toy`; shadow tables are created and dropped. FTS3/4/5, R-Tree/Geopoly and zipfile modules are absent | tests/vtab.rs, tests/json_vtab.rs |
@@ -184,9 +184,7 @@ The 64 missing C API names are mostly the VFS and related internals, and the
   `) STRICT WITHOUT ROWID` without a comma is accepted by our parser.
 - Auto-vacuum databases are not supported: pointer-map pages are not
   maintained.
-- `PRAGMA table_list` omits TEMP and virtual tables, and the table-valued
-  pragma functions (`SELECT ... FROM pragma_table_info(...)`) are not
-  implemented: the pragma names exist only in `PRAGMA` form.
+- `PRAGMA table_list` omits TEMP and virtual tables.
 - FTS3/4/5, R-Tree/Geopoly and zipfile virtual-table modules are not
   implemented; `module_list` and `function_list` show the resulting gaps.
 - The CLI recognises all 67 `.help` dot-commands but lacks the `batch`, `c`,

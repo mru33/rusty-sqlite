@@ -102,14 +102,46 @@ pub enum Keyword {
 
 impl Keyword {
     /// Text for keywords that may also be used as identifiers.
+    /// The word of a keyword that SQLite's grammar also accepts as an
+    /// identifier (its non-reserved "fallback" keywords). The reserved words
+    /// (such as `SELECT`, `FROM`, `WHERE` or `PRIMARY`) return `None`.
     pub(crate) fn identifier_text(self) -> Option<&'static str> {
         Some(match self {
-            Self::Integer => "integer",
-            Self::Text => "text",
-            Self::Real => "real",
+            Self::Asc => "asc",
+            Self::Begin => "begin",
             Self::Blob => "blob",
-            Self::Numeric => "numeric",
+            Self::By => "by",
+            Self::Cross => "cross",
+            Self::Desc => "desc",
+            Self::End => "end",
+            Self::Full => "full",
+            Self::Generated => "generated",
+            Self::Glob => "glob",
+            Self::If => "if",
+            Self::Inner => "inner",
+            Self::Integer => "integer",
             Self::Key => "key",
+            Self::Left => "left",
+            Self::Like => "like",
+            Self::Natural => "natural",
+            Self::Numeric => "numeric",
+            Self::Offset => "offset",
+            Self::Outer => "outer",
+            Self::Pragma => "pragma",
+            Self::Real => "real",
+            Self::Recursive => "recursive",
+            Self::Release => "release",
+            Self::Right => "right",
+            Self::Rollback => "rollback",
+            Self::Savepoint => "savepoint",
+            Self::Strict => "strict",
+            Self::Temp => "temp",
+            Self::Temporary => "temporary",
+            Self::Text => "text",
+            Self::Vacuum => "vacuum",
+            Self::View => "view",
+            Self::With => "with",
+            Self::Without => "without",
             _ => return None,
         })
     }

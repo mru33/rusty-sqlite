@@ -89,7 +89,10 @@
 use crate::{
     error::{Error, Result},
     sql::{
-        ast::{Expr, GeneratedKind, IndexOrigin, Pragma, PragmaValue},
+        ast::{
+            Expr, GeneratedKind, IndexOrigin, Pragma, PragmaValue, Query, Select, SelectItem,
+            TableSource,
+        },
         parser,
     },
     storage::{
@@ -1274,6 +1277,14 @@ const PRAGMA_NAMES: &[&str] = &[
     "writable_schema",
 ];
 
+/// Whether `name` is one of the pragma names the reference SQLite knows.
+#[must_use]
+pub(crate) fn is_known_name(name: &str) -> bool {
+    PRAGMA_NAMES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
+}
+
 /// `PRAGMA pragma_list`: every pragma the reference SQLite knows.
 fn pragma_list() -> QueryResult {
     result(
@@ -1305,6 +1316,162 @@ fn mmap_size(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
 /// statistics to refresh. It still accepts its optional mask argument.
 fn optimize(_pager: &mut Pager, _pragma: &Pragma) -> QueryResult {
     result(&["optimize"], Vec::new())
+}
+
+/// `PRAGMA table_info` on a view: column names come from the view itself and
+/// each declared type is derived from the view's SELECT list the way SQLite
+/// does it (plain column references keep the source column's type, `CAST`
+/// uses its target type, other expressions have no type).
+fn view_table_info(
+    pager: &mut Pager,
+    view: &str,
+    columns: &[&str],
+    extended: bool,
+) -> Result<QueryResult> {
+    let (names, _, _) = crate::exec::executor::view_column_meta(pager, view)?;
+    let entries = schema::load(pager)?;
+    let sql = entries
+        .iter()
+        .find(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(view))
+        .and_then(|entry| entry.sql.clone())
+        .ok_or_else(|| Error::TableNotFound(view.to_owned()))?;
+    let definition = parser::parse_view_def(&sql)?;
+    let mut types = Vec::new();
+    view_query_types(pager, &definition.select, &mut types)?;
+    let rows = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let declared = types.get(index).cloned().unwrap_or_default();
+            let mut row = vec![
+                Value::Integer(index as i64),
+                Value::Text(name.clone()),
+                Value::Text(declared),
+                Value::Integer(0),
+                Value::Null,
+                Value::Integer(0),
+            ];
+            if extended {
+                row.push(Value::Integer(0));
+            }
+            row
+        })
+        .collect();
+    Ok(result(columns, rows))
+}
+
+/// Declared types of a query's output columns.
+fn view_query_types(pager: &mut Pager, query: &Query, out: &mut Vec<String>) -> Result<()> {
+    match query {
+        Query::Select(select) => view_select_types(pager, select, out),
+        Query::Compound(compound) => match compound.parts.first() {
+            Some(first) => view_select_types(pager, first, out),
+            None => Ok(()),
+        },
+    }
+}
+
+/// One FROM relation's visible name and its `(column, declared type)` pairs.
+type ViewSource = (String, Vec<(String, String)>);
+
+fn view_select_types(pager: &mut Pager, select: &Select, out: &mut Vec<String>) -> Result<()> {
+    if select.values.is_some() {
+        return Ok(());
+    }
+    let mut sources: Vec<ViewSource> = Vec::new();
+    for table_ref in &select.from {
+        collect_view_sources(pager, table_ref, &mut sources)?;
+    }
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard(qualifier) => {
+                for (name, columns) in &sources {
+                    if qualifier
+                        .as_deref()
+                        .is_none_or(|wanted| wanted.eq_ignore_ascii_case(name.as_str()))
+                    {
+                        out.extend(columns.iter().map(|(_, declared)| declared.clone()));
+                    }
+                }
+            }
+            SelectItem::Expr { expr, .. } => out.push(view_expr_type(expr, &sources)),
+        }
+    }
+    Ok(())
+}
+
+fn collect_view_sources(
+    pager: &mut Pager,
+    table_ref: &crate::sql::ast::TableRef,
+    out: &mut Vec<ViewSource>,
+) -> Result<()> {
+    let name = table_ref.display_name().to_owned();
+    match &table_ref.source {
+        TableSource::Table(table) => {
+            let columns = pager
+                .table_def(table)?
+                .map(|def| {
+                    def.columns
+                        .iter()
+                        .map(|column| {
+                            (
+                                column.name.clone(),
+                                column.type_name.clone().unwrap_or_default(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push((name, columns));
+        }
+        TableSource::Subquery(query) => {
+            let mut types = Vec::new();
+            view_query_types(pager, query, &mut types)?;
+            // The column names are not known here; only the count matters
+            // for wildcard expansion, which we cannot match by name anyway.
+            let columns = types.into_iter().map(|ty| (String::new(), ty)).collect();
+            out.push((name, columns));
+        }
+        TableSource::Join(tables) => {
+            for table in tables {
+                collect_view_sources(pager, table, out)?;
+            }
+        }
+        TableSource::RecursiveCte(_)
+        | TableSource::CteRef(_)
+        | TableSource::Function { .. }
+        | TableSource::TableValuedFunction { .. } => {
+            out.push((name, Vec::new()));
+        }
+    }
+    Ok(())
+}
+
+fn view_expr_type(expr: &Expr, sources: &[ViewSource]) -> String {
+    match expr {
+        Expr::Cast { type_name, .. } => type_name.clone(),
+        Expr::Parenthesized(inner) | Expr::Collate { expr: inner, .. } => {
+            view_expr_type(inner, sources)
+        }
+        Expr::Column { table, name } => {
+            for (source_name, columns) in sources {
+                if table
+                    .as_deref()
+                    .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(source_name))
+                {
+                    continue;
+                }
+                if let Some((_, declared)) = columns
+                    .iter()
+                    .find(|(column, _)| column.eq_ignore_ascii_case(name))
+                {
+                    return declared.clone();
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
 }
 
 /// Renders a default expression the way `table_info` shows it.
@@ -1360,9 +1527,9 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
     }
 
     let entries = schema::load(pager)?;
-    let entry = entries
-        .iter()
-        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&name));
+    let entry = entries.iter().find(|entry| {
+        matches!(entry.kind.as_str(), "table" | "view") && entry.name.eq_ignore_ascii_case(&name)
+    });
     let virtual_schema = match entry.and_then(|entry| entry.sql.as_deref()) {
         Some(sql) if schema::is_create_virtual_table(sql) => {
             let create = crate::exec::executor::vtab::parse_virtual_sql(sql)
@@ -1411,6 +1578,9 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
     let Some(entry) = entry else {
         return Ok(result(&columns, Vec::new()));
     };
+    if entry.kind == "view" {
+        return view_table_info(pager, &entry.name, &columns, extended);
+    }
     let Some(def) = pager.table_def(&entry.name)? else {
         return Ok(result(&columns, Vec::new()));
     };

@@ -3,8 +3,11 @@
 
 mod dbstat;
 mod json;
+mod pragma;
 mod series;
 mod tables;
+
+pub(in crate::exec) use pragma::{is_pragma_function, materialize_pragma_function};
 
 use crate::{
     ext::{

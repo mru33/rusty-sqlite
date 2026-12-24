@@ -141,8 +141,7 @@ Concurrency limits that need a live second process or reader to observe:
 ### Misc / CLI
 - `sql_complete` counts the `END` of a `CASE` expression as a trigger's `END`.
 - `.dump` emits `CREATE TABLE IF NOT EXISTS` where SQLite emits plain `CREATE TABLE`.
-- `PRAGMA table_list` omits TEMP and virtual tables; `index_list` reports partial indexes as non-partial; `table_info` on a view returns no rows.
-- Table-valued pragma functions (`SELECT ... FROM pragma_table_info(...)`) are not implemented.
+- `PRAGMA table_list` omits TEMP and virtual tables; `index_list` reports partial indexes as non-partial.
 - The integration tests hardcode `no rust/sqlite3`; the scripts accept `ORACLE`/`SQLITE3_H` overrides.
 
 ## Coverage / test gaps
@@ -154,8 +153,8 @@ High risk first:
   and interop with a real `sqlite3` WAL process.
 - `.dump` replay with control characters (needs `unistr()`), and remaining
   option corners of the dot-commands and output modes.
-- Table-valued pragma functions and the remaining PRAGMA introspection corners
-  (`table_list` with TEMP/virtual tables, `table_info` on views).
+- The remaining PRAGMA introspection corners (`table_list` with TEMP/virtual
+  tables).
 - RETURNING atomicity; numeric boundaries (`abs(i64::MIN)`, `MIN / -1`);
   BLOB end-to-end.
 

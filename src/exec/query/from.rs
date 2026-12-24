@@ -1258,6 +1258,20 @@ pub(in crate::exec) fn load_source(
     match &table_ref.source {
         TableSource::Table(_) => {
             let name = table_ref.table_name().unwrap_or_default();
+            // A bare `pragma_<name>` name is how SQLite spells a zero-argument
+            // table-valued PRAGMA function, unless a real table shadows it.
+            if vtab::is_pragma_function(name)
+                && let Err(Error::TableNotFound(_)) =
+                    resolve_table_database(pager, table_ref.schema.as_deref(), name)
+            {
+                return vtab::materialize_pragma_function(
+                    pager,
+                    name,
+                    &[],
+                    table_ref.alias.as_deref(),
+                    table_ref.schema.as_deref(),
+                );
+            }
             if let Some(IndexChoice::Index(index)) = &table_ref.indexed_by {
                 let entries = schema::load(pager)?;
                 if !entries.iter().any(|entry| {
@@ -1285,28 +1299,24 @@ pub(in crate::exec) fn load_source(
         TableSource::RecursiveCte(cte) => {
             materialize_recursive(pager, cte, table_ref.alias.as_deref(), outer, row_cap)
         }
-        TableSource::Function { name, args, .. }
-        | TableSource::TableValuedFunction { name, args } => {
-            let mut values = Vec::with_capacity(args.len());
-            for arg in args {
-                values.push(match outer {
-                    Some(outer) => {
-                        let context = RowContext::nested(&[], Some(outer));
-                        eval::eval(arg, &context)?
-                    }
-                    None => eval_constant_query(pager, arg)?,
-                });
-            }
-            materialize(
-                pager,
-                name,
-                &[],
-                &values,
-                table_ref.alias.as_deref().unwrap_or(name),
-                filter,
-                outer,
-            )
-        }
+        TableSource::Function { schema, name, args } => load_function_source(
+            pager,
+            name,
+            args,
+            schema.as_deref(),
+            table_ref.alias.as_deref(),
+            filter,
+            outer,
+        ),
+        TableSource::TableValuedFunction { name, args } => load_function_source(
+            pager,
+            name,
+            args,
+            None,
+            table_ref.alias.as_deref(),
+            filter,
+            outer,
+        ),
         TableSource::CteRef(name) => load_cte_ref(name, table_ref.alias.as_deref()),
         TableSource::Join(tables) => {
             let mut source = Source {
@@ -1323,6 +1333,42 @@ pub(in crate::exec) fn load_source(
             Ok(source)
         }
     }
+}
+
+/// Loads a table-valued function call: a built-in virtual table module or
+/// one of SQLite's `pragma_<name>` table-valued PRAGMA functions.
+#[allow(clippy::too_many_arguments)]
+fn load_function_source(
+    pager: &mut Pager,
+    name: &str,
+    args: &[Expr],
+    schema: Option<&str>,
+    alias: Option<&str>,
+    filter: Option<&Expr>,
+    outer: Option<&RowContext<'_>>,
+) -> Result<Source> {
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        values.push(match outer {
+            Some(outer) => {
+                let context = RowContext::nested(&[], Some(outer));
+                eval::eval(arg, &context)?
+            }
+            None => eval_constant_query(pager, arg)?,
+        });
+    }
+    if vtab::is_pragma_function(name) {
+        return vtab::materialize_pragma_function(pager, name, &values, alias, schema);
+    }
+    materialize(
+        pager,
+        name,
+        &[],
+        &values,
+        alias.unwrap_or(name),
+        filter,
+        outer,
+    )
 }
 
 /// The current one-row binding of a recursive table as a FROM source.

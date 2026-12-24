@@ -443,6 +443,26 @@ impl<'a> Parser<'a> {
 
     /// Whether the cursor starts a `WINDOW name AS (...)` clause, which must
     /// not be mistaken for an alias named `window`.
+    /// Whether the current token is a non-reserved keyword that may follow a
+    /// table reference as its alias. Join-introducing keywords are excluded:
+    /// they start the next table of a join, not an alias.
+    fn peek_is_alias_keyword(&self) -> bool {
+        match self.peek() {
+            TokenKind::Keyword(keyword) => {
+                !matches!(
+                    keyword,
+                    Keyword::Left
+                        | Keyword::Right
+                        | Keyword::Full
+                        | Keyword::Inner
+                        | Keyword::Cross
+                        | Keyword::Natural
+                ) && keyword.identifier_text().is_some()
+            }
+            _ => false,
+        }
+    }
+
     fn peek_is_window_clause(&self) -> bool {
         self.peek_is_word("window")
             && matches!(self.peek_at(1), TokenKind::Ident(_))
@@ -499,6 +519,14 @@ impl<'a> Parser<'a> {
                     Ok(name)
                 }
             }
+            // SQLite's `nm` nonterminal accepts its non-reserved keywords as
+            // identifiers anywhere a name is expected.
+            TokenKind::Keyword(keyword) => match keyword.identifier_text() {
+                Some(name) => Ok(name.to_owned()),
+                None => self.syntax(format!(
+                    "expected an identifier, found Keyword({keyword:?})"
+                )),
+            },
             other => self.syntax(format!("expected an identifier, found {other:?}")),
         }
     }
@@ -1011,7 +1039,8 @@ impl<'a> Parser<'a> {
         let alias = if !returning_boundary
             && !self.peek_is_window_clause()
             && (self.eat_keyword(Keyword::As)
-                || matches!(self.peek(), TokenKind::Ident(_) | TokenKind::String(_)))
+                || matches!(self.peek(), TokenKind::Ident(_) | TokenKind::String(_))
+                || matches!(self.peek(), TokenKind::Keyword(keyword) if keyword.identifier_text().is_some()))
         {
             match self.advance() {
                 TokenKind::Ident(name) => {
@@ -1020,6 +1049,7 @@ impl<'a> Parser<'a> {
                     }
                     Some(name)
                 }
+                TokenKind::Keyword(keyword) => keyword.identifier_text().map(str::to_owned),
                 TokenKind::String(text) => Some(text),
                 other => {
                     return self.syntax(format!("expected an identifier, found {other:?}"));
@@ -1129,7 +1159,9 @@ impl<'a> Parser<'a> {
             && !(self.peek_is_word("indexed")
                 && (self.peek_at_is_keyword(1, Keyword::By) || self.peek_at_is_word(1, "not")))
             && !(self.peek_is_keyword(Keyword::Not) && self.peek_at_is_word(1, "indexed"))
-            && (self.eat_keyword(Keyword::As) || matches!(self.peek(), TokenKind::Ident(_)))
+            && (self.eat_keyword(Keyword::As)
+                || matches!(self.peek(), TokenKind::Ident(_))
+                || self.peek_is_alias_keyword())
         {
             Some(self.ident()?)
         } else {
