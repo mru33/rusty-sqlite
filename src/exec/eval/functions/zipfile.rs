@@ -562,7 +562,7 @@ fn inflate_block(
 }
 
 /// Decompresses a raw DEFLATE stream.
-pub(super) fn inflate_raw(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
+pub(crate) fn inflate_raw(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
     let mut reader = BitReader::new(data);
     let mut out = Vec::new();
     loop {

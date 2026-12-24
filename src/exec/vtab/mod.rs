@@ -8,6 +8,7 @@ mod json;
 mod rtree;
 mod series;
 mod tables;
+mod zipfile;
 
 pub(in crate::exec) use fts5::{
     auxiliary as fts5_auxiliary, clear_state as fts5_clear_state,
@@ -481,6 +482,8 @@ pub static GEOPOLY: rtree::Geopoly = rtree::Geopoly;
 pub static FTS5: fts5::Fts5 = fts5::Fts5;
 /// `fts5vocab`.
 pub static FTS5VOCAB: fts5::Fts5Vocab = fts5::Fts5Vocab;
+/// `zipfile`.
+pub static ZIPFILE: zipfile::Zipfile = zipfile::Zipfile;
 
 /// Registers the modules built into the engine.
 pub(in crate::exec) fn ensure_builtins() {
@@ -492,6 +495,7 @@ pub(in crate::exec) fn ensure_builtins() {
     ext::register_module(&DBPAGE);
     ext::register_module(&TABLES_USED);
     ext::register_module(&RTREE);
+    ext::register_module(&ZIPFILE);
     ext::register_module(&RTREE_I32);
     ext::register_module(&GEOPOLY);
     ext::register_module(&FTS5);

@@ -65,7 +65,8 @@ fn render(result: &executor::QueryResult) -> String {
 
 fn ours_sql(db: &Path, sql: &str) -> Result<String, String> {
     let mut pager = Pager::open_or_create(db).map_err(|error| error.to_string())?;
-    let results = executor::execute_all(&mut pager, sql).map_err(|error| error.to_string())?;
+    let results = executor::execute_all(&mut pager, sql)
+        .map_err(|error| error.to_string().trim().to_owned())?;
     Ok(results
         .iter()
         .map(render)
@@ -192,6 +193,11 @@ const ERROR_QUERIES: &[&str] = &[
     "SELECT zipfile(NULL,x'00');",
     "SELECT zipfile('a',420,0,x'00',1);",
     "SELECT zipfile('a/',420,0,x'00',0);",
+    "SELECT name FROM zipfile('nope.zip');",
+    "SELECT name FROM zipfile(NULL);",
+    "SELECT * FROM zipfile(x'');",
+    "SELECT * FROM zipfile(x'0000');",
+    "SELECT * FROM zipfile('');",
     "SELECT sqlar_uncompress(x'0102',5);",
     "SELECT edit('foo','false');",
     "SELECT edit(NULL,'cat');",
@@ -346,6 +352,13 @@ const STRING_AND_HELPER_QUERIES: &[&str] = &[
     "SELECT hex(zipfile('a.txt',420,0,x'6869',0)) FROM (SELECT 1 UNION ALL SELECT 2);",
     "SELECT quote(zipfile('a.txt',420,0,x'6869',0)) FROM (SELECT 1 WHERE 0);",
     "SELECT hex(zipfile('a.txt','-rw-r--r--',0,x'6869',0));",
+    "SELECT name, mode, mtime, sz, hex(rawdata), hex(data), method FROM zipfile((SELECT zipfile('a.txt',420,1500000000,x'6869',0)));",
+    "SELECT name, mode, mtime, sz, hex(data), method FROM zipfile((SELECT zipfile('a.txt',420,1500000000,zeroblob(100),8)));",
+    "SELECT name, mode, mtime, sz, hex(data), method FROM zipfile((SELECT zipfile('dir',NULL,1500000000)));",
+    "SELECT name, mode, mtime, sz, hex(data), method FROM zipfile((SELECT zipfile('empty.txt',420,1500000000,x'',0)));",
+    "SELECT name, sz FROM zipfile((SELECT zipfile('a.txt',420,1500000000,x'6869',0) UNION ALL SELECT zipfile('b.txt',420,1500000000,x'6279',0)));",
+    "SELECT 'zipfile' IN (SELECT name FROM pragma_module_list);",
+    "SELECT name FROM pragma_module_list WHERE name='zipfile';",
     // file I/O
     "SELECT length(readfile('src/cli/testdata/dynamic.zlib'));",
     "SELECT substr(hex(readfile('src/cli/testdata/dynamic.zlib')),1,8);",
@@ -606,6 +619,36 @@ fn writefile_and_readfile_match_reference() {
     }
     assert_eq!(fs::read(&file).unwrap(), b"abcdef");
     assert_eq!(fs::read(&nested).unwrap(), [0, 1, 0xff]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zipfile_virtual_table_reads_a_file() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("zipfile-vtab");
+    let oracle_db = dir.join("oracle.db");
+    let ours_db = dir.join("ours.db");
+    let archive_path = dir.join("archive.zip");
+    let hex = oracle_sql(
+        &oracle_db,
+        "SELECT hex(zipfile('a.txt',420,1500000000,x'6869',0));",
+    )
+    .unwrap();
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+        .collect();
+    fs::write(&archive_path, bytes).unwrap();
+    let path = archive_path.display().to_string().replace('\'', "''");
+    let script = format!(
+        "CREATE VIRTUAL TABLE z USING zipfile('{path}');         SELECT name, mode, mtime, sz, hex(rawdata), hex(data), method FROM z;         DROP TABLE z;"
+    );
+    let expected = oracle_sql(&oracle_db, &script).unwrap();
+    let actual = ours_sql(&ours_db, &script).unwrap();
+    assert_eq!(actual, expected);
     let _ = fs::remove_dir_all(&dir);
 }
 
