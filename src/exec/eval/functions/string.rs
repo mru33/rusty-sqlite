@@ -796,7 +796,7 @@ fn strip_zeros(text: String) -> String {
     trimmed.trim_end_matches('.').to_owned()
 }
 
-fn general_body(value: f64, precision: usize, upper: bool, alternate: bool) -> String {
+pub(super) fn general_body(value: f64, precision: usize, upper: bool, alternate: bool) -> String {
     if value.is_nan() {
         return "NaN".to_owned();
     }
@@ -807,7 +807,7 @@ fn general_body(value: f64, precision: usize, upper: bool, alternate: bool) -> S
     let exponent = if value == 0.0 {
         0
     } else {
-        value.log10().floor() as i32
+        value.abs().log10().floor() as i32
     };
     if exponent >= -4 && exponent < i32::try_from(precision).unwrap_or(i32::MAX) {
         let decimals = usize::try_from((precision as i32 - 1 - exponent).max(0)).unwrap_or(0);

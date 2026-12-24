@@ -463,6 +463,30 @@ impl Pager {
         self.virtual_tables.remove(&name.to_ascii_lowercase());
     }
 
+    /// Removes a cached virtual-table instance so it can be used together
+    /// with a mutable borrow of the pager.
+    pub(crate) fn take_virtual_table(&mut self, name: &str) -> Option<Box<dyn crate::ext::Table>> {
+        self.virtual_tables.remove(&name.to_ascii_lowercase())
+    }
+
+    /// Puts a virtual-table instance back into the cache.
+    pub(crate) fn put_virtual_table(&mut self, name: &str, table: Box<dyn crate::ext::Table>) {
+        self.virtual_tables.insert(name.to_ascii_lowercase(), table);
+    }
+
+    /// Lets cached virtual tables reload state after a rollback.
+    fn reset_virtual_tables(&mut self) -> Result<()> {
+        let mut tables = std::mem::take(&mut self.virtual_tables);
+        let mut outcome = Ok(());
+        for (name, mut table) in tables.drain() {
+            if outcome.is_ok() {
+                outcome = table.reset(self);
+            }
+            self.virtual_tables.insert(name, table);
+        }
+        outcome
+    }
+
     /// Renames a cached virtual-table instance, keeping its state.
     pub(crate) fn rename_virtual_table(&mut self, old: &str, new: &str) -> Result<()> {
         if let Some(mut table) = self.virtual_tables.remove(&old.to_ascii_lowercase()) {
@@ -791,9 +815,10 @@ impl Pager {
         self.rollback_attached()?;
         self.rollback_temp()?;
         self.discard();
+        let reset = self.reset_virtual_tables();
         self.in_transaction = false;
         self.reset_foreign_key_state();
-        Ok(())
+        reset
     }
 
     /// Resets the per-transaction foreign key state after a commit or
@@ -877,7 +902,7 @@ impl Pager {
         self.savepoints.truncate(position + 1);
         self.rollback_to_attached(name)?;
         self.rollback_to_temp(name)?;
-        Ok(())
+        self.reset_virtual_tables()
     }
 
     fn find_savepoint(&self, name: &str) -> Result<usize> {

@@ -13,10 +13,12 @@ use crate::error::{Error, Result};
 use crate::storage::record::Value;
 
 pub mod date;
+pub mod geopoly;
 pub mod json;
 pub mod jsonb;
 pub mod math;
 pub mod misc;
+pub mod rtree;
 pub mod string;
 
 /// A scalar function implementation.
@@ -238,6 +240,23 @@ pub const REGISTRY: &[FunctionDef] = &[
     scalar("jsonb_remove", 1, -1, jsonb::jsonb_remove),
     scalar("jsonb_patch", 2, 2, jsonb::jsonb_patch),
     scalar("jsonb_array_insert", 3, 3, jsonb::jsonb_array_insert),
+    // geopoly
+    scalar("geopoly_area", 1, 1, geopoly::area),
+    scalar("geopoly_blob", 1, 1, geopoly::blob),
+    scalar("geopoly_json", 1, 1, geopoly::json),
+    scalar("geopoly_svg", 1, -1, geopoly::svg),
+    scalar("geopoly_within", 2, 2, geopoly::within),
+    scalar("geopoly_contains_point", 3, 3, geopoly::contains_point),
+    scalar("geopoly_overlap", 2, 2, geopoly::overlap),
+    scalar("geopoly_bbox", 1, 1, geopoly::bbox),
+    scalar("geopoly_xform", 7, 7, geopoly::xform),
+    scalar("geopoly_regular", 4, 4, geopoly::regular),
+    scalar("geopoly_ccw", 1, 1, geopoly::ccw),
+    scalar("geopoly_debug", 1, 1, geopoly::debug),
+    scalar("match", 2, 2, geopoly::match_fn),
+    scalar("rtreecheck", 1, 2, geopoly::rtreecheck_unavailable),
+    scalar("rtreedepth", 1, 1, rtree::rtreedepth),
+    scalar("rtreenode", 2, 2, rtree::rtreenode),
     // date/time
     scalar("date", 0, -1, date::call),
     scalar("time", 0, -1, date::call),
@@ -264,6 +283,7 @@ pub const REGISTRY: &[FunctionDef] = &[
     aggregate("json_group_object", 2, 2),
     aggregate("jsonb_group_array", 1, 1),
     aggregate("jsonb_group_object", 2, 2),
+    aggregate("geopoly_group_bbox", 1, 1),
     // window functions handled by the executor
     window("cume_dist", 0, 0),
     window("dense_rank", 0, 0),
@@ -465,6 +485,30 @@ pub const ORACLE_CORE_FUNCTIONS: &[&str] = &[
 /// or remove entries here only.
 pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &["->", "->>"];
 
+/// Functions provided by loadable extensions or modules rather than the core.
+///
+/// They are registered here but are not part of the oracle's core function
+/// list, so the parity test excludes them.
+pub const EXTENSION_FUNCTIONS: &[&str] = &[
+    "geopoly_area",
+    "geopoly_bbox",
+    "geopoly_blob",
+    "geopoly_ccw",
+    "geopoly_contains_point",
+    "geopoly_debug",
+    "geopoly_group_bbox",
+    "geopoly_json",
+    "geopoly_overlap",
+    "geopoly_regular",
+    "geopoly_svg",
+    "geopoly_within",
+    "geopoly_xform",
+    "match",
+    "rtreecheck",
+    "rtreedepth",
+    "rtreenode",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,6 +525,7 @@ mod tests {
             REGISTRY
                 .iter()
                 .map(|def| def.name)
+                .filter(|name| !EXTENSION_FUNCTIONS.contains(name))
                 .chain(MISSING_ORACLE_CORE_FUNCTIONS.iter().copied()),
         );
         // Duplicates would mean a name is both implemented and missing.

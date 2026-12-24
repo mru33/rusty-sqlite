@@ -307,6 +307,14 @@ pub(in crate::exec) struct ExecutorHooks<'a> {
 }
 
 impl SubqueryHooks for ExecutorHooks<'_> {
+    fn call_function(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>> {
+        if name.eq_ignore_ascii_case("rtreecheck") {
+            Some(vtab::rtreecheck(self.pager, args))
+        } else {
+            None
+        }
+    }
+
     fn run(
         &mut self,
         query: &Query,

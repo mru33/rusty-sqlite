@@ -21,7 +21,9 @@ src/exec/              query execution
                          WITHOUT ROWID writes
   ddl/                   CREATE/DROP table, index, view, trigger; ALTER
   eval.rs                expression evaluation (SubqueryHooks, RowContext)
-  eval/functions/        scalar functions: string, math, json, date, misc
+  eval/functions/        scalar functions: string, math, json, geopoly, rtree, date, misc
+  vtab/                  virtual tables: json_each/json_tree, generate_series,
+                         dbstat, tables_used, rtree/rtree_i32, geopoly
   vector/                batch operators: scan, filter, project, aggregate
   batch.rs               Batch: columnar rows + selection vector
   accumulator.rs         incremental aggregate state (single semantics source)

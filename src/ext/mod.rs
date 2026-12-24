@@ -199,6 +199,41 @@ pub trait Table {
         Err(Error::Unsupported("writes to virtual tables"))
     }
 
+    /// Applies one row change with access to the database, for modules whose
+    /// storage lives in shadow tables.
+    fn update_with_pager(
+        &mut self,
+        _pager: &mut crate::storage::pager::Pager,
+        args: &[Value],
+    ) -> Result<Option<i64>> {
+        self.update(args)
+    }
+
+    /// Applies one row change with the statement's conflict action.
+    fn update_with_conflict(
+        &mut self,
+        pager: &mut crate::storage::pager::Pager,
+        args: &[Value],
+        _replace: bool,
+    ) -> Result<Option<i64>> {
+        self.update_with_pager(pager, args)
+    }
+
+    /// Reloads cached state after the database was rolled back.
+    fn reset(&mut self, _pager: &mut crate::storage::pager::Pager) -> Result<()> {
+        Ok(())
+    }
+
+    /// Starts a batch of row changes that are persisted together.
+    fn begin_batch(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Ends a batch of row changes and persists them.
+    fn end_batch(&mut self, _pager: &mut crate::storage::pager::Pager) -> Result<()> {
+        Ok(())
+    }
+
     /// Starts a transaction on the table.
     fn begin(&mut self) -> Result<()> {
         Ok(())
@@ -270,11 +305,46 @@ pub trait Module {
         self.connect(args)
     }
 
+    /// Connects to the named virtual table with access to the database.
+    ///
+    /// Modules that keep state in shadow tables use this to learn their own
+    /// schema name.
+    fn connect_named(
+        &self,
+        pager: &mut crate::storage::pager::Pager,
+        _name: &str,
+        args: &[Value],
+    ) -> Result<Box<dyn Table>> {
+        self.connect_with_pager(pager, args)
+    }
+
     /// Creates a new virtual table.
     ///
     /// The default is the same as [`Module::connect`].
     fn create(&self, args: &[Value]) -> Result<Box<dyn Table>> {
         self.connect(args)
+    }
+
+    /// Initializes shadow tables right after they are created.
+    fn initialize_shadow_tables(
+        &self,
+        _pager: &mut crate::storage::pager::Pager,
+        _name: &str,
+        _args: &[Value],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Checks module-owned storage for `PRAGMA integrity_check`.
+    ///
+    /// Returns a report when problems are found.
+    fn integrity_check(
+        &self,
+        _pager: &mut crate::storage::pager::Pager,
+        _name: &str,
+        _args: &[Value],
+    ) -> Result<Option<String>> {
+        Ok(None)
     }
 
     /// Whether the module can be used without `CREATE VIRTUAL TABLE`.

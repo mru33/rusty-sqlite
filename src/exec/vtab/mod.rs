@@ -4,10 +4,12 @@
 mod dbstat;
 mod json;
 mod pragma;
+mod rtree;
 mod series;
 mod tables;
 
 pub(in crate::exec) use pragma::{is_pragma_function, materialize_pragma_function};
+pub(in crate::exec) use rtree::rtreecheck;
 
 use crate::{
     ext::{
@@ -15,7 +17,8 @@ use crate::{
         TableSchema,
     },
     sql::ast::{
-        BinaryOp, CreateVirtualTable, Delete, Expr, Insert, InsertSource, Query, Statement, Update,
+        BinaryOp, ConflictAction, CreateVirtualTable, Delete, Expr, Insert, InsertSource, Query,
+        Statement, Update,
     },
 };
 
@@ -96,21 +99,38 @@ pub(in crate::exec) fn virtual_target(
     }))
 }
 
+/// Where one written value of an INSERT or UPDATE goes.
+#[derive(Clone, Copy)]
+enum WriteTarget {
+    Column(usize),
+    Rowid,
+}
+
 /// The columns a plain `INSERT INTO t VALUES(...)` fills.
-fn insert_columns(schema: &TableSchema, written: &[String]) -> Result<Vec<usize>> {
+fn insert_columns(schema: &TableSchema, written: &[String]) -> Result<Vec<WriteTarget>> {
     if written.is_empty() {
         return Ok((0..schema.columns.len())
             .filter(|index| schema.columns[*index].hidden == Hidden::No)
+            .map(WriteTarget::Column)
             .collect());
     }
     written
         .iter()
         .map(|name| {
-            schema
+            if let Some(index) = schema
                 .columns
                 .iter()
                 .position(|column| column.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| Error::Message(format!("table has no column named {name}")))
+            {
+                return Ok(WriteTarget::Column(index));
+            }
+            if ["rowid", "oid", "_rowid_"]
+                .iter()
+                .any(|pseudo| pseudo.eq_ignore_ascii_case(name))
+            {
+                return Ok(WriteTarget::Rowid);
+            }
+            Err(Error::Message(format!("table has no column named {name}")))
         })
         .collect()
 }
@@ -155,6 +175,17 @@ fn eval_row(
     eval::eval(expr, &context)
 }
 
+/// The error for a row whose width does not match the INSERT target.
+fn insert_width_error(table: &str, expected: usize, found: usize, named: bool) -> Error {
+    if named {
+        Error::Message(format!("{found} values for {expected} columns"))
+    } else {
+        Error::Message(format!(
+            "table {table} has {expected} columns but {found} values were supplied"
+        ))
+    }
+}
+
 /// Executes an INSERT against a virtual table.
 pub(in crate::exec) fn execute_insert_virtual(
     pager: &mut Pager,
@@ -164,17 +195,37 @@ pub(in crate::exec) fn execute_insert_virtual(
     if !insert.returning.is_empty() {
         return Err(Error::Unsupported("RETURNING on a virtual table"));
     }
+    if insert.with.is_some() {
+        let mut resolved = insert.clone();
+        crate::exec::executor::resolve_insert_ctes(&mut resolved)?;
+        return execute_insert_virtual(pager, vtab, &resolved);
+    }
+    let _changes = eval::DmlGuard::enter();
     let schema = table_schema_cached(pager, &vtab.table, &vtab.module, &vtab.args)?;
     let targets = insert_columns(&schema, &insert.columns)?;
-    let rows: Vec<Vec<Value>> = match &insert.source {
+    let named = !insert.columns.is_empty();
+    let rows: Vec<(Value, Vec<Value>)> = match &insert.source {
         InsertSource::Values(rows) => {
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
-                let mut values = vec![Value::Null; schema.columns.len()];
-                for (expr, column) in row.iter().zip(&targets) {
-                    values[*column] = eval_row(expr, &vtab.table, &schema, &[], None)?;
+                if row.len() != targets.len() {
+                    return Err(insert_width_error(
+                        &vtab.table,
+                        targets.len(),
+                        row.len(),
+                        named,
+                    ));
                 }
-                out.push(values);
+                let mut values = vec![Value::Null; schema.columns.len()];
+                let mut rowid = Value::Null;
+                for (expr, target) in row.iter().zip(&targets) {
+                    let value = eval_row(expr, &vtab.table, &schema, &[], None)?;
+                    match target {
+                        WriteTarget::Column(column) => values[*column] = value,
+                        WriteTarget::Rowid => rowid = value,
+                    }
+                }
+                out.push((rowid, values));
             }
             out
         }
@@ -183,24 +234,56 @@ pub(in crate::exec) fn execute_insert_virtual(
                 Query::Select(select) => execute_select(pager, select)?,
                 Query::Compound(compound) => execute_compound(pager, compound)?,
             };
+            if result.columns.len() != targets.len() {
+                return Err(insert_width_error(
+                    &vtab.table,
+                    targets.len(),
+                    result.columns.len(),
+                    named,
+                ));
+            }
             let mut out = Vec::with_capacity(result.rows.len());
             for row in result.rows {
                 let mut values = vec![Value::Null; schema.columns.len()];
-                for (value, column) in row.into_iter().zip(&targets) {
-                    values[*column] = value;
+                let mut rowid = Value::Null;
+                for (value, target) in row.into_iter().zip(&targets) {
+                    match target {
+                        WriteTarget::Column(column) => values[*column] = value,
+                        WriteTarget::Rowid => rowid = value,
+                    }
                 }
-                out.push(values);
+                out.push((rowid, values));
             }
             out
         }
-        InsertSource::DefaultValues => vec![vec![Value::Null; schema.columns.len()]],
+        InsertSource::DefaultValues => vec![(Value::Null, vec![Value::Null; schema.columns.len()])],
     };
-    let table = table_instance(pager, &vtab.table, &vtab.module, &vtab.args)?;
-    for values in rows {
-        let mut args = vec![Value::Null, Value::Null];
+    let replace = matches!(insert.conflict, Some(ConflictAction::Replace));
+    let ignore = matches!(insert.conflict, Some(ConflictAction::Ignore));
+    let mut table = write_instance(pager, vtab)?;
+    table.begin_batch()?;
+    let mut outcome = Ok(());
+    for (rowid, values) in rows {
+        let mut args = vec![Value::Null, rowid];
         args.extend(values);
-        table.update(&args)?;
+        match table.update_with_conflict(pager, &args, replace) {
+            Ok(new_rowid) => {
+                eval::record_row_change();
+                if let Some(rowid) = new_rowid {
+                    eval::record_last_insert(rowid);
+                }
+            }
+            Err(error) if ignore && matches!(error, Error::Constraint(_)) => {}
+            Err(error) => {
+                outcome = Err(error);
+                break;
+            }
+        }
     }
+    let flushed = table.end_batch(pager);
+    pager.put_virtual_table(&vtab.table, table);
+    outcome?;
+    flushed?;
     Ok(QueryResult {
         columns: Vec::new(),
         rows: Vec::new(),
@@ -213,6 +296,12 @@ pub(in crate::exec) fn execute_update_virtual(
     vtab: &VTabInfo,
     update: &Update,
 ) -> Result<QueryResult> {
+    if update.with.is_some() {
+        let mut resolved = update.clone();
+        crate::exec::executor::resolve_update_ctes(&mut resolved)?;
+        return execute_update_virtual(pager, vtab, &resolved);
+    }
+    let _changes = eval::DmlGuard::enter();
     let schema = table_schema_cached(pager, &vtab.table, &vtab.module, &vtab.args)?;
     let source = scan_named(pager, vtab, &vtab.table, update.filter.as_ref())?;
     let columns: Vec<String> = source.tables[0].columns.clone();
@@ -230,6 +319,7 @@ pub(in crate::exec) fn execute_update_virtual(
             continue;
         }
         let rowid = row.rowids.first().copied().flatten();
+        let mut new_rowid = rowid.map_or(Value::Null, Value::Integer);
         let mut values = row.values.clone();
         for assignment in &update.assignments {
             let assigned: Vec<Value> = match &assignment.value {
@@ -243,26 +333,44 @@ pub(in crate::exec) fn execute_update_virtual(
                 return Err(Error::Message("row value misused".to_owned()));
             }
             for (name, value) in assignment.columns.iter().zip(assigned) {
-                let Some(index) = columns
+                if let Some(index) = columns
                     .iter()
                     .position(|column| column.eq_ignore_ascii_case(name))
-                else {
+                {
+                    values[index] = value;
+                } else if ["rowid", "oid", "_rowid_"]
+                    .iter()
+                    .any(|pseudo| pseudo.eq_ignore_ascii_case(name))
+                {
+                    new_rowid = value;
+                } else {
                     return Err(Error::Message(format!("no such column: {name}")));
-                };
-                values[index] = value;
+                }
             }
         }
-        changes.push((rowid, values));
+        changes.push((rowid, new_rowid, values));
     }
-    let table = table_instance(pager, &vtab.table, &vtab.module, &vtab.args)?;
-    for (rowid, values) in changes {
-        let mut args = vec![
-            rowid.map_or(Value::Null, Value::Integer),
-            rowid.map_or(Value::Null, Value::Integer),
-        ];
+    let replace = matches!(update.conflict, Some(ConflictAction::Replace));
+    let ignore = matches!(update.conflict, Some(ConflictAction::Ignore));
+    let mut table = write_instance(pager, vtab)?;
+    table.begin_batch()?;
+    let mut outcome = Ok(());
+    for (rowid, new_rowid, values) in changes {
+        let mut args = vec![rowid.map_or(Value::Null, Value::Integer), new_rowid];
         args.extend(values);
-        table.update(&args)?;
+        match table.update_with_conflict(pager, &args, replace) {
+            Ok(_) => eval::record_row_change(),
+            Err(error) if ignore && matches!(error, Error::Constraint(_)) => {}
+            Err(error) => {
+                outcome = Err(error);
+                break;
+            }
+        }
     }
+    let flushed = table.end_batch(pager);
+    pager.put_virtual_table(&vtab.table, table);
+    outcome?;
+    flushed?;
     Ok(QueryResult {
         columns: Vec::new(),
         rows: Vec::new(),
@@ -278,6 +386,12 @@ pub(in crate::exec) fn execute_delete_virtual(
     if !delete.returning.is_empty() {
         return Err(Error::Unsupported("RETURNING on a virtual table"));
     }
+    if delete.with.is_some() {
+        let mut resolved = delete.clone();
+        crate::exec::executor::resolve_delete_ctes(&mut resolved)?;
+        return execute_delete_virtual(pager, vtab, &resolved);
+    }
+    let _changes = eval::DmlGuard::enter();
     let schema = table_schema_cached(pager, &vtab.table, &vtab.module, &vtab.args)?;
     let source = scan_named(pager, vtab, &vtab.table, delete.filter.as_ref())?;
     let mut rowids = Vec::new();
@@ -295,12 +409,28 @@ pub(in crate::exec) fn execute_delete_virtual(
         }
         rowids.push(row.rowids.first().copied().flatten());
     }
-    let table = table_instance(pager, &vtab.table, &vtab.module, &vtab.args)?;
+    let mut table = write_instance(pager, vtab)?;
+    table.begin_batch()?;
+    let mut outcome = Ok(());
     for rowid in rowids {
         let mut args = vec![rowid.map_or(Value::Null, Value::Integer), Value::Null];
         args.extend(vec![Value::Null; schema.columns.len()]);
-        table.update(&args)?;
+        match table.update_with_conflict(pager, &args, false) {
+            Ok(_) => {
+                if rowid.is_some() {
+                    eval::record_row_change();
+                }
+            }
+            Err(error) => {
+                outcome = Err(error);
+                break;
+            }
+        }
     }
+    let flushed = table.end_batch(pager);
+    pager.put_virtual_table(&vtab.table, table);
+    outcome?;
+    flushed?;
     Ok(QueryResult {
         columns: Vec::new(),
         rows: Vec::new(),
@@ -321,6 +451,12 @@ pub static DBSTAT: dbstat::Dbstat = dbstat::Dbstat;
 pub static DBPAGE: dbstat::Dbpage = dbstat::Dbpage;
 /// `tables_used()`.
 pub static TABLES_USED: tables::TablesUsed = tables::TablesUsed;
+/// `rtree`.
+pub static RTREE: rtree::Rtree = rtree::Rtree { integer: false };
+/// `rtree_i32`.
+pub static RTREE_I32: rtree::Rtree = rtree::Rtree { integer: true };
+/// `geopoly`.
+pub static GEOPOLY: rtree::Geopoly = rtree::Geopoly;
 
 /// Registers the modules built into the engine.
 pub(in crate::exec) fn ensure_builtins() {
@@ -331,6 +467,9 @@ pub(in crate::exec) fn ensure_builtins() {
     ext::register_module(&DBSTAT);
     ext::register_module(&DBPAGE);
     ext::register_module(&TABLES_USED);
+    ext::register_module(&RTREE);
+    ext::register_module(&RTREE_I32);
+    ext::register_module(&GEOPOLY);
 }
 
 /// The parsed form of a `CREATE VIRTUAL TABLE` schema row.
@@ -381,12 +520,24 @@ pub(in crate::exec) fn table_instance<'a>(
     if pager.virtual_table(table).is_none() {
         ensure_builtins();
         let module_ref = ext::find_module(module).ok_or_else(|| ext::no_such_module(module))?;
-        let instance = module_ref.connect_with_pager(pager, args)?;
+        let instance = module_ref.connect_named(pager, table, args)?;
         pager.connect_virtual_table(table, instance);
     }
     Ok(pager
         .virtual_table(table)
         .expect("the instance was just connected"))
+}
+
+/// Takes a table instance out of the pager cache, connecting it if needed.
+fn write_instance(pager: &mut Pager, vtab: &VTabInfo) -> Result<Box<dyn Table>> {
+    if let Some(table) = pager.take_virtual_table(&vtab.table) {
+        Ok(table)
+    } else {
+        ensure_builtins();
+        let module =
+            ext::find_module(&vtab.module).ok_or_else(|| ext::no_such_module(&vtab.module))?;
+        module.connect_named(pager, &vtab.table, &vtab.args)
+    }
 }
 
 /// The schema of a named virtual table, connecting it if needed.
@@ -614,6 +765,7 @@ fn constraint_from_expr<'a>(
                 BinaryOp::Lt => ConstraintOp::Lt,
                 BinaryOp::GtEq => ConstraintOp::Ge,
                 BinaryOp::NotEq => ConstraintOp::Ne,
+                BinaryOp::Match => ConstraintOp::Match,
                 BinaryOp::Is => ConstraintOp::Is,
                 BinaryOp::IsNot => ConstraintOp::IsNot,
                 _ => return None,

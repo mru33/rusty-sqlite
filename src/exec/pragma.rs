@@ -1555,7 +1555,11 @@ fn table_info(pager: &mut Pager, pragma: &Pragma, extended: bool) -> Result<Quer
             .columns
             .iter()
             .enumerate()
-            .filter(|(_, column)| extended || column.hidden == crate::ext::Hidden::No)
+            .filter(|(_, column)| match column.hidden {
+                crate::ext::Hidden::No => true,
+                crate::ext::Hidden::Hidden => extended,
+                crate::ext::Hidden::NotUsed => false,
+            })
             .map(|(index, column)| {
                 let mut row = vec![
                     Value::Integer(index as i64),
@@ -1979,6 +1983,19 @@ pub(super) fn integrity_check(
 
     let entries = schema::load(pager)?;
     for entry in entries.iter() {
+        if entry.kind == "table"
+            && let Some(sql) = entry.sql.as_deref()
+            && schema::is_create_virtual_table(sql)
+            && let Some(create) = crate::exec::executor::vtab::parse_virtual_sql(sql)
+        {
+            crate::exec::executor::vtab::ensure_builtins();
+            if let Some(module) = crate::ext::find_module(&create.module) {
+                let args = crate::exec::executor::vtab::stored_args(&create.args);
+                if let Some(report) = module.integrity_check(pager, &entry.name, &args)? {
+                    problems.push(format!("In RTree main.{}:\n{report}", entry.name));
+                }
+            }
+        }
         if entry.root_page == 0 {
             continue;
         }

@@ -54,6 +54,8 @@ pub enum Accumulator {
     JsonbGroupArray(Vec<Value>),
     /// `jsonb_group_object(...)`.
     JsonbGroupObject(Vec<(Value, Value)>),
+    /// `geopoly_group_bbox(...)`.
+    GeoGroupBbox(Option<[f32; 4]>),
 }
 
 /// Which percentile-family function an accumulator implements.
@@ -389,6 +391,7 @@ impl Accumulator {
             "json_group_object" => Self::JsonGroupObject(Vec::new()),
             "jsonb_group_array" => Self::JsonbGroupArray(Vec::new()),
             "jsonb_group_object" => Self::JsonbGroupObject(Vec::new()),
+            "geopoly_group_bbox" => Self::GeoGroupBbox(None),
             _ => return Err(Error::Function(name.to_owned())),
         })
     }
@@ -446,6 +449,20 @@ impl Accumulator {
             Self::Percentile(state) => state.step(value, None),
             Self::JsonGroupArray(items) | Self::JsonbGroupArray(items) => {
                 items.push(value.clone());
+            }
+            Self::GeoGroupBbox(current) => {
+                if let Some(poly) = crate::exec::eval::functions::geopoly::polygon(value) {
+                    let next = poly.bbox_coords();
+                    match current {
+                        None => *current = Some(next),
+                        Some(current) => {
+                            current[0] = current[0].min(next[0]);
+                            current[1] = current[1].max(next[1]);
+                            current[2] = current[2].min(next[2]);
+                            current[3] = current[3].max(next[3]);
+                        }
+                    }
+                }
             }
             // `json_group_object` needs a key and a value; its arity is
             // checked before the accumulator is built.
@@ -529,6 +546,12 @@ impl Accumulator {
             Self::JsonbGroupObject(pairs) => {
                 crate::exec::eval::functions::jsonb::group_object(&pairs)?
             }
+            Self::GeoGroupBbox(bbox) => match bbox {
+                Some(coords) => {
+                    Value::Blob(crate::exec::eval::functions::geopoly::bbox_blob(coords))
+                }
+                None => Value::Null,
+            },
         })
     }
 }

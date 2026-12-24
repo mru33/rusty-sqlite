@@ -321,7 +321,7 @@ pub(in crate::exec) fn execute_create_virtual_table(
         .ok_or_else(|| crate::ext::no_such_module(&create.module))?;
     for shadow in module.shadow_tables(&args) {
         let name = module.shadow_name(&create.name, &shadow.suffix);
-        let sql = format!("CREATE TABLE {name}({})", shadow.declaration);
+        let sql = format!("CREATE TABLE \"{name}\"({})", shadow.declaration);
         let def = parser::parse_table_def(&sql)?;
         execute_create_table(
             pager,
@@ -335,6 +335,7 @@ pub(in crate::exec) fn execute_create_virtual_table(
             },
         )?;
     }
+    module.initialize_shadow_tables(pager, &create.name, &args)?;
 
     let schema_rowid = max_rowid(pager, 1)?
         .checked_add(1)

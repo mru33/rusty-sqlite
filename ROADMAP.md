@@ -54,6 +54,62 @@ claim is checked against the reference `sqlite3` in `no rust/`.
   triggers, ALTER, AUTOINCREMENT, WAL recovery, index probes, CLI scripts,
   pragmas, refusals and limits (`tests/*_edges.rs`, `tests/index_probe.rs`,
   `tests/refusals.rs`, `tests/limit_errors.rs`).
+- R*Tree (`rtree`, `rtree_i32`) and `geopoly` virtual tables with SQLite-compatible shadow tables, `MATCH`/nearest-neighbour queries, geometry functions and `rtreecheck` (`tests/rtree.rs`, `tests/geopoly.rs`).
+The single durable backlog (consolidated from the gitignored `tmp/TODO.md`).
+One line per item; details in COMPAT.md and PERFORMANCE.md. Every SQLite-parity
+claim is checked against the reference `sqlite3` in `no rust/`.
+
+## Completed recently
+
+- Writable `ATTACH`/`DETACH`, schema-qualified access and multi-database
+  transactions/savepoints via a super-journal (`tests/attach.rs`,
+  `tests/attach_multi.rs`).
+- A real `TEMP` database: temp tables, views, triggers and indexes that shadow
+  main/attached objects, with transactions and `temp_store` (`tests/temp_db.rs`).
+- Virtual-table framework plus the `dbstat`, `sqlite_dbpage`, `generate_series`,
+  `tables_used`, `json_each`/`json_tree` and `toy` modules, including shadow
+  tables (`tests/vtab.rs`, `tests/json_vtab.rs`).
+- UTF-16LE/BE database read and write, validated in both directions by the
+  oracle (`tests/encoding_utf16.rs`).
+- Planner work: `ANALYZE` statistics, index range and covering scans, ordered
+  results, join probes and `EXPLAIN QUERY PLAN` (`tests/planner_*.rs`).
+- Sibling redistribution in the b-tree balancer: random-order inserts stay
+  within a few percent of SQLite's page count (PERFORMANCE.md).
+- Collations applied to `GROUP BY`, `DISTINCT` and compound selects, plus the
+  `decimal` and `uint` collations (`tests/collation_guards.rs`,
+  `tests/collation_numbers.rs`).
+- Every pragma name the oracle lists is recognised (`PRAGMA pragma_list`).
+- CLI: all 67 of the oracle's `.help` dot-commands are recognised, including
+  archive, session, sha3sum, intck, lint, filectrl, testcase, excel/www and
+  safe-mode helpers; 14 output modes; `:memory:` support (`tests/cli.rs`,
+  `tests/cli_script.rs`, `tests/cli_parity.rs`).
+- C ABI crate `crates/rusty-sqlite-ffi`: 244 of the oracle header's 308
+  `sqlite3_*` functions, including connections, exec, prepare/step,
+  bind/column access, the registration/value surface, backup, blob I/O,
+  serialization, hooks, limits, thread modes and UTF-16 accessors.
+- Parity dashboard (`scripts/parity.sh`, `scripts/oracle-caps.sh`):
+  546/775 names matched across 8 areas, weighted 65.7% against SQLite 3.55.0
+  (COMPAT.md).
+- Recursive CTEs (`tests/recursive.rs`).
+- In-memory databases in the library and CLI: `Pager::open_memory` /
+  `open_memory_with`, with transactions and savepoints; the CLI accepts
+  `:memory:` (`tests/memory_db.rs`, `tests/cli_parity.rs`).
+- Module splits with no behaviour change: `exec/{query,dml,ddl}` plus
+  `dispatch.rs`, `eval/functions/`, and `storage/pager/*` plus `storage/vfs/`.
+- `STRICT` enforcement (`tests/strict.rs`), generated columns
+  (`tests/generated_columns.rs`), foreign keys (`tests/foreign_keys.rs`),
+  `ALTER TABLE` (`tests/alter.rs`), bound parameters (`tests/params.rs`),
+  window functions (`tests/window.rs`), `AUTOINCREMENT`
+  (`tests/autoincrement.rs`, `tests/sequence_parity.rs`) and `WITHOUT ROWID`
+  read/write (`tests/without_rowid.rs`, `tests/keyinfo.rs`).
+- Savepoints, hot-journal recovery, WAL read/append/checkpoint and multi-process
+  WAL coordination among rusty-sqlite processes
+  (`tests/wal_multiprocess.rs`).
+- Edge-case suites for aggregates, date/time, foreign keys, VACUUM/DDL errors,
+  triggers, ALTER, AUTOINCREMENT, WAL recovery, index probes, CLI scripts,
+  pragmas, refusals and limits (`tests/*_edges.rs`, `tests/index_probe.rs`,
+  `tests/refusals.rs`, `tests/limit_errors.rs`).
+- R*Tree (`rtree`, `rtree_i32`) and `geopoly` virtual tables with SQLite-compatible shadow tables, `MATCH`/nearest-neighbour queries, geometry functions and `rtreecheck` (`tests/rtree.rs`, `tests/geopoly.rs`).
 
 ## Priority queue
 

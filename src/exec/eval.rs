@@ -209,6 +209,12 @@ pub trait SubqueryHooks {
         context: &RowContext<'_>,
         first_row_only: bool,
     ) -> Result<(Vec<SubqueryColumn>, Vec<Vec<Value>>)>;
+
+    /// Evaluates a function that needs access to the database, if this hook
+    /// provides one.
+    fn call_function(&mut self, _name: &str, _args: &[Value]) -> Option<Result<Value>> {
+        None
+    }
 }
 
 /// Hooks that cannot run subqueries.
@@ -653,7 +659,11 @@ fn eval_complex(
                 .iter()
                 .map(|arg| eval_with(arg, context, hooks))
                 .collect::<Result<Vec<_>>>()?;
-            scalar_function(name, &values)?
+            if let Some(result) = hooks.call_function(name, &values) {
+                result?
+            } else {
+                scalar_function(name, &values)?
+            }
         }
         Expr::Like {
             expr,
@@ -1025,7 +1035,8 @@ pub fn is_aggregate(name: &str, arg_count: usize) -> bool {
     match name.to_ascii_lowercase().as_str() {
         "count" | "sum" | "total" | "avg" | "group_concat" | "string_agg" | "median"
         | "percentile" | "percentile_cont" | "percentile_disc" | "json_group_array"
-        | "json_group_object" | "jsonb_group_array" | "jsonb_group_object" => true,
+        | "json_group_object" | "jsonb_group_array" | "jsonb_group_object"
+        | "geopoly_group_bbox" => true,
         "min" | "max" => arg_count <= 1,
         _ => false,
     }
