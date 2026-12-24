@@ -21,6 +21,9 @@ pub(in crate::exec) fn collect_aggregates(
             if args.iter().any(contains_aggregate) {
                 return Err(Error::Unsupported("nested aggregate"));
             }
+            if name.eq_ignore_ascii_case("zipfile") {
+                return Err(Error::Unsupported("zipfile aggregate"));
+            }
             let (arg, separator) = match args.as_slice() {
                 [arg] => (arg.clone(), None),
                 [arg, separator] if name.eq_ignore_ascii_case("group_concat") => {
@@ -891,6 +894,20 @@ pub(in crate::exec) fn aggregate(
     {
         return Ok(Value::Integer(rows.len() as i64));
     }
+    if lower == "zipfile" {
+        let mut accumulator = Accumulator::new(name, None)?;
+        for row in rows {
+            let scope = row_scope(&source.tables, row);
+            let context = RowContext::nested(&scope, outer);
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(eval::eval_with(arg, &context, &mut hooks)?);
+            }
+            accumulator.step_values(&values);
+        }
+        return accumulator.finish();
+    }
     if distinct && args.len() != 1 {
         return Err(Error::Message(
             "DISTINCT aggregates must have exactly one argument".to_owned(),
@@ -903,6 +920,7 @@ pub(in crate::exec) fn aggregate(
         lower.as_str(),
         "group_concat"
             | "string_agg"
+            | "sha3_agg"
             | "percentile"
             | "percentile_cont"
             | "percentile_disc"

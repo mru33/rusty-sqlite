@@ -104,6 +104,13 @@ pub(super) fn iif(name: &str, args: &[Value]) -> Result<Value> {
 fn quote_value(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_owned(),
+        Value::Real(real) if real.is_infinite() => {
+            if *real < 0.0 {
+                "-9.0e+999".to_owned()
+            } else {
+                "9.0e+999".to_owned()
+            }
+        }
         Value::Integer(_) | Value::Real(_) => value.to_cli_string(),
         // SQLite renders text as a C string: the part before any NUL.
         Value::Text(text) => format!("'{}'", super::super::c_text(text).replace('\'', "''")),

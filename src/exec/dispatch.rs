@@ -57,6 +57,8 @@ pub(in crate::exec) fn execute_parsed(
 ) -> Result<QueryResult> {
     // `now` must be the same for every date/time function in the statement.
     let _now = eval::functions::date::StatementNowGuard::enter();
+    // Shell extension functions keep per-statement state (stmtrand).
+    let _shell_state = eval::functions::shell::StatementStateGuard::enter();
     // Text comparisons and encodings follow the database's encoding for the
     // whole statement, including nested subqueries and triggers.
     let _encoding = crate::storage::record::enter_text_encoding(pager.header().text_encoding);

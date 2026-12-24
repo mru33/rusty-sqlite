@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use crate::{
     error::{Error, Result},
     exec::eval,
+    exec::eval::functions::{decimal::DecimalSum, shell::Sha3Aggregate, zipfile::ZipfileAggregate},
     storage::record::{Affinity, Collation, Value},
 };
 
@@ -56,6 +57,12 @@ pub enum Accumulator {
     JsonbGroupObject(Vec<(Value, Value)>),
     /// `geopoly_group_bbox(...)`.
     GeoGroupBbox(Option<[f32; 4]>),
+    /// `decimal_sum(...)`.
+    DecimalSum(DecimalSum),
+    /// `sha3_agg(...)`; `None` until the first row is seen.
+    Sha3Agg(Option<Sha3Aggregate>),
+    /// `zipfile(...)`.
+    Zipfile(ZipfileAggregate),
 }
 
 /// Which percentile-family function an accumulator implements.
@@ -392,6 +399,9 @@ impl Accumulator {
             "jsonb_group_array" => Self::JsonbGroupArray(Vec::new()),
             "jsonb_group_object" => Self::JsonbGroupObject(Vec::new()),
             "geopoly_group_bbox" => Self::GeoGroupBbox(None),
+            "decimal_sum" => Self::DecimalSum(DecimalSum::new()),
+            "sha3_agg" => Self::Sha3Agg(None),
+            "zipfile" => Self::Zipfile(ZipfileAggregate::new()),
             _ => return Err(Error::Function(name.to_owned())),
         })
     }
@@ -464,9 +474,18 @@ impl Accumulator {
                     }
                 }
             }
-            // `json_group_object` needs a key and a value; its arity is
-            // checked before the accumulator is built.
-            Self::JsonGroupObject(_) | Self::JsonbGroupObject(_) => {}
+            Self::DecimalSum(state) => state.step(value),
+            Self::Sha3Agg(state) => {
+                if state.is_none() {
+                    *state = Some(Sha3Aggregate::new(256));
+                }
+                if let Some(hash) = state.as_mut() {
+                    hash.step(value);
+                }
+            }
+            // `zipfile` uses step_values(); `json_group_object` needs a key
+            // and a value, and its arity is checked before construction.
+            Self::Zipfile(_) | Self::JsonGroupObject(_) | Self::JsonbGroupObject(_) => {}
         }
     }
 
@@ -491,6 +510,15 @@ impl Accumulator {
             }
             Self::JsonbGroupObject(pairs) if !first.is_null() => {
                 pairs.push((first.clone(), second.clone()));
+            }
+            Self::Sha3Agg(state) => {
+                if state.is_none() {
+                    let size = crate::exec::eval::functions::shell::sha3_agg_size(Some(second));
+                    *state = Some(Sha3Aggregate::new(size));
+                }
+                if let Some(hash) = state.as_mut() {
+                    hash.step(first);
+                }
             }
             _ => {}
         }
@@ -518,6 +546,14 @@ impl Accumulator {
             }
         }
         parts.push(value.to_cli_string());
+    }
+
+    /// Folds a full argument tuple into aggregates that take several
+    /// arguments (`zipfile`).
+    pub fn step_values(&mut self, values: &[Value]) {
+        if let Self::Zipfile(state) = self {
+            state.step(values);
+        }
     }
 
     /// Produces the aggregate result.
@@ -552,6 +588,9 @@ impl Accumulator {
                 }
                 None => Value::Null,
             },
+            Self::DecimalSum(state) => state.finish(),
+            Self::Sha3Agg(state) => state.map_or(Value::Null, Sha3Aggregate::finish),
+            Self::Zipfile(state) => state.finish()?,
         })
     }
 }

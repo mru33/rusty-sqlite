@@ -223,6 +223,19 @@ pub trait SubqueryHooks {
     fn call_function(&mut self, _name: &str, _args: &[Value]) -> Option<Result<Value>> {
         None
     }
+
+    /// Runs one SQL statement against the same connection.
+    ///
+    /// Only the executor can do this; plain expression evaluation returns an
+    /// error. Shell helper functions (`sha3_query()`, `tryeval()`) use it.
+    fn run_sql(&mut self, _sql: &str) -> Result<crate::exec::executor::QueryResult> {
+        Err(Error::Unsupported("SQL inside a function"))
+    }
+
+    /// The database file backing the connection, if it has one.
+    fn database_filename(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Hooks that cannot run subqueries.
@@ -788,7 +801,7 @@ fn eval_complex(
             if let Some(result) = hooks.call_function(name, &values) {
                 result?
             } else {
-                scalar_function(name, &values)?
+                functions::call_scalar_with_runner(name, &values, hooks)?
             }
         }
         Expr::Like {
@@ -1162,7 +1175,7 @@ pub fn is_aggregate(name: &str, arg_count: usize) -> bool {
         "count" | "sum" | "total" | "avg" | "group_concat" | "string_agg" | "median"
         | "percentile" | "percentile_cont" | "percentile_disc" | "json_group_array"
         | "json_group_object" | "jsonb_group_array" | "jsonb_group_object"
-        | "geopoly_group_bbox" => true,
+        | "geopoly_group_bbox" | "sha3_agg" | "decimal_sum" | "zipfile" => true,
         "min" | "max" => arg_count <= 1,
         _ => false,
     }

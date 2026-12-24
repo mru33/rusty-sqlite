@@ -9,17 +9,27 @@
 //! The parity script reads it; [`ORACLE_CORE_FUNCTIONS`] is the full oracle
 //! list the unit tests use to keep the two in sync.
 
-use crate::error::{Error, Result};
-use crate::storage::record::Value;
+use crate::{
+    error::{Error, Result},
+    exec::eval::SubqueryHooks,
+    exec::executor::QueryResult,
+    storage::record::Value,
+};
 
 pub mod date;
+pub mod decimal;
+pub mod diskused;
+pub mod fileio;
 pub mod geopoly;
 pub mod json;
 pub mod jsonb;
 pub mod math;
 pub mod misc;
+pub mod regexp;
 pub mod rtree;
+pub mod shell;
 pub mod string;
+pub mod zipfile;
 
 /// A scalar function implementation.
 ///
@@ -27,6 +37,39 @@ pub mod string;
 /// example `lower`/`upper`) can tell them apart and still report the caller's
 /// spelling in an error.
 pub type Handler = fn(name: &str, args: &[Value]) -> Result<Value>;
+
+/// Access to the connection for functions that evaluate SQL themselves.
+pub trait SqlRunner {
+    /// Runs one SQL statement against the connection.
+    fn run_sql(&mut self, sql: &str) -> Result<QueryResult>;
+    /// The database file backing the connection, if it has one.
+    fn database_filename(&self) -> Option<String>;
+}
+
+impl<T: SubqueryHooks> SqlRunner for T {
+    fn run_sql(&mut self, sql: &str) -> Result<QueryResult> {
+        SubqueryHooks::run_sql(self, sql)
+    }
+    fn database_filename(&self) -> Option<String> {
+        SubqueryHooks::database_filename(self)
+    }
+}
+
+/// A scalar function that may run SQL on the connection.
+pub type ContextHandler =
+    fn(name: &str, args: &[Value], runner: &mut dyn SqlRunner) -> Result<Value>;
+
+/// Stands in for the connection where no SQL execution is possible.
+struct NoSqlRunner;
+
+impl SqlRunner for NoSqlRunner {
+    fn run_sql(&mut self, _sql: &str) -> Result<QueryResult> {
+        Err(Error::Unsupported("SQL inside a function"))
+    }
+    fn database_filename(&self) -> Option<String> {
+        None
+    }
+}
 
 /// One registry entry.
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +90,8 @@ pub struct FunctionDef {
     /// `min` and `max` are aggregates with zero or one argument and scalar
     /// functions with two or more; see `eval::is_aggregate`.
     pub aggregate: bool,
+    /// Implementation for a scalar that needs the connection.
+    pub context_handler: Option<ContextHandler>,
 }
 
 const fn scalar(name: &'static str, min_args: i32, max_args: i32, handler: Handler) -> FunctionDef {
@@ -57,6 +102,24 @@ const fn scalar(name: &'static str, min_args: i32, max_args: i32, handler: Handl
         handler: Some(handler),
         deterministic: true,
         aggregate: false,
+        context_handler: None,
+    }
+}
+
+const fn context_scalar(
+    name: &'static str,
+    min_args: i32,
+    max_args: i32,
+    handler: ContextHandler,
+) -> FunctionDef {
+    FunctionDef {
+        name,
+        min_args,
+        max_args,
+        handler: None,
+        deterministic: true,
+        aggregate: false,
+        context_handler: Some(handler),
     }
 }
 
@@ -73,6 +136,7 @@ const fn volatile_scalar(
         handler: Some(handler),
         deterministic: false,
         aggregate: false,
+        context_handler: None,
     }
 }
 
@@ -84,6 +148,7 @@ const fn aggregate(name: &'static str, min_args: i32, max_args: i32) -> Function
         handler: None,
         deterministic: true,
         aggregate: true,
+        context_handler: None,
     }
 }
 
@@ -95,6 +160,7 @@ const fn window(name: &'static str, min_args: i32, max_args: i32) -> FunctionDef
         handler: None,
         deterministic: true,
         aggregate: false,
+        context_handler: None,
     }
 }
 
@@ -171,6 +237,7 @@ pub const REGISTRY: &[FunctionDef] = &[
         handler: Some(misc::minmax),
         deterministic: true,
         aggregate: true,
+        context_handler: None,
     },
     FunctionDef {
         name: "max",
@@ -179,6 +246,7 @@ pub const REGISTRY: &[FunctionDef] = &[
         handler: Some(misc::minmax),
         deterministic: true,
         aggregate: true,
+        context_handler: None,
     },
     scalar("quote", 1, 1, misc::quote),
     scalar("hex", 1, 1, misc::hex),
@@ -268,11 +336,68 @@ pub const REGISTRY: &[FunctionDef] = &[
     volatile_scalar("current_date", 0, -1, date::call),
     volatile_scalar("current_time", 0, -1, date::call),
     volatile_scalar("current_timestamp", 0, -1, date::call),
+    // shell-extension functions
+    scalar("->", 2, 2, shell::json_arrow),
+    scalar("->>", 2, 2, shell::json_arrow),
+    scalar("base64", 1, 1, shell::base64),
+    scalar("base85", 1, 1, shell::base85),
+    scalar("is_base85", 1, 1, shell::is_base85),
+    scalar("sha1", 1, 1, shell::sha1),
+    scalar("sha1b", 1, 1, shell::sha1b),
+    scalar("sha3", 1, 2, shell::sha3),
+    scalar("ieee754", 1, 2, shell::ieee754),
+    scalar("ieee754_mantissa", 1, 1, shell::ieee754),
+    scalar("ieee754_exponent", 1, 1, shell::ieee754),
+    scalar("ieee754_to_blob", 1, 1, shell::ieee754_to_blob),
+    scalar("ieee754_from_blob", 1, 1, shell::ieee754_from_blob),
+    scalar("ieee754_to_int", 1, 1, shell::ieee754_to_int),
+    scalar("ieee754_from_int", 1, 1, shell::ieee754_from_int),
+    scalar("ieee754_inc", 2, 2, shell::ieee754_inc),
+    scalar("decimal", 1, 2, decimal::decimal_fn),
+    scalar("decimal_exp", 1, 2, decimal::decimal_fn),
+    scalar("decimal_cmp", 2, 2, decimal::decimal_cmp),
+    scalar("decimal_add", 2, 2, decimal::decimal_add_sub),
+    scalar("decimal_sub", 2, 2, decimal::decimal_add_sub),
+    scalar("decimal_mul", 2, 2, decimal::decimal_mul),
+    scalar("decimal_pow2", 1, 1, decimal::decimal_pow2),
+    scalar("dtostr", 1, 2, shell::dtostr),
+    scalar("strtod", 1, 1, shell::strtod),
+    scalar("strdup", 1, 1, shell::strdup),
+    scalar("lsmode", 1, 1, shell::lsmode),
+    scalar("dualrep", 1, 1, shell::dualrep),
+    scalar("optimize", 1, 1, shell::optimize_fn),
+    scalar("expire", 1, 2, shell::expire),
+    scalar("usleep", 1, 1, shell::usleep),
+    scalar("capable", 1, 1, shell::capable),
+    context_scalar("shell_add_schema", 3, 3, shell::shell_add_schema),
+    context_scalar("shell_module_schema", 1, 1, shell::shell_module_schema),
+    scalar("shell_putsnl", 1, 1, shell::shell_putsnl),
+    scalar("shell_format_schema", 2, 2, shell::shell_format_schema),
+    scalar("shell_complete_sql", 1, 2, shell::shell_complete_sql),
+    scalar("shell_temp_filename", 1, 1, shell::shell_temp_filename),
+    scalar("stmtrand", 0, 1, shell::stmtrand),
+    scalar("edit", 1, 2, shell::edit),
+    scalar("regexp", 2, 2, regexp::regexp),
+    scalar("regexpi", 2, 2, regexp::regexp),
+    context_scalar("sha3_query", 1, 2, shell::sha3_query),
+    context_scalar("sha1_query", 1, 1, shell::sha1_query),
+    context_scalar("shell_prompt_test", 1, -1, shell::shell_prompt_test),
+    context_scalar("tryeval", 0, -1, shell::tryeval),
+    context_scalar("diskused", 1, 1, diskused::diskused),
+    scalar("zipfile_cds", 0, -1, zipfile::zipfile_cds),
+    scalar("sqlar_compress", 1, 1, zipfile::sqlar_compress),
+    scalar("sqlar_uncompress", 2, 2, zipfile::sqlar_uncompress),
+    scalar("readfile", 1, 1, fileio::readfile),
+    scalar("writefile", 0, -1, fileio::writefile),
+    scalar("realpath", 1, 1, fileio::realpath),
     // aggregates handled by the executor
     aggregate("avg", 1, 1),
     aggregate("count", 0, 1),
     aggregate("group_concat", 1, 2),
     aggregate("string_agg", 2, 2),
+    aggregate("decimal_sum", 1, 1),
+    aggregate("sha3_agg", 1, 2),
+    aggregate("zipfile", 0, -1),
     aggregate("sum", 1, 1),
     aggregate("total", 1, 1),
     aggregate("median", 1, 1),
@@ -311,16 +436,31 @@ pub fn lookup(name: &str) -> Option<&'static FunctionDef> {
 /// Unknown names, names without a scalar handler and wrong arities all report
 /// [`Error::Function`] with the caller's spelling, matching SQLite.
 pub fn call_scalar(name: &str, args: &[Value]) -> Result<Value> {
+    let mut runner = NoSqlRunner;
+    call_scalar_with_runner(name, args, &mut runner)
+}
+
+/// Dispatches a scalar function call with access to the connection.
+pub fn call_scalar_with_runner(
+    name: &str,
+    args: &[Value],
+    runner: &mut dyn SqlRunner,
+) -> Result<Value> {
     let Some(def) = lookup(name) else {
-        return Err(Error::Function(name.to_owned()));
-    };
-    let Some(handler) = def.handler else {
         return Err(Error::Function(name.to_owned()));
     };
     let arg_count = i32::try_from(args.len()).unwrap_or(i32::MAX);
     if arg_count < def.min_args || (def.max_args >= 0 && arg_count > def.max_args) {
         return Err(Error::Function(name.to_owned()));
     }
+    if let Some(handler) = def.context_handler {
+        let value = handler(name, args, runner)?;
+        crate::exec::executor::check_value_length(&value)?;
+        return Ok(value);
+    }
+    let Some(handler) = def.handler else {
+        return Err(Error::Function(name.to_owned()));
+    };
     let value = handler(name, args)?;
     crate::exec::executor::check_value_length(&value)?;
     Ok(value)
@@ -483,13 +623,29 @@ pub const ORACLE_CORE_FUNCTIONS: &[&str] = &[
 /// Machine-readable: the parity script reads this list. Every name is checked
 /// against [`ORACLE_CORE_FUNCTIONS`] and [`REGISTRY`] by the unit tests, so add
 /// or remove entries here only.
-pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &["->", "->>"];
+pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &[];
 
 /// Functions provided by loadable extensions or modules rather than the core.
 ///
 /// They are registered here but are not part of the oracle's core function
 /// list, so the parity test excludes them.
 pub const EXTENSION_FUNCTIONS: &[&str] = &[
+    "base64",
+    "base85",
+    "capable",
+    "decimal",
+    "decimal_add",
+    "decimal_cmp",
+    "decimal_exp",
+    "decimal_mul",
+    "decimal_pow2",
+    "decimal_sub",
+    "decimal_sum",
+    "diskused",
+    "dtostr",
+    "dualrep",
+    "edit",
+    "expire",
     "geopoly_area",
     "geopoly_bbox",
     "geopoly_blob",
@@ -503,10 +659,48 @@ pub const EXTENSION_FUNCTIONS: &[&str] = &[
     "geopoly_svg",
     "geopoly_within",
     "geopoly_xform",
+    "ieee754",
+    "ieee754_exponent",
+    "ieee754_from_blob",
+    "ieee754_from_int",
+    "ieee754_inc",
+    "ieee754_mantissa",
+    "ieee754_to_blob",
+    "ieee754_to_int",
+    "is_base85",
+    "lsmode",
     "match",
+    "optimize",
+    "readfile",
+    "realpath",
+    "regexp",
+    "regexpi",
     "rtreecheck",
     "rtreedepth",
     "rtreenode",
+    "sha1",
+    "sha1_query",
+    "sha1b",
+    "sha3",
+    "sha3_agg",
+    "sha3_query",
+    "shell_add_schema",
+    "shell_complete_sql",
+    "shell_format_schema",
+    "shell_module_schema",
+    "shell_prompt_test",
+    "shell_putsnl",
+    "shell_temp_filename",
+    "sqlar_compress",
+    "sqlar_uncompress",
+    "stmtrand",
+    "strdup",
+    "strtod",
+    "tryeval",
+    "usleep",
+    "writefile",
+    "zipfile",
+    "zipfile_cds",
 ];
 
 #[cfg(test)]

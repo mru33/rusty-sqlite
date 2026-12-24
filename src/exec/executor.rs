@@ -399,6 +399,16 @@ impl SubqueryHooks for ExecutorHooks<'_> {
         }
         Ok(result)
     }
+
+    fn run_sql(&mut self, sql: &str) -> Result<QueryResult> {
+        dispatch::execute(self.pager, sql)
+    }
+
+    fn database_filename(&self) -> Option<String> {
+        self.pager
+            .path()
+            .map(|path| path.to_string_lossy().into_owned())
+    }
 }
 
 /// One output column's metadata, used when a subquery result is compared.

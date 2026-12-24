@@ -316,15 +316,19 @@ fn like_details_match_reference() {
     );
 }
 
-/// REGEXP has no engine in this build; the oracle CLI ships one as an
-/// extension, so this asserts SQLite's missing-function message directly.
+/// REGEXP is provided by the shell's regexp extension, like the oracle CLI.
 #[test]
-fn regexp_without_engine_reports_missing_function() {
-    let (_, ours_db) = setup("regexp");
-    let mut pager = Pager::open_or_create(&ours_db).unwrap();
-    let error = executor::execute(&mut pager, "SELECT 'a' REGEXP 'a'").unwrap_err();
-    assert_eq!(error.to_string(), "no such function: REGEXP");
-    let _ = fs::remove_dir_all(ours_db.parent().unwrap());
+fn regexp_operator_matches_reference() {
+    check(
+        "regexp-operator",
+        &[
+            "SELECT 'a' REGEXP 'a';",
+            "SELECT 'abc' REGEXP 'b';",
+            "SELECT 'abc' REGEXP '^abc$';",
+            "SELECT 'abc' NOT REGEXP 'z';",
+            "SELECT 'ABC' REGEXP '[a-z]+';",
+        ],
+    );
 }
 
 /// Integer-literal edges, unary operator precedence and bitwise NOT.
