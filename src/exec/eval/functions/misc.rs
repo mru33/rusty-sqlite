@@ -286,36 +286,12 @@ pub(super) fn sqlite_source_id(_name: &str, _args: &[Value]) -> Result<Value> {
     ))
 }
 
-/// The compile options `PRAGMA compile_options` reports.
-///
-/// `sqlite_compileoption_get`/`_used` expose the same list, so both live here
-/// and the pragma reads this constant.
-pub const COMPILE_OPTIONS: &[&str] = &[
-    "DEFAULT_CACHE_SIZE=-2000",
-    "DEFAULT_PAGE_SIZE=4096",
-    "DEFAULT_SYNCHRONOUS=2",
-    "RUSTY_SQLITE",
-];
-
-/// The part of a compile option before `=`, lower-cased for comparison.
-fn option_name(option: &str) -> String {
-    option
-        .split_once('=')
-        .map_or(option, |(name, _)| name)
-        .to_ascii_lowercase()
-}
-
 /// `sqlite_compileoption_used(X)`: whether the build used the named option.
 pub(super) fn sqlite_compileoption_used(name: &str, args: &[Value]) -> Result<Value> {
     match args {
-        [value] => {
-            let wanted = option_name(&value.to_cli_string());
-            Ok(Value::Integer(i64::from(
-                COMPILE_OPTIONS
-                    .iter()
-                    .any(|option| option_name(option) == wanted),
-            )))
-        }
+        [value] => Ok(Value::Integer(i64::from(crate::compile_options::used(
+            &value.to_cli_string(),
+        )))),
         _ => Err(Error::Function(name.to_owned())),
     }
 }
@@ -327,8 +303,8 @@ pub(super) fn sqlite_compileoption_get(name: &str, args: &[Value]) -> Result<Val
             let index = numeric(value).map_or(0, |number| number.to_i64());
             let option = usize::try_from(index)
                 .ok()
-                .and_then(|index| COMPILE_OPTIONS.get(index));
-            Ok(option.map_or(Value::Null, |option| Value::Text((*option).to_owned())))
+                .and_then(crate::compile_options::get);
+            Ok(option.map_or(Value::Null, |option| Value::Text(option.to_owned())))
         }
         _ => Err(Error::Function(name.to_owned())),
     }

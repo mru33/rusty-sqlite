@@ -24,7 +24,7 @@ pub const WAL_VERSION: u32 = 3_007_000;
 /// WAL magic number; the low bit selects the checksum word order.
 pub const WAL_MAGIC: u32 = 0x377f_0682;
 /// Sector size used to align the tail of a committed WAL.
-const WAL_SECTOR_SIZE: usize = 512;
+const WAL_SECTOR_SIZE: usize = crate::storage::pager::SECTOR_SIZE as usize;
 
 // ---------------------------------------------------------------------------
 // WAL-index (the `-shm` shared-memory file)
@@ -1527,7 +1527,7 @@ mod tests {
         // The torn tail is gone: the file ends at the padded commit.
         let length = std::fs::metadata(wal_path(&database)).unwrap().len();
         assert_eq!(length % WAL_SECTOR_SIZE as u64, 0);
-        assert!(length <= 32 + 3 * (FRAME_HEADER_SIZE + 512) as u64 + 511);
+        assert!(length < 32 + 3 * (FRAME_HEADER_SIZE + 512) as u64 + WAL_SECTOR_SIZE as u64);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

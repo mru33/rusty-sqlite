@@ -193,6 +193,8 @@ fn patch_journal_original_pages(journal: &Path, pages: u32) {
 
 const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 const SECTOR: u32 = 512;
+/// The sector size the engine writes its own journal header with.
+const ENGINE_SECTOR: u32 = 4096;
 
 /// SQLite's journal checksum over one page.
 fn journal_checksum(nonce: u32, page: &[u8]) -> u32 {
@@ -412,7 +414,7 @@ fn checksum_mismatch_prevents_rollback() {
     assert_eq!(oracle_rows(&db, "SELECT name FROM t WHERE id=1;"), "ONE");
 
     // Flip a byte of the first record's checksum.
-    let checksum_offset = SECTOR as usize + 4 + page_size as usize;
+    let checksum_offset = ENGINE_SECTOR as usize + 4 + page_size as usize;
     journal[checksum_offset] ^= 0xFF;
     write_journal(&db, &journal);
 

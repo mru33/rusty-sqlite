@@ -27,7 +27,7 @@
 //! | `cell_size_check` | implemented-noop | debug-only b-tree check; no effect in release builds |
 //! | `checkpoint_fullfsync` | implemented-noop | only meaningful where full fsync exists; no effect on Linux |
 //! | `collation_list` | implemented-real | decimal, BINARY, NOCASE, RTRIM, uint, in SQLite's registration order |
-//! | `compile_options` | implemented-real | our own build options, not the oracle's |
+//! | `compile_options` | implemented-real | the build options of this engine, from `crate::compile_options` |
 //! | `count_changes` | implemented-noop | stored; result formatting lives in the executor |
 //! | `data_version` | implemented-real | increments on another connection's commit, never on our own writes; WAL changes are only seen at checkpoint |
 //! | `database_list` | implemented-real | main plus attached databases |
@@ -1316,7 +1316,7 @@ fn database_list(pager: &Pager) -> QueryResult {
 }
 
 fn compile_options() -> QueryResult {
-    let options = crate::exec::eval::functions::misc::COMPILE_OPTIONS;
+    let options = crate::compile_options::COMPILE_OPTIONS;
     result(
         &["compile_options"],
         options
@@ -1500,12 +1500,15 @@ fn pragma_list() -> QueryResult {
 /// `PRAGMA mmap_size`: the value round-trips, but this engine does no
 /// memory-mapped I/O, so it is only a hint. An in-memory database has no file
 /// to map and reports no row at all, like SQLite.
+///
+/// A value above the largest size the build allows is clamped, like SQLite.
 fn mmap_size(pager: &mut Pager, pragma: &Pragma) -> QueryResult {
     if pager.is_memory() {
         return empty();
     }
     if let Some(value) = &pragma.value {
-        pager.settings_mut().mmap_size = pragma_i64(value).max(0);
+        pager.settings_mut().mmap_size =
+            pragma_i64(value).clamp(0, crate::storage::pager::MAX_MMAP_SIZE);
     }
     result(
         &["mmap_size"],

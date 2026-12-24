@@ -28,7 +28,10 @@ mod vacuum;
 mod wal_index;
 
 pub use attach::{AttachedDatabase, MAX_ATTACHED};
-pub use header::{Header, MAGIC, TextEncoding};
+pub use header::{
+    Header, MAGIC, MAX_DEFAULT_PAGE_SIZE, MAX_MMAP_SIZE, SECTOR_SIZE, TextEncoding,
+    default_page_size,
+};
 
 use crate::{
     error::{Error, Result},

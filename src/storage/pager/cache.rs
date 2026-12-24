@@ -5,6 +5,12 @@ use std::rc::Rc;
 
 use super::Pager;
 
+/// The number of pages the cache makes room for when it is created.
+///
+/// The reference build allocates this many pages up front, so the first
+/// reads of a database do not have to grow the cache.
+pub const PCACHE_INIT_PAGES: usize = 20;
+
 impl Pager {
     /// Marks a cached page as recently used.
     pub(super) fn touch_cached(&mut self, page_number: u32) {

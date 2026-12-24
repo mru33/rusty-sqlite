@@ -98,7 +98,7 @@ impl Pager {
     /// The database has no file and no journal, is read-write, and is private
     /// to this pager: two calls produce two independent databases.
     pub fn open_memory() -> Result<Self> {
-        Self::open_memory_with(4096, 0)
+        Self::open_memory_with(super::default_page_size(), 0)
     }
 
     /// Opens an empty in-memory database with the given page size and

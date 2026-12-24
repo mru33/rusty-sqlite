@@ -144,9 +144,9 @@ impl Pager {
             file,
             path: Some(path),
             header,
-            cache: HashMap::new(),
+            cache: HashMap::with_capacity(super::cache::PCACHE_INIT_PAGES),
             cache_ring: VecDeque::new(),
-            cache_ref: HashMap::new(),
+            cache_ref: HashMap::with_capacity(super::cache::PCACHE_INIT_PAGES),
             cache_stamp,
             dirty: BTreeSet::new(),
             journal: None,
@@ -205,7 +205,7 @@ impl Pager {
     /// Opens a database for reading and writing, creating it if it is
     /// missing or empty.
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_or_create_with(path, 4096, 0)
+        Self::open_or_create_with(path, super::default_page_size(), 0)
     }
 
     /// Opens a database for reading and writing, creating it with the given
@@ -321,7 +321,7 @@ impl Pager {
                 super::attach::UriMode::ReadOnly => Self::open_plain_with_config(path, config),
                 super::attach::UriMode::ReadWrite => Self::open_rw_plain_with_config(path, config),
                 super::attach::UriMode::ReadWriteCreate => {
-                    Self::open_or_create_plain_with(path, 4096, 0)
+                    Self::open_or_create_plain_with(path, super::default_page_size(), 0)
                 }
             };
         }
@@ -402,9 +402,9 @@ impl Pager {
             file,
             path: Some(path),
             header,
-            cache: HashMap::new(),
+            cache: HashMap::with_capacity(super::cache::PCACHE_INIT_PAGES),
             cache_ring: VecDeque::new(),
-            cache_ref: HashMap::new(),
+            cache_ref: HashMap::with_capacity(super::cache::PCACHE_INIT_PAGES),
             cache_stamp,
             dirty: BTreeSet::new(),
             journal: None,
