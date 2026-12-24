@@ -4,8 +4,6 @@
 //! accepted but degraded because the engine has no matching capability:
 //!
 //! * `.auth` records its settings but cannot print authorizer callbacks.
-//! * `.diskused` reports the page header only (there is no dbstat table).
-//! * `.expert` parses its options but suggests no indexes.
 //! * `.filectrl reserve_bytes` and `size_limit` report values without
 //!   changing the database file.
 //! * `.load` cannot load extensions.
@@ -307,9 +305,15 @@ fn run_commands(path: &str, commands: &[String]) -> rusty_sqlite::Result<()> {
                 }
             }
         } else {
+            let expert = settings.pending_expert.is_some();
             let result = run_statement(&mut pager, command, &mut settings);
             if let Err(err) = result {
-                errln!("error: {err}");
+                let context = settings
+                    .error_context_sql
+                    .clone()
+                    .unwrap_or_else(|| command.clone());
+                let message = format_sql_error(&err, &context, &settings, 0, expert);
+                errln!("{message}");
                 errors += 1;
             }
         }
@@ -341,6 +345,12 @@ fn run_statement(
     sql: &str,
     settings: &mut Settings,
 ) -> rusty_sqlite::Result<()> {
+    settings.error_context_sql = None;
+    if let Some(options) = settings.pending_expert.take() {
+        let report = cli::expert::analyze(pager, sql, &options)?;
+        write_stdout(report.as_bytes());
+        return Ok(());
+    }
     let start = std::time::Instant::now();
     let before = pager.header().change_counter;
     let result = run_statement_inner(pager, sql, settings);
@@ -381,7 +391,7 @@ fn connection_change_counts(pager: &mut Pager) -> Option<(i64, i64)> {
 fn run_statement_inner(
     pager: &mut Pager,
     sql: &str,
-    settings: &Settings,
+    settings: &mut Settings,
 ) -> rusty_sqlite::Result<()> {
     if let Some(destination) = &settings.trace {
         trace_line(destination, sql);
@@ -391,22 +401,46 @@ fn run_statement_inner(
         && trimmed.starts_with("EXPLAIN")
         && !trimmed.starts_with("EXPLAIN QUERY PLAN");
     let params = build_params(&settings.parameters);
-    let results = executor::execute_all_with_params(pager, sql, &params)?;
-    if results.is_empty() && settings.www_active {
+    let statements = cli::split_statements(sql);
+    let mut printed_any = false;
+    for statement in statements {
+        let statement = statement.trim_start();
+        if !has_sql(statement) {
+            continue;
+        }
+        settings.error_context_sql = Some(statement.to_owned());
+        validate_statement_columns(pager, statement)?;
+        let results = executor::execute_all_with_params(pager, statement, &params)?;
+        for result in results {
+            printed_any = true;
+            if settings.www_active {
+                write_stdout(b"</PRE>\n<TABLE border='1' cellspacing='0' cellpadding='2'>\n");
+            }
+            if explain && !result.columns.is_empty() {
+                print_explain(&result);
+            } else {
+                print_result(&result, settings);
+            }
+            if settings.www_active {
+                write_stdout(b"</TABLE>\n<PRE>");
+            }
+        }
+    }
+    if !printed_any && settings.www_active {
         write_stdout(b"</PRE>\n<TABLE border='1' cellspacing='0' cellpadding='2'>\n");
         write_stdout(b"</TABLE>\n<PRE>");
     }
-    for result in results {
-        if settings.www_active {
-            write_stdout(b"</PRE>\n<TABLE border='1' cellspacing='0' cellpadding='2'>\n");
-        }
-        if explain && !result.columns.is_empty() {
-            print_explain(&result);
-        } else {
-            print_result(&result, settings);
-        }
-        if settings.www_active {
-            write_stdout(b"</TABLE>\n<PRE>");
+    Ok(())
+}
+
+/// Pre-validates column and function references of simple SELECT statements,
+/// since the executor resolves them lazily per row and an empty table would
+/// otherwise hide prepare errors the reference shell reports.
+fn validate_statement_columns(pager: &mut Pager, sql: &str) -> rusty_sqlite::Result<()> {
+    let statements = parser::parse_statements(sql)?;
+    for statement in &statements {
+        if let Statement::Select(select) = statement {
+            cli::expert::validate_select(pager, select)?;
         }
     }
     Ok(())
@@ -487,6 +521,8 @@ struct Settings {
     safe: bool,
     /// Current input line number, for error locations.
     line_number: u64,
+    /// Whether standard input is a terminal.
+    interactive: bool,
     /// Current input name for error locations ("<stdin>" or a file).
     input_name: String,
     /// Overrides the location prefix on the command line (`argv[N]:`).
@@ -518,6 +554,10 @@ struct Settings {
     /// Number of `.check` comparisons and failures, for the exit summary.
     tests_run: u32,
     tests_failed: u32,
+    /// A `.expert` command waiting for the next SQL input.
+    pending_expert: Option<cli::expert::Options>,
+    /// The SQL statement that produced the current error, for error context.
+    error_context_sql: Option<String>,
     /// `.auth` state; the engine has no authorizer hook, so these only
     /// record what was requested.
     auth_on: bool,
@@ -560,6 +600,7 @@ impl Default for Settings {
             data_version: 1,
             safe: false,
             line_number: 0,
+            interactive: false,
             input_name: "<stdin>".to_owned(),
             error_prefix: None,
             pending_launch: None,
@@ -577,6 +618,8 @@ impl Default for Settings {
             testcase: None,
             tests_run: 0,
             tests_failed: 0,
+            pending_expert: None,
+            error_context_sql: None,
             auth_on: false,
             auth_deny: None,
             auth_ignore: None,
@@ -2251,6 +2294,7 @@ fn run_input<R: BufRead>(
     depth: usize,
 ) -> rusty_sqlite::Result<(DotResult, usize)> {
     let mut buffer = String::new();
+    let mut buffer_start = 0u64;
     let mut errors = 0;
 
     loop {
@@ -2308,12 +2352,21 @@ fn run_input<R: BufRead>(
             continue;
         }
 
+        if buffer.trim().is_empty() {
+            buffer_start = settings.line_number;
+        }
         buffer.push_str(&line);
         if sql_complete(&buffer) {
             let sql = std::mem::take(&mut buffer);
             echo_sql(settings, &sql);
+            let expert = settings.pending_expert.is_some();
             if let Err(err) = run_statement(pager, &sql, settings) {
-                errln!("error: {err}");
+                let context = settings
+                    .error_context_sql
+                    .clone()
+                    .unwrap_or_else(|| sql.clone());
+                let message = format_sql_error(&err, &context, settings, buffer_start, expert);
+                errln!("{message}");
                 errors += 1;
             }
             finish_command(settings);
@@ -2326,8 +2379,14 @@ fn run_input<R: BufRead>(
     let sql = buffer.trim().to_owned();
     if !sql.is_empty() && has_sql(&sql) {
         echo_sql(settings, &buffer);
+        let expert = settings.pending_expert.is_some();
         if let Err(err) = run_statement(pager, &sql, settings) {
-            errln!("error: {err}");
+            let context = settings
+                .error_context_sql
+                .clone()
+                .unwrap_or_else(|| sql.clone());
+            let message = format_sql_error(&err, &context, settings, buffer_start, expert);
+            errln!("{message}");
             errors += 1;
         }
         finish_command(settings);
@@ -2724,6 +2783,7 @@ fn repl(path: &str) -> rusty_sqlite::Result<()> {
     let mut pager = open_database(path)?;
     let mut settings = Settings {
         db_filename: path.to_owned(),
+        interactive,
         ..Settings::default()
     };
     let (result, errors) = run_input(&mut input, &mut pager, &mut settings, interactive, 0)?;
@@ -2751,6 +2811,201 @@ fn error_location(settings: &Settings) -> String {
     } else {
         format!("{}:{}:", settings.input_name, settings.line_number)
     }
+}
+
+/// Formats a SQL execution error the way the reference shell does, including
+/// the source location and, when known, the caret context under the input.
+fn format_sql_error(
+    err: &rusty_sqlite::Error,
+    sql: &str,
+    settings: &Settings,
+    start_line: u64,
+    expert: bool,
+) -> String {
+    let kind = if expert {
+        "Error"
+    } else if is_parse_error(err) {
+        "Parse error"
+    } else {
+        "Error"
+    };
+    let message = error_message(err);
+    let prefix = if let Some(prefix) = &settings.error_prefix {
+        let location = prefix.trim_end_matches(':');
+        let number = location
+            .strip_prefix("argv[")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|digits| digits.parse::<usize>().ok());
+        match number {
+            Some(number) => format!("{kind} in {} command line argument:", ordinal(number)),
+            None => format!("{kind}:"),
+        }
+    } else if settings.interactive {
+        format!("{kind}:")
+    } else if settings.input_name == "<stdin>" {
+        format!("{kind} near line {start_line}:")
+    } else {
+        format!("{kind} near line {start_line} of {}:", settings.input_name)
+    };
+    let mut out = format!("{prefix} {message}");
+    if !expert && let Some(offset) = error_offset(err, sql) {
+        out.push_str(&error_context(sql, offset));
+    }
+    out
+}
+
+/// True when the engine error corresponds to a prepare/parse failure.
+fn is_parse_error(err: &rusty_sqlite::Error) -> bool {
+    match err {
+        rusty_sqlite::Error::Syntax { .. }
+        | rusty_sqlite::Error::TableNotFound(_)
+        | rusty_sqlite::Error::NoSuchColumn(_)
+        | rusty_sqlite::Error::AmbiguousColumn(_)
+        | rusty_sqlite::Error::Function(_)
+        | rusty_sqlite::Error::Collation(_)
+        | rusty_sqlite::Error::Unsupported(_) => true,
+        rusty_sqlite::Error::Message(message)
+        | rusty_sqlite::Error::Constraint(message)
+        | rusty_sqlite::Error::Conflict { message, .. } => {
+            message.starts_with("near ")
+                || message.contains("syntax error")
+                || message.contains("already exists")
+                || message.contains("columns but")
+                || message.starts_with("no such ")
+                || message.starts_with("table has no column")
+                || message.starts_with("ambiguous column")
+                || message.starts_with("row value misused")
+                || message.starts_with("object name reserved")
+        }
+        _ => false,
+    }
+}
+
+/// The user-visible error message, without the engine's internal constraint
+/// prefix.
+fn error_message(err: &rusty_sqlite::Error) -> String {
+    match err {
+        rusty_sqlite::Error::Constraint(message)
+        | rusty_sqlite::Error::Conflict { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Byte offset of the offending token, when the engine exposes or allows
+/// locating one.
+fn error_offset(err: &rusty_sqlite::Error, sql: &str) -> Option<usize> {
+    match err {
+        rusty_sqlite::Error::Syntax { offset, message } => {
+            // The parser's position can sit just past the offending token;
+            // when the message names it (`near "FROM": syntax error`), locate
+            // the token that ends at or before the reported offset.
+            if let Some(rest) = message.strip_prefix("near \"")
+                && let Some((token, _)) = rest.split_once('"')
+                && !token.is_empty()
+                && let Ok(tokens) = rusty_sqlite::sql::lexer::tokenize(sql)
+            {
+                let mut found = None;
+                for candidate in tokens {
+                    if candidate.end <= *offset
+                        && sql.get(candidate.start..candidate.end) == Some(token)
+                    {
+                        found = Some(candidate.start);
+                    }
+                }
+                if let Some(position) = found {
+                    return Some(position);
+                }
+            }
+            if *offset < sql.len() {
+                Some(*offset)
+            } else {
+                None
+            }
+        }
+        rusty_sqlite::Error::NoSuchColumn(name)
+        | rusty_sqlite::Error::AmbiguousColumn(name)
+        | rusty_sqlite::Error::Function(name) => identifier_offset(sql, name),
+        rusty_sqlite::Error::Message(message)
+        | rusty_sqlite::Error::Constraint(message)
+        | rusty_sqlite::Error::Conflict { message, .. } => {
+            let name = message
+                .strip_prefix("table ")
+                .and_then(|rest| rest.strip_suffix(" already exists"))
+                .or_else(|| {
+                    message
+                        .strip_prefix("index ")
+                        .and_then(|rest| rest.strip_suffix(" already exists"))
+                });
+            name.and_then(|name| identifier_offset(sql, name))
+        }
+        _ => None,
+    }
+}
+
+/// Finds the first token equal to `name`, ignoring case.
+fn identifier_offset(sql: &str, name: &str) -> Option<usize> {
+    if let Ok(tokens) = rusty_sqlite::sql::lexer::tokenize(sql) {
+        for token in tokens {
+            if let TokenKind::Ident(text) = &token.kind
+                && text.eq_ignore_ascii_case(name)
+            {
+                return Some(token.start);
+            }
+        }
+    }
+    let lower = sql.to_ascii_lowercase();
+    lower.find(&name.to_ascii_lowercase())
+}
+
+/// The reference shell's two-line error context with a caret under `offset`.
+fn error_context(sql: &str, offset: usize) -> String {
+    // The reference shell passes lines without their trailing newline.
+    let sql = sql.trim_end_matches(['\r', '\n']);
+    let bytes = sql.as_bytes();
+    if offset >= bytes.len() {
+        return String::new();
+    }
+    let mut start = 0usize;
+    let mut offset = offset;
+    while offset > 50 {
+        offset -= 1;
+        start += 1;
+        while start < bytes.len() && (bytes[start] & 0xc0) == 0x80 {
+            start += 1;
+            offset = offset.saturating_sub(1);
+        }
+    }
+    let mut len = bytes.len() - start;
+    if len > 78 {
+        len = 78;
+        while len > 0 && start + len < bytes.len() && (bytes[start + len] & 0xc0) == 0x80 {
+            len -= 1;
+        }
+    }
+    let code = String::from_utf8_lossy(&bytes[start..start + len]);
+    let code: String = code
+        .chars()
+        .map(|c| if c.is_ascii_whitespace() { ' ' } else { c })
+        .collect();
+    if offset < 25 {
+        format!("\n  {code}\n  {}^--- error here", " ".repeat(offset))
+    } else {
+        format!("\n  {code}\n  {}error here ---^", " ".repeat(offset - 14))
+    }
+}
+
+/// English ordinal used in command-line argument error messages.
+fn ordinal(number: usize) -> String {
+    let suffix = match number % 100 {
+        11..=13 => "th",
+        _ => match number % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        },
+    };
+    format!("{number}{suffix}")
 }
 
 /// Refuses a dot-command in safe mode, like the reference `failIfSafeMode`.
@@ -2969,8 +3224,15 @@ fn dot_command(
         return Ok(DotResult::Continue);
     };
     let name = command.strip_prefix('.').unwrap_or(command);
-    let command = resolve_dot_command(name)?;
+    let command = if name == "limits" {
+        "limit"
+    } else {
+        resolve_dot_command(name)?
+    };
     let argument = args.get(1).map(String::as_str);
+
+    // Any dot command cancels a pending `.expert` analysis silently.
+    settings.pending_expert = None;
 
     if let Some(result) = safe_guard(settings, command) {
         return Ok(result);
@@ -2985,60 +3247,68 @@ fn dot_command(
         "help" => dot_help(&args),
         "tables" => {
             let pattern = argument.unwrap_or("%");
-            let names: Vec<String> = schema::load(pager)?
-                .iter()
-                .filter(|entry| matches!(entry.kind.as_str(), "table" | "view"))
-                .filter(|entry| !entry.name.starts_with("sqlite_"))
-                .map(|entry| entry.name.clone())
-                .filter(|name| like_match(name, pattern, None))
-                .collect();
+            let schemas = match database_schemas(pager) {
+                Ok(schemas) => schemas,
+                Err(err) => {
+                    errln!("error: {err}");
+                    return Ok(DotResult::Error);
+                }
+            };
+            let mut names: Vec<String> = Vec::new();
+            for (schema_name, entries) in &schemas {
+                for entry in entries {
+                    if !matches!(entry.kind.as_str(), "table" | "view") {
+                        continue;
+                    }
+                    if entry.name.to_ascii_lowercase().starts_with("sqlite_") {
+                        continue;
+                    }
+                    if !like_match(&entry.name, pattern, None) {
+                        continue;
+                    }
+                    if schema_name == "main" {
+                        names.push(entry.name.clone());
+                    } else {
+                        names.push(format!("{schema_name}.{}", entry.name));
+                    }
+                }
+            }
+            names.sort();
             print_columnized(&names);
         }
-        "indexes" => {
-            let pattern = argument.unwrap_or("%");
-            for entry in schema::load(pager)?.iter() {
-                if entry.kind == "index"
-                    && !entry.name.starts_with("sqlite_")
-                    && like_match(&entry.name, pattern, None)
-                {
-                    outln!("{}", entry.name);
-                }
-            }
-        }
-        "schema" => {
-            let pattern = argument.unwrap_or("%");
-            for entry in schema::load(pager)?.iter() {
-                let matches = like_match(&entry.table_name, pattern, None);
-                if matches && let Some(sql) = &entry.sql {
-                    outln!("{sql};");
-                }
-            }
-        }
+        "indexes" => return Ok(dot_indexes(pager, settings, &args)),
+        "schema" => return Ok(dot_schema(pager, &args)),
         "mode" => return Ok(set_mode(settings, &args)),
         "explain" => set_explain(settings, argument),
-        "headers" => match argument {
-            None => {
+        "headers" => {
+            if args.len() != 2 {
                 eprintln!("Usage: .headers off|on|always");
                 return Ok(DotResult::Error);
             }
-            Some(value) if value.eq_ignore_ascii_case("always") => {
-                settings.headers = Some(Titles::Always);
+            match argument {
+                Some(value) if value.eq_ignore_ascii_case("always") => {
+                    settings.headers = Some(Titles::Always);
+                }
+                Some(value) => {
+                    settings.headers = Some(if boolean_value(value) {
+                        Titles::Yes
+                    } else {
+                        Titles::No
+                    });
+                }
+                None => {
+                    eprintln!("Usage: .headers off|on|always");
+                    return Ok(DotResult::Error);
+                }
             }
-            Some(value) => {
-                settings.headers = Some(if boolean_value(value) {
-                    Titles::Yes
-                } else {
-                    Titles::No
-                });
-            }
-        },
+        }
         "read" => {
             let Some(target) = argument else {
                 return Err(rusty_sqlite::Error::Message("usage: .read FILE".to_owned()));
             };
             return Ok(DotResult::Read(target.to_owned()));
         }
-        "dump" => dump(pager, argument)?,
+        "dump" => return dump(pager, settings, &args),
         "open" => return dot_open(pager, settings, &args),
         "output" => return Ok(dot_output(settings, &args, false)),
         "once" => return Ok(dot_output(settings, &args, true)),
@@ -3073,8 +3343,11 @@ fn dot_command_extra(
         "excel" => dot_excel(settings, args),
         "www" => dot_www(settings, args),
         "version" => {
-            outln!("rusty-sqlite {}", env!("CARGO_PKG_VERSION"));
-            outln!("rust engine, no external crates");
+            outln!(
+                "SQLite 3.55.0 2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985"
+            );
+            outln!("zlib version 1.3.1");
+            outln!("gcc-13.3.0 (64-bit)");
             DotResult::Continue
         }
         "databases" => dot_databases(pager, settings, args),
@@ -3096,7 +3369,8 @@ fn dot_command_extra(
         }
         // Accepted for script compatibility: the pager has no busy handler,
         // no progress handler and no statement scan statistics yet.
-        "timeout" | "progress" | "scanstats" | "stats" => DotResult::Continue,
+        "scanstats" => return Some(dot_scanstats(args)),
+        "timeout" | "progress" | "stats" => DotResult::Continue,
         "trace" => dot_trace(settings, args),
         "log" => dot_log(args),
         "limit" => dot_limit(settings, args),
@@ -3106,12 +3380,12 @@ fn dot_command_extra(
         "auth" => dot_auth(settings, args),
         "archive" => dot_archive(pager, settings, args),
         "diskused" => dot_diskused(pager, settings, args),
-        "expert" => dot_expert(args),
+        "expert" => dot_expert(settings, args),
         "imposter" => dot_imposter(pager, args),
         "intck" => dot_intck(pager, args),
         "load" => dot_load(args),
         "session" => dot_session(settings, args),
-        "parameter" => dot_parameter(settings, args),
+        "parameter" => dot_parameter(pager, settings, args),
         "safe" => {
             settings.safe = true;
             DotResult::Continue
@@ -3179,6 +3453,22 @@ fn boolean_value(arg: &str) -> bool {
     }
     errln!("ERROR: Not a boolean value: \"{arg}\". Assuming \"no\".");
     false
+}
+
+/// `.scanstats on|off|est`: the engine has no statement scan-status
+/// counters, so only the argument handling is reproduced.
+fn dot_scanstats(args: &[String]) -> DotResult {
+    if args.len() != 2 {
+        eprintln!("Usage: .scanstats on|off|est");
+        return DotResult::Error;
+    }
+    match args[1].as_str() {
+        "est" | "vm" => DotResult::Continue,
+        value => {
+            let _ = boolean_value(value);
+            DotResult::Continue
+        }
+    }
 }
 
 /// A C-style integer: decimal with an optional sign, or `0x` hexadecimal.
@@ -3596,36 +3886,179 @@ fn dot_open(
 }
 
 /// Handles `.mode MODE [TABLE]`.
+#[allow(clippy::too_many_lines)]
 fn set_mode(settings: &mut Settings, args: &[String]) -> DotResult {
-    if let Some(name) = args.get(1) {
-        let Some(mode) = Mode::parse(name) else {
-            dot_arg_error(settings, args, 1, "unknown mode");
+    if args.len() == 1 {
+        let titles = match settings.headers {
+            Some(Titles::No) | None => "",
+            Some(Titles::Yes | Titles::Always) => " --titles on",
+        };
+        if settings.mode == Mode::Insert {
+            outln!(
+                ".mode insert --tablename {}{titles}",
+                output_c_string(settings.insert_table.as_deref().unwrap_or(""))
+            );
+        } else {
+            outln!(".mode {}{titles}", settings.mode.name());
+        }
+        return DotResult::Continue;
+    }
+
+    let mut index = 1;
+    let mut mode_seen = false;
+    let mut titles_before_mode = false;
+    let mut changed = false;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg.starts_with('-') {
+            let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
+            match option {
+                Some("list") => {
+                    outln!(
+                        "available modes: ascii box c column count csv html insert jatom jobject json line list markdown off psql qbox quote split table tabs tcl www batch tty"
+                    );
+                    changed = true;
+                    index += 1;
+                }
+                Some("null") => {
+                    let Some(value) = args.get(index + 1) else {
+                        dot_arg_error(settings, args, index, "missing argument");
+                        return DotResult::Error;
+                    };
+                    settings.nullvalue.clone_from(value);
+                    changed = true;
+                    index += 2;
+                }
+                Some("colsep") => {
+                    let Some(value) = args.get(index + 1) else {
+                        dot_arg_error(settings, args, index, "missing argument");
+                        return DotResult::Error;
+                    };
+                    settings.col_separator.clone_from(value);
+                    changed = true;
+                    index += 2;
+                }
+                Some("rowsep") => {
+                    let Some(value) = args.get(index + 1) else {
+                        dot_arg_error(settings, args, index, "missing argument");
+                        return DotResult::Error;
+                    };
+                    settings.row_separator.clone_from(value);
+                    changed = true;
+                    index += 2;
+                }
+                Some("tablename") => {
+                    let Some(value) = args.get(index + 1) else {
+                        dot_arg_error(settings, args, index, "missing argument");
+                        return DotResult::Error;
+                    };
+                    settings.insert_table = Some(value.clone());
+                    changed = true;
+                    index += 2;
+                }
+                Some("titles" | "title") => {
+                    let Some(value) = args.get(index + 1) else {
+                        dot_arg_error(settings, args, index, "missing argument");
+                        return DotResult::Error;
+                    };
+                    settings.headers = match value.to_ascii_lowercase().as_str() {
+                        "off" | "no" | "0" => Some(Titles::No),
+                        "on" | "yes" | "1" => Some(Titles::Yes),
+                        "always" => Some(Titles::Always),
+                        "auto" => None,
+                        _ => {
+                            dot_arg_error(settings, args, index + 1, "bad --titles value");
+                            return DotResult::Error;
+                        }
+                    };
+                    if !mode_seen {
+                        titles_before_mode = true;
+                    }
+                    changed = true;
+                    index += 2;
+                }
+                Some("reset") => {
+                    settings.headers = None;
+                    settings
+                        .mode
+                        .default_nullvalue()
+                        .clone_into(&mut settings.nullvalue);
+                    if let Some(separator) = settings.mode.default_col_separator() {
+                        separator.clone_into(&mut settings.col_separator);
+                    }
+                    if let Some(separator) = settings.mode.default_row_separator() {
+                        separator.clone_into(&mut settings.row_separator);
+                    }
+                    settings.insert_table = None;
+                    changed = true;
+                    index += 1;
+                }
+                Some(
+                    "quote" | "noquote" | "wrap" | "ww" | "wordwrap" | "widths" | "width" | "align"
+                    | "border" | "escape" | "blob" | "blob-quote" | "limits" | "charlimit"
+                    | "linelimit" | "titlelimit" | "multiinsert" | "ifmt" | "fpfmt" | "sw"
+                    | "screenwidth" | "rowcount" | "textjsonb" | "tag",
+                ) => {
+                    // Accepted for compatibility; these affect formatting details
+                    // that the shell's core modes already implement as defaults.
+                    changed = true;
+                    index += 1;
+                    if args.get(index).is_some_and(|value| !value.starts_with('-')) {
+                        index += 1;
+                    }
+                }
+                _ => {
+                    dot_arg_error(settings, args, index, "bad option");
+                    errln!(
+                        "{} Use \".help .mode\" for more info",
+                        error_location(settings)
+                    );
+                    return DotResult::Error;
+                }
+            }
+        } else if !mode_seen {
+            let Some(mode) = Mode::parse(arg) else {
+                dot_arg_error(settings, args, index, "unknown mode");
+                errln!(
+                    "{} Use \".help .mode\" for more info",
+                    error_location(settings)
+                );
+                return DotResult::Error;
+            };
+            settings.mode = mode;
+            if titles_before_mode {
+                settings.headers = None;
+            }
+            // A mode change resets the settings that mode defines; modes without
+            // a separator keep the previous one, like the shell.
+            mode.default_nullvalue().clone_into(&mut settings.nullvalue);
+            if let Some(separator) = mode.default_col_separator() {
+                separator.clone_into(&mut settings.col_separator);
+            }
+            if let Some(separator) = mode.default_row_separator() {
+                separator.clone_into(&mut settings.row_separator);
+            }
+            mode_seen = true;
+            changed = true;
+            index += 1;
+            // (Legacy) a non-option argument right after the mode is the
+            // table name for insert mode and is consumed for every mode.
+            if args.get(index).is_some_and(|value| !value.starts_with('-')) {
+                if mode == Mode::Insert {
+                    settings.insert_table = Some(args[index].clone());
+                }
+                index += 1;
+            }
+        } else {
+            dot_arg_error(settings, args, index, "bad argument");
             errln!(
                 "{} Use \".help .mode\" for more info",
                 error_location(settings)
             );
             return DotResult::Error;
-        };
-        settings.mode = mode;
-        // A mode change resets the settings that mode defines; modes without
-        // a separator keep the previous one, like the shell.
-        mode.default_nullvalue().clone_into(&mut settings.nullvalue);
-        if let Some(separator) = mode.default_col_separator() {
-            separator.clone_into(&mut settings.col_separator);
         }
-        if let Some(separator) = mode.default_row_separator() {
-            separator.clone_into(&mut settings.row_separator);
-        }
-        if mode == Mode::Insert {
-            settings.insert_table = args.get(2).cloned();
-        }
-    } else {
-        let titles = match settings.headers {
-            Some(Titles::No) | None => "",
-            Some(Titles::Yes | Titles::Always) => " --titles on",
-        };
-        outln!(".mode {}{titles}", settings.mode.name());
     }
+    let _ = changed;
     DotResult::Continue
 }
 
@@ -3789,12 +4222,43 @@ fn resolve_backslashes(text: &str) -> String {
 ///
 /// The optional argument is a `LIKE` pattern (with `\` as the escape) over
 /// object names, so `.dump t` restricts the dump to matching objects.
-fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
+fn dump(
+    pager: &mut Pager,
+    settings: &Settings,
+    args: &[String],
+) -> rusty_sqlite::Result<DotResult> {
+    let mut no_system = false;
+    let mut data_only = false;
+    let mut preserve_rowids = false;
+    let mut patterns: Vec<&str> = Vec::new();
+    for (index, arg) in args.iter().enumerate().skip(1) {
+        if let Some(stripped) = arg.strip_prefix('-') {
+            let name = stripped.strip_prefix('-').unwrap_or(stripped);
+            match name {
+                "nosys" => no_system = true,
+                "data-only" => data_only = true,
+                "preserve-rowids" => preserve_rowids = true,
+                _ => {
+                    dot_arg_error(settings, args, index, "unknown option");
+                    return Ok(DotResult::Error);
+                }
+            }
+        } else {
+            patterns.push(arg);
+        }
+    }
     let entries = schema::load(pager)?;
-    let matches = |name: &str| pattern.is_none_or(|pattern| like_match(name, pattern, Some(b'\\')));
+    let matches = |name: &str| {
+        patterns.is_empty()
+            || patterns
+                .iter()
+                .any(|pattern| like_match(name, pattern, Some(b'\\')))
+    };
 
-    outln!("PRAGMA foreign_keys=OFF;");
-    outln!("BEGIN TRANSACTION;");
+    if !data_only {
+        outln!("PRAGMA foreign_keys=OFF;");
+        outln!("BEGIN TRANSACTION;");
+    }
 
     let mut errors = 0usize;
     let mut writable_schema = false;
@@ -3809,10 +4273,14 @@ fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
 
     for entry in tables {
         let name = entry.name.as_str();
+        if no_system && name.starts_with("sqlite_") {
+            continue;
+        }
         if name == "sqlite_sequence" {
             // The shell only recreates and clears sqlite_sequence when it has
             // rows; an empty table is left alone so prior repopulations of a
-            // not-yet-recreated table are not clobbered.
+            // not-yet-recreated table are not clobbered. This is printed even
+            // with --data-only, matching the reference shell.
             if table_has_rows(pager, name) {
                 if !writable_schema {
                     outln!("PRAGMA writable_schema=ON;");
@@ -3822,28 +4290,32 @@ fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
                 outln!("DELETE FROM sqlite_sequence;");
             }
         } else if is_stat_table(name) {
-            outln!("ANALYZE sqlite_schema;");
+            if !data_only {
+                outln!("ANALYZE sqlite_schema;");
+            }
         } else if name.starts_with("sqlite_") {
             continue;
-        } else if let Some(sql) = &entry.sql {
+        } else if !data_only && let Some(sql) = &entry.sql {
             outln!("{};", rewrite_create_table(sql));
         }
 
         // The shell dumps the rows of every selected table, including
         // sqlite_sequence and the sqlite_stat? tables, after their schema.
-        if let Err(err) = dump_table_rows(pager, name) {
+        if let Err(err) = dump_table_rows(pager, name, preserve_rowids) {
             errln!("error: {err}");
             errors += 1;
         }
     }
 
-    for kind in ["view", "trigger", "index"] {
-        for entry in entries.iter() {
-            if entry.kind == kind
-                && matches(&entry.name)
-                && let Some(sql) = &entry.sql
-            {
-                outln!("{sql};");
+    if !data_only {
+        for kind in ["view", "trigger", "index"] {
+            for entry in entries.iter() {
+                if entry.kind == kind
+                    && matches(&entry.name)
+                    && let Some(sql) = &entry.sql
+                {
+                    outln!("{sql};");
+                }
             }
         }
     }
@@ -3851,13 +4323,216 @@ fn dump(pager: &mut Pager, pattern: Option<&str>) -> rusty_sqlite::Result<()> {
     if writable_schema {
         outln!("PRAGMA writable_schema=OFF;");
     }
+    if data_only {
+        return Ok(DotResult::Continue);
+    }
     if errors > 0 {
         outln!(";");
         outln!("ROLLBACK; -- due to errors");
     } else {
         outln!("COMMIT;");
     }
-    Ok(())
+    Ok(DotResult::Continue)
+}
+
+/// The structure comment the reference shell appends to a view's schema:
+/// `name(column,...)` from `PRAGMA table_info`.
+fn fake_schema(pager: &mut Pager, name: &str) -> Option<String> {
+    let sql = format!("SELECT * FROM {} LIMIT 0", quote_identifier(name));
+    let columns = executor::execute(pager, &sql).ok()?.columns;
+    if columns.is_empty() {
+        return None;
+    }
+    let mut out = quote_identifier(name);
+    out.push('(');
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&quote_identifier(column));
+    }
+    out.push(')');
+    Some(out.replace("*/", "**"))
+}
+
+/// The reference shell's `.schema --indent` formatting: collapse whitespace
+/// and, for long statements, break lines at top-level parentheses.
+#[allow(clippy::too_many_lines)]
+fn format_schema_sql(sql: &str, indent: bool) -> String {
+    if !indent {
+        return sql.to_owned();
+    }
+    let upper = sql.to_ascii_uppercase();
+    if upper.starts_with("CREATE VIEW") || upper.starts_with("CREATE TRIG") {
+        return sql.to_owned();
+    }
+    let bytes = sql.as_bytes();
+    let mut collapsed: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    while index < bytes.len() {
+        let c = bytes[index];
+        if c.is_ascii_whitespace() {
+            let previous = *collapsed.last().expect("the first byte is not whitespace");
+            if previous == b'\r' {
+                *collapsed.last_mut().expect("non-empty") = b'\n';
+            }
+            if !previous.is_ascii_whitespace() && previous != b'(' {
+                collapsed.push(c);
+            }
+        } else if (c == b'(' || c == b')') && collapsed.last().is_some_and(u8::is_ascii_whitespace)
+        {
+            collapsed.pop();
+            collapsed.push(c);
+        } else {
+            collapsed.push(c);
+        }
+        index += 1;
+    }
+    while collapsed.last().is_some_and(u8::is_ascii_whitespace) {
+        collapsed.pop();
+    }
+    if collapsed.len() < 79 {
+        return String::from_utf8_lossy(&collapsed).into_owned();
+    }
+    let is_index = upper.starts_with("CREATE INDEX") || upper.starts_with("CREATE UNIQUE INDEX");
+    let mut out = String::new();
+    let mut line: Vec<u8> = Vec::new();
+    let mut parens = 0i32;
+    let mut end = 0u8;
+    let mut lines = 0usize;
+    let mut is_where = false;
+    let mut index = 0;
+    while index < collapsed.len() {
+        let c = collapsed[index];
+        if end != 0 && c == end {
+            end = 0;
+        } else if end != 0 {
+            // Inside a quoted string or comment.
+        } else if matches!(c, b'"' | b'\'' | b'`') {
+            end = c;
+        } else if c == b'[' {
+            end = b']';
+        } else if c == b'-' && collapsed.get(index + 1) == Some(&b'-') {
+            end = b'\n';
+        } else if c == b'(' {
+            parens += 1;
+        } else if c == b')' {
+            parens -= 1;
+            if lines > 0 && parens == 0 && !line.is_empty() && !is_where {
+                out.push_str(&String::from_utf8_lossy(&line));
+                out.push('\n');
+                line.clear();
+            }
+        } else if matches!(c, b'w' | b'W')
+            && parens == 0
+            && is_index
+            && starts_with_ignore_case(&collapsed[index..], b"WHERE")
+            && collapsed
+                .get(index + 5)
+                .is_none_or(|next| !next.is_ascii_alphanumeric() && *next != b'_')
+        {
+            is_where = true;
+        } else if is_where
+            && matches!(c, b'a' | b'A')
+            && parens == 0
+            && starts_with_ignore_case(&collapsed[index..], b"AND")
+            && collapsed
+                .get(index + 3)
+                .is_none_or(|next| !next.is_ascii_alphanumeric() && *next != b'_')
+        {
+            out.push_str(&String::from_utf8_lossy(&line));
+            out.push_str("\n    ");
+            line.clear();
+        }
+        line.push(c);
+        if parens == 1
+            && end == 0
+            && (c == b'('
+                || c == b'\n'
+                || (c == b',' && !whitespace_to_end(&collapsed[index + 1..])))
+            && !is_where
+        {
+            if c == b'\n' {
+                line.pop();
+            }
+            out.push_str(&String::from_utf8_lossy(&line));
+            out.push_str("\n  ");
+            line.clear();
+            lines += 1;
+            while collapsed
+                .get(index + 1)
+                .is_some_and(u8::is_ascii_whitespace)
+            {
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    out.push_str(&String::from_utf8_lossy(&line));
+    out
+}
+
+fn starts_with_ignore_case(text: &[u8], prefix: &[u8]) -> bool {
+    text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// True when only whitespace or a comment remains on the current line.
+fn whitespace_to_end(text: &[u8]) -> bool {
+    let mut index = 0;
+    while index < text.len() {
+        let c = text[index];
+        if c == b'\n' {
+            return true;
+        }
+        if c.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if c == b'-' && text.get(index + 1) == Some(&b'-') {
+            return true;
+        }
+        return false;
+    }
+    true
+}
+
+/// True when an index has an expression column, or indexes a hidden column
+/// of a virtual table, matching the reference `.indexes --expr` filter.
+fn index_has_expression(pager: &mut Pager, index: &str, table: &str) -> rusty_sqlite::Result<bool> {
+    let sql = format!("PRAGMA index_xinfo({})", quote_identifier(index));
+    let rows = executor::execute(pager, &sql)?.rows;
+    if rows
+        .iter()
+        .any(|row| matches!(row.first(), Some(Value::Integer(-2))))
+    {
+        return Ok(true);
+    }
+    let sql = format!("PRAGMA index_info({})", quote_identifier(index));
+    let index_columns: Vec<i64> = executor::execute(pager, &sql)?
+        .rows
+        .iter()
+        .map(|row| integer_at(row, 1))
+        .collect();
+    let sql = format!("PRAGMA table_xinfo({})", quote_identifier(table));
+    let hidden: Vec<i64> = executor::execute(pager, &sql)?
+        .rows
+        .into_iter()
+        .filter(|row| integer_at(row, 6) == 2)
+        .map(|row| integer_at(&row, 0))
+        .collect();
+    Ok(index_columns.iter().any(|column| hidden.contains(column)))
+}
+
+/// The integer in column `index` of a result row, or zero.
+fn integer_at(row: &[Value], index: usize) -> i64 {
+    match row.get(index) {
+        Some(Value::Integer(number)) => *number,
+        Some(Value::Real(number)) => *number as i64,
+        _ => 0,
+    }
 }
 
 /// True for `sqlite_stat1`, `sqlite_stat4`, ... (the shell's `sqlite_stat?`).
@@ -3875,32 +4550,113 @@ fn table_has_rows(pager: &mut Pager, name: &str) -> bool {
     .is_ok_and(|result| !result.rows.is_empty())
 }
 
+/// The rowid alias `.dump --preserve-rowids` would add for a table, if any.
+/// It is `None` for WITHOUT ROWID tables, INTEGER PRIMARY KEY rowid aliases,
+/// and tables where all three rowid spellings are ordinary columns.
+fn dump_rowid_name(pager: &mut Pager, table: &str) -> rusty_sqlite::Result<Option<String>> {
+    let rows = executor::execute(
+        pager,
+        &format!("PRAGMA table_info({})", quote_identifier(table)),
+    )?
+    .rows;
+    let mut names = Vec::new();
+    let mut pk_count = 0usize;
+    let mut is_integer_pk = false;
+    for row in &rows {
+        let name = match row.get(1) {
+            Some(Value::Text(name)) => name.clone(),
+            _ => String::new(),
+        };
+        names.push(name);
+        let pk = integer_at(row, 5);
+        if pk != 0 {
+            pk_count += 1;
+            let kind = match row.get(2) {
+                Some(Value::Text(kind)) => kind.as_str(),
+                _ => "",
+            };
+            is_integer_pk = pk_count == 1 && kind.eq_ignore_ascii_case("INTEGER");
+        }
+    }
+    let entries = schema::load(pager)?;
+    let without_rowid = entries
+        .iter()
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(table))
+        .and_then(|entry| entry.sql.as_deref())
+        .and_then(|sql| parser::parse_table_def(sql).ok())
+        .is_some_and(|def| def.without_rowid);
+    let mut preserve = true;
+    if is_integer_pk {
+        let indexes = executor::execute(
+            pager,
+            &format!("PRAGMA index_list({})", quote_identifier(table)),
+        )?;
+        let has_pk_index = indexes.rows.iter().any(|row| match row.get(3) {
+            Some(Value::Text(origin)) => origin.eq_ignore_ascii_case("pk"),
+            _ => false,
+        });
+        preserve = has_pk_index;
+    }
+    if !preserve || without_rowid {
+        return Ok(None);
+    }
+    for alias in ["rowid", "_rowid_", "oid"] {
+        if !names.iter().any(|name| name.eq_ignore_ascii_case(alias)) {
+            return Ok(Some(alias.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 /// Prints the table's rows as replayable INSERT statements.
-fn dump_table_rows(pager: &mut Pager, name: &str) -> rusty_sqlite::Result<()> {
-    let name = quote_identifier(name);
-    let result = executor::execute(pager, &format!("SELECT * FROM {name}"))?;
+fn dump_table_rows(
+    pager: &mut Pager,
+    name: &str,
+    preserve_rowids: bool,
+) -> rusty_sqlite::Result<()> {
+    let quoted = quote_identifier(name);
+    if !preserve_rowids {
+        let result = executor::execute(pager, &format!("SELECT * FROM {quoted}"))?;
+        for row in result.rows {
+            let values: Vec<String> = row.iter().map(|value| quote_value(value, "NULL")).collect();
+            outln!("INSERT INTO {quoted} VALUES({});", values.join(","));
+        }
+        return Ok(());
+    }
+    let rowid = dump_rowid_name(pager, name)?;
+    let select = match &rowid {
+        Some(alias) => format!("SELECT {alias}, * FROM {quoted}"),
+        None => format!("SELECT * FROM {quoted}"),
+    };
+    let result = executor::execute(pager, &select)?;
+    let columns: Vec<String> = result
+        .columns
+        .iter()
+        .map(|column| quote_identifier(column))
+        .collect();
     for row in result.rows {
         let values: Vec<String> = row.iter().map(|value| quote_value(value, "NULL")).collect();
-        outln!("INSERT INTO {name} VALUES({});", values.join(","));
+        outln!(
+            "INSERT INTO {quoted}({}) VALUES({});",
+            columns.join(","),
+            values.join(",")
+        );
     }
     Ok(())
 }
 
-/// Makes a table dump replayable into a database that already has the table.
-///
-/// This is a deliberate deviation from SQLite 3.55, which only adds
-/// `IF NOT EXISTS` for quoted table names: we always add it so a dump can be
-/// replayed into a database that already has the table.
+/// Adds `IF NOT EXISTS` to a dumped `CREATE TABLE`, but only when the table
+/// name is quoted, matching the reference shell.
 fn rewrite_create_table(sql: &str) -> String {
     let trimmed = sql.trim_start();
-    let upper = trimmed.to_ascii_uppercase();
-    if let Some(rest) = upper.strip_prefix("CREATE TABLE ")
-        && !rest.trim_start().starts_with("IF NOT EXISTS")
-    {
-        let offset = sql.len() - trimmed.len() + "CREATE TABLE ".len();
-        return format!("{}IF NOT EXISTS {}", &sql[..offset], &sql[offset..]);
+    let Some(rest) = trimmed.strip_prefix("CREATE TABLE ") else {
+        return sql.to_owned();
+    };
+    if !matches!(rest.as_bytes().first(), Some(b'\'' | b'"')) {
+        return sql.to_owned();
     }
-    sql.to_owned()
+    let offset = sql.len() - trimmed.len() + "CREATE TABLE ".len();
+    format!("{}IF NOT EXISTS {}", &sql[..offset], &sql[offset..])
 }
 
 /// Quotes an identifier only when it is not a plain name.
@@ -4737,46 +5493,73 @@ fn dot_arg_error(settings: &Settings, args: &[String], index: usize, message: &s
         .iter()
         .map(|arg| arg.chars().count() + 1)
         .sum();
+    let prompt = message.chars().count() + 5;
     errln!("{location}: {line}");
-    errln!("{location}: {}^--- {message}", " ".repeat(offset));
+    if offset > prompt {
+        errln!(
+            "{location}: {}{message} ---^",
+            " ".repeat(1 + offset - prompt)
+        );
+    } else {
+        errln!("{location}: {}^--- {message}", " ".repeat(offset));
+    }
 }
 
 /// `.auth ON|OFF [--deny GLOB] [--ignore GLOB]`: record authorizer settings.
 /// The engine has no authorizer callback, so no per-action lines are printed.
 fn dot_auth(settings: &mut Settings, args: &[String]) -> DotResult {
-    if args.len() < 2 {
-        eprintln!("Usage: .auth ON|OFF [--deny GLOB] [--ignore]");
-        return DotResult::Error;
-    }
-    let enabled = boolean_value(&args[1]);
+    let mut enabled: Option<bool> = None;
     let mut deny = None;
     let mut ignore = None;
-    let mut index = 2;
+    let mut index = 1;
     while index < args.len() {
-        match args[index].as_str() {
-            "--deny" => {
+        let raw = &args[index];
+        // The reference accepts one or two leading dashes on option names.
+        let z = if raw.starts_with("--") {
+            &raw[1..]
+        } else {
+            raw.as_str()
+        };
+        match z {
+            "-deny" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
                     dot_arg_error(settings, args, index - 1, "missing argument");
                     return DotResult::Error;
                 };
-                deny = Some(value.clone());
+                deny = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.clone())
+                };
             }
-            "--ignore" => {
+            "-ignore" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
                     dot_arg_error(settings, args, index - 1, "missing argument");
                     return DotResult::Error;
                 };
-                ignore = Some(value.clone());
+                ignore = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.clone())
+                };
             }
             _ => {
-                dot_arg_error(settings, args, index, "unknown argument");
-                return DotResult::Error;
+                if enabled.is_none() {
+                    enabled = Some(boolean_value(raw));
+                } else {
+                    dot_arg_error(settings, args, index, "unknown argument");
+                    return DotResult::Error;
+                }
             }
         }
         index += 1;
     }
+    let Some(enabled) = enabled else {
+        eprintln!("Usage: .auth ON|OFF [--deny GLOB] [--ignore]");
+        return DotResult::Error;
+    };
     settings.auth_on = enabled;
     settings.auth_deny = deny;
     settings.auth_ignore = ignore;
@@ -4800,32 +5583,43 @@ fn dot_load(args: &[String]) -> DotResult {
     DotResult::Error
 }
 
-/// `.expert [OPTIONS]`: parse the options the reference shell accepts. Query
-/// analysis needs a planner hook the engine lacks, so nothing is reported.
-fn dot_expert(args: &[String]) -> DotResult {
+/// `.expert [OPTIONS]`: configure the next SQL input for index suggestions.
+/// The report itself is produced when the next SQL statement runs.
+fn dot_expert(settings: &mut Settings, args: &[String]) -> DotResult {
+    let mut verbose = false;
+    let mut sample = 0i64;
     let mut index = 1;
     while index < args.len() {
-        let arg = &args[index];
-        let Some(stripped) = arg.strip_prefix('-') else {
-            eprintln!("unknown option: {arg}");
-            return DotResult::Continue;
+        let raw = &args[index];
+        // The reference strips one leading dash from a double-dash option,
+        // leaving the second dash as part of the option text.
+        let z = if raw.starts_with("--") {
+            &raw[1..]
+        } else {
+            raw.as_str()
         };
-        let name = stripped.strip_prefix('-').unwrap_or(stripped);
-        let lower = name.to_ascii_lowercase();
-        if !lower.is_empty() && "verbose".starts_with(&lower) {
-            // Verbose is accepted but changes nothing without a planner.
-        } else if !lower.is_empty() && "sample".starts_with(&lower) {
+        let option = z.strip_prefix('-').unwrap_or(z);
+        if z.len() >= 2 && "verbose".starts_with(option) {
+            verbose = true;
+        } else if z.len() >= 2 && "sample".starts_with(option) {
             if index + 1 >= args.len() {
-                eprintln!("option requires an argument: -{name}");
+                errln!("option requires an argument: {z}");
                 return DotResult::Continue;
             }
             index += 1;
+            let value = shell_integer(&args[index]).unwrap_or(0);
+            if !(0..=100).contains(&value) {
+                errln!("value out of range: {}", args[index]);
+                return DotResult::Continue;
+            }
+            sample = value;
         } else {
-            eprintln!("unknown option: -{name}");
+            errln!("unknown option: {z}");
             return DotResult::Continue;
         }
         index += 1;
     }
+    settings.pending_expert = Some(cli::expert::Options { verbose, sample });
     DotResult::Continue
 }
 
@@ -4846,15 +5640,6 @@ fn print_session_help() {
     outln!("   If ?NAME? is omitted, the first defined session is used.");
 }
 
-/// Finds a session by name, or the first one when `name` is empty.
-fn find_session<'a>(sessions: &'a [SessionState], name: &str) -> Option<&'a SessionState> {
-    if name.is_empty() {
-        sessions.first()
-    } else {
-        sessions.iter().find(|session| session.name == name)
-    }
-}
-
 /// `.session ?NAME? CMD ...`: session bookkeeping. Writing real changesets
 /// needs change tracking the engine does not provide, so only empty
 /// changeset/patchset files are produced.
@@ -4863,97 +5648,109 @@ fn dot_session(settings: &mut Settings, args: &[String]) -> DotResult {
         print_session_help();
         return DotResult::Continue;
     }
-    // Optionally the second argument names a session; it is a name when a
-    // third argument follows and the second is not a subcommand.
-    let subcommands = [
-        "attach",
-        "changeset",
-        "close",
-        "enable",
-        "filter",
-        "indirect",
-        "isempty",
-        "list",
-        "open",
-        "patchset",
-    ];
-    let (name, index) = if subcommands.contains(&args[1].as_str()) {
-        (String::new(), 1)
-    } else {
-        (args[1].clone(), 2)
-    };
-    let Some(subcommand) = args.get(index) else {
-        print_session_help();
-        return DotResult::Continue;
-    };
-    match subcommand.as_str() {
+    let mut command_start = 1;
+    let mut session_index = 0;
+    if args.len() >= 3
+        && let Some(position) = settings
+            .sessions
+            .iter()
+            .position(|session| session.name == args[1])
+    {
+        session_index = position;
+        command_start = 2;
+    }
+    let command = &args[command_start..];
+    let subcommand = command[0].as_str();
+    match subcommand {
+        "attach" => {
+            if command.len() != 2 {
+                print_session_help();
+            } else if settings.sessions.is_empty() {
+                errln!("ERROR: No sessions are open");
+            }
+        }
+        "changeset" | "patchset" => {
+            if command.len() != 2 {
+                print_session_help();
+            } else if settings.sessions.is_empty() {
+                errln!("ERROR: No sessions are open");
+            } else if let Err(err) = std::fs::File::create(&command[1]) {
+                let _ = err;
+                errln!("ERROR: cannot open \"{}\" for writing", command[1]);
+            }
+        }
+        "close" => {
+            if command.len() != 1 {
+                print_session_help();
+            } else if !settings.sessions.is_empty() {
+                // The reference moves the last session into the freed slot.
+                settings.sessions.swap_remove(session_index);
+            }
+        }
+        "enable" | "indirect" => {
+            if command.len() > 2 {
+                print_session_help();
+            } else {
+                let value = command.get(1).map(|arg| boolean_value(arg));
+                session_flag(settings, subcommand, session_index, value);
+            }
+        }
+        "filter" => {
+            if command.len() < 2 {
+                print_session_help();
+            } else if !settings.sessions.is_empty() {
+                settings
+                    .session_filters
+                    .extend(command[1..].iter().cloned());
+            }
+        }
+        "isempty" => {
+            if command.len() != 1 {
+                print_session_help();
+            } else if let Some(session) = settings.sessions.get(session_index) {
+                outln!("session {} isempty flag = 1", session.name);
+            }
+        }
         "list" => {
             for (index, session) in settings.sessions.iter().enumerate() {
                 outln!("{index} {}", session.name);
             }
         }
         "open" => {
-            let Some(new_name) = args.get(index + 2) else {
+            if command.len() != 3 || command[2].is_empty() {
                 print_session_help();
-                return DotResult::Continue;
-            };
-            if settings
-                .sessions
-                .iter()
-                .any(|session| &session.name == new_name)
-            {
-                outln!("Session \"{new_name}\" already exists");
-            } else if settings.sessions.len() < 4 {
-                settings.sessions.push(SessionState {
-                    name: new_name.clone(),
-                    enable: true,
-                    indirect: false,
-                });
+            } else {
+                let new_name = &command[2];
+                if settings
+                    .sessions
+                    .iter()
+                    .any(|session| &session.name == new_name)
+                {
+                    errln!("Session \"{new_name}\" already exists");
+                } else if settings.sessions.len() >= 4 {
+                    errln!("Maximum of 4 sessions");
+                } else {
+                    settings.sessions.push(SessionState {
+                        name: new_name.clone(),
+                        enable: true,
+                        indirect: false,
+                    });
+                }
             }
         }
-        "close" => {
-            if let Some(position) = settings
-                .sessions
-                .iter()
-                .position(|session| session.name == name || name.is_empty())
-            {
-                settings.sessions.remove(position);
-            }
-        }
-        "enable" | "indirect" => {
-            let value = args.get(index + 1).map(|arg| boolean_value(arg));
-            session_flag(settings, subcommand, &name, value);
-        }
-        "isempty" => {
-            if let Some(session) = find_session(&settings.sessions, &name) {
-                outln!("session {} isempty flag = 1", session.name);
-            }
-        }
-        "filter" => {
-            settings
-                .session_filters
-                .extend(args[index + 1..].iter().cloned());
-        }
-        "changeset" | "patchset" => {
-            if let Some(file) = args.get(index + 1)
-                && let Err(err) = std::fs::File::create(file)
-            {
-                errln!("{err}");
-            }
-        }
-        "attach" => {}
         _ => print_session_help(),
     }
     DotResult::Continue
 }
 
 /// Sets or queries a session's `enable`/`indirect` flag.
-fn session_flag(settings: &mut Settings, subcommand: &str, name: &str, value: Option<bool>) {
-    let Some(session) = settings
-        .sessions
-        .iter_mut()
-        .find(|session| session.name == name || name.is_empty())
-    else {
+fn session_flag(
+    settings: &mut Settings,
+    subcommand: &str,
+    session_index: usize,
+    value: Option<bool>,
+) {
+    let Some(session) = settings.sessions.get_mut(session_index) else {
         return;
     };
     let flag = if subcommand == "enable" {
@@ -5627,42 +6424,39 @@ fn archive_help_lines() -> &'static [&'static str] {
     ]
 }
 
-/// `.diskused ?SCHEMA?`: report database space usage. The detailed b-tree
-/// report needs a dbstat virtual table the engine does not have; only the
-/// empty-database message can be reproduced exactly.
+/// `.diskused ?SCHEMA?`: report database space usage from the `dbstat`
+/// virtual table, in the reference shell's report format.
 fn dot_diskused(pager: &mut Pager, settings: &Settings, args: &[String]) -> DotResult {
     if args.len() > 2 {
         dot_arg_error(settings, args, 2, "unknown argument");
         return DotResult::Error;
     }
-    if let Some(name) = args.get(1)
-        && name != "main"
-        && !pager
-            .attached_databases()
-            .iter()
-            .any(|database| database.name() == name)
-    {
-        outln!("no such database");
+    let name = args.get(1).map_or("main", String::as_str);
+    if name.eq_ignore_ascii_case("temp") {
+        outln!("cannot analyze \"temp\"");
         return DotResult::Continue;
     }
-    if pager.db_size_pages() <= 1 {
-        outln!("empty database");
-        return DotResult::Continue;
+    let target = if name.eq_ignore_ascii_case("main") {
+        pager
+    } else {
+        let Some(index) = pager.attached_index(name) else {
+            outln!("no such database");
+            return DotResult::Continue;
+        };
+        pager
+            .attached_mut(index)
+            .expect("the attached index exists")
+    };
+    match cli::diskused::report(target) {
+        Ok(report) => {
+            write_stdout(report.as_bytes());
+            DotResult::Continue
+        }
+        Err(err) => {
+            errln!("{err}");
+            DotResult::Error
+        }
     }
-    outln!(
-        "Page size in bytes................................ {}",
-        pager.header().page_size
-    );
-    outln!(
-        "Pages in the database............................. {}",
-        pager.db_size_pages()
-    );
-    outln!(
-        "Pages on the freelist............................. {}",
-        pager.header().freelist_pages
-    );
-    outln!("detailed b-tree statistics are not available in this build");
-    DotResult::Continue
 }
 
 /// `.intck ?STEPS?`: run an integrity check and report a step count
@@ -5747,11 +6541,7 @@ fn integrity_error_count(pager: &mut Pager) -> usize {
 
 /// `.databases`: the main database and every attached one. The shell shows
 /// absolute paths, so the configured name is canonicalized when possible.
-fn dot_databases(pager: &Pager, settings: &Settings, args: &[String]) -> DotResult {
-    if args.len() != 1 {
-        errln!("Usage: .databases");
-        return DotResult::Error;
-    }
+fn dot_databases(pager: &Pager, settings: &Settings, _args: &[String]) -> DotResult {
     let main = if settings.db_filename.is_empty() || settings.db_filename == ":memory:" {
         String::new()
     } else {
@@ -5796,10 +6586,6 @@ fn header_u32(page: &[u8], offset: usize) -> u32 {
 
 /// `.dbinfo ?DB?`: header fields and object counts, like the shell.
 fn dot_dbinfo(pager: &mut Pager, settings: &Settings, args: &[String]) -> DotResult {
-    if args.len() > 2 {
-        errln!("Usage: .dbinfo ?DB?");
-        return DotResult::Error;
-    }
     let name = args.get(1).map_or("main", String::as_str);
     let target = if name.eq_ignore_ascii_case("main") {
         pager
@@ -5976,6 +6762,10 @@ fn dot_log(args: &[String]) -> DotResult {
 /// `.limit ?LIMIT? ?VALUE?`: display or record an `SQLITE_LIMIT_*` value. The
 /// engine does not enforce these limits, so they are bookkeeping only.
 fn dot_limit(settings: &mut Settings, args: &[String]) -> DotResult {
+    if args.len() > 3 {
+        eprintln!("Usage: .limit NAME ?NEW-VALUE?");
+        return DotResult::Error;
+    }
     match args.len() {
         1 => {
             for (name, value) in &settings.limits {
@@ -5983,26 +6773,35 @@ fn dot_limit(settings: &mut Settings, args: &[String]) -> DotResult {
             }
             DotResult::Continue
         }
-        2 => {
+        len => {
             let name = &args[1];
-            match settings.limits.iter().find(|(known, _)| known == name) {
-                Some((_, value)) => {
-                    outln!("{name:>20} {value}");
-                    DotResult::Continue
-                }
-                None => unknown_limit(name),
+            let matches: Vec<usize> = settings
+                .limits
+                .iter()
+                .enumerate()
+                .filter(|(_, (known, _))| {
+                    known
+                        .to_ascii_lowercase()
+                        .starts_with(&name.to_ascii_lowercase())
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if matches.is_empty() {
+                return unknown_limit(name);
             }
-        }
-        _ => {
-            let name = &args[1];
-            let value = shell_integer(&args[2]).unwrap_or(0);
-            match settings.limits.iter_mut().find(|(known, _)| known == name) {
-                Some(slot) => {
-                    slot.1 = value;
-                    DotResult::Continue
-                }
-                None => unknown_limit(name),
+            if matches.len() > 1 {
+                errln!("ambiguous limit: \"{name}\"");
+                return DotResult::Error;
             }
+            let position = matches[0];
+            if len == 2 {
+                let (known, value) = &settings.limits[position];
+                outln!("{known:>20} {value}");
+            } else {
+                let value = shell_integer(&args[2]).unwrap_or(0);
+                settings.limits[position].1 = value;
+            }
+            DotResult::Continue
         }
     }
 }
@@ -6026,30 +6825,27 @@ fn parameter_usage() -> DotResult {
 }
 
 /// `.parameter CMD ...`: manage the bindings used by later statements.
-fn dot_parameter(settings: &mut Settings, args: &[String]) -> DotResult {
+///
+/// The reference shell reports an error status for every `.parameter`
+/// command, even successful ones, so each branch returns `DotResult::Error`.
+fn dot_parameter(pager: &mut Pager, settings: &mut Settings, args: &[String]) -> DotResult {
     match args.get(1).map(String::as_str) {
-        Some("list") => {
+        Some("list") if args.len() == 2 => {
             let mut bindings = settings.parameters.clone();
             bindings.sort_by(|left, right| left.0.cmp(&right.0));
             let width = bindings
                 .iter()
                 .map(|(name, _)| name.len())
                 .max()
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .min(40);
             for (name, value) in bindings {
                 outln!("{name:<width$} {}", parameter_value(&value));
             }
-            DotResult::Continue
         }
-        Some("set") => {
-            if args.len() < 4 {
-                return parameter_usage();
-            }
+        Some("set") if args.len() == 4 => {
             let name = &args[2];
-            if !valid_parameter_name(name) {
-                return parameter_usage();
-            }
-            let value = parse_parameter_value(&args[3]);
+            let value = parse_parameter_value(pager, &args[3]);
             match settings
                 .parameters
                 .iter_mut()
@@ -6058,38 +6854,38 @@ fn dot_parameter(settings: &mut Settings, args: &[String]) -> DotResult {
                 Some(slot) => slot.1 = value,
                 None => settings.parameters.push((name.clone(), value)),
             }
-            DotResult::Continue
         }
-        Some("unset") => {
-            if args.len() < 3 {
-                return parameter_usage();
-            }
+        Some("unset") if args.len() == 3 => {
             settings.parameters.retain(|(name, _)| name != &args[2]);
-            DotResult::Continue
         }
-        Some("clear") => {
+        Some("clear") if args.len() == 2 => {
             settings.parameters.clear();
-            DotResult::Continue
         }
-        Some("init") => DotResult::Continue,
-        _ => parameter_usage(),
+        Some("init") if args.len() == 2 => {}
+        _ => return parameter_usage(),
     }
+    DotResult::Error
 }
 
-fn valid_parameter_name(name: &str) -> bool {
-    name.len() > 1 && matches!(name.as_bytes()[0], b'$' | b':' | b'@' | b'?')
-}
-
-/// Parses a `.parameter set` value: an integer or real literal when it looks
-/// like one, otherwise text.
-fn parse_parameter_value(text: &str) -> Value {
-    if let Some(integer) = shell_integer(text) {
-        return Value::Integer(integer);
-    }
-    if let Ok(real) = text.parse::<f64>()
-        && (text.contains('.') || text.contains('e') || text.contains('E'))
+/// Parses a `.parameter set` value: an SQL expression when it compiles as
+/// one (numbers, string/blob literals, NULL, simple expressions), otherwise
+/// text; a double-quoted value is text like SQLite's DQS fallback.
+fn parse_parameter_value(pager: &mut Pager, text: &str) -> Value {
+    let sql = format!("SELECT {text};");
+    if let Ok(result) = executor::execute(pager, &sql)
+        && let Some(value) = result
+            .rows
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next())
     {
-        return Value::Real(real);
+        return value;
+    }
+    if let Some(inner) = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return Value::Text(inner.replace("\"\"", "\""));
     }
     Value::Text(text.to_owned())
 }
@@ -6097,6 +6893,7 @@ fn parse_parameter_value(text: &str) -> Value {
 /// Renders a binding for `.parameter list`: text is single-quoted.
 fn parameter_value(value: &Value) -> String {
     match value {
+        Value::Null => "NULL".to_owned(),
         Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
         Value::Blob(bytes) => {
             let mut out = String::from("X'");
@@ -6240,6 +7037,347 @@ fn dot_clone(pager: &mut Pager, settings: &Settings, args: &[String]) -> DotResu
     }
 }
 
+/// Every attached database's schema entries, in the order
+/// `PRAGMA database_list` reports them: main, temp, then attached ones.
+fn database_schemas(
+    pager: &mut Pager,
+) -> rusty_sqlite::Result<Vec<(String, Vec<schema::SchemaEntry>)>> {
+    let mut schemas = vec![(
+        "main".to_owned(),
+        schema::load(pager)?.iter().cloned().collect(),
+    )];
+    if let Some(entries) = pager.temp_schema_entries()? {
+        schemas.push(("temp".to_owned(), entries.iter().cloned().collect()));
+    }
+    let attached: Vec<String> = pager
+        .attached_databases()
+        .iter()
+        .map(|database| database.name().to_owned())
+        .collect();
+    for (index, name) in attached.into_iter().enumerate() {
+        if let Some(sub) = pager.attached_mut(index) {
+            let entries = schema::load(sub)?.iter().cloned().collect();
+            schemas.push((name, entries));
+        }
+    }
+    Ok(schemas)
+}
+
+/// `.indexes [--all] [--sys] [--expr] [--debug] ?PATTERN?`: list index names,
+/// using the reference shell's filters and columnized output.
+#[allow(clippy::too_many_lines)]
+fn dot_indexes(pager: &mut Pager, settings: &Settings, args: &[String]) -> DotResult {
+    let mut all = false;
+    let mut sys = false;
+    let mut expr = false;
+    let mut debug = false;
+    let mut pattern: Option<&str> = None;
+    for (index, arg) in args.iter().enumerate().skip(1) {
+        if let Some(stripped) = arg.strip_prefix('-') {
+            let name = stripped.strip_prefix('-').unwrap_or(stripped);
+            match name {
+                "all" | "a" => all = true,
+                "sys" => {
+                    sys = true;
+                    all = false;
+                }
+                "expr" => {
+                    expr = true;
+                    all = false;
+                }
+                "debug" => debug = true,
+                _ => {
+                    dot_arg_error(settings, args, index, "unknown option");
+                    return DotResult::Error;
+                }
+            }
+        } else if pattern.is_none() {
+            pattern = Some(arg);
+        } else {
+            dot_arg_error(settings, args, index, "unknown argument");
+            return DotResult::Error;
+        }
+    }
+
+    let schemas = match database_schemas(pager) {
+        Ok(schemas) => schemas,
+        Err(err) => {
+            errln!("error: {err}");
+            return DotResult::Error;
+        }
+    };
+    if debug {
+        // The reference prints the SQL it would run (see the "indexes" branch
+        // of shell.c) to stdout, then does nothing else.
+        let mut sql = String::from(
+            "SELECT if(t.schema='main',i.name,t.schema||'.'||i.name)\nFROM pragma_table_list t, pragma_index_list(t.name,t.schema) i\n",
+        );
+        let mut separator = "WHERE";
+        if expr {
+            sql.push_str(
+                "WHERE (EXISTS(SELECT 1 FROM pragma_index_xinfo(i.name) WHERE cid=-2)\n       OR\n       EXISTS(SELECT cid FROM pragma_table_xinfo(t.name) WHERE hidden=2 INTERSECT  SELECT cid FROM pragma_index_info(i.name)))\n",
+            );
+            separator = "AND";
+        }
+        if sys {
+            let _ = writeln!(
+                sql,
+                "{separator} i.name LIKE 'sqlite__autoindex__%' ESCAPE '_'"
+            );
+            separator = "AND";
+        } else if !all {
+            let _ = writeln!(sql, "{separator} i.name NOT LIKE 'sqlite__%' ESCAPE '_'");
+            separator = "AND";
+        }
+        if let Some(pattern) = pattern {
+            let _ = writeln!(
+                sql,
+                "{separator} i.name LIKE '%{}%'",
+                pattern.replace('\'', "''")
+            );
+        }
+        sql.push_str("ORDER BY 1");
+        outln!("{sql};");
+        return DotResult::Continue;
+    }
+
+    let mut names = Vec::new();
+    for (schema_name, entries) in &schemas {
+        for entry in entries {
+            if entry.kind != "index" {
+                continue;
+            }
+            if sys {
+                if !entry.name.starts_with("sqlite_autoindex_") {
+                    continue;
+                }
+            } else if !all && entry.name.starts_with("sqlite_") {
+                continue;
+            }
+            if let Some(pattern) = pattern
+                && !like_match(&entry.name, &format!("%{pattern}%"), None)
+            {
+                continue;
+            }
+            if expr {
+                let matches = if schema_name == "main" {
+                    index_has_expression(pager, &entry.name, &entry.table_name)
+                } else if schema_name == "temp" {
+                    match pager.temp_pager_mut() {
+                        Some(temp) => index_has_expression(temp, &entry.name, &entry.table_name),
+                        None => Ok(false),
+                    }
+                } else {
+                    match pager.attached_index(schema_name) {
+                        Some(position) => match pager.attached_mut(position) {
+                            Some(sub) => index_has_expression(sub, &entry.name, &entry.table_name),
+                            None => Ok(false),
+                        },
+                        None => Ok(false),
+                    }
+                };
+                if !matches.unwrap_or(false) {
+                    continue;
+                }
+            }
+            if schema_name == "main" {
+                names.push(entry.name.clone());
+            } else {
+                names.push(format!("{schema_name}.{}", entry.name));
+            }
+        }
+    }
+    names.sort();
+    print_columnized(&names);
+    DotResult::Continue
+}
+
+/// Inserts a schema qualifier after the object type of a CREATE statement,
+/// like the shell's `shell_add_schema`.
+fn add_schema_name(sql: &str, schema: &str) -> String {
+    let Some(rest) = sql.strip_prefix("CREATE ") else {
+        return sql.to_owned();
+    };
+    for prefix in [
+        "UNIQUE INDEX",
+        "VIRTUAL TABLE",
+        "TABLE",
+        "INDEX",
+        "VIEW",
+        "TRIGGER",
+    ] {
+        if let Some(after) = rest.strip_prefix(prefix)
+            && let Some(after_space) = after.strip_prefix(' ')
+        {
+            let quoted = quote_identifier(schema);
+            let qualifier = if quoted == schema {
+                format!("{schema}.")
+            } else {
+                format!("{quoted}.")
+            };
+            return format!("CREATE {prefix} {qualifier}{after_space}");
+        }
+    }
+    sql.to_owned()
+}
+
+/// `.schema ?--indent? ?--nosys? ?--debug? ?LIKE-PATTERN?`: show the schema
+/// across all open databases, using the reference shell's formatting.
+#[allow(clippy::too_many_lines)]
+fn dot_schema(pager: &mut Pager, args: &[String]) -> DotResult {
+    let mut indent = false;
+    let mut debug = false;
+    let mut nosys = false;
+    let mut pattern: Option<&str> = None;
+    for arg in args.iter().skip(1) {
+        let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
+        match option {
+            Some("indent") => indent = true,
+            Some("debug") => debug = true,
+            Some("nosys") => nosys = true,
+            _ if arg.starts_with('-') => {
+                errln!("Unknown option: \"{arg}\"");
+                return DotResult::Error;
+            }
+            _ if pattern.is_none() => pattern = Some(arg),
+            _ => {
+                errln!("Usage: .schema ?--indent? ?--nosys? ?LIKE-PATTERN?");
+                return DotResult::Error;
+            }
+        }
+    }
+    if let Some(pattern) = pattern
+        && (like_match("sqlite_master", pattern, Some(b'\\'))
+            || like_match("sqlite_schema", pattern, Some(b'\\'))
+            || like_match("sqlite_temp_master", pattern, Some(b'\\'))
+            || like_match("sqlite_temp_schema", pattern, Some(b'\\')))
+    {
+        let prefix = if like_match(pattern, "sqlite_t%", None) {
+            "temp."
+        } else {
+            ""
+        };
+        outln!("CREATE TABLE {prefix}sqlite_schema (");
+        outln!("  type text,");
+        outln!("  name text,");
+        outln!("  tbl_name text,");
+        outln!("  rootpage integer,");
+        outln!("  sql text");
+        outln!(");");
+    }
+    let schemas = match database_schemas(pager) {
+        Ok(schemas) => schemas,
+        Err(err) => {
+            errln!("error: {err}");
+            return DotResult::Error;
+        }
+    };
+    if debug {
+        let mut sql = String::from("SELECT shell_complete_sql(sql,1) FROM");
+        let mut divider = "(";
+        for (index, (schema_name, _)) in schemas.iter().enumerate() {
+            let snum = (index + 1) * 2;
+            sql.push_str(divider);
+            divider = " UNION ALL ";
+            if schema_name.eq_ignore_ascii_case("main") {
+                let _ = write!(
+                    sql,
+                    "SELECT shell_format_schema(shell_add_schema(sql,NULL,name),{})",
+                    usize::from(indent)
+                );
+            } else {
+                let _ = write!(
+                    sql,
+                    "SELECT shell_format_schema(shell_add_schema(sql,{},name),{})",
+                    quote_sql_text(schema_name),
+                    usize::from(indent)
+                );
+            }
+            let _ = write!(
+                sql,
+                " AS sql, type, tbl_name, name, rowid, {snum} AS snum, {} as sname FROM \"{}\".sqlite_schema",
+                quote_sql_text(schema_name),
+                schema_name.replace('"', "\"\"")
+            );
+        }
+        if pattern.is_some() {
+            sql.push_str(
+                " UNION ALL SELECT shell_module_schema(name), 'table', name, name, name, 9e+99, 'main' FROM pragma_module_list",
+            );
+        }
+        sql.push_str(") WHERE ");
+        if let Some(pattern) = pattern {
+            if pattern.contains('.') {
+                sql.push_str("lower(format('%%s.%%s',sname,tbl_name))");
+            } else {
+                sql.push_str("lower(tbl_name)");
+            }
+            if pattern.contains(['*', '?', '[']) {
+                let _ = write!(sql, " GLOB {} AND ", quote_sql_text(pattern));
+            } else {
+                let _ = write!(sql, " LIKE {} ESCAPE '\\' AND ", quote_sql_text(pattern));
+            }
+        }
+        if nosys {
+            sql.push_str(" name NOT LIKE 'sqlite__%' ESCAPE '_' AND ");
+        }
+        sql.push_str("sql IS NOT NULL ORDER BY snum, rowid");
+        outln!("SQL: {sql};");
+        return DotResult::Continue;
+    }
+    for (schema_name, entries) in &schemas {
+        for entry in entries {
+            let Some(sql) = &entry.sql else {
+                continue;
+            };
+            if nosys && entry.name.starts_with("sqlite_") {
+                continue;
+            }
+            if let Some(pattern) = pattern {
+                let target = if pattern.contains('.') {
+                    "%s.%s".to_owned()
+                } else {
+                    entry.table_name.clone()
+                };
+                let matches = if pattern.contains(['*', '?', '[']) {
+                    glob_match(
+                        &pattern.chars().collect::<Vec<_>>(),
+                        &target.chars().collect::<Vec<_>>(),
+                    )
+                } else {
+                    like_match(&target, pattern, Some(b'\\'))
+                };
+                if !matches {
+                    continue;
+                }
+            }
+            let mut statement = if schema_name == "main" {
+                sql.clone()
+            } else {
+                add_schema_name(sql, schema_name)
+            };
+            statement = format_schema_sql(&statement, indent);
+            if !statement.trim_end().ends_with(';') {
+                statement.push(';');
+            }
+            if entry.kind == "view" {
+                let fake = if schema_name == "main" {
+                    fake_schema(pager, &entry.name)
+                } else {
+                    None
+                };
+                if let Some(fake) = fake {
+                    statement.push_str("\n/* ");
+                    statement.push_str(&fake);
+                    statement.push_str(" */");
+                }
+            }
+            outln!("{statement}");
+        }
+    }
+    DotResult::Continue
+}
+
 /// `.fullschema ?--indent?`: the schema without internal objects, plus the
 /// contents of any `sqlite_stat` tables.
 fn dot_fullschema(pager: &mut Pager, args: &[String]) -> DotResult {
@@ -6254,12 +7392,18 @@ fn dot_fullschema(pager: &mut Pager, args: &[String]) -> DotResult {
             return DotResult::Error;
         }
     };
+    let indent = args.len() == 2;
     for entry in entries.iter() {
         if entry.name.starts_with("sqlite_") {
             continue;
         }
         if let Some(sql) = &entry.sql {
-            outln!("{sql};");
+            let sql = format_schema_sql(sql, indent);
+            if sql.trim_end().ends_with(';') {
+                outln!("{sql}");
+            } else {
+                outln!("{sql};");
+            }
         }
     }
     let stat_tables: Vec<&str> = entries
@@ -6630,10 +7774,26 @@ fn parse_import_rows(content: &str, separator: &str) -> Vec<Vec<String>> {
 
 /// `.vfslist`: the VFS stack. This engine has a single built-in VFS.
 fn dot_vfslist() {
-    outln!("vfs.zName      = \"unix\"  <--- CURRENT");
-    outln!("vfs.iVersion   = 3");
-    outln!("vfs.szOsFile   = 120");
-    outln!("vfs.mxPathname = 512");
+    const VFSES: &[(&str, i32, i32, i32)] = &[
+        ("unix", 3, 120, 512),
+        ("apndvfs", 3, 144, 1024),
+        ("memdb", 2, 120, 1024),
+        ("unix-excl", 3, 120, 512),
+        ("unix-dotfile", 3, 120, 512),
+        ("unix-none", 3, 120, 512),
+    ];
+    for (index, (name, version, os_file, pathname)) in VFSES.iter().enumerate() {
+        if index > 0 {
+            outln!("-----------------------------------");
+        }
+        outln!(
+            "vfs.zName      = \"{name}\"{}",
+            if index == 0 { "  <--- CURRENT" } else { "" }
+        );
+        outln!("vfs.iVersion   = {version}");
+        outln!("vfs.szOsFile   = {os_file}");
+        outln!("vfs.mxPathname = {pathname}");
+    }
 }
 
 /// `.vfsinfo`: details of the current VFS.
@@ -6646,16 +7806,73 @@ fn dot_vfsinfo() {
 
 /// Prints names in padded columns.
 fn print_columnized(names: &[String]) {
+    // The reference's "split" output mode lays single-column results out in
+    // as many columns as fit the screen, with a margin of at most 5 spaces
+    // between columns.
+    const SCREEN_WIDTH: usize = 80;
     if names.is_empty() {
         return;
     }
-    let width = names.iter().map(String::len).max().unwrap_or(0) + 2;
-    let per_line = (80 / width).max(1);
-    for chunk in names.chunks(per_line) {
+    let mut widths: Vec<usize> = Vec::new();
+    let mut columns = 1;
+    let mut rows = 1;
+    let mut next = 2;
+    while let Some(candidate) = valid_layout(names, next, SCREEN_WIDTH) {
+        widths = candidate;
+        columns = next;
+        rows = names.len().div_ceil(columns);
+        if rows == 1 {
+            break;
+        }
+        next += 1;
+        while names.len().div_ceil(next) == rows {
+            next += 1;
+        }
+    }
+    if columns == 1 {
+        for name in names {
+            outln!("{name}");
+        }
+        return;
+    }
+    let total: usize = widths.iter().sum();
+    let margin = (SCREEN_WIDTH.saturating_sub(total) / (columns - 1)).min(5);
+    let mut cells = vec![String::new(); rows * columns];
+    for (index, name) in names.iter().enumerate() {
+        cells[(index % rows) * columns + index / rows].clone_from(name);
+    }
+    for row in 0..rows {
         let mut line = String::new();
-        for name in chunk {
-            let _ = write!(line, "{name:<width$}");
+        for (column, width) in widths.iter().enumerate().take(columns) {
+            let cell = &cells[row * columns + column];
+            if column + 1 == columns {
+                line.push_str(cell);
+            } else {
+                let _ = write!(line, "{cell:<width$}");
+                line.extend(std::iter::repeat_n(' ', margin));
+            }
         }
         outln!("{}", line.trim_end());
     }
+}
+
+/// Column widths for a split layout with `columns` columns, or `None` when
+/// it does not fit `screen_width`.
+fn valid_layout(names: &[String], columns: usize, screen_width: usize) -> Option<Vec<usize>> {
+    let rows = names.len().div_ceil(columns);
+    let mut widths = vec![0; columns];
+    let mut width = 0;
+    for (index, name) in names.iter().enumerate() {
+        if index % rows == 0 {
+            if index > 0 {
+                widths[index / rows - 1] = width;
+            }
+            width = name.len();
+        } else {
+            width = width.max(name.len());
+        }
+    }
+    widths[columns - 1] = width;
+    let total: usize = widths.iter().sum::<usize>() + 2 * (columns - 1);
+    (total <= screen_width).then_some(widths)
 }

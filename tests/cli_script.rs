@@ -80,8 +80,8 @@ fn table_rows(db: &Path, table: &str) -> String {
     stdout
 }
 
-/// The user-visible schema, with this engine's deliberate `IF NOT EXISTS`
-/// addition to `CREATE TABLE` normalized away.
+/// The user-visible schema, with any `IF NOT EXISTS` addition to
+/// `CREATE TABLE` normalized away.
 fn schema_rows(db: &Path) -> String {
     let query = "SELECT type, name, tbl_name, ifnull(sql, '') FROM sqlite_schema \
                  WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name;";
@@ -119,7 +119,7 @@ fn dump_restores_into_a_fresh_database() {
 
     let (success, dump, stderr) = run_cli(&original, ".dump\n");
     assert!(success, ".dump: {stderr}");
-    assert!(dump.contains("CREATE TABLE IF NOT EXISTS wr"), "{dump}");
+    assert!(dump.contains("CREATE TABLE wr"), "{dump}");
     assert!(dump.contains("WITHOUT ROWID"), "{dump}");
     assert!(dump.contains("CREATE INDEX idx_texts_s"), "{dump}");
     assert!(dump.contains("CREATE VIEW v_ints"), "{dump}");
@@ -136,7 +136,6 @@ fn dump_restores_into_a_fresh_database() {
             "rows of {table} after restore"
         );
     }
-    // Only the documented IF NOT EXISTS deviation is normalized away.
     assert_eq!(schema_rows(&original), schema_rows(&restored));
 
     let _ = std::fs::remove_dir_all(&dir);

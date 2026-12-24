@@ -324,6 +324,42 @@ fn auth_load_expert_and_imposter_match_reference() {
 }
 
 #[test]
+fn diskused_report_matches_reference() {
+    let dir = temp_dir("diskused");
+    let db = sample_db(&dir);
+    assert_same(&db, ".diskused\n");
+    assert_same(&db, ".diskused main\n");
+    assert_same(&db, ".diskused temp\n");
+    assert_same(&db, ".diskused nosuch\n");
+    assert_same(&PathBuf::from(":memory:"), ".diskused\n");
+
+    // Interior pages, overflow chains, a WITHOUT ROWID table, an index and
+    // freelist pages.
+    let rich = dir.join("rich.db");
+    let (success, _, stderr) = run_cli(
+        &rich,
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c BLOB);\n\
+         WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<400)\n\
+         INSERT INTO t SELECT x, printf('%050d', x), randomblob(5000) FROM n;\n\
+         CREATE INDEX t_b ON t(b);\n\
+         CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID;\n\
+         INSERT INTO w VALUES('a', 'hello'), ('b', NULL), ('c', zeroblob(6000));\n\
+         DELETE FROM t WHERE a > 300;\n",
+    );
+    assert!(success, "setup failed: {stderr}");
+    assert_same(&rich, ".diskused\n");
+
+    // An attached database is analyzed by name.
+    let aux = dir.join("aux.db");
+    let (success, _, stderr) = run_cli(&aux, "CREATE TABLE z(q);\nINSERT INTO z VALUES(1), (2);\n");
+    assert!(success, "setup failed: {stderr}");
+    assert_same(
+        &db,
+        &format!("ATTACH '{}' AS aux;\n.diskused aux\n", aux.display()),
+    );
+}
+
+#[test]
 fn session_bookkeeping_matches_reference() {
     let db = PathBuf::from(":memory:");
     for command in [
@@ -658,4 +694,310 @@ fn safe_mode_matches_reference() {
     assert_same(&db, ".safe\n.open :memory:\nSELECT 1;\n");
     assert_same(&db, ".safe\nSELECT count(*) FROM t;\n");
     assert_same(&db, ".safe\n.sha3sum\n");
+}
+
+#[test]
+fn expert_reports_match_reference() {
+    let dir = temp_dir("expert");
+    let db = dir.join("expert.db");
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(a, b, c);\n\
+         INSERT INTO t VALUES(1, 2, 3), (4, 5, 6);\n\
+         CREATE TABLE u(x, y);\n\
+         INSERT INTO u VALUES(2, 7);\n\
+         CREATE TABLE \"q w\"(\"select\", \"b c\");\n\
+         INSERT INTO \"q w\" VALUES(1, 2);\n",
+    );
+    assert!(success, "setup failed: {stderr}");
+    for script in [
+        ".expert\nSELECT * FROM t WHERE b=1;\n",
+        ".expert -verbose\nSELECT * FROM t WHERE b=1;\n",
+        ".expert\nSELECT * FROM t WHERE b=1 AND c=2;\n",
+        ".expert\nSELECT * FROM t WHERE c=2 AND b=1;\n",
+        ".expert -verbose\nSELECT * FROM t WHERE b=1 AND c=2;\n",
+        ".expert -verbose\nSELECT * FROM t WHERE b=1 ORDER BY c;\n",
+        ".expert -verbose\nSELECT * FROM t WHERE b=1 ORDER BY c DESC;\n",
+        ".expert\nSELECT * FROM t WHERE b=1 AND c>2 ORDER BY a;\n",
+        ".expert\nSELECT b FROM t WHERE b=1;\n",
+        ".expert\nSELECT * FROM t WHERE b>1 AND c<2;\n",
+        ".expert -verbose\nSELECT * FROM t WHERE b>1 AND c<2;\n",
+        ".expert\nSELECT * FROM t ORDER BY b;\n",
+        ".expert -verbose\nSELECT * FROM t ORDER BY b DESC;\n",
+        ".expert\nSELECT * FROM t;\n",
+        ".expert -verbose\nSELECT * FROM t;\n",
+        ".expert\nSELECT 1;\n",
+        ".expert -verbose\nSELECT 1;\n",
+        ".expert\nSELECT * FROM t WHERE b=1; SELECT * FROM u WHERE y=2;\n",
+        ".expert -verbose\nSELECT * FROM t WHERE b=1; SELECT * FROM u WHERE y=2;\n",
+        ".expert\nSELECT * FROM t WHERE b=1;\n.schema\nSELECT count(*) FROM sqlite_schema;\n",
+        ".expert -verbose\nSELECT * FROM \"q w\" WHERE \"select\"=1 AND \"b c\"=2;\n",
+        ".expert\nSELECT * FROM t WHERE b=1 AND c>2 ORDER BY d;\n",
+        ".expert\nSELECT nope FROM t;\n",
+        ".expert\nSELECT * FROM nosuch;\n",
+        ".expert\nSELECT FROM;\n",
+        ".expert --bogus\n",
+        ".expert -s\n",
+        ".expert -s 101\n",
+        ".expert -sample -1\n",
+        ".expert -V\n",
+    ] {
+        assert_same(&db, script);
+    }
+
+    // -sample computes sqlite_stat1 data shown in the verbose candidate list.
+    let stats = dir.join("stats.db");
+    let (success, _, stderr) = run_cli(
+        &stats,
+        "CREATE TABLE s(a, b);\n\
+         INSERT INTO s VALUES(1,1),(1,2),(1,3),(2,4),(2,5),\
+         (3,6),(3,7),(4,8),(4,9),(5,10);\n",
+    );
+    assert!(success, "setup failed: {stderr}");
+    assert_same(
+        &stats,
+        ".expert -verbose -sample 100\nSELECT * FROM s WHERE a=1 AND b=2;\n",
+    );
+    assert_same(
+        &stats,
+        ".expert -verbose -sample 100\nSELECT * FROM s WHERE a=1;\n",
+    );
+
+    // Existing indexes suppress compatible candidates.
+    let indexed = dir.join("indexed.db");
+    let (success, _, stderr) = run_cli(
+        &indexed,
+        "CREATE TABLE t(a, b, c);\nCREATE INDEX ix_b ON t(b);\n",
+    );
+    assert!(success, "setup failed: {stderr}");
+    for script in [
+        ".expert\nSELECT * FROM t WHERE b=1;\n",
+        ".expert -verbose\nSELECT * FROM t WHERE b=1;\n",
+        ".expert -verbose\nSELECT * FROM t WHERE b=1 AND c=2;\n",
+        ".expert -verbose\nSELECT * FROM t WHERE c=2;\n",
+    ] {
+        assert_same(&indexed, script);
+    }
+}
+
+#[test]
+fn schema_indexes_and_tables_match_reference() {
+    let dir = temp_dir("schema-parity");
+    let db = dir.join("schema.db");
+    let aux = dir.join("aux.db");
+    let (success, _, stderr) = run_cli(
+        &db,
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c DEFAULT 'x');\n\
+         CREATE INDEX ix_t_b ON t(b);\n\
+         CREATE INDEX ix_t_c ON t(c);\n\
+         CREATE VIEW v AS SELECT a, b FROM t;\n\
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET b='z' WHERE a=new.a; END;\n\
+         CREATE TABLE \"q w\"(x);\n\
+         CREATE TABLE u(p, q);\n",
+    );
+    assert!(success, "setup failed: {stderr}");
+    let (success, _, stderr) = run_cli(
+        &aux,
+        "CREATE TABLE z(k, v);\nCREATE INDEX ix_z_k ON z(k);\n",
+    );
+    assert!(success, "aux setup failed: {stderr}");
+
+    for script in [
+        ".schema\n",
+        ".schema t\n",
+        ".schema v\n",
+        ".schema --nosys\n",
+        ".schema --indent\n",
+        ".schema --bogus\n",
+        ".schema a b\n",
+        ".schema sqlite_schema\n",
+        ".schema sqlite_temp_schema\n",
+        ".schema ix%\n",
+        ".schema --debug\n",
+        ".schema --debug %\n",
+        ".indexes\n",
+        ".indexes ix%\n",
+        ".indexes --all\n",
+        ".indexes --sys\n",
+        ".indexes --expr\n",
+        ".indexes --debug\n",
+        ".indexes --bogus\n",
+        ".indexes t u\n",
+        ".tables\n",
+        ".tables t%\n",
+        ".tables %\n",
+        ".fullschema\n",
+        ".fullschema --indent\n",
+        ".fullschema --bogus\n",
+        &format!(
+            "ATTACH '{}' AS aux;\n.schema\n.indexes\n.tables\n",
+            aux.display()
+        ),
+    ] {
+        assert_same(&db, script);
+    }
+}
+
+#[test]
+fn dump_options_match_reference() {
+    let dir = temp_dir("dump-parity");
+    let db = dir.join("dump.db");
+    let (success, _, stderr) = run_ref(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT, b);\n\
+         INSERT INTO t(a,b) VALUES('x', 2), ('y', NULL);\n\
+         CREATE TABLE \"q w\"(x, y);\n\
+         INSERT INTO \"q w\" VALUES(1, 'z');\n\
+         CREATE TABLE u(k TEXT PRIMARY KEY, v) WITHOUT ROWID;\n\
+         INSERT INTO u VALUES('a', 1), ('b', 2);\n\
+         CREATE TABLE st(a);\n\
+         INSERT INTO st VALUES(1);\n\
+         CREATE INDEX idx_t_a ON t(a);\n\
+         CREATE VIEW v AS SELECT a, b FROM t;\n\
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET b=0 WHERE id=new.id; END;\n\
+         ANALYZE;\n",
+    );
+    assert!(success, "setup failed: {stderr}");
+    for script in [
+        ".dump\n",
+        ".dump t\n",
+        ".dump v\n",
+        ".dump idx_t_a\n",
+        ".dump --nosys\n",
+        ".dump --data-only\n",
+        ".dump --nosys --data-only\n",
+        ".dump --preserve-rowids\n",
+        ".dump --preserve-rowids t\n",
+        ".dump --preserve-rowids --data-only\n",
+        ".dump --preserve-rowids u\n",
+        ".dump --preserve-rowids \"q w\"\n",
+        ".dump --bogus\n",
+        ".dump -x\n",
+        ".dump --preserve-rowids --bogus\n",
+        ".dump nosuch\n",
+    ] {
+        assert_same(&db, script);
+    }
+    // Unquoted tables keep their original CREATE TABLE; quoted ones gain
+    // IF NOT EXISTS, exactly like the reference shell's printSchemaLine().
+    let (success, dump, stderr) = run_cli(&db, ".dump\n");
+    assert!(success, "{stderr}");
+    assert!(dump.contains("CREATE TABLE t(id INTEGER"), "{dump}");
+    assert!(!dump.contains("CREATE TABLE IF NOT EXISTS t("), "{dump}");
+    assert!(
+        dump.contains("CREATE TABLE IF NOT EXISTS \"q w\""),
+        "{dump}"
+    );
+}
+
+#[test]
+fn parameter_auth_session_and_dot_edges_match_reference() {
+    let dir = temp_dir("dot-edges");
+    let db = dir.join("edges.db");
+    let (success, _, stderr) = run_cli(&db, "CREATE TABLE t(a, b);\nINSERT INTO t VALUES(1, 2);\n");
+    assert!(success, "setup failed: {stderr}");
+    for script in [
+        ".parameter init\n",
+        ".parameter list\n",
+        ".parameter bogus\n",
+        ".parameter set :x\n",
+        ".parameter set :x 1 extra\n",
+        ".parameter set :x 5\n.parameter list\n",
+        ".parameter set :x NULL\n.parameter set :y 1+2\n\
+         .parameter set :z X'0102'\n.parameter set :w \"hi\"\n\
+         .parameter set :t abc\n.parameter set foo 1\n.parameter list\n",
+        ".parameter set :x 5\n.parameter unset :x\n.parameter list\n",
+        ".parameter set :x 5\n.parameter clear\n.parameter list\n",
+        ".bail off\n.parameter set :x 5\nSELECT :x;\n",
+        ".bail on\n.parameter set :x 5\nSELECT :x;\n",
+        ".auth\n",
+        ".auth bogus\n",
+        ".auth on off\n",
+        ".auth --deny t% on\n",
+        ".auth -deny t% on\n",
+        ".auth on --deny\n",
+        ".auth on --ignore\n",
+        ".auth --ignore x\n",
+        ".session\n",
+        ".session list\n",
+        ".session bogus list\n",
+        ".session open main s1\n.session list\n",
+        ".session open main s1\n.session open main s1\n",
+        ".session open main s1\n.session open main s2\n\
+         .session s1 close\n.session list\n",
+        ".session open main s1\n.session open main s2\n\
+         .session open main s3\n.session s2 close\n.session list\n",
+        ".session open main s1\n.session open main s2\n\
+         .session open main s3\n.session open main s4\n\
+         .session open main s5\n",
+        ".session open main s1\n.session close s1\n",
+        ".session open main s1\n.session enable off\n.session enable\n",
+        ".session open main s1\n.session indirect on\n.session indirect\n",
+        ".session open main s1\n.session isempty\n.session isempty x\n",
+        ".session attach t\n",
+        ".session changeset /tmp/rusty-no-such-dir/cs\n",
+        ".session open main s1\n.session s1 attach t\n",
+        ".session filter\n",
+        ".session open main s1\n.session s1 filter a b\n",
+        ".scanstats\n",
+        ".scanstats off\n",
+        ".scanstats bogus\n",
+        ".scanstats on extra\n",
+        ".limits\n",
+        ".limit length\n",
+        ".limit length 123456\n.limit length\n",
+        ".limit bogus\n",
+        ".limit l\n",
+        ".limit length 1 extra\n",
+        ".headers on extra\n",
+        ".databases x\n",
+        ".mode insert t extra\nSELECT * FROM t;\n",
+        ".mode --list\n",
+        ".mode list --null NULL\nSELECT 1 WHERE 0;\n",
+        ".mode list --titles on\nSELECT 1 AS a;\n",
+        ".mode insert\n.mode\n",
+        ".mode list --bogus\nSELECT 1;\n",
+        ".version\n",
+        ".vfslist\n",
+    ] {
+        assert_same(&db, script);
+    }
+}
+
+#[test]
+fn sql_error_messages_match_reference() {
+    let dir = temp_dir("sql-errors");
+    for (index, script) in [
+        "SELECT * FROM nosuch;\n",
+        "SELECT FROM;\n",
+        "SELECT 1 +;\n",
+        "SELECT x FROM e;\n",
+        "SELECT nosuchfunc(1) FROM e;\n",
+        "SELECT a FROM e, e;\n",
+        "CREATE TABLE e(a);\n",
+        "CREATE TABLE f(a UNIQUE);\nINSERT INTO f VALUES(1);\nINSERT INTO f VALUES(1);\n",
+        "CREATE TABLE f(a NOT NULL);\nINSERT INTO f VALUES(NULL);\n",
+        "SELECT 1; SELECT FROM;\n",
+        "SELECT 1; SELECT * FROM nosuch;\nSELECT 2;\n",
+        "CREATE TABLE f(a);\nINSERT INTO f VALUES(1);\nSELECT nope FROM f;\n",
+        "CREATE TABLE f(a);\nINSERT INTO f VALUES(1);\n\
+         SELECT * FROM f;\nSELECT * FROM nosuch;\n",
+        "BEGIN; BEGIN;\n",
+        ".expert\nSELECT FROM;\n",
+        ".expert\nSELECT nope FROM nosuch;\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = dir.join(format!("base-{index}.db"));
+        let (success, _, stderr) = run_cli(&base, "CREATE TABLE e(a);\n");
+        assert!(success, "setup failed: {stderr}");
+        let ours_db = dir.join(format!("ours-{index}.db"));
+        let ref_db = dir.join(format!("ref-{index}.db"));
+        std::fs::copy(&base, &ours_db).unwrap();
+        std::fs::copy(&base, &ref_db).unwrap();
+        let ours = run_cli(&ours_db, script);
+        let reference = run_ref(&ref_db, script);
+        assert_eq!(ours, reference, "different results for {script:?}");
+    }
 }

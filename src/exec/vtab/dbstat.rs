@@ -223,8 +223,9 @@ fn walk(
     let mut cell_bytes = 0u64;
     let mut children = Vec::new();
     let mut overflow = Vec::new();
+    let pointer_base = header + if interior { 12 } else { 8 };
     for index in 0..ncell as usize {
-        let pointer_at = header + 8 + index * 2;
+        let pointer_at = pointer_base + index * 2;
         let cell = u16::from_be_bytes([page[pointer_at], page[pointer_at + 1]]) as usize;
         let (local, full, size, child) = cell_info(&page, cell, page_type, page_size)?;
         payload += i64::from(local);
@@ -234,17 +235,15 @@ fn walk(
             children.push(child);
         }
         if full > local {
-            let first = u32::from_be_bytes([
-                page[cell + size as usize - (full - local) as usize],
-                page[cell + size as usize - (full - local) as usize + 1],
-                page[cell + size as usize - (full - local) as usize + 2],
-                page[cell + size as usize - (full - local) as usize + 3],
-            ]);
+            // The 4-byte first overflow page number is the last part of
+            // the cell, after the local payload.
+            let at = cell + size as usize - 4;
+            let first = u32::from_be_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]]);
             overflow.push((index, first, u64::from(full - local)));
         }
     }
     if interior {
-        let right = header + 8 + ncell as usize * 2;
+        let right = header + 8;
         children.push(u32::from_be_bytes([
             page[right],
             page[right + 1],
@@ -267,25 +266,31 @@ fn walk(
         pgsize: page_size,
     });
     for (index, child) in children.into_iter().enumerate() {
-        let child_path = format!("{path}{index:03}/");
+        let child_path = format!("{path}{index:03x}/");
         walk(pager, child, &child_path, name, page_size, rows)?;
     }
     for (index, page, remaining) in overflow {
-        let base = path.trim_end_matches('/');
         let mut page = page;
         let mut remaining = remaining;
         let mut number = 0;
         while page != 0 && remaining > 0 {
             let data = pager.read_page(page)?;
             let payload = remaining.min(u64::from(page_size) - 4);
+            // Only the final overflow page of a chain has unused space; the
+            // earlier pages are filled completely.
+            let unused = if remaining <= payload {
+                u64::from(page_size) - 4 - payload
+            } else {
+                0
+            };
             rows.push(StatRow {
                 name: name.to_owned(),
-                path: format!("{base}{index:03}+{number:06}"),
+                path: format!("{path}{index:03x}+{number:06x}"),
                 pageno: page,
                 page_type: "overflow",
                 ncell: 0,
                 payload: payload as i64,
-                unused: 0,
+                unused: unused as u32,
                 mx_payload: 0,
                 pgsize: page_size,
             });
@@ -318,10 +323,11 @@ fn cell_info(
             let (payload, len) = varint::read(&page[cell..])?;
             let (_, rowid_len) = varint::read(&page[cell + len..])?;
             let local = local_payload(payload as u32, usable, true);
+            let overflow = if payload as u32 > local { 4 } else { 0 };
             Ok((
                 local,
                 payload as u32,
-                len as u32 + rowid_len as u32 + local,
+                len as u32 + rowid_len as u32 + local + overflow,
                 None,
             ))
         }
@@ -331,13 +337,20 @@ fn cell_info(
                 u32::from_be_bytes([page[cell], page[cell + 1], page[cell + 2], page[cell + 3]]);
             let (payload, len) = varint::read(&page[cell + 4..])?;
             let local = local_payload(payload as u32, usable, false);
-            Ok((local, payload as u32, 4 + len as u32 + local, Some(child)))
+            let overflow = if payload as u32 > local { 4 } else { 0 };
+            Ok((
+                local,
+                payload as u32,
+                4 + len as u32 + local + overflow,
+                Some(child),
+            ))
         }
         // Leaf index.
         _ => {
             let (payload, len) = varint::read(&page[cell..])?;
             let local = local_payload(payload as u32, usable, false);
-            Ok((local, payload as u32, len as u32 + local, None))
+            let overflow = if payload as u32 > local { 4 } else { 0 };
+            Ok((local, payload as u32, len as u32 + local + overflow, None))
         }
     }
 }

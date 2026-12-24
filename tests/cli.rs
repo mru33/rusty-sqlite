@@ -74,25 +74,6 @@ fn run_ref(db: &Path, input: &str) -> (bool, String, String) {
     )
 }
 
-/// Normalizes a dump for comparison with the reference shell: we always emit
-/// `IF NOT EXISTS` for table schemas (a deliberate deviation from 3.55),
-/// except for the hardcoded `sqlite_sequence` line which the shell also emits.
-fn normalize_dump(dump: &str) -> String {
-    let mut out: String = dump
-        .lines()
-        .map(|line| {
-            if line.starts_with("CREATE TABLE IF NOT EXISTS sqlite_sequence") {
-                line.to_owned()
-            } else {
-                line.replace("CREATE TABLE IF NOT EXISTS", "CREATE TABLE")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    out.push('\n');
-    out
-}
-
 /// Runs the CLI with command-line arguments instead of stdin.
 fn run_cli_args(db: &Path, args: &[&str]) -> (bool, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_rusty-sqlite"))
@@ -484,7 +465,7 @@ fn cli_dump_renders_schema_and_data() {
         stdout,
         "PRAGMA foreign_keys=OFF;\n\
          BEGIN TRANSACTION;\n\
-         CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, name TEXT);\n\
+         CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT);\n\
          INSERT INTO people VALUES(1,'ann');\n\
          INSERT INTO people VALUES(2,'bob');\n\
          CREATE INDEX idx_people_name ON people(name);\n\
@@ -498,7 +479,7 @@ fn cli_dump_renders_schema_and_data() {
         stdout,
         "PRAGMA foreign_keys=OFF;\n\
          BEGIN TRANSACTION;\n\
-         CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, name TEXT);\n\
+         CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT);\n\
          INSERT INTO people VALUES(1,'ann');\n\
          INSERT INTO people VALUES(2,'bob');\n\
          COMMIT;\n"
@@ -522,10 +503,7 @@ fn cli_dump_treats_argument_as_like_pattern() {
 
     let (success, stdout, stderr) = run_cli(&db, ".dump peo%\n");
     assert!(success, "stderr: {stderr}");
-    assert!(
-        stdout.contains("CREATE TABLE IF NOT EXISTS people"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("CREATE TABLE people"), "{stdout}");
     assert!(stdout.contains("INSERT INTO people VALUES(1);"), "{stdout}");
     assert!(!stdout.contains("pets"), "{stdout}");
 
@@ -619,7 +597,7 @@ fn cli_dump_matches_reference_for_autoincrement_view_and_index() {
     assert!(ours_ok, "stderr: {ours_err}");
     let (ref_ok, reference, ref_err) = run_ref(&db, ".dump\n");
     assert!(ref_ok, "stderr: {ref_err}");
-    assert_eq!(normalize_dump(&ours), reference);
+    assert_eq!(ours, reference);
 
     // A single-object argument is a LIKE pattern for views and indexes too.
     for arg in ["v", "idx_u", "t"] {
@@ -627,7 +605,7 @@ fn cli_dump_matches_reference_for_autoincrement_view_and_index() {
         assert!(ours_ok, "stderr: {ours_err}");
         let (ref_ok, reference, ref_err) = run_ref(&db, &format!(".dump {arg}\n"));
         assert!(ref_ok, "stderr: {ref_err}");
-        assert_eq!(normalize_dump(&ours), reference, ".dump {arg}");
+        assert_eq!(ours, reference, ".dump {arg}");
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -656,7 +634,7 @@ fn cli_dump_matches_reference_after_analyze() {
     assert!(ours_ok, "stderr: {ours_err}");
     let (ref_ok, reference, ref_err) = run_ref(&db, ".dump\n");
     assert!(ref_ok, "stderr: {ref_err}");
-    assert_eq!(normalize_dump(&ours), reference);
+    assert_eq!(ours, reference);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -706,10 +684,7 @@ fn cli_dot_commands_run_as_arguments_in_order() {
 
     let (success, stdout, stderr) = run_cli_args(&db, &[".dump m"]);
     assert!(success, "stderr: {stderr}");
-    assert!(
-        stdout.contains("CREATE TABLE IF NOT EXISTS m(x)"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("CREATE TABLE m(x)"), "{stdout}");
     assert!(stdout.contains("INSERT INTO m VALUES(5);"), "{stdout}");
 
     let _ = std::fs::remove_dir_all(&dir);
