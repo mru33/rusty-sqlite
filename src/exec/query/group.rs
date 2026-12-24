@@ -928,7 +928,7 @@ pub(in crate::exec) fn aggregate(
             | "jsonb_group_object"
     );
     if args.len() != 1 && !(two_argument && args.len() == 2) {
-        return Err(Error::Function(name.to_owned()));
+        return Err(Error::FunctionArity(name.to_owned()));
     }
 
     let collation = scope_collation(&args[0], &source.tables, outer);

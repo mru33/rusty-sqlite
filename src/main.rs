@@ -1743,6 +1743,7 @@ fn is_parse_error(err: &rusty_sqlite::Error) -> bool {
         | rusty_sqlite::Error::NoSuchColumn(_)
         | rusty_sqlite::Error::AmbiguousColumn(_)
         | rusty_sqlite::Error::Function(_)
+        | rusty_sqlite::Error::FunctionArity(_)
         | rusty_sqlite::Error::Collation(_)
         | rusty_sqlite::Error::Unsupported(_) => true,
         rusty_sqlite::Error::Message(message)
@@ -1805,7 +1806,8 @@ fn error_offset(err: &rusty_sqlite::Error, sql: &str) -> Option<usize> {
         }
         rusty_sqlite::Error::NoSuchColumn(name)
         | rusty_sqlite::Error::AmbiguousColumn(name)
-        | rusty_sqlite::Error::Function(name) => identifier_offset(sql, name),
+        | rusty_sqlite::Error::Function(name)
+        | rusty_sqlite::Error::FunctionArity(name) => identifier_offset(sql, name),
         rusty_sqlite::Error::Message(message)
         | rusty_sqlite::Error::Constraint(message)
         | rusty_sqlite::Error::Conflict { message, .. } => {

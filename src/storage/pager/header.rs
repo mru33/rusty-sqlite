@@ -19,6 +19,47 @@ use crate::{
 
 use super::Pager;
 
+/// The largest memory-mapped size a connection may ask for, 64 GiB.
+///
+/// The reference build caps `PRAGMA mmap_size` at the same value; a larger
+/// request is clamped to it.
+pub const MAX_MMAP_SIZE: i64 = 0x0010_0000_0000;
+
+/// The page size a new database gets.
+pub const DEFAULT_PAGE_SIZE: u32 = 4096;
+
+/// The largest page size a new database may get by default.
+///
+/// A page size above this one has to be asked for explicitly with
+/// `PRAGMA page_size`.
+pub const MAX_DEFAULT_PAGE_SIZE: u32 = 8192;
+
+/// The device sector size the engine assumes.
+///
+/// Writes are aligned to this size and the rollback journal header occupies
+/// one sector, like the reference build does with the sector size of the
+/// device it runs on.
+pub const SECTOR_SIZE: u32 = 4096;
+
+/// The page size a new database gets.
+///
+/// The reference build picks the default page size, raises it to the
+/// sector size of the device and never goes above the largest default page
+/// size the build allows. With the sector size of this engine the result is
+/// [`DEFAULT_PAGE_SIZE`].
+#[must_use]
+pub fn default_page_size() -> u32 {
+    let mut size = DEFAULT_PAGE_SIZE;
+    if size < SECTOR_SIZE {
+        size = if SECTOR_SIZE > MAX_DEFAULT_PAGE_SIZE {
+            MAX_DEFAULT_PAGE_SIZE
+        } else {
+            SECTOR_SIZE
+        };
+    }
+    size
+}
+
 /// Connection-local settings controlled by `PRAGMA` statements.
 ///
 /// They live next to the header accessors because almost every one of them

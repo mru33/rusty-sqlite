@@ -8,6 +8,12 @@ use crate::{
     storage::{pager::Pager, record::Value, table},
 };
 
+/// The largest number of objects a schema may hold.
+///
+/// The reference build caps the schema at the same number of objects and
+/// refuses to open a database with more.
+pub const MAX_SCHEMA_OBJECTS: usize = 10_000_000;
+
 /// One row of `sqlite_schema`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaEntry {
@@ -45,6 +51,9 @@ pub fn load_uncached(pager: &mut Pager) -> Result<Vec<SchemaEntry>> {
         entries.push(entry_from_row(&values, page_count)?);
     }
     validate_names(&entries)?;
+    if entries.len() > MAX_SCHEMA_OBJECTS {
+        return Err(Error::Message("too many schema objects".to_owned()));
+    }
     Ok(entries)
 }
 

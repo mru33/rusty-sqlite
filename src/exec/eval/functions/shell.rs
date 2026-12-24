@@ -1209,9 +1209,7 @@ pub(super) fn capable(name: &str, args: &[Value]) -> Result<Value> {
             .any(|def| def.name.eq_ignore_ascii_case(wanted));
     }
     if !found {
-        found = super::misc::COMPILE_OPTIONS
-            .iter()
-            .any(|option| option.eq_ignore_ascii_case(wanted));
+        found = crate::compile_options::named(wanted);
     }
     if invert {
         found = !found;

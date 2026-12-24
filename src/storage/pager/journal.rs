@@ -18,7 +18,7 @@ use super::{
 
 const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 const JOURNAL_HEADER_SIZE: usize = 28;
-pub(super) const JOURNAL_SECTOR_SIZE: u32 = 512;
+pub(super) const JOURNAL_SECTOR_SIZE: u32 = super::SECTOR_SIZE;
 /// Largest page or sector size SQLite accepts in a journal header.
 const MAX_JOURNAL_CHUNK: u32 = 65_536;
 /// Offset of SQLite's pending-byte lock page, the one page number that is

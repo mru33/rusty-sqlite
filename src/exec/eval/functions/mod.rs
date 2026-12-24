@@ -181,7 +181,7 @@ pub const REGISTRY: &[FunctionDef] = &[
     scalar("rtrim", 1, 2, string::trim),
     scalar("replace", 3, 3, string::replace),
     scalar("instr", 2, 2, string::instr),
-    scalar("concat", 0, -1, string::concat),
+    scalar("concat", 1, -1, string::concat),
     scalar("concat_ws", 2, -1, string::concat_ws),
     scalar("char", 0, -1, string::char_fn),
     scalar("unicode", 1, 1, string::unicode),
@@ -226,8 +226,8 @@ pub const REGISTRY: &[FunctionDef] = &[
     scalar("acosh", 1, 1, math::acosh),
     scalar("atanh", 1, 1, math::atanh),
     // misc
-    scalar("coalesce", 0, -1, misc::coalesce),
-    scalar("ifnull", 0, -1, misc::coalesce),
+    scalar("coalesce", 2, -1, misc::coalesce),
+    scalar("ifnull", 2, 2, misc::coalesce),
     scalar("nullif", 2, 2, misc::nullif),
     scalar("typeof", 1, 1, misc::type_of),
     FunctionDef {
@@ -250,8 +250,8 @@ pub const REGISTRY: &[FunctionDef] = &[
     },
     scalar("quote", 1, 1, misc::quote),
     scalar("hex", 1, 1, misc::hex),
-    scalar("iif", 3, 3, misc::iif),
-    scalar("if", 3, 3, misc::iif),
+    scalar("iif", 2, -1, misc::iif),
+    scalar("if", 2, -1, misc::iif),
     scalar("sign", 1, 1, misc::sign),
     scalar("zeroblob", 1, 1, misc::zeroblob),
     volatile_scalar("random", 0, 0, misc::random),
@@ -451,7 +451,7 @@ pub fn call_scalar_with_runner(
     };
     let arg_count = i32::try_from(args.len()).unwrap_or(i32::MAX);
     if arg_count < def.min_args || (def.max_args >= 0 && arg_count > def.max_args) {
-        return Err(Error::Function(name.to_owned()));
+        return Err(Error::FunctionArity(name.to_owned()));
     }
     if let Some(handler) = def.context_handler {
         let value = handler(name, args, runner)?;
