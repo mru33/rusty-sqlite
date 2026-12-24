@@ -525,11 +525,16 @@ fn pending_holder_eventually_gets_exclusive() {
     assert_eq!(late.state(), LockState::None);
 
     writer.set_busy_timeout_millis(2000);
+    let (started_tx, started_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
+        started_tx.send(()).unwrap();
         let start = Instant::now();
         writer.acquire(LockState::Exclusive).unwrap();
         start.elapsed()
     });
+    // Wait until the writer thread is actually running before timing the
+    // release, so a busy scheduler cannot make the wait look instantaneous.
+    started_rx.recv().unwrap();
     thread::sleep(Duration::from_millis(50));
     reader.release().unwrap();
 
