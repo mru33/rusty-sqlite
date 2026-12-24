@@ -177,6 +177,26 @@ pub struct Pager {
     cache_misses: i64,
     cache_writes: i64,
     cache_peak_pages: i64,
+    /// Host callback deciding how much auto-vacuum removes
+    /// (`sqlite3_autovacuum_pages`).
+    autovacuum_pages: Option<Box<dyn AutovacuumPages>>,
+}
+
+/// Host callback that decides how many free pages auto-vacuum removes.
+///
+/// Installed through [`Pager::set_autovacuum_pages`].
+pub trait AutovacuumPages {
+    /// Returns the number of free pages to remove.
+    ///
+    /// `0` keeps every free page (no auto-vacuum) and a value greater than or
+    /// equal to `free_pages` removes them all, matching SQLite.
+    fn autovacuum_pages(
+        &mut self,
+        database: &str,
+        db_pages: u32,
+        free_pages: u32,
+        page_size: u32,
+    ) -> u32;
 }
 
 /// Host-registered SQL functions, consulted before the built-in registry.
@@ -957,6 +977,11 @@ impl Pager {
     /// Installs (or removes) the host-registered SQL functions.
     pub fn set_dynamic_functions(&mut self, functions: Option<Box<dyn DynamicFunctions>>) {
         self.dynamic_functions = functions;
+    }
+
+    /// Installs (or removes) the auto-vacuum page-count callback.
+    pub fn set_autovacuum_pages(&mut self, callback: Option<Box<dyn AutovacuumPages>>) {
+        self.autovacuum_pages = callback;
     }
 
     /// Calls a host-registered function, if one matches.

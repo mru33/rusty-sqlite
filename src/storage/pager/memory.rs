@@ -165,6 +165,7 @@ impl Pager {
             cache_misses: 0,
             cache_writes: 0,
             cache_peak_pages: 0,
+            autovacuum_pages: None,
         })
     }
 

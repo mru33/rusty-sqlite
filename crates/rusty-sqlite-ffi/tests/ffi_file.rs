@@ -8,9 +8,10 @@ use std::ptr;
 use rusty_sqlite_ffi::{
     SQLITE_DBSTATUS_CACHE_MISS, SQLITE_DBSTATUS_CACHE_USED, SQLITE_DBSTATUS_STMT_USED,
     SQLITE_ERROR, SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_VFSNAME,
-    SQLITE_LOCK_EXCLUSIVE, SQLITE_LOCK_NONE, SQLITE_NOTFOUND, SQLITE_OK, sqlite3, sqlite3_close,
-    sqlite3_db_cacheflush, sqlite3_db_status, sqlite3_exec, sqlite3_file_control, sqlite3_finalize,
-    sqlite3_free, sqlite3_open, sqlite3_prepare_v2, sqlite3_setlk_timeout, sqlite3_stmt,
+    SQLITE_LOCK_EXCLUSIVE, SQLITE_LOCK_NONE, SQLITE_NOTFOUND, SQLITE_OK, SQLITE_ROW, sqlite3,
+    sqlite3_autovacuum_pages, sqlite3_close, sqlite3_column_int64, sqlite3_db_cacheflush,
+    sqlite3_db_status, sqlite3_exec, sqlite3_file_control, sqlite3_finalize, sqlite3_free,
+    sqlite3_open, sqlite3_prepare_v2, sqlite3_setlk_timeout, sqlite3_step, sqlite3_stmt,
 };
 
 fn c(text: &str) -> CString {
@@ -41,6 +42,104 @@ unsafe fn exec(db: *mut sqlite3, sql: &str) -> i32 {
     let sql = c(sql);
     // SAFETY: db is live, sql is NUL-terminated, no callback/errmsg.
     unsafe { sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()) }
+}
+
+static AUTOVACUUM_CALLS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static AUTOVACUUM_REMOVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static AUTOVACUUM_DROPS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+unsafe extern "C" fn on_autovacuum(
+    _arg: *mut c_void,
+    database: *const c_char,
+    db_pages: u32,
+    free_pages: u32,
+    page_size: u32,
+) -> u32 {
+    assert_eq!(unsafe { CStr::from_ptr(database) }.to_bytes(), b"main");
+    assert!(db_pages > 0);
+    assert!(page_size > 0);
+    AUTOVACUUM_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = free_pages;
+    AUTOVACUUM_REMOVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+unsafe extern "C" fn autovacuum_destructor(_arg: *mut c_void) {
+    AUTOVACUUM_DROPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[test]
+fn autovacuum_pages_callback_decides_compaction() {
+    let path = temp_db_path("autovacuum");
+    let name = c(path.to_str().unwrap());
+    // SAFETY: handles come from the API and pointers are to live locals.
+    unsafe {
+        let mut db: *mut sqlite3 = ptr::null_mut();
+        assert_eq!(sqlite3_open(name.as_ptr(), &mut db), SQLITE_OK);
+        assert_eq!(exec(db, "PRAGMA auto_vacuum=FULL"), SQLITE_OK);
+        assert_eq!(exec(db, "VACUUM"), SQLITE_OK);
+        assert_eq!(exec(db, "CREATE TABLE t(a)"), SQLITE_OK);
+        for _ in 0..100 {
+            assert_eq!(
+                exec(db, "INSERT INTO t VALUES (printf('%0500d', 1))"),
+                SQLITE_OK
+            );
+        }
+
+        assert_eq!(
+            sqlite3_autovacuum_pages(
+                db,
+                Some(on_autovacuum),
+                ptr::null_mut(),
+                Some(autovacuum_destructor)
+            ),
+            SQLITE_OK
+        );
+        AUTOVACUUM_REMOVE.store(0, std::sync::atomic::Ordering::SeqCst);
+        let before = page_count(db);
+
+        // Zero free pages removed: the database keeps its size.
+        assert_eq!(exec(db, "DELETE FROM t"), SQLITE_OK);
+        assert!(AUTOVACUUM_CALLS.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        let kept = page_count(db);
+        assert!(kept >= before - 1, "{kept} vs {before}");
+
+        // Remove everything: the next committed change shrinks the file.
+        AUTOVACUUM_REMOVE.store(u32::MAX, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(exec(db, "INSERT INTO t VALUES ('x')"), SQLITE_OK);
+        assert_eq!(exec(db, "DELETE FROM t"), SQLITE_OK);
+        assert!(page_count(db) < kept);
+
+        // Replacing the callback runs the old destructor.
+        let drops = AUTOVACUUM_DROPS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            sqlite3_autovacuum_pages(db, None, ptr::null_mut(), None),
+            SQLITE_OK
+        );
+        assert_eq!(
+            AUTOVACUUM_DROPS.load(std::sync::atomic::Ordering::SeqCst),
+            drops + 1
+        );
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+    remove_db(&path);
+}
+
+/// Reads the first column of `PRAGMA page_count`.
+unsafe fn page_count(db: *mut sqlite3) -> i64 {
+    let sql = c("PRAGMA page_count");
+    let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+    // SAFETY: db is live and the out-pointers are writable locals.
+    assert_eq!(
+        unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) },
+        SQLITE_OK
+    );
+    // SAFETY: stmt is live until finalized.
+    assert_eq!(unsafe { sqlite3_step(stmt) }, SQLITE_ROW);
+    // SAFETY: the current row has one column.
+    let value = unsafe { sqlite3_column_int64(stmt, 0) };
+    // SAFETY: stmt is live and finalized once.
+    unsafe { sqlite3_finalize(stmt) };
+    value
 }
 
 #[test]

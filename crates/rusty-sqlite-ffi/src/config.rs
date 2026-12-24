@@ -1089,3 +1089,98 @@ pub unsafe extern "C" fn sqlite3_db_status(
     }
     code
 }
+
+/// An auto-vacuum page-count callback (`sqlite3_autovacuum_pages`).
+pub type AutovacuumCallback =
+    unsafe extern "C" fn(*mut c_void, *const c_char, u32, u32, u32) -> u32;
+
+/// A registered auto-vacuum callback with its argument and destructor.
+pub struct AutovacuumEntry {
+    callback: Option<AutovacuumCallback>,
+    arg: *mut c_void,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+impl Drop for AutovacuumEntry {
+    fn drop(&mut self) {
+        if let Some(destructor) = self.destructor.take() {
+            // SAFETY: the destructor was registered with this argument and
+            // runs once, when the entry is replaced or the connection dies.
+            unsafe { destructor(self.arg) };
+        }
+    }
+}
+
+/// Forwards the pager's auto-vacuum decision to the C callback.
+struct AutovacuumBridge {
+    callback: AutovacuumCallback,
+    arg: *mut c_void,
+}
+
+impl rusty_sqlite::storage::pager::AutovacuumPages for AutovacuumBridge {
+    fn autovacuum_pages(
+        &mut self,
+        database: &str,
+        db_pages: u32,
+        free_pages: u32,
+        page_size: u32,
+    ) -> u32 {
+        let database = cstring(database);
+        // SAFETY: the callback and argument were registered by the C caller
+        // and stay valid while registered.
+        unsafe { (self.callback)(self.arg, database.as_ptr(), db_pages, free_pages, page_size) }
+    }
+}
+
+/// Reinstalls the auto-vacuum callback from the connection state.
+pub(crate) fn refresh_autovacuum_pages(db: &mut sqlite3) {
+    let bridge = db.autovacuum_pages.as_ref().and_then(|entry| {
+        entry.callback.map(|callback| AutovacuumBridge {
+            callback,
+            arg: entry.arg,
+        })
+    });
+    if let Some(pager) = db.pager.as_mut() {
+        pager.set_autovacuum_pages(bridge.map(|bridge| {
+            Box::new(bridge) as Box<dyn rusty_sqlite::storage::pager::AutovacuumPages>
+        }));
+    }
+}
+
+/// Registers the auto-vacuum page-count callback (`sqlite3_autovacuum_pages`).
+///
+/// The callback decides how many free pages auto-vacuum removes: 0 disables
+/// it and a value at least the free page count removes them all. The
+/// destructor runs when the callback is replaced or the connection closes,
+/// even when the callback is NULL, matching SQLite.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `callback` and `destructor` must be
+/// NULL or valid function pointers, and `arg` must be usable by them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_autovacuum_pages(
+    db: *mut sqlite3,
+    callback: Option<AutovacuumCallback>,
+    arg: *mut c_void,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> c_int {
+    if db.is_null() {
+        if let Some(destructor) = destructor {
+            // SAFETY: the caller supplied both and expects the destructor to
+            // run when the registration cannot be stored.
+            unsafe { destructor(arg) };
+        }
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    // Replacing the entry runs the previous destructor.
+    db.autovacuum_pages = Some(AutovacuumEntry {
+        callback,
+        arg,
+        destructor,
+    });
+    refresh_autovacuum_pages(db);
+    SQLITE_OK
+}

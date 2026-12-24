@@ -71,6 +71,8 @@ pub struct sqlite3 {
     pub(crate) progress_ops: c_int,
     /// Event mask, callback and argument of `sqlite3_trace_v2`.
     pub(crate) trace_v2: Option<(u32, crate::hooks::TraceCallback, *mut c_void)>,
+    /// Auto-vacuum page-count callback (`sqlite3_autovacuum_pages`).
+    pub(crate) autovacuum_pages: Option<crate::config::AutovacuumEntry>,
     /// Whether `sqlite3_errcode` should report extended codes.
     pub(crate) extended_result_codes: bool,
     /// Update hook and its argument.
@@ -149,6 +151,7 @@ impl sqlite3 {
             progress_handler: None,
             progress_ops: 0,
             trace_v2: None,
+            autovacuum_pages: None,
             extended_result_codes: false,
             update_hook: None,
             commit_hook: None,
@@ -302,6 +305,7 @@ fn open(filename: Option<&str>, flags: c_int) -> (Box<sqlite3>, c_int) {
             handle.refresh_exec_control();
             crate::hooks::refresh_change_hooks(&mut handle);
             crate::func::refresh_dynamic_functions(&mut handle);
+            crate::config::refresh_autovacuum_pages(&mut handle);
             (handle, SQLITE_OK)
         }
         Err(err) => {

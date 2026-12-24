@@ -326,6 +326,11 @@ int sqlite3_file_control(sqlite3 *db, const char *zDbName, int op, void *pArg);
 int sqlite3_db_status(sqlite3 *db, int op, int *pCur, int *pHiwtr, int resetFlg);
 int sqlite3_db_status64(sqlite3 *db, int op, sqlite3_int64 *pCur,
                        sqlite3_int64 *pHiwtr, int resetFlg);
+int sqlite3_autovacuum_pages(
+    sqlite3 *db,
+    unsigned int (*xCallback)(void *, const char *, unsigned int,
+                              unsigned int, unsigned int),
+    void *pArg, void (*xDestructor)(void *));
 
 #define SQLITE_DBSTATUS_LOOKASIDE_USED 0
 #define SQLITE_DBSTATUS_CACHE_USED 1
