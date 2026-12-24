@@ -1,10 +1,11 @@
 //! Threading and process-wide initialisation.
 //!
-//! The engine and this ABI have no internal mutexes: a connection, statement
-//! or backup handle must not be used from two threads at once. SQLite models
-//! that as single-thread mode, so [`sqlite3_threadsafe`] returns 0 and the
-//! mutex entry points are the no-ops SQLite provides in that mode. Callers
-//! that need serialized access must synchronize themselves.
+//! The engine keeps connection state in each pager and has no process-wide
+//! mutable state that would race between independent connections, so this
+//! crate is built thread-safe: [`sqlite3_threadsafe`] returns 1, and the
+//! [`sqlite3_mutex`] family provides real fast, recursive and static mutexes.
+//! Each connection still must be used by one thread at a time; callers that
+//! need serialized access to a connection must synchronize it themselves.
 //!
 //! `sqlite3_config` is variadic in SQLite. This implementation takes the
 //! option id plus the two pointer-sized arguments the supported options use,
@@ -12,18 +13,115 @@
 //! options that need other arguments return `SQLITE_ERROR`.
 
 use core::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::{
+    sync::{Condvar, LazyLock, Mutex, MutexGuard},
+    thread::ThreadId,
+};
 
 /// An opaque mutex handle (`sqlite3_mutex`).
 pub struct sqlite3_mutex {
-    _private: u8,
+    recursive: bool,
+    is_static: bool,
+    state: Mutex<MutexState>,
+    wake: Condvar,
 }
 
-/// The single no-op mutex handed out in single-thread mode.
-static NOOP_MUTEX: sqlite3_mutex = sqlite3_mutex { _private: 0 };
+#[derive(Default)]
+struct MutexState {
+    owner: Option<ThreadId>,
+    depth: u32,
+}
+
+impl sqlite3_mutex {
+    fn new(recursive: bool, is_static: bool) -> Self {
+        Self {
+            recursive,
+            is_static,
+            state: Mutex::new(MutexState::default()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, MutexState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn enter(&self) {
+        let current = std::thread::current().id();
+        let mut state = self.lock_state();
+        loop {
+            match state.owner {
+                None => {
+                    state.owner = Some(current);
+                    state.depth = 1;
+                    return;
+                }
+                Some(owner) if owner == current => {
+                    if self.recursive {
+                        state.depth = state.depth.saturating_add(1);
+                    }
+                    return;
+                }
+                Some(_) => {
+                    state = self.wake.wait(state).unwrap_or_else(|err| err.into_inner());
+                }
+            }
+        }
+    }
+
+    fn try_enter(&self) -> bool {
+        let current = std::thread::current().id();
+        let mut state = self.lock_state();
+        match state.owner {
+            None => {
+                state.owner = Some(current);
+                state.depth = 1;
+                true
+            }
+            Some(owner) if owner == current && self.recursive => {
+                state.depth = state.depth.saturating_add(1);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn leave(&self) {
+        let current = std::thread::current().id();
+        let mut state = self.lock_state();
+        if state.owner != Some(current) {
+            return;
+        }
+        if state.depth > 1 {
+            state.depth -= 1;
+        } else {
+            state.owner = None;
+            state.depth = 0;
+            self.wake.notify_one();
+        }
+    }
+
+    fn held(&self) -> bool {
+        let current = std::thread::current().id();
+        self.lock_state().owner == Some(current)
+    }
+}
+
+/// Static mutex ids start at [`SQLITE_MUTEX_STATIC_MAIN`] and end at 13.
+const STATIC_MUTEX_MIN: c_int = 2;
+const STATIC_MUTEX_COUNT: usize = 12;
+
+static STATIC_MUTEXES: LazyLock<[sqlite3_mutex; STATIC_MUTEX_COUNT]> =
+    LazyLock::new(|| std::array::from_fn(|_| sqlite3_mutex::new(true, true)));
+
+/// Address of one shared static mutex.
+fn static_mutex(index: usize) -> *mut sqlite3_mutex {
+    let array: &'static [sqlite3_mutex; STATIC_MUTEX_COUNT] = &STATIC_MUTEXES;
+    std::ptr::from_ref(&array[index]).cast_mut()
+}
 
 /// Last requested thread mode: 0 single, 1 multi, 2 serialized.
-static THREAD_MODE: AtomicI32 = AtomicI32::new(0);
+static THREAD_MODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(2);
 
 /// Mutex id: a fast (non-recursive) mutex.
 pub const SQLITE_MUTEX_FAST: c_int = 0;
@@ -43,10 +141,11 @@ pub const SQLITE_CONFIG_LOG: c_int = 16;
 
 /// Whether SQLite was compiled thread-safe (`sqlite3_threadsafe`).
 ///
-/// Returns 0: no internal mutexes protect the engine or this ABI.
+/// Returns 1: the mutex interface is real and the crate is compiled in
+/// serialized-safe mode.
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_threadsafe() -> c_int {
-    0
+    1
 }
 
 /// Configures the library (`sqlite3_config`).
@@ -85,7 +184,7 @@ pub unsafe extern "C" fn sqlite3_config(op: c_int, arg1: *mut c_void, arg2: *mut
         }
         _ => return crate::SQLITE_ERROR,
     };
-    THREAD_MODE.store(mode, Ordering::Relaxed);
+    THREAD_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
     crate::SQLITE_OK
 }
 
@@ -114,81 +213,129 @@ pub extern "C" fn sqlite3_os_end() -> c_int {
     crate::SQLITE_OK
 }
 
-/// Returns a no-op mutex (`sqlite3_mutex_alloc`).
+/// Allocates a mutex (`sqlite3_mutex_alloc`).
 ///
-/// Every valid id maps to the same static no-op mutex, as in SQLite's
-/// single-thread mode. A negative id returns NULL.
+/// `SQLITE_MUTEX_FAST` (0) and `SQLITE_MUTEX_RECURSIVE` (1) allocate a new
+/// mutex that must be released with [`sqlite3_mutex_free`]. Static ids 2
+/// through 13 return the shared static mutexes. Other ids return NULL.
 ///
 /// # Safety
 ///
-/// The returned pointer is only valid for the mutex functions in this
-/// module; it must not be dereferenced or freed by the caller.
+/// The returned pointer is only valid for the mutex functions in this module.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_mutex_alloc(id: c_int) -> *mut sqlite3_mutex {
-    if id < 0 {
-        return core::ptr::null_mut();
+    match id {
+        SQLITE_MUTEX_FAST => Box::into_raw(Box::new(sqlite3_mutex::new(false, false))),
+        SQLITE_MUTEX_RECURSIVE => Box::into_raw(Box::new(sqlite3_mutex::new(true, false))),
+        id if id >= STATIC_MUTEX_MIN
+            && ((id - STATIC_MUTEX_MIN) as usize) < STATIC_MUTEX_COUNT =>
+        {
+            static_mutex((id - STATIC_MUTEX_MIN) as usize)
+        }
+        _ => core::ptr::null_mut(),
     }
-    (&raw const NOOP_MUTEX).cast_mut()
 }
 
-/// Releases a mutex (`sqlite3_mutex_free`); the no-op mutex is static.
+/// Releases a mutex (`sqlite3_mutex_free`).
+///
+/// Static mutexes are ignored; dynamic mutexes come from `Box::into_raw`.
+///
 /// # Safety
 ///
-/// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
+/// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`] that
+/// has not been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_mutex_free(mutex: *mut sqlite3_mutex) {
-    let _ = mutex;
+    if mutex.is_null() {
+        return;
+    }
+    // SAFETY: mutex is live per the caller contract.
+    if unsafe { &*mutex }.is_static {
+        return;
+    }
+    // SAFETY: dynamic mutexes came from Box::into_raw and are freed once.
+    drop(unsafe { Box::from_raw(mutex) });
 }
 
-/// Enters a mutex (`sqlite3_mutex_enter`); no-op.
+/// Enters a mutex (`sqlite3_mutex_enter`).
+///
 /// # Safety
 ///
 /// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_mutex_enter(mutex: *mut sqlite3_mutex) {
-    let _ = mutex;
+    if !mutex.is_null() {
+        // SAFETY: mutex is live per the caller contract.
+        unsafe { &*mutex }.enter();
+    }
 }
 
-/// Tries to enter a mutex (`sqlite3_mutex_try`); always succeeds.
+/// Tries to enter a mutex (`sqlite3_mutex_try`).
+///
+/// Returns `SQLITE_OK` when acquired and `SQLITE_BUSY` when another thread
+/// (or, for a fast mutex, this thread) holds it.
+///
 /// # Safety
 ///
 /// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_mutex_try(mutex: *mut sqlite3_mutex) -> c_int {
-    let _ = mutex;
-    crate::SQLITE_OK
+    if mutex.is_null() {
+        return crate::SQLITE_MISUSE;
+    }
+    // SAFETY: mutex is live per the caller contract.
+    if unsafe { &*mutex }.try_enter() {
+        crate::SQLITE_OK
+    } else {
+        crate::SQLITE_BUSY
+    }
 }
 
-/// Leaves a mutex (`sqlite3_mutex_leave`); no-op.
+/// Leaves a mutex (`sqlite3_mutex_leave`).
+///
 /// # Safety
 ///
 /// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_mutex_leave(mutex: *mut sqlite3_mutex) {
-    let _ = mutex;
+    if !mutex.is_null() {
+        // SAFETY: mutex is live per the caller contract.
+        unsafe { &*mutex }.leave();
+    }
 }
 
-/// Whether a mutex is held (`sqlite3_mutex_held`); the no-op mutex always is.
+/// Whether a mutex is held by the calling thread (`sqlite3_mutex_held`).
+///
 /// # Safety
 ///
 /// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_mutex_held(mutex: *const sqlite3_mutex) -> c_int {
-    let _ = mutex;
-    1
+    if mutex.is_null() {
+        return 0;
+    }
+    // SAFETY: mutex is live per the caller contract.
+    c_int::from(unsafe { &*mutex }.held())
 }
 
-/// Whether a mutex is not held (`sqlite3_mutex_notheld`); always false.
+/// Whether a mutex is not held by the calling thread
+/// (`sqlite3_mutex_notheld`).
+///
 /// # Safety
 ///
 /// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_mutex_notheld(mutex: *const sqlite3_mutex) -> c_int {
-    let _ = mutex;
-    0
+    if mutex.is_null() {
+        return 1;
+    }
+    // SAFETY: mutex is live per the caller contract.
+    c_int::from(!unsafe { &*mutex }.held())
 }
 
 /// The mutex associated with a connection (`sqlite3_db_mutex`).
+///
+/// Returns the shared static main mutex, which is never freed.
 ///
 /// # Safety
 ///
@@ -196,5 +343,5 @@ pub unsafe extern "C" fn sqlite3_mutex_notheld(mutex: *const sqlite3_mutex) -> c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_db_mutex(db: *mut crate::sqlite3) -> *mut sqlite3_mutex {
     let _ = db;
-    (&raw const NOOP_MUTEX).cast_mut()
+    static_mutex(0)
 }

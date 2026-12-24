@@ -80,8 +80,8 @@ pub(crate) fn default_limits() -> [c_int; LIMIT_COUNT] {
         2000,
         1000,
         500,
-        250_000,
-        127,
+        250_000_000,
+        1000,
         10,
         50_000,
         32_766,
@@ -442,30 +442,36 @@ pub unsafe extern "C" fn sqlite3_db_filename(
 
 /// The OS error of the most recent I/O failure (`sqlite3_system_errno`).
 ///
-/// The engine's `Error::Io` value is not retained on the connection, so this
-/// returns 0.
+/// Returns 0 when the most recent error did not come from the operating
+/// system.
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_system_errno(db: *mut sqlite3) -> c_int {
-    let _ = db;
-    0
+    if db.is_null() {
+        return 0;
+    }
+    // SAFETY: db is a live connection per the caller contract.
+    unsafe { &*db }.last_system_errno
 }
 
 /// Byte offset of the most recent syntax error (`sqlite3_error_offset`).
 ///
-/// The engine does not report token offsets, so this returns -1 ("no
-/// offset available").
+/// Returns the byte offset the engine reported for a syntax error, or -1
+/// when the most recent error has no offset available.
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_error_offset(db: *mut sqlite3) -> c_int {
-    let _ = db;
-    -1
+    if db.is_null() {
+        return -1;
+    }
+    // SAFETY: db is a live connection per the caller contract.
+    unsafe { &*db }.last_error_offset
 }
 
 /// `sqlite3_txn_state` value: no transaction is open.

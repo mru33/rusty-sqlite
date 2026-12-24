@@ -41,21 +41,50 @@ pub const SQLITE_NOTADB: c_int = 26;
 pub const SQLITE_TOOBIG: c_int = 18;
 /// A constraint was violated.
 pub const SQLITE_CONSTRAINT: c_int = 19;
+/// Extended code: a CHECK constraint failed.
+pub const SQLITE_CONSTRAINT_CHECK: c_int = 275;
+/// Extended code: a foreign key constraint failed.
+pub const SQLITE_CONSTRAINT_FOREIGNKEY: c_int = 787;
+/// Extended code: a NOT NULL constraint failed.
+pub const SQLITE_CONSTRAINT_NOTNULL: c_int = 1299;
+/// Extended code: a primary key or rowid constraint failed.
+pub const SQLITE_CONSTRAINT_PRIMARYKEY: c_int = 1555;
+/// Extended code: a UNIQUE constraint failed.
+pub const SQLITE_CONSTRAINT_UNIQUE: c_int = 2067;
 /// The library was used incorrectly.
 pub const SQLITE_MISUSE: c_int = 21;
 /// A parameter index is out of range.
 pub const SQLITE_RANGE: c_int = 25;
+/// The statement was rejected by the authorizer.
+pub const SQLITE_AUTH: c_int = 23;
 /// `sqlite3_step` produced another row.
 pub const SQLITE_ROW: c_int = 100;
 /// `sqlite3_step` finished.
 pub const SQLITE_DONE: c_int = 101;
+
+/// Whether a constraint error message describes an actual SQL constraint
+/// violation (as opposed to a schema/DDL restriction the engine also reports
+/// through [`Error::Constraint`]).
+fn is_constraint_message(message: &str) -> bool {
+    message.starts_with("UNIQUE constraint failed")
+        || message.starts_with("NOT NULL constraint failed")
+        || message.starts_with("CHECK constraint failed")
+        || message.starts_with("FOREIGN KEY constraint failed")
+}
 
 /// Maps an engine error onto its closest SQLite primary result code.
 pub(crate) fn code_for(err: &Error) -> c_int {
     match err {
         Error::Io(_) => SQLITE_IOERR,
         Error::InvalidDatabase(_) => SQLITE_NOTADB,
-        Error::Constraint(_) | Error::Conflict { .. } => SQLITE_CONSTRAINT,
+        Error::Constraint(message) => {
+            if is_constraint_message(message) {
+                SQLITE_CONSTRAINT
+            } else {
+                SQLITE_ERROR
+            }
+        }
+        Error::PrimaryKey(_) | Error::Conflict { .. } => SQLITE_CONSTRAINT,
         Error::Full => SQLITE_FULL,
         Error::Interrupted => SQLITE_INTERRUPT,
         Error::Callback(code) => *code,
@@ -71,9 +100,46 @@ pub(crate) fn code_for(err: &Error) -> c_int {
     }
 }
 
+/// Maps a constraint message onto its extended result code.
+fn constraint_code(message: &str) -> c_int {
+    if message.starts_with("UNIQUE constraint failed") {
+        SQLITE_CONSTRAINT_UNIQUE
+    } else if message.starts_with("NOT NULL constraint failed") {
+        SQLITE_CONSTRAINT_NOTNULL
+    } else if message.starts_with("CHECK constraint failed") {
+        SQLITE_CONSTRAINT_CHECK
+    } else if message.starts_with("FOREIGN KEY constraint failed") {
+        SQLITE_CONSTRAINT_FOREIGNKEY
+    } else {
+        SQLITE_CONSTRAINT
+    }
+}
+
+/// Maps an engine error onto its SQLite extended result code.
+pub(crate) fn extended_code_for(err: &Error) -> c_int {
+    match err {
+        Error::PrimaryKey(_) => SQLITE_CONSTRAINT_PRIMARYKEY,
+        Error::Conflict {
+            message,
+            primary_key: true,
+            ..
+        } => {
+            let _ = message;
+            SQLITE_CONSTRAINT_PRIMARYKEY
+        }
+        Error::Conflict { message, .. } | Error::Constraint(message) => constraint_code(message),
+        other => code_for(other),
+    }
+}
+
 /// The human-readable message for an engine error.
 pub(crate) fn message_for(err: &Error) -> String {
-    err.to_string()
+    match err {
+        Error::Constraint(message)
+        | Error::PrimaryKey(message)
+        | Error::Conflict { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// Builds a NUL-terminated C string, replacing embedded NULs with spaces.

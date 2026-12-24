@@ -409,6 +409,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     return Err(Error::Conflict {
                         action: other,
                         message,
+                        primary_key: matches!(source, ConflictSource::Rowid),
                     });
                 }
             }

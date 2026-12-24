@@ -1,0 +1,163 @@
+//! ABI tests for extended result codes, byte offsets and error state resets.
+
+use std::ffi::{CStr, CString};
+use std::ptr;
+
+use rusty_sqlite_ffi::{
+    SQLITE_CONSTRAINT, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
+    SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE,
+    SQLITE_ERROR, SQLITE_OK, sqlite3, sqlite3_close, sqlite3_errcode, sqlite3_error_offset,
+    sqlite3_errmsg, sqlite3_exec, sqlite3_extended_errcode, sqlite3_extended_result_codes,
+    sqlite3_open, sqlite3_prepare_v2, sqlite3_stmt, sqlite3_step,
+};
+
+fn c(text: &str) -> CString {
+    CString::new(text).unwrap()
+}
+
+unsafe fn open_memory() -> *mut sqlite3 {
+    let mut db: *mut sqlite3 = ptr::null_mut();
+    let name = c(":memory:");
+    // SAFETY: name is a valid C string and db is writable.
+    assert_eq!(unsafe { sqlite3_open(name.as_ptr(), &mut db) }, SQLITE_OK);
+    db
+}
+
+unsafe fn exec(db: *mut sqlite3, sql: &str) -> i32 {
+    let sql = c(sql);
+    // SAFETY: db is live, sql is NUL-terminated, no callback/errmsg.
+    unsafe { sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()) }
+}
+
+#[test]
+fn extended_result_codes_follow_the_connection_flag() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+        assert_eq!(
+            exec(
+                db,
+                "CREATE TABLE p(id INTEGER PRIMARY KEY); \
+                 CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL UNIQUE, \
+                 c CHECK(c > 0), pid REFERENCES p(id)); PRAGMA foreign_keys = ON;"
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(exec(db, "INSERT INTO p VALUES(1)"), SQLITE_OK);
+        assert_eq!(
+            exec(db, "INSERT INTO t VALUES(1,'x',1,1)"),
+            SQLITE_OK
+        );
+
+        // With extended result codes disabled the API returns the primary code.
+        assert_eq!(exec(db, "INSERT INTO t VALUES(1,'y',1,1)"), SQLITE_CONSTRAINT);
+        assert_eq!(sqlite3_errcode(db), SQLITE_CONSTRAINT);
+        assert_eq!(sqlite3_extended_errcode(db), SQLITE_CONSTRAINT_PRIMARYKEY);
+        assert_eq!(
+            CStr::from_ptr(sqlite3_errmsg(db)).to_str().unwrap(),
+            "UNIQUE constraint failed: t.a"
+        );
+
+        assert_eq!(exec(db, "INSERT INTO t VALUES(2,'x',1,1)"), SQLITE_CONSTRAINT);
+        assert_eq!(sqlite3_extended_errcode(db), SQLITE_CONSTRAINT_UNIQUE);
+        assert_eq!(
+            exec(db, "INSERT INTO t VALUES(2,NULL,1,1)"),
+            SQLITE_CONSTRAINT
+        );
+        assert_eq!(sqlite3_extended_errcode(db), SQLITE_CONSTRAINT_NOTNULL);
+        assert_eq!(
+            exec(db, "INSERT INTO t VALUES(2,'z',-1,1)"),
+            SQLITE_CONSTRAINT
+        );
+        assert_eq!(sqlite3_extended_errcode(db), SQLITE_CONSTRAINT_CHECK);
+        assert_eq!(
+            exec(db, "INSERT INTO t VALUES(2,'z',1,99)"),
+            SQLITE_CONSTRAINT
+        );
+        assert_eq!(sqlite3_extended_errcode(db), SQLITE_CONSTRAINT_FOREIGNKEY);
+
+        // Enabling extended result codes makes both the return and errcode extended.
+        assert_eq!(sqlite3_extended_result_codes(db, 1), SQLITE_OK);
+        assert_eq!(
+            exec(db, "INSERT INTO t VALUES(1,'y',1,1)"),
+            SQLITE_CONSTRAINT_PRIMARYKEY
+        );
+        assert_eq!(sqlite3_errcode(db), SQLITE_CONSTRAINT_PRIMARYKEY);
+        assert_eq!(
+            sqlite3_extended_errcode(db),
+            SQLITE_CONSTRAINT_PRIMARYKEY
+        );
+        assert_eq!(
+            exec(db, "INSERT INTO t VALUES(2,'x',1,1)"),
+            SQLITE_CONSTRAINT_UNIQUE
+        );
+        assert_eq!(
+            exec(db, "INSERT INTO t VALUES(2,NULL,1,1)"),
+            SQLITE_CONSTRAINT_NOTNULL
+        );
+        assert_eq!(
+            exec(db, "INSERT INTO t VALUES(2,'z',-1,1)"),
+            SQLITE_CONSTRAINT_CHECK
+        );
+        assert_eq!(
+            exec(db, "INSERT INTO t VALUES(2,'z',1,99)"),
+            SQLITE_CONSTRAINT_FOREIGNKEY
+        );
+        assert_eq!(sqlite3_extended_result_codes(db, 0), SQLITE_OK);
+        assert_eq!(exec(db, "INSERT INTO t VALUES(2,'x',1,1)"), SQLITE_CONSTRAINT);
+        assert_eq!(sqlite3_errcode(db), SQLITE_CONSTRAINT);
+
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn error_offset_reports_syntax_positions_and_success_clears_error() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+        let sql = c("SELEC 1");
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_ERROR
+        );
+        assert!(stmt.is_null());
+        assert_eq!(sqlite3_errcode(db), SQLITE_ERROR);
+        assert_eq!(sqlite3_extended_errcode(db), SQLITE_ERROR);
+        assert_eq!(sqlite3_error_offset(db), 0);
+
+        let sql = c("SELECT 1");
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK
+        );
+        // A successful prepare clears the previous error state.
+        assert_eq!(sqlite3_errcode(db), SQLITE_OK);
+        assert_eq!(
+            CStr::from_ptr(sqlite3_errmsg(db)).to_str().unwrap(),
+            "not an error"
+        );
+        assert_eq!(sqlite3_error_offset(db), -1);
+        assert_eq!(sqlite3_step(stmt), 100);
+        assert_eq!(rusty_sqlite_ffi::sqlite3_finalize(stmt), SQLITE_OK);
+
+        // Parse errors carry their byte offset; later errors clear it.
+        let sql = c("SELECT 1 2");
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_ERROR
+        );
+        assert_eq!(sqlite3_error_offset(db), 9);
+
+        assert_eq!(
+            exec(db, "CREATE TABLE t(a INTEGER PRIMARY KEY)"),
+            SQLITE_OK
+        );
+        assert_eq!(exec(db, "INSERT INTO t VALUES(1)"), SQLITE_OK);
+        assert_eq!(exec(db, "INSERT INTO t VALUES(1)"), SQLITE_CONSTRAINT);
+        assert_eq!(sqlite3_error_offset(db), -1);
+
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}

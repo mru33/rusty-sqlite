@@ -4,12 +4,11 @@ use core::ffi::{c_char, c_int, c_void};
 use std::{
     collections::HashMap,
     ffi::{CStr, CString},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use rusty_sqlite::storage::pager::Pager;
@@ -37,10 +36,10 @@ pub struct sqlite3 {
     pub(crate) pager: Option<Pager>,
     pub(crate) last_error: CString,
     pub(crate) last_code: c_int,
-    /// Backing file when the connection was opened as an in-memory database.
-    /// The engine's pager is file-backed, so `:memory:` is emulated with a
-    /// private temporary file that is deleted on close.
-    temp_path: Option<PathBuf>,
+    /// Byte offset reported by `sqlite3_error_offset`, or -1.
+    pub(crate) last_error_offset: c_int,
+    /// OS error number reported by `sqlite3_system_errno`.
+    pub(crate) last_system_errno: c_int,
     /// Rows changed by the most recent INSERT/UPDATE/DELETE (`sqlite3_changes`).
     pub(crate) changes: i64,
     /// Sum of every reported change on this connection (`sqlite3_total_changes`).
@@ -71,6 +70,12 @@ pub struct sqlite3 {
     pub(crate) progress_ops: c_int,
     /// Event mask, callback and argument of `sqlite3_trace_v2`.
     pub(crate) trace_v2: Option<(u32, crate::hooks::TraceCallback, *mut c_void)>,
+    /// Legacy trace callback and argument (`sqlite3_trace`).
+    pub(crate) trace_legacy:
+        Option<(unsafe extern "C" fn(*mut c_void, *const c_char), *mut c_void)>,
+    /// Legacy profile callback and argument (`sqlite3_profile`).
+    pub(crate) profile_legacy:
+        Option<(unsafe extern "C" fn(*mut c_void, *const c_char, u64), *mut c_void)>,
     /// Auto-vacuum page-count callback (`sqlite3_autovacuum_pages`).
     pub(crate) autovacuum_pages: Option<crate::config::AutovacuumEntry>,
     /// Unknown-collation callback (`sqlite3_collation_needed`), its argument
@@ -109,6 +114,8 @@ pub struct sqlite3 {
     /// Cached declared type and collation strings returned by
     /// `sqlite3_table_column_metadata`, keyed by (table, column).
     pub(crate) metadata_cache: HashMap<(String, String), (Option<CString>, CString)>,
+    /// Authorizer callback and argument (`sqlite3_set_authorizer`).
+    pub(crate) authorizer: Option<(crate::authorize::AuthorizerFn, *mut c_void)>,
 }
 
 impl Drop for sqlite3 {
@@ -143,7 +150,8 @@ impl sqlite3 {
             pager: None,
             last_error: cstring("not an error"),
             last_code: SQLITE_OK,
-            temp_path: None,
+            last_error_offset: -1,
+            last_system_errno: 0,
             changes: 0,
             total_changes: 0,
             last_insert_rowid: 0,
@@ -158,6 +166,8 @@ impl sqlite3 {
             progress_handler: None,
             progress_ops: 0,
             trace_v2: None,
+            trace_legacy: None,
+            profile_legacy: None,
             autovacuum_pages: None,
             collation_needed: None,
             extended_result_codes: false,
@@ -174,6 +184,7 @@ impl sqlite3 {
             last_error16: None,
             clientdata: HashMap::new(),
             metadata_cache: HashMap::new(),
+            authorizer: None,
         }
     }
 
@@ -191,14 +202,54 @@ impl sqlite3 {
         self.last_code = code;
         self.last_error = cstring(message);
         self.last_error16 = None;
+        self.last_error_offset = -1;
+        self.last_system_errno = 0;
     }
 
-    /// The file backing this connection: the database path, or the private
-    /// temporary file used to emulate `:memory:`.
+    /// Clears the connection's error state after a successful API call.
+    pub(crate) fn clear_error(&mut self) {
+        self.set_error(SQLITE_OK, "not an error");
+    }
+
+    /// Records an engine error with its extended code, byte offset and OS
+    /// error, returning the code public API calls should report.
+    pub(crate) fn set_engine_error(&mut self, err: &rusty_sqlite::Error) -> c_int {
+        let code = crate::error::extended_code_for(err);
+        self.last_code = code;
+        self.last_error = cstring(crate::error::message_for(err));
+        self.last_error16 = None;
+        self.last_error_offset = match err {
+            rusty_sqlite::Error::Syntax { offset, .. } => {
+                c_int::try_from(*offset).unwrap_or(c_int::MAX)
+            }
+            _ => -1,
+        };
+        self.last_system_errno = match err {
+            rusty_sqlite::Error::Io(error) => error.raw_os_error().unwrap_or(0),
+            _ => 0,
+        };
+        self.visible_code(code)
+    }
+
+    /// Records an error and returns the code to report to the C caller.
+    pub(crate) fn report_error(&mut self, code: c_int, message: impl AsRef<str>) -> c_int {
+        self.set_error(code, message);
+        self.visible_code(code)
+    }
+
+    /// The code visible to the C caller under the current
+    /// `sqlite3_extended_result_codes` setting.
+    pub(crate) fn visible_code(&self, code: c_int) -> c_int {
+        if self.extended_result_codes {
+            code
+        } else {
+            code & 0xff
+        }
+    }
+
+    /// The file backing this connection, or `None` for an in-memory database.
     pub(crate) fn backing_path(&self) -> Option<&Path> {
-        self.temp_path
-            .as_deref()
-            .or_else(|| self.pager.as_ref().and_then(Pager::path))
+        self.pager.as_ref().and_then(Pager::path)
     }
 
     /// Reinstalls the pager execution-control callbacks from the current
@@ -218,6 +269,23 @@ impl sqlite3 {
             // caller and stay valid until replaced; payloads follow the C
             // contract of each event.
             unsafe { callback(event, arg, p, x) };
+        }
+    }
+
+    /// Invokes the legacy `sqlite3_trace` callback, when registered.
+    pub(crate) fn trace_statement(&mut self, sql: *const c_char) {
+        if let Some((callback, arg)) = self.trace_legacy {
+            // SAFETY: the callback and argument were registered by the C
+            // caller and stay valid until replaced; sql is NUL-terminated.
+            unsafe { callback(arg, sql) };
+        }
+    }
+
+    /// Invokes the legacy `sqlite3_profile` callback, when registered.
+    pub(crate) fn profile_statement(&mut self, sql: *const c_char, elapsed_ns: u64) {
+        if let Some((callback, arg)) = self.profile_legacy {
+            // SAFETY: as for `trace_statement`; elapsed is nanoseconds.
+            unsafe { callback(arg, sql, elapsed_ns) };
         }
     }
 
@@ -245,30 +313,6 @@ impl sqlite3 {
     }
 }
 
-/// Counter for unique temporary database names.
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn temp_database_path() -> PathBuf {
-    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    std::env::temp_dir().join(format!(
-        "rusty-sqlite-{}-{nanos}-{sequence}.db",
-        std::process::id()
-    ))
-}
-
-/// Removes the temporary database and its journal/WAL sidecars.
-fn remove_temp_files(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let mut sidecar = path.as_os_str().to_owned();
-        sidecar.push(suffix);
-        let _ = std::fs::remove_file(PathBuf::from(sidecar));
-    }
-}
-
 /// Opens a connection. `filename` is `None` for a private temporary
 /// database, matching SQLite's `NULL`/empty filename behaviour.
 fn open(filename: Option<&str>, flags: c_int) -> (Box<sqlite3>, c_int) {
@@ -287,17 +331,7 @@ fn open(filename: Option<&str>, flags: c_int) -> (Box<sqlite3>, c_int) {
         || flags & SQLITE_OPEN_MEMORY != 0;
 
     let result = if in_memory {
-        let path = temp_database_path();
-        match Pager::open_or_create(&path) {
-            Ok(pager) => {
-                handle.temp_path = Some(path);
-                Ok(pager)
-            }
-            Err(err) => {
-                remove_temp_files(&path);
-                Err(err)
-            }
-        }
+        Pager::open_memory()
     } else {
         let path = Path::new(filename.unwrap_or_default());
         if readonly {
@@ -326,8 +360,8 @@ fn open(filename: Option<&str>, flags: c_int) -> (Box<sqlite3>, c_int) {
             } else {
                 code
             };
-            handle.set_error(code, message_for(&err));
-            (handle, code)
+            let visible = handle.report_error(code, message_for(&err));
+            (handle, visible)
         }
     }
 }
@@ -488,13 +522,9 @@ pub(crate) unsafe fn finish_zombie(db: *mut sqlite3) {
         db.cast(),
         std::ptr::null_mut(),
     );
-    let temp_path = handle.temp_path.clone();
     // SAFETY: the connection is unreachable from C after close_v2 and has no
     // statements left, so this is the single owning Box.
     drop(unsafe { Box::from_raw(db) });
-    if let Some(path) = temp_path {
-        remove_temp_files(&path);
-    }
 }
 
 /// Closes a connection and frees it (`sqlite3_close`).
@@ -526,13 +556,9 @@ pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
         db.cast(),
         std::ptr::null_mut(),
     );
-    let temp_path = handle.temp_path.clone();
     // SAFETY: db came from Box::into_raw, has no live statements, and is
     // closed once per contract.
     drop(unsafe { Box::from_raw(db) });
-    if let Some(path) = temp_path {
-        remove_temp_files(&path);
-    }
     SQLITE_OK
 }
 
@@ -659,22 +685,26 @@ pub unsafe extern "C" fn sqlite3_errcode(db: *mut sqlite3) -> c_int {
         return SQLITE_MISUSE;
     }
     // SAFETY: db is a live handle per the caller contract.
-    unsafe { &*db }.last_code
+    let handle = unsafe { &*db };
+    handle.visible_code(handle.last_code)
 }
 
 /// The extended result code of the most recent error
 /// (`sqlite3_extended_errcode`).
 ///
-/// This scaffold only produces primary codes, so it equals
-/// [`sqlite3_errcode`].
+/// Always reports the extended code, regardless of
+/// `sqlite3_extended_result_codes`.
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
-    // SAFETY: forwarded contract from the caller.
-    unsafe { sqlite3_errcode(db) }
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    unsafe { &*db }.last_code
 }
 
 /// A static English description of a result code (`sqlite3_errstr`).

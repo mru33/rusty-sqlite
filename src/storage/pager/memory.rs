@@ -171,6 +171,48 @@ impl Pager {
         })
     }
 
+    /// Opens an in-memory database from a SQLite database image.
+    ///
+    /// The image must contain a whole number of pages and start with a valid
+    /// database header. Every page is copied into the pager's cache, so the
+    /// resulting pager is independent of `image`. An empty image opens a new
+    /// empty database.
+    pub fn open_memory_image(image: &[u8]) -> Result<Self> {
+        if image.is_empty() {
+            return Self::open_memory();
+        }
+        let header = Header::parse(image)?;
+        let page_size = usize::try_from(header.page_size)
+            .map_err(|_| Error::InvalidDatabase("page size does not fit in memory"))?;
+        if image.len() < page_size || !image.len().is_multiple_of(page_size) {
+            return Err(Error::InvalidDatabase(
+                "database image is not a whole number of pages",
+            ));
+        }
+        let page_count = u32::try_from(image.len() / page_size)
+            .map_err(|_| Error::InvalidDatabase("database image is too large"))?;
+        let mut pager = Self::open_memory_with(header.page_size, header.reserved_space)?;
+        pager.cache.clear();
+        pager.cache_ring.clear();
+        pager.cache_ref.clear();
+        let mut dirty = BTreeSet::new();
+        for index in 0..page_count {
+            let start = index as usize * page_size;
+            let number = index + 1;
+            pager
+                .cache
+                .insert(number, Rc::new(image[start..start + page_size].to_vec()));
+            pager.cache_ring.push_back(number);
+            pager.cache_ref.insert(number, true);
+            dirty.insert(number);
+        }
+        pager.dirty = dirty;
+        pager.header = header;
+        pager.db_size_pages = page_count;
+        pager.original_pages = page_count;
+        Ok(pager)
+    }
+
     /// Whether this pager is an in-memory database.
     #[must_use]
     pub fn is_memory(&self) -> bool {

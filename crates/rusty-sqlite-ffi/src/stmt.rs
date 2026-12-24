@@ -32,7 +32,7 @@ use crate::{
     db::sqlite3,
     error::{
         SQLITE_DONE, SQLITE_ERROR, SQLITE_INTERRUPT, SQLITE_MISUSE, SQLITE_OK, SQLITE_RANGE,
-        SQLITE_ROW, SQLITE_TOOBIG, code_for, cstring, message_for,
+        SQLITE_ROW, SQLITE_TOOBIG, code_for, cstring,
     },
     hooks::{SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW, SQLITE_TRACE_STMT},
     memory::alloc_bytes,
@@ -245,12 +245,12 @@ impl sqlite3_stmt {
 /// Sets an error on both the statement and (when available) its connection.
 fn set_error(stmt: &mut sqlite3_stmt, code: c_int, message: impl AsRef<str>) -> c_int {
     stmt.last_code = code;
-    if !stmt.db.is_null() {
-        // SAFETY: the connection outlives its statements per the C API
-        // contract; stmt.db was set from a live handle at prepare time.
-        unsafe { (*stmt.db).set_error(code, message) };
+    if stmt.db.is_null() {
+        return code;
     }
-    code
+    // SAFETY: the connection outlives its statements per the C API
+    // contract; stmt.db was set from a live handle at prepare time.
+    unsafe { (*stmt.db).report_error(code, message) }
 }
 
 /// Looks up a mutable statement, or `None` for a NULL handle.
@@ -533,8 +533,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         && max >= 0
         && bytes.len() > max as usize
     {
-        db_ref.set_error(SQLITE_TOOBIG, "SQL statement is too long");
-        return SQLITE_TOOBIG;
+        return db_ref.report_error(SQLITE_TOOBIG, "string or blob too big");
     }
 
     let Ok(sql) = str::from_utf8(bytes) else {
@@ -552,40 +551,45 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
     let tokens = match lexer::tokenize(statement_sql) {
         Ok(tokens) => tokens,
         Err(err) => {
-            let code = code_for(&err);
-            db_ref.set_error(code, message_for(&err));
-            return code;
+            return db_ref.set_engine_error(&err);
         }
     };
     if tokens
         .iter()
         .all(|token| matches!(token.kind, TokenKind::Eof))
     {
+        db_ref.clear_error();
         return SQLITE_OK;
     }
 
     let parsed = match parser::parse_statement(statement_sql) {
         Ok(statement) => statement,
         Err(err) => {
-            let code = code_for(&err);
-            db_ref.set_error(code, message_for(&err));
-            return code;
+            return db_ref.set_engine_error(&err);
         }
     };
+
+    if let Err(code) = crate::authorize::check_authorizer(db_ref, &parsed) {
+        return db_ref.visible_code(code);
+    }
+    if let Err((code, message)) = crate::limits::check_statement_limits(db_ref, &parsed) {
+        return db_ref.report_error(code, message);
+    }
 
     let (param_count, param_names) = match analyze_params(&tokens) {
         Ok(parameters) => parameters,
         Err(message) => {
-            db_ref.set_error(SQLITE_ERROR, message);
-            return SQLITE_ERROR;
+            return db_ref.report_error(SQLITE_ERROR, message);
         }
     };
     if let Some(max) = limit(db_ref, SQLITE_LIMIT_VARIABLE_NUMBER)
         && max >= 0
         && param_count > max
     {
-        db_ref.set_error(SQLITE_TOOBIG, "too many SQL variables");
-        return SQLITE_TOOBIG;
+        return db_ref.report_error(
+            SQLITE_ERROR,
+            format!("variable number must be between ?1 and ?{max}"),
+        );
     }
 
     // The engine reports no change count. For ordinary rowid tables, run the
@@ -642,6 +646,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         db_ref.stmts = raw;
         *pp_stmt = raw;
     }
+    db_ref.clear_error();
     SQLITE_OK
 }
 
@@ -853,6 +858,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
             stmt_pointer,
             stmt.sql_c.as_ptr().cast_mut().cast(),
         );
+        db.trace_statement(stmt.sql_c.as_ptr());
         let started = std::time::Instant::now();
         let mut wait = BusyWait::new();
         let outcome = loop {
@@ -873,6 +879,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
             stmt_pointer,
             (&raw mut elapsed).cast(),
         );
+        db.profile_statement(stmt.sql_c.as_ptr(), u64::try_from(elapsed).unwrap_or(u64::MAX));
         match outcome {
             Ok(result) => {
                 let returning = !result.columns.is_empty();
@@ -925,20 +932,19 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
                 }
             }
             Err(err) => {
-                let code = code_for(&err);
-                let message = message_for(&err);
-                if code == SQLITE_INTERRUPT {
+                if code_for(&err) == SQLITE_INTERRUPT {
                     // The interrupt has taken effect; clear it so the next
                     // statement runs normally and `sqlite3_is_interrupted`
                     // reports false again.
                     db.interrupted
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                 }
+                let visible = db.set_engine_error(&err);
+                let code = db.last_code;
                 stmt.failed = true;
                 stmt.executed = true;
                 stmt.last_code = code;
-                db.set_error(code, message);
-                return code;
+                return visible;
             }
         }
     }
@@ -1005,7 +1011,9 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
     };
     let db = statement.db;
     // Unlink from the connection's statement registry.
-    if !db.is_null() {
+    let visible = if db.is_null() {
+        code
+    } else {
         // SAFETY: the connection outlives its statements per the C contract.
         let handle = unsafe { &mut *db };
         if statement.prev.is_null() {
@@ -1018,14 +1026,19 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
             // SAFETY: next is a live statement of the same connection.
             unsafe { (*statement.next).prev = statement.prev };
         }
-    }
+        let visible = handle.visible_code(code);
+        if code == SQLITE_OK {
+            handle.clear_error();
+        }
+        visible
+    };
     drop(statement);
     // A connection closed with sqlite3_close_v2 is freed when the last
     // statement goes away.
     // SAFETY: db is still live (zombie) or was a normal connection that the
     // caller has not freed while this statement existed.
     unsafe { crate::db::finish_zombie(db) };
-    code
+    visible
 }
 
 /// Resets a statement so it can run again (`sqlite3_reset`).
@@ -1042,7 +1055,12 @@ pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
         return SQLITE_MISUSE;
     };
-    let code = stmt.last_code;
+    let code = if stmt.db.is_null() {
+        stmt.last_code
+    } else {
+        // SAFETY: the connection outlives its statements per the C API contract.
+        unsafe { (*stmt.db).visible_code(stmt.last_code) }
+    };
     stmt.rows.clear();
     stmt.next_row = 0;
     stmt.current = None;
@@ -1620,7 +1638,7 @@ fn bind_value(stmt: &mut sqlite3_stmt, index: c_int, value: Value) -> c_int {
             Value::Null | Value::Integer(_) | Value::Real(_) => 0,
         };
         if length > max as usize {
-            return SQLITE_TOOBIG;
+            return set_error(stmt, SQLITE_TOOBIG, "string or blob too big");
         }
     }
     stmt.clear_pointer(index);
@@ -1935,7 +1953,7 @@ pub unsafe extern "C" fn sqlite3_bind_zeroblob64(
         return SQLITE_MISUSE;
     };
     let Ok(length) = usize::try_from(n) else {
-        return crate::SQLITE_TOOBIG;
+        return set_error(stmt, SQLITE_TOOBIG, "string or blob too big");
     };
     if let Some(max) = limit(unsafe { &*stmt.db }, SQLITE_LIMIT_LENGTH)
         && max >= 0
@@ -2372,9 +2390,7 @@ pub unsafe extern "C" fn sqlite3_table_column_metadata(
                 .and_then(|row| row.first())
                 .map(Value::to_cli_string),
             Err(err) => {
-                let code = code_for(&err);
-                db.set_error(code, message_for(&err));
-                return code;
+                return db.set_engine_error(&err);
             }
         }
     };

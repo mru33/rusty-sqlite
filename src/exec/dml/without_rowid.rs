@@ -186,7 +186,7 @@ pub(in crate::exec) fn without_rowid_pk_error(def: &TableDef, table: &str) -> Er
         .iter()
         .map(|&column| def.columns[column].name.clone())
         .collect();
-    unique_constraint_error(table, &columns)
+    primary_key_constraint_error(table, &columns)
 }
 
 /// Rejects WITHOUT ROWID primary keys the current key comparison cannot
@@ -821,12 +821,13 @@ pub(in crate::exec) fn execute_insert_without_rowid(
                 other => {
                     let message =
                         match without_rowid_source_error(source, table_name, def, &indexes) {
-                            Error::Constraint(message) => message,
+                            Error::Constraint(message) | Error::PrimaryKey(message) => message,
                             other => return Err(other),
                         };
                     return Err(Error::Conflict {
                         action: other,
                         message,
+                        primary_key: matches!(source, ConflictSource::Rowid),
                     });
                 }
             }

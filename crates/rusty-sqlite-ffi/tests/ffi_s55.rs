@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use rusty_sqlite_ffi::{
     SQLITE_CONFIG_MULTITHREAD, SQLITE_DBCONFIG_ENABLE_FKEY, SQLITE_DBCONFIG_MAINDBNAME,
     SQLITE_DONE, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_INTERRUPT, SQLITE_LIMIT_SQL_LENGTH,
-    SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_OK, SQLITE_ROW, SQLITE_TEXT, SQLITE_TOOBIG, sqlite3,
+    SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_NOTADB, SQLITE_OK, SQLITE_ROW, SQLITE_TEXT, SQLITE_TOOBIG,
+    sqlite3,
     sqlite3_backup, sqlite3_backup_finish, sqlite3_backup_init, sqlite3_backup_pagecount,
     sqlite3_backup_remaining, sqlite3_backup_step, sqlite3_bind_int, sqlite3_bind_pointer,
     sqlite3_bind_text16, sqlite3_blob, sqlite3_blob_bytes, sqlite3_blob_close, sqlite3_blob_open,
@@ -21,7 +22,8 @@ use rusty_sqlite_ffi::{
     sqlite3_column_text16, sqlite3_commit_hook, sqlite3_config, sqlite3_db_config,
     sqlite3_db_filename, sqlite3_deserialize, sqlite3_exec, sqlite3_finalize, sqlite3_free,
     sqlite3_interrupt, sqlite3_libversion, sqlite3_limit, sqlite3_malloc, sqlite3_msize,
-    sqlite3_mutex_alloc, sqlite3_mutex_enter, sqlite3_mutex_held, sqlite3_mutex_leave,
+    sqlite3_mutex_alloc, sqlite3_mutex_enter, sqlite3_mutex_free, sqlite3_mutex_held,
+    sqlite3_mutex_leave,
     sqlite3_mutex_try, sqlite3_open, sqlite3_prepare_v2, sqlite3_preupdate_hook,
     sqlite3_rollback_hook, sqlite3_serialize, sqlite3_step, sqlite3_stmt, sqlite3_threadsafe,
     sqlite3_update_hook, sqlite3_wal_hook,
@@ -267,7 +269,7 @@ fn config_limits_and_interrupt() {
         let many = c("SELECT ?1, ?2");
         assert_eq!(
             sqlite3_prepare_v2(db, many.as_ptr(), -1, &mut stmt, ptr::null_mut()),
-            SQLITE_TOOBIG
+            rusty_sqlite_ffi::SQLITE_ERROR
         );
         assert_eq!(sqlite3_limit(db, SQLITE_LIMIT_VARIABLE_NUMBER, old), 1);
 
@@ -476,17 +478,40 @@ fn hook_registration_returns_the_previous_argument() {
 fn thread_modes_and_mutexes() {
     // SAFETY: the mutex comes from the API and is used per its contract.
     unsafe {
-        assert_eq!(sqlite3_threadsafe(), 0);
+        assert_eq!(sqlite3_threadsafe(), 1);
         assert_eq!(
             sqlite3_config(SQLITE_CONFIG_MULTITHREAD, ptr::null_mut(), ptr::null_mut()),
             SQLITE_OK
         );
-        let mutex = sqlite3_mutex_alloc(0);
+        // A recursive mutex can be re-entered and tried by its owner.
+        let mutex = sqlite3_mutex_alloc(1);
         assert!(!mutex.is_null());
         sqlite3_mutex_enter(mutex);
         assert_eq!(sqlite3_mutex_try(mutex), SQLITE_OK);
         assert_eq!(sqlite3_mutex_held(mutex), 1);
         sqlite3_mutex_leave(mutex);
+        sqlite3_mutex_leave(mutex);
+        assert_eq!(sqlite3_mutex_held(mutex), 0);
+        sqlite3_mutex_free(mutex);
+
+        // A fast mutex is not recursive: a second try reports busy.
+        let fast = sqlite3_mutex_alloc(0);
+        assert!(!fast.is_null());
+        sqlite3_mutex_enter(fast);
+        assert_eq!(
+            sqlite3_mutex_try(fast),
+            rusty_sqlite_ffi::SQLITE_BUSY
+        );
+        assert_eq!(sqlite3_mutex_held(fast), 1);
+        sqlite3_mutex_leave(fast);
+        sqlite3_mutex_free(fast);
+
+        // Static mutexes are shared and never freed.
+        let main = sqlite3_mutex_alloc(2);
+        assert_eq!(main, sqlite3_mutex_alloc(2));
+        sqlite3_mutex_enter(main);
+        sqlite3_mutex_leave(main);
+        assert!(sqlite3_mutex_alloc(-1).is_null());
     }
 }
 
@@ -505,5 +530,52 @@ fn library_identity_and_value_types() {
         assert!(!buffer.is_null());
         assert_eq!(sqlite3_msize(buffer), 24);
         sqlite3_free(buffer);
+    }
+}
+
+#[test]
+fn in_memory_connections_are_memory_backed() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+        let name = sqlite3_db_filename(db, ptr::null());
+        assert!(!name.is_null());
+        // SAFETY: sqlite3_db_filename returns a NUL-terminated string.
+        assert_eq!(CStr::from_ptr(name).to_bytes(), b"");
+
+        // A fresh in-memory database serializes to a valid one-page image.
+        let mut size: i64 = 0;
+        let image = sqlite3_serialize(db, ptr::null(), &mut size, 0);
+        assert!(!image.is_null());
+        assert_eq!(size, 4096);
+
+        assert_eq!(exec(db, "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1)"), SQLITE_OK);
+        let other = open_memory();
+        assert_eq!(scalar_i64(other, "SELECT count(*) FROM sqlite_master"), 0);
+        assert_eq!(
+            exec(other, "CREATE TABLE u(b); INSERT INTO u VALUES(2)"),
+            SQLITE_OK
+        );
+        assert_eq!(scalar_i64(db, "SELECT sum(a) FROM t"), 1);
+        assert_eq!(scalar_i64(other, "SELECT sum(b) FROM u"), 2);
+
+        // Deserializing a corrupt image fails without damaging the database.
+        let bad = c("not a database image");
+        assert_eq!(
+            sqlite3_deserialize(
+                db,
+                ptr::null(),
+                bad.as_ptr().cast_mut().cast(),
+                bad.as_bytes().len() as i64,
+                bad.as_bytes().len() as i64,
+                0
+            ),
+            SQLITE_NOTADB
+        );
+        assert_eq!(scalar_i64(db, "SELECT sum(a) FROM t"), 1);
+
+        sqlite3_free(image.cast());
+        assert_eq!(sqlite3_close(other), SQLITE_OK);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
     }
 }

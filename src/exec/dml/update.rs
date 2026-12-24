@@ -314,6 +314,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     return Err(Error::Conflict {
                         action: other,
                         message,
+                        primary_key: true,
                     });
                 }
             }
@@ -384,6 +385,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     return Err(Error::Conflict {
                         action: other,
                         message,
+                        primary_key: false,
                     });
                 }
             }
@@ -664,12 +666,13 @@ pub(in crate::exec) fn execute_update_without_rowid(
                 other => {
                     let message =
                         match without_rowid_source_error(source, &update.table, def, &indexes) {
-                            Error::Constraint(message) => message,
+                            Error::Constraint(message) | Error::PrimaryKey(message) => message,
                             other => return Err(other),
                         };
                     return Err(Error::Conflict {
                         action: other,
                         message,
+                        primary_key: matches!(source, ConflictSource::Rowid),
                     });
                 }
             }

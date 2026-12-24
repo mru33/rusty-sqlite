@@ -118,8 +118,11 @@ pub unsafe extern "C" fn sqlite3_exec(
                     let stop =
                         unsafe { callback(arg, count, names.as_mut_ptr(), values.as_mut_ptr()) };
                     if stop != 0 {
-                        // SAFETY: stmt is live and finalized once.
-                        unsafe { sqlite3_finalize(stmt) };
+                        // SAFETY: stmt is live and finalized once; db is live.
+                        unsafe {
+                            sqlite3_finalize(stmt);
+                            (*db).set_error(SQLITE_ABORT, "callback requested query abort");
+                        }
                         return SQLITE_ABORT;
                     }
                 }

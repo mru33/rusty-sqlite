@@ -1,17 +1,19 @@
 //! `sqlite3_backup`: copy one open database into another.
 //!
 //! The engine exposes pages through [`Pager::read_page`], so a backup copies
-//! the source image page by page into a temporary file next to the
-//! destination. When every page is copied, the destination pager is dropped,
-//! the image is renamed over the destination file, and the pager is reopened.
-//! This is a real page copy, not a SQL dump, so it preserves the schema, the
-//! page size and every internal b-tree exactly.
+//! the source image page by page. File destinations stage the image in a
+//! temporary file next to the destination and rename it into place when every
+//! page is copied; in-memory destinations build the image in memory and
+//! install it into a fresh in-memory pager. This is a real page copy, not a
+//! SQL dump, so it preserves the schema, the page size and every internal
+//! b-tree exactly.
 //!
 //! Constraints, documented rather than faked:
 //! - only the `main` database of each connection is addressable;
-//! - source and destination must be different connections to different files;
+//! - source and destination must be different connections (and different files
+//!   when both are file-backed);
 //! - no statement may be active on the destination while the backup runs,
-//!   because the destination pager is reopened at completion;
+//!   because the destination pager is replaced at completion;
 //! - the destination must be writable.
 
 use core::ffi::{c_char, c_int};
@@ -34,8 +36,12 @@ use crate::{
 pub struct sqlite3_backup {
     dest: *mut sqlite3,
     source: *mut sqlite3,
-    dest_path: PathBuf,
-    temp_path: PathBuf,
+    /// Destination file path, or `None` when the destination is in memory.
+    dest_path: Option<PathBuf>,
+    /// Temporary file for a file destination.
+    temp_path: Option<PathBuf>,
+    /// Complete source image for an in-memory destination.
+    image: Vec<u8>,
     page_count: u32,
     remaining: u32,
     next_page: u32,
@@ -46,7 +52,9 @@ pub struct sqlite3_backup {
 impl Drop for sqlite3_backup {
     fn drop(&mut self) {
         // After a successful install the temporary file no longer exists.
-        let _ = std::fs::remove_file(&self.temp_path);
+        if let Some(temp_path) = &self.temp_path {
+            let _ = std::fs::remove_file(temp_path);
+        }
     }
 }
 
@@ -124,21 +132,6 @@ pub unsafe extern "C" fn sqlite3_backup_init(
         );
         return core::ptr::null_mut();
     }
-    let Some(dest_path) = dest_ref.backing_path().map(PathBuf::from) else {
-        dest_ref.set_error(SQLITE_ERROR, "destination has no backing file");
-        return core::ptr::null_mut();
-    };
-    let Some(source_path) = source_ref.backing_path().map(PathBuf::from) else {
-        dest_ref.set_error(SQLITE_ERROR, "source has no backing file");
-        return core::ptr::null_mut();
-    };
-    if dest_path == source_path {
-        dest_ref.set_error(
-            SQLITE_ERROR,
-            "source and destination refer to the same file",
-        );
-        return core::ptr::null_mut();
-    }
     let Some(dest_pager) = dest_ref.pager.as_ref() else {
         dest_ref.set_error(SQLITE_MISUSE, "destination connection is not open");
         return core::ptr::null_mut();
@@ -147,28 +140,44 @@ pub unsafe extern "C" fn sqlite3_backup_init(
         dest_ref.set_error(SQLITE_ERROR, "destination database is read-only");
         return core::ptr::null_mut();
     }
+    let dest_path = dest_pager.path().map(PathBuf::from);
     let Some(source_pager) = source_ref.pager.as_ref() else {
         dest_ref.set_error(SQLITE_MISUSE, "source connection is not open");
         return core::ptr::null_mut();
     };
-    let page_count = source_pager.db_size_pages();
-
-    let temp_path = backup_path(&dest_path);
-    if let Err(err) = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temp_path)
+    if let (Some(dest_path), Some(source_path)) = (&dest_path, source_pager.path())
+        && dest_path.as_path() == source_path
     {
-        dest_ref.set_error(code_for(&err.into()), "could not create backup file");
+        dest_ref.set_error(
+            SQLITE_ERROR,
+            "source and destination refer to the same file",
+        );
         return core::ptr::null_mut();
     }
+    let page_count = source_pager.db_size_pages();
+
+    let temp_path = if let Some(dest_path) = &dest_path {
+        let temp_path = backup_path(dest_path);
+        if let Err(err) = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp_path)
+        {
+            dest_ref.set_error(code_for(&err.into()), "could not create backup file");
+            return core::ptr::null_mut();
+        }
+        Some(temp_path)
+    } else {
+        None
+    };
 
     Box::into_raw(Box::new(sqlite3_backup {
         dest,
         source,
         dest_path,
         temp_path,
+        image: Vec::new(),
         page_count,
         remaining: page_count,
         next_page: 1,
@@ -183,11 +192,19 @@ impl sqlite3_backup {
         // SAFETY: dest is a live connection for the lifetime of the backup
         // per the C API contract.
         let dest = unsafe { &mut *self.dest };
-        // Dropping the pager releases its file lock before we replace the file.
-        drop(dest.pager.take());
-        remove_sidecars(&self.dest_path);
-        std::fs::rename(&self.temp_path, &self.dest_path)?;
-        dest.pager = Some(Pager::open_or_create(&self.dest_path)?);
+        if let Some(dest_path) = &self.dest_path {
+            let temp_path = self
+                .temp_path
+                .as_ref()
+                .expect("file backup has a temporary file");
+            // Dropping the pager releases its file lock before we replace the file.
+            drop(dest.pager.take());
+            remove_sidecars(dest_path);
+            std::fs::rename(temp_path, dest_path)?;
+            dest.pager = Some(Pager::open_or_create(dest_path)?);
+        } else {
+            dest.pager = Some(Pager::open_memory_image(&self.image)?);
+        }
         dest.reset_filename_object();
         Ok(())
     }
@@ -232,21 +249,32 @@ pub unsafe extern "C" fn sqlite3_backup_step(backup: *mut sqlite3_backup, n_page
         backup.done = true;
         return SQLITE_MISUSE;
     };
-    let mut file = match OpenOptions::new().append(true).open(&backup.temp_path) {
-        Ok(file) => file,
-        Err(err) => {
-            let code = code_for(&err.into());
-            // SAFETY: dest is live for the backup's lifetime.
-            unsafe { &mut *backup.dest }.set_error(code, "could not open backup file");
-            backup.rc = code;
-            backup.done = true;
-            return code;
+    let mut file = if let Some(temp_path) = &backup.temp_path {
+        match OpenOptions::new().append(true).open(temp_path) {
+            Ok(file) => Some(file),
+            Err(err) => {
+                let code = code_for(&err.into());
+                // SAFETY: dest is live for the backup's lifetime.
+                unsafe { &mut *backup.dest }.set_error(code, "could not open backup file");
+                backup.rc = code;
+                backup.done = true;
+                return code;
+            }
         }
+    } else {
+        None
     };
     for _ in 0..wanted {
         match source_pager.read_page(backup.next_page) {
             Ok(page) => {
-                if let Err(err) = file.write_all(&page) {
+                let written = match file.as_mut() {
+                    Some(file) => file.write_all(&page),
+                    None => {
+                        backup.image.extend_from_slice(&page);
+                        Ok(())
+                    }
+                };
+                if let Err(err) = written {
                     let code = code_for(&err.into());
                     // SAFETY: dest is live for the backup's lifetime.
                     unsafe { &mut *backup.dest }.set_error(code, "could not write backup file");

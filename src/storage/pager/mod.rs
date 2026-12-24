@@ -1085,7 +1085,7 @@ impl Pager {
     /// SQLite only runs the commit hook for write transactions, so a
     /// read-only statement in autocommit mode must not fire it.
     fn has_writes(&self) -> bool {
-        !self.dirty.is_empty()
+        self.has_uncommitted_changes()
             || self
                 .attached
                 .iter()

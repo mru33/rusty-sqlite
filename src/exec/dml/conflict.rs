@@ -2,12 +2,21 @@
 use super::*;
 
 pub(in crate::exec) fn unique_constraint_error(table: &str, columns: &[String]) -> Error {
+    Error::Constraint(unique_constraint_message(table, columns))
+}
+
+/// The UNIQUE constraint error for a primary key or rowid conflict.
+pub(in crate::exec) fn primary_key_constraint_error(table: &str, columns: &[String]) -> Error {
+    Error::PrimaryKey(unique_constraint_message(table, columns))
+}
+
+fn unique_constraint_message(table: &str, columns: &[String]) -> String {
     let list = columns
         .iter()
         .map(|column| format!("{table}.{column}"))
         .collect::<Vec<_>>()
         .join(", ");
-    Error::Constraint(format!("UNIQUE constraint failed: {list}"))
+    format!("UNIQUE constraint failed: {list}")
 }
 
 /// Checks the rowid alias first, then the unique indexes newest-first.
@@ -24,7 +33,7 @@ pub(in crate::exec) fn check_rowid_conflict(
             || "rowid".to_owned(),
             |index| def.columns[index].name.clone(),
         );
-        return Err(unique_constraint_error(table, &[column]));
+        return Err(primary_key_constraint_error(table, &[column]));
     }
     Ok(())
 }
@@ -491,7 +500,16 @@ pub(in crate::exec) fn upsert_update(
 /// Turns a constraint error into one carrying a conflict action.
 pub(in crate::exec) fn as_conflict(err: Error, action: ConflictAction) -> Error {
     match err {
-        Error::Constraint(message) => Error::Conflict { action, message },
+        Error::Constraint(message) => Error::Conflict {
+            action,
+            message,
+            primary_key: false,
+        },
+        Error::PrimaryKey(message) => Error::Conflict {
+            action,
+            message,
+            primary_key: true,
+        },
         other => other,
     }
 }
