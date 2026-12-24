@@ -559,3 +559,90 @@ pub unsafe extern "C" fn sqlite3_collation_needed16(
     refresh_collation_needed(db);
     SQLITE_OK
 }
+
+/// Callback installed by [`sqlite3_overload_function`]: calling it is an
+/// error, exactly like SQLite's `sqlite3InvalidFunction`.
+unsafe extern "C" fn invalid_function(
+    context: *mut sqlite3_context,
+    _argc: c_int,
+    _argv: *mut *mut sqlite3_value,
+) {
+    // SAFETY: the context is live and its user data is the name registered by
+    // sqlite3_overload_function (a NUL-terminated copy).
+    let name = unsafe { crate::sqlite3_user_data(context) };
+    let name = if name.is_null() {
+        String::new()
+    } else {
+        // SAFETY: the pointer is a NUL-terminated string while registered.
+        unsafe { CStr::from_ptr(name.cast()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let message = CString::new(format!(
+        "unable to use function {name} in the requested context"
+    ))
+    .unwrap_or_default();
+    // SAFETY: context is live and the message outlives the call.
+    unsafe { crate::sqlite3_result_error(context, message.as_ptr(), -1) };
+}
+
+/// Declares a function that may be overloaded for index use
+/// (`sqlite3_overload_function`).
+///
+/// If a function with this name and argument count already exists, nothing
+/// happens. Otherwise a placeholder is registered that raises
+/// `unable to use function ... in the requested context` when called, so
+/// expressions like `CREATE INDEX i ON t(f(x))` can prepare.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection and `name` must be NULL or a valid
+/// NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_overload_function(
+    db: *mut sqlite3,
+    name: *const c_char,
+    n_arg: c_int,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    // SAFETY: name is NULL or a valid C string per the caller contract.
+    let Some(name) = (unsafe { required_name(name) }) else {
+        db.set_error(SQLITE_MISUSE, "function name is NULL");
+        return SQLITE_MISUSE;
+    };
+    if n_arg < -2 {
+        db.set_error(SQLITE_MISUSE, "invalid function argument count");
+        return SQLITE_MISUSE;
+    }
+    if db
+        .functions
+        .keys()
+        .any(|(existing, count, _)| existing.eq_ignore_ascii_case(&name) && *count == n_arg)
+    {
+        return SQLITE_OK;
+    }
+    let name_copy = crate::memory::alloc_bytes(name.as_bytes());
+    if name_copy.is_null() {
+        return crate::SQLITE_NOMEM;
+    }
+    let name_c = CString::new(name).unwrap_or_default();
+    // SAFETY: every pointer is valid; the copy is freed by the destructor
+    // when the registration is replaced or the connection closes.
+    unsafe {
+        sqlite3_create_function_v2(
+            db,
+            name_c.as_ptr(),
+            n_arg,
+            crate::SQLITE_UTF8,
+            name_copy.cast(),
+            Some(invalid_function),
+            None,
+            None,
+            Some(crate::memory::sqlite3_free),
+        )
+    }
+}

@@ -233,6 +233,7 @@ int sqlite3_create_collation_v2(
 int sqlite3_create_collation(
     sqlite3 *db, const char *zName, int eTextRep, void *pArg,
     int (*xCompare)(void *, int, const void *, int, const void *));
+int sqlite3_overload_function(sqlite3 *db, const char *zFuncName, int nArg);
 int sqlite3_collation_needed(
     sqlite3 *db, void *pArg,
     void (*xNeeded)(void *, sqlite3 *, int eTextRep, const char *));

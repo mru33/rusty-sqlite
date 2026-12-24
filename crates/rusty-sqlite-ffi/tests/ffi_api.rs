@@ -13,13 +13,13 @@ use rusty_sqlite_ffi::{
     SQLITE_ABORT, SQLITE_DONE, SQLITE_MISUSE, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_TEXT,
     SQLITE_UTF8, sqlite3, sqlite3_bind_int, sqlite3_bind_parameter_index,
     sqlite3_bind_parameter_name, sqlite3_bind_text, sqlite3_bind_value, sqlite3_bind_zeroblob,
-    sqlite3_busy_timeout, sqlite3_changes, sqlite3_close, sqlite3_column_blob,
-    sqlite3_column_bytes, sqlite3_column_database_name, sqlite3_column_decltype,
-    sqlite3_column_double, sqlite3_column_int, sqlite3_column_int64, sqlite3_column_text,
-    sqlite3_collation_needed, sqlite3_column_type, sqlite3_column_value, sqlite3_context,
-    sqlite3_context_db_handle,
-    sqlite3_create_collation_v2, sqlite3_create_function_v2, sqlite3_data_count, sqlite3_exec,
-    sqlite3_expanded_sql, sqlite3_finalize, sqlite3_free, sqlite3_last_insert_rowid, sqlite3_open,
+    sqlite3_busy_timeout, sqlite3_changes, sqlite3_close, sqlite3_collation_needed,
+    sqlite3_column_blob, sqlite3_column_bytes, sqlite3_column_database_name,
+    sqlite3_column_decltype, sqlite3_column_double, sqlite3_column_int, sqlite3_column_int64,
+    sqlite3_column_text, sqlite3_column_type, sqlite3_column_value, sqlite3_context,
+    sqlite3_context_db_handle, sqlite3_create_collation_v2, sqlite3_create_function_v2,
+    sqlite3_data_count, sqlite3_errmsg, sqlite3_exec, sqlite3_expanded_sql, sqlite3_finalize,
+    sqlite3_free, sqlite3_last_insert_rowid, sqlite3_open, sqlite3_overload_function,
     sqlite3_prepare_v2, sqlite3_result_int64, sqlite3_sql, sqlite3_step, sqlite3_stmt,
     sqlite3_total_changes, sqlite3_user_data, sqlite3_value, sqlite3_value_int64,
 };
@@ -347,6 +347,63 @@ unsafe extern "C" fn on_collation_needed(
 }
 
 #[test]
+fn overload_function_registers_an_invalid_placeholder() {
+    unsafe extern "C" fn square(
+        context: *mut sqlite3_context,
+        argc: core::ffi::c_int,
+        argv: *mut *mut sqlite3_value,
+    ) {
+        let mut value = 0;
+        if argc == 1 && !argv.is_null() {
+            // SAFETY: the engine passes argc valid argument pointers.
+            value = unsafe { sqlite3_value_int64(*argv) };
+        }
+        // SAFETY: context is the live invocation context.
+        unsafe { sqlite3_result_int64(context, value * value) };
+    }
+
+    // SAFETY: handles come from the API; the callback is valid forever.
+    unsafe {
+        let db = open_memory();
+        let name = c("overloaded");
+        assert_eq!(sqlite3_overload_function(db, name.as_ptr(), 1), SQLITE_OK);
+        // A second declaration for the same name and arity is a no-op.
+        assert_eq!(sqlite3_overload_function(db, name.as_ptr(), 1), SQLITE_OK);
+
+        // Calling the placeholder reports SQLite's "requested context" error.
+        assert_eq!(
+            exec(db, "SELECT overloaded(1)"),
+            rusty_sqlite_ffi::SQLITE_ERROR
+        );
+        let message = CStr::from_ptr(sqlite3_errmsg(db))
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            message.contains("unable to use function overloaded"),
+            "{message}"
+        );
+
+        // A real implementation replaces the placeholder.
+        assert_eq!(
+            sqlite3_create_function_v2(
+                db,
+                name.as_ptr(),
+                1,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(square),
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(exec(db, "SELECT overloaded(3)"), SQLITE_OK);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
 fn collation_needed_registers_the_missing_collation() {
     // SAFETY: handles come from the API; callbacks are valid forever.
     unsafe {
@@ -368,10 +425,7 @@ fn collation_needed_registers_the_missing_collation() {
         assert_eq!(NEEDED.lock().unwrap().as_slice(), ["AUTO"]);
 
         // Once registered, the callback is not asked again.
-        assert_eq!(
-            exec(db, "SELECT 'abc' = 'ABC' COLLATE AUTO"),
-            SQLITE_OK
-        );
+        assert_eq!(exec(db, "SELECT 'abc' = 'ABC' COLLATE AUTO"), SQLITE_OK);
         assert_eq!(NEEDED.lock().unwrap().len(), 1);
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }

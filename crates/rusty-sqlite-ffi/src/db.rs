@@ -75,8 +75,7 @@ pub struct sqlite3 {
     pub(crate) autovacuum_pages: Option<crate::config::AutovacuumEntry>,
     /// Unknown-collation callback (`sqlite3_collation_needed`), its argument
     /// and whether it expects a UTF-16 name.
-    pub(crate) collation_needed:
-        Option<(crate::func::CollationNeededCallback, *mut c_void, bool)>,
+    pub(crate) collation_needed: Option<(crate::func::CollationNeededCallback, *mut c_void, bool)>,
     /// Whether `sqlite3_errcode` should report extended codes.
     pub(crate) extended_result_codes: bool,
     /// Update hook and its argument.
