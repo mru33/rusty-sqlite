@@ -1198,9 +1198,47 @@ fn literal_value(literal: &Literal) -> Value {
     }
 }
 
+/// Prefix of a table qualifier that refers to an enclosing scope by depth,
+/// used when substituting select-list aliases into nested queries.
+const OUTER_SCOPE_MARKER: char = '\u{1}';
+
+/// Splits a table qualifier into the number of enclosing scopes to skip and
+/// the actual table name.
+pub(crate) fn outer_column_table(table: &str) -> (usize, &str) {
+    let Some(rest) = table.strip_prefix(OUTER_SCOPE_MARKER) else {
+        return (0, table);
+    };
+    let Some((depth, name)) = rest.split_once(':') else {
+        return (0, table);
+    };
+    match depth.parse::<usize>() {
+        Ok(depth) => (depth, name),
+        Err(_) => (0, table),
+    }
+}
+
+/// Marks a table qualifier as referring one scope further out.
+pub(crate) fn mark_outer_table(table: &str) -> String {
+    let (depth, name) = outer_column_table(table);
+    format!("{OUTER_SCOPE_MARKER}{}:{name}", depth + 1)
+}
+
 fn resolve_column(table: Option<&str>, name: &str, context: &RowContext<'_>) -> Result<Value> {
+    let (skip, table) = match table {
+        Some(table) => {
+            let (skip, actual) = outer_column_table(table);
+            (skip, Some(actual))
+        }
+        None => (0, None),
+    };
     let mut scope = Some(context);
+    let mut skipped = 0usize;
     while let Some(current) = scope {
+        if skipped < skip {
+            skipped += 1;
+            scope = current.outer;
+            continue;
+        }
         match resolve_column_in_scope(table, name, current)? {
             Some(value) => return Ok(value),
             None => scope = current.outer,
@@ -1475,8 +1513,21 @@ fn lookup_collation(
     name: &str,
     context: &RowContext<'_>,
 ) -> Option<Collation> {
+    let (skip, table) = match table {
+        Some(table) => {
+            let (skip, actual) = outer_column_table(table);
+            (skip, Some(actual))
+        }
+        None => (0, None),
+    };
     let mut scope = Some(context);
+    let mut skipped = 0usize;
     while let Some(current) = scope {
+        if skipped < skip {
+            skipped += 1;
+            scope = current.outer;
+            continue;
+        }
         let found = match table {
             Some(qualifier) => current
                 .tables
@@ -1555,8 +1606,21 @@ pub(crate) fn expression_affinity(expr: &Expr, context: &RowContext<'_>) -> Opti
 
 /// Column affinity, searching enclosing scopes.
 fn lookup_affinity(table: Option<&str>, name: &str, context: &RowContext<'_>) -> Option<Affinity> {
+    let (skip, table) = match table {
+        Some(table) => {
+            let (skip, actual) = outer_column_table(table);
+            (skip, Some(actual))
+        }
+        None => (0, None),
+    };
     let mut scope = Some(context);
+    let mut skipped = 0usize;
     while let Some(current) = scope {
+        if skipped < skip {
+            skipped += 1;
+            scope = current.outer;
+            continue;
+        }
         let found = if let Some(qualifier) = table {
             let mut found = None;
             let mut count = 0usize;

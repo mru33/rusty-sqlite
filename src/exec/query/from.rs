@@ -1659,6 +1659,11 @@ fn flatten_derived_tables(pager: &mut Pager, select: &mut Select) -> Result<()> 
     loop {
         let mut changed = false;
         for position in 0..select.from.len() {
+            // A view body is not correlated with the enclosing query, so it
+            // keeps its own scope instead of being flattened into it.
+            if select.from[position].is_view {
+                continue;
+            }
             // Flatten nested derived tables from the inside out first.
             if let TableSource::Subquery(query) = &mut select.from[position].source
                 && let Query::Select(inner) = query.as_mut()
@@ -1834,9 +1839,12 @@ fn flatten_derived_table(pager: &mut Pager, select: &mut Select, position: usize
         match item {
             SelectItem::Wildcard(_) => {
                 for (name, expr) in &outputs {
-                    let expr = rewrite_expr(expr, &resolve);
+                    // The output expression already reads the inner table's
+                    // columns, so it is not rewritten here: a column whose
+                    // name matches an output name would otherwise be
+                    // replaced by the output expression itself.
                     new_items.push(SelectItem::Expr {
-                        expr,
+                        expr: expr.clone(),
                         alias: Some(name.clone()),
                     });
                 }

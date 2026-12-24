@@ -124,6 +124,7 @@ pub(in crate::exec) fn column_may_resolve_outer(
     name: &str,
     context: &RowContext<'_>,
 ) -> bool {
+    let table = table.map(|table| eval::outer_column_table(table).1);
     let mut scope = Some(context);
     while let Some(current) = scope {
         let matches = match table {
@@ -414,8 +415,10 @@ fn select_scope_columns(pager: &mut Pager, select: &Select) -> Vec<(String, Vec<
     scope
 }
 
-/// Qualifies a bare column reference with the one outer table that has it.
+/// Qualifies each bare column reference with the one outer table that has it.
+#[allow(clippy::too_many_lines)]
 fn qualify_alias(expr: &Expr, outer_scope: &[(String, Vec<String>)]) -> Option<Expr> {
+    let recurse = |expr: &Expr| qualify_alias(expr, outer_scope);
     match expr {
         Expr::Column { table: None, name } => {
             let mut found: Option<&str> = None;
@@ -435,10 +438,267 @@ fn qualify_alias(expr: &Expr, outer_scope: &[(String, Vec<String>)]) -> Option<E
                 name: name.clone(),
             })
         }
-        Expr::Parenthesized(inner) => {
-            qualify_alias(inner, outer_scope).map(|inner| Expr::Parenthesized(Box::new(inner)))
-        }
+        Expr::Column { table: Some(_), .. }
+        | Expr::Literal(_)
+        | Expr::Parameter(_)
+        | Expr::TriggerValue { .. } => Some(expr.clone()),
+        Expr::Parenthesized(inner) => Some(Expr::Parenthesized(Box::new(recurse(inner)?))),
+        Expr::Unary { op, expr } => Some(Expr::Unary {
+            op: *op,
+            expr: Box::new(recurse(expr)?),
+        }),
+        Expr::Binary { left, op, right } => Some(Expr::Binary {
+            left: Box::new(recurse(left)?),
+            op: *op,
+            right: Box::new(recurse(right)?),
+        }),
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => Some(Expr::Between {
+            expr: Box::new(recurse(expr)?),
+            low: Box::new(recurse(low)?),
+            high: Box::new(recurse(high)?),
+            not: *not,
+        }),
+        Expr::InList { expr, list, not } => Some(Expr::InList {
+            expr: Box::new(recurse(expr)?),
+            list: list.iter().map(recurse).collect::<Option<Vec<_>>>()?,
+            not: *not,
+        }),
+        Expr::Function {
+            name,
+            args,
+            distinct,
+            order_by,
+        } => Some(Expr::Function {
+            name: name.clone(),
+            args: args.iter().map(recurse).collect::<Option<Vec<_>>>()?,
+            distinct: *distinct,
+            order_by: order_by.clone(),
+        }),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => Some(Expr::Like {
+            expr: Box::new(recurse(expr)?),
+            pattern: Box::new(recurse(pattern)?),
+            escape: match escape.as_ref() {
+                Some(escape) => Some(Box::new(recurse(escape)?)),
+                None => None,
+            },
+        }),
+        Expr::Cast { expr, type_name } => Some(Expr::Cast {
+            expr: Box::new(recurse(expr)?),
+            type_name: type_name.clone(),
+        }),
+        Expr::Collate { expr, collation } => Some(Expr::Collate {
+            expr: Box::new(recurse(expr)?),
+            collation: collation.clone(),
+        }),
+        Expr::Row(items) => Some(Expr::Row(
+            items.iter().map(recurse).collect::<Option<Vec<_>>>()?,
+        )),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => Some(Expr::Case {
+            base: match base.as_ref() {
+                Some(base) => Some(Box::new(recurse(base)?)),
+                None => None,
+            },
+            whens: whens
+                .iter()
+                .map(|(when, then)| Some((recurse(when)?, recurse(then)?)))
+                .collect::<Option<Vec<_>>>()?,
+            else_expr: match else_expr.as_ref() {
+                Some(expr) => Some(Box::new(recurse(expr)?)),
+                None => None,
+            },
+        }),
         _ => None,
+    }
+}
+
+/// Marks every qualified column in an alias expression as referring one scope
+/// further out.
+#[allow(clippy::too_many_lines)]
+fn mark_outer_expr(expr: &Expr) -> Expr {
+    let recurse = mark_outer_expr;
+    match expr {
+        Expr::Column {
+            table: Some(table),
+            name,
+        } => Expr::Column {
+            table: Some(eval::mark_outer_table(table)),
+            name: name.clone(),
+        },
+        Expr::Column { table: None, name } => Expr::Column {
+            table: None,
+            name: name.clone(),
+        },
+        Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::Parameter(parameter) => Expr::Parameter(parameter.clone()),
+        Expr::TriggerValue {
+            literal,
+            collation,
+            affinity,
+        } => Expr::TriggerValue {
+            literal: literal.clone(),
+            collation: collation.clone(),
+            affinity: affinity.clone(),
+        },
+        Expr::Parenthesized(inner) => Expr::Parenthesized(Box::new(recurse(inner))),
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(recurse(expr)),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(recurse(left)),
+            op: *op,
+            right: Box::new(recurse(right)),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => Expr::Between {
+            expr: Box::new(recurse(expr)),
+            low: Box::new(recurse(low)),
+            high: Box::new(recurse(high)),
+            not: *not,
+        },
+        Expr::InList { expr, list, not } => Expr::InList {
+            expr: Box::new(recurse(expr)),
+            list: list.iter().map(recurse).collect(),
+            not: *not,
+        },
+        Expr::Function {
+            name,
+            args,
+            distinct,
+            order_by,
+        } => Expr::Function {
+            name: name.clone(),
+            args: args.iter().map(recurse).collect(),
+            distinct: *distinct,
+            order_by: order_by.clone(),
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => Expr::Like {
+            expr: Box::new(recurse(expr)),
+            pattern: Box::new(recurse(pattern)),
+            escape: escape.as_ref().map(|escape| Box::new(recurse(escape))),
+        },
+        Expr::Cast { expr, type_name } => Expr::Cast {
+            expr: Box::new(recurse(expr)),
+            type_name: type_name.clone(),
+        },
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(recurse(expr)),
+            collation: collation.clone(),
+        },
+        Expr::Row(items) => Expr::Row(items.iter().map(recurse).collect()),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => Expr::Case {
+            base: base.as_ref().map(|base| Box::new(recurse(base))),
+            whens: whens
+                .iter()
+                .map(|(when, then)| (recurse(when), recurse(then)))
+                .collect(),
+            else_expr: else_expr.as_ref().map(|expr| Box::new(recurse(expr))),
+        },
+        Expr::Raise { action, message } => Expr::Raise {
+            action: *action,
+            message: message.as_ref().map(|message| Box::new(recurse(message))),
+        },
+        Expr::Filter { function, filter } => Expr::Filter {
+            function: Box::new(recurse(function)),
+            filter: Box::new(recurse(filter)),
+        },
+        Expr::InTable {
+            expr,
+            table,
+            function_args,
+            not,
+        } => Expr::InTable {
+            expr: Box::new(recurse(expr)),
+            table: table.clone(),
+            function_args: function_args
+                .as_ref()
+                .map(|args| args.iter().map(recurse).collect()),
+            not: *not,
+        },
+        // Subqueries and windows have their own scopes; leave them alone.
+        other => other.clone(),
+    }
+}
+
+/// Whether an alias expression carries an outer-scope marker.
+fn aliases_have_marker(aliases: &[(String, Expr)]) -> bool {
+    fn has(expr: &Expr) -> bool {
+        match expr {
+            Expr::Column {
+                table: Some(table), ..
+            } => eval::outer_column_table(table).0 > 0,
+            Expr::Parenthesized(inner)
+            | Expr::Unary { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. } => has(inner),
+            Expr::Binary { left, right, .. } => has(left) || has(right),
+            Expr::Between {
+                expr, low, high, ..
+            } => has(expr) || has(low) || has(high),
+            Expr::InList { expr, list, .. } => has(expr) || list.iter().any(has),
+            Expr::Function { args, .. } => args.iter().any(has),
+            Expr::Like {
+                expr,
+                pattern,
+                escape,
+            } => has(expr) || has(pattern) || escape.as_deref().is_some_and(has),
+            Expr::Row(items) => items.iter().any(has),
+            Expr::Case {
+                base,
+                whens,
+                else_expr,
+            } => {
+                base.as_deref().is_some_and(has)
+                    || whens.iter().any(|(when, then)| has(when) || has(then))
+                    || else_expr.as_deref().is_some_and(has)
+            }
+            _ => false,
+        }
+    }
+    aliases.iter().any(|(_, expr)| has(expr))
+}
+
+/// Marks aliases for a nested subquery scope.
+fn mark_aliases(aliases: &[(String, Expr)]) -> Vec<(String, Expr)> {
+    aliases
+        .iter()
+        .map(|(name, expr)| (name.clone(), mark_outer_expr(expr)))
+        .collect()
+}
+
+/// Marks aliases for a FROM-clause subquery or CTE body: those do not see the
+/// current query's own FROM scope, so an unmarked alias becomes one level out,
+/// while an already-marked alias keeps its depth.
+fn from_subquery_aliases(aliases: &[(String, Expr)]) -> Vec<(String, Expr)> {
+    if aliases_have_marker(aliases) {
+        aliases.to_vec()
+    } else {
+        mark_aliases(aliases)
     }
 }
 
@@ -597,28 +857,38 @@ fn resolve_aliases_scoped(
                 .transpose()?,
             window: resolve_window_aliases(pager, window, aliases, shadow)?,
         },
-        Expr::Subquery(query) => match trivial_scalar_query(query) {
-            // `(SELECT x)` with no FROM is just `x`, so it can be inlined and
-            // its column references resolved against the outer select. Keep
-            // the parentheses so an integer result is not read as an ordinal.
-            Some(inner) => Expr::Parenthesized(Box::new(recurse(pager, inner)?)),
-            None => Expr::Subquery(Box::new(resolve_query_aliases(
-                pager, query, aliases, shadow,
-            )?)),
-        },
-        Expr::Exists { subquery, not } => Expr::Exists {
-            subquery: Box::new(resolve_query_aliases(pager, subquery, aliases, shadow)?),
-            not: *not,
-        },
+        // `(SELECT x)` with no FROM is just `x`, so it can be inlined and its
+        // column references resolved against the outer select. Keep the
+        // parentheses so an integer result is not read as an ordinal.
+        Expr::Subquery(query) => {
+            if let Some(inner) = trivial_scalar_query(query) {
+                Expr::Parenthesized(Box::new(recurse(pager, inner)?))
+            } else {
+                let nested = mark_aliases(aliases);
+                Expr::Subquery(Box::new(resolve_query_aliases(
+                    pager, query, &nested, shadow,
+                )?))
+            }
+        }
+        Expr::Exists { subquery, not } => {
+            let nested = mark_aliases(aliases);
+            Expr::Exists {
+                subquery: Box::new(resolve_query_aliases(pager, subquery, &nested, shadow)?),
+                not: *not,
+            }
+        }
         Expr::InSubquery {
             expr,
             subquery,
             not,
-        } => Expr::InSubquery {
-            expr: Box::new(recurse(pager, expr)?),
-            subquery: Box::new(resolve_query_aliases(pager, subquery, aliases, shadow)?),
-            not: *not,
-        },
+        } => {
+            let nested = mark_aliases(aliases);
+            Expr::InSubquery {
+                expr: Box::new(recurse(pager, expr)?),
+                subquery: Box::new(resolve_query_aliases(pager, subquery, &nested, shadow)?),
+                not: *not,
+            }
+        }
         Expr::Filter { function, filter } => Expr::Filter {
             function: Box::new(recurse(pager, function)?),
             filter: Box::new(recurse(pager, filter)?),
@@ -691,8 +961,9 @@ fn resolve_query_aliases(
                 inner.extend(columns.into_iter().map(|name| name.to_ascii_lowercase()));
             }
             if let Some(with) = &mut compound.with {
+                let cte_aliases = from_subquery_aliases(aliases);
                 for cte in &mut with.ctes {
-                    *cte.body = resolve_query_aliases(pager, &cte.body, aliases, &inner)?;
+                    *cte.body = resolve_query_aliases(pager, &cte.body, &cte_aliases, &inner)?;
                 }
             }
             for part in &mut compound.parts {
@@ -732,8 +1003,9 @@ fn resolve_select_aliases(
         }
     }
     if let Some(with) = &mut select.with {
+        let cte_aliases = from_subquery_aliases(aliases);
         for cte in &mut with.ctes {
-            *cte.body = resolve_query_aliases(pager, &cte.body, aliases, shadow)?;
+            *cte.body = resolve_query_aliases(pager, &cte.body, &cte_aliases, shadow)?;
         }
     }
     for table in &mut select.from {
@@ -747,16 +1019,18 @@ fn resolve_select_aliases(
                 if table.is_view {
                     **query = resolve_query_aliases(pager, query, &[], &HashSet::new())?;
                 } else {
-                    **query = resolve_query_aliases(pager, query, aliases, shadow)?;
+                    let nested = from_subquery_aliases(aliases);
+                    **query = resolve_query_aliases(pager, query, &nested, shadow)?;
                 }
             }
             TableSource::RecursiveCte(cte) => {
-                *cte.initial = resolve_query_aliases(pager, &cte.initial, aliases, shadow)?;
+                let nested = from_subquery_aliases(aliases);
+                *cte.initial = resolve_query_aliases(pager, &cte.initial, &nested, shadow)?;
                 let mut recursive = shadow.clone();
                 if let Some(columns) = query_column_names(pager, &cte.initial) {
                     recursive.extend(columns.into_iter().map(|name| name.to_ascii_lowercase()));
                 }
-                *cte.term = resolve_query_aliases(pager, &cte.term, aliases, &recursive)?;
+                *cte.term = resolve_query_aliases(pager, &cte.term, &nested, &recursive)?;
                 for term in &mut cte.order_by {
                     term.expr = resolve_aliases_scoped(pager, &term.expr, aliases, &recursive)?;
                 }

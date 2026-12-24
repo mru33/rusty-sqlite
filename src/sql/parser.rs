@@ -3755,7 +3755,7 @@ impl<'a> Parser<'a> {
 
         let mut without_rowid = false;
         let mut strict = false;
-        // Table options may appear in either order, comma separated.
+        // Table options may appear in either order, separated by commas.
         loop {
             if self.eat_keyword(Keyword::Without) {
                 match self.advance() {
@@ -3769,7 +3769,21 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             }
-            self.eat_punct(Punct::Comma);
+            if self.eat_punct(Punct::Comma) {
+                if !matches!(
+                    self.peek(),
+                    TokenKind::Keyword(Keyword::Without | Keyword::Strict)
+                ) {
+                    return self.syntax_near(&self.peek().clone());
+                }
+            } else if matches!(
+                self.peek(),
+                TokenKind::Keyword(Keyword::Without | Keyword::Strict)
+            ) {
+                return self.syntax_near(&self.peek().clone());
+            } else {
+                break;
+            }
         }
         if without_rowid {
             for column in &mut columns {
@@ -3814,8 +3828,6 @@ impl<'a> Parser<'a> {
                 return Err(only_integer_pk());
             }
         }
-
-        self.eat_keyword(Keyword::Strict);
 
         if strict {
             for pk in &primary_key {
