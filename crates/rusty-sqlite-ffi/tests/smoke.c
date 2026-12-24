@@ -74,15 +74,20 @@ int main(void) {
         check(sqlite3_step(stmt), SQLITE_DONE, "step INSERT 2", db);
     }
     check(sqlite3_finalize(stmt), SQLITE_OK, "finalize INSERT", db);
-    if (tail != NULL && strncmp(tail, "SELECT", 6) != 0) {
-        fprintf(stderr, "FAIL pzTail: got '%s'\n", tail);
+    if (tail != NULL) {
+        while (*tail == ' ' || *tail == '\t' || *tail == '\n') {
+            tail++;
+        }
+    }
+    if (tail == NULL || strncmp(tail, "SELECT", 6) != 0) {
+        fprintf(stderr, "FAIL pzTail: got '%s'\n", tail ? tail : "(null)");
         failures++;
     }
 
     rc = sqlite3_prepare_v2(db, "SELECT a, b FROM t ORDER BY a", -1, &stmt, NULL);
     check(rc, SQLITE_OK, "prepare SELECT", db);
     int rows = 0;
-    while (rc == SQLITE_OK && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         int a = sqlite3_column_int(stmt, 0);
         const unsigned char *b = sqlite3_column_text(stmt, 1);
         printf("row %d: a=%d b=%s\n", rows, a, b ? (const char *)b : "(null)");

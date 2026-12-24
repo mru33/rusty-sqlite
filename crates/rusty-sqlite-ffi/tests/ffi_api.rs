@@ -18,7 +18,7 @@ use rusty_sqlite_ffi::{
     sqlite3_column_blob, sqlite3_column_bytes, sqlite3_column_database_name,
     sqlite3_column_decltype, sqlite3_column_double, sqlite3_column_int, sqlite3_column_int64,
     sqlite3_column_text, sqlite3_column_type, sqlite3_column_value, sqlite3_context,
-    sqlite3_context_db_handle, sqlite3_create_collation_v2, sqlite3_create_function_v2,
+    sqlite3_context_db_handle, sqlite3_create_collation_v2, sqlite3_create_function_v2, sqlite3_create_window_function,
     sqlite3_data_count, sqlite3_errmsg, sqlite3_exec, sqlite3_expanded_sql, sqlite3_finalize,
     sqlite3_free, sqlite3_last_insert_rowid, sqlite3_open, sqlite3_overload_function,
     sqlite3_prepare_v2, sqlite3_result_int64, sqlite3_sql, sqlite3_step, sqlite3_stmt,
@@ -848,6 +848,62 @@ fn column_text_of_text_value() {
         );
         assert_eq!(sqlite3_column_bytes(stmt, 0), 3);
         assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn window_function_registration_is_stored_and_destroyed() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static DESTROYED: AtomicI32 = AtomicI32::new(0);
+    unsafe extern "C" fn step(
+        _ctx: *mut sqlite3_context,
+        _argc: core::ffi::c_int,
+        _argv: *mut *mut sqlite3_value,
+    ) {
+    }
+    unsafe extern "C" fn value(ctx: *mut sqlite3_context) {
+        // SAFETY: ctx is the live invocation context.
+        unsafe { sqlite3_result_int64(ctx, 0) };
+    }
+    unsafe extern "C" fn destroy(_pointer: *mut core::ffi::c_void) {
+        DESTROYED.fetch_add(1, Ordering::SeqCst);
+    }
+    // SAFETY: handles come from the API; callbacks are valid for the process.
+    unsafe {
+        let db = open_memory();
+        let name = c("mywin");
+        assert_eq!(
+            sqlite3_create_window_function(
+                db,
+                name.as_ptr(),
+                1,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                Some(step),
+                Some(value),
+                Some(value),
+                Some(step),
+                Some(destroy),
+            ),
+            SQLITE_OK
+        );
+        assert_eq!(
+            sqlite3_create_window_function(
+                db,
+                name.as_ptr(),
+                1,
+                SQLITE_UTF8,
+                ptr::null_mut(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            SQLITE_OK
+        );
+        assert!(DESTROYED.load(Ordering::SeqCst) >= 1);
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }
 }

@@ -64,7 +64,7 @@ Callbacks and extensions:
 
 - Scalar functions: `sqlite3_create_function`,
   `sqlite3_create_function16`, `sqlite3_create_function_v2`,
-  `sqlite3_overload_function` (SQL calls dispatch to the registered `xFunc`;
+  `sqlite3_create_window_function`, `sqlite3_overload_function` (SQL calls dispatch to the registered `xFunc`;
   `xDestroy` runs on replacement and close)
 - Collations: `sqlite3_create_collation`,
   `sqlite3_create_collation16`, `sqlite3_create_collation_v2`,
@@ -164,8 +164,9 @@ The header is [`include/rusty_sqlite3.h`](include/rusty_sqlite3.h).
 - **Dynamic aggregates and window functions are not driven yet.**
   `sqlite3_create_function*` dispatches scalar `xFunc` callbacks, and
   `xDestroy` runs correctly for aggregates and window registrations, but the
-  executor still uses its built-in aggregates for `xStep`/`xFinal`. The
-  `sqlite3_create_window_function` entry point is not exported.
+  executor still uses its built-in aggregates for `xStep`/`xFinal`.
+  `sqlite3_create_window_function` accepts the window callback set and
+  destroys it with the connection, but SQL calls to it are not driven yet.
 - **Change counters are derived, not native.** For ordinary rowid tables the
   FFI layer runs INSERT/UPDATE/DELETE with a hidden `RETURNING rowid`, so
   `sqlite3_changes` and `sqlite3_last_insert_rowid` are exact for the

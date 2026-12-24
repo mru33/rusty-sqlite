@@ -237,6 +237,13 @@ int sqlite3_create_collation_v2(
 int sqlite3_create_collation(
     sqlite3 *db, const char *zName, int eTextRep, void *pArg,
     int (*xCompare)(void *, int, const void *, int, const void *));
+int sqlite3_create_window_function(
+    sqlite3 *db, const char *zFunctionName, int nArg, int eTextRep, void *pApp,
+    void (*xStep)(sqlite3_context *, int, sqlite3_value **),
+    void (*xFinal)(sqlite3_context *),
+    void (*xValue)(sqlite3_context *),
+    void (*xInverse)(sqlite3_context *, int, sqlite3_value **),
+    void (*xDestroy)(void *));
 int sqlite3_overload_function(sqlite3 *db, const char *zFuncName, int nArg);
 int sqlite3_collation_needed(
     sqlite3 *db, void *pArg,
@@ -685,6 +692,11 @@ typedef struct sqlite3_changeset_iter sqlite3_changeset_iter;
 #define SQLITE_SESSION_OBJCONFIG_ROWID 2
 #define SQLITE_SESSION_CONFIG_STRMSIZE 1
 #define SQLITE_CHANGESETSTART_INVERT 0x0002
+#define SQLITE_CHANGESETAPPLY_NOSAVEPOINT 0x0001
+#define SQLITE_CHANGESETAPPLY_INVERT 0x0002
+#define SQLITE_CHANGESETAPPLY_IGNORENOOP 0x0004
+#define SQLITE_CHANGESETAPPLY_FKNOACTION 0x0008
+#define SQLITE_CHANGESETAPPLY_NOUPDATELOOP 0x0010
 #define SQLITE_CHANGESET_DATA 1
 #define SQLITE_CHANGESET_NOTFOUND 2
 #define SQLITE_CHANGESET_CONFLICT 3

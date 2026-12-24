@@ -252,6 +252,39 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
     SQLITE_OK
 }
 
+/// Registers a window function (`sqlite3_create_window_function`).
+///
+/// Window functions use the aggregate `xStep`/`xFinal` pair plus a value and
+/// an inverse callback. As with aggregate registrations, the callbacks and
+/// their `xDestroy` are stored and released with the connection; the executor
+/// still uses its built-in window functions.
+///
+/// # Safety
+///
+/// Follows the callback and argument contract of
+/// [`sqlite3_create_function_v2`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_create_window_function(
+    db: *mut sqlite3,
+    name: *const c_char,
+    n_arg: c_int,
+    text_rep: c_int,
+    app_data: *mut c_void,
+    x_step: XStep,
+    x_final: XFinal,
+    _x_value: Option<unsafe extern "C" fn(*mut sqlite3_context)>,
+    _x_inverse: Option<unsafe extern "C" fn(*mut sqlite3_context, c_int, *mut *mut sqlite3_value)>,
+    x_destroy: XDestroy,
+) -> c_int {
+    // SAFETY: forwarded contract; the extra window callbacks are not needed
+    // until the executor drives dynamic window functions.
+    unsafe {
+        sqlite3_create_function_v2(
+            db, name, n_arg, text_rep, app_data, None, x_step, x_final, x_destroy,
+        )
+    }
+}
+
 /// Reads a NUL-terminated UTF-16 function or collation name.
 ///
 /// # Safety

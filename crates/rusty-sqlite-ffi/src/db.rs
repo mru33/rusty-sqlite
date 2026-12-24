@@ -20,7 +20,6 @@ use crate::{
     SQLITE_OPEN_URI,
     error::{
         SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_MISUSE, SQLITE_OK, code_for, cstring, errstr_bytes,
-        message_for,
     },
     func::{CollationEntry, FunctionEntry},
     hooks::{CommitHook, PreupdateHook, RollbackHook, UpdateHook, WalHook},
@@ -368,9 +367,11 @@ fn open(filename: Option<&str>, flags: c_int) -> (Box<sqlite3>, c_int) {
             let code = if code == crate::error::SQLITE_IOERR {
                 SQLITE_CANTOPEN
             } else {
-                code
+                crate::error::extended_code_for(&err)
             };
-            let visible = handle.report_error(code, message_for(&err));
+            handle.set_engine_error(&err);
+            handle.last_code = code;
+            let visible = handle.visible_code(code);
             (handle, visible)
         }
     }
