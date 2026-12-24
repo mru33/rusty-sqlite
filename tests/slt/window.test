@@ -9,7 +9,7 @@ statement ok
 INSERT INTO sales VALUES ('east','ann',10),('east','bob',20),('east','cid',20),('west','dan',5),('west','eve',15)
 
 # Ranking functions partition by region and order by amount.
-query TIIIII nosort
+query TTIIII nosort
 SELECT region, rep, amount,
   row_number() OVER (PARTITION BY region ORDER BY amount, rep) AS rn,
   rank() OVER (PARTITION BY region ORDER BY amount) AS rnk,

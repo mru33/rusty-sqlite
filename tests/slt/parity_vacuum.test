@@ -1,0 +1,53 @@
+# VACUUM and auto_vacuum parity: data and integrity survive, and the
+# auto_vacuum setting round-trips.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE big(id INTEGER PRIMARY KEY, pad TEXT)
+
+statement ok
+INSERT INTO big SELECT value, hex(zeroblob(200)) FROM (WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 50) SELECT value FROM n)
+
+statement ok
+DELETE FROM big WHERE id % 2 = 0
+
+statement ok
+VACUUM
+
+query I nosort
+SELECT count(*) FROM big
+----
+25
+
+query I nosort
+SELECT sum(id) FROM big
+----
+625
+
+query T nosort
+PRAGMA integrity_check
+----
+ok
+
+query I nosort
+SELECT count(*) FROM big WHERE length(pad) = 400
+----
+25
+
+statement ok
+PRAGMA auto_vacuum = FULL
+
+statement ok
+VACUUM
+
+query I nosort
+PRAGMA auto_vacuum
+----
+1
+
+query I nosort
+SELECT count(*) FROM big
+----
+25
+

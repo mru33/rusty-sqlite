@@ -1,0 +1,75 @@
+# ATTACH parity: an in-memory auxiliary database, cross-database joins and
+# DETACH, using ':memory:' so no file path leaks between engines.
+
+hash-threshold 100
+
+statement ok
+ATTACH ':memory:' AS aux
+
+statement ok
+CREATE TABLE aux.t(id INTEGER PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO aux.t VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+query IT nosort
+SELECT id, v FROM aux.t ORDER BY id
+----
+1
+a
+2
+b
+3
+c
+
+query I nosort
+SELECT count(*) FROM main.sqlite_schema WHERE name = 't'
+----
+0
+
+statement ok
+CREATE TABLE m(id INTEGER PRIMARY KEY, w TEXT)
+
+statement ok
+INSERT INTO m VALUES (1, 'one'), (2, 'two'), (4, 'four')
+
+query ITT nosort
+SELECT m.id, m.w, aux.t.v FROM m JOIN aux.t ON aux.t.id = m.id ORDER BY m.id
+----
+1
+one
+a
+2
+two
+b
+
+query I nosort
+SELECT count(*) FROM m LEFT JOIN aux.t ON aux.t.id = m.id WHERE aux.t.id IS NULL
+----
+1
+
+statement ok
+INSERT INTO aux.t SELECT id + 10, w FROM m
+
+query IT nosort
+SELECT id, v FROM aux.t ORDER BY id
+----
+1
+a
+2
+b
+3
+c
+11
+one
+12
+two
+14
+four
+
+statement ok
+DETACH aux
+
+statement error
+SELECT * FROM aux.t
+

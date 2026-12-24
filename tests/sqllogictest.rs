@@ -18,16 +18,20 @@
 //!
 //! Expected results are accepted in either common shape: one space-joined line
 //! per row (used by the hand-written scripts here) or one value per line (used
-//! by the official corpus).  Values render as `NULL`, decimal integers,
-//! `%.3f` reals and text as-is; unlike the original sqllogictest, empty and
-//! unprintable text are not rewritten to `(empty)`/`@`.
+//! by the official corpus).  Values render like the reference sqllogictest
+//! runner: `NULL` stays `NULL`, and non-NULL values are converted according to
+//! the query's type string (`I` integer, `R` `%.3f` real, `T` text).
+//!
+//! Each script runs on a worker with a 64 MiB stack, and `SLT_TRACE=1` prints
+//! each record before it runs so aborted or slow scripts are easy to locate.
 //!
 //! [SQLLogicTest]: https://www.sqlite.org/sqllogictest/
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    fs, io,
+    fs,
+    io::{self, Write as _},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -69,6 +73,15 @@ fn corpus_slt_scripts_when_requested() {
         return;
     }
     let filter = std::env::var("SLT_CORPUS_FILTER").ok();
+    // Long corpus runs can be resumed: with SLT_CORPUS_DONE pointing at a
+    // file, every file listed in it is skipped and each finished file is
+    // appended, so a restarted run continues where the last one stopped.
+    let done_file = std::env::var_os("SLT_CORPUS_DONE").map(PathBuf::from);
+    let done = done_file
+        .as_ref()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| text.lines().map(str::to_string).collect::<BTreeSet<_>>())
+        .unwrap_or_default();
     let files = corpus_files()
         .into_iter()
         .filter(|path| {
@@ -76,6 +89,7 @@ fn corpus_slt_scripts_when_requested() {
                 .as_ref()
                 .is_none_or(|needle| path.to_string_lossy().contains(needle))
         })
+        .filter(|path| !done.contains(&*path.to_string_lossy()))
         .collect::<Vec<_>>();
     if files.is_empty() {
         eprintln!("corpus directory is empty; run scripts/fetch-slt.sh first");
@@ -84,7 +98,28 @@ fn corpus_slt_scripts_when_requested() {
     let strict = env_flag("SLT_CORPUS_STRICT");
     let mut reports = Vec::new();
     for file in &files {
-        reports.push(run_file(file));
+        // Print before running so a hung or aborted script is identifiable:
+        // the last "running" line without a matching report is the culprit.
+        eprintln!("running {}", file.display());
+        let report = run_file(file);
+        eprintln!(
+            "  {} passed, {} skipped, {} failed",
+            report.passed,
+            report.skipped,
+            report.failures.len()
+        );
+        for failure in &report.failures {
+            eprintln!("  {failure}");
+        }
+        if let Some(done_file) = &done_file
+            && let Ok(mut handle) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(done_file)
+        {
+            let _ = writeln!(handle, "{}", file.display());
+        }
+        reports.push(report);
     }
     summarize(&reports, strict);
 }
@@ -100,6 +135,31 @@ fn env_flag(name: &str) -> bool {
         ),
         Err(_) => false,
     }
+}
+
+#[test]
+fn values_render_according_to_the_query_type_string() {
+    assert_eq!(render_value(&Value::Null, 'I'), "NULL");
+    assert_eq!(render_value(&Value::Null, 'R'), "NULL");
+    assert_eq!(render_value(&Value::Null, 'T'), "NULL");
+    assert_eq!(render_value(&Value::Integer(42), 'I'), "42");
+    assert_eq!(render_value(&Value::Integer(42), 'R'), "42.000");
+    assert_eq!(render_value(&Value::Integer(42), 'T'), "42");
+    assert_eq!(render_value(&Value::Real(-61.5), 'I'), "-61");
+    assert_eq!(render_value(&Value::Real(1.5), 'R'), "1.500");
+    assert_eq!(render_value(&Value::Real(1.5), 'T'), "1.5");
+    assert_eq!(render_value(&Value::Text("uxbns".to_string()), 'I'), "0");
+    assert_eq!(
+        render_value(&Value::Text("  -12abc".to_string()), 'I'),
+        "-12"
+    );
+    assert_eq!(
+        render_value(&Value::Text("99999999999999999999999".to_string()), 'I'),
+        i64::MAX.to_string()
+    );
+    assert_eq!(render_value(&Value::Text("1.5x".to_string()), 'R'), "1.500");
+    assert_eq!(render_value(&Value::Text("x".to_string()), 'R'), "0.000");
+    assert_eq!(render_value(&Value::Text("abc".to_string()), 'T'), "abc");
 }
 
 #[test]
@@ -211,24 +271,52 @@ fn summarize(reports: &[FileReport], strict: bool) {
     eprintln!("sqllogictest failures (lenient mode):\n{details}");
 }
 
-/// Runs one script, isolating a panic to that file so the rest still run.
+/// Stack size for the worker that runs one script.
+///
+/// The engine's recursive expression analysis needs more stack than a default
+/// test thread has in order to reach SQLite's `SQLITE_MAX_EXPR_DEPTH` limit
+/// (`tests/expr_parity.rs` explains the same constraint). Corpus scripts
+/// contain deeply nested `WHERE` expressions, so each script runs on a
+/// generously sized worker instead of overflowing the harness thread.
+const SLT_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+/// Runs one script on a large-stack worker, isolating a panic to that file so
+/// the rest still run.
 fn run_file(path: &Path) -> FileReport {
-    let database = database_path(path);
-    remove_database_files(&database);
-    let outcome = catch_unwind(AssertUnwindSafe(|| run_file_inner(path, &database)));
-    remove_database_files(&database);
-    match outcome {
-        Ok(report) => report,
-        Err(payload) => FileReport {
-            passed: 0,
-            skipped: 0,
-            failures: vec![format!(
-                "{}: harness panicked: {}",
-                path.display(),
-                panic_message(payload.as_ref())
-            )],
-        },
-    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("sqllogictest".to_owned())
+            .stack_size(SLT_STACK_SIZE)
+            .spawn_scoped(scope, || {
+                let database = database_path(path);
+                remove_database_files(&database);
+                let outcome = catch_unwind(AssertUnwindSafe(|| run_file_inner(path, &database)));
+                remove_database_files(&database);
+                match outcome {
+                    Ok(report) => report,
+                    Err(payload) => FileReport {
+                        passed: 0,
+                        skipped: 0,
+                        failures: vec![format!(
+                            "{}: harness panicked: {}",
+                            path.display(),
+                            panic_message(payload.as_ref())
+                        )],
+                    },
+                }
+            })
+            .expect("failed to spawn the sqllogictest worker")
+            .join()
+            .unwrap_or_else(|payload| FileReport {
+                passed: 0,
+                skipped: 0,
+                failures: vec![format!(
+                    "{}: harness panicked: {}",
+                    path.display(),
+                    panic_message(payload.as_ref())
+                )],
+            })
+    })
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -264,11 +352,20 @@ fn run_file_inner(path: &Path, database: &Path) -> FileReport {
             })
             .collect(),
     };
+    let trace = std::env::var_os("SLT_TRACE").is_some();
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     for record in parsed.records {
         if record.skip {
             report.skipped += 1;
             continue;
+        }
+        if trace {
+            eprintln!(
+                "{}:{}: {}",
+                path.display(),
+                record.line,
+                one_line(&record.sql)
+            );
         }
         match run_record(&mut pager, &record, &mut labels) {
             Ok(()) => report.passed += 1,
@@ -355,6 +452,7 @@ fn create_empty_database(path: &Path) -> io::Result<()> {
 // Running a single record
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_lines)]
 fn run_record(
     pager: &mut Pager,
     record: &Record,
@@ -392,10 +490,18 @@ fn run_record(
                     result.columns.len()
                 ));
             }
+            let type_chars = types.chars().collect::<Vec<_>>();
             let rows = result
                 .rows
                 .iter()
-                .map(|row| row.iter().map(render_value).collect::<Vec<_>>())
+                .map(|row| {
+                    row.iter()
+                        .enumerate()
+                        .map(|(index, value)| {
+                            render_value(value, type_chars.get(index).copied().unwrap_or('T'))
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .collect::<Vec<_>>();
             let rows = sorted_rows(rows, *sort);
             let lines = output_lines(&rows, *sort);
@@ -508,14 +614,121 @@ fn describe_mismatch(expected: &[String], actual: &[String]) -> String {
 // Value rendering and sorting
 // ---------------------------------------------------------------------------
 
-fn render_value(value: &Value) -> String {
+/// Renders one value the way the reference `SQLLogicTest` runner does: NULL is
+/// always `NULL`, while non-NULL values are converted according to the query's
+/// type string (`I` integer, `R` real with three decimals, `T` text).
+///
+/// This matters for queries whose SQL type string deliberately asks for a
+/// conversion, e.g. `query I` over a TEXT or FLOAT expression: SQLite's runner
+/// prints `sqlite3_column_int64` for `I`, so `+ 'uxbns'` is `0` and `-61.5`
+/// is `-61`.
+fn render_value(value: &Value, ty: char) -> String {
     match value {
         Value::Null => "NULL".to_string(),
-        Value::Integer(integer) => integer.to_string(),
-        Value::Real(real) => format!("{real:.3}"),
-        Value::Text(text) => text.clone(),
-        Value::Blob(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        _ => match ty {
+            'I' => sqlite_integer(value).to_string(),
+            'R' => format!("{:.3}", sqlite_real(value)),
+            _ => value.to_cli_string(),
+        },
     }
+}
+
+fn sqlite_integer(value: &Value) -> i64 {
+    match value {
+        Value::Null => 0,
+        Value::Integer(integer) => *integer,
+        Value::Real(real) => *real as i64,
+        Value::Text(text) => parse_sqlite_integer(text),
+        Value::Blob(bytes) => parse_sqlite_integer(&String::from_utf8_lossy(bytes)),
+    }
+}
+
+/// SQLite's text-to-integer conversion: optional leading whitespace and sign,
+/// then decimal digits; conversion stops at the first non-digit and yields 0
+/// when there are no digits. Out-of-range values saturate.
+fn parse_sqlite_integer(text: &str) -> i64 {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let mut negative = false;
+    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+        negative = bytes[index] == b'-';
+        index += 1;
+    }
+    let start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == start {
+        return 0;
+    }
+    let mut magnitude: i128 = 0;
+    for byte in &bytes[start..index] {
+        magnitude = magnitude
+            .saturating_mul(10)
+            .saturating_add(i128::from(byte - b'0'));
+    }
+    if negative {
+        let signed = -magnitude;
+        signed.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    } else {
+        magnitude.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+}
+
+fn sqlite_real(value: &Value) -> f64 {
+    match value {
+        Value::Null => 0.0,
+        Value::Integer(integer) => *integer as f64,
+        Value::Real(real) => *real,
+        Value::Text(text) => parse_sqlite_real(text),
+        Value::Blob(bytes) => parse_sqlite_real(&String::from_utf8_lossy(bytes)),
+    }
+}
+
+/// SQLite's text-to-real conversion: parse the longest leading floating-point
+/// prefix (whitespace, sign, digits, fraction and exponent), or 0.0.
+fn parse_sqlite_real(text: &str) -> f64 {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let start = index;
+    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+        index += 1;
+    }
+    let mut digits = 0usize;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+        digits += 1;
+    }
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return 0.0;
+    }
+    if index < bytes.len() && (bytes[index] == b'e' || bytes[index] == b'E') {
+        let mut end = index + 1;
+        if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+            end += 1;
+        }
+        let exponent_start = end;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end > exponent_start {
+            index = end;
+        }
+    }
+    text[start..index].parse().unwrap_or(0.0)
 }
 
 fn sorted_rows(mut rows: Vec<Vec<String>>, sort: SortMode) -> Vec<Vec<String>> {

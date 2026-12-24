@@ -1,0 +1,94 @@
+# Aggregate parity: FILTER, aggregate ORDER BY, string_agg, median and the
+# percentile family.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE a(id INTEGER PRIMARY KEY, g TEXT, n INTEGER)
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 10), (2, 'x', 20), (3, 'y', 5), (4, 'y', 15), (5, 'z', NULL)
+
+query IIT nosort
+SELECT count(*) FILTER (WHERE n > 10), sum(n) FILTER (WHERE n > 10), printf('%.3f', avg(n) FILTER (WHERE n > 10)) FROM a
+----
+2
+35
+17.500
+
+query TII nosort
+SELECT g, count(*) FILTER (WHERE n IS NOT NULL), sum(n) FILTER (WHERE n > 0) FROM a GROUP BY g ORDER BY g
+----
+x
+2
+30
+y
+2
+20
+z
+0
+NULL
+
+query T nosort
+SELECT group_concat(n, '-' ORDER BY n DESC) FROM (SELECT n FROM a)
+----
+20-15-10-5
+
+query T nosort
+SELECT group_concat(DISTINCT g ORDER BY g) FROM (SELECT g FROM a)
+----
+x,y,z
+
+query T nosort
+SELECT string_agg(cast(n AS TEXT), '|' ORDER BY n) FROM a WHERE n IS NOT NULL
+----
+5|10|15|20
+
+query T nosort
+SELECT group_concat(g, ':' ORDER BY n) FILTER (WHERE n IS NOT NULL) FROM (SELECT g, n FROM a)
+----
+y:x:y:x
+
+query TTTT nosort
+SELECT printf('%.3f', median(n)), printf('%.3f', percentile(n, 25)), printf('%.3f', percentile_cont(n, 0.5)), printf('%.3f', percentile_disc(n, 0.5)) FROM a
+----
+12.500
+8.750
+12.500
+10.000
+
+query TTTT nosort
+SELECT printf('%.3f', median(n)), printf('%.3f', percentile(n, 25)), printf('%.3f', percentile_cont(n, 0.5)), printf('%.3f', percentile_disc(n, 0.5)) FROM a WHERE n > 5
+----
+15.000
+12.500
+15.000
+15.000
+
+query TT nosort
+SELECT g, printf('%.3f', median(n)) FROM a WHERE n IS NOT NULL GROUP BY g ORDER BY g
+----
+x
+15.000
+y
+10.000
+
+query I nosort
+SELECT count(*) FROM a HAVING count(*) FILTER (WHERE n > 10) > 0
+----
+5
+
+query II nosort
+SELECT id, sum(n) FILTER (WHERE n > 10) OVER (ORDER BY id) FROM a ORDER BY id
+----
+1
+NULL
+2
+20
+3
+20
+4
+35
+5
+35
+

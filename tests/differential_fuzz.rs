@@ -10,10 +10,15 @@
 //! The generator covers the SQL surface documented as done in `COMPAT.md`:
 //! joins (comma/INNER/LEFT/RIGHT/FULL/NATURAL/USING/CROSS), CTEs (including
 //! recursive ones), windows, upserts, triggers, views, savepoints, pragmas,
-//! `WITHOUT ROWID` tables, collations and bound parameters. It still avoids
-//! the documented gaps (correlated subqueries in DML, non-BINARY collations in
+//! `WITHOUT ROWID` tables, collations and bound parameters. It also covers
+//! the newer lanes: `TEMP` tables, `ATTACH`ed in-memory databases, UTF-16
+//! databases, planner range/covering queries with `ANALYZE`, virtual tables
+//! (`json_each`, `json_tree`, `generate_series`), `FILTER`/`ORDER BY`
+//! aggregates, JSON arrow operators and extra `PRAGMA`s. It still avoids the
+//! documented gaps (correlated subqueries in DML, non-BINARY collations in
 //! `GROUP BY`/`DISTINCT`, bare columns next to `min`/`max`, `min`/`max` window
-//! functions, upserts on `WITHOUT ROWID` tables).
+//! functions, upserts on `WITHOUT ROWID` tables) and known engine gaps that are
+//! recorded in `tests/parity_engine_gaps.rs`.
 //!
 //! Real-to-text differences in the last significant digit are normalized
 //! away, and rows of unordered queries are compared as multisets.
@@ -41,15 +46,17 @@ use rusty_sqlite::{
 
 const SQLITE3: &str = "no rust/sqlite3";
 
-/// Programs to run. Each seed is an independent, reproducible run.
-const SEEDS: &[u64] = &[0xd1ff_0001, 0xd1ff_0002];
+/// Programs to run. Each seed is an independent, reproducible run. A few
+/// extra seeds widen the default sweep while keeping `cargo test` quick; a
+/// long sweep can pass many more through `FUZZ_SEED`.
+const SEEDS: &[u64] = &[0xd1ff_0001, 0xd1ff_0002, 0x1, 0x8, 0x18, 0x21, 0x40, 0x7f];
 /// Statements per program.
 const STATEMENTS: usize = 100;
 
 const TYPES: &[&str] = &["INTEGER", "TEXT", "REAL", "NUMERIC", "BLOB"];
 const TEXTS: &[&str] = &["'a'", "'b'", "'hello'", "''", "'x y'", "'it''s'", "'A'"];
 const REALS: &[&str] = &["1.5", "-2.25", "0.0", "3.75", "2.0"];
-const COLLATIONS: &[&str] = &["NOCASE", "RTRIM", "BINARY"];
+const COLLATIONS: &[&str] = &["NOCASE", "RTRIM", "BINARY", "decimal", "uint"];
 /// Simple parameter values: no quotes, so the CLI `.param set` line is easy.
 const PARAM_TEXTS: &[&str] = &["a", "b", "hello", "A"];
 
@@ -127,7 +134,13 @@ impl Table {
 struct Schema {
     tables: Vec<Table>,
     views: Vec<String>,
+    indexes: Vec<String>,
+    /// Statements that build connection-scoped objects after both engines have
+    /// opened their copy of the database (TEMP and attached in-memory tables).
+    session_setup: Vec<String>,
     statements: Vec<String>,
+    /// Whether the database is encoded as UTF-16le or UTF-16be.
+    utf16: bool,
 }
 
 /// What a generated statement is, so the replay knows whether there is a
@@ -208,6 +221,7 @@ fn generate_schema(rng: &mut Rng) -> Schema {
         });
     }
 
+    let mut indexes = Vec::new();
     for table in &tables {
         if rng.chance(2) {
             let column = &table.columns[1 + rng.below(table.columns.len() - 1)];
@@ -222,10 +236,11 @@ fn generate_schema(rng: &mut Rng) -> Schema {
                     column.collation.unwrap_or("BINARY")
                 ),
             };
+            let index_name = format!("i_{table_name}_{}", column.name);
             statements.push(format!(
-                "CREATE INDEX i_{table_name}_{} ON {table_name}({definition});",
-                column.name
+                "CREATE INDEX {index_name} ON {table_name}({definition});"
             ));
+            indexes.push(index_name);
         }
     }
 
@@ -276,13 +291,43 @@ fn generate_schema(rng: &mut Rng) -> Schema {
                     table.name
                 ));
             }
+            if rng.chance(2) {
+                let column = table.columns[1 + rng.below(table.columns.len() - 1)].name;
+                statements.push(format!(
+                    "CREATE TRIGGER trg_uof AFTER UPDATE OF {column} ON {} \
+                     BEGIN INSERT INTO audit VALUES (NEW.{column}); END;",
+                    table.name
+                ));
+            }
+            if rng.chance(3) {
+                statements.push(format!(
+                    "CREATE TRIGGER trg_bi BEFORE INSERT ON {} WHEN NEW.id > 0 \
+                     BEGIN UPDATE audit SET n = n + 10; END;",
+                    table.name
+                ));
+            }
         }
     }
+
+    // Connection-scoped objects are created separately on each engine after
+    // the shared main database is opened: a TEMP table and an attached
+    // in-memory database. Both are small and deterministic so queries can
+    // join them against the main tables.
+    let session_setup = vec![
+        "ATTACH ':memory:' AS aux;".to_string(),
+        "CREATE TABLE aux.t(id INTEGER PRIMARY KEY, v TEXT);".to_string(),
+        "INSERT INTO aux.t VALUES (1, 'a'), (2, 'b'), (3, 'c');".to_string(),
+        "CREATE TEMP TABLE temp_t(id INTEGER PRIMARY KEY, v TEXT);".to_string(),
+        "INSERT INTO temp_t VALUES (1, 'x'), (2, 'y');".to_string(),
+    ];
 
     Schema {
         tables,
         views,
+        indexes,
+        session_setup,
         statements,
+        utf16: false,
     }
 }
 
@@ -293,13 +338,34 @@ fn generate_step(
     savepoint_counter: &mut u32,
 ) -> Step {
     match rng.below(100) {
-        0..=23 => generate_insert(rng, schema, next_id),
-        24..=39 => generate_update(rng, schema),
-        40..=48 => generate_delete(rng, schema),
-        49..=56 => generate_upsert(rng, schema, next_id),
-        57..=62 => generate_savepoint(rng, schema, next_id, savepoint_counter),
-        63..=69 => generate_pragma(rng, schema),
+        0..=22 => generate_insert(rng, schema, next_id),
+        23..=37 => generate_update(rng, schema),
+        38..=45 => generate_delete(rng, schema),
+        46..=52 => generate_upsert(rng, schema, next_id),
+        53..=58 => generate_savepoint(rng, schema, next_id, savepoint_counter),
+        59..=63 => generate_pragma(rng, schema),
+        64..=67 => generate_session_mutation(rng),
+        68..=72 => generate_returning(rng, schema, next_id),
         _ => generate_select(rng, schema),
+    }
+}
+
+/// Inserts, updates or deletes in the connection-scoped TEMP/attached tables.
+/// `INSERT OR REPLACE` keeps the statement valid however often it is chosen.
+fn generate_session_mutation(rng: &mut Rng) -> Step {
+    let id = rng.range_i64(1, 20);
+    let value = *rng.pick(PARAM_TEXTS);
+    let sql = match rng.below(5) {
+        0 => format!("INSERT OR REPLACE INTO temp_t VALUES ({id}, '{value}');"),
+        1 => format!("INSERT OR REPLACE INTO aux.t VALUES ({id}, '{value}');"),
+        2 => format!("UPDATE temp_t SET v = upper(v) WHERE id = {id};"),
+        3 => format!("DELETE FROM temp_t WHERE id = {id};"),
+        _ => format!("UPDATE aux.t SET v = coalesce(v, '') || '!' WHERE id >= {id};"),
+    };
+    Step {
+        sql,
+        kind: StepKind::Mutation,
+        params: Vec::new(),
     }
 }
 
@@ -506,9 +572,69 @@ fn generate_upsert(rng: &mut Rng, schema: &Schema, next_id: &[i64]) -> Step {
     }
 }
 
+/// An INSERT/UPDATE with a RETURNING clause, compared as a query so the
+/// returned rows are checked against the oracle as well as the final state.
+fn generate_returning(rng: &mut Rng, schema: &Schema, next_id: &mut [i64]) -> Step {
+    // RETURNING currently produces no rows for WITHOUT ROWID tables (a known
+    // engine gap captured in tests/parity_engine_gaps.rs), so stay on rowid
+    // tables while there is one.
+    let rowid_tables: Vec<usize> = schema
+        .tables
+        .iter()
+        .enumerate()
+        .filter(|(_, table)| table.has_rowid())
+        .map(|(index, _)| index)
+        .collect();
+    let index = if rowid_tables.is_empty() {
+        rng.below(schema.tables.len())
+    } else {
+        rowid_tables[rng.below(rowid_tables.len())]
+    };
+    let table = &schema.tables[index];
+    let mut params = BoundParams::new();
+    if rng.chance(2) {
+        let id = next_id[index];
+        next_id[index] += 1;
+        let mut values = vec![id.to_string()];
+        for column in &table.columns[1..] {
+            values.push(generate_value(rng, column, &mut params));
+        }
+        let names = table
+            .columns
+            .iter()
+            .map(|column| column.name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let target = rng.pick(&table.columns[1..]).name;
+        Step {
+            sql: format!(
+                "INSERT INTO {}({names}) VALUES ({}) RETURNING id, {target};",
+                table.name,
+                values.join(", ")
+            ),
+            kind: StepKind::Query { ordered: true },
+            params,
+        }
+    } else {
+        let column = rng.pick(&table.columns[1..]).name;
+        let source = rng.pick(&table.columns[1..]);
+        let value = generate_value(rng, source, &mut params);
+        Step {
+            sql: format!(
+                "UPDATE {} SET {column} = {value} WHERE id >= 0 RETURNING id, {column};",
+                table.name
+            ),
+            kind: StepKind::Query { ordered: false },
+            params,
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn generate_pragma(rng: &mut Rng, schema: &Schema) -> Step {
     let table = rng.pick(&schema.tables);
-    let (sql, kind) = match rng.below(10) {
+    let choice = rng.below(24);
+    let (sql, kind) = match choice {
         0 => (
             format!("PRAGMA table_info({});", table.name),
             StepKind::Query { ordered: true },
@@ -545,8 +671,70 @@ fn generate_pragma(rng: &mut Rng, schema: &Schema) -> Step {
             format!("PRAGMA application_id = {};", rng.range_i64(0, 1000)),
             StepKind::Mutation,
         ),
-        _ => (
+        9 => (
             "PRAGMA encoding;".to_string(),
+            StepKind::Query { ordered: true },
+        ),
+        10 => (
+            format!("PRAGMA foreign_key_list({});", table.name),
+            StepKind::Query { ordered: true },
+        ),
+        11 => (
+            "PRAGMA collation_list;".to_string(),
+            StepKind::Query { ordered: true },
+        ),
+        12 => (
+            "PRAGMA foreign_keys;".to_string(),
+            StepKind::Query { ordered: true },
+        ),
+        13 => (
+            "PRAGMA recursive_triggers;".to_string(),
+            StepKind::Query { ordered: true },
+        ),
+        14 => (
+            "PRAGMA auto_vacuum;".to_string(),
+            StepKind::Query { ordered: true },
+        ),
+        15 => ("VACUUM;".to_string(), StepKind::Mutation),
+        16 | 17 => {
+            if let Some(index) = schema.indexes.get(rng.below(schema.indexes.len().max(1))) {
+                let pragma = if choice == 16 {
+                    "index_info"
+                } else {
+                    "index_xinfo"
+                };
+                (
+                    format!("PRAGMA {pragma}({index});"),
+                    StepKind::Query { ordered: true },
+                )
+            } else {
+                (
+                    format!("PRAGMA table_info({});", table.name),
+                    StepKind::Query { ordered: true },
+                )
+            }
+        }
+        18 => (
+            "PRAGMA schema_version;".to_string(),
+            StepKind::Query { ordered: true },
+        ),
+        19 => (
+            "PRAGMA foreign_key_check;".to_string(),
+            StepKind::Query { ordered: true },
+        ),
+        20 => (
+            "PRAGMA temp_store;".to_string(),
+            StepKind::Query { ordered: true },
+        ),
+        21 => (
+            "PRAGMA synchronous;".to_string(),
+            StepKind::Query { ordered: true },
+        ),
+        // ANALYZE on a UTF-16 database is a known engine gap recorded in
+        // tests/parity_engine_gaps.rs; keep UTF-16 programs running.
+        22 if !schema.utf16 => ("ANALYZE;".to_string(), StepKind::Mutation),
+        _ => (
+            "PRAGMA page_size;".to_string(),
             StepKind::Query { ordered: true },
         ),
     };
@@ -559,7 +747,7 @@ fn generate_pragma(rng: &mut Rng, schema: &Schema) -> Step {
 
 fn generate_expr(rng: &mut Rng, table: &Table) -> String {
     let name = rng.pick(&table.columns).name;
-    match rng.below(8) {
+    match rng.below(24) {
         0 => name.to_string(),
         1 => format!("{name} + 1"),
         2 => format!("{name} * 2"),
@@ -567,7 +755,23 @@ fn generate_expr(rng: &mut Rng, table: &Table) -> String {
         4 => format!("coalesce({name}, 0)"),
         5 => format!("length({name})"),
         6 => format!("CASE WHEN {name} IS NULL THEN 0 ELSE 1 END"),
-        _ => format!("({name} + {})", rng.range_i64(-5, 5)),
+        7 => format!("({name} + {})", rng.range_i64(-5, 5)),
+        8 => format!("upper(cast({name} AS TEXT))"),
+        9 => format!("lower(cast({name} AS TEXT))"),
+        10 => format!("substr(cast({name} AS TEXT), 1, 2)"),
+        11 => format!("typeof({name})"),
+        12 => format!("nullif({name}, {})", rng.range_i64(-3, 3)),
+        13 => format!("iif({name} IS NULL, -1, {name})"),
+        14 => format!("max({name}, {})", rng.range_i64(-5, 5)),
+        15 => format!("min({name}, {})", rng.range_i64(-5, 5)),
+        16 => format!("hex(cast({name} AS TEXT))"),
+        17 => format!("length(cast({name} AS BLOB))"),
+        18 => "'{\"a\":1,\"b\":[2,3]}' -> '$.a'".to_string(),
+        19 => "'{\"a\":1,\"b\":[2,3]}' ->> '$.b[1]'".to_string(),
+        20 => "json_extract('{\"a\":\"x\",\"b\":[7,8]}', '$.b[0]')".to_string(),
+        21 => "json_type('{\"a\":[1,2]}', '$.a')".to_string(),
+        22 => "json_array_length('[1,2,3]')".to_string(),
+        _ => format!("json_quote({name})"),
     }
 }
 
@@ -599,7 +803,7 @@ fn generate_predicate(rng: &mut Rng, table: &Table) -> String {
     match column.ty {
         "TEXT" => {
             let text = *rng.pick(TEXTS);
-            match rng.below(8) {
+            match rng.below(10) {
                 0 => format!("{name} = {text}"),
                 1 => format!("{name} IS NULL"),
                 2 => format!("{name} IS NOT NULL"),
@@ -607,7 +811,9 @@ fn generate_predicate(rng: &mut Rng, table: &Table) -> String {
                 4 => format!("{name} IN ({text}, 'b')"),
                 5 => format!("{name} > {text}"),
                 6 => format!("{name} LIKE 'a%' ESCAPE '\\'"),
-                _ => format!("{name} NOT LIKE '%a%'"),
+                7 => format!("{name} NOT LIKE '%a%'"),
+                8 => format!("{name} = {text} COLLATE NOCASE"),
+                _ => format!("{name} < {text} COLLATE RTRIM"),
             }
         }
         "REAL" => {
@@ -620,7 +826,7 @@ fn generate_predicate(rng: &mut Rng, table: &Table) -> String {
                 _ => format!("{name} IS NOT NULL"),
             }
         }
-        _ => match rng.below(8) {
+        _ => match rng.below(11) {
             0 => format!("{name} = {int}"),
             1 => format!("{name} > {int}"),
             2 => format!("{name} <= {int}"),
@@ -628,13 +834,16 @@ fn generate_predicate(rng: &mut Rng, table: &Table) -> String {
             4 => format!("{name} IS NOT NULL"),
             5 => format!("{name} BETWEEN {int} AND {other}"),
             6 => format!("{name} IN ({int}, {other})"),
-            _ => format!("{name} != {int}"),
+            7 => format!("{name} != {int}"),
+            8 => format!("cast({name} AS TEXT) > '10' COLLATE decimal"),
+            9 => format!("cast({name} AS TEXT) < '10' COLLATE uint"),
+            _ => format!("cast({name} AS TEXT) = '{int}' COLLATE RTRIM"),
         },
     }
 }
 
 fn generate_select(rng: &mut Rng, schema: &Schema) -> Step {
-    let (sql, ordered) = match rng.below(9) {
+    let (sql, ordered) = match rng.below(11) {
         0 | 1 => generate_simple_select(rng, schema),
         2 => generate_aggregate_select(rng, schema),
         3 => generate_join_select(rng, schema),
@@ -642,12 +851,110 @@ fn generate_select(rng: &mut Rng, schema: &Schema) -> Step {
         5 => generate_scalar_select(rng, schema),
         6 => generate_window_select(rng, schema),
         7 => generate_view_select(rng, schema),
-        _ => generate_compound_select(rng, schema),
+        8 => generate_compound_select(rng, schema),
+        9 => generate_vtab_select(rng, schema),
+        _ => generate_session_select(rng, schema),
     };
     Step {
         sql,
         kind: StepKind::Query { ordered },
         params: Vec::new(),
+    }
+}
+
+/// Queries over the eponymous virtual tables (`generate_series`, `json_each`
+/// and `json_tree`), both standalone and joined against a main table.
+fn generate_vtab_select(rng: &mut Rng, schema: &Schema) -> (String, bool) {
+    let table = &schema.tables[rng.below(schema.tables.len())];
+    match rng.below(8) {
+        0 => (
+            "SELECT value FROM generate_series(1, 5) ORDER BY value;".to_string(),
+            true,
+        ),
+        1 => (
+            format!(
+                "SELECT value FROM generate_series({}, {}, {}) ORDER BY value;",
+                rng.range_i64(-2, 3),
+                rng.range_i64(4, 9),
+                1 + rng.range_i64(0, 2)
+            ),
+            true,
+        ),
+        2 => (
+            "SELECT key, value, type, atom, fullkey, path, id, parent \
+             FROM json_each('{\"a\":[1,2],\"b\":\"x\"}') ORDER BY fullkey;"
+                .to_string(),
+            true,
+        ),
+        3 => (
+            "SELECT fullkey, type, atom, id, parent FROM json_tree('{\"a\":[1,2],\"b\":\"x\"}') \
+             ORDER BY id;"
+                .to_string(),
+            true,
+        ),
+        4 => (
+            format!(
+                "SELECT t.id, s.value FROM {} AS t JOIN generate_series(1, 3) AS s \
+                 ON s.value = t.id ORDER BY t.id, s.value;",
+                table.name
+            ),
+            true,
+        ),
+        // A constant JSON argument: correlated table-valued function
+        // arguments are a known engine gap (tests/parity_engine_gaps.rs), and
+        // the bare `key` column avoids the keyword-qualifier gap `j.key`.
+        5 => (
+            format!(
+                "SELECT t.id, key, value FROM {} AS t, \
+                 json_each('{{\"a\":1,\"b\":2}}') ORDER BY t.id, key;",
+                table.name
+            ),
+            true,
+        ),
+        6 => (
+            "SELECT key, value, type FROM json_each('[true,false,null,1.5,\"x\"]') \
+             ORDER BY key;"
+                .to_string(),
+            true,
+        ),
+        _ => (
+            "SELECT value FROM generate_series(5, 1, -2) ORDER BY value;".to_string(),
+            true,
+        ),
+    }
+}
+
+/// Queries that read the connection-scoped TEMP table and attached in-memory
+/// database, including joins with the main tables.
+fn generate_session_select(rng: &mut Rng, schema: &Schema) -> (String, bool) {
+    let table = &schema.tables[rng.below(schema.tables.len())];
+    match rng.below(6) {
+        0 => ("SELECT id, v FROM aux.t ORDER BY id;".to_string(), true),
+        1 => ("SELECT id, v FROM temp_t ORDER BY id;".to_string(), true),
+        2 => (
+            format!(
+                "SELECT t.id, t.a, a.v FROM {} AS t LEFT JOIN aux.t AS a \
+                 ON a.id = t.id ORDER BY t.id, a.v;",
+                table.name
+            ),
+            true,
+        ),
+        3 => (
+            format!(
+                "SELECT t.id, temp_t.v FROM {} AS t LEFT JOIN temp_t \
+                 ON temp_t.id = t.id ORDER BY t.id;",
+                table.name
+            ),
+            true,
+        ),
+        4 => (
+            "SELECT id, v FROM temp_t WHERE id IN (SELECT id FROM aux.t) ORDER BY id;".to_string(),
+            true,
+        ),
+        _ => (
+            "SELECT (SELECT count(*) FROM temp_t), (SELECT count(*) FROM aux.t);".to_string(),
+            true,
+        ),
     }
 }
 
@@ -686,7 +993,11 @@ fn generate_simple_select(rng: &mut Rng, schema: &Schema) -> (String, bool) {
             ordered = false;
         } else {
             let column = rng.pick(&table.columns).name;
-            write!(sql, " ORDER BY {column}, id").unwrap();
+            if rng.chance(3) {
+                write!(sql, " ORDER BY {column} COLLATE NOCASE, id").unwrap();
+            } else {
+                write!(sql, " ORDER BY {column}, id").unwrap();
+            }
             if rng.chance(2) {
                 sql.push_str(" DESC");
             }
@@ -705,6 +1016,7 @@ fn generate_simple_select(rng: &mut Rng, schema: &Schema) -> (String, bool) {
     (sql, ordered)
 }
 
+#[allow(clippy::too_many_lines)]
 fn generate_aggregate_select(rng: &mut Rng, schema: &Schema) -> (String, bool) {
     let table = rng.pick(&schema.tables);
     // GROUP BY still compares as BINARY in our engine, so stay on columns
@@ -726,6 +1038,65 @@ fn generate_aggregate_select(rng: &mut Rng, schema: &Schema) -> (String, bool) {
         .find(|column| column.ty != "TEXT")
         .unwrap_or(&table.columns[0])
         .name;
+    if rng.chance(3) {
+        let condition = generate_condition(rng, table, 1);
+        let order = rng.pick(&table.columns[1..]).name;
+        let (sql, ordered) = match rng.below(6) {
+            0 => (
+                format!(
+                    "SELECT count(*) FILTER (WHERE {condition}), \
+                     sum({numeric}) FILTER (WHERE {condition}) FROM {};",
+                    table.name
+                ),
+                false,
+            ),
+            1 => (
+                format!(
+                    "SELECT {group}, count(*) FILTER (WHERE {condition}) FROM {} \
+                     GROUP BY {group} ORDER BY {group};",
+                    table.name
+                ),
+                true,
+            ),
+            // Ordered aggregates read a materialized subquery: over a direct
+            // table scan `group_concat`/`json_group_array` ignore ORDER BY
+            // (known engine gap).
+            2 => (
+                format!(
+                    "SELECT group_concat(cast({numeric} AS TEXT), '-' ORDER BY {order}), \
+                     json_group_array({numeric} ORDER BY {order}) FROM (SELECT * FROM {});",
+                    table.name
+                ),
+                false,
+            ),
+            3 => (
+                format!(
+                    "SELECT string_agg(cast({numeric} AS TEXT), ',' ORDER BY {order} DESC) \
+                     FROM (SELECT * FROM {});",
+                    table.name
+                ),
+                false,
+            ),
+            4 => (
+                format!(
+                    "SELECT median({numeric}), percentile({numeric}, 50), \
+                     percentile_cont({numeric}, 0.5), percentile_disc({numeric}, 0.5) \
+                     FROM {};",
+                    table.name
+                ),
+                false,
+            ),
+            _ => (
+                format!(
+                    "SELECT group_concat(cast({numeric} AS TEXT), '-' ORDER BY {order}) \
+                     FILTER (WHERE {numeric} IS NOT NULL) FROM (SELECT * FROM {});",
+                    table.name
+                ),
+                false,
+            ),
+        };
+        return (sql, ordered);
+    }
     let mut sql = String::new();
     if rng.chance(3) {
         write!(
@@ -769,7 +1140,7 @@ fn generate_join_select(rng: &mut Rng, schema: &Schema) -> (String, bool) {
     let right_column = right.random_column(rng).name;
     // `total_order` is false for `SELECT *` arms: ordering by two columns
     // would not pin down the remaining output columns.
-    let (mut sql, total_order) = match rng.below(6) {
+    let (mut sql, total_order) = match rng.below(10) {
         0 => (
             format!(
                 "SELECT x.{left_column}, y.{right_column} FROM {} AS x, {} AS y WHERE x.id = y.id",
@@ -799,13 +1170,53 @@ fn generate_join_select(rng: &mut Rng, schema: &Schema) -> (String, bool) {
             ),
             true,
         ),
-        _ => (
+        5 => (
             format!(
                 "SELECT x.{left_column}, y.{right_column} FROM {} AS x LEFT JOIN {} AS y ON x.id = y.id",
                 left.name, right.name
             ),
             true,
         ),
+        6 => (
+            format!(
+                "SELECT x.{left_column}, y.{right_column} FROM {} AS x FULL JOIN {} AS y ON x.id = y.id",
+                left.name, right.name
+            ),
+            false,
+        ),
+        7 => (
+            format!(
+                "SELECT * FROM {} LEFT JOIN {} USING (id)",
+                left.name, right.name
+            ),
+            false,
+        ),
+        8 => (
+            format!(
+                "SELECT * FROM {} RIGHT JOIN {} NATURAL JOIN {}",
+                left.name, right.name, left.name
+            ),
+            false,
+        ),
+        _ => {
+            let third = &schema.tables[rng.below(schema.tables.len())];
+            (
+                format!(
+                    "SELECT {}.id, {}.id FROM {} JOIN {} ON {}.id = {}.id \
+                     JOIN {} ON {}.id = {}.id",
+                    left.name,
+                    third.name,
+                    left.name,
+                    right.name,
+                    left.name,
+                    right.name,
+                    third.name,
+                    third.name,
+                    right.name
+                ),
+                false,
+            )
+        }
     };
     let mut ordered = total_order && rng.chance(2);
     if ordered {
@@ -882,7 +1293,7 @@ fn generate_window_select(rng: &mut Rng, schema: &Schema) -> (String, bool) {
     let column = table.random_column(rng).name;
     let other = table.random_column(rng).name;
     let id = table.columns[0].name;
-    let expr = match rng.below(6) {
+    let expr = match rng.below(14) {
         0 => format!("row_number() OVER (ORDER BY {column})"),
         1 => format!("sum({id}) OVER (PARTITION BY {column} ORDER BY {id})"),
         2 => format!("count(*) OVER (ORDER BY {column})"),
@@ -891,13 +1302,38 @@ fn generate_window_select(rng: &mut Rng, schema: &Schema) -> (String, bool) {
             "sum({id}) OVER (PARTITION BY {column} ORDER BY {id} \
              ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"
         ),
-        _ => format!("lag({other}) OVER (ORDER BY {id})"),
+        5 => format!("lag({other}) OVER (ORDER BY {id})"),
+        6 => format!(
+            "first_value({other}) OVER (PARTITION BY {column} ORDER BY {id} \
+             ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+        ),
+        7 => format!(
+            "sum({id}) OVER (ORDER BY {id} RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+        ),
+        8 => format!(
+            "sum({id}) OVER (PARTITION BY {column} ORDER BY {id} \
+             GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)"
+        ),
+        9 => format!(
+            "sum({id}) OVER (PARTITION BY {column} ORDER BY {id} \
+             ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)"
+        ),
+        10 => format!("ntile(2) OVER (PARTITION BY {column} ORDER BY {id})"),
+        11 => format!("nth_value({other}, 2) OVER (ORDER BY {id})"),
+        12 => {
+            format!("sum({id}) FILTER (WHERE {id} > 0) OVER (PARTITION BY {column} ORDER BY {id})")
+        }
+        _ => format!(
+            "group_concat(cast({other} AS TEXT), ',') FILTER (WHERE {other} IS NOT NULL) \
+             OVER (PARTITION BY {column} ORDER BY {id})"
+        ),
     };
-    let mut sql = format!("SELECT {column}, {expr} AS w FROM {}", table.name);
+    let mut sql = format!("SELECT {id}, {column}, {expr} AS w FROM {}", table.name);
     if rng.chance(3) {
         sql.push_str(" WHERE id IS NOT NULL");
     }
-    sql.push_str(" ORDER BY 1, 2;");
+    // `id` is unique in every generated table, so ordering by it is total.
+    write!(sql, " ORDER BY {id}, 2;").unwrap();
     (sql, true)
 }
 
@@ -1294,9 +1730,22 @@ fn run_seed(seed: u64, statements: usize) {
     let ours_db = dir.join("ours.db");
 
     let mut rng = Rng::new(seed);
-    let schema = generate_schema(&mut rng);
+    let mut schema = generate_schema(&mut rng);
 
-    let setup = schema.statements.join("\n");
+    // Occasionally build the database as UTF-16le or UTF-16be, exercising
+    // encoding detection, text transcoding and byte-level functions.
+    let mut setup = String::new();
+    let encoding_sql = match rng.below(4) {
+        0 => Some("PRAGMA encoding = 'UTF-16le';"),
+        1 => Some("PRAGMA encoding = 'UTF-16be';"),
+        _ => None,
+    };
+    if let Some(sql) = encoding_sql {
+        setup.push_str(sql);
+        setup.push('\n');
+        schema.utf16 = true;
+    }
+    setup.push_str(&schema.statements.join("\n"));
     let output = Command::new(SQLITE3)
         .arg(&base_db)
         .arg(&setup)
@@ -1316,7 +1765,19 @@ fn run_seed(seed: u64, statements: usize) {
     let mut savepoint_counter = 0_u32;
     // The log starts with the schema so a printed failure is a full repro.
     let mut log = vec!["-- schema:".to_string()];
+    if let Some(sql) = encoding_sql {
+        log.push(sql.to_string());
+    }
     log.extend(schema.statements.iter().cloned());
+    log.push("-- session:".to_string());
+    for sql in &schema.session_setup {
+        log.push(sql.clone());
+        if let Err(error) = oracle.run(sql) {
+            panic!("reference sqlite3 rejected session setup {sql:?}: {error}");
+        }
+        executor::execute_all(&mut pager, sql)
+            .unwrap_or_else(|error| panic!("our engine rejected session setup {sql:?}: {error}"));
+    }
     log.push("-- program:".to_string());
     let mut skipped = 0_usize;
     let mut queries = 0_usize;

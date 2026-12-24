@@ -22,7 +22,7 @@ SELECT typeof(a), typeof(b), typeof(c), typeof(d), typeof(e), typeof(f) FROM aff
 ----
 integer text real integer text real
 
-query TTTTTT
+query ITRITR
 SELECT a, b, c, d, e, f FROM aff
 ----
 123 45 6.500 7 blob 9.500
@@ -31,7 +31,7 @@ SELECT a, b, c, d, e, f FROM aff
 statement ok
 INSERT INTO aff(a, d) VALUES ('3.5', '8.25')
 
-query TTTT
+query RTRT
 SELECT a, typeof(a), d, typeof(d) FROM aff WHERE typeof(a) = 'real'
 ----
 3.500 real 8.250 real
@@ -63,7 +63,7 @@ SELECT CAST('1.5' AS REAL), CAST(2 AS REAL), CAST('x' AS REAL)
 ----
 1.500 2.000 0.000
 
-query TTTT
+query ITRT
 SELECT CAST('7.0' AS NUMERIC), typeof(CAST('7.0' AS NUMERIC)), CAST('7.5' AS NUMERIC), typeof(CAST('7.5' AS NUMERIC))
 ----
 7 integer 7.500 real

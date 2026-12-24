@@ -1,0 +1,188 @@
+# PRAGMA parity for introspective pragmas with stable, layout-independent
+# output (no page/freelist counters: those depend on the storage layout).
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE p(id INTEGER PRIMARY KEY, a TEXT NOT NULL DEFAULT 'x', b REAL)
+
+statement ok
+CREATE INDEX p_a ON p(a)
+
+statement ok
+CREATE TABLE q(id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES p(id) ON DELETE CASCADE ON UPDATE SET NULL, u INTEGER UNIQUE)
+
+query ITTITI nosort
+PRAGMA table_info(p)
+----
+0
+id
+INTEGER
+0
+NULL
+1
+1
+a
+TEXT
+1
+'x'
+0
+2
+b
+REAL
+0
+NULL
+0
+
+query ITTITII nosort
+PRAGMA table_xinfo(p)
+----
+0
+id
+INTEGER
+0
+NULL
+1
+0
+1
+a
+TEXT
+1
+'x'
+0
+0
+2
+b
+REAL
+0
+NULL
+0
+0
+
+query ITITI nosort
+PRAGMA index_list(p)
+----
+0
+p_a
+0
+c
+0
+
+query IIT nosort
+PRAGMA index_info(p_a)
+----
+0
+1
+a
+
+query IITTTTTT nosort
+PRAGMA foreign_key_list(q)
+----
+0
+0
+p
+p_id
+id
+SET NULL
+CASCADE
+NONE
+
+query T nosort
+PRAGMA encoding
+----
+UTF-8
+
+query T nosort
+PRAGMA integrity_check
+----
+ok
+
+query T nosort
+PRAGMA quick_check
+----
+ok
+
+query I nosort
+PRAGMA user_version
+----
+0
+
+statement ok
+PRAGMA user_version = 42
+
+query I nosort
+PRAGMA user_version
+----
+42
+
+query I nosort
+PRAGMA application_id
+----
+0
+
+statement ok
+PRAGMA application_id = 1234
+
+query I nosort
+PRAGMA application_id
+----
+1234
+
+query I nosort
+PRAGMA foreign_keys
+----
+0
+
+statement ok
+PRAGMA foreign_keys = ON
+
+query I nosort
+PRAGMA foreign_keys
+----
+1
+
+query I nosort
+PRAGMA auto_vacuum
+----
+0
+
+query IITITI nosort
+PRAGMA index_xinfo(p_a)
+----
+0
+1
+a
+0
+BINARY
+1
+1
+-1
+NULL
+0
+BINARY
+0
+
+query TITI nosort
+PRAGMA foreign_key_check
+----
+
+query I nosort
+PRAGMA temp_store
+----
+0
+
+query I nosort
+PRAGMA synchronous
+----
+2
+
+query I nosort
+PRAGMA page_size
+----
+4096
+
+query I nosort
+PRAGMA schema_version
+----
+3
+

@@ -1,0 +1,178 @@
+# Planner parity: ANALYZE statistics, index equality/range/covering scans,
+# composite prefix ranges, ordered scans, join probes and NOT INDEXED.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE p(id INTEGER PRIMARY KEY, a INTEGER, b TEXT)
+
+statement ok
+INSERT INTO p VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 2, 'c'), (4, 3, 'd'), (5, NULL, 'e')
+
+statement ok
+CREATE INDEX p_a ON p(a)
+
+statement ok
+CREATE INDEX p_ab ON p(a, b)
+
+statement ok
+CREATE TABLE q(id INTEGER PRIMARY KEY, p_id INTEGER, x TEXT)
+
+statement ok
+INSERT INTO q VALUES (1, 1, 'one'), (2, 2, 'two'), (3, 2, 'two-b'), (4, 9, 'none')
+
+statement ok
+CREATE INDEX q_pid ON q(p_id)
+
+statement ok
+ANALYZE
+
+query TTT nosort
+SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY tbl, idx
+----
+p
+p_a
+5 2
+p
+p_ab
+5 2 1
+q
+q_pid
+4 2
+
+query TTT nosort
+SELECT type, name, tbl_name FROM sqlite_schema WHERE tbl_name IN ('p', 'q') ORDER BY type, name
+----
+index
+p_a
+p
+index
+p_ab
+p
+index
+q_pid
+q
+table
+p
+p
+table
+q
+q
+
+query I nosort
+SELECT id FROM p WHERE a = 2 ORDER BY id
+----
+2
+3
+
+query I nosort
+SELECT id FROM p WHERE a BETWEEN 1 AND 2 ORDER BY id
+----
+1
+2
+3
+
+query I nosort
+SELECT id FROM p WHERE a > 1 AND a <= 3 ORDER BY id
+----
+2
+3
+4
+
+query I nosort
+SELECT id FROM p WHERE a IS NULL ORDER BY id
+----
+5
+
+query IIT nosort
+SELECT id, a, b FROM p WHERE a = 2 AND b = 'c' ORDER BY id
+----
+3
+2
+c
+
+query I nosort
+SELECT id FROM p WHERE a = 2 AND b > 'b' ORDER BY id
+----
+3
+
+query I nosort
+SELECT id FROM p ORDER BY a, id LIMIT 4
+----
+5
+1
+2
+3
+
+query I nosort
+SELECT id FROM p WHERE a IS NOT NULL ORDER BY a DESC, id LIMIT 3
+----
+4
+2
+3
+
+query II nosort
+SELECT p.id, q.id FROM p JOIN q ON q.p_id = p.id ORDER BY p.id, q.id
+----
+1
+1
+2
+2
+2
+3
+
+query II nosort
+SELECT p.id, q.id FROM p LEFT JOIN q ON q.p_id = p.id ORDER BY p.id, q.id
+----
+1
+1
+2
+2
+2
+3
+3
+NULL
+4
+NULL
+5
+NULL
+
+query IIII nosort
+SELECT a, count(*), min(id), max(id) FROM p GROUP BY a ORDER BY a
+----
+NULL
+1
+5
+5
+1
+1
+1
+1
+2
+2
+2
+3
+3
+1
+4
+4
+
+query I nosort
+SELECT id FROM p WHERE a IN (1, 3) ORDER BY id
+----
+1
+4
+
+query I nosort
+SELECT id FROM p NOT INDEXED WHERE a = 2 ORDER BY id
+----
+2
+3
+
+query I nosort
+SELECT id FROM p INDEXED BY p_a WHERE a >= 2 ORDER BY a, id
+----
+2
+3
+4
+

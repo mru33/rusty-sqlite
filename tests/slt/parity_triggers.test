@@ -1,0 +1,104 @@
+# Trigger parity: BEFORE/AFTER, WHEN, UPDATE OF, INSTEAD OF on a view,
+# RAISE and recursive_triggers.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)
+
+statement ok
+CREATE TABLE log(seq INTEGER PRIMARY KEY, op TEXT, old_v INTEGER, new_v INTEGER)
+
+statement ok
+CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO log(op, old_v, new_v) VALUES ('ins', NULL, NEW.v); END
+
+statement ok
+CREATE TRIGGER t_au AFTER UPDATE ON t WHEN NEW.v <> OLD.v BEGIN INSERT INTO log(op, old_v, new_v) VALUES ('upd', OLD.v, NEW.v); END
+
+statement ok
+CREATE TRIGGER t_bd BEFORE DELETE ON t BEGIN INSERT INTO log(op, old_v, new_v) VALUES ('del', OLD.v, NULL); END
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20)
+
+statement ok
+UPDATE t SET v = v + 1 WHERE id = 1
+
+statement ok
+UPDATE t SET v = v WHERE id = 2
+
+statement ok
+DELETE FROM t WHERE id = 2
+
+query TII nosort
+SELECT op, old_v, new_v FROM log ORDER BY seq
+----
+ins
+NULL
+10
+ins
+NULL
+20
+upd
+10
+11
+del
+20
+NULL
+
+statement ok
+CREATE TRIGGER t_uof AFTER UPDATE OF v ON t BEGIN INSERT INTO log(op, old_v, new_v) VALUES ('uof', OLD.v, NEW.v); END
+
+statement ok
+UPDATE t SET id = 5 WHERE id = 1
+
+statement ok
+UPDATE t SET v = 99 WHERE id = 5
+
+query TII nosort
+SELECT op, old_v, new_v FROM log WHERE op = 'uof' ORDER BY seq
+----
+uof
+11
+99
+
+statement ok
+CREATE VIEW vv AS SELECT id, v FROM t
+
+statement ok
+CREATE TRIGGER vv_ins INSTEAD OF INSERT ON vv BEGIN INSERT INTO t(id, v) VALUES (NEW.id, NEW.v * 10); END
+
+statement ok
+INSERT INTO vv VALUES (100, 5)
+
+query II nosort
+SELECT id, v FROM t WHERE id = 100
+----
+100
+50
+
+statement ok
+CREATE TRIGGER t_guard BEFORE INSERT ON t WHEN NEW.v < 0 BEGIN SELECT RAISE(ABORT, 'negative'); END
+
+statement error
+INSERT INTO t VALUES (200, -1)
+
+query I nosort
+SELECT count(*) FROM t WHERE id = 200
+----
+0
+
+statement ok
+PRAGMA recursive_triggers = ON
+
+statement ok
+CREATE TRIGGER t_chain AFTER INSERT ON t WHEN NEW.id >= 300 AND NEW.id < 305 BEGIN INSERT INTO t(id, v) VALUES (NEW.id + 1, NEW.v); END
+
+statement ok
+INSERT INTO t VALUES (300, 1)
+
+query I nosort
+SELECT count(*) FROM t WHERE id BETWEEN 300 AND 304
+----
+5
+

@@ -1,0 +1,152 @@
+# TEMP database parity: temp tables, views, triggers and indexes, shadowing,
+# transactions and VACUUM.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE main_t(id INTEGER PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO main_t VALUES (1, 'one'), (2, 'two'), (3, 'three')
+
+statement ok
+CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b')
+
+query IT nosort
+SELECT id, v FROM t ORDER BY id
+----
+1
+a
+2
+b
+
+query IT nosort
+SELECT id, v FROM temp.t ORDER BY id
+----
+1
+a
+2
+b
+
+statement ok
+CREATE TABLE shadow(id INTEGER PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO shadow VALUES (1, 'main')
+
+statement ok
+CREATE TEMP TABLE shadow(id INTEGER PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO shadow VALUES (2, 'temp')
+
+query IT nosort
+SELECT id, v FROM shadow ORDER BY id
+----
+2
+temp
+
+query IT nosort
+SELECT id, v FROM main.shadow ORDER BY id
+----
+1
+main
+
+statement ok
+CREATE TEMP VIEW tv AS SELECT id * 10 AS ten, v FROM main_t
+
+query IT nosort
+SELECT ten, v FROM tv ORDER BY ten
+----
+10
+one
+20
+two
+30
+three
+
+statement ok
+CREATE INDEX t_v ON t(v)
+
+query I nosort
+SELECT id FROM t WHERE v = 'b'
+----
+2
+
+statement ok
+CREATE TEMP TRIGGER tr AFTER INSERT ON main_t BEGIN INSERT INTO t VALUES (NEW.id + 100, 'from:' || NEW.v); END
+
+statement ok
+INSERT INTO main_t VALUES (4, 'four')
+
+query IT nosort
+SELECT id, v FROM t WHERE id >= 100 ORDER BY id
+----
+104
+from:four
+
+statement ok
+DROP TRIGGER temp.tr
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (3, 'c')
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT count(*) FROM t
+----
+3
+
+statement ok
+CREATE TEMP TABLE c(id INTEGER PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO c SELECT id * 2, v FROM main_t ORDER BY id
+
+query IT nosort
+SELECT id, v FROM c ORDER BY id
+----
+2
+one
+4
+two
+6
+three
+8
+four
+
+query TTT nosort
+SELECT type, name, tbl_name FROM temp.sqlite_master ORDER BY type, name
+----
+index
+t_v
+t
+table
+c
+c
+table
+shadow
+shadow
+table
+t
+t
+view
+tv
+tv
+
+statement ok
+VACUUM
+
+query I nosort
+SELECT count(*) FROM t
+----
+3
+

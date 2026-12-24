@@ -1,0 +1,96 @@
+# Savepoint parity: nesting, ROLLBACK TO, RELEASE, and savepoints inside a
+# transaction.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE s(id INTEGER PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO s VALUES (1, 'one')
+
+statement ok
+SAVEPOINT sp1
+
+statement ok
+INSERT INTO s VALUES (2, 'two')
+
+statement ok
+SAVEPOINT sp2
+
+statement ok
+INSERT INTO s VALUES (3, 'three')
+
+statement ok
+ROLLBACK TO sp2
+
+statement ok
+RELEASE sp2
+
+query IT nosort
+SELECT id, v FROM s ORDER BY id
+----
+1
+one
+2
+two
+
+statement ok
+RELEASE sp1
+
+query IT nosort
+SELECT id, v FROM s ORDER BY id
+----
+1
+one
+2
+two
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s VALUES (4, 'four')
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO s VALUES (5, 'five')
+
+statement ok
+ROLLBACK TO a
+
+statement ok
+RELEASE a
+
+statement ok
+COMMIT
+
+query IT nosort
+SELECT id, v FROM s ORDER BY id
+----
+1
+one
+2
+two
+4
+four
+
+statement ok
+SAVEPOINT again
+
+statement ok
+DELETE FROM s
+
+statement ok
+ROLLBACK TO again
+
+statement ok
+RELEASE again
+
+query I nosort
+SELECT count(*) FROM s
+----
+3
+

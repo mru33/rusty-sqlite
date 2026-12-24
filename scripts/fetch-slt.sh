@@ -30,12 +30,15 @@ Corpus location: tests/slt/corpus/ (gitignored; see tests/slt/corpus/.gitignore)
 
 Run the self-contained subset with:
   SLT_CORPUS=1 cargo test --test sqllogictest
+Run it strictly (failures fail the test) with:
+  SLT_CORPUS=1 SLT_CORPUS_STRICT=1 cargo test --test sqllogictest
 
 The corpus is 1+ GB and many scripts need a database built by the mirror's
-own tooling, so the corpus run is a lenient report by default.  Set
-SLT_CORPUS_STRICT=1 if you want failures to fail the test, and
-SLT_CORPUS_FILTER=<substring> to run only matching files.  Some scripts can
-be very slow on unsupported queries, so consider wrapping the run in timeout.
+own tooling, so the corpus run is a lenient report by default unless
+SLT_CORPUS_STRICT=1 is set.  Use SLT_CORPUS_FILTER=<substring> to run only
+matching files and SLT_CORPUS_DONE=<file> to resume a long run.  Some scripts
+can be very slow on unsupported queries, so consider wrapping the run in
+timeout.
 EOF
 }
 

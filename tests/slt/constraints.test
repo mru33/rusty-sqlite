@@ -9,7 +9,7 @@ CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER CHECK (ag
 statement ok
 INSERT INTO t(name, age, email) VALUES ('a', 1, 'a@x')
 
-query TITTT nosort
+query ITITT nosort
 SELECT id, name, age, email, status FROM t
 ----
 1 a 1 a@x active
@@ -34,7 +34,7 @@ INSERT INTO t(name, age, email) VALUES ('d', 4, 'a@x')
 statement ok
 INSERT INTO t(name) VALUES ('e')
 
-query TITTT nosort
+query ITITT nosort
 SELECT id, name, age, email, status FROM t ORDER BY id
 ----
 1 a 1 a@x active
@@ -47,7 +47,7 @@ CREATE TABLE d(id INTEGER PRIMARY KEY, n INTEGER DEFAULT 42, s TEXT DEFAULT 'hi'
 statement ok
 INSERT INTO d(e) VALUES ('x')
 
-query IIRTT nosort
+query IITRT nosort
 SELECT id, n, s, r, e FROM d
 ----
 1 42 hi 1.500 x
@@ -55,7 +55,7 @@ SELECT id, n, s, r, e FROM d
 statement ok
 INSERT INTO d DEFAULT VALUES
 
-query IIRTT nosort
+query IITRT nosort
 SELECT id, n, s, r, e FROM d ORDER BY id
 ----
 1 42 hi 1.500 x

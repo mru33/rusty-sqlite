@@ -1,0 +1,95 @@
+# UTF-16BE database encoding parity: text storage, length, byte-level hex
+# output, ordering and indexes.
+
+hash-threshold 100
+
+statement ok
+PRAGMA encoding = 'UTF-16be'
+
+query T nosort
+PRAGMA encoding
+----
+UTF-16be
+
+statement ok
+CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT)
+
+statement ok
+INSERT INTO t VALUES (1, 'héllo'), (2, '中'), (3, 'abc')
+
+query IT nosort
+SELECT id, quote(s) FROM t ORDER BY id
+----
+1
+'héllo'
+2
+'中'
+3
+'abc'
+
+query ITT nosort
+SELECT id, length(s), hex(cast(s AS BLOB)) FROM t ORDER BY id
+----
+1
+5
+006800E9006C006C006F
+2
+1
+4E2D
+3
+3
+006100620063
+
+query TI nosort
+SELECT hex(cast('abc' AS BLOB)), length('héllo')
+----
+006100620063
+5
+
+query I nosort
+SELECT id FROM t WHERE s > 'b' ORDER BY id
+----
+1
+2
+
+query I nosort
+SELECT id FROM t WHERE s = 'ABC' COLLATE NOCASE ORDER BY id
+----
+3
+
+query I nosort
+SELECT count(DISTINCT s) FROM t
+----
+3
+
+query T nosort
+SELECT printf('%s:%d', s, length(s)) FROM t ORDER BY id
+----
+héllo:5
+中:1
+abc:3
+
+statement ok
+CREATE INDEX t_s ON t(s)
+
+query II nosort
+SELECT id, length(s) FROM t WHERE s >= 'a' AND s < 'z' ORDER BY id
+----
+1
+5
+3
+3
+
+statement ok
+VACUUM
+
+query IT nosort
+SELECT id, quote(s) FROM t ORDER BY id
+----
+1
+'héllo'
+2
+'中'
+3
+'abc'
+

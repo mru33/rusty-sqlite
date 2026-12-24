@@ -1,0 +1,97 @@
+# WITHOUT ROWID parity: single/composite/text primary keys, ordering,
+# secondary indexes, joins against a rowid table and UPDATE/DELETE.
+
+hash-threshold 100
+
+statement ok
+CREATE TABLE wr(k INTEGER PRIMARY KEY, v INTEGER, w TEXT) WITHOUT ROWID
+
+statement ok
+INSERT INTO wr VALUES (3, 30, 'c'), (1, 10, 'a'), (2, 20, 'b'), (5, NULL, 'e')
+
+query IIT nosort
+SELECT k, v, w FROM wr ORDER BY k
+----
+1
+10
+a
+2
+20
+b
+3
+30
+c
+5
+NULL
+e
+
+statement ok
+CREATE INDEX wr_v ON wr(v)
+
+query I nosort
+SELECT k FROM wr WHERE v >= 20 ORDER BY k
+----
+2
+3
+
+statement ok
+CREATE TABLE pair(a TEXT, b INTEGER, note TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID
+
+statement ok
+INSERT INTO pair VALUES ('x', 1, 'x1'), ('x', 2, 'x2'), ('y', 1, 'y1')
+
+query TIT nosort
+SELECT a, b, note FROM pair ORDER BY a, b
+----
+x
+1
+x1
+x
+2
+x2
+y
+1
+y1
+
+statement ok
+CREATE TABLE rowid_t(id INTEGER PRIMARY KEY, tag TEXT)
+
+statement ok
+INSERT INTO rowid_t VALUES (1, 'one'), (2, 'two'), (3, 'three')
+
+query IIT nosort
+SELECT wr.k, rowid_t.id, rowid_t.tag FROM wr JOIN rowid_t ON rowid_t.id = wr.k ORDER BY wr.k
+----
+1
+1
+one
+2
+2
+two
+3
+3
+three
+
+statement ok
+UPDATE wr SET w = upper(w) WHERE k < 3
+
+query IT nosort
+SELECT k, w FROM wr ORDER BY k
+----
+1
+A
+2
+B
+3
+c
+5
+e
+
+statement ok
+DELETE FROM wr WHERE k = 5
+
+query I nosort
+SELECT count(*) FROM wr
+----
+3
+

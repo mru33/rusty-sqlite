@@ -1,0 +1,131 @@
+# Collation parity: BINARY/NOCASE/RTRIM plus the numeric decimal and uint
+# collations, in comparisons and ORDER BY.
+
+hash-threshold 100
+
+query I nosort
+SELECT 'abc' = 'ABC' COLLATE NOCASE
+----
+1
+
+query I nosort
+SELECT 'ab ' = 'ab' COLLATE RTRIM
+----
+1
+
+query I nosort
+SELECT '10' < '9' COLLATE BINARY
+----
+1
+
+query I nosort
+SELECT '10' < '9' COLLATE decimal
+----
+0
+
+query I nosort
+SELECT '10' < '9' COLLATE uint
+----
+0
+
+query I nosort
+SELECT '-1' < '1' COLLATE decimal
+----
+1
+
+query I nosort
+SELECT '-1' < '1' COLLATE uint
+----
+1
+
+query T nosort
+SELECT x FROM (SELECT '2.5' AS x UNION ALL SELECT '10' UNION ALL SELECT '-3' UNION ALL SELECT '1e2') ORDER BY x COLLATE decimal
+----
+-3
+2.5
+10
+1e2
+
+query T nosort
+SELECT x FROM (SELECT '2.5' AS x UNION ALL SELECT '10' UNION ALL SELECT '-3' UNION ALL SELECT '1e2') ORDER BY x COLLATE uint
+----
+-3
+1e2
+2.5
+10
+
+query T nosort
+SELECT x FROM (SELECT 'b' AS x UNION ALL SELECT 'A' UNION ALL SELECT 'c' UNION ALL SELECT 'a') ORDER BY x COLLATE NOCASE
+----
+A
+a
+b
+c
+
+query T nosort
+SELECT x FROM (SELECT 'b ' AS x UNION ALL SELECT 'b' UNION ALL SELECT 'a') ORDER BY x COLLATE RTRIM, x
+----
+a
+b
+b 
+
+statement ok
+CREATE TABLE c(s TEXT COLLATE NOCASE, n TEXT COLLATE decimal)
+
+statement ok
+INSERT INTO c VALUES ('Apple', '10'), ('apple', '9'), ('Banana', '1.5')
+
+query TT nosort
+SELECT s, n FROM c ORDER BY s, n
+----
+apple
+9
+Apple
+10
+Banana
+1.5
+
+query I nosort
+SELECT count(DISTINCT s) FROM c
+----
+2
+
+query I nosort
+SELECT count(DISTINCT n) FROM c
+----
+3
+
+statement ok
+CREATE TABLE ci(s TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM)
+
+statement ok
+CREATE INDEX ci_s ON ci(s)
+
+statement ok
+INSERT INTO ci VALUES ('Apple', 'x '), ('apple', 'x'), ('Banana', 'y')
+
+query T nosort
+SELECT s FROM ci WHERE s = 'APPLE' ORDER BY s, rowid
+----
+Apple
+apple
+
+query II nosort
+SELECT count(DISTINCT s), count(DISTINCT r) FROM ci
+----
+2
+2
+
+query T nosort
+SELECT s FROM ci WHERE s < 'b' ORDER BY s, rowid
+----
+Apple
+apple
+
+query T nosort
+SELECT s || '|' || r FROM ci ORDER BY s, r, rowid
+----
+Apple|x 
+apple|x
+Banana|y
+

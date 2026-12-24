@@ -46,7 +46,7 @@ insert 2 NULL 3
 grow 1 5 7
 delete 2 2 NULL
 
-query TII nosort
+query ITI nosort
 SELECT id, name, qty FROM items ORDER BY id
 ----
 1 apple 7
@@ -67,7 +67,7 @@ SELECT count(*) FROM audit WHERE item_id = 3
 statement ok
 CREATE VIEW big AS SELECT id, name FROM items WHERE qty >= 5
 
-query TI nosort
+query IT nosort
 SELECT id, name FROM big ORDER BY id
 ----
 1 apple

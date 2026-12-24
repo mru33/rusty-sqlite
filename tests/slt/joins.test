@@ -12,14 +12,14 @@ INSERT INTO authors(name) VALUES ('Ada'), ('Grace'), ('Linus')
 statement ok
 INSERT INTO books(author_id, title) VALUES (1, 'Notes'), (1, 'Tables'), (2, 'Compilers')
 
-query TI rowsort
+query TT rowsort
 SELECT authors.name, books.title FROM authors JOIN books ON authors.id = books.author_id
 ----
 Ada Notes
 Ada Tables
 Grace Compilers
 
-query TI rowsort
+query TT rowsort
 SELECT authors.name, books.title FROM authors LEFT JOIN books ON authors.id = books.author_id
 ----
 Ada Notes

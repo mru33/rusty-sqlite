@@ -1,0 +1,139 @@
+# Function-library parity for deterministic built-ins.
+
+hash-threshold 100
+
+query T nosort
+SELECT upper('aBc')
+----
+ABC
+
+query T nosort
+SELECT lower('aBc')
+----
+abc
+
+query T nosort
+SELECT substr('abcdef', 2, 3)
+----
+bcd
+
+query T nosort
+SELECT substr('abcdef', -2)
+----
+ef
+
+query T nosort
+SELECT replace('banana', 'na', 'NA')
+----
+baNANA
+
+query T nosort
+SELECT trim('  x  ')
+----
+x
+
+query T nosort
+SELECT ltrim('  x  ')
+----
+x  
+
+query T nosort
+SELECT rtrim('  x  ')
+----
+  x
+
+query I nosort
+SELECT instr('hello', 'll')
+----
+3
+
+query T nosort
+SELECT hex('abc')
+----
+616263
+
+query T nosort
+SELECT quote('it''s')
+----
+'it''s'
+
+query T nosort
+SELECT printf('%d-%s-%.2f', 7, 'x', 1.5)
+----
+7-x-1.50
+
+query I nosort
+SELECT length('héllo')
+----
+5
+
+query TTTTT nosort
+SELECT typeof(1), typeof(1.0), typeof('x'), typeof(NULL), typeof(x'00')
+----
+integer
+real
+text
+null
+blob
+
+query I nosort
+SELECT abs(-7)
+----
+7
+
+query I nosort
+SELECT CAST(round(2.5) AS INTEGER)
+----
+3
+
+query I nosort
+SELECT coalesce(NULL, NULL, 5)
+----
+5
+
+query I nosort
+SELECT nullif(3, 3)
+----
+NULL
+
+query I nosort
+SELECT iif(1 > 0, 10, 20)
+----
+10
+
+query T nosort
+SELECT date('2020-01-02', '+1 day')
+----
+2020-01-03
+
+query T nosort
+SELECT datetime('2020-01-02 03:04:05', '+1 hour')
+----
+2020-01-02 04:04:05
+
+query I nosort
+SELECT julianday('2000-01-01') = 2451544.5
+----
+1
+
+query II nosort
+SELECT max(3, 1, 2), min(3, 1, 2)
+----
+3
+1
+
+query T nosort
+SELECT char(65, 66, 67)
+----
+ABC
+
+query I nosort
+SELECT unicode('A')
+----
+65
+
+query T nosort
+SELECT concat('a', NULL, 'b', 1)
+----
+ab1
+

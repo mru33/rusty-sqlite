@@ -13,7 +13,7 @@ CREATE TABLE g(
 statement ok
 INSERT INTO g(a) VALUES (3),(5),(NULL)
 
-query III rowsort
+query IIT rowsort
 SELECT a, b, c FROM g
 ----
 3 6 3!
@@ -35,7 +35,7 @@ SELECT a FROM g WHERE c = '3!' ORDER BY a
 statement ok
 UPDATE g SET a = 10 WHERE a = 3
 
-query III rowsort
+query IIT rowsort
 SELECT a, b, c FROM g
 ----
 10 20 10!
@@ -51,7 +51,7 @@ INSERT INTO g(a, b) VALUES (1, 2)
 statement ok
 INSERT INTO g(a) VALUES (7)
 
-query III rowsort
+query IIT rowsort
 SELECT a, b, c FROM g
 ----
 10 20 10!
