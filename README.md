@@ -40,7 +40,9 @@ specification: a feature is accepted only when a differential test passes.
   savepoints, a real `TEMP` database whose objects shadow main and attached
   ones, and schema-qualified names.
 - **Virtual tables:** the framework plus the built-in `dbstat`, `sqlite_dbpage`,
-  `generate_series`, `tables_used`, `json_each`/`json_tree` and `toy` modules.
+  `generate_series`, `tables_used`, `json_each`/`json_tree`, `sqlite_stmt`,
+  `bytecode`, FTS3/FTS4/FTS5, `rtree`/`rtree_i32`/`geopoly` and `zipfile`
+  modules.
 - **Encodings:** UTF-8 and UTF-16LE/BE databases are read and written.
 - **Planner:** `ANALYZE` statistics, index range and covering scans, ordered
   results, join probes and `EXPLAIN QUERY PLAN`.
@@ -49,9 +51,10 @@ specification: a feature is accepted only when a differential test passes.
   (`Pager::open_memory`); a REPL with dot-commands, output modes and
   multi-statement SQL arguments.
 
-Extension modules (FTS, R-Tree, zipfile) and byte-range locking interoperable
-with a live `sqlite3` process are not implemented; [COMPAT.md](COMPAT.md) has
-the exact matrix, the parity dashboard and known gaps.
+The FTS, R-Tree/Geopoly, `sqlite_stmt`/`bytecode` and `zipfile` extension
+modules are implemented; byte-range locking interoperable with a live `sqlite3`
+process is not. [COMPAT.md](COMPAT.md) has the exact matrix, the parity
+dashboard and known gaps.
 
 ## Build and test
 

@@ -26,14 +26,15 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - Every pragma name the oracle lists is recognised (`PRAGMA pragma_list`).
 - CLI: all 67 of the oracle's `.help` dot-commands are recognised, including
   archive, session, sha3sum, intck, lint, filectrl, testcase, excel/www and
-  safe-mode helpers; 14 output modes; `:memory:` support (`tests/cli.rs`,
+  safe-mode helpers; all 25 output modes; `:memory:` support (`tests/cli.rs`,
   `tests/cli_script.rs`, `tests/cli_parity.rs`).
-- C ABI crate `crates/rusty-sqlite-ffi`: 244 of the oracle header's 308
+- C ABI crate `crates/rusty-sqlite-ffi`: 270 of the oracle header's 308
   `sqlite3_*` functions, including connections, exec, prepare/step,
   bind/column access, the registration/value surface, backup, blob I/O,
-  serialization, hooks, limits, thread modes and UTF-16 accessors.
+  serialization, hooks, limits, thread modes, UTF-16 accessors and the session
+  extension.
 - Parity dashboard (`scripts/parity.sh`, `scripts/oracle-caps.sh`):
-  546/775 names matched across 8 areas, weighted 65.7% against SQLite 3.55.0
+  668/775 names matched across 8 areas, weighted 84.6% against SQLite 3.55.0
   (COMPAT.md).
 - Recursive CTEs (`tests/recursive.rs`).
 - In-memory databases in the library and CLI: `Pager::open_memory` /
@@ -81,14 +82,15 @@ claim is checked against the reference `sqlite3` in `no rust/`.
 - Every pragma name the oracle lists is recognised (`PRAGMA pragma_list`).
 - CLI: all 67 of the oracle's `.help` dot-commands are recognised, including
   archive, session, sha3sum, intck, lint, filectrl, testcase, excel/www and
-  safe-mode helpers; 14 output modes; `:memory:` support (`tests/cli.rs`,
+  safe-mode helpers; all 25 output modes; `:memory:` support (`tests/cli.rs`,
   `tests/cli_script.rs`, `tests/cli_parity.rs`).
-- C ABI crate `crates/rusty-sqlite-ffi`: 244 of the oracle header's 308
+- C ABI crate `crates/rusty-sqlite-ffi`: 270 of the oracle header's 308
   `sqlite3_*` functions, including connections, exec, prepare/step,
   bind/column access, the registration/value surface, backup, blob I/O,
-  serialization, hooks, limits, thread modes and UTF-16 accessors.
+  serialization, hooks, limits, thread modes, UTF-16 accessors and the session
+  extension.
 - Parity dashboard (`scripts/parity.sh`, `scripts/oracle-caps.sh`):
-  546/775 names matched across 8 areas, weighted 65.7% against SQLite 3.55.0
+  668/775 names matched across 8 areas, weighted 84.6% against SQLite 3.55.0
   (COMPAT.md).
 - Recursive CTEs (`tests/recursive.rs`).
 - In-memory databases in the library and CLI: `Pager::open_memory` /

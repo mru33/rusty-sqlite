@@ -118,30 +118,32 @@ scripts/oracle-caps.sh
 scripts/parity.sh --ours target/debug/rusty-sqlite
 ```
 
-Latest measurement against SQLite 3.55.0 (`546/775` names matched, 229
+Latest measurement against SQLite 3.55.0 (`668/775` names matched, 107
 missing, 2 extra):
 
 | Area | Matched | Oracle total | Missing | Extra | Rate |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | compile_options | 3 | 59 | 56 | 1 | 5.1% |
-| function_list | 143 | 227 | 84 | 0 | 63.0% |
-| module_list | 4 | 18 | 14 | 1 | 22.2% |
+| function_list | 216 | 227 | 11 | 0 | 95.2% |
+| module_list | 16 | 18 | 2 | 1 | 88.9% |
 | pragma_list | 66 | 66 | 0 | 0 | 100.0% |
 | collation_list | 5 | 5 | 0 | 0 | 100.0% |
 | dot_commands | 67 | 67 | 0 | 0 | 100.0% |
-| output_modes | 14 | 25 | 11 | 0 | 56.0% |
-| c_api | 244 | 308 | 64 | 0 | 79.2% |
-| **Weighted** | | | | | **65.7%** |
+| output_modes | 25 | 25 | 0 | 0 | 100.0% |
+| c_api | 270 | 308 | 38 | 0 | 87.7% |
+| **Weighted** | | | | | **84.6%** |
 
 Every area carries the same weight, so the weighted figure is the mean of the
 eight per-area rates. Extras are reported but do not lower the score: the
 figure is coverage of the oracle's names. The two extras are the `RUSTY_SQLITE`
 compile option and the `toy` module. The `compile_options` rate mostly reflects
 build choices (compiler string, malloc, limits, extension flags) rather than
-SQL behaviour; the missing `function_list`/`module_list` names are dominated by
-the FTS, R-Tree/Geopoly, file-I/O, shell-helper and JSON-operator surfaces.
-The 64 missing C API names are mostly the VFS and related internals, and the
-11 missing output modes are listed under CLI.
+SQL behaviour; the missing `function_list`/`module_list` names are the FTS
+auxiliary functions and the `fts3tokenize`/`fts4aux` modules. The 38 missing C
+API names are mostly the VFS and related internals.
+
+Measure the dashboard with a freshly built binary: a stale `target/debug`
+binary understates the score.
 
 ## Known gaps
 
