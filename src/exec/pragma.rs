@@ -565,7 +565,7 @@ fn table_list(pager: &mut Pager, pragma: &Pragma) -> Result<QueryResult> {
             )?);
         } else if filter
             .as_deref()
-            .is_none_or(|name| "sqlite_temp_schema".eq_ignore_ascii_case(name))
+            .is_none_or(|name| "sqlite_temp_master".eq_ignore_ascii_case(name))
         {
             rows.push(vec![
                 Value::Text("temp".to_owned()),
@@ -682,7 +682,15 @@ fn table_list_pager(
             Value::Integer(strict),
         ]);
     }
-    if filter.is_none_or(|name| schema_table.eq_ignore_ascii_case(name)) {
+    // SQLite's table_list(name) filter matches the legacy schema-table name
+    // (sqlite_master / sqlite_temp_master), not the canonical sqlite_schema
+    // name, even though the row is reported as sqlite_schema.
+    let legacy_schema_table = if schema_table.eq_ignore_ascii_case("sqlite_temp_schema") {
+        "sqlite_temp_master"
+    } else {
+        "sqlite_master"
+    };
+    if filter.is_none_or(|name| legacy_schema_table.eq_ignore_ascii_case(name)) {
         rows.push(vec![
             Value::Text(schema_name.to_owned()),
             Value::Text(schema_table.to_owned()),

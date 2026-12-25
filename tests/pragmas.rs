@@ -1099,3 +1099,26 @@ fn data_version_ignores_this_connections_own_writes() {
     drop(pager);
     cleanup(&db);
 }
+
+#[test]
+fn table_list_name_filter_uses_legacy_schema_table_name() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    // SQLite's PRAGMA table_list(name) filter matches the legacy schema-table
+    // names (sqlite_master / sqlite_temp_master), not the canonical
+    // sqlite_schema / sqlite_temp_schema names, even though the rows are
+    // reported as sqlite_schema / sqlite_temp_schema.
+    assert_matches_oracle(
+        "table_list_name_filter",
+        "CREATE TABLE t(x);\
+         PRAGMA table_list('sqlite_schema');\
+         PRAGMA table_list('sqlite_master');\
+         PRAGMA table_list('sqlite_temp_schema');\
+         PRAGMA table_list('sqlite_temp_master');\
+         PRAGMA table_list('t');\
+         PRAGMA table_list('T');\
+         PRAGMA table_list('nosuch');",
+    );
+}
