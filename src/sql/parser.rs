@@ -2111,10 +2111,7 @@ impl<'a> Parser<'a> {
             self.stack_depth -= 1;
             return Err(Error::Message("Recursion limit".to_owned()));
         }
-        let result = self.parse_or().and_then(|expr| {
-            Self::check_expr_height(&expr)?;
-            Ok(expr)
-        });
+        let result = self.parse_or().and_then(Self::ensure_height);
         self.stack_depth -= 1;
         result
     }
@@ -2287,7 +2284,7 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             }
-            Self::check_expr_height(&left)?;
+            left = Self::ensure_height(left)?;
         }
         Ok(left)
     }
@@ -2388,7 +2385,7 @@ impl<'a> Parser<'a> {
                         expr: Box::new(left),
                         collation,
                     };
-                    Self::check_expr_height(&left)?;
+                    left = Self::ensure_height(left)?;
                 }
                 _ => return Ok(left),
             }
@@ -2403,18 +2400,126 @@ impl<'a> Parser<'a> {
             op,
             right: Box::new(right),
         };
-        Self::check_expr_height(&expr)?;
-        Ok(expr)
+        Self::ensure_height(expr)
     }
 
-    /// Checks an expression tree against `SQLITE_MAX_EXPR_DEPTH`.
-    fn check_expr_height(expr: &Expr) -> Result<()> {
-        if expr_height(expr) > MAX_EXPR_DEPTH {
+    /// Drops an expression tree iteratively so deep trees do not overflow
+    /// the stack during unwinding.
+    fn safe_drop_expr(expr: Expr) {
+        let mut stack = vec![expr];
+        while let Some(node) = stack.pop() {
+            match node {
+                Expr::Binary { left, right, .. } => {
+                    stack.push(*left);
+                    stack.push(*right);
+                }
+                Expr::Unary { expr, .. }
+                | Expr::Parenthesized(expr)
+                | Expr::Collate { expr, .. }
+                | Expr::Cast { expr, .. } => stack.push(*expr),
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    stack.push(*expr);
+                    stack.push(*low);
+                    stack.push(*high);
+                }
+                Expr::InList { expr, list, .. } => {
+                    stack.push(*expr);
+                    stack.extend(list);
+                }
+                Expr::InSubquery { expr, .. } | Expr::InTable { expr, .. } => {
+                    stack.push(*expr);
+                }
+                Expr::Like {
+                    expr,
+                    pattern,
+                    escape,
+                } => {
+                    stack.push(*expr);
+                    stack.push(*pattern);
+                    if let Some(escape) = escape {
+                        stack.push(*escape);
+                    }
+                }
+                Expr::Function { args, order_by, .. } => {
+                    stack.extend(args);
+                    for term in order_by {
+                        stack.push(term.expr);
+                    }
+                }
+                Expr::Case {
+                    base,
+                    whens,
+                    else_expr,
+                } => {
+                    if let Some(base) = base {
+                        stack.push(*base);
+                    }
+                    for (when, then_expr) in whens {
+                        stack.push(when);
+                        stack.push(then_expr);
+                    }
+                    if let Some(else_expr) = else_expr {
+                        stack.push(*else_expr);
+                    }
+                }
+                Expr::Row(items) => stack.extend(items),
+                Expr::Raise { message, .. } => {
+                    if let Some(message) = message {
+                        stack.push(*message);
+                    }
+                }
+                Expr::Filter { function, filter } => {
+                    stack.push(*function);
+                    stack.push(*filter);
+                }
+                Expr::Window {
+                    function,
+                    filter,
+                    window,
+                } => {
+                    stack.push(*function);
+                    if let Some(filter) = filter {
+                        stack.push(*filter);
+                    }
+                    stack.extend(window.partition_by);
+                    for term in window.order_by {
+                        stack.push(term.expr);
+                    }
+                    if let Some(frame) = window.frame {
+                        let mut bounds = vec![frame.start, frame.end];
+                        while let Some(bound) = bounds.pop() {
+                            match bound {
+                                FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                                    stack.push(*expr);
+                                }
+                                FrameBound::UnboundedPreceding
+                                | FrameBound::CurrentRow
+                                | FrameBound::UnboundedFollowing => {}
+                            }
+                        }
+                    }
+                }
+                Expr::Exists { .. }
+                | Expr::Subquery(_)
+                | Expr::Literal(_)
+                | Expr::Parameter(_)
+                | Expr::TriggerValue { .. }
+                | Expr::Column { .. } => {}
+            }
+        }
+    }
+
+    /// Ensures an expression is within the depth limit, dropping it safely on error.
+    fn ensure_height(expr: Expr) -> Result<Expr> {
+        if expr_height(&expr) > MAX_EXPR_DEPTH {
+            Self::safe_drop_expr(expr);
             return Err(Error::Message(
                 "Expression tree is too large (maximum depth 1000)".to_owned(),
             ));
         }
-        Ok(())
+        Ok(expr)
     }
 
     fn binary_right(&mut self, left: Expr, op: BinaryOp) -> Result<Expr> {
@@ -2522,7 +2627,7 @@ impl<'a> Parser<'a> {
                 expr: Box::new(expr),
                 collation,
             };
-            Self::check_expr_height(&expr)?;
+            expr = Self::ensure_height(expr)?;
         }
         Ok(expr)
     }
@@ -5262,5 +5367,48 @@ mod tests {
         assert!(check_sql_length_bytes(1_000_000_000).is_ok());
         let error = check_sql_length_bytes(1_000_000_001).unwrap_err();
         assert_eq!(error.to_string(), "statement too long");
+    }
+
+    #[test]
+    fn deep_expression_chain_is_rejected_gracefully() {
+        let expr = vec!["1"; 1500].join("+");
+        let sql = format!("SELECT {expr}");
+        let error = parse_statement(&sql).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Expression tree is too large (maximum depth 1000)"
+        );
+    }
+
+    #[test]
+    fn deep_nested_parentheses_do_not_overflow() {
+        let expr = format!("{}1{}", "(".repeat(1001), ")".repeat(1001));
+        let sql = format!("SELECT {expr}");
+        let stmt = parse_statement(&sql).unwrap();
+        match stmt {
+            Statement::Select(select) => match &select.items[0] {
+                SelectItem::Expr { expr, .. } => {
+                    assert!(matches!(expr, Expr::Literal(Literal::Integer(1))));
+                }
+                _ => panic!("expected expression item"),
+            },
+            _ => panic!("expected select"),
+        }
+    }
+
+    #[test]
+    fn deep_nested_expression_is_rejected_gracefully() {
+        let mut expr = "1".to_owned();
+        for _ in 0..1100 {
+            expr = format!("(1+{expr})");
+        }
+        let sql = format!("SELECT {expr}");
+        let error = parse_statement(&sql).unwrap_err();
+        let msg = error.to_string();
+        assert!(
+            msg == "Expression tree is too large (maximum depth 1000)"
+                || msg == "Recursion limit",
+            "unexpected error: {msg}"
+        );
     }
 }
