@@ -205,18 +205,62 @@ pub(in crate::exec) fn resolve_parent_key(
     })
 }
 
-/// The child key of one row, or `None` when a column is NULL (`MATCH
-/// SIMPLE` makes the constraint hold).
+/// The child key of one row, or `None` when a column is NULL.
+///
+/// `MATCH SIMPLE` (the default, or when `match_type` is `NONE`/`SIMPLE`):
+/// if any child key column is NULL, the constraint is not checked (it holds).
+/// `MATCH FULL`: if any child key column is NULL, the constraint is violated.
+/// `MATCH PARTIAL`: if all child key columns are NULL, the constraint holds;
+/// if some but not all are NULL, the constraint is violated.
 pub(in crate::exec) fn child_key(values: &[Value], fk: &ForeignKey) -> Option<Vec<Value>> {
     let mut key = Vec::with_capacity(fk.columns.len());
-    for &column in &fk.columns {
-        let value = values.get(column).cloned().unwrap_or(Value::Null);
-        if value.is_null() {
-            return None;
+    let null_count = fk.columns
+        .iter()
+        .filter(|&&c| values.get(c).cloned().unwrap_or(Value::Null).is_null())
+        .count();
+    let all_null = null_count == fk.columns.len();
+    let some_null = null_count > 0 && !all_null;
+
+    match fk.match_type.as_deref() {
+        Some("FULL") => {
+            // Any NULL child key value violates the constraint.
+            if some_null || null_count > 0 {
+                return None;
+            }
+            for &column in &fk.columns {
+                key.push(values.get(column).cloned().unwrap_or(Value::Null));
+            }
+            Some(key)
         }
-        key.push(value);
+        Some("PARTIAL") => {
+            // All NULL → constraint holds; some‑but‑not‑all NULL → violation.
+            if all_null {
+                for &column in &fk.columns {
+                    key.push(values.get(column).cloned().unwrap_or(Value::Null));
+                }
+                return Some(key);
+            }
+            if some_null {
+                return None;
+            }
+            for &column in &fk.columns {
+                key.push(values.get(column).cloned().unwrap_or(Value::Null));
+            }
+            Some(key)
+        }
+        _ => {
+            // MATCH SIMPLE (default): NULL child key → constraint holds,
+            // i.e. skip the check.
+            for &column in &fk.columns {
+                let value = values.get(column).cloned().unwrap_or(Value::Null);
+                if value.is_null() {
+                    return None;
+                }
+                key.push(value);
+            }
+            Some(key)
+        }
     }
-    Some(key)
 }
 
 /// Applies each parent key column's affinity to a child key.

@@ -66,6 +66,15 @@ pub(in crate::exec) fn execute_compound_output(
     normalize_compound(pager, &mut compound)?;
     let compound = &compound;
 
+    // SQLite rejects HAVING without GROUP BY in compound SELECTs.
+    for part in &compound.parts {
+        if part.having.is_some() && part.group_by.is_empty() {
+            return Err(Error::Constraint(format!(
+                "HAVING clause on a non-aggregate query"
+            )));
+        }
+    }
+
     let first = execute_select_scalar(pager, &compound.parts[0], outer)?;
     let mut result = first.result;
     let mut column_metas = first.columns;
