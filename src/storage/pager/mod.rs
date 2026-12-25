@@ -1365,16 +1365,21 @@ impl Pager {
     pub fn release(&mut self, name: &str) -> Result<()> {
         let position = self.find_savepoint(name)?;
         let started_transaction = self.savepoints[position].started_transaction;
+        // An in-memory database keeps a hidden baseline savepoint, so the
+        // list is not empty when the last user savepoint is released.
+        let remaining = position;
+        let no_user_savepoints_left = remaining == 0
+            || (self.is_memory()
+                && remaining == 1
+                && self.savepoints[0].name == memory::MEMORY_BASELINE);
+        let will_commit = no_user_savepoints_left && started_transaction;
+        if will_commit {
+            crate::exec::executor::check_commit_foreign_keys_for_commit(self)?;
+        }
         self.release_attached(name)?;
         self.release_temp(name)?;
         self.savepoints.truncate(position);
-        // An in-memory database keeps a hidden baseline savepoint, so the
-        // list is not empty when the last user savepoint is released.
-        let no_user_savepoints_left = self.savepoints.is_empty()
-            || (self.is_memory()
-                && self.savepoints.len() == 1
-                && self.savepoints[0].name == memory::MEMORY_BASELINE);
-        if no_user_savepoints_left && started_transaction {
+        if will_commit {
             self.commit()?;
             self.in_transaction = false;
             self.reset_foreign_key_state();

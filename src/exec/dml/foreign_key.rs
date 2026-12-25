@@ -353,7 +353,7 @@ pub(in crate::exec) fn finish_statement_foreign_keys(pager: &mut Pager) -> Resul
 }
 
 /// Verifies every foreign key check before a commit.
-pub(in crate::exec) fn check_commit_foreign_keys(pager: &mut Pager) -> Result<()> {
+pub(crate) fn check_commit_foreign_keys(pager: &mut Pager) -> Result<()> {
     verify_pending_foreign_keys(pager, true)
 }
 

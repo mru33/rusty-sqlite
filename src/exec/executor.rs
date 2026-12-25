@@ -84,6 +84,20 @@ pub use plan::explain_query_plan;
 pub(in crate::exec) use query::*;
 pub(in crate::exec) use vtab::*;
 
+/// Checks deferred foreign keys before a transaction commits.
+/// Used by savepoint release when it commits the outermost transaction.
+pub(crate) fn check_commit_foreign_keys_for_commit(
+    pager: &mut crate::storage::pager::Pager,
+) -> crate::error::Result<()> {
+    check_commit_foreign_keys(pager)?;
+    for index in 0..pager.attached_databases().len() {
+        if let Some(sub) = pager.attached_mut(index) {
+            check_commit_foreign_keys(sub)?;
+        }
+    }
+    Ok(())
+}
+
 /// The result of a query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryResult {

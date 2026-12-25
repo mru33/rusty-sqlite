@@ -373,3 +373,31 @@ fn interleaved_savepoints_and_inserts_commit_the_expected_state() {
     ];
     run_case("interleaved", "", &steps);
 }
+
+#[test]
+fn release_outermost_savepoint_checks_deferred_foreign_keys() {
+    let steps = [
+        ok("PRAGMA foreign_keys=ON"),
+        ok("CREATE TABLE p(id INTEGER PRIMARY KEY)"),
+        ok("CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)"),
+        ok("SAVEPOINT s1"),
+        ok("INSERT INTO c VALUES(1,99)"),
+        err("RELEASE s1"),
+        ok("INSERT INTO p VALUES(99)"),
+        ok("RELEASE s1"),
+    ];
+    run_case("release_fk", "", &steps);
+}
+
+#[test]
+fn autocommit_statement_release_checks_deferred_foreign_keys() {
+    // An INSERT in autocommit mode is wrapped in a statement savepoint that
+    // commits on success; deferred FK violations must be caught then.
+    let steps = [
+        ok("PRAGMA foreign_keys=ON"),
+        ok("CREATE TABLE p(id INTEGER PRIMARY KEY)"),
+        ok("CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)"),
+        err("INSERT INTO c VALUES(1,99)"),
+    ];
+    run_case("autocommit_fk", "", &steps);
+}
