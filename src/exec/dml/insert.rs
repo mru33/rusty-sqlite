@@ -226,7 +226,10 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
         // A BEFORE trigger sees -1 when the rowid is not known yet.
         let provisional = explicit_rowid.unwrap_or(-1);
-        compute_generated(&def, &mut values, Some(provisional), false)?;
+        // Use the real rowid when known; otherwise leave it NULL for
+        // generated-column evaluation (SQLite does not expose a synthetic -1
+        // rowid to expressions before allocation).
+        compute_generated(&def, &mut values, explicit_rowid, false)?;
         // STRICT types are checked before BEFORE triggers, and cannot be
         // suppressed by a conflict clause.
         check_strict_types(&table_name, &def, &values)?;
@@ -263,6 +266,9 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         };
         // The rowid is known now: recompute generated columns that read it.
         compute_generated(&def, &mut values, Some(rowid), false)?;
+        if explicit_rowid.is_none() {
+            check_strict_types(&table_name, &def, &values)?;
+        }
         let mut resolved = image_values(&values, alias_index, rowid);
 
         // REPLACE turns a NOT NULL violation into the column's default.
