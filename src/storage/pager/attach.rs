@@ -482,8 +482,9 @@ pub(crate) fn parse_uri(input: &str) -> Result<Option<UriSpec>> {
         }
     }
     // An empty path is SQLite's temporary in-memory database, whatever mode
-    // was requested.
-    if path.is_empty() {
+    // was requested. `file::memory:` names the same kind of private in-memory
+    // database as the plain `:memory:` filename.
+    if path.is_empty() || path.eq_ignore_ascii_case(":memory:") {
         mode = UriMode::Memory;
     }
     Ok(Some(UriSpec {
