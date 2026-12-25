@@ -38,14 +38,58 @@ pub(in crate::exec) fn check_rowid_conflict(
     Ok(())
 }
 
+/// Whether `values`/`rowid` belongs in a partial index (or the index is not
+/// partial). A row that does not satisfy a partial index predicate cannot
+/// conflict with that index.
+fn row_in_partial_index(
+    pager: &mut Pager,
+    index: &IndexInfo,
+    values: &[Value],
+    rowid: Option<i64>,
+    def: &TableDef,
+) -> Result<bool> {
+    let Some(filter) = index.filter.as_deref() else {
+        return Ok(true);
+    };
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let collations = column_collations(pager, def)?;
+    let affinities = column_affinities(def);
+    let table = eval::TableRow {
+        name: "",
+        columns: &columns,
+        values,
+        collations: &collations,
+        affinities: &affinities,
+        rowid,
+        has_rowid: rowid.is_some(),
+        hidden: &[],
+        merged: Vec::new(),
+        aux: None,
+    };
+    let scope = [table];
+    let context = RowContext::new(&scope);
+    let mut hooks = ExecutorHooks { pager };
+    Ok(eval::is_truthy(&eval::eval_with(
+        filter, &context, &mut hooks,
+    )?))
+}
+
 pub(in crate::exec) fn check_index_conflicts(
     pager: &mut Pager,
     indexes: &[IndexInfo],
     values: &[Value],
+    rowid: Option<i64>,
     table: &str,
     def: &TableDef,
 ) -> Result<()> {
     for index in indexes.iter().rev().filter(|index| index.unique) {
+        if !row_in_partial_index(pager, index, values, rowid, def)? {
+            continue;
+        }
         let Some(key) = index_key(values, &index.column_indices) else {
             continue;
         };
@@ -124,6 +168,9 @@ pub(in crate::exec) fn source_conflict(
         },
         ConflictSource::Index(position) => {
             let index = &indexes[position];
+            if !row_in_partial_index(pager, index, resolved, Some(rowid), def)? {
+                return Ok(None);
+            }
             let Some(key) = index_key(resolved, &index.column_indices) else {
                 return Ok(None);
             };
@@ -479,7 +526,7 @@ pub(in crate::exec) fn upsert_update(
         check_rowid_conflict(pager, root, new_rowid, table, alias_index, def)?;
     }
     delete_index_entries(pager, indexes, &current, Some(existing_rowid), def)?;
-    check_index_conflicts(pager, indexes, &resolved, table, def)?;
+    check_index_conflicts(pager, indexes, &resolved, Some(new_rowid), table, def)?;
     pager.notify_preupdate(
         crate::storage::pager::ChangeOp::Update,
         table,
