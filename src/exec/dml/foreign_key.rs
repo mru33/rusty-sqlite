@@ -685,19 +685,24 @@ pub(in crate::exec) fn foreign_key_check(
             continue;
         }
         let scanned = scan_rows(pager, &entry, &def)?;
+        // Resolve once per FK (mismatch is an error even when no row uses the key).
+        let mut checks = Vec::new();
         for (fk_index, fk) in def.foreign_keys.iter().enumerate().rev() {
             let fkid = def.foreign_keys.len() - 1 - fk_index;
             let parent = if schema_table_entry(pager, &fk.parent_table)?.is_none() {
                 None
             } else {
-                // A mismatch is an error even when no row uses the key.
                 Some(resolve_parent_key(pager, &table, fk)?)
             };
-            for (rowid, values) in &scanned {
+            checks.push((fkid, fk, parent));
+        }
+        // Oracle reports violations in row order, and within a row by fkid.
+        for (rowid, values) in &scanned {
+            for (fkid, fk, parent) in &checks {
                 let Some(key) = child_key(values, fk) else {
                     continue;
                 };
-                let violation = match &parent {
+                let violation = match parent {
                     None => true,
                     Some(parent) => {
                         let key = with_affinities(&key, &parent.affinities);
@@ -709,7 +714,7 @@ pub(in crate::exec) fn foreign_key_check(
                         Value::Text(table.clone()),
                         rowid.map_or(Value::Null, Value::Integer),
                         Value::Text(fk.parent_table.clone()),
-                        Value::Integer(fkid as i64),
+                        Value::Integer(*fkid as i64),
                     ]);
                 }
             }
