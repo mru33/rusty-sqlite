@@ -282,7 +282,7 @@ pub(super) fn sqlite_version(_name: &str, _args: &[Value]) -> Result<Value> {
 #[allow(clippy::unnecessary_wraps)] // The registry requires a uniform Result signature.
 pub(super) fn sqlite_source_id(_name: &str, _args: &[Value]) -> Result<Value> {
     Ok(Value::Text(
-        "2026-12-23 rusty-sqlite SubQ-Savant-1.4".to_owned(),
+        "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985".to_owned(),
     ))
 }
 
