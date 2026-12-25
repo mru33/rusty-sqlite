@@ -197,6 +197,13 @@ pub(in crate::exec) fn execute_select_scalar(
     outer: Option<&RowContext<'_>>,
 ) -> Result<SelectOutput> {
     if let Some(rows) = &select.values {
+        if select.with.is_some() {
+            let mut q = Query::Select(select.clone());
+            crate::exec::executor::resolve_query_ctes(&mut q)?;
+            if let Query::Select(resolved) = q {
+                return execute_values_rows(pager, resolved.values.as_deref().unwrap_or(rows), outer);
+            }
+        }
         return execute_values_rows(pager, rows, outer);
     }
     let mut select = select.clone();

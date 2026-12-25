@@ -1059,6 +1059,13 @@ impl CteResolver {
             None => false,
         };
         self.resolve_from(&mut select.from)?;
+        if let Some(rows) = &mut select.values {
+            for row in rows {
+                for expr in row {
+                    self.resolve_expr(expr)?;
+                }
+            }
+        }
         for item in &mut select.items {
             if let SelectItem::Expr { expr, .. } = item {
                 self.resolve_expr(expr)?;
