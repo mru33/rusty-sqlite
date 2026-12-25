@@ -95,6 +95,31 @@ fn with_collate(expr: Expr, collation: Option<&str>) -> Expr {
     }
 }
 
+/// The integer value of an ORDER BY / GROUP BY ordinal literal.
+///
+/// SQLite treats a signed integer literal as a result-column ordinal. The
+/// parser may represent `-1` as a unary minus over `1`, so both forms count.
+fn ordinal_literal(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(Literal::Integer(value)) => Some(*value),
+        Expr::Unary {
+            op: crate::sql::ast::UnaryOp::Minus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Literal(Literal::Integer(value)) => Some(value.wrapping_neg()),
+            _ => None,
+        },
+        Expr::Unary {
+            op: crate::sql::ast::UnaryOp::Plus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Literal(Literal::Integer(value)) => Some(*value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Resolves an ORDER BY term, expanding ordinals that point into a
 /// wildcard to a column reference.
 pub(in crate::exec) fn resolve_order_term(
@@ -103,30 +128,30 @@ pub(in crate::exec) fn resolve_order_term(
     source: &Source,
 ) -> Result<Expr> {
     let (collation, inner) = split_collate(expr);
-    if let Expr::Literal(Literal::Integer(ordinal)) = inner
-        && let Ok(index) = usize::try_from(*ordinal)
-    {
-        let mut position = 0usize;
-        for item in &select.items {
-            match item {
-                SelectItem::Wildcard(qualifier) => {
-                    let width = wildcard_columns(&source.tables, qualifier.as_deref())?.len();
-                    if index > position && index <= position + width {
-                        return order_column_expr(&source.tables, index - 1 - position)
-                            .map(|expr| with_collate(expr, collation));
+    if let Some(ordinal) = ordinal_literal(inner) {
+        if let Ok(index) = usize::try_from(ordinal) {
+            let mut position = 0usize;
+            for item in &select.items {
+                match item {
+                    SelectItem::Wildcard(qualifier) => {
+                        let width = wildcard_columns(&source.tables, qualifier.as_deref())?.len();
+                        if index > position && index <= position + width {
+                            return order_column_expr(&source.tables, index - 1 - position)
+                                .map(|expr| with_collate(expr, collation));
+                        }
+                        position += width;
                     }
-                    position += width;
-                }
-                SelectItem::Expr { expr, .. } => {
-                    if index == position + 1 {
-                        return Ok(with_collate(expr.clone(), collation));
+                    SelectItem::Expr { expr, .. } => {
+                        if index == position + 1 {
+                            return Ok(with_collate(expr.clone(), collation));
+                        }
+                        position += 1;
                     }
-                    position += 1;
                 }
             }
         }
         return Err(Error::Constraint(format!(
-            "ORDER BY term out of range: {index}"
+            "ORDER BY term out of range: {ordinal}"
         )));
     }
     resolve_order_expr(expr, select)
@@ -205,14 +230,18 @@ pub(in crate::exec) fn resolve_order_expr(expr: &Expr, select: &Select) -> Resul
             }
         }
     }
-    if let Expr::Literal(Literal::Integer(ordinal)) = inner
-        && let Ok(index) = usize::try_from(*ordinal)
-        && (1..=select.items.len()).contains(&index)
-    {
-        return match &select.items[index - 1] {
-            SelectItem::Expr { expr, .. } => Ok(with_collate(expr.clone(), collation)),
-            SelectItem::Wildcard(_) => Err(Error::Unsupported("ORDER BY on a wildcard column")),
-        };
+    if let Some(ordinal) = ordinal_literal(inner) {
+        if let Ok(index) = usize::try_from(ordinal)
+            && (1..=select.items.len()).contains(&index)
+        {
+            return match &select.items[index - 1] {
+                SelectItem::Expr { expr, .. } => Ok(with_collate(expr.clone(), collation)),
+                SelectItem::Wildcard(_) => Err(Error::Unsupported("ORDER BY on a wildcard column")),
+            };
+        }
+        return Err(Error::Constraint(format!(
+            "ORDER BY term out of range: {ordinal}"
+        )));
     }
     Ok(expr.clone())
 }
