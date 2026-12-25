@@ -1001,3 +1001,10 @@ fn sql_error_messages_match_reference() {
         assert_eq!(ours, reference, "different results for {script:?}");
     }
 }
+
+#[test]
+fn shell_no_arg_usage_matches_reference() {
+    let db = PathBuf::from(":memory:");
+    assert_same(&db, ".system\n");
+    assert_same(&db, ".shell\n");
+}

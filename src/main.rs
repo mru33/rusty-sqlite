@@ -5415,7 +5415,7 @@ fn dot_cd(args: &[String]) -> DotResult {
 /// shell. A non-zero exit status is reported but does not fail the session.
 fn dot_shell(args: &[String]) -> DotResult {
     if args.len() < 2 {
-        errln!("Usage: .shell CMD ARGS...");
+        errln!("Usage: .system COMMAND");
         return DotResult::Error;
     }
     let command = args[1..].join(" ");
