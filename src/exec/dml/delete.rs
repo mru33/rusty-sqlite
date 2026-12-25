@@ -1,6 +1,29 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+fn reject_schema_table_delete(schema: Option<&str>, table: &str) -> Result<()> {
+    let is_temp_name = table.eq_ignore_ascii_case("sqlite_temp_master")
+        || table.eq_ignore_ascii_case("sqlite_temp_schema");
+    let is_main_name =
+        table.eq_ignore_ascii_case("sqlite_master") || table.eq_ignore_ascii_case("sqlite_schema");
+    if is_temp_name {
+        return Err(Error::Message(
+            "table sqlite_temp_master may not be modified".to_owned(),
+        ));
+    }
+    if is_main_name {
+        if schema.is_some_and(|s| s.eq_ignore_ascii_case("temp")) {
+            return Err(Error::Message(
+                "table sqlite_temp_master may not be modified".to_owned(),
+            ));
+        }
+        return Err(Error::Message(
+            "table sqlite_master may not be modified".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
     if delete.with.is_some() {
@@ -8,6 +31,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         resolve_delete_ctes(&mut resolved)?;
         return execute_delete(pager, &resolved);
     }
+    reject_schema_table_delete(delete.schema.as_deref(), &delete.table)?;
     ensure_writable_target(pager, delete.schema.as_deref(), &delete.table)?;
     let _changes = eval::DmlGuard::enter();
     if is_view(pager, &delete.table)? {
