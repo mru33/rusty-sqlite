@@ -345,33 +345,49 @@ fn quote_unistr(text: &str) -> String {
 }
 
 /// `unhex()`: hexadecimal text to a blob; NULL on invalid input.
+///
+/// The optional second argument names characters to ignore in the input. An
+/// ignored character is allowed only at a byte boundary; a hex digit is always
+/// consumed as a hex digit.
 pub(super) fn unhex(name: &str, args: &[Value]) -> Result<Value> {
-    match args {
-        [value] => {
-            if value.is_null() {
-                return Ok(Value::Null);
-            }
-            let text = value.to_cli_string();
-            let mut bytes = Vec::with_capacity(text.len() / 2);
-            let mut high: Option<u8> = None;
-            for character in text.chars() {
-                let Some(digit) = character.to_digit(16) else {
-                    return Ok(Value::Null);
-                };
-                let digit = digit as u8;
-                if let Some(high) = high.take() {
-                    bytes.push(high << 4 | digit);
-                } else {
-                    high = Some(digit);
-                }
-            }
-            if high.is_some() {
-                return Ok(Value::Null);
-            }
-            Ok(Value::Blob(bytes))
-        }
-        _ => Err(Error::Function(name.to_owned())),
+    let (value, ignore) = match args {
+        [value] => (value, None),
+        [value, ignore] => (value, Some(ignore)),
+        _ => return Err(Error::Function(name.to_owned())),
+    };
+    if value.is_null() {
+        return Ok(Value::Null);
     }
+    let ignore = match ignore {
+        None => None,
+        Some(ignore) if ignore.is_null() => return Ok(Value::Null),
+        Some(ignore) => Some(ignore.to_cli_string()),
+    };
+    let text = value.to_cli_string();
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    let mut high: Option<u8> = None;
+    for character in text.chars() {
+        if let Some(digit) = character.to_digit(16) {
+            let digit = digit as u8;
+            if let Some(high_nibble) = high.take() {
+                bytes.push(high_nibble << 4 | digit);
+            } else {
+                high = Some(digit);
+            }
+            continue;
+        }
+        let ignored = ignore
+            .as_ref()
+            .is_some_and(|set| set.contains(character));
+        if ignored && high.is_none() {
+            continue;
+        }
+        return Ok(Value::Null);
+    }
+    if high.is_some() {
+        return Ok(Value::Null);
+    }
+    Ok(Value::Blob(bytes))
 }
 
 /// `glob(X, Y)`: case-sensitive shell wildcard match.
@@ -506,6 +522,13 @@ fn format_text(format: &str, args: &[Value]) -> Result<String> {
                     index += 1;
                 }
                 precision = Some(value);
+            }
+        }
+        // SQLite accepts (and ignores) the C length modifiers `l` and `ll`.
+        if chars.get(index) == Some(&'l') {
+            index += 1;
+            if chars.get(index) == Some(&'l') {
+                index += 1;
             }
         }
         let conversion = chars.get(index).copied().unwrap_or('%');

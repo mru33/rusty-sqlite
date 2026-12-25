@@ -189,7 +189,7 @@ pub const REGISTRY: &[FunctionDef] = &[
     scalar("octet_length", 1, 1, string::octet_length),
     scalar("unistr", 1, 1, string::unistr),
     scalar("unistr_quote", 1, 1, string::unistr_quote),
-    scalar("unhex", 1, 1, string::unhex),
+    scalar("unhex", 1, 2, string::unhex),
     scalar("glob", 2, 2, string::glob),
     scalar("like", 2, 3, string::like_fn),
     scalar("printf", 0, -1, string::printf),
