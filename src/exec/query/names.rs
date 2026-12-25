@@ -1417,10 +1417,17 @@ fn table_ref_column_names(pager: &mut Pager, table_ref: &TableRef) -> Option<Vec
                 cte.columns.clone()
             }
         }
-        TableSource::CteRef(_)
-        | TableSource::Function { .. }
-        | TableSource::TableValuedFunction { .. }
-        | TableSource::Join(_) => {
+        TableSource::Join(tables) => {
+            let mut names = Vec::new();
+            for table in tables {
+                names.extend(table_ref_column_names(pager, table)?);
+            }
+            names
+        }
+        TableSource::Function { name, .. } | TableSource::TableValuedFunction { name, .. } => {
+            pragma_function_columns(name)?
+        }
+        TableSource::CteRef(_) => {
             return None;
         }
     };
@@ -1432,6 +1439,33 @@ fn table_ref_column_names(pager: &mut Pager, table_ref: &TableRef) -> Option<Vec
         }
     }
     Some(columns)
+}
+
+fn pragma_function_columns(name: &str) -> Option<Vec<String>> {
+    let lower = name.to_ascii_lowercase();
+    let base = lower.strip_prefix("pragma_")?;
+    let cols: &[&str] = match base {
+        "table_info" => &["cid", "name", "type", "notnull", "dflt_value", "pk"],
+        "table_xinfo" => &["cid", "name", "type", "notnull", "dflt_value", "pk", "hidden"],
+        "index_list" => &["seq", "name", "unique", "origin", "partial"],
+        "index_info" => &["seqno", "cid", "name"],
+        "index_xinfo" => &["seqno", "cid", "name", "desc", "coll", "key"],
+        "foreign_key_list" | "foreign_key_check" => {
+            &["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"]
+        }
+        "database_list" => &["seq", "name", "file"],
+        "collation_list" => &["seq", "name"],
+        "function_list" => &["name", "builtin", "type", "enc", "narg", "flags"],
+        "module_list" => &["name"],
+        "pragma_list" => &["name"],
+        "compile_options" => &["compile_options"],
+        "integrity_check" => &["integrity_check"],
+        "quick_check" => &["quick_check"],
+        "wal_checkpoint" => &["busy", "log", "checkpointed"],
+        "table_list" => &["schema", "name", "type", "ncol", "wr", "strict"],
+        _ => return None,
+    };
+    Some(cols.iter().map(|c| (*c).to_owned()).collect())
 }
 
 /// Output column names of a query, when they can be known statically.
