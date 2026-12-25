@@ -59,22 +59,27 @@ pub(super) fn abs(name: &str, args: &[Value]) -> Result<Value> {
 
 /// `round()`.
 pub(super) fn round(name: &str, args: &[Value]) -> Result<Value> {
+    fn normalize_zero(value: f64) -> f64 {
+        // SQLite never returns -0.0 from round().
+        if value == 0.0 { 0.0 } else { value }
+    }
     match args {
         [value] => Ok(match numeric(value) {
-            Some(number) => Value::Real(number.to_f64().round()),
+            Some(number) => Value::Real(normalize_zero(number.to_f64().round())),
             None => Value::Null,
         }),
         [value, digits] => Ok(match (numeric(value), numeric(digits)) {
             (Some(number), Some(digits)) => {
                 let digits = usize::try_from(digits.to_i64().clamp(0, 30)).unwrap_or(0);
-                if digits == 0 {
-                    Value::Real(number.to_f64().round())
+                let rounded = if digits == 0 {
+                    number.to_f64().round()
                 } else {
                     // SQLite rounds the decimal representation, not the
                     // product of the value and a power of ten.
                     let text = format!("{:.digits$}", number.to_f64());
-                    Value::Real(text.parse::<f64>().unwrap_or(0.0))
-                }
+                    text.parse::<f64>().unwrap_or(0.0)
+                };
+                Value::Real(normalize_zero(rounded))
             }
             _ => Value::Null,
         }),
