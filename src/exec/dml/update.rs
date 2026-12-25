@@ -499,12 +499,20 @@ pub(in crate::exec) fn execute_update_without_rowid(
 
     // WHERE is evaluated once against the snapshot; the primary keys it
     // selects are then processed against the live tree one at a time.
-    let mut doomed = Vec::new();
+    let from_source = if update.from.is_empty() {
+        None
+    } else {
+        Some(load_from(pager, &update.from, None, None, None)?)
+    };
+    let target_name = update.alias.as_deref().unwrap_or(&update.table);
+    let mut doomed: Vec<(Vec<Value>, Option<usize>)> = Vec::new();
     for values in rows {
-        let matches = match filter {
-            Some(filter) => {
-                let scope = [TableRow {
-                    name: update.alias.as_deref().unwrap_or(&update.table),
+        let mut matched = false;
+        let mut matched_from = None;
+        if let Some(source) = &from_source {
+            for (index, from_row) in source.rows.iter().enumerate() {
+                let mut scope = vec![TableRow {
+                    name: target_name,
                     columns: &columns,
                     values: &values,
                     collations: &collations,
@@ -515,18 +523,48 @@ pub(in crate::exec) fn execute_update_without_rowid(
                     merged: Vec::new(),
                     aux: None,
                 }];
+                scope.extend(row_scope(&source.tables, from_row));
                 let context = RowContext::new(&scope);
-                let mut hooks = ExecutorHooks { pager: &mut *pager };
-                eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+                let keep = match filter {
+                    Some(filter) => {
+                        let mut hooks = ExecutorHooks { pager: &mut *pager };
+                        eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+                    }
+                    None => true,
+                };
+                if keep {
+                    matched = true;
+                    matched_from = Some(index);
+                }
             }
-            None => true,
-        };
-        if matches {
-            doomed.push(values);
+        } else {
+            let scope = [TableRow {
+                name: target_name,
+                columns: &columns,
+                values: &values,
+                collations: &collations,
+                affinities: &affinities,
+                rowid: None,
+                hidden: &[],
+                has_rowid: false,
+                merged: Vec::new(),
+                aux: None,
+            }];
+            let context = RowContext::new(&scope);
+            matched = match filter {
+                Some(filter) => {
+                    let mut hooks = ExecutorHooks { pager: &mut *pager };
+                    eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+                }
+                None => true,
+            };
+        }
+        if matched {
+            doomed.push((values, matched_from));
         }
     }
 
-    for snapshot in doomed {
+    for (snapshot, from_index) in doomed {
         // A trigger on an earlier row may have deleted this one or changed
         // its key; re-read it from the live tree.
         let Some(current) = without_rowid_lookup(pager, root, def, &snapshot)? else {
@@ -535,8 +573,8 @@ pub(in crate::exec) fn execute_update_without_rowid(
         let mut new_values = current.clone();
         let mut assigned_indices = Vec::new();
         {
-            let scope = [TableRow {
-                name: update.alias.as_deref().unwrap_or(&update.table),
+            let mut scope = vec![TableRow {
+                name: target_name,
                 columns: &columns,
                 values: &current,
                 collations: &collations,
@@ -547,6 +585,11 @@ pub(in crate::exec) fn execute_update_without_rowid(
                 merged: Vec::new(),
                 aux: None,
             }];
+            if let (Some(source), Some(index)) = (&from_source, from_index)
+                && let Some(from_row) = source.rows.get(index)
+            {
+                scope.extend(row_scope(&source.tables, from_row));
+            }
             let context = RowContext::new(&scope);
             for assignment in &update.assignments {
                 let [column] = assignment.columns.as_slice() else {
