@@ -341,6 +341,22 @@ pub(in crate::exec) fn using_pairs(
     right_table: &SourceTable,
     right_offset: usize,
 ) -> Result<Vec<UsingPair>> {
+    using_pairs_multi(
+        table_ref,
+        left_tables,
+        std::slice::from_ref(right_table),
+        right_offset,
+    )
+}
+
+/// Builds the `USING` column pairs for a join whose right side may be a
+/// composite source (a parenthesized/nested join), verifying both sides.
+pub(in crate::exec) fn using_pairs_multi(
+    table_ref: &TableRef,
+    left_tables: &[SourceTable],
+    right_tables: &[SourceTable],
+    right_offset: usize,
+) -> Result<Vec<UsingPair>> {
     let mut pairs = Vec::new();
     let check_ambiguous = matches!(table_ref.join, JoinKind::Right | JoinKind::Full);
     let mut push = |left: usize, right: usize| {
@@ -355,36 +371,43 @@ pub(in crate::exec) fn using_pairs(
             .unwrap_or_default();
         pairs.push(UsingPair {
             left,
-            right: right_offset + right,
+            right,
             collation,
         });
     };
 
     match (&table_ref.constraint, table_ref.natural) {
         (_, true) => {
-            let mut used_right = vec![false; right_table.columns.len()];
+            let right_width: usize = right_tables.iter().map(|table| table.columns.len()).sum();
+            let mut used_right = vec![false; right_width];
             let mut offset = 0;
             for table in left_tables {
                 for (index, column) in table.columns.iter().enumerate() {
                     if !table.is_visible(index) {
                         continue;
                     }
-                    if let Some(right) =
-                        right_table
-                            .columns
-                            .iter()
-                            .enumerate()
-                            .position(|(right, other)| {
-                                !used_right[right] && other.eq_ignore_ascii_case(column)
-                            })
-                    {
+                    let mut right_col = 0usize;
+                    let mut found = None;
+                    'right_tables: for right_table in right_tables {
+                        for (r_idx, other) in right_table.columns.iter().enumerate() {
+                            if !used_right[right_col + r_idx]
+                                && right_table.is_visible(r_idx)
+                                && other.eq_ignore_ascii_case(column)
+                            {
+                                found = Some(right_col + r_idx);
+                                break 'right_tables;
+                            }
+                        }
+                        right_col += right_table.columns.len();
+                    }
+                    if let Some(right) = found {
                         if check_ambiguous && visible_columns_named(left_tables, column) > 1 {
                             return Err(Error::Message(format!(
                                 "ambiguous reference to {column} in USING()"
                             )));
                         }
                         used_right[right] = true;
-                        push(offset + index, right);
+                        push(offset + index, right_offset + right);
                     }
                 }
                 offset += table.columns.len();
@@ -397,21 +420,28 @@ pub(in crate::exec) fn using_pairs(
                         "cannot join using column {name} - column not present in both tables"
                     ))
                 })?;
-                let right = right_table
-                    .columns
-                    .iter()
-                    .position(|column| column.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| {
-                        Error::Message(format!(
-                            "cannot join using column {name} - column not present in both tables"
-                        ))
-                    })?;
+                let mut right_col = 0usize;
+                let mut found = None;
+                'right_tables: for right_table in right_tables {
+                    for (r_idx, column) in right_table.columns.iter().enumerate() {
+                        if right_table.is_visible(r_idx) && column.eq_ignore_ascii_case(name) {
+                            found = Some(right_col + r_idx);
+                            break 'right_tables;
+                        }
+                    }
+                    right_col += right_table.columns.len();
+                }
+                let right = found.ok_or_else(|| {
+                    Error::Message(format!(
+                        "cannot join using column {name} - column not present in both tables"
+                    ))
+                })?;
                 if check_ambiguous && visible_columns_named(left_tables, name) > 1 {
                     return Err(Error::Message(format!(
                         "ambiguous reference to {name} in USING()"
                     )));
                 }
-                push(left, right);
+                push(left, right_offset + right);
             }
         }
         (JoinConstraint::None | JoinConstraint::On(_), false) => {}
@@ -767,19 +797,18 @@ pub(in crate::exec) fn join(
     outer: Option<&RowContext<'_>>,
     pager: &mut Pager,
 ) -> Result<Source> {
-    let right_table = right
-        .tables
-        .into_iter()
-        .next()
-        .ok_or(Error::InvalidDatabase("join without a table"))?;
-    let right_width = right_table.columns.len();
+    if right.tables.is_empty() {
+        return Err(Error::InvalidDatabase("join without a table"));
+    }
+    let right_width: usize = right.tables.iter().map(|table| table.columns.len()).sum();
+    let right_table_count = right.tables.len();
     let left_table_count = left.tables.len();
     let left_width = column_count(&left.tables);
-    let pairs = using_pairs(table_ref, &left.tables, &right_table, left_width)?;
+    let pairs = using_pairs_multi(table_ref, &left.tables, &right.tables, left_width)?;
     let on = join_on(table_ref).cloned();
 
     let mut tables = left.tables;
-    tables.push(right_table);
+    tables.extend(right.tables);
 
     let mut rows = Vec::new();
     let mut right_matched = vec![false; right.rows.len()];
@@ -811,7 +840,7 @@ pub(in crate::exec) fn join(
             let mut values = left_row.values.clone();
             values.extend(std::iter::repeat_n(Value::Null, right_width));
             let mut rowids = left_row.rowids.clone();
-            rowids.push(None);
+            rowids.extend(std::iter::repeat_n(None, right_table_count));
             rows.push(SourceRow { values, rowids });
         }
     }
