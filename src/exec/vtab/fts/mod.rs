@@ -10,7 +10,7 @@
 #![allow(clippy::too_many_lines, clippy::type_complexity)]
 
 mod query;
-mod tokenizer;
+pub(crate) mod tokenizer;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},

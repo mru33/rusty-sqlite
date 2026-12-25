@@ -2315,10 +2315,15 @@ pub(in crate::exec) fn auxiliary<H: SubqueryHooks>(
         _ => String::new(),
     };
     let context = context_for(&reference);
+    let Some(context) = context else {
+        return Some(Err(Error::Message(format!(
+            "unable to use function {lower} in the requested context"
+        ))));
+    };
     Some(match lower.as_str() {
-        "bm25" => bm25_aux(context.as_deref(), args, row_context, hooks),
+        "bm25" => bm25_aux(Some(&context), args, row_context, hooks),
         "highlight" => highlight_aux(
-            context.as_deref(),
+            Some(&context),
             &reference,
             args,
             row_context,
@@ -2326,7 +2331,7 @@ pub(in crate::exec) fn auxiliary<H: SubqueryHooks>(
             false,
         ),
         _ => highlight_aux(
-            context.as_deref(),
+            Some(&context),
             &reference,
             args,
             row_context,

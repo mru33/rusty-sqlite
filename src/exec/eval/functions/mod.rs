@@ -20,6 +20,7 @@ pub mod date;
 pub mod decimal;
 pub mod diskused;
 pub mod fileio;
+pub mod fts;
 pub mod geopoly;
 pub mod json;
 pub mod jsonb;
@@ -390,6 +391,18 @@ pub const REGISTRY: &[FunctionDef] = &[
     scalar("readfile", 1, 1, fileio::readfile),
     scalar("writefile", 0, -1, fileio::writefile),
     scalar("realpath", 1, 1, fileio::realpath),
+    // FTS auxiliary / helper functions (names must be present for pragma_function_list)
+    scalar("bm25", 0, -1, fts::fts_aux_context_error),
+    scalar("fts3_tokenizer", 1, 2, fts::fts3_tokenizer),
+    scalar("fts5", 1, 1, fts::fts_aux_context_error),
+    scalar("fts5_get_locale", 0, -1, fts::fts_aux_context_error),
+    scalar("fts5_insttoken", 1, 1, fts::fts_aux_context_error),
+    scalar("fts5_locale", 2, 2, fts::fts_aux_context_error),
+    scalar("fts5_source_id", 0, 0, fts::fts_aux_context_error),
+    scalar("highlight", 0, -1, fts::fts_aux_context_error),
+    scalar("matchinfo", 1, 2, fts::fts_aux_context_error),
+    scalar("offsets", 1, 1, fts::fts_aux_context_error),
+    scalar("snippet", 0, -1, fts::fts_aux_context_error),
     // aggregates handled by the executor
     aggregate("avg", 1, 1),
     aggregate("count", 0, 1),
@@ -632,6 +645,7 @@ pub const MISSING_ORACLE_CORE_FUNCTIONS: &[&str] = &[];
 pub const EXTENSION_FUNCTIONS: &[&str] = &[
     "base64",
     "base85",
+    "bm25",
     "capable",
     "decimal",
     "decimal_add",
@@ -646,6 +660,12 @@ pub const EXTENSION_FUNCTIONS: &[&str] = &[
     "dualrep",
     "edit",
     "expire",
+    "fts3_tokenizer",
+    "fts5",
+    "fts5_get_locale",
+    "fts5_insttoken",
+    "fts5_locale",
+    "fts5_source_id",
     "geopoly_area",
     "geopoly_bbox",
     "geopoly_blob",
@@ -659,6 +679,7 @@ pub const EXTENSION_FUNCTIONS: &[&str] = &[
     "geopoly_svg",
     "geopoly_within",
     "geopoly_xform",
+    "highlight",
     "ieee754",
     "ieee754_exponent",
     "ieee754_from_blob",
@@ -670,6 +691,8 @@ pub const EXTENSION_FUNCTIONS: &[&str] = &[
     "is_base85",
     "lsmode",
     "match",
+    "matchinfo",
+    "offsets",
     "optimize",
     "readfile",
     "realpath",
@@ -691,6 +714,7 @@ pub const EXTENSION_FUNCTIONS: &[&str] = &[
     "shell_prompt_test",
     "shell_putsnl",
     "shell_temp_filename",
+    "snippet",
     "sqlar_compress",
     "sqlar_uncompress",
     "stmtrand",

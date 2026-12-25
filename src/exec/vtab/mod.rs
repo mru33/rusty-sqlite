@@ -4,6 +4,8 @@
 mod bytecode;
 mod dbstat;
 mod fts;
+mod fts3tokenize;
+mod fts4aux;
 mod fts5;
 mod json;
 mod rtree;
@@ -485,6 +487,10 @@ pub static GEOPOLY: rtree::Geopoly = rtree::Geopoly;
 pub static FTS5: fts5::Fts5 = fts5::Fts5;
 /// `fts5vocab`.
 pub static FTS5VOCAB: fts5::Fts5Vocab = fts5::Fts5Vocab;
+/// `fts3tokenize`.
+pub static FTS3TOKENIZE: fts3tokenize::Fts3Tokenize = fts3tokenize::Fts3Tokenize;
+/// `fts4aux`.
+pub static FTS4AUX: fts4aux::Fts4Aux = fts4aux::Fts4Aux;
 /// `zipfile`.
 pub static ZIPFILE: zipfile::Zipfile = zipfile::Zipfile;
 /// `sqlite_stmt`.
@@ -508,6 +514,8 @@ pub(in crate::exec) fn ensure_builtins() {
     ext::register_module(&FTS5VOCAB);
     ext::register_module(&fts::FTS3);
     ext::register_module(&fts::FTS4);
+    ext::register_module(&FTS3TOKENIZE);
+    ext::register_module(&FTS4AUX);
     ext::register_module(&SQLITE_STMT);
     ext::register_module(&BYTECODE);
 }
