@@ -14,9 +14,11 @@ pub(in crate::exec) fn execute_create_trigger(
             create.name
         ))
     };
-    if create.table.eq_ignore_ascii_case("sqlite_master")
+    let is_system_table_name = create.table.eq_ignore_ascii_case("sqlite_master")
         || create.table.eq_ignore_ascii_case("sqlite_schema")
-    {
+        || create.table.eq_ignore_ascii_case("sqlite_temp_master")
+        || create.table.eq_ignore_ascii_case("sqlite_temp_schema");
+    if is_system_table_name {
         if reserved {
             return Err(reserved_error());
         }
@@ -106,6 +108,15 @@ pub(in crate::exec) fn execute_create_temp_trigger(
             "object name reserved for internal use: {}",
             create.name
         )));
+    }
+    if create.table.eq_ignore_ascii_case("sqlite_master")
+        || create.table.eq_ignore_ascii_case("sqlite_schema")
+        || create.table.eq_ignore_ascii_case("sqlite_temp_master")
+        || create.table.eq_ignore_ascii_case("sqlite_temp_schema")
+    {
+        return Err(Error::Message(
+            "cannot create trigger on system table".to_owned(),
+        ));
     }
     let temp_entries = pager.temp_schema_entries()?;
     if temp_entries.as_deref().is_some_and(|entries| {
