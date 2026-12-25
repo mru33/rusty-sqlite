@@ -33,11 +33,27 @@ pub fn analyze(
     schema_name: Option<&str>,
     name: Option<&str>,
 ) -> Result<QueryResult> {
+    // `ANALYZE main` / `ANALYZE temp` names the schema to analyze, not a
+    // table/index. The parser reports this as `name` with no schema qualifier;
+    // schema names take precedence over a table/index of the same name.
+    let (schema_name, name) = match (schema_name, name) {
+        (None, Some(n)) if n.eq_ignore_ascii_case("main") => (Some("main"), None),
+        (None, Some(n)) if n.eq_ignore_ascii_case("temp") => (Some("temp"), None),
+        _ => (schema_name, name),
+    };
     if let Some(schema_name) = schema_name
         && !schema_name.eq_ignore_ascii_case("main")
         && !schema_name.eq_ignore_ascii_case("temp")
     {
         return Err(Error::Unsupported("ANALYZE on an attached database"));
+    }
+    // Temp-schema analysis is routed by dispatch to the temp pager. If this
+    // path is reached for temp on the main pager, avoid mis-analyzing main.
+    if schema_name.is_some_and(|s| s.eq_ignore_ascii_case("temp")) {
+        return Ok(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        });
     }
     let entries = schema::load(pager)?.as_ref().clone();
     let mut tables: Vec<schema::SchemaEntry> = Vec::new();
