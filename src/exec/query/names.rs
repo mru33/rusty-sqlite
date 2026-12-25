@@ -237,6 +237,40 @@ pub(in crate::exec) fn wildcard_columns(
             indices
         }
     };
+
+    // A wildcard is ambiguous when two sources with the same name expose a
+    // column with the same name.
+    let check_indices: Vec<usize> = match qualifier {
+        Some(_) => table_indices.clone(),
+        None => (0..tables.len()).collect(),
+    };
+    for i in 0..check_indices.len() {
+        for j in (i + 1)..check_indices.len() {
+            let a = &tables[check_indices[i]];
+            let b = &tables[check_indices[j]];
+            if a.name.is_empty() || b.name.is_empty() || !a.name.eq_ignore_ascii_case(&b.name) {
+                continue;
+            }
+            for (ai, col_a) in a.columns.iter().enumerate() {
+                if a.hidden.get(ai).copied().unwrap_or(false) {
+                    continue;
+                }
+                for (bi, col_b) in b.columns.iter().enumerate() {
+                    if b.hidden.get(bi).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if col_a.eq_ignore_ascii_case(col_b) {
+                        let q = if a.name.is_empty() {
+                            b.name.as_str()
+                        } else {
+                            a.name.as_str()
+                        };
+                        return Err(Error::AmbiguousColumn(format!("{q}.{col_a}")));
+                    }
+                }
+            }
+        }
+    }
     let mut columns = Vec::new();
     for index in table_indices {
         let table = &tables[index];
