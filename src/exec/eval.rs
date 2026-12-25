@@ -850,7 +850,7 @@ fn eval_complex(
                             context.encoding,
                         );
                         let replace = if name.eq_ignore_ascii_case("min") {
-                            ordering == std::cmp::Ordering::Less
+                            ordering != std::cmp::Ordering::Greater
                         } else {
                             ordering == std::cmp::Ordering::Greater
                         };
@@ -1917,6 +1917,7 @@ pub(crate) fn like(value: &Value, pattern: &Value, escape: Option<&Value>) -> Re
                 return Ok(Value::Null);
             }
             let text = escape.to_cli_string();
+            let text = c_text(&text);
             let mut chars = text.chars();
             match (chars.next(), chars.next()) {
                 (Some(character), None) => Some(character),
