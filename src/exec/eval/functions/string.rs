@@ -60,8 +60,10 @@ pub(super) fn substr(name: &str, args: &[Value]) -> Result<Value> {
         }
         None => None,
     };
-    // SQLite measures text as a C string, so an embedded NUL ends it; blobs
-    // keep every byte.
+    if let Value::Blob(blob) = value {
+        return Ok(substr_blob(blob, start.to_i64(), length));
+    }
+    // SQLite measures text as a C string, so an embedded NUL ends it.
     let text = value.to_cli_string();
     let text = match value {
         Value::Text(_) => super::super::c_text(&text),
@@ -186,6 +188,39 @@ fn substr_value(text: &str, start: i64, length: Option<i64>) -> Value {
     }
 }
 
+/// `substr()` on a blob: byte-indexed and returns a blob.
+fn substr_blob(blob: &[u8], start: i64, length: Option<i64>) -> Value {
+    let n = blob.len() as i64;
+
+    let length = match start.cmp(&0) {
+        Ordering::Equal => length.map(|length| length - 1),
+        _ => length,
+    };
+    let mut begin = match start.cmp(&0) {
+        Ordering::Greater => start - 1,
+        Ordering::Equal => 0,
+        Ordering::Less => n.saturating_add(start).max(0),
+    };
+    let end = match length {
+        None => n,
+        Some(length) if length >= 0 => begin.saturating_add(length),
+        Some(length) => {
+            let count = length.saturating_neg();
+            let end = begin;
+            begin = begin.saturating_sub(count).max(0);
+            end
+        }
+    };
+
+    let begin = usize::try_from(begin.clamp(0, n)).unwrap_or(0);
+    let end = usize::try_from(end.clamp(0, n)).unwrap_or(0);
+    if end <= begin {
+        Value::Blob(Vec::new())
+    } else {
+        Value::Blob(blob[begin..end].to_vec())
+    }
+}
+
 /// `concat_ws()`: joins the non-NULL arguments with the first argument.
 pub(super) fn concat_ws(name: &str, args: &[Value]) -> Result<Value> {
     let Some((separator, rest)) = args.split_first() else {
@@ -290,6 +325,7 @@ fn unescape_unistr(text: &str) -> Result<String> {
         }
         let (digits, skip) = match escape {
             'u' => (4, 1),
+            'U' => (8, 1),
             '+' => (6, 1),
             _ => (4, 0),
         };
