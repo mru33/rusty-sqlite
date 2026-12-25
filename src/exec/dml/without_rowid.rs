@@ -683,7 +683,25 @@ pub(in crate::exec) fn execute_insert_without_rowid(
             }
             out
         }
-        InsertSource::Select(query) => execute_query(pager, query)?.rows,
+        InsertSource::Select(query) => {
+            let result = execute_query(pager, query)?;
+            if result.columns.len() != target_indices.len() {
+                return Err(Error::Message(if insert.columns.is_empty() {
+                    format!(
+                        "table {table_name} has {} columns but {} values were supplied",
+                        target_indices.len(),
+                        result.columns.len()
+                    )
+                } else {
+                    format!(
+                        "{} values for {} columns",
+                        result.columns.len(),
+                        target_indices.len()
+                    )
+                }));
+            }
+            result.rows
+        }
         InsertSource::DefaultValues => vec![Vec::new()],
     };
 
