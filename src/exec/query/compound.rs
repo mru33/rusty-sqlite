@@ -132,8 +132,8 @@ pub(in crate::exec) fn execute_compound_output(
         .collect();
     if !compound.order_by.is_empty() {
         let mut terms = Vec::with_capacity(compound.order_by.len());
-        for term in &compound.order_by {
-            let index = order_column_index(&term.expr, &result.columns)?;
+        for (term_no, term) in compound.order_by.iter().enumerate() {
+            let index = order_column_index_nth(&term.expr, &result.columns, term_no + 1)?;
             let collation = eval::explicit_collation(&term.expr)
                 .or_else(|| collations.get(index).copied())
                 .unwrap_or_default();
@@ -222,7 +222,43 @@ pub(in crate::exec) fn compound_op_name(op: CompoundOp) -> &'static str {
     }
 }
 
+fn ordinal_label(n: usize) -> String {
+    let suffix = match n % 100 {
+        11..=13 => "th",
+        _ => match n % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        },
+    };
+    format!("{n}{suffix}")
+}
+
+fn integer_ordinal(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(Literal::Integer(n)) => Some(*n),
+        Expr::Unary {
+            op: crate::sql::ast::UnaryOp::Plus,
+            expr,
+        } => integer_ordinal(expr),
+        Expr::Unary {
+            op: crate::sql::ast::UnaryOp::Minus,
+            expr,
+        } => integer_ordinal(expr).and_then(i64::checked_neg),
+        _ => None,
+    }
+}
+
 pub(in crate::exec) fn order_column_index(expr: &Expr, columns: &[String]) -> Result<usize> {
+    order_column_index_nth(expr, columns, 1)
+}
+
+pub(in crate::exec) fn order_column_index_nth(
+    expr: &Expr,
+    columns: &[String],
+    term_no: usize,
+) -> Result<usize> {
     let mut expr = expr;
     while let Expr::Collate { expr: inner, .. } = expr {
         expr = inner;
@@ -234,15 +270,29 @@ pub(in crate::exec) fn order_column_index(expr: &Expr, columns: &[String]) -> Re
     {
         return Ok(index);
     }
-    if let Expr::Literal(Literal::Integer(ordinal)) = expr
-        && let Ok(index) = usize::try_from(*ordinal)
-        && (1..=columns.len()).contains(&index)
-    {
-        return Ok(index - 1);
+    if let Some(ordinal) = integer_ordinal(expr) {
+        let index = usize::try_from(ordinal).ok();
+        if let Some(index) = index
+            && (1..=columns.len()).contains(&index)
+        {
+            return Ok(index - 1);
+        }
+        return Err(Error::Syntax {
+            message: format!(
+                "{} ORDER BY term out of range - should be between 1 and {}",
+                ordinal_label(term_no),
+                columns.len()
+            ),
+            offset: 0,
+        });
     }
-    Err(Error::Unsupported(
-        "ORDER BY expression in a compound select",
-    ))
+    Err(Error::Syntax {
+        message: format!(
+            "{} ORDER BY term does not match any column in the result set",
+            ordinal_label(term_no)
+        ),
+        offset: 0,
+    })
 }
 
 pub(in crate::exec) fn compound_limits(
