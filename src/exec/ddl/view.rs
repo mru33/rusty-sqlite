@@ -175,5 +175,14 @@ pub(in crate::exec) fn view_select(view: &str, filter: Option<&Expr>, no_rows: b
 }
 
 pub(crate) fn view_columns(pager: &mut Pager, view: &str) -> Result<Vec<String>> {
+    if let Some(entry) = schema::load(pager)?
+        .iter()
+        .find(|entry| entry.kind == "view" && entry.name.eq_ignore_ascii_case(view))
+        && let Some(sql) = entry.sql.as_deref()
+        && let Ok(def) = crate::sql::parser::parse_view_def(sql)
+        && !def.columns.is_empty()
+    {
+        return Ok(def.columns);
+    }
     Ok(execute_select(pager, &view_select(view, None, true))?.columns)
 }

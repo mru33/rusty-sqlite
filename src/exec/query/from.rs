@@ -2538,6 +2538,43 @@ fn resolve_views_in(
         pager.pop_view();
         result?;
 
+        if !view.columns.is_empty() {
+            let probe = Select {
+                with: None,
+                distinct: false,
+                items: vec![SelectItem::Wildcard(None)],
+                from: vec![TableRef {
+                    source: TableSource::Subquery(Box::new(body.clone())),
+                    schema: None,
+                    alias: None,
+                    join: JoinKind::Plain,
+                    natural: false,
+                    constraint: JoinConstraint::None,
+                    on: None,
+                    column_aliases: Vec::new(),
+                    is_view: false,
+                    indexed_by: None,
+                }],
+                filter: None,
+                group_by: Vec::new(),
+                having: None,
+                window_defs: Vec::new(),
+                order_by: Vec::new(),
+                limit: Some(Expr::Literal(Literal::Integer(0))),
+                offset: None,
+                values: None,
+            };
+            let cols = super::select::execute_select(pager, &probe)?.columns.len();
+            if cols != view.columns.len() {
+                return Err(Error::Message(format!(
+                    "expected {} columns for '{}' but got {}",
+                    view.columns.len(),
+                    view.name,
+                    cols
+                )));
+            }
+        }
+
         if table_ref.alias.is_none() {
             table_ref.alias = Some(view.name.clone());
         }
