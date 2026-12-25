@@ -547,6 +547,7 @@ impl Affinity {
     #[must_use]
     pub fn of_type(type_name: Option<&str>) -> Self {
         let Some(name) = type_name else {
+            // Rule 3: no type specified means BLOB affinity.
             return Self::Blob;
         };
         let name = name.to_ascii_uppercase();
@@ -554,7 +555,10 @@ impl Affinity {
             Self::Integer
         } else if name.contains("CHAR") || name.contains("CLOB") || name.contains("TEXT") {
             Self::Text
-        } else if name.contains("BLOB") || name.trim().is_empty() {
+        } else if name.contains("BLOB") {
+            // Rule 3: a type containing "BLOB" means BLOB affinity. An
+            // explicitly-given empty type name is not "no type" and falls
+            // through to rule 5 (NUMERIC), matching SQLite.
             Self::Blob
         } else if name.contains("REAL") || name.contains("FLOA") || name.contains("DOUB") {
             Self::Real
