@@ -816,6 +816,51 @@ fn eval_complex(
                 .collect::<Result<Vec<_>>>()?;
             if let Some(result) = hooks.call_function(name, &values) {
                 result?
+            } else if name.eq_ignore_ascii_case("nullif") && args.len() == 2 {
+                let collation = comparison_collation(&args[0], &args[1], context);
+                let value = if values[0].compare_with_encoding(
+                    &values[1],
+                    collation,
+                    context.encoding,
+                ) == Some(std::cmp::Ordering::Equal)
+                {
+                    Value::Null
+                } else {
+                    values[0].clone()
+                };
+                crate::exec::executor::check_value_length(&value)?;
+                value
+            } else if (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
+                && args.len() >= 2
+            {
+                if values.iter().any(Value::is_null) {
+                    Value::Null
+                } else {
+                    let collation = args
+                        .iter()
+                        .find_map(|arg| {
+                            explicit_collation(arg).or_else(|| declared_collation(arg, context))
+                        })
+                        .unwrap_or_default();
+                    let mut best = values[0].clone();
+                    for value in &values[1..] {
+                        let ordering = value.sort_cmp_with_encoding(
+                            &best,
+                            collation,
+                            context.encoding,
+                        );
+                        let replace = if name.eq_ignore_ascii_case("min") {
+                            ordering == std::cmp::Ordering::Less
+                        } else {
+                            ordering == std::cmp::Ordering::Greater
+                        };
+                        if replace {
+                            best = value.clone();
+                        }
+                    }
+                    crate::exec::executor::check_value_length(&best)?;
+                    best
+                }
             } else {
                 functions::call_scalar_with_runner(name, &values, hooks)?
             }
@@ -2307,7 +2352,7 @@ fn cast_integer(value: &Value) -> i64 {
 }
 
 fn integer_prefix(text: &str) -> i64 {
-    let trimmed = text.trim_start();
+    let trimmed = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
     let bytes = trimmed.as_bytes();
     let mut end = 0;
     if matches!(bytes.first(), Some(b'+' | b'-')) {
