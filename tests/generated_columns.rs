@@ -225,7 +225,7 @@ fn unique_index_check_and_not_null_apply_to_generated_columns() {
         run(pager, "CREATE TABLE c(a INT, b AS (a * 2) CHECK (b < 10))");
         assert_eq!(
             error(pager, "INSERT INTO c(a) VALUES (100)"),
-            "constraint failed: CHECK constraint failed"
+            "constraint failed: CHECK constraint failed: b < 10"
         );
 
         run(pager, "CREATE TABLE n(a INT, b AS (a) NOT NULL)");
