@@ -247,6 +247,93 @@ pub(in crate::exec) fn index_key_exists(
 /// leaving the statement rollback to remove the new tree. Partial indexes only
 /// include rows matching their filter.
 #[allow(clippy::too_many_arguments)]
+fn expr_has_parameter(expr: &Expr) -> bool {
+    match expr {
+        Expr::Parameter(_) => true,
+        Expr::Literal(_) | Expr::Column { .. } | Expr::TriggerValue { .. } => false,
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => expr_has_parameter(expr),
+        Expr::Binary { left, right, .. } => expr_has_parameter(left) || expr_has_parameter(right),
+        Expr::Between { expr, low, high, .. } => {
+            expr_has_parameter(expr) || expr_has_parameter(low) || expr_has_parameter(high)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_parameter(expr) || list.iter().any(expr_has_parameter)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            expr_has_parameter(expr)
+                || expr_has_parameter(pattern)
+                || escape.as_deref().is_some_and(expr_has_parameter)
+        }
+        Expr::Function { args, order_by, .. } => {
+            args.iter().any(expr_has_parameter)
+                || order_by
+                    .iter()
+                    .any(|term| expr_has_parameter(&term.expr))
+        }
+        Expr::Filter { function, filter } => {
+            expr_has_parameter(function) || expr_has_parameter(filter)
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            expr_has_parameter(expr)
+                || function_args
+                    .as_ref()
+                    .is_some_and(|args| args.iter().any(expr_has_parameter))
+        }
+        Expr::Row(items) => items.iter().any(expr_has_parameter),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref().is_some_and(expr_has_parameter)
+                || whens
+                    .iter()
+                    .any(|(when, then)| expr_has_parameter(when) || expr_has_parameter(then))
+                || else_expr.as_deref().is_some_and(expr_has_parameter)
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            expr_has_parameter(function)
+                || filter.as_deref().is_some_and(expr_has_parameter)
+                || window.partition_by.iter().any(expr_has_parameter)
+                || window
+                    .order_by
+                    .iter()
+                    .any(|term| expr_has_parameter(&term.expr))
+                || window.frame.as_ref().is_some_and(|frame| {
+                    frame_bound_has_parameter(&frame.start)
+                        || frame_bound_has_parameter(&frame.end)
+                })
+        }
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => false,
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_parameter),
+    }
+}
+
+fn frame_bound_has_parameter(bound: &crate::sql::ast::FrameBound) -> bool {
+    match bound {
+        crate::sql::ast::FrameBound::Preceding(expr)
+        | crate::sql::ast::FrameBound::Following(expr) => expr_has_parameter(expr),
+        crate::sql::ast::FrameBound::UnboundedPreceding
+        | crate::sql::ast::FrameBound::CurrentRow
+        | crate::sql::ast::FrameBound::UnboundedFollowing => false,
+    }
+}
+
 fn populate_index(
     pager: &mut Pager,
     def: &TableDef,
@@ -369,6 +456,13 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
             .ok_or_else(|| Error::NoSuchColumn(term.name.clone()))?;
         column_indices.push(index);
         terms.push((index, term.collation.clone(), term.descending));
+    }
+    if let Some(filter) = create.filter.as_ref()
+        && expr_has_parameter(filter)
+    {
+        return Err(Error::Message(
+            "parameters prohibited in partial index WHERE clauses".to_owned(),
+        ));
     }
     let encoding = pager.header().text_encoding;
     let (key_info, pk_suffix) = index_key_info(&def, &terms, encoding)?;
