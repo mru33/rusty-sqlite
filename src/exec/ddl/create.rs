@@ -50,7 +50,7 @@ fn validate_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> 
             if !matches!(expr, Expr::Column { .. }) {
                 let mut references = Vec::new();
                 expr_column_refs(expr, &mut references);
-                if !references.is_empty() {
+                if !references.is_empty() || !default_expr_is_constant(expr) {
                     return Err(Error::Message(format!(
                         "default value of column [{}] is not constant",
                         column.name
@@ -74,6 +74,93 @@ fn validate_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> 
         )));
     }
     Ok(())
+}
+
+/// Whether a DEFAULT expression is constant enough for SQLite's
+/// `CREATE TABLE` check: no parameters, subqueries, or column references.
+fn default_expr_is_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::TriggerValue { .. } => true,
+        Expr::Parameter(_)
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Raise { .. } => false,
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => default_expr_is_constant(expr),
+        Expr::Binary { left, right, .. } => {
+            default_expr_is_constant(left) && default_expr_is_constant(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            default_expr_is_constant(expr)
+                && default_expr_is_constant(low)
+                && default_expr_is_constant(high)
+        }
+        Expr::InList { expr, list, .. } => {
+            default_expr_is_constant(expr) && list.iter().all(default_expr_is_constant)
+        }
+        Expr::Function { args, order_by, .. } => {
+            args.iter().all(default_expr_is_constant)
+                && order_by
+                    .iter()
+                    .all(|term| default_expr_is_constant(&term.expr))
+        }
+        Expr::Filter { function, filter } => {
+            default_expr_is_constant(function) && default_expr_is_constant(filter)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            default_expr_is_constant(expr)
+                && default_expr_is_constant(pattern)
+                && escape.as_deref().is_none_or(default_expr_is_constant)
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            default_expr_is_constant(expr)
+                && function_args
+                    .as_ref()
+                    .is_none_or(|args| args.iter().all(default_expr_is_constant))
+        }
+        Expr::Row(items) => items.iter().all(default_expr_is_constant),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref().is_none_or(default_expr_is_constant)
+                && whens.iter().all(|(when_expr, then_expr)| {
+                    default_expr_is_constant(when_expr) && default_expr_is_constant(then_expr)
+                })
+                && else_expr.as_deref().is_none_or(default_expr_is_constant)
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            default_expr_is_constant(function)
+                && filter.as_deref().is_none_or(default_expr_is_constant)
+                && window
+                    .partition_by
+                    .iter()
+                    .all(default_expr_is_constant)
+                && window
+                    .order_by
+                    .iter()
+                    .all(|term| default_expr_is_constant(&term.expr))
+        }
+    }
 }
 
 pub(in crate::exec) fn execute_create_table(pager: &mut Pager, create: &CreateTable) -> Result<()> {
