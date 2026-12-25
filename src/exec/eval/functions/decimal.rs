@@ -602,9 +602,10 @@ pub(super) fn decimal_cmp(name: &str, args: &[Value]) -> Result<Value> {
     ) else {
         return Ok(Value::Null);
     };
-    if a.is_null || b.is_null {
-        return Ok(Value::Null);
-    }
+    // Overflow doubles produce an is_null decimal that represents 0 for
+    // arithmetic, matching decimal.c's decimal_new/decimal_cmp behavior.
+    a.is_null = false;
+    b.is_null = false;
     let mut rc = compare(&mut a, &mut b);
     if rc < 0 {
         rc = -1;
@@ -628,6 +629,10 @@ pub(super) fn decimal_add_sub(name: &str, args: &[Value]) -> Result<Value> {
     if name.eq_ignore_ascii_case("decimal_sub") {
         b.sign = !b.sign;
     }
+    // Overflow doubles are NULL for decimal()/decimal_exp() but act as 0 in
+    // arithmetic, so clear the overflow flag before computing.
+    a.is_null = false;
+    b.is_null = false;
     a.add(&mut b);
     Ok(decimal_value(&mut a))
 }
@@ -643,9 +648,8 @@ pub(super) fn decimal_mul(name: &str, args: &[Value]) -> Result<Value> {
     ) else {
         return Ok(Value::Null);
     };
-    if a.is_null || b.is_null {
-        return Ok(Value::Null);
-    }
+    a.is_null = false;
+    b.is_null = false;
     a.mul(&mut b);
     Ok(decimal_value(&mut a))
 }
