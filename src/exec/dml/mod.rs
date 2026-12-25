@@ -372,7 +372,7 @@ pub(in crate::exec) fn check_constraints(
             _ => false,
         };
         if failed {
-            return Err(Error::Constraint("CHECK constraint failed".to_owned()));
+            return Err(Error::Constraint(format!("CHECK constraint failed: {check}")));
         }
     }
     Ok(())
