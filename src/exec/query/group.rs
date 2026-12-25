@@ -437,12 +437,30 @@ pub(in crate::exec) fn extremum_row(
         return Ok(None);
     }
     let want_max = name.eq_ignore_ascii_case("max");
+    // A filtered min/max carries its FILTER node so only rows passing the
+    // filter compete for the bare-column row (matching SQLite).
+    let (arg, row_filter) = match arg {
+        Expr::Filter { function, filter } => {
+            let real_arg = match &**function {
+                Expr::Function { args, .. } if !args.is_empty() => &args[0],
+                _ => arg,
+            };
+            (real_arg, Some(&**filter))
+        }
+        _ => (arg, None),
+    };
     let encoding = pager.header().text_encoding;
     let collation = scope_collation(arg, &source.tables, outer);
     let mut best: Option<(usize, Value)> = None;
     for (index, row) in rows.iter().enumerate() {
         let scope = row_scope(&source.tables, row);
         let context = RowContext::nested(&scope, outer);
+        if let Some(filter) = row_filter {
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            if !eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+                continue;
+            }
+        }
         let mut hooks = ExecutorHooks { pager: &mut *pager };
         let value = eval::eval_with(arg, &context, &mut hooks)?;
         if value.is_null() {
@@ -613,7 +631,25 @@ fn collect_extrema<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, &'a Expr, bool)
             }
         }
         Expr::Filter { function, filter } => {
-            collect_extrema(function, found);
+            if let Expr::Function {
+                name,
+                args,
+                distinct,
+                ..
+            } = &**function
+                && eval::is_aggregate(name, args.len())
+            {
+                if args.len() == 1
+                    && (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
+                {
+                    // Carry the FILTER node so extremum_row can apply it when
+                    // choosing the bare-column row.
+                    found.push((name, expr, *distinct));
+                }
+                // Other aggregates (or min/max args) do not contribute extrema.
+            } else {
+                collect_extrema(function, found);
+            }
             collect_extrema(filter, found);
         }
         Expr::InTable {
