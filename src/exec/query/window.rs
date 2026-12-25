@@ -501,6 +501,7 @@ pub(in crate::exec) fn compute_window(
         name,
         args,
         distinct,
+        order_by,
         ..
     } = &**function
     else {
@@ -508,6 +509,12 @@ pub(in crate::exec) fn compute_window(
             "expected a function call in a window".to_owned(),
         ));
     };
+    if !order_by.is_empty() {
+        return Err(Error::Message(format!(
+            "ORDER BY may not be used with non-aggregate {}()",
+            name.to_ascii_lowercase()
+        )));
+    }
     let kind = window_kind(name, args.len(), *distinct, filter.is_some())?;
     check_no_nested_windows(function, filter.as_deref(), &spec)?;
     // Frame shape is a prepare-time check; offset values are only evaluated
@@ -764,7 +771,13 @@ pub(in crate::exec) fn check_window_placement(expr: &Expr, inside_aggregate: boo
                 return Err(misuse_window(expr));
             }
             match &**function {
-                Expr::Function { args, .. } => {
+                Expr::Function { name, args, order_by, .. } => {
+                    if !order_by.is_empty() {
+                        return Err(Error::Message(format!(
+                            "ORDER BY may not be used with non-aggregate {}()",
+                            name.to_ascii_lowercase()
+                        )));
+                    }
                     for arg in args {
                         check_window_placement(arg, false)?;
                     }
