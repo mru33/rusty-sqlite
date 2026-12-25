@@ -1927,8 +1927,9 @@ pub(crate) fn glob(value: &Value, pattern: &Value) -> Value {
     let (Some(text), Some(pattern)) = (to_text(value), to_text(pattern)) else {
         return Value::Null;
     };
-    let text: Vec<char> = text.chars().collect();
-    let pattern: Vec<char> = pattern.chars().collect();
+    // GLOB, like LIKE, reads operands as C strings: embedded NULs end them.
+    let text: Vec<char> = c_text(&text).chars().collect();
+    let pattern: Vec<char> = c_text(&pattern).chars().collect();
     Value::Integer(i64::from(glob_match(&text, &pattern)))
 }
 
