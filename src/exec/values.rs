@@ -150,6 +150,15 @@ fn as_row(expr: &Expr) -> Option<&[Expr]> {
     }
 }
 
+/// A subquery expression, ignoring redundant parentheses.
+fn as_subquery(expr: &Expr) -> Option<&crate::sql::ast::Query> {
+    match expr {
+        Expr::Subquery(query) => Some(query),
+        Expr::Parenthesized(inner) => as_subquery(inner),
+        _ => None,
+    }
+}
+
 /// Whether a row element is itself a row value, which SQLite rejects.
 fn is_row_element(expr: &Expr) -> bool {
     as_row(expr).is_some()
@@ -170,12 +179,24 @@ fn row_replacement(expr: &Expr) -> Option<Expr> {
             list,
             not,
         } => {
-            let left = as_row(left)?;
+            let left_row = as_row(left)?;
+            // A single subquery item is row-valued by its result columns,
+            // not by its syntactic shape: `(a,b) IN ((SELECT a,b ...))`.
+            if list.len() == 1
+                && as_row(&list[0]).is_none()
+                && let Some(subquery) = as_subquery(&list[0])
+            {
+                return Some(Expr::InSubquery {
+                    expr: left.clone(),
+                    subquery: Box::new(subquery.clone()),
+                    not: *not,
+                });
+            }
             let mut result = None;
             for item in list {
                 let right = as_row(item)?;
-                comparable(left, right)?;
-                let equality = row_compare(left, BinaryOp::Eq, right)?;
+                comparable(left_row, right)?;
+                let equality = row_compare(left_row, BinaryOp::Eq, right)?;
                 result = Some(match result {
                     Some(previous) => or(previous, equality),
                     None => equality,
