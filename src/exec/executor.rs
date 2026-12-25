@@ -156,19 +156,19 @@ pub(in crate::exec) type SortKey = (Value, Collation, TextEncoding);
 pub(in crate::exec) type KeyedRow = (Vec<SortKey>, Vec<Value>);
 
 pub(in crate::exec) struct Source {
-    tables: Vec<SourceTable>,
-    rows: Vec<SourceRow>,
+    pub(in crate::exec) tables: Vec<SourceTable>,
+    pub(in crate::exec) rows: Vec<SourceRow>,
 }
 
 pub(in crate::exec) struct SourceTable {
-    name: String,
-    columns: Vec<String>,
-    collations: Vec<Collation>,
-    affinities: Vec<Affinity>,
+    pub(in crate::exec) name: String,
+    pub(in crate::exec) columns: Vec<String>,
+    pub(in crate::exec) collations: Vec<Collation>,
+    pub(in crate::exec) affinities: Vec<Affinity>,
     /// Declared column types, `None` when the source did not declare one.
     types: Vec<Option<String>>,
     /// Columns hidden from `*` and unqualified lookup by `USING`/`NATURAL`.
-    hidden: Vec<bool>,
+    pub(in crate::exec) hidden: Vec<bool>,
     /// Columns hidden from `*` only (virtual-table hidden columns).
     wildcard_hidden: Vec<bool>,
     /// Per-column value override for merged join columns.
@@ -176,10 +176,10 @@ pub(in crate::exec) struct SourceTable {
     /// Whether this source has a rowid at all (false for derived tables and
     /// WITHOUT ROWID tables). A rowid-capable source keeps that identity even
     /// when a row is NULL-extended by an outer join.
-    has_rowid: bool,
+    pub(in crate::exec) has_rowid: bool,
     /// Auxiliary-function context when this source is a virtual table that
     /// provides one.
-    aux: Option<Rc<dyn crate::ext::Auxiliary>>,
+    pub(in crate::exec) aux: Option<Rc<dyn crate::ext::Auxiliary>>,
 }
 
 impl SourceTable {

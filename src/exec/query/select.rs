@@ -127,6 +127,69 @@ pub(in crate::exec) fn vector_switch(value: Option<&str>) -> bool {
     !value.is_some_and(|value| value.eq_ignore_ascii_case("off"))
 }
 
+fn preflight_empty_select_subqueries(
+    pager: &mut Pager,
+    select: &Select,
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+) -> Result<()> {
+    let null_rows: Vec<Vec<Value>> = source
+        .tables
+        .iter()
+        .map(|t| vec![Value::Null; t.columns.len()])
+        .collect();
+    let scope: Vec<TableRow<'_>> = source
+        .tables
+        .iter()
+        .zip(&null_rows)
+        .map(|(t, values)| TableRow {
+            name: &t.name,
+            columns: &t.columns,
+            values,
+            collations: &t.collations,
+            affinities: &t.affinities,
+            rowid: None,
+            has_rowid: t.has_rowid,
+            hidden: &t.hidden,
+            merged: vec![None; t.columns.len()],
+            aux: None,
+        })
+        .collect();
+    let context = RowContext::nested(&scope, outer);
+
+    for item in &select.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            let mut hooks = ExecutorHooks { pager };
+            let _ = eval::eval_with(expr, &context, &mut hooks)?;
+        }
+    }
+    if let Some(filter) = &select.filter {
+        let mut hooks = ExecutorHooks { pager };
+        let _ = eval::eval_with(filter, &context, &mut hooks)?;
+    }
+    for group in &select.group_by {
+        let mut hooks = ExecutorHooks { pager };
+        let _ = eval::eval_with(group, &context, &mut hooks)?;
+    }
+    if let Some(having) = &select.having {
+        let mut hooks = ExecutorHooks { pager };
+        let _ = eval::eval_with(having, &context, &mut hooks)?;
+    }
+    for term in &select.order_by {
+        let mut hooks = ExecutorHooks { pager };
+        let _ = eval::eval_with(&term.expr, &context, &mut hooks)?;
+    }
+    if let Some(limit) = &select.limit {
+        let mut hooks = ExecutorHooks { pager };
+        let _ = eval::eval_with(limit, &context, &mut hooks)?;
+    }
+    if let Some(offset) = &select.offset {
+        let mut hooks = ExecutorHooks { pager };
+        let _ = eval::eval_with(offset, &context, &mut hooks)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_select_scalar(
     pager: &mut Pager,
@@ -302,6 +365,10 @@ pub(in crate::exec) fn execute_select_scalar(
                 bare_row: None,
             });
         }
+    }
+
+    if eval_rows.is_empty() && !aggregate_query {
+        preflight_empty_select_subqueries(pager, select, &source, outer)?;
     }
 
     // Window values are computed after grouping and HAVING, before ORDER BY

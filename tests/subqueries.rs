@@ -379,3 +379,28 @@ fn row_value_subquery_comparisons_match_the_oracle() {
         ],
     );
 }
+
+/// An unresolved column inside a subquery is an error even when the outer
+/// query produces no rows (name resolution is up front).
+#[test]
+fn unresolved_subquery_column_is_reported_up_front() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("upfront");
+    let mut failures = Vec::new();
+    for sql in [
+        "CREATE TABLE t1(a); CREATE TABLE t2(b); SELECT (SELECT nosuch FROM t2) FROM t1;",
+        "CREATE TABLE t1(a); CREATE TABLE t2(b); INSERT INTO t1 VALUES(1); SELECT (SELECT nosuch FROM t2) FROM t1;",
+        "CREATE TABLE t2(b); SELECT (SELECT nosuch FROM t2);",
+    ] {
+        check_script(&dir, "upfront", sql, &mut failures);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failures.is_empty(),
+        "subquery name-resolution mismatches:\n{}",
+        failures.join("\n\n")
+    );
+}
