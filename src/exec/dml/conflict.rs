@@ -93,6 +93,20 @@ pub(in crate::exec) fn index_conflicting_row(
     Ok(None)
 }
 
+fn strip_outer_parens(expr: &crate::sql::ast::Expr) -> &crate::sql::ast::Expr {
+    match expr {
+        crate::sql::ast::Expr::Parenthesized(inner) => strip_outer_parens(inner),
+        other => other,
+    }
+}
+
+fn exprs_match_ignoring_outer_parens(
+    a: &crate::sql::ast::Expr,
+    b: &crate::sql::ast::Expr,
+) -> bool {
+    strip_outer_parens(a) == strip_outer_parens(b)
+}
+
 /// Finds the row conflicting with `resolved` at one uniqueness constraint.
 pub(in crate::exec) fn source_conflict(
     pager: &mut Pager,
@@ -174,6 +188,19 @@ pub(in crate::exec) fn resolve_upsert_target(
         // target that names `a` twice.
         columns.sort();
         if columns == wanted {
+            // A partial unique index only matches a target whose WHERE is the
+            // same as the index predicate. A non-partial index matches
+            // regardless of a target WHERE.
+            if let Some(index_filter) = &index.filter {
+                match &target.filter {
+                    Some(target_filter)
+                        if exprs_match_ignoring_outer_parens(
+                            target_filter,
+                            index_filter.as_ref(),
+                        ) => {}
+                    _ => continue,
+                }
+            }
             return Ok(ConflictSource::Index(position));
         }
     }
