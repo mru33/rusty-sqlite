@@ -267,7 +267,12 @@ fn describe_select(
                             parent,
                             rowid_search_detail(&name, *start, *end),
                         );
-                        order_satisfied = order_hint.is_empty();
+                        // A rowid search returns rows in rowid order, which
+                        // satisfies ORDER BY rowid (and any suffix, since rowid
+                        // is unique).
+                        order_satisfied = order_hint
+                            .first()
+                            .is_some_and(|(expr, _)| super::is_rowid_column(expr, &info));
                     }
                     None => {}
                 }
@@ -300,7 +305,11 @@ fn describe_select(
                 parent,
                 rowid_search_detail(&name, start, end),
             );
-            order_satisfied = order_hint.is_empty();
+            // A rowid range scan returns rows in rowid order, which satisfies
+            // ORDER BY rowid (and any suffix, since rowid is unique).
+            order_satisfied = order_hint
+                .first()
+                .is_some_and(|(expr, _)| super::is_rowid_column(expr, &info));
         } else if let Some((index, plan)) = &range {
             push(
                 rows,
