@@ -717,6 +717,14 @@ pub(super) fn jsonb_edit(name: &str, args: &[Value]) -> Result<Value> {
     for pair in pairs {
         let steps = json::parse_path(&pair[0].to_cli_string())?;
         let new_value = from_sql(&pair[1])?;
+        if steps.is_empty() {
+            // A bare `$` path targets the document root: set/replace swap
+            // the document for the new value, insert leaves it alone.
+            if mode != EditMode::Insert {
+                document = new_value;
+            }
+            continue;
+        }
         edit(&mut document, &steps, new_value, mode);
     }
     Ok(Value::Blob(encode(&document)))
@@ -733,6 +741,11 @@ pub(super) fn jsonb_remove(name: &str, args: &[Value]) -> Result<Value> {
     let mut document = parse_input(value)?;
     for path in paths {
         let steps = json::parse_path(&path.to_cli_string())?;
+        if steps.is_empty() {
+            // A bare `$` path targets the document root: removing it
+            // yields NULL, and later paths are not processed.
+            return Ok(Value::Null);
+        }
         remove(&mut document, &steps);
     }
     Ok(Value::Blob(encode(&document)))
