@@ -90,6 +90,8 @@ pub(super) fn trim(name: &str, args: &[Value]) -> Result<Value> {
             }
             let text = value.to_cli_string();
             let chars = chars.to_cli_string();
+            // SQLite treats the removal set as a C string (NUL-terminated).
+            let chars = super::super::c_text(&chars);
             let set: Vec<char> = chars.chars().collect();
             let trimmed = match name.to_ascii_lowercase().as_str() {
                 "trim" => text.trim_matches(|c| set.contains(&c)),
