@@ -50,6 +50,23 @@ pub(in crate::exec) fn delete_referencing_rows_before_drop(
     finish_statement_foreign_keys(pager)
 }
 
+fn shadow_table_block(entries: &[schema::SchemaEntry], name: &str) -> Option<String> {
+    for entry in entries.iter().filter(|entry| entry.kind == "table") {
+        let Some(sql) = entry.sql.as_deref() else {
+            continue;
+        };
+        if !schema::is_create_virtual_table(sql) {
+            continue;
+        }
+        for shadow in super::vtab::shadow_names(sql, &entry.name) {
+            if shadow.eq_ignore_ascii_case(name) {
+                return Some(shadow);
+            }
+        }
+    }
+    None
+}
+
 pub(in crate::exec) fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
     ensure_writable_schema(pager, drop_table.schema.as_deref())?;
     if drop_table.name.eq_ignore_ascii_case("sqlite_master")
@@ -60,6 +77,11 @@ pub(in crate::exec) fn execute_drop_table(pager: &mut Pager, drop_table: &DropTa
         ));
     }
     let entries = schema::load(pager)?;
+    if let Some(shadow) = shadow_table_block(&entries, &drop_table.name) {
+        return Err(Error::Constraint(format!(
+            "table {shadow} may not be dropped"
+        )));
+    }
     let exists = entries
         .iter()
         .any(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(&drop_table.name));
