@@ -982,10 +982,14 @@ pub(in crate::exec) fn alter_drop_column(
             && existing.table_name.eq_ignore_ascii_case(&entry.name)
             && let Some(index_sql) = &existing.sql
             && let Ok(create) = parser::parse_index_def(index_sql)
-            && create
+            && (create
                 .columns
                 .iter()
                 .any(|term| term.name.eq_ignore_ascii_case(column))
+                || create
+                    .filter
+                    .as_ref()
+                    .is_some_and(|expr| expr_mentions_column(expr, column)))
         {
             return Err(Error::Message(format!(
                 "error in index {} after drop column: no such column: {column}",
