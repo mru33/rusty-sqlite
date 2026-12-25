@@ -244,12 +244,20 @@ impl SumState {
             Value::Null => {}
             Value::Integer(integer) => self.step_integer(*integer),
             Value::Real(real) => self.step_real(*real),
-            // Only text gets numeric affinity; a REAL or BLOB keeps its type,
-            // exactly like `sqlite3_value_numeric_type`.
-            Value::Text(_) => match value.apply_affinity(Affinity::Numeric) {
-                Value::Integer(integer) => self.step_integer(integer),
-                other => {
+            // Like `sqlite3_value_numeric_type()`: text is converted to a
+            // number only when it is fully numeric, and the literal form
+            // decides the type (exponent or decimal point => REAL), unlike
+            // NUMERIC column affinity which normalizes exact reals to ints.
+            // Non-fully-numeric text stays TEXT-typed for the purpose of
+            // sum's integer/real choice, so it follows the real path with
+            // prefix numeric conversion (e.g. '123abc' -> 123.0 real).
+            Value::Text(text) => match crate::storage::record::parse_full_number(text) {
+                Some(Value::Integer(integer)) => self.step_integer(integer),
+                Some(other) => {
                     self.step_real(eval::numeric(&other).map_or(0.0, |number| number.to_f64()));
+                }
+                None => {
+                    self.step_real(eval::numeric(value).map_or(0.0, |number| number.to_f64()));
                 }
             },
             Value::Blob(_) => {
