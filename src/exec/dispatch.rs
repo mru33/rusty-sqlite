@@ -603,7 +603,33 @@ fn execute_statement_inner(pager: &mut Pager, statement: &Statement) -> Result<Q
             Ok(empty_result())
         }
         Statement::Reindex { schema, name } => {
-            execute_reindex(pager, schema.as_deref(), name.as_deref())?;
+            match schema.as_deref() {
+                Some(schema_name)
+                    if !schema_name.eq_ignore_ascii_case("main")
+                        && !schema_name.eq_ignore_ascii_case("temp") =>
+                {
+                    let Some(index) = pager.attached_index(schema_name) else {
+                        return Err(Error::Message(format!("unknown database {schema_name}")));
+                    };
+                    let _ = with_database(pager, DatabaseTarget::Attached(index), |sub| {
+                        execute_reindex(sub, None, name.as_deref())
+                    })?;
+                }
+                Some(schema_name) if schema_name.eq_ignore_ascii_case("temp") => {
+                    if pager.temp_pager_mut().is_some() {
+                        let _ = with_database(pager, DatabaseTarget::Temp, |sub| {
+                            execute_reindex(sub, None, name.as_deref())
+                        })?;
+                    } else if name.is_some() {
+                        return Err(Error::Message(
+                            "unable to identify the object to be reindexed".to_owned(),
+                        ));
+                    }
+                }
+                _ => {
+                    execute_reindex(pager, schema.as_deref(), name.as_deref())?;
+                }
+            }
             Ok(empty_result())
         }
     }
