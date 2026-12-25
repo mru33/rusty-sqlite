@@ -1110,6 +1110,7 @@ fn sql_complete(sql: &str) -> bool {
     }
 
     let mut state = 0u8;
+    let mut case_depth: usize = 0;
     for kind in significant {
         let token = match kind {
             TokenKind::Punct(Punct::Semicolon) => 0,
@@ -1117,7 +1118,18 @@ fn sql_complete(sql: &str) -> bool {
             TokenKind::Ident(name) if name.eq_ignore_ascii_case("trigger") => 5,
             TokenKind::Keyword(Keyword::Create) => 3,
             TokenKind::Keyword(Keyword::Temp | Keyword::Temporary) => 4,
-            TokenKind::Keyword(Keyword::End) => 6,
+            TokenKind::Keyword(Keyword::Case) => {
+                case_depth += 1;
+                1
+            }
+            TokenKind::Keyword(Keyword::End) => {
+                if case_depth > 0 {
+                    case_depth -= 1;
+                    1
+                } else {
+                    6
+                }
+            }
             _ => 1,
         };
         state = COMPLETE_TRANS[usize::from(state)][token];
