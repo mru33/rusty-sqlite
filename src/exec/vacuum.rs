@@ -105,6 +105,23 @@ pub fn execute(pager: &mut Pager, vacuum: &Vacuum) -> Result<()> {
         return Ok(());
     }
 
+    if pager.is_memory() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!(
+            ".rusty-vacuum-{}-{nonce}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&temp);
+        let result = build(pager, &temp, page_size, reserved_space, false)
+            .and_then(|()| pager.install_vacuum_memory(&temp));
+        // The scratch file is removed on success and on every error path.
+        let _ = std::fs::remove_file(&temp);
+        return result;
+    }
+
     let original = pager
         .path()
         .ok_or(Error::Unsupported("VACUUM of an unnamed database"))?

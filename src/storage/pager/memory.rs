@@ -219,6 +219,67 @@ impl Pager {
         self.path.is_none()
     }
 
+    /// Installs a rebuilt database image over this in-memory pager.
+    ///
+    /// Used by plain `VACUUM` on a `:memory:` database: the caller builds the
+    /// new image in a temporary file, then hands it here.
+    pub fn install_vacuum_memory(&mut self, rebuilt: &Path) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Message(
+                "attempt to write a readonly database".to_owned(),
+            ));
+        }
+        if self.in_transaction || !self.savepoints.is_empty() {
+            return Err(Error::Message(
+                "cannot VACUUM from within a transaction".to_owned(),
+            ));
+        }
+        if self.poisoned {
+            return Err(Error::Unsupported(
+                "pager needs crash recovery; reopen the database",
+            ));
+        }
+
+        let image = std::fs::read(rebuilt)?;
+        let header = Header::parse(&image)?;
+        let page_size = usize::try_from(header.page_size)
+            .map_err(|_| Error::InvalidDatabase("page size does not fit in memory"))?;
+        if image.len() < page_size || !image.len().is_multiple_of(page_size) {
+            return Err(Error::InvalidDatabase(
+                "database image is not a whole number of pages",
+            ));
+        }
+        let page_count = u32::try_from(image.len() / page_size)
+            .map_err(|_| Error::InvalidDatabase("database image is too large"))?;
+
+        self.invalidate_schema_cache();
+        self.cache.clear();
+        self.reset_cache_ring();
+        self.dirty.clear();
+        self.savepoints.clear();
+        self.journal = None;
+
+        let mut dirty = BTreeSet::new();
+        for index in 0..page_count {
+            let start = index as usize * page_size;
+            let number = index + 1;
+            self.cache
+                .insert(number, Rc::new(image[start..start + page_size].to_vec()));
+            self.cache_ring.push_back(number);
+            self.cache_ref.insert(number, true);
+            dirty.insert(number);
+        }
+        self.dirty = dirty;
+        self.header = header;
+        self.db_size_pages = page_count;
+        self.original_pages = page_count;
+        self.cache_stamp = Some((self.header.change_counter, self.header.schema_cookie));
+        self.started_writing = false;
+        self.pending_page_size = None;
+        self.pending_auto_vacuum = None;
+        Ok(())
+    }
+
     /// Records the committed state when a transaction starts.
     pub(super) fn push_memory_baseline(&mut self) {
         self.savepoints.push(Savepoint {
