@@ -603,7 +603,14 @@ pub(in crate::exec) fn resolve_aliases(
             (name, qualified)
         })
         .collect::<Vec<_>>();
-    resolve_aliases_scoped(pager, expr, &aliases, &HashSet::new())
+    // FROM-column names take priority over select-list aliases in HAVING,
+    // WHERE, and ORDER BY (SQLite semantics). Build a shadow set that includes
+    // both the original shadow and the FROM column names so that bare column
+    // references matching a FROM table column are left unchanged.
+    let from_columns = select_from_names(pager, select).unwrap_or_default();
+    let mut shadow = HashSet::new();
+    shadow.extend(from_columns);
+    resolve_aliases_scoped(pager, expr, &aliases, &shadow)
 }
 
 /// The tables of a select's FROM with their column names, when every one is
