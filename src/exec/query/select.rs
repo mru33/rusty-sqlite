@@ -200,6 +200,7 @@ pub(in crate::exec) fn execute_select_scalar(
         &order_hint,
         Some(&needed),
     )?;
+    validate_qualified_ambiguity(select, &source.tables)?;
 
     if let Some(filter) = &select.filter {
         let filter = resolve_where_aliases(pager, filter, select, &source.tables)?;
