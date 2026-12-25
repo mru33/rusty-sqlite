@@ -425,7 +425,18 @@ impl fmt::Display for Expr {
                 UnaryOp::Not => write!(f, "NOT {expr}"),
                 UnaryOp::BitNot => write!(f, "~{expr}"),
             },
-            Self::Binary { left, op, right } => write!(f, "{left} {op} {right}"),
+            Self::Binary { left, op, right } => match op {
+                // SQLite renders word operators with spaces but symbolic
+                // operators without, and result-column names use that form.
+                BinaryOp::Is
+                | BinaryOp::IsNot
+                | BinaryOp::And
+                | BinaryOp::Or
+                | BinaryOp::Glob
+                | BinaryOp::Match
+                | BinaryOp::Regexp => write!(f, "{left} {op} {right}"),
+                _ => write!(f, "{left}{op}{right}"),
+            },
             Self::Between {
                 expr,
                 low,
