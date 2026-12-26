@@ -20,13 +20,147 @@ use crate::{
 
 use super::{super::numeric, SqlRunner};
 
+/// Parse an integer from text the way SQLite's `sqlite3Atoi64()` does:
+/// skip leading whitespace, read an optional sign and decimal digits, and
+/// stop at the first non-digit. Overflow saturates to INT64_MIN/MAX.
+fn parse_int64_text(text: &str) -> i64 {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return 0;
+    }
+    let negative = match bytes[i] {
+        b'-' => {
+            i += 1;
+            true
+        }
+        b'+' => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let start = i;
+    let mut value: u64 = 0;
+    let mut overflow = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let digit = u64::from(bytes[i] - b'0');
+        if value > (u64::MAX - digit) / 10 {
+            overflow = true;
+        } else {
+            value = value * 10 + digit;
+        }
+        i += 1;
+    }
+    if i == start {
+        return 0;
+    }
+    if negative {
+        let limit = (i64::MAX as u64) + 1;
+        if overflow || value > limit {
+            i64::MIN
+        } else if value == limit {
+            i64::MIN
+        } else {
+            -(value as i64)
+        }
+    } else if overflow || value > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        value as i64
+    }
+}
+
 /// SQLite's `sqlite3_value_int64()` conversion.
 pub(super) fn value_i64(value: &Value) -> i64 {
     match value {
         Value::Null => 0,
         Value::Integer(integer) => *integer,
         Value::Real(real) => *real as i64,
-        Value::Text(_) | Value::Blob(_) => numeric(value).map_or(0, |n| n.to_i64()),
+        Value::Text(text) => parse_int64_text(text),
+        Value::Blob(bytes) => parse_int64_text(&String::from_utf8_lossy(bytes)),
+    }
+}
+
+/// `zeroblob()`: a blob of N zero bytes.
+pub(super) fn zeroblob(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value] => {
+            let count = value_i64(value);
+            let count = usize::try_from(count.max(0)).unwrap_or(0);
+            crate::exec::executor::check_length(count)?;
+            Ok(Value::Blob(vec![0; count]))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+/// `random()`: a pseudo-random 64-bit integer.
+#[allow(clippy::unnecessary_wraps)] // The registry requires a uniform Result signature.
+pub(super) fn random(_name: &str, _args: &[Value]) -> Result<Value> {
+    Ok(Value::Integer(next_random() as i64))
+}
+
+/// `randomblob()`: N pseudo-random bytes (at least one).
+pub(super) fn randomblob(name: &str, args: &[Value]) -> Result<Value> {
+    match args {
+        [value] => {
+            let count = value_i64(value);
+            let count = usize::try_from(count.max(1)).unwrap_or(1);
+            crate::exec::executor::check_length(count)?;
+            let mut bytes = vec![0u8; count];
+            for byte in &mut bytes {
+                *byte = next_random() as u8;
+            }
+            Ok(Value::Blob(bytes))
+        }
+        _ => Err(Error::Function(name.to_owned())),
+    }
+}
+
+static RANDOM_STATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RANDOM_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// xorshift64* seeded from the clock and a counter.
+fn next_random() -> u64 {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    let mut state = RANDOM_STATE.load(AtomicOrdering::Relaxed);
+    if state == 0 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+        let seed = (nanos
+            ^ RANDOM_COUNTER
+                .fetch_add(1, AtomicOrdering::Relaxed)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            | 1;
+        state = match RANDOM_STATE.compare_exchange(
+            0,
+            seed,
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+        ) {
+            Ok(_) => seed,
+            Err(actual) => actual,
+        };
+    }
+    loop {
+        let mut next = state;
+        next ^= next << 13;
+        next ^= next >> 7;
+        next ^= next << 17;
+        match RANDOM_STATE.compare_exchange_weak(
+            state,
+            next,
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+        ) {
+            Ok(_) => return next.wrapping_mul(0x2545_F491_4F6C_DD1D),
+            Err(actual) => state = actual,
+        }
     }
 }
 
