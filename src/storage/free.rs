@@ -28,7 +28,7 @@ pub fn free_tree(pager: &mut Pager, root: u32) -> Result<()> {
         ));
     }
     let mut freed = Freed::new(pager.db_size_pages());
-    collect(pager, root, &mut freed)?;
+    collect(pager, root, &mut freed, true)?;
     ensure_not_on_freelist(pager, freed.pages.iter().copied())?;
     for pgno in freed.pages {
         pager.free_page(pgno)?;
@@ -39,12 +39,9 @@ pub fn free_tree(pager: &mut Pager, root: u32) -> Result<()> {
 /// Frees every page below `root`, keeping the root page itself.
 pub fn free_children(pager: &mut Pager, root: u32) -> Result<()> {
     let mut freed = Freed::new(pager.db_size_pages());
-    collect(pager, root, &mut freed)?;
-    ensure_not_on_freelist(
-        pager,
-        freed.pages.iter().copied().filter(|pgno| *pgno != root),
-    )?;
-    for pgno in freed.pages.into_iter().filter(|pgno| *pgno != root) {
+    collect(pager, root, &mut freed, false)?;
+    ensure_not_on_freelist(pager, freed.pages.iter().copied())?;
+    for pgno in freed.pages {
         pager.free_page(pgno)?;
     }
     Ok(())
@@ -91,7 +88,7 @@ impl Freed {
     }
 
     fn push(&mut self, pgno: u32) -> Result<()> {
-        if pgno == 0 || pgno > self.limit {
+        if pgno < 2 || pgno > self.limit {
             return Err(Error::InvalidDatabase("page number out of range"));
         }
         if !self.seen.insert(pgno) {
@@ -149,11 +146,24 @@ fn ensure_not_on_freelist(pager: &mut Pager, candidates: impl Iterator<Item = u3
 ///
 /// Iterative rather than recursive so a corrupt tree shaped like a very long
 /// chain cannot exhaust the call stack.
-fn collect(pager: &mut Pager, root: u32, out: &mut Freed) -> Result<()> {
+fn collect(pager: &mut Pager, root: u32, out: &mut Freed, include_root: bool) -> Result<()> {
     let usable = pager.header().usable_size();
     let mut stack = vec![root];
+    let mut root_seen = false;
     while let Some(pgno) = stack.pop() {
-        out.push(pgno)?;
+        if !include_root && !root_seen && pgno == root {
+            root_seen = true;
+            if pgno == 0 || pgno > out.limit {
+                return Err(Error::InvalidDatabase("page number out of range"));
+            }
+            if !out.seen.insert(pgno) {
+                return Err(Error::InvalidDatabase(
+                    "page is referenced twice while freeing",
+                ));
+            }
+        } else {
+            out.push(pgno)?;
+        }
         let page = pager.read_page(pgno)?;
         let header = PageHeader::parse(&page, pgno)?;
 
