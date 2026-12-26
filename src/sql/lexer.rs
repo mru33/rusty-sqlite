@@ -501,10 +501,8 @@ impl Lexer<'_> {
             self.bump();
         }
         if self.pos == begin {
-            return Err(Error::Syntax {
-                message: "unexpected character after parameter sigil".to_owned(),
-                offset: start,
-            });
+            // SQLite reports the bare sigil as an unrecognized token.
+            return Err(self.unrecognized(start));
         }
         Ok(self.input[begin..self.pos].to_owned())
     }
