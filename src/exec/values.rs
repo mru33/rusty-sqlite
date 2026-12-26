@@ -211,13 +211,42 @@ fn row_replacement(expr: &Expr) -> Option<Expr> {
             high,
             not,
         } => {
-            let value = as_row(value)?;
-            let low = as_row(low)?;
-            let high = as_row(high)?;
-            comparable(value, low)?;
-            comparable(value, high)?;
-            let lower = row_compare(value, BinaryOp::GtEq, low)?;
-            let upper = row_compare(value, BinaryOp::LtEq, high)?;
+            let value_row = as_row(value)?;
+            let low_row = as_row(low);
+            let high_row = as_row(high);
+            let (lower, upper) = match (low_row, high_row) {
+                (Some(lr), Some(hr)) => {
+                    comparable(value_row, lr)?;
+                    comparable(value_row, hr)?;
+                    (
+                        row_compare(value_row, BinaryOp::GtEq, lr)?,
+                        row_compare(value_row, BinaryOp::LtEq, hr)?,
+                    )
+                }
+                (Some(lr), None) if as_subquery(high).is_some() => {
+                    comparable(value_row, lr)?;
+                    (
+                        row_compare(value_row, BinaryOp::GtEq, lr)?,
+                        binary((**value).clone(), BinaryOp::LtEq, (**high).clone()),
+                    )
+                }
+                (None, Some(hr)) if as_subquery(low).is_some() => {
+                    comparable(value_row, hr)?;
+                    (
+                        binary((**value).clone(), BinaryOp::GtEq, (**low).clone()),
+                        row_compare(value_row, BinaryOp::LtEq, hr)?,
+                    )
+                }
+                (None, None)
+                    if as_subquery(low).is_some() && as_subquery(high).is_some() =>
+                {
+                    (
+                        binary((**value).clone(), BinaryOp::GtEq, (**low).clone()),
+                        binary((**value).clone(), BinaryOp::LtEq, (**high).clone()),
+                    )
+                }
+                _ => return None,
+            };
             let result = and(lower, upper);
             Some(if *not { negate(result) } else { result })
         }
