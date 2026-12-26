@@ -277,6 +277,11 @@ impl Header {
             _ => return Err(Error::InvalidDatabase("unknown text encoding")),
         };
 
+        // SQLite rejects a database whose payload fractions are not 64/32/32.
+        if buf[21] != 64 || buf[22] != 32 || buf[23] != 32 {
+            return Err(Error::InvalidDatabase("invalid payload fractions"));
+        }
+
         Ok(Self {
             page_size,
             write_version: buf[18],
