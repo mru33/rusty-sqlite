@@ -757,12 +757,30 @@ fn now_unix() -> u32 {
         .map_or(0, |elapsed| elapsed.as_secs() as u32)
 }
 
+/// SQLite `sqlite3_value_text()` semantics: text up to the first embedded NUL.
+fn value_text_cstr(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Blob(bytes) => {
+            let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+            String::from_utf8_lossy(&bytes[..end]).into_owned()
+        }
+        _ => {
+            let text = value.to_cli_string();
+            match text.find('\0') {
+                Some(end) => text[..end].to_owned(),
+                None => text,
+            }
+        }
+    }
+}
+
 fn zipfile_get_mode(value: Option<&Value>, is_dir: bool) -> std::result::Result<u32, String> {
     let text = value.and_then(|value| {
         if value.is_null() {
             None
         } else {
-            Some(value.to_cli_string())
+            Some(value_text_cstr(value))
         }
     });
     let mode = match text {
@@ -847,7 +865,7 @@ impl ZipfileAggregate {
             self.fail("first argument to zipfile() must be non-NULL".to_owned());
             return;
         }
-        let name = name_value.to_cli_string();
+        let name = value_text_cstr(name_value);
         let mut name_bytes = name.into_bytes();
         if name_bytes.len() > ZIPFILE_MX_NAME {
             self.fail(format!(
