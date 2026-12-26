@@ -143,13 +143,16 @@ fn clock_jd_ms() -> i64 {
     UNIX_EPOCH_JD_MS.saturating_add(unix_ms)
 }
 
-/// The date functions take every argument as text: non-TEXT values are
-/// stringified and NULL is kept as NULL so it propagates.
+/// SQLite binds the original typed values to date/time functions. Preserve
+/// Integer/Real/Text/Null as-is so `datetime.rs` can use its native numeric
+/// fast path. Only BLOBs are coerced to text here: `datetime.rs` truncates TEXT
+/// at an embedded NUL (matching SQLite's C-string semantics) but would read a
+/// BLOB's full bytes, so converting preserves NUL-truncation parity.
 fn date_arguments(args: &[Value]) -> Vec<Value> {
     args.iter()
         .map(|arg| match arg {
-            Value::Null | Value::Text(_) => arg.clone(),
-            other => Value::Text(other.to_cli_string()),
+            Value::Blob(_) => Value::Text(arg.to_cli_string()),
+            _ => arg.clone(),
         })
         .collect()
 }
