@@ -6,12 +6,12 @@
 //! `REGEXP` operator. The matcher is a bounded NFA so it never backtracks
 //! exponentially.
 
+use std::borrow::Cow;
+
 use crate::{
     error::{Error, Result},
     storage::record::Value,
 };
-
-use crate::exec::eval::c_text;
 
 const RE_OP_MATCH: u8 = 1;
 const RE_OP_ANY: u8 = 2;
@@ -505,6 +505,21 @@ fn compile(pattern: &[u8], no_case: bool) -> std::result::Result<ReCompiled<'_>,
 }
 
 #[allow(clippy::too_many_lines)]
+fn value_bytes(value: &Value) -> Cow<'_, [u8]> {
+    match value {
+        Value::Text(text) => Cow::Borrowed(text.as_bytes()),
+        Value::Blob(bytes) => Cow::Borrowed(bytes),
+        _ => Cow::Owned(value.to_cli_string().into_bytes()),
+    }
+}
+
+fn c_bytes(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().position(|&byte| byte == 0) {
+        Some(index) => &bytes[..index],
+        None => bytes,
+    }
+}
+
 fn re_match(re: &ReCompiled<'_>, input: &[u8]) -> bool {
     let mut input = ReInput {
         z: input,
@@ -659,17 +674,17 @@ pub(super) fn regexp(name: &str, args: &[Value]) -> Result<Value> {
     if args[0].is_null() {
         return Ok(Value::Null);
     }
-    let pattern = args[0].to_cli_string();
+    let pattern = value_bytes(&args[0]);
     if pattern.len() > RE_MAX_PATTERN {
         return Err(Error::Message("REGEXP pattern too big".to_owned()));
     }
     let no_case = name.eq_ignore_ascii_case("regexpi");
-    let compiled = compile(c_text(&pattern).as_bytes(), no_case)
+    let compiled = compile(c_bytes(&pattern), no_case)
         .map_err(|message| Error::Message(message.to_owned()))?;
     if args[1].is_null() {
         return Ok(Value::Null);
     }
-    let text = args[1].to_cli_string();
-    let matched = re_match(&compiled, c_text(&text).as_bytes());
+    let text = value_bytes(&args[1]);
+    let matched = re_match(&compiled, c_bytes(&text));
     Ok(Value::Integer(i64::from(matched)))
 }
