@@ -27,8 +27,18 @@ pub fn split_statements(sql: &str) -> Vec<String> {
             TokenKind::Ident(_) | TokenKind::Keyword(_) => {
                 if word.eq_ignore_ascii_case("CREATE") {
                     saw_create = true;
-                } else if saw_create && word.eq_ignore_ascii_case("TRIGGER") {
-                    in_trigger = true;
+                } else if saw_create && !in_trigger {
+                    if word.eq_ignore_ascii_case("TRIGGER") {
+                        in_trigger = true;
+                    } else if word.eq_ignore_ascii_case("TABLE")
+                        || word.eq_ignore_ascii_case("INDEX")
+                        || word.eq_ignore_ascii_case("VIEW")
+                        || word.eq_ignore_ascii_case("VIRTUAL")
+                    {
+                        // Not a CREATE TRIGGER statement; avoid mistaking
+                        // identifiers like column names for trigger keywords.
+                        saw_create = false;
+                    }
                 }
                 if in_trigger {
                     if word.eq_ignore_ascii_case("CASE") {
@@ -82,3 +92,18 @@ pub fn split_statements(sql: &str) -> Vec<String> {
     out
 }
 pub mod vtab;
+
+#[cfg(test)]
+mod tests {
+    use super::split_statements;
+
+    #[test]
+    fn split_does_not_confuse_identifiers_with_trigger_body() {
+        let sql = "CREATE TABLE t(trigger integer, begin integer); INSERT INTO t VALUES(1,2); SELECT * FROM t;";
+        let stmts = split_statements(sql);
+        assert_eq!(stmts.len(), 3, "stmts={stmts:?}");
+        assert!(stmts[0].trim_start().starts_with("CREATE TABLE"));
+        assert!(stmts[1].trim_start().starts_with("INSERT INTO"));
+        assert!(stmts[2].trim_start().starts_with("SELECT"));
+    }
+}
