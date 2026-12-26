@@ -70,8 +70,11 @@ impl Vfs for StdVfs {
     }
 
     fn delete(&self, path: &Path) -> Result<()> {
-        std::fs::remove_file(path)?;
-        Ok(())
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn lock(&self, file: &File, level: FileLock) -> Result<()> {
