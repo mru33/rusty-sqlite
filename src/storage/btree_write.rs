@@ -255,12 +255,12 @@ fn split_point(cells: &[Vec<u8>], kind: u8, header_offset: usize) -> usize {
     let mut best_cost = usize::MAX;
     let mut prefix = 0;
     for index in 1..cells.len() {
-        prefix += cells[index - 1].len();
+        prefix += cell_space(&cells[index - 1]);
         let (left_count, left_bytes, right_count, right_bytes) =
             if matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX) {
                 (
                     index - 1,
-                    prefix - cells[index - 1].len(),
+                    prefix - cell_space(&cells[index - 1]),
                     cells.len() - index,
                     total - prefix,
                 )
@@ -1044,13 +1044,13 @@ impl<'p> BtreeWriter<'p> {
 
         // Otherwise balance the entries over the two pages, updating the
         // separator to the new boundary.
-        let total: usize = combined.iter().map(Vec::len).sum();
+        let total: usize = combined.iter().map(|cell| cell_space(cell)).sum();
         let mut best: Option<(usize, usize, Vec<u8>)> = None;
         let mut best_cost = usize::MAX;
         let mut prefix = 0;
         if self.kind == TreeKind::Index {
             for index in 1..combined.len().saturating_sub(1) {
-                prefix += combined[index - 1].len();
+                prefix += cell_space(&combined[index - 1]);
                 let left = &combined[..index];
                 let right = &combined[index + 1..];
                 if !self.fits(left_page, self.kind.leaf(), left)
@@ -1059,7 +1059,7 @@ impl<'p> BtreeWriter<'p> {
                     continue;
                 }
                 let left_bytes = prefix;
-                let right_bytes = total - prefix - combined[index].len();
+                let right_bytes = total - prefix - cell_space(&combined[index]);
                 let cost = (8 + index * 2 + left_bytes)
                     .max(8 + (combined.len() - index - 1) * 2 + right_bytes);
                 if cost < best_cost {
@@ -1071,7 +1071,7 @@ impl<'p> BtreeWriter<'p> {
             }
         } else {
             for index in 1..combined.len() {
-                prefix += combined[index - 1].len();
+                prefix += cell_space(&combined[index - 1]);
                 let left = &combined[..index];
                 let right = &combined[index..];
                 if !self.fits(left_page, self.kind.leaf(), left)
