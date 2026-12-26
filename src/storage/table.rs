@@ -47,11 +47,6 @@ pub fn scan_range(
     end: Option<i64>,
 ) -> Result<Vec<(i64, Vec<Value>)>> {
     check_root_page(pager, root_page)?;
-    if let (Some(start), Some(end)) = (start, end)
-        && start > end
-    {
-        return Ok(Vec::new());
-    }
     let encoding = pager.header().text_encoding;
     let mut rows = Vec::new();
     let mut cursor = match start {
@@ -107,13 +102,13 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_range_is_returned_without_touching_the_tree() {
+    fn an_inverted_range_is_empty_but_still_validates_the_root() {
         let mut pager = Pager::open_memory().unwrap();
         assert_eq!(
             scan_range(&mut pager, 1, Some(10), Some(5)).unwrap(),
             Vec::new()
         );
-        // An invalid root page is still rejected, even for an empty range.
+        // An invalid root page is still rejected, even for an inverted range.
         assert!(scan_range(&mut pager, 0, Some(10), Some(5)).is_err());
     }
 }
