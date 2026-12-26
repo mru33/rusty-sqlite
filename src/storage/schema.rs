@@ -71,7 +71,20 @@ fn entry_from_row(values: &[Value], page_count: u32) -> Result<SchemaEntry> {
             "sqlite_schema row does not have five columns",
         ));
     };
-    let kind = text(kind_value, "type")?.to_owned();
+    let kind_raw = text(kind_value, "type")?;
+    let kind = if kind_raw.eq_ignore_ascii_case("table") {
+        "table".to_owned()
+    } else if kind_raw.eq_ignore_ascii_case("index") {
+        "index".to_owned()
+    } else if kind_raw.eq_ignore_ascii_case("view") {
+        "view".to_owned()
+    } else if kind_raw.eq_ignore_ascii_case("trigger") {
+        "trigger".to_owned()
+    } else {
+        return Err(Error::InvalidDatabase(
+            "sqlite_schema object type is not table, index, view or trigger",
+        ));
+    };
     let name = text(name_value, "name")?.to_owned();
     let table_name = text(table_name_value, "tbl_name")?.to_owned();
     if name.is_empty() {
@@ -95,34 +108,31 @@ fn entry_from_row(values: &[Value], page_count: u32) -> Result<SchemaEntry> {
         _ => return Err(Error::InvalidDatabase("sqlite_schema SQL is not text")),
     };
 
-    let virtual_table = kind == "table" && sql.as_deref().is_some_and(is_create_virtual_table);
-    match kind.as_str() {
-        "table" | "index" => {
-            // A virtual table has no b-tree of its own. Otherwise page 1 is
-            // the schema itself, so a real object starts at 2.
-            if !(virtual_table && root_page == 0) && (root_page < 2 || root_page > page_count) {
-                return Err(Error::InvalidDatabase(
-                    "sqlite_schema rootpage is out of bounds",
-                ));
-            }
-        }
-        "view" | "trigger" => {
-            if root_page != 0 {
-                return Err(Error::InvalidDatabase(
-                    "sqlite_schema view or trigger has a rootpage",
-                ));
-            }
-        }
-        _ => {
+    let virtual_table =
+        kind.eq_ignore_ascii_case("table") && sql.as_deref().is_some_and(is_create_virtual_table);
+    if kind.eq_ignore_ascii_case("table") || kind.eq_ignore_ascii_case("index") {
+        // A virtual table has no b-tree of its own. Otherwise page 1 is
+        // the schema itself, so a real object starts at 2.
+        if !(virtual_table && root_page == 0) && (root_page < 2 || root_page > page_count) {
             return Err(Error::InvalidDatabase(
-                "sqlite_schema object type is not table, index, view or trigger",
+                "sqlite_schema rootpage is out of bounds",
             ));
         }
+    } else if kind.eq_ignore_ascii_case("view") || kind.eq_ignore_ascii_case("trigger") {
+        if root_page != 0 {
+            return Err(Error::InvalidDatabase(
+                "sqlite_schema view or trigger has a rootpage",
+            ));
+        }
+    } else {
+        return Err(Error::InvalidDatabase(
+            "sqlite_schema object type is not table, index, view or trigger",
+        ));
     }
 
     match &sql {
         // Indexes created by constraints (autoindexes) have no SQL text.
-        None if kind != "index" => {
+        None if !kind.eq_ignore_ascii_case("index") => {
             return Err(Error::InvalidDatabase("sqlite_schema SQL is missing"));
         }
         Some(sql) => validate_sql(&kind, sql)?,
@@ -147,15 +157,20 @@ fn validate_sql(kind: &str, sql: &str) -> Result<()> {
             "sqlite_schema SQL is not exactly one statement",
         ));
     };
-    let matches_kind = matches!(
-        (kind, statement),
-        (
-            "table",
+    let matches_kind = if kind.eq_ignore_ascii_case("table") {
+        matches!(
+            statement,
             Statement::CreateTable(_) | Statement::CreateVirtualTable(_)
-        ) | ("index", Statement::CreateIndex(_))
-            | ("view", Statement::CreateView(_))
-            | ("trigger", Statement::CreateTrigger(_))
-    );
+        )
+    } else if kind.eq_ignore_ascii_case("index") {
+        matches!(statement, Statement::CreateIndex(_))
+    } else if kind.eq_ignore_ascii_case("view") {
+        matches!(statement, Statement::CreateView(_))
+    } else if kind.eq_ignore_ascii_case("trigger") {
+        matches!(statement, Statement::CreateTrigger(_))
+    } else {
+        false
+    };
     if !matches_kind {
         return Err(Error::InvalidDatabase(
             "sqlite_schema SQL does not match the object type",
@@ -171,7 +186,7 @@ fn validate_sql(kind: &str, sql: &str) -> Result<()> {
 fn validate_names(entries: &[SchemaEntry]) -> Result<()> {
     let mut seen = HashSet::new();
     for entry in entries {
-        let trigger = entry.kind == "trigger";
+        let trigger = entry.kind.eq_ignore_ascii_case("trigger");
         if !seen.insert((trigger, entry.name.to_ascii_lowercase())) {
             return Err(Error::InvalidDatabase(
                 "duplicate object name in sqlite_schema",
@@ -292,10 +307,37 @@ mod tests {
 
     #[test]
     fn unknown_object_types_are_rejected() {
-        for kind in ["", "bogus", "Table", "sqlite_schema"] {
+        for kind in ["", "bogus", "sqlite_schema"] {
             let mut values = table_row("t", 2, "CREATE TABLE t(a)");
             values[0] = Value::Text(kind.to_owned());
             assert!(parse(&values, 4).is_err(), "kind {kind:?}");
+        }
+    }
+
+    #[test]
+    fn object_type_matching_is_case_insensitive() {
+        for (kind, name, tbl_name, root, sql, canonical) in [
+            ("TABLE", "t", "t", 2, "CREATE TABLE t(a)", "table"),
+            ("Index", "i", "t", 2, "CREATE INDEX i ON t(a)", "index"),
+            ("VIEW", "v", "v", 0, "CREATE VIEW v AS SELECT 1", "view"),
+            (
+                "Trigger",
+                "tr",
+                "t",
+                0,
+                "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
+                "trigger",
+            ),
+        ] {
+            let values = vec![
+                Value::Text(kind.to_owned()),
+                Value::Text(name.to_owned()),
+                Value::Text(tbl_name.to_owned()),
+                Value::Integer(root),
+                Value::Text(sql.to_owned()),
+            ];
+            let entry = parse(&values, 4).unwrap();
+            assert_eq!(entry.kind, canonical);
         }
     }
 
