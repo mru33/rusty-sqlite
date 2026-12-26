@@ -382,33 +382,35 @@ pub(in crate::exec) fn upsert_update(
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let existing_resolved = image_values(existing_values, alias_index, existing_rowid);
     let excluded_hidden = vec![true; columns.len()];
-    let scope = [
-        TableRow {
-            name: table,
-            columns: &columns,
-            values: &existing_resolved,
-            collations: &collations,
-            affinities: &affinities,
-            rowid: Some(existing_rowid),
-            hidden: &[],
-            has_rowid: false,
-            merged: Vec::new(),
-            aux: None,
-        },
-        TableRow {
-            name: "excluded",
-            columns: &columns,
-            values: excluded_values,
-            collations: &collations,
-            affinities: &affinities,
-            rowid: Some(excluded_rowid),
-            hidden: &excluded_hidden,
-            has_rowid: false,
-            merged: Vec::new(),
-            aux: None,
-        },
-    ];
-    let context = RowContext::new(&scope);
+    // The existing row is the visible scope for unqualified names; the
+    // excluded row is reachable only through its `excluded` qualifier.
+    let existing_row = TableRow {
+        name: table,
+        columns: &columns,
+        values: &existing_resolved,
+        collations: &collations,
+        affinities: &affinities,
+        rowid: Some(existing_rowid),
+        hidden: &[],
+        has_rowid: false,
+        merged: Vec::new(),
+        aux: None,
+    };
+    let excluded_row = TableRow {
+        name: "excluded",
+        columns: &columns,
+        values: excluded_values,
+        collations: &collations,
+        affinities: &affinities,
+        rowid: Some(excluded_rowid),
+        hidden: &excluded_hidden,
+        has_rowid: false,
+        merged: Vec::new(),
+        aux: None,
+    };
+    let excluded_scope = RowContext::new(std::slice::from_ref(&excluded_row));
+    let mut context = RowContext::new(std::slice::from_ref(&existing_row));
+    context.outer = Some(&excluded_scope);
     if let Some(filter) = filter {
         let mut hooks = ExecutorHooks { pager: &mut *pager };
         if !eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
