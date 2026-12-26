@@ -113,6 +113,11 @@ impl TableSchema {
                     let trimmed = decl_type.trim_end().len();
                     decl_type.truncate(trimmed);
                     Hidden::Hidden
+                } else if decl_type.len() > 6 && decl_type.to_ascii_uppercase().starts_with("HIDDEN") {
+                    // The parser may concatenate type tokens, e.g. "HIDDEN INTEGER"
+                    // becomes "HIDDENINTEGER". Strip the leading HIDDEN marker.
+                    decl_type = decl_type[6..].trim_end().to_owned();
+                    Hidden::Hidden
                 } else {
                     Hidden::No
                 };
