@@ -685,7 +685,6 @@ fn keyword_column_qualifier_matches_oracle() {
 /// hidden status. This test verifies both the type rendering and the visibility
 /// behavior match the reference SQLite 3.55.0.
 #[test]
-#[ignore = "engine gap: HIDDEN column type and visibility parity - fix applied in src/ext/mod.rs"]
 fn hidden_column_matches_oracle() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
