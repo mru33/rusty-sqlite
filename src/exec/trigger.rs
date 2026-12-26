@@ -1287,11 +1287,29 @@ fn substitute_statement(
                 update.table.clone(),
                 table_columns_by_name(pager, &update.table)?,
             ));
+            // FROM relations are in scope for shadowing and may contain NEW/OLD.
+            for table in &update.from {
+                let columns = relation_columns(pager, table, &local)?;
+                if let Some(name) = relation_name(table) {
+                    local.push(ScopeName::relation(name, columns));
+                }
+            }
             for assignment in &mut update.assignments {
                 assignment.value = substitute_expr(pager, &assignment.value, old, new, &local)?;
             }
             if let Some(filter) = &mut update.filter {
                 *filter = substitute_expr(pager, filter, old, new, &local)?;
+            }
+            for table in &mut update.from {
+                if let Some(on) = &mut table.on {
+                    *on = substitute_expr(pager, on, old, new, &local)?;
+                }
+                if let TableSource::Subquery(subquery) = &mut table.source {
+                    // A FROM subquery cannot see its siblings, and OLD/NEW
+                    // shadowing starts over inside it.
+                    **subquery =
+                        substitute_query(pager, subquery, old, new, &inner_scope(&local))?;
+                }
             }
             Statement::Update(update)
         }
