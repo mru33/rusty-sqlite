@@ -83,6 +83,7 @@ fn bind_statement(statement: &mut Statement, params: &Params) {
     match statement {
         Statement::Select(select) => bind_select(select, params),
         Statement::Compound(compound) => bind_compound(compound, params),
+        Statement::Values(values) => bind_values(values, params),
         Statement::Insert(insert) => bind_insert(insert, params),
         Statement::CreateTable(create) => bind_table_def(&mut create.def, params),
         Statement::CreateView(create) => bind_query(&mut create.select, params),
@@ -106,6 +107,14 @@ fn bind_statement(statement: &mut Statement, params: &Params) {
     }
 }
 
+fn bind_values(values: &mut crate::sql::ast::Values, params: &Params) {
+    for row in &mut values.rows {
+        for expr in row {
+            bind_expr(expr, params);
+        }
+    }
+}
+
 fn bind_table_def(def: &mut TableDef, params: &Params) {
     for (_, expr) in &mut def.defaults {
         bind_expr(expr, params);
@@ -118,6 +127,13 @@ fn bind_table_def(def: &mut TableDef, params: &Params) {
 fn bind_select(select: &mut Select, params: &Params) {
     if let Some(with) = &mut select.with {
         bind_with(with, params);
+    }
+    if let Some(rows) = &mut select.values {
+        for row in rows {
+            for expr in row {
+                bind_expr(expr, params);
+            }
+        }
     }
     for item in &mut select.items {
         bind_select_item(item, params);
