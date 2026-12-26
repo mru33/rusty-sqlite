@@ -119,6 +119,20 @@ fn read_journal_header(
     }))
 }
 
+/// How many bytes a journal must hold before its header can be trusted.
+///
+/// SQLite writes the journal header padded to a sector (512 bytes on the
+/// reference build), while this engine pads to its own sector size. The
+/// declared sector size is therefore what decides whether the header reached
+/// the disk in full; a journal whose header cannot be read at all is held to
+/// the larger default, as before.
+fn durable_header_bytes(journal: &mut File, journal_len: u64, page_size_hint: u32) -> Result<u64> {
+    match read_journal_header(journal, 0, journal_len, page_size_hint) {
+        Ok(Some(header)) => Ok(u64::from(header.sector_size)),
+        _ => Ok(u64::from(JOURNAL_SECTOR_SIZE)),
+    }
+}
+
 /// Reads the super-journal name stored at the end of a rollback journal.
 ///
 /// The record written by a multi-database commit is:
@@ -133,8 +147,12 @@ fn read_journal_header(
 ///
 /// A journal without this record, or with a torn or corrupt one, returns
 /// `None`: it then rolls back on its own.
-fn read_super_journal_name(journal: &mut File, journal_len: u64) -> Result<Option<String>> {
-    if journal_len < 16 {
+fn read_super_journal_name(
+    journal: &mut File,
+    journal_len: u64,
+    page_size_hint: u32,
+) -> Result<Option<String>> {
+    if journal_len < 20 {
         return Ok(None);
     }
     journal.seek(SeekFrom::Start(journal_len - 16))?;
@@ -144,9 +162,43 @@ fn read_super_journal_name(journal: &mut File, journal_len: u64) -> Result<Optio
     }
     let name_len = u64::from(be_u32(&trailer, 0));
     let checksum = be_u32(&trailer, 4);
-    if trailer[8..16] != JOURNAL_MAGIC || name_len == 0 || name_len > journal_len - 16 {
+    if trailer[8..16] != JOURNAL_MAGIC || name_len == 0 || name_len > journal_len - 20 {
         return Ok(None);
     }
+    // The record starts with the lock-page number; a wrong marker is not a
+    // super-journal record (it may be the tail of a normal page record).
+    journal.seek(SeekFrom::Start(journal_len - 20 - name_len))?;
+    let mut pgno_bytes = [0u8; 4];
+    if journal.read_exact(&mut pgno_bytes).is_err() {
+        return Ok(None);
+    }
+    let page_size = if page_size_hint.is_power_of_two()
+        && (512..=MAX_JOURNAL_CHUNK).contains(&page_size_hint)
+    {
+        page_size_hint
+    } else {
+        journal.seek(SeekFrom::Start(24))?;
+        let mut page_size_bytes = [0u8; 4];
+        if journal.read_exact(&mut page_size_bytes).is_err() {
+            return Ok(None);
+        }
+        u32::from_be_bytes(page_size_bytes)
+    };
+    if page_size.is_power_of_two() && (512..=MAX_JOURNAL_CHUNK).contains(&page_size) {
+        let lock_page = PENDING_BYTE / page_size + 1;
+        if u32::from_be_bytes(pgno_bytes) != lock_page {
+            return Ok(None);
+        }
+    } else {
+        let marker = u32::from_be_bytes(pgno_bytes);
+        let valid = [512u32, 1024, 2048, 4096, 8192, 16_384, 32_768, 65_536]
+            .iter()
+            .any(|&size| PENDING_BYTE / size + 1 == marker);
+        if !valid {
+            return Ok(None);
+        }
+    }
+
     journal.seek(SeekFrom::Start(journal_len - 16 - name_len))?;
     let mut name = vec![0u8; usize::try_from(name_len).unwrap_or(0)];
     if journal.read_exact(&mut name).is_err() {
@@ -200,14 +252,16 @@ pub(super) fn recover_hot_journal(file: &mut File, path: &Path) -> Result<()> {
         return Ok(());
     };
     let journal_len = metadata.len();
-    // A journal without a whole first sector has no durable header.
-    if journal_len <= u64::from(JOURNAL_SECTOR_SIZE) {
+    let page_size_hint = read_header(file).map_or(0, |header| header.page_size);
+    let mut journal = File::open(&journal_path)?;
+    // A journal whose header sector never reached the disk in full has no
+    // durable header. The sector size is the one the writer declared.
+    if journal_len <= durable_header_bytes(&mut journal, journal_len, page_size_hint)? {
+        drop(journal);
         discard_journal(&journal_path);
         return Ok(());
     }
-
-    let mut journal = File::open(&journal_path)?;
-    let super_name = read_super_journal_name(&mut journal, journal_len)?;
+    let super_name = read_super_journal_name(&mut journal, journal_len, page_size_hint)?;
     drop(journal);
     if let Some(super_name) = super_name {
         let super_path = PathBuf::from(&super_name);
@@ -249,20 +303,12 @@ pub(super) fn recover_hot_journal(file: &mut File, path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let database_header = read_header(file).ok();
-    let page_size_hint = database_header
-        .as_ref()
-        .map_or(0, |header| header.page_size);
     playback_journal(file, &journal_path, page_size_hint)
 }
 
 /// Copies the original pages of one journal back into its database.
 fn playback_journal(file: &mut File, journal_path: &Path, page_size_hint: u32) -> Result<()> {
     let journal_len = std::fs::metadata(journal_path)?.len();
-    if journal_len <= u64::from(JOURNAL_SECTOR_SIZE) {
-        discard_journal(journal_path);
-        return Ok(());
-    }
     let mut journal = File::open(journal_path)?;
     let database_header = read_header(file).ok();
 
@@ -273,9 +319,9 @@ fn playback_journal(file: &mut File, journal_path: &Path, page_size_hint: u32) -
         discard_journal(journal_path);
         return Ok(());
     };
-    // A header that claims a sector larger than the file was torn before it
+    // A header whose sector never reached the file in full was torn before it
     // was durable, so the database was never written.
-    if header.original_pages == 0 || u64::from(header.sector_size) > journal_len {
+    if header.original_pages == 0 || u64::from(header.sector_size) >= journal_len {
         discard_journal(journal_path);
         return Ok(());
     }
