@@ -118,25 +118,26 @@ scripts/oracle-caps.sh
 scripts/parity.sh --ours target/debug/rusty-sqlite
 ```
 
-Latest measurement against SQLite 3.55.0 (`668/775` names matched, 107
-missing, 2 extra):
+Latest measurement against SQLite 3.55.0 (`728/775` names matched, 47
+missing, 3 extra):
 
 | Area | Matched | Oracle total | Missing | Extra | Rate |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| compile_options | 3 | 59 | 56 | 1 | 5.1% |
-| function_list | 216 | 227 | 11 | 0 | 95.2% |
-| module_list | 16 | 18 | 2 | 1 | 88.9% |
+| compile_options | 50 | 59 | 9 | 2 | 84.7% |
+| function_list | 227 | 227 | 0 | 0 | 100.0% |
+| module_list | 18 | 18 | 1 | 0 | 100.0% |
 | pragma_list | 66 | 66 | 0 | 0 | 100.0% |
 | collation_list | 5 | 5 | 0 | 0 | 100.0% |
 | dot_commands | 67 | 67 | 0 | 0 | 100.0% |
 | output_modes | 25 | 25 | 0 | 0 | 100.0% |
 | c_api | 270 | 308 | 38 | 0 | 87.7% |
-| **Weighted** | | | | | **84.6%** |
+| **Weighted** | | | | | **96.6%** |
 
 Every area carries the same weight, so the weighted figure is the mean of the
 eight per-area rates. Extras are reported but do not lower the score: the
-figure is coverage of the oracle's names. The two extras are the `RUSTY_SQLITE`
-compile option and the `toy` module. The `compile_options` rate mostly reflects
+figure is coverage of the oracle's names. The extras are the `RUSTY_SQLITE`
+compile option and the `toy` module, plus `COMPILER=rustc-1.101.0` in
+`compile_options`. The `compile_options` rate mostly reflects
 build choices (compiler string, malloc, limits, extension flags) rather than
 SQL behaviour; the missing `function_list`/`module_list` names are the FTS
 auxiliary functions and the `fts3tokenize`/`fts4aux` modules. The 38 missing C
