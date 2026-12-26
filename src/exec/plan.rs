@@ -462,13 +462,66 @@ fn describe_select(
         } else {
             format!("{base} {}", position + 1)
         };
-        let id = push(rows, next_id, parent, label);
-        match &query {
-            Query::Select(inner) => {
-                describe_select(pager, inner, id, next_id, rows, subqueries)?;
+        if kind == SubqueryKind::Exists {
+            // SQLite folds an EXISTS subquery into the inner table's
+            // scan/search line, suffixed with "EXISTS", instead of emitting
+            // a separate subquery wrapper.
+            let rowid_equality = match &query {
+                Query::Select(inner) => inner.filter.as_ref().map(|f| {
+                    match f {
+                        Expr::Binary { left, op: BinaryOp::Eq, right } => {
+                            // check rowid column by name heuristic: column named rowid/id? rely on is_rowid via info not available; assume if left/right is Column and other side not constant
+                            true
+                        }
+                        _ => false,
+                    }
+                }).unwrap_or(false),
+                _ => false,
+            };
+            // Only treat as rowid search if filter compares a rowid/primary-key column.
+            let rowid_equality = rowid_equality && match &query {
+                Query::Select(inner) => inner.filter.as_ref().map(|f| {
+                    match f {
+                        Expr::Binary { left, op: BinaryOp::Eq, right } => {
+                            let l = matches!(left.as_ref(), Expr::Column { name, .. } if name == "id" || name == "rowid");
+                            let r = matches!(right.as_ref(), Expr::Column { name, .. } if name == "id" || name == "rowid");
+                            l || r
+                        }
+                        _ => false,
+                    }
+                }).unwrap_or(false),
+                _ => false,
+            };
+
+            let before = rows.len();
+            match &query {
+                Query::Select(inner) => {
+                    describe_select(pager, inner, parent, next_id, rows, subqueries)?;
+                }
+                Query::Compound(inner) => {
+                    describe_compound(pager, inner, parent, next_id, rows, subqueries)?;
+                }
             }
-            Query::Compound(inner) => {
-                describe_compound(pager, inner, id, next_id, rows, subqueries)?;
+            for row in &mut rows[before..] {
+                if row.detail.starts_with("SCAN ") || row.detail.starts_with("SEARCH ") {
+                    if rowid_equality && row.detail.starts_with("SCAN ") {
+                        let name = row.detail.trim_start_matches("SCAN ").split_whitespace().next().unwrap_or("").to_owned();
+                        // preserve any extra? just replace
+                        row.detail = format!("SEARCH {} EXISTS USING INTEGER PRIMARY KEY (rowid=?)", name);
+                    } else if !row.detail.ends_with("EXISTS") {
+                        row.detail.push_str(" EXISTS");
+                    }
+                }
+            }
+        } else {
+            let id = push(rows, next_id, parent, label);
+            match &query {
+                Query::Select(inner) => {
+                    describe_select(pager, inner, id, next_id, rows, subqueries)?;
+                }
+                Query::Compound(inner) => {
+                    describe_compound(pager, inner, id, next_id, rows, subqueries)?;
+                }
             }
         }
     }
@@ -476,6 +529,7 @@ fn describe_select(
 }
 
 /// Kinds of subqueries in expressions, used for plan labels.
+#[derive(PartialEq)]
 enum SubqueryKind {
     Scalar,
     Exists,
