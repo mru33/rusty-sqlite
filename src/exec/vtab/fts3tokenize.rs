@@ -33,7 +33,7 @@ impl Table for Fts3TokenizeTable {
                 Column {
                     name: "input".to_owned(),
                     decl_type: String::new(),
-                    hidden: Hidden::Hidden,
+                    hidden: Hidden::No,
                     not_null: false,
                     primary_key: false,
                 },
