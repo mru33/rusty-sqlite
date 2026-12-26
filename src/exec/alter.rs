@@ -38,6 +38,17 @@ fn replacement(name: &str, force_quote: bool) -> String {
     }
 }
 
+fn token_was_quoted(sql: &str, token: &Token) -> bool {
+    matches!(
+        sql.as_bytes().get(token.start),
+        Some(b'"' | b'[' | b'`' | b'\'')
+    )
+}
+
+fn replacement_for(sql: &str, token: &Token, name: &str, force_quote: bool) -> String {
+    replacement(name, force_quote || token_was_quoted(sql, token))
+}
+
 fn tokens(sql: &str) -> Result<Vec<Token>> {
     lexer::tokenize(sql)
 }
@@ -532,7 +543,6 @@ pub(super) fn rename_column_in_references(
     force_quote: bool,
 ) -> Result<String> {
     let tokens = tokens(sql)?;
-    let text = replacement(new, force_quote);
     let mut edits = Vec::new();
     let mut index = 0;
     while index < tokens.len() {
@@ -588,7 +598,11 @@ pub(super) fn rename_column_in_references(
         };
         for token in &tokens[open + 1..close] {
             if name_matches(token, old) {
-                edits.push((token.start, token.end, text.clone()));
+                edits.push((
+                    token.start,
+                    token.end,
+                    replacement_for(sql, token, new, force_quote),
+                ));
             }
         }
         index = close + 1;
@@ -890,6 +904,7 @@ fn constraint_start(token: &Token) -> bool {
 /// and constraint names.
 fn column_rename_skips(tokens: &[Token], parts: &TableSql) -> Vec<bool> {
     let mut skip = vec![false; tokens.len()];
+    let table_name = token_name(&tokens[parts.table_name]);
     for segment in &parts.segments {
         let (first, last) = (segment.first, segment.last);
         let mut index = first;
@@ -942,12 +957,45 @@ fn column_rename_skips(tokens: &[Token], parts: &TableSql) -> Vec<bool> {
                 continue;
             }
             if matches!(token.kind, TokenKind::Keyword(Keyword::References)) {
-                // The referenced table keeps its name; its column list follows.
+                // The referenced table keeps its name. Its column list names a
+                // column of the referenced table, so rename it only for a
+                // self-reference (SQLite preserves other tables' column names).
                 skip[index] = true;
                 let mut end = index + 1;
+                let mut target = None;
                 while end < last && !matches!(tokens[end].kind, TokenKind::Punct(Punct::LParen)) {
+                    if token_name(&tokens[end]).is_some() {
+                        target = token_name(&tokens[end]);
+                    }
                     skip[end] = true;
                     end += 1;
+                }
+                let self_reference = match (target, table_name) {
+                    (Some(target), Some(table_name)) => target.eq_ignore_ascii_case(table_name),
+                    _ => false,
+                };
+                if !self_reference
+                    && end < last
+                    && matches!(tokens[end].kind, TokenKind::Punct(Punct::LParen))
+                {
+                    let mut depth = 0usize;
+                    while end < last {
+                        match tokens[end].kind {
+                            TokenKind::Punct(Punct::LParen) => depth += 1,
+                            TokenKind::Punct(Punct::RParen) => {
+                                depth -= 1;
+                                skip[end] = true;
+                                end += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        skip[end] = true;
+                        end += 1;
+                    }
                 }
                 index = end;
                 continue;
@@ -969,14 +1017,19 @@ pub(super) fn rename_column_in_table(
     let parts = parse_table_sql(sql)?;
     let table_name_start = tokens[parts.table_name].start;
     let skip = column_rename_skips(&tokens, &parts);
-    let text = replacement(new, force_quote);
     let edits = tokens
         .iter()
         .enumerate()
         .filter(|(_, token)| name_matches(token, old))
         .filter(|(_, token)| token.start != table_name_start)
         .filter(|(index, _)| !skip[*index])
-        .map(|(_, token)| (token.start, token.end, text.clone()))
+        .map(|(_, token)| {
+            (
+                token.start,
+                token.end,
+                replacement_for(sql, token, new, force_quote),
+            )
+        })
         .collect();
     Ok(apply_edits(sql, edits))
 }
@@ -1005,12 +1058,17 @@ pub(super) fn rename_column_in_index(
                 .last()
         })
         .map(|position| tokens[position].start);
-    let text = replacement(new, force_quote);
     let edits = tokens
         .iter()
         .filter(|token| name_matches(token, old))
         .filter(|token| Some(token.start) != object && Some(token.start) != on_table)
-        .map(|token| (token.start, token.end, text.clone()))
+        .map(|token| {
+            (
+                token.start,
+                token.end,
+                replacement_for(sql, token, new, force_quote),
+            )
+        })
         .collect();
     Ok(apply_edits(sql, edits))
 }
@@ -1120,7 +1178,6 @@ pub(super) fn rename_column_in_view_trigger(
     let is_renamed_column = columns
         .iter()
         .any(|column| column.eq_ignore_ascii_case(old));
-    let text = replacement(new, force_quote);
     let edits = tokens
         .iter()
         .enumerate()
@@ -1172,7 +1229,13 @@ pub(super) fn rename_column_in_view_trigger(
             // the enclosing statement.
             statement_scope_contains(&tokens, *index, table)
         })
-        .map(|(_, token)| (token.start, token.end, text.clone()))
+        .map(|(_, token)| {
+            (
+                token.start,
+                token.end,
+                replacement_for(sql, token, new, force_quote),
+            )
+        })
         .collect();
     Ok(apply_edits(sql, edits))
 }
