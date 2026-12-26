@@ -663,6 +663,7 @@ mod tests {
             columns: vec!["a".into(), "b".into(), "c".into()],
             collations: vec![Collation::Binary, Collation::NoCase, Collation::Binary],
             affinities: vec![Affinity::Integer, Affinity::Text, Affinity::Real],
+            has_rowid: true,
         }
     }
 

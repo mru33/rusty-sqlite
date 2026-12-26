@@ -50,6 +50,8 @@ pub struct ColumnLayout {
     pub collations: Vec<Collation>,
     /// Declared affinities.
     pub affinities: Vec<Affinity>,
+    /// Whether this source has a rowid column at all.
+    pub has_rowid: bool,
 }
 
 impl ColumnLayout {
@@ -64,7 +66,7 @@ impl ColumnLayout {
             affinities: &self.affinities,
             rowid: None,
             hidden: &[],
-            has_rowid: false,
+            has_rowid: self.has_rowid,
             merged: Vec::new(),
             aux: None,
         }

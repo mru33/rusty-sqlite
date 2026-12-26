@@ -591,6 +591,7 @@ pub(in crate::exec) fn try_vector_select(
         columns: info.columns.clone(),
         collations: info.collations.clone(),
         affinities: info.affinities.clone(),
+        has_rowid: !info.without_rowid,
     };
     if select
         .filter
@@ -735,6 +736,7 @@ pub(in crate::exec) fn vector_aggregate(
         columns: Vec::new(),
         collations: Vec::new(),
         affinities: Vec::new(),
+        has_rowid: false,
     };
     for (index, expression) in group_by.iter().enumerate() {
         synthetic.columns.push(group_column_name(index));
