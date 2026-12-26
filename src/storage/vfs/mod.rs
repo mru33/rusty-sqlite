@@ -111,7 +111,16 @@ pub trait Vfs {
     /// Flushes file contents and metadata to durable storage.
     fn sync(&self, file: &File) -> Result<()>;
     /// Deletes a file.
-    fn delete(&self, path: &Path) -> Result<()>;
+    ///
+    /// Succeeds when the file is already absent, matching SQLite's
+    /// `xDelete` contract (`ENOENT` is not an error).
+    fn delete(&self, path: &Path) -> Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
     /// Takes a whole-file lock, blocking until it is available.
     fn lock(&self, file: &File, level: FileLock) -> Result<()>;
     /// Tries to take a whole-file lock; `false` means it is held elsewhere.
