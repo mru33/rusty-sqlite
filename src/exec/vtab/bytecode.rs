@@ -410,6 +410,13 @@ fn constant_select_steps(select: &Select) -> Option<Vec<Step>> {
                         .comment(format!("r[{register}]={value}")),
                 );
             }
+            Expr::Literal(Literal::Real(value)) => {
+                steps.push(
+                    Step::new("Real")
+                        .p2(register)
+                        .comment(format!("r[{register}]={value}")),
+                );
+            }
             Expr::Literal(Literal::Null) => {
                 steps.push(
                     Step::new("Null")
