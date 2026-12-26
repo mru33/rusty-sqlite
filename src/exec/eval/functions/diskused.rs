@@ -276,7 +276,7 @@ fn accumulate(row: &mut SpaceUsed, stat: &Stat) {
 }
 
 fn is_autoindex(name: &str) -> bool {
-    name.len() >= 16 && name[..16].eq_ignore_ascii_case("sqlite_autoindex_")
+    name.len() >= 17 && name[..17].eq_ignore_ascii_case("sqlite_autoindex_")
 }
 
 /// Groups page totals by table (with indexes) or by object, ordered by
