@@ -927,6 +927,10 @@ pub(in crate::exec) fn aggregate(
 ) -> Result<Value> {
     let lower = name.to_ascii_lowercase();
 
+    if lower == "count" && args.is_empty() && !distinct {
+        // `count()` without arguments counts the rows, like `count(*)`.
+        return Ok(Value::Integer(rows.len() as i64));
+    }
     if lower == "count"
         && args.len() == 1
         && matches!(&args[0], Expr::Column { table: None, name } if name == "*")
