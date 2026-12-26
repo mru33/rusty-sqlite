@@ -5,7 +5,7 @@ use crate::ext::{
 };
 use crate::storage::record::Value;
 
-use super::Result;
+use super::{Error, Result};
 
 /// Hard cap on rows materialized when the series is open-ended.
 ///
@@ -98,6 +98,22 @@ impl Table for SeriesTable {
 
 impl Cursor for SeriesCursor {
     fn filter(&mut self, _idx_num: i64, _idx_str: Option<&str>, args: &[Value]) -> Result<()> {
+        if args.is_empty() {
+            return Err(Error::Message(
+                "first argument to \"generate_series()\" missing or unusable".to_owned(),
+            ));
+        }
+        // Any NULL argument makes the result empty, matching SQLite.
+        if args.iter().any(|v| matches!(v, Value::Null)) {
+            self.value = 0;
+            self.stop = 0;
+            self.step = 1;
+            self.started = true;
+            self.rowid = 0;
+            self.count = 0;
+            self.done = true;
+            return Ok(());
+        }
         let integer = |item: &Value| match item {
             Value::Integer(number) => *number,
             Value::Real(number) => *number as i64,
