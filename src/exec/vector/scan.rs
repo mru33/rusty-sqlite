@@ -86,16 +86,23 @@ impl BatchSource for TableScan {
         if self.done {
             return Ok(None);
         }
+        if let (Some(start), Some(end)) = (self.spec.start, self.spec.end)
+            && start > end
+        {
+            self.done = true;
+            return Ok(None);
+        }
 
         let encoding = pager.header().text_encoding;
         let seek_to = self.next_rowid.or(self.spec.start);
+        let batch_rows = self.spec.batch_rows.max(1);
         let mut cursor = match seek_to {
             Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
             None => TableCursor::new(pager, self.spec.root)?,
         };
-        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(self.spec.batch_rows);
+        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(batch_rows);
         let mut values = vec![Value::Null; self.spec.columns];
-        while rows.len() < self.spec.batch_rows {
+        while rows.len() < batch_rows {
             let Some(row) = cursor.next_row() else {
                 self.done = true;
                 break;
@@ -152,9 +159,9 @@ impl BatchSource for TableScan {
 fn restore_real_affinity(affinities: &[Affinity], values: &mut [Value]) {
     for (index, affinity) in affinities.iter().enumerate() {
         if *affinity == Affinity::Real
-            && let Some(Value::Integer(integer)) = values.get(index)
+            && let Some(value) = values.get(index)
         {
-            values[index] = Value::Real(*integer as f64);
+            values[index] = value.apply_affinity(Affinity::Real);
         }
     }
 }
