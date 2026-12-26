@@ -15,17 +15,37 @@ use crate::{
     storage::record::Value,
 };
 
-use super::{
-    super::c_text,
-    shell::{value_i32, value_i64},
-};
+use super::shell::{value_i32, value_i64};
 
-fn value_text(value: &Value) -> Option<String> {
+fn value_path_bytes(value: &Value) -> Option<Vec<u8>> {
     if value.is_null() {
         None
     } else {
-        Some(value.to_cli_string())
+        Some(match value {
+            Value::Blob(blob) => blob.clone(),
+            other => other.to_cli_string().into_bytes(),
+        })
     }
+}
+
+fn c_bytes(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+#[cfg(unix)]
+fn os_path(bytes: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes).to_os_string()
+}
+
+#[cfg(not(unix))]
+fn os_path(bytes: &[u8]) -> std::ffi::OsString {
+    std::ffi::OsString::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn path_display(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 fn data_bytes(value: &Value) -> Vec<u8> {
@@ -41,11 +61,11 @@ fn data_bytes(value: &Value) -> Vec<u8> {
 pub(super) fn readfile(name: &str, args: &[Value]) -> Result<Value> {
     match args {
         [value] => {
-            let Some(text) = value_text(value) else {
+            let Some(raw) = value_path_bytes(value) else {
                 return Ok(Value::Null);
             };
-            let path = c_text(&text);
-            let Ok(mut file) = File::open(path) else {
+            let path = os_path(c_bytes(&raw));
+            let Ok(mut file) = File::open(&path) else {
                 return Ok(Value::Null);
             };
             let mut bytes = Vec::new();
@@ -100,8 +120,8 @@ fn set_mtime(path: &Path, mtime: i64, is_symlink: bool) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-fn write_file(path: &str, data: &Value, mode: u32, mtime: i64) -> WriteOutcome {
-    if path.is_empty() {
+fn write_file(path: &Path, data: &Value, mode: u32, mtime: i64) -> WriteOutcome {
+    if path.as_os_str().is_empty() {
         return WriteOutcome::MissingDirectory;
     }
     let is_symlink = mode & 0o170_000 == S_IFLNK;
@@ -109,12 +129,12 @@ fn write_file(path: &str, data: &Value, mode: u32, mtime: i64) -> WriteOutcome {
     if is_symlink {
         #[cfg(unix)]
         {
-            let Some(target) = value_text(data) else {
+            let Some(target) = value_path_bytes(data) else {
                 return WriteOutcome::Failed;
             };
-            let target = c_text(&target);
+            let target = os_path(c_bytes(&target));
             let _ = std::fs::remove_file(path);
-            match std::os::unix::fs::symlink(target, path) {
+            match std::os::unix::fs::symlink(&target, path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return WriteOutcome::MissingDirectory;
@@ -144,7 +164,7 @@ fn write_file(path: &str, data: &Value, mode: u32, mtime: i64) -> WriteOutcome {
                 {
                     use std::os::unix::fs::PermissionsExt;
                     if metadata.permissions().mode() & 0o777 != mode & 0o777
-                        && !set_mode(Path::new(path), mode)
+                        && !set_mode(path, mode)
                     {
                         return WriteOutcome::Failed;
                     }
@@ -169,22 +189,22 @@ fn write_file(path: &str, data: &Value, mode: u32, mtime: i64) -> WriteOutcome {
             return WriteOutcome::Failed;
         }
         drop(file);
-        if mode != 0 && !set_mode(Path::new(path), mode) {
+        if mode != 0 && !set_mode(path, mode) {
             return WriteOutcome::Failed;
         }
-        if !set_mtime(Path::new(path), mtime, false) {
+        if !set_mtime(path, mtime, false) {
             return WriteOutcome::Failed;
         }
         return WriteOutcome::Done(Some(bytes.len() as i64));
     }
-    if !set_mtime(Path::new(path), mtime, is_symlink) {
+    if !set_mtime(path, mtime, is_symlink) {
         return WriteOutcome::Failed;
     }
     WriteOutcome::Done(None)
 }
 
-fn make_parent_directory(path: &str) -> bool {
-    let Some(parent) = Path::new(path).parent() else {
+fn make_parent_directory(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
         return false;
     };
     if parent.as_os_str().is_empty() {
@@ -200,10 +220,12 @@ pub(super) fn writefile(_name: &str, args: &[Value]) -> Result<Value> {
             "wrong number of arguments to function writefile()".to_owned(),
         ));
     }
-    let Some(path_text) = value_text(&args[0]) else {
+    let Some(raw) = value_path_bytes(&args[0]) else {
         return Ok(Value::Null);
     };
-    let path = c_text(&path_text).to_owned();
+    let raw = c_bytes(&raw).to_vec();
+    let path = bytes_to_path(&raw);
+    let path_text = path_display(&raw);
     let mode = if args.len() >= 3 {
         value_i32(&args[2]) as u32
     } else {
@@ -223,11 +245,11 @@ pub(super) fn writefile(_name: &str, args: &[Value]) -> Result<Value> {
         WriteOutcome::MissingDirectory | WriteOutcome::Failed => {
             if args.len() > 2 {
                 let message = if mode & 0o170_000 == S_IFLNK {
-                    format!("failed to create symlink: {path}")
+                    format!("failed to create symlink: {path_text}")
                 } else if mode & 0o170_000 == S_IFDIR {
-                    format!("failed to create directory: {path}")
+                    format!("failed to create directory: {path_text}")
                 } else {
-                    format!("failed to write file: {path}")
+                    format!("failed to write file: {path_text}")
                 };
                 Err(Error::Message(message))
             } else {
@@ -239,8 +261,8 @@ pub(super) fn writefile(_name: &str, args: &[Value]) -> Result<Value> {
 
 /// Simplifies `//`, `/./` and `/../` in a path, like the tail of the shell's
 /// `realpathFunc`.
-fn simplify_path(path: &str) -> String {
-    let bytes = path.as_bytes();
+fn simplify_path(path: &[u8]) -> Vec<u8> {
+    let bytes = path;
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut index = 0usize;
     while index < bytes.len() {
@@ -273,41 +295,68 @@ fn simplify_path(path: &str) -> String {
         out.push(byte);
         index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+fn bytes_to_path(bytes: &[u8]) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+fn path_to_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 /// Resolves the longest existing prefix of `path` and appends the missing
 /// tail, mirroring the retry loop of the shell's `realpathFunc`.
-fn resolve_missing_path(path: &str) -> String {
+fn resolve_missing_path(path: &[u8]) -> Vec<u8> {
     let mut cut = path.len();
     loop {
         let candidate = &path[..cut];
         if !candidate.is_empty()
-            && let Ok(canonical) = std::fs::canonicalize(candidate)
+            && let Ok(canonical) = std::fs::canonicalize(bytes_to_path(candidate))
         {
-            let mut out = canonical.to_string_lossy().into_owned();
-            out.push_str(&path[cut..]);
+            let mut out = path_to_bytes(&canonical);
+            out.extend_from_slice(&path[cut..]);
             return out;
         }
-        match candidate.rfind('/') {
+        match candidate.iter().rposition(|&b| b == b'/') {
             Some(0) => {
                 if let Ok(canonical) = std::fs::canonicalize("/") {
-                    let mut out = canonical.to_string_lossy().into_owned();
-                    if out.ends_with('/') {
-                        out.push_str(&path[1..]);
+                    let mut out = path_to_bytes(&canonical);
+                    if out.last() == Some(&b'/') {
+                        out.extend_from_slice(&path[1..]);
                     } else {
-                        out.push_str(path);
+                        out.extend_from_slice(path);
                     }
                     return out;
                 }
-                return path.to_owned();
+                return path.to_vec();
             }
             Some(position) => cut = position,
             None => {
                 if let Ok(canonical) = std::fs::canonicalize(".") {
-                    return format!("{}/{}", canonical.to_string_lossy(), path);
+                    let mut out = path_to_bytes(&canonical);
+                    out.push(b'/');
+                    out.extend_from_slice(path);
+                    return out;
                 }
-                return path.to_owned();
+                return path.to_vec();
             }
         }
     }
@@ -317,22 +366,22 @@ fn resolve_missing_path(path: &str) -> String {
 pub(super) fn realpath(name: &str, args: &[Value]) -> Result<Value> {
     match args {
         [value] => {
-            let Some(text) = value_text(value) else {
+            let Some(raw) = value_path_bytes(value) else {
                 return Ok(Value::Null);
             };
-            let mut path = c_text(&text).to_owned();
+            let mut path = c_bytes(&raw).to_vec();
             if path.is_empty() {
-                path.push('.');
+                path.push(b'.');
             }
-            while path.len() > 1 && path.ends_with('/') {
+            while path.len() > 1 && path.last() == Some(&b'/') {
                 path.pop();
             }
-            let resolved = match std::fs::canonicalize(&path) {
-                Ok(canonical) => canonical.to_string_lossy().into_owned(),
+            let resolved = match std::fs::canonicalize(bytes_to_path(&path)) {
+                Ok(canonical) => path_to_bytes(&canonical),
                 Err(_) => resolve_missing_path(&path),
             };
             let resolved = simplify_path(&resolved);
-            Ok(Value::Text(resolved))
+            Ok(Value::Text(path_display(&resolved)))
         }
         _ => Err(Error::Function(name.to_owned())),
     }
