@@ -66,10 +66,17 @@ impl Statistics {
             .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(STAT1))
         {
             for (_, values) in table::scan(pager, entry.root_page)? {
-                let [Value::Text(tbl), idx, Value::Text(stat)] = values.as_slice() else {
+                let [Value::Text(tbl), idx, stat_value] = values.as_slice() else {
                     continue;
                 };
-                let tokens = parse_ints(stat);
+                let stat = match stat_value {
+                    Value::Text(text) => text.as_str().into(),
+                    Value::Blob(bytes) => String::from_utf8_lossy(bytes),
+                    Value::Integer(value) => std::borrow::Cow::Owned(value.to_string()),
+                    Value::Real(value) => std::borrow::Cow::Owned(value.to_string()),
+                    Value::Null => continue,
+                };
+                let tokens = parse_ints(&stat);
                 let Some(&rows) = tokens.first() else {
                     continue;
                 };
