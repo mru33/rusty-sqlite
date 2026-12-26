@@ -32,6 +32,7 @@ fn statement_readonly(statement: &Statement) -> bool {
     match statement {
         Statement::Select(_)
         | Statement::Compound(_)
+        | Statement::Values(_)
         | Statement::Explain {
             query_plan: true, ..
         }
