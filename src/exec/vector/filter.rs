@@ -63,6 +63,7 @@ enum Predicate {
         op: BinaryOp,
         reversed: bool,
         collation: Collation,
+        column_affinity: Option<crate::storage::record::Affinity>,
     },
     Is {
         column: usize,
@@ -161,9 +162,15 @@ impl Predicate {
                 op,
                 reversed,
                 collation,
+                column_affinity,
             } => {
                 for &row in rows {
-                    let value = batch.value(*column, row).unwrap_or(&Value::Null);
+                    let raw = batch.value(*column, row).unwrap_or(&Value::Null);
+                    let value = match column_affinity {
+                        Some(affinity) => raw.apply_affinity(*affinity),
+                        None => raw.clone(),
+                    };
+                    let value = &value;
                     let ordering = if *reversed {
                         constant.compare_with(value, *collation)
                     } else {
@@ -422,12 +429,18 @@ fn compile_compare(
     };
     let constant = eval::apply_optional_affinity(constant, affinity);
     let collation = eval::comparison_collation(left, right, context);
+    let column_affinity = if reversed {
+        right_affinity
+    } else {
+        left_affinity
+    };
     Some(Predicate::Compare {
         column,
         constant,
         op,
         reversed,
         collation,
+        column_affinity,
     })
 }
 
