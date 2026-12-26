@@ -36,7 +36,18 @@ impl Project {
             vec![Vec::with_capacity(batch.len()); self.expressions.len()];
         for logical in 0..batch.len() {
             let values = batch_row_values(batch, logical);
-            let table = layout.table_row(&values);
+            let table = crate::exec::eval::TableRow {
+                name: &layout.table,
+                columns: &layout.columns,
+                values: &values,
+                collations: &layout.collations,
+                affinities: &layout.affinities,
+                rowid: None,
+                has_rowid: false,
+                hidden: &[],
+                merged: vec![None; values.len()],
+                aux: None,
+            };
             let context = RowContext::new(std::slice::from_ref(&table));
             for (column, expression) in columns.iter_mut().zip(&self.expressions) {
                 column.push(eval::eval(expression, &context)?);
