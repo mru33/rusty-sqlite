@@ -46,8 +46,11 @@ pub(in crate::exec) fn substitute_vector_expr(
         && eval::is_aggregate(name, args.len())
     {
         let (arg, separator) = match args.as_slice() {
-            [arg] => (arg.clone(), None),
-            [arg, separator] if name.eq_ignore_ascii_case("group_concat") => {
+            [arg] if !name.eq_ignore_ascii_case("string_agg") => (arg.clone(), None),
+            [arg, separator]
+                if name.eq_ignore_ascii_case("group_concat")
+                    || name.eq_ignore_ascii_case("string_agg") =>
+            {
                 (arg.clone(), Some(separator.clone()))
             }
             _ => return Err(Error::Function(name.clone())),
