@@ -23,6 +23,8 @@ pub struct Batch {
     columns: Rc<Vec<Vec<Value>>>,
     /// Logical row `i` is physical row `selection[i]`.
     selection: Vec<u32>,
+    /// Number of physically stored rows, including filtered-out ones.
+    physical_rows: usize,
 }
 
 impl Batch {
@@ -37,9 +39,11 @@ impl Batch {
                 column.push(row.get(index).cloned().unwrap_or(Value::Null));
             }
         }
+        let physical_rows = rows.len();
         Self {
             columns: Rc::new(columns),
             selection: (0..rows.len() as u32).collect(),
+            physical_rows,
         }
     }
 
@@ -57,6 +61,7 @@ impl Batch {
         Self {
             columns: Rc::new(columns),
             selection: (0..len as u32).collect(),
+            physical_rows: len,
         }
     }
 
@@ -81,7 +86,7 @@ impl Batch {
     /// Number of physically stored rows, including filtered-out ones.
     #[must_use]
     pub fn physical_len(&self) -> usize {
-        self.columns.first().map_or(0, Vec::len)
+        self.physical_rows
     }
 
     /// The selection vector: logical row -> physical row.
@@ -139,6 +144,7 @@ impl Batch {
         Self {
             columns: Rc::clone(&self.columns),
             selection,
+            physical_rows: self.physical_rows,
         }
     }
 
@@ -167,6 +173,7 @@ impl Batch {
         Self {
             columns: Rc::clone(&self.columns),
             selection,
+            physical_rows: self.physical_rows,
         }
     }
 
@@ -174,13 +181,12 @@ impl Batch {
     /// selection.
     #[must_use]
     pub fn compact(&self) -> Self {
-        if self.selection.len() == self.physical_len()
-            && self
-                .selection
-                .iter()
-                .enumerate()
-                .all(|(logical, &physical)| logical as u32 == physical)
-        {
+        let is_identity = self
+            .selection
+            .iter()
+            .enumerate()
+            .all(|(logical, &physical)| logical as u32 == physical);
+        if is_identity && self.selection.len() == self.physical_rows {
             return self.clone();
         }
         let mut columns = vec![Vec::with_capacity(self.selection.len()); self.columns.len()];
@@ -190,9 +196,11 @@ impl Batch {
                 column.push(values[physical].clone());
             }
         }
+        let physical_rows = self.selection.len();
         Self {
             columns: Rc::new(columns),
-            selection: (0..self.selection.len() as u32).collect(),
+            selection: (0..physical_rows as u32).collect(),
+            physical_rows,
         }
     }
 }
