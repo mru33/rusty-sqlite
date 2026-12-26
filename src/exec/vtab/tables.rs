@@ -188,7 +188,19 @@ fn collect_update(
     out: &mut Vec<(String, String, String, i64, String, String)>,
     ctes: &mut HashSet<String>,
 ) {
+    if let Some(with) = &update.with {
+        for cte in &with.ctes {
+            ctes.insert(cte.name.to_ascii_lowercase());
+            collect_query(&cte.body, out, ctes);
+        }
+    }
     push_table(out, &update.table, 1);
+    for table in &update.from {
+        collect_table_ref(table, out, ctes);
+    }
+    for assignment in &update.assignments {
+        collect_expr_subqueries(&assignment.value, out, ctes);
+    }
     if let Some(filter) = &update.filter {
         collect_expr_subqueries(filter, out, ctes);
     }
@@ -288,8 +300,45 @@ fn collect_table_ref(
 }
 
 fn collect_expr_subqueries(
-    _expr: &crate::sql::ast::Expr,
-    _out: &mut Vec<(String, String, String, i64, String, String)>,
-    _ctes: &mut HashSet<String>,
+    expr: &crate::sql::ast::Expr,
+    out: &mut Vec<(String, String, String, i64, String, String)>,
+    ctes: &mut HashSet<String>,
 ) {
+    use crate::sql::ast::Expr;
+    match expr {
+        Expr::Subquery(query) => collect_query(query, out, ctes),
+        Expr::InSubquery { expr, subquery, .. } => {
+            collect_expr_subqueries(expr, out, ctes);
+            collect_query(subquery, out, ctes);
+        }
+        Expr::Unary { expr, .. } => collect_expr_subqueries(expr, out, ctes),
+        Expr::Binary { left, right, .. } => {
+            collect_expr_subqueries(left, out, ctes);
+            collect_expr_subqueries(right, out, ctes);
+        }
+        Expr::Between { expr, low, high, .. } => {
+            collect_expr_subqueries(expr, out, ctes);
+            collect_expr_subqueries(low, out, ctes);
+            collect_expr_subqueries(high, out, ctes);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_expr_subqueries(expr, out, ctes);
+            for item in list {
+                collect_expr_subqueries(item, out, ctes);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_expr_subqueries(arg, out, ctes);
+            }
+        }
+        Expr::Like { expr, pattern, escape, .. } => {
+            collect_expr_subqueries(expr, out, ctes);
+            collect_expr_subqueries(pattern, out, ctes);
+            if let Some(e) = escape {
+                collect_expr_subqueries(e, out, ctes);
+            }
+        }
+        _ => {}
+    }
 }
