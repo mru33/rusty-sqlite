@@ -177,6 +177,8 @@ impl GeoPoly {
 }
 
 fn format_coord(value: f64) -> String {
+    // Normalize -0.0 to 0.0 to match SQLite's geopoly JSON rendering.
+    let value = if value == 0.0 { 0.0 } else { value };
     let mut text = general_body(value, 17, false, false);
     if !text.contains('.') && !text.contains(['e', 'E']) {
         text.push_str(".0");
@@ -201,7 +203,8 @@ fn numeric_i64(value: Option<&Value>) -> i64 {
 
 /// C's `%g` with the default precision of 6.
 pub(super) fn format_g(value: f64) -> String {
-    general_body(value, 6, false, false)
+    // Normalize -0.0 to 0.0 to match SQLite's geopoly SVG rendering.
+    general_body(if value == 0.0 { 0.0 } else { value }, 6, false, false)
 }
 
 /// Decodes a polygon from a value: blob, JSON text or NULL.
