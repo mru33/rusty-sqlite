@@ -90,18 +90,20 @@ pub(super) fn hex(name: &str, args: &[Value]) -> Result<Value> {
 
 /// `iif()`.
 pub(super) fn iif(name: &str, args: &[Value]) -> Result<Value> {
-    match args {
-        [condition, then] => Ok(if truthy(condition) {
-            then.clone()
-        } else {
-            Value::Null
-        }),
-        [condition, then, otherwise, ..] => Ok(if truthy(condition) {
-            then.clone()
-        } else {
-            otherwise.clone()
-        }),
-        _ => Err(Error::FunctionArity(name.to_owned())),
+    if args.len() < 2 {
+        return Err(Error::FunctionArity(name.to_owned()));
+    }
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if truthy(&args[i]) {
+            return Ok(args[i + 1].clone());
+        }
+        i += 2;
+    }
+    if i < args.len() {
+        Ok(args[i].clone())
+    } else {
+        Ok(Value::Null)
     }
 }
 
