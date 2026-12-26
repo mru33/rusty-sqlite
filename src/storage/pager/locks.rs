@@ -98,11 +98,9 @@ impl Pager {
         };
         acquire_file_lock(vfs, &file, level, config)?;
         let journal = journal_path(&path);
-        if let Ok(metadata) = std::fs::metadata(&journal)
-            && metadata.len() > u64::from(JOURNAL_SECTOR_SIZE)
-        {
-            return Err(Error::Unsupported(
-                "database has a hot journal; open it read-write to recover",
+        if std::fs::metadata(&journal).is_ok_and(|metadata| metadata.len() > 0) {
+            return Err(Error::Message(
+                "attempt to write a readonly database".to_owned(),
             ));
         }
 
