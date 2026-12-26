@@ -32,13 +32,14 @@ struct StatRow {
 pub struct DbstatTable {
     schema: TableSchema,
     rows: Vec<StatRow>,
-    aggregate: bool,
 }
 
 /// `dbstat` cursor.
 pub struct DbstatCursor {
+    all_rows: Vec<StatRow>,
     rows: Vec<StatRow>,
     position: usize,
+    aggregate: bool,
 }
 
 /// `sqlite_dbpage` table instance.
@@ -83,7 +84,6 @@ impl Module for Dbstat {
         Ok(Box::new(DbstatTable {
             schema: dbstat_schema(),
             rows: Vec::new(),
-            aggregate: false,
         }))
     }
 
@@ -91,7 +91,6 @@ impl Module for Dbstat {
         Ok(Box::new(DbstatTable {
             schema: dbstat_schema(),
             rows: collect_dbstat(pager)?,
-            aggregate: false,
         }))
     }
 }
@@ -116,7 +115,6 @@ impl Table for DbstatTable {
             }
             if constraint.usable && constraint.column == 11 && constraint.op == ConstraintOp::Eq {
                 info.used.push(position);
-                self.aggregate = true;
             }
         }
         Ok(info)
@@ -124,20 +122,34 @@ impl Table for DbstatTable {
 
     fn open(&mut self) -> Result<Box<dyn Cursor>> {
         Ok(Box::new(DbstatCursor {
+            all_rows: self.rows.clone(),
             rows: self.rows.clone(),
             position: 0,
+            aggregate: false,
         }))
     }
 }
 
 impl Cursor for DbstatCursor {
     fn filter(&mut self, _idx_num: i64, _idx_str: Option<&str>, args: &[Value]) -> Result<()> {
+        let mut rows = self.all_rows.clone();
+        let mut aggregate = false;
         for arg in args {
-            if let Value::Text(schema_name) = arg {
-                self.rows
-                    .retain(|_| schema_name.eq_ignore_ascii_case("main"));
+            match arg {
+                Value::Text(schema_name) => {
+                    rows.retain(|_| schema_name.eq_ignore_ascii_case("main"));
+                }
+                Value::Integer(v) => {
+                    aggregate = *v != 0;
+                }
+                Value::Real(v) => {
+                    aggregate = *v != 0.0;
+                }
+                _ => {}
             }
         }
+        self.aggregate = aggregate;
+        self.rows = if aggregate { aggregate_rows(&rows) } else { rows };
         self.position = 0;
         Ok(())
     }
@@ -158,17 +170,36 @@ impl Cursor for DbstatCursor {
         let page_size = row.pgsize;
         Ok(match column {
             0 => Value::Text(row.name.clone()),
-            1 => Value::Text(row.path.clone()),
+            1 => {
+                if self.aggregate {
+                    Value::Null
+                } else {
+                    Value::Text(row.path.clone())
+                }
+            }
             2 => Value::Integer(i64::from(row.pageno)),
-            3 => Value::Text(row.page_type.to_owned()),
+            3 => {
+                if self.aggregate {
+                    Value::Null
+                } else {
+                    Value::Text(row.page_type.to_owned())
+                }
+            }
             4 => Value::Integer(i64::from(row.ncell)),
             5 => Value::Integer(row.payload),
             6 => Value::Integer(i64::from(row.unused)),
             7 => Value::Integer(row.mx_payload),
-            8 => Value::Integer(i64::from(row.pageno - 1) * i64::from(page_size)),
+            8 => {
+                if self.aggregate {
+                    Value::Null
+                } else {
+                    Value::Integer(i64::from(row.pageno - 1) * i64::from(page_size))
+                }
+            }
             9 => Value::Integer(i64::from(page_size)),
             10 => Value::Text("main".to_owned()),
-            _ => Value::Integer(0),
+            11 => Value::Integer(i64::from(self.aggregate)),
+            _ => Value::Null,
         })
     }
 
@@ -178,6 +209,31 @@ impl Cursor for DbstatCursor {
             .get(self.position)
             .map_or(0, |row| i64::from(row.pageno)))
     }
+}
+
+fn aggregate_rows(rows: &[StatRow]) -> Vec<StatRow> {
+    let mut out: Vec<StatRow> = Vec::new();
+    for row in rows {
+        if let Some(acc) = out.iter_mut().find(|r| r.name == row.name) {
+            acc.ncell += row.ncell;
+            acc.payload += row.payload;
+            acc.unused += row.unused;
+            acc.mx_payload = acc.mx_payload.max(row.mx_payload);
+        } else {
+            out.push(StatRow {
+                name: row.name.clone(),
+                path: String::new(),
+                pageno: 1,
+                page_type: "",
+                ncell: row.ncell,
+                payload: row.payload,
+                unused: row.unused,
+                mx_payload: row.mx_payload,
+                pgsize: row.pgsize,
+            });
+        }
+    }
+    out
 }
 
 fn collect_dbstat(pager: &mut Pager) -> Result<Vec<StatRow>> {
