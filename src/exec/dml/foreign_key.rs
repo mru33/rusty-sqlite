@@ -429,11 +429,7 @@ pub(in crate::exec) fn declared_parent_columns(
         if !def.primary_key.is_empty() {
             return Some(def.primary_key.iter().map(|pk| pk.column).collect());
         }
-        return def
-            .columns
-            .iter()
-            .position(|column| column.rowid_alias)
-            .map(|index| vec![index]);
+        return None;
     }
     fk.parent_columns
         .iter()
@@ -476,13 +472,20 @@ pub(in crate::exec) fn parent_foreign_key_actions_inner(
             }
             // An UPDATE that leaves the parent key untouched does not run
             // actions, and does not validate the foreign key either.
-            if let (Some(new_values), Some(columns)) =
-                (new_values, declared_parent_columns(parent_def, fk))
-                && columns
+            // If the referenced parent columns cannot be identified, there is
+            // no parent key to compare, so the action is skipped (matching
+            // SQLite, which only reports the mismatch on DELETE / child-side
+            // checks). DELETE must still resolve and report mismatches.
+            if let Some(new_values) = new_values {
+                let Some(columns) = declared_parent_columns(parent_def, fk) else {
+                    continue;
+                };
+                if columns
                     .iter()
                     .all(|&column| old_values.get(column) == new_values.get(column))
-            {
-                continue;
+                {
+                    continue;
+                }
             }
             let parent = resolve_parent_key(pager, &child_table, fk)?;
             let old_key: Vec<Value> = parent
