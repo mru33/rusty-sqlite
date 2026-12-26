@@ -30,8 +30,12 @@ pub fn rtreenode(_name: &str, args: &[Value]) -> Result<Value> {
     if !(1..=5).contains(&dims) {
         return Ok(Value::Null);
     }
-    let Some(Value::Blob(bytes)) = args.get(1) else {
-        return Ok(Value::Null);
+    let bytes: &[u8] = match args.get(1) {
+        Some(Value::Blob(bytes)) => bytes.as_slice(),
+        // sqlite3_value_blob() coerces non-NULL values; text is the
+        // meaningful case here because it can carry arbitrary node bytes.
+        Some(Value::Text(text)) => text.as_bytes(),
+        _ => return Ok(Value::Null),
     };
     if bytes.len() < 4 {
         return Ok(Value::Null);
