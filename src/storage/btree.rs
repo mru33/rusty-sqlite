@@ -77,14 +77,9 @@ impl PageHeader {
             ));
         }
         let content_start = read_be_u16(page, header_offset + 5)?;
+        // A zero offset means 65536, as in SQLite, regardless of page size.
         let content = if content_start == 0 {
-            // A zero offset means 65536; on smaller pages treat it as the end
-            // of the page rather than rejecting a possibly empty page.
-            if page.len() == 65536 {
-                65536
-            } else {
-                page.len()
-            }
+            65536
         } else {
             usize::from(content_start)
         };
@@ -125,9 +120,9 @@ impl PageHeader {
     }
 
     /// Start of the cell content area, resolving the 64 KiB zero encoding.
-    fn content_area_start(self, page_len: usize) -> usize {
+    fn content_area_start(self, _page_len: usize) -> usize {
         if self.content_start == 0 {
-            if page_len == 65536 { 65536 } else { page_len }
+            65536
         } else {
             usize::from(self.content_start)
         }
