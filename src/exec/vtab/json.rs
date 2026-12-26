@@ -770,33 +770,59 @@ impl Cursor for JsonEachCursor {
             return Ok(());
         }
         let all = walk(&document, "$");
-        let start_id = all
+        let target_info = all
             .iter()
             .find(|node| node.fullkey == root_path)
-            .map(|node| node.id);
-        let Some(start_id) = start_id else {
+            .map(|node| (node.id, matches!(node.value, Json::Array(_) | Json::Object(_))));
+        let Some((start_id, target_is_container)) = target_info else {
             return Ok(());
         };
-        let nodes: Vec<OwnedNode> = all
-            .into_iter()
-            .filter(|node| {
-                if self.recursive {
+        let scalar_node = if !self.recursive && !target_is_container {
+            all.iter()
+                .find(|node| node.fullkey == root_path)
+                .map(|node| OwnedNode {
+                    value: node.value.clone(),
+                    key: None,
+                    fullkey: root_path.clone(),
+                    path: root_path.clone(),
+                    id: start_id,
+                    parent: None,
+                })
+        } else {
+            None
+        };
+
+        let nodes: Vec<OwnedNode> = if let Some(node) = scalar_node {
+            vec![node]
+        } else if self.recursive {
+            all.into_iter()
+                .filter(|node| {
                     node.fullkey == root_path
                         || node.fullkey.starts_with(&format!("{root_path}."))
                         || node.fullkey.starts_with(&format!("{root_path}["))
-                } else {
-                    node.parent == Some(start_id)
-                }
-            })
-            .map(|node| OwnedNode {
-                value: node.value.clone(),
-                key: node.key,
-                fullkey: node.fullkey,
-                path: node.path,
-                id: node.id,
-                parent: node.parent,
-            })
-            .collect();
+                })
+                .map(|node| OwnedNode {
+                    value: node.value.clone(),
+                    key: node.key,
+                    fullkey: node.fullkey,
+                    path: node.path,
+                    id: node.id,
+                    parent: node.parent,
+                })
+                .collect()
+        } else {
+            all.into_iter()
+                .filter(|node| node.parent == Some(start_id))
+                .map(|node| OwnedNode {
+                    value: node.value.clone(),
+                    key: node.key,
+                    fullkey: node.fullkey,
+                    path: node.path,
+                    id: node.id,
+                    parent: node.parent,
+                })
+                .collect()
+        };
         self.root_path = root_path;
         self.nodes = nodes;
         self.active = true;
