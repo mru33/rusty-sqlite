@@ -101,14 +101,30 @@ impl TableSchema {
             .columns
             .iter()
             .enumerate()
-            .map(|(index, column)| Column {
-                name: column.name.clone(),
-                decl_type: column.type_name.clone().unwrap_or_default(),
-                hidden: Hidden::No,
-                not_null: def.not_null.contains(&index)
-                    || (def.without_rowid && def.primary_key.iter().any(|key| key.column == index)),
-                primary_key: column.rowid_alias
-                    || def.primary_key.iter().any(|key| key.column == index),
+            .map(|(index, column)| {
+                let mut decl_type = column.type_name.clone().unwrap_or_default();
+                let hidden = if decl_type.eq_ignore_ascii_case("HIDDEN") {
+                    decl_type.clear();
+                    Hidden::Hidden
+                } else if decl_type.len() > 6 && decl_type.to_ascii_uppercase().ends_with("HIDDEN") {
+                    // The parser may concatenate type tokens, e.g. "INTEGER HIDDEN"
+                    // becomes "INTEGERHIDDEN". Strip the trailing HIDDEN marker.
+                    decl_type.truncate(decl_type.len() - 6);
+                    let trimmed = decl_type.trim_end().len();
+                    decl_type.truncate(trimmed);
+                    Hidden::Hidden
+                } else {
+                    Hidden::No
+                };
+                Column {
+                    name: column.name.clone(),
+                    decl_type,
+                    hidden,
+                    not_null: def.not_null.contains(&index)
+                        || (def.without_rowid && def.primary_key.iter().any(|key| key.column == index)),
+                    primary_key: column.rowid_alias
+                        || def.primary_key.iter().any(|key| key.column == index),
+                }
             })
             .collect();
         Ok(Self { columns })
