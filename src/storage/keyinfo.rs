@@ -130,7 +130,19 @@ impl KeyInfo {
         ) {
             (Ok(left), Ok(right)) => self.compare_values(&left, &right),
             // Overflow-truncated records fall back to a byte comparison.
-            _ => left.cmp(right),
+            // For a single DESC BINARY field, reverse the byte order so the
+            // fallback preserves the key's direction.
+            _ => {
+                let ord = left.cmp(right);
+                if self.fields.len() == 1
+                    && self.fields[0].descending
+                    && self.fields[0].collation == Collation::Binary
+                {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }
         }
     }
 
