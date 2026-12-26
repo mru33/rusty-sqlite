@@ -584,6 +584,11 @@ pub(crate) fn parse_full_number(text: &str) -> Option<Value> {
     {
         return None;
     }
+    // Rust's f64 parser accepts inf/infinity/nan tokens; SQLite does not.
+    let after_sign = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    if after_sign.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
     if let Ok(value) = trimmed.parse::<i64>() {
         return Some(Value::Integer(value));
     }
