@@ -144,7 +144,12 @@ impl HashAggregate {
                 } else {
                     eval::eval(&spec.arg, &context)?
                 };
-                accumulator.step(&value);
+                if let Some(sep_expr) = &spec.separator {
+                    let sep = eval::eval(sep_expr, &context)?;
+                    accumulator.step_concat(&value, Some(&sep));
+                } else {
+                    accumulator.step(&value);
+                }
             }
         }
         Ok(())
@@ -175,13 +180,16 @@ impl HashAggregate {
     pub fn finish(self) -> Result<Batch> {
         let width = self.output_width();
         let group_width = self.group_by.len();
+        let empty_accs = if group_width == 0 && self.groups.is_empty() {
+            let values: Vec<Value> = Vec::new();
+            let table = self.layout.table_row(&values);
+            let context = RowContext::with_encoding(std::slice::from_ref(&table), self.encoding);
+            Some(self.new_accumulators(&context)?)
+        } else {
+            None
+        };
         let mut groups = self.groups;
-        if group_width == 0 && groups.is_empty() {
-            let accumulators = self
-                .aggregates
-                .iter()
-                .map(|spec| Accumulator::new(&spec.name, None))
-                .collect::<Result<Vec<_>>>()?;
+        if let Some(accumulators) = empty_accs {
             groups.push(Group {
                 key: Vec::new(),
                 accumulators,
