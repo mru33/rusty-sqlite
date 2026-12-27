@@ -593,11 +593,12 @@ fn mark_tree(
                 "b-tree references a pointer-map page",
             ));
         }
-        if pgno == 1 {
-            if kind != PTRMAP_ROOTPAGE && kind != PTRMAP_BTREE {
-                return Err(Error::InvalidDatabase("page 1 is not a b-tree page"));
-            }
-        } else if marks.insert(pgno, (kind, parent)).is_some() {
+        if pgno == 1 && kind != PTRMAP_ROOTPAGE && kind != PTRMAP_BTREE {
+            return Err(Error::InvalidDatabase("page 1 is not a b-tree page"));
+        }
+        if marks.insert(pgno, (kind, parent)).is_some() {
+            // Page 1 has no pointer-map entry, but a second reference to it
+            // is corruption (and would loop forever if we kept walking it).
             return Err(Error::InvalidDatabase("page is referenced twice"));
         }
 

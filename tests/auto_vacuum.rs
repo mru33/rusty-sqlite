@@ -533,3 +533,67 @@ fn header_and_page_count_stay_consistent() {
     integrity(&db);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn corrupt_autovacuum_db_with_duplicate_page1_reference_is_detected() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("dup-page1");
+    let db = dir.join("corrupt.db");
+    let _ = fs::remove_file(&db);
+    sqlite3(
+        &db,
+        "PRAGMA page_size=1024; PRAGMA auto_vacuum=1; CREATE TABLE t(x); VACUUM;",
+    );
+
+    // Corrupt the table root (page 3) into an interior table page whose
+    // left child and right-most child both point to page 1. Page 1 is the
+    // schema root, so a second reference is corruption the oracle reports.
+    let mut bytes = fs::read(&db).unwrap();
+    let p3 = 2048usize; // page 3 (1-based), 1024-byte pages
+    let mut page = [0u8; 1024];
+    page[0] = 0x05; // interior table
+    page[3] = 0;
+    page[4] = 1; // 1 cell
+    let cell_offset: u16 = 1024 - 5;
+    page[5..7].copy_from_slice(&cell_offset.to_be_bytes());
+    page[7] = 0; // fragmented
+    page[8..12].copy_from_slice(&1u32.to_be_bytes()); // rightmost = page 1
+    page[12..14].copy_from_slice(&cell_offset.to_be_bytes()); // cell ptr
+    let off = cell_offset as usize;
+    page[off..off + 4].copy_from_slice(&1u32.to_be_bytes()); // left child = page 1
+    page[off + 4] = 0x01; // rowid 1
+    bytes[p3..p3 + 1024].copy_from_slice(&page);
+
+    // Keep ptrmap entry for page 3 as a root page (type 1, parent 0).
+    let p2 = 1024usize;
+    bytes[p2] = 1;
+    bytes[p2 + 1..p2 + 5].copy_from_slice(&0u32.to_be_bytes());
+
+    // Header: database size 3, largest root btree 3, bump change counters.
+    bytes[28..32].copy_from_slice(&3u32.to_be_bytes());
+    bytes[52..56].copy_from_slice(&3u32.to_be_bytes());
+    let cc = u32::from_be_bytes(bytes[24..28].try_into().unwrap());
+    bytes[24..28].copy_from_slice(&(cc + 1).to_be_bytes());
+    let ccv = u32::from_be_bytes(bytes[92..96].try_into().unwrap());
+    bytes[92..96].copy_from_slice(&(ccv + 1).to_be_bytes());
+
+    fs::write(&db, &bytes).unwrap();
+
+    let oracle = sqlite3(&db, "PRAGMA integrity_check;");
+    assert!(
+        oracle.contains("2nd reference to page 1"),
+        "oracle should detect duplicate page 1 ref, got: {oracle}"
+    );
+
+    let mut pager = Pager::open_rw(&db).unwrap();
+    let err = pager.incremental_vacuum(None).unwrap_err().to_string();
+    assert!(
+        err.contains("referenced twice"),
+        "expected duplicate-page error, got: {err}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
