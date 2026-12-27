@@ -397,57 +397,173 @@ pub(in crate::exec) fn execute_select_scalar(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut rows: Vec<KeyedRow> = Vec::new();
-    for (row_index, eval_row) in eval_rows.iter().enumerate() {
-        pager.exec_check()?;
-        let order_keys = order_terms
-            .iter()
-            .zip(&order_collations)
-            .zip(&order_windows)
-            .map(|(((expr, _, _), collation), windows)| {
-                let mut counter = 0;
-                let expr = substitute_window_values(expr, windows, &mut counter, row_index);
-                Ok((
-                    eval_eval_row(&expr, eval_row, &source, outer, pager)?,
-                    *collation,
-                    pager.header().text_encoding,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut projected = Vec::new();
-        for (item, windows) in select.items.iter().zip(&item_windows) {
-            match item {
-                SelectItem::Wildcard(qualifier) => {
-                    let qualifier = qualifier.as_deref();
-                    if let Some(group) = &eval_row.group {
-                        if let Some(&index) = group.first() {
+    let no_windows = item_windows.iter().all(|w| w.is_empty())
+        && order_windows.iter().all(|w| w.is_empty());
+    let lazy_limit = if !select.distinct && no_windows {
+        limit.map(|l| l.saturating_add(offset))
+    } else {
+        None
+    };
+
+    let mut rows: Vec<KeyedRow> = if let Some(boundary) = lazy_limit {
+        // Fast path: compute ORDER BY keys for all rows but project only the
+        // rows that survive ORDER BY/LIMIT (or natural-order LIMIT).
+        if order_terms.is_empty() {
+            // No ORDER BY: keep natural scan order, project only first boundary rows.
+            let take = boundary.min(eval_rows.len());
+            let mut out = Vec::with_capacity(take);
+            for (row_index, eval_row) in eval_rows.iter().take(take).enumerate() {
+                pager.exec_check()?;
+                let mut projected = Vec::new();
+                for item in &select.items {
+                    match item {
+                        SelectItem::Wildcard(qualifier) => {
+                            let qualifier = qualifier.as_deref();
+                            if let Some(group) = &eval_row.group {
+                                if let Some(&index) = group.first() {
+                                    projected.extend(visible_row_values_for(
+                                        &source,
+                                        &source.rows[index],
+                                        qualifier,
+                                    )?);
+                                } else {
+                                    let width = wildcard_columns(&source.tables, qualifier)?.len();
+                                    projected.extend(std::iter::repeat_n(Value::Null, width));
+                                }
+                            } else {
+                                let index = eval_row.row.expect("plain rows have a source row");
+                                projected.extend(visible_row_values_for(
+                                    &source,
+                                    &source.rows[index],
+                                    qualifier,
+                                )?);
+                            }
+                        }
+                        SelectItem::Expr { expr, .. } => {
+                            projected.push(eval_eval_row(expr, eval_row, &source, outer, pager)?);
+                        }
+                    }
+                }
+                let _ = row_index;
+                out.push((Vec::new(), projected));
+            }
+            out
+        } else {
+            // ORDER BY + LIMIT: compute keys for all rows, select top boundary,
+            // then project only selected rows.
+            let mut keyed: Vec<(Vec<(Value, Collation, TextEncoding)>, usize)> =
+                Vec::with_capacity(eval_rows.len());
+            for (row_index, eval_row) in eval_rows.iter().enumerate() {
+                pager.exec_check()?;
+                let order_keys = order_terms
+                    .iter()
+                    .zip(&order_collations)
+                    .map(|((expr, _, _), collation)| {
+                        Ok((
+                            eval_eval_row(expr, eval_row, &source, outer, pager)?,
+                            *collation,
+                            pager.header().text_encoding,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                keyed.push((order_keys, row_index));
+            }
+            keyed.sort_by(|(left, _), (right, _)| compare_order_keys(left, right, &order_terms));
+            if keyed.len() > boundary {
+                keyed.truncate(boundary);
+            }
+            let selected = keyed;
+            let mut out = Vec::with_capacity(selected.len());
+            for (order_keys, row_index) in selected {
+                let eval_row = &eval_rows[row_index];
+                let mut projected = Vec::new();
+                for item in &select.items {
+                    match item {
+                        SelectItem::Wildcard(qualifier) => {
+                            let qualifier = qualifier.as_deref();
+                            if let Some(group) = &eval_row.group {
+                                if let Some(&index) = group.first() {
+                                    projected.extend(visible_row_values_for(
+                                        &source,
+                                        &source.rows[index],
+                                        qualifier,
+                                    )?);
+                                } else {
+                                    let width = wildcard_columns(&source.tables, qualifier)?.len();
+                                    projected.extend(std::iter::repeat_n(Value::Null, width));
+                                }
+                            } else {
+                                let index = eval_row.row.expect("plain rows have a source row");
+                                projected.extend(visible_row_values_for(
+                                    &source,
+                                    &source.rows[index],
+                                    qualifier,
+                                )?);
+                            }
+                        }
+                        SelectItem::Expr { expr, .. } => {
+                            projected.push(eval_eval_row(expr, eval_row, &source, outer, pager)?);
+                        }
+                    }
+                }
+                out.push((order_keys, projected));
+            }
+            out
+        }
+    } else {
+        let mut rows: Vec<KeyedRow> = Vec::new();
+        for (row_index, eval_row) in eval_rows.iter().enumerate() {
+            pager.exec_check()?;
+            let order_keys = order_terms
+                .iter()
+                .zip(&order_collations)
+                .zip(&order_windows)
+                .map(|(((expr, _, _), collation), windows)| {
+                    let mut counter = 0;
+                    let expr = substitute_window_values(expr, windows, &mut counter, row_index);
+                    Ok((
+                        eval_eval_row(&expr, eval_row, &source, outer, pager)?,
+                        *collation,
+                        pager.header().text_encoding,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut projected = Vec::new();
+            for (item, windows) in select.items.iter().zip(&item_windows) {
+                match item {
+                    SelectItem::Wildcard(qualifier) => {
+                        let qualifier = qualifier.as_deref();
+                        if let Some(group) = &eval_row.group {
+                            if let Some(&index) = group.first() {
+                                projected.extend(visible_row_values_for(
+                                    &source,
+                                    &source.rows[index],
+                                    qualifier,
+                                )?);
+                            } else {
+                                let width = wildcard_columns(&source.tables, qualifier)?.len();
+                                projected.extend(std::iter::repeat_n(Value::Null, width));
+                            }
+                        } else {
+                            let index = eval_row.row.expect("plain rows have a source row");
                             projected.extend(visible_row_values_for(
                                 &source,
                                 &source.rows[index],
                                 qualifier,
                             )?);
-                        } else {
-                            let width = wildcard_columns(&source.tables, qualifier)?.len();
-                            projected.extend(std::iter::repeat_n(Value::Null, width));
                         }
-                    } else {
-                        let index = eval_row.row.expect("plain rows have a source row");
-                        projected.extend(visible_row_values_for(
-                            &source,
-                            &source.rows[index],
-                            qualifier,
-                        )?);
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        let mut counter = 0;
+                        let expr = substitute_window_values(expr, windows, &mut counter, row_index);
+                        projected.push(eval_eval_row(&expr, eval_row, &source, outer, pager)?);
                     }
                 }
-                SelectItem::Expr { expr, .. } => {
-                    let mut counter = 0;
-                    let expr = substitute_window_values(expr, windows, &mut counter, row_index);
-                    projected.push(eval_eval_row(&expr, eval_row, &source, outer, pager)?);
-                }
             }
+            rows.push((order_keys, projected));
         }
-        rows.push((order_keys, projected));
-    }
+        rows
+    };
 
     if !select.distinct
         && let Some(limit) = limit
@@ -458,10 +574,10 @@ pub(in crate::exec) fn execute_select_scalar(
                 // No ORDER BY: keep the natural scan order, which is what
                 // SQLite returns for a scalar subquery's first row.
                 rows.truncate(boundary);
-            } else {
+            } else if !lazy_limit.is_some() {
                 rows = top_n_rows(rows, &order_terms, boundary);
             }
-        } else if !order_terms.is_empty() {
+        } else if !order_terms.is_empty() && !lazy_limit.is_some() {
             sort_rows_by_keys(&mut rows, &order_terms);
         }
     } else if select.distinct {
