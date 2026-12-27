@@ -177,6 +177,70 @@ pub(in crate::exec) fn decode_row(
     Ok(values)
 }
 
+/// Like [`decode_row`] but decodes only stored columns marked in `needed`.
+///
+/// `needed` has one entry per declared column. Unneeded columns are left as
+/// NULL. This is only safe when the caller has proven unneeded columns are
+/// never read; callers must fall back to [`decode_row`] for generated columns
+/// or when projection is not provably safe.
+pub(in crate::exec) fn decode_row_projected(
+    def: &TableDef,
+    payload: &[u8],
+    encoding: TextEncoding,
+    rowid: Option<i64>,
+    needed: &[bool],
+) -> Result<Vec<Value>> {
+    let layout = stored_layout(def);
+    let mut values = vec![Value::Null; def.columns.len()];
+    let mut targets = Vec::new();
+    let mut seen_col = vec![false; def.columns.len()];
+    for (position, &column) in layout.iter().enumerate() {
+        if seen_col[column] {
+            continue;
+        }
+        seen_col[column] = true;
+        if needed.get(column).copied().unwrap_or(true) {
+            targets.push(record::FieldTarget {
+                field: position,
+                out: column,
+            });
+        }
+    }
+    record::decode_projected_with(payload, &targets, &mut values, encoding)?;
+
+    let affinities = column_affinities(def);
+    // Defaults for missing trailing stored columns (only if needed).
+    if def.defaults.iter().any(|(target, _)| needed.get(*target).copied().unwrap_or(true)) {
+        let field_count = record::field_count(payload)?;
+        for &column in layout.iter().skip(field_count) {
+            if !needed.get(column).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some((_, expr)) = def.defaults.iter().find(|(target, _)| *target == column) {
+                values[column] = eval_constant(expr)?.apply_affinity(affinities[column]);
+            }
+        }
+    }
+    if let Some(rowid) = rowid
+        && let Some(index) = def.columns.iter().position(|column| column.rowid_alias)
+        && needed.get(index).copied().unwrap_or(true)
+    {
+        values[index] = Value::Integer(rowid);
+    }
+    for (index, affinity) in affinities.iter().enumerate() {
+        if !needed.get(index).copied().unwrap_or(true) {
+            continue;
+        }
+        if *affinity == Affinity::Real
+            && let Value::Integer(integer) = values[index]
+        {
+            values[index] = Value::Real(integer as f64);
+        }
+    }
+    // No generated columns by caller contract.
+    Ok(values)
+}
+
 /// Computes generated columns in dependency order.
 ///
 /// With `virtual_only`, stored generated columns are left as read from the

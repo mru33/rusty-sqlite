@@ -14,7 +14,7 @@ use crate::{
 /// Page 1 is the schema itself and is a legal table b-tree, so it is allowed
 /// here; the schema loader relies on that. Page 0 does not exist and a page
 /// past the end of the database cannot be read.
-fn check_root_page(pager: &Pager, root_page: u32) -> Result<()> {
+pub(crate) fn check_root_page(pager: &Pager, root_page: u32) -> Result<()> {
     if root_page == 0 {
         return Err(Error::InvalidDatabase("table root page is 0"));
     }

@@ -227,6 +227,44 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
     })
 }
 
+fn needed_column_mask(info: &TableInfo, needed: Option<&NeededColumns>) -> Option<Vec<bool>> {
+    let needed = needed?;
+    if needed.wildcard || needed.unsupported {
+        return None;
+    }
+    let def = info.def.as_ref()?;
+    if def.columns.iter().any(|column| column.generated.is_some()) {
+        return None;
+    }
+    let mut mask = vec![false; info.columns.len()];
+    let mut any = false;
+    for (index, name) in info.columns.iter().enumerate() {
+        if needed
+            .names
+            .iter()
+            .any(|needle| needle.eq_ignore_ascii_case(name))
+        {
+            mask[index] = true;
+            any = true;
+        }
+    }
+    // Conservative: if a referenced name doesn't map to a declared column,
+    // fall back to full decode (it may be a rowid pseudo-reference or
+    // something we don't recognize).
+    if needed.names.iter().any(|needle| {
+        !info
+            .columns
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(needle))
+    }) {
+        return None;
+    }
+    if !any {
+        return None;
+    }
+    Some(mask)
+}
+
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn scan_table(
     pager: &mut Pager,
@@ -293,34 +331,91 @@ pub(in crate::exec) fn scan_table(
         filter,
         needed,
     );
-    let scanned = if let Some((start, end)) = filter.and_then(|filter| rowid_bounds(filter, info)) {
-        table::scan_range(pager, info.root, start, end)?
-    } else if let Some((index, plan)) = range {
-        // A range probe returns rows in index order; when ORDER BY wants the
-        // same index in reverse, collect and flip them.
-        let reverse = ordered
-            .as_ref()
-            .is_some_and(|(ordered, reverse)| *reverse && ordered.root == index.root);
-        index_scan_rows(pager, index, Some(&plan), info.root, reverse)?
-    } else if let Some((index, reverse)) = ordered {
-        index_scan_rows(pager, index, None, info.root, reverse)?
-    } else if let Some(IndexChoice::Index(_)) = &info.index_choice {
-        // INDEXED BY forbids the table scan: walk the named index instead.
-        index_scan_rows(pager, &info.indexes[0], None, info.root, false)?
-    } else {
-        table::scan(pager, info.root)?
-    };
-
-    for (rowid, fields) in scanned {
-        pager.exec_check()?;
-        let values = match info.def.as_ref() {
-            Some(def) => decode_row(def, &fields, Some(rowid))?,
-            None => fields,
+    let rowid_range = filter.and_then(|filter| rowid_bounds(filter, info));
+    let use_index = range.is_some()
+        || ordered.is_some()
+        || matches!(&info.index_choice, Some(IndexChoice::Index(_)));
+    if rowid_range.is_none() && !use_index {
+        // Plain full table scan: stream rows directly to avoid an
+        // intermediate Vec and decode only referenced columns.
+        table::check_root_page(pager, info.root)?;
+        let encoding = pager.header().text_encoding;
+        let mask = needed_column_mask(info, needed);
+        let mut cursor = crate::storage::btree::TableCursor::new(pager, info.root)?;
+        while let Some(row) = cursor.next_row() {
+            let (rowid, payload) = row?;
+            let values = match (info.def.as_ref(), mask.as_deref()) {
+                (Some(def), Some(mask)) => {
+                    decode_row_projected(def, &payload, encoding, Some(rowid), mask)?
+                }
+                (Some(def), None) => {
+                    decode_row(def, &record::parse_with(&payload, encoding)?, Some(rowid))?
+                }
+                (None, _) => record::parse_with(&payload, encoding)?,
+            };
+            rows.push(SourceRow {
+                values,
+                rowids: vec![Some(rowid)],
+            });
+        }
+    } else if let Some((start, end)) = rowid_range {
+        table::check_root_page(pager, info.root)?;
+        let encoding = pager.header().text_encoding;
+        let mask = needed_column_mask(info, needed);
+        let mut cursor = match start {
+            Some(start) => crate::storage::btree::TableCursor::seek(pager, info.root, start)?,
+            None => crate::storage::btree::TableCursor::new(pager, info.root)?,
         };
-        rows.push(SourceRow {
-            values,
-            rowids: vec![Some(rowid)],
-        });
+        while let Some(row) = cursor.next_row() {
+            let (rowid, payload) = row?;
+            if let Some(end) = end
+                && rowid > end
+            {
+                break;
+            }
+            let values = match (info.def.as_ref(), mask.as_deref()) {
+                (Some(def), Some(mask)) => {
+                    decode_row_projected(def, &payload, encoding, Some(rowid), mask)?
+                }
+                (Some(def), None) => {
+                    decode_row(def, &record::parse_with(&payload, encoding)?, Some(rowid))?
+                }
+                (None, _) => record::parse_with(&payload, encoding)?,
+            };
+            rows.push(SourceRow {
+                values,
+                rowids: vec![Some(rowid)],
+            });
+        }
+    } else {
+        let scanned = if let Some((index, plan)) = range {
+            // A range probe returns rows in index order; when ORDER BY wants the
+            // same index in reverse, collect and flip them.
+            let reverse = ordered
+                .as_ref()
+                .is_some_and(|(ordered, reverse)| *reverse && ordered.root == index.root);
+            index_scan_rows(pager, index, Some(&plan), info.root, reverse)?
+        } else if let Some((index, reverse)) = ordered {
+            index_scan_rows(pager, index, None, info.root, reverse)?
+        } else if let Some(IndexChoice::Index(_)) = &info.index_choice {
+            // INDEXED BY forbids the table scan: walk the named index instead.
+            index_scan_rows(pager, &info.indexes[0], None, info.root, false)?
+        } else {
+            // Unreachable: the plain scan was handled above.
+            table::scan(pager, info.root)?
+        };
+
+        for (rowid, fields) in scanned {
+            pager.exec_check()?;
+            let values = match info.def.as_ref() {
+                Some(def) => decode_row(def, &fields, Some(rowid))?,
+                None => fields,
+            };
+            rows.push(SourceRow {
+                values,
+                rowids: vec![Some(rowid)],
+            });
+        }
     }
     pager.record_scan(
         &info.name,
