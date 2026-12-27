@@ -2558,21 +2558,7 @@ fn print_list_like(
     }
     let mut out = Vec::new();
     let title_encoding = state.effective_title(state.info().style);
-    // The original list/delimited/quote modes printed titles whenever
-    // `.headers on` was in effect, even for an empty result; keep that
-    // behaviour for those modes while matching the reference elsewhere.
-    let show_header = match titles {
-        Titles::No => false,
-        Titles::Always => true,
-        Titles::Yes => {
-            !result.rows.is_empty()
-                || matches!(state.info().style, Style::List)
-                    && matches!(
-                        state.mode,
-                        Mode::List | Mode::Csv | Mode::Tabs | Mode::Quote
-                    )
-        }
-    };
+    let show_header = header_visible(titles, result.rows.len());
     if show_header {
         for (index, column) in result.columns.iter().enumerate() {
             if index > 0 {
