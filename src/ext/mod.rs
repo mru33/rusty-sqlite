@@ -5,7 +5,7 @@
 //! them when a `CREATE VIRTUAL TABLE` row is found in `sqlite_schema` or when
 //! a table-valued function appears in a `FROM` clause.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 use crate::{
     error::{Error, Result},
@@ -563,21 +563,23 @@ pub fn find_module(name: &str) -> Option<&'static dyn Module> {
     })
 }
 
-/// Every registered module name, sorted like SQLite's `module_list`.
+/// Every registered module name, in registry order, like `PRAGMA module_list`.
 #[must_use]
 pub fn module_names() -> Vec<&'static str> {
-    let mut names: Vec<&'static str> = REGISTRY.with(|registry| {
-        let mut seen = HashMap::new();
+    REGISTRY.with(|registry| {
+        let mut seen = std::collections::HashSet::new();
+        let mut names = Vec::new();
         for module in registry.borrow().iter() {
-            if !module.internal() {
-                seen.entry(module.name().to_ascii_lowercase())
-                    .or_insert(module.name());
+            if module.internal() {
+                continue;
+            }
+            let key = module.name().to_ascii_lowercase();
+            if seen.insert(key) {
+                names.push(module.name());
             }
         }
-        seen.into_values().collect()
-    });
-    names.sort_unstable();
-    names
+        names
+    })
 }
 
 /// A convenience error for a missing module.
