@@ -86,7 +86,9 @@ impl fmt::Display for Error {
             Self::Collation(name) => write!(f, "no such collation sequence: {name}"),
             Self::Message(message) => write!(f, "{message}"),
             Self::Raise { action, message } => {
-                if message.is_empty() {
+                // Only RAISE(IGNORE) has no message; ABORT/FAIL/ROLLBACK may
+                // carry an explicit empty message, which SQLite surfaces as-is.
+                if message.is_empty() && matches!(action, crate::sql::ast::RaiseAction::Ignore) {
                     write!(f, "RAISE({})", action.name())
                 } else {
                     write!(f, "{message}")
