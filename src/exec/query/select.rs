@@ -502,12 +502,16 @@ pub(in crate::exec) fn try_vector_select(
 ) -> Result<Option<QueryResult>> {
     if select.with.is_some()
         || select.distinct
-        || !select.order_by.is_empty()
         || !select.window_defs.is_empty()
         || select.limit.is_some()
         || select.offset.is_some()
         || select.from.len() != 1
     {
+        return Ok(None);
+    }
+    // ORDER BY is only supported here for aggregate queries; the result is
+    // sorted after aggregation when the terms map to output columns.
+    if !select.order_by.is_empty() && !is_aggregate_query(select) {
         return Ok(None);
     }
     let table_ref = &select.from[0];
@@ -572,10 +576,11 @@ pub(in crate::exec) fn try_vector_select(
         .filter
         .as_ref()
         .is_some_and(|expr| !vector_expr_supported(expr, &info))
-        || select
-            .group_by
-            .iter()
-            .any(|expr| !vector_expr_supported(expr, &info))
+        || select.group_by.iter().any(|expr| {
+            resolve_order_expr(expr, select)
+                .map(|resolved| !vector_expr_supported(&resolved, &info))
+                .unwrap_or(true)
+        })
         || select
             .having
             .as_ref()
@@ -677,6 +682,83 @@ pub(in crate::exec) fn vector_project(
         rows.extend(project.apply(&batch, &input.layout)?.rows());
     }
     Ok(Some(QueryResult { columns, rows }))
+}
+
+fn vector_order_column(select: &Select, columns: &[String], expr: &Expr) -> Option<usize> {
+    let inner = match expr {
+        Expr::Collate { expr, .. } => expr.as_ref(),
+        other => other,
+    };
+    let ordinal = match inner {
+        Expr::Literal(crate::sql::ast::Literal::Integer(n)) => Some(*n),
+        Expr::Unary {
+            op: crate::sql::ast::UnaryOp::Minus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Literal(crate::sql::ast::Literal::Integer(n)) => Some(-*n),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(ord) = ordinal {
+        if ord >= 1 && (ord as usize) <= columns.len() {
+            return Some((ord as usize) - 1);
+        }
+        return None;
+    }
+    if let Expr::Column { table: None, name } = inner {
+        for (i, item) in select.items.iter().enumerate() {
+            if let SelectItem::Expr {
+                alias: Some(alias), ..
+            } = item
+                && alias.eq_ignore_ascii_case(name)
+            {
+                return Some(i);
+            }
+        }
+        for (i, col) in columns.iter().enumerate() {
+            if col.eq_ignore_ascii_case(name) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn sort_vector_aggregate_rows(
+    select: &Select,
+    columns: &[String],
+    rows: &mut [Vec<Value>],
+) -> Result<bool> {
+    if select.order_by.is_empty() {
+        return Ok(true);
+    }
+    let mut specs = Vec::with_capacity(select.order_by.len());
+    for term in &select.order_by {
+        // Only simple output-column references/collate-free terms are handled.
+        if matches!(&term.expr, Expr::Collate { .. }) || term.nulls.is_some() {
+            return Ok(false);
+        }
+        let Some(index) = vector_order_column(select, columns, &term.expr) else {
+            return Ok(false);
+        };
+        specs.push((index, term.descending));
+    }
+    rows.sort_by(|a, b| {
+        for (index, desc) in &specs {
+            let av = a.get(*index).unwrap_or(&Value::Null);
+            let bv = b.get(*index).unwrap_or(&Value::Null);
+            let mut ord = av.sort_cmp(bv);
+            if *desc {
+                ord = ord.reverse();
+            }
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+    Ok(true)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -784,7 +866,10 @@ pub(in crate::exec) fn vector_aggregate(
         Some(having) => Filter::general(having).apply(&grouped, &synthetic)?,
         None => grouped,
     };
-    let rows = Project::new(projected).apply(&grouped, &synthetic)?.rows();
+    let mut rows = Project::new(projected).apply(&grouped, &synthetic)?.rows();
+    if !select.order_by.is_empty() && !sort_vector_aggregate_rows(select, &columns, &mut rows)? {
+        return Ok(None);
+    }
     Ok(Some(QueryResult { columns, rows }))
 }
 
