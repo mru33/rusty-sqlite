@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use rusty_sqlite::{
     exec::executor,
     sql::{
-        ast::{BinaryOp, Expr, Select, Statement, TableSource},
+        ast::{BinaryOp, Delete, Expr, Select, Statement, TableSource, Update},
         lexer::{self, TokenKind},
         parser,
     },
@@ -115,8 +115,17 @@ pub fn analyze(pager: &mut Pager, sql: &str, options: &Options) -> rusty_sqlite:
     let outcome = (|| -> rusty_sqlite::Result<()> {
         if saved {
             for statement in &statements {
-                if let Statement::Select(select) = statement {
-                    create_candidates_for_select(pager, select, &mut created)?;
+                match statement {
+                    Statement::Select(select) => {
+                        create_candidates_for_select(pager, select, &mut created)?;
+                    }
+                    Statement::Delete(delete) => {
+                        create_candidates_for_delete(pager, delete, &mut created)?;
+                    }
+                    Statement::Update(update) => {
+                        create_candidates_for_update(pager, update, &mut created)?;
+                    }
+                    _ => {}
                 }
             }
             if options.sample > 0 {
@@ -135,6 +144,14 @@ pub fn analyze(pager: &mut Pager, sql: &str, options: &Options) -> rusty_sqlite:
                 && select.values.is_none()
             {
                 plan.push("SCAN CONSTANT ROW".to_owned());
+            }
+            if plan.is_empty() {
+                if let Some(probe) = dml_plan_probe(statement, &text) {
+                    let probe_plan = explain(pager, &probe)?;
+                    if !probe_plan.is_empty() {
+                        plan = probe_plan;
+                    }
+                }
             }
             if let Statement::Select(select) = statement
                 && !plan.is_empty()
@@ -223,6 +240,37 @@ pub fn analyze(pager: &mut Pager, sql: &str, options: &Options) -> rusty_sqlite:
     Ok(out)
 }
 
+/// EXPLAIN QUERY PLAN for DML can be empty in this engine; probe the
+/// equivalent row-scan as a SELECT so `.expert` can still see index usage.
+fn dml_plan_probe(statement: &Statement, text: &str) -> Option<String> {
+    match statement {
+        Statement::Delete(_) => {
+            let lower = text.to_ascii_lowercase();
+            let pos = lower.find("delete")?;
+            let rest = &text[pos + "delete".len()..];
+            let mut probe = format!("SELECT *{rest}");
+            let lower_probe = probe.to_ascii_lowercase();
+            if let Some(ret) = lower_probe.find(" returning ") {
+                probe.truncate(ret);
+                probe.push(';');
+            }
+            Some(probe)
+        }
+        Statement::Update(update) => {
+            let lower = text.to_ascii_lowercase();
+            let where_pos = lower.find(" where ")?;
+            let mut tail = text[where_pos..].to_string();
+            let lower_tail = tail.to_ascii_lowercase();
+            if let Some(ret) = lower_tail.find(" returning ") {
+                tail.truncate(ret);
+            }
+            let table = quote_identifier(&update.table);
+            Some(format!("SELECT * FROM {table}{tail}"))
+        }
+        _ => None,
+    }
+}
+
 /// Validates a statement without running it, using a `LIMIT 0` wrapper for
 /// queries so column and function resolution errors appear like prepare
 /// errors do in the reference shell.
@@ -289,52 +337,111 @@ fn create_candidates_for_select(
     // Build candidate definitions in the reference's creation order:
     // eq-only, each range (in reverse constraint order), then eq+order.
     for (scan_order, scan) in scans.iter().enumerate() {
-        let mut definitions: Vec<(Vec<Constraint>, usize, u8, usize)> = Vec::new();
-        if !scan.eq.is_empty() {
-            definitions.push((scan.eq.clone(), scan.eq.len(), 2, 0));
+        create_candidates_for_scan(pager, scan, scan_order, created)?;
+    }
+    Ok(())
+}
+
+/// Builds a single-table `Scan` for a DML target table.
+fn build_scan_for_table(
+    pager: &mut Pager,
+    table: &str,
+    alias: Option<&str>,
+) -> rusty_sqlite::Result<Option<Scan>> {
+    let Some(columns) = table_columns(pager, table)? else {
+        return Ok(None);
+    };
+    Ok(Some(Scan {
+        table: table.to_owned(),
+        alias: alias.unwrap_or(table).to_owned(),
+        columns,
+        eq: Vec::new(),
+        ranges: Vec::new(),
+        order: Vec::new(),
+    }))
+}
+
+fn create_candidates_for_delete(
+    pager: &mut Pager,
+    delete: &Delete,
+    created: &mut Vec<Candidate>,
+) -> rusty_sqlite::Result<()> {
+    let Some(mut scan) = build_scan_for_table(pager, &delete.table, delete.alias.as_deref())?
+    else {
+        return Ok(());
+    };
+    if let Some(filter) = &delete.filter {
+        collect_constraints(filter, std::slice::from_mut(&mut scan));
+    }
+    create_candidates_for_scan(pager, &scan, 0, created)
+}
+
+fn create_candidates_for_update(
+    pager: &mut Pager,
+    update: &Update,
+    created: &mut Vec<Candidate>,
+) -> rusty_sqlite::Result<()> {
+    let Some(mut scan) = build_scan_for_table(pager, &update.table, update.alias.as_deref())?
+    else {
+        return Ok(());
+    };
+    if let Some(filter) = &update.filter {
+        collect_constraints(filter, std::slice::from_mut(&mut scan));
+    }
+    create_candidates_for_scan(pager, &scan, 0, created)
+}
+
+fn create_candidates_for_scan(
+    pager: &mut Pager,
+    scan: &Scan,
+    scan_order: usize,
+    created: &mut Vec<Candidate>,
+) -> rusty_sqlite::Result<()> {
+    let mut definitions: Vec<(Vec<Constraint>, usize, u8, usize)> = Vec::new();
+    if !scan.eq.is_empty() {
+        definitions.push((scan.eq.clone(), scan.eq.len(), 2, 0));
+    }
+    // The reference creates range candidates in reverse constraint order,
+    // and the planner prefers the most recently created index when the
+    // candidates cost the same.
+    let range_order: Vec<usize> = (0..scan.ranges.len()).rev().collect();
+    for range_index in range_order {
+        let range = &scan.ranges[range_index];
+        let mut columns: Vec<Constraint> = scan
+            .eq
+            .iter()
+            .filter(|eq| eq.column != range.column)
+            .cloned()
+            .collect();
+        let eq_count = columns.len();
+        columns.push(range.clone());
+        definitions.push((columns, eq_count, 1, range_index));
+    }
+    if !scan.order.is_empty() {
+        let mut columns: Vec<Constraint> = scan
+            .eq
+            .iter()
+            .filter(|eq| !scan.order.iter().any(|order| order.column == eq.column))
+            .cloned()
+            .collect();
+        let eq_count = columns.len();
+        columns.extend(scan.order.iter().cloned());
+        definitions.push((columns, eq_count, 0, 0));
+    }
+    for (columns, eq_count, group, range_order) in definitions {
+        if columns.is_empty() {
+            continue;
         }
-        // The reference creates range candidates in reverse constraint order,
-        // and the planner prefers the most recently created index when the
-        // candidates cost the same.
-        let range_order: Vec<usize> = (0..scan.ranges.len()).rev().collect();
-        for range_index in range_order {
-            let range = &scan.ranges[range_index];
-            let mut columns: Vec<Constraint> = scan
-                .eq
-                .iter()
-                .filter(|eq| eq.column != range.column)
-                .cloned()
-                .collect();
-            let eq_count = columns.len();
-            columns.push(range.clone());
-            definitions.push((columns, eq_count, 1, range_index));
-        }
-        if !scan.order.is_empty() {
-            let mut columns: Vec<Constraint> = scan
-                .eq
-                .iter()
-                .filter(|eq| !scan.order.iter().any(|order| order.column == eq.column))
-                .cloned()
-                .collect();
-            let eq_count = columns.len();
-            columns.extend(scan.order.iter().cloned());
-            definitions.push((columns, eq_count, 0, 0));
-        }
-        for (columns, eq_count, group, range_order) in definitions {
-            if columns.is_empty() {
-                continue;
-            }
-            create_candidate(
-                pager,
-                scan,
-                &columns,
-                eq_count,
-                scan_order,
-                group,
-                range_order,
-                created,
-            )?;
-        }
+        create_candidate(
+            pager,
+            scan,
+            &columns,
+            eq_count,
+            scan_order,
+            group,
+            range_order,
+            created,
+        )?;
     }
     Ok(())
 }
