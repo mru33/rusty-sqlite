@@ -561,16 +561,26 @@ fn completion_schema() -> TableSchema {
 
 /// Collects every completion candidate with its phase number.
 fn gather_candidates(pager: &mut Pager) -> rusty_sqlite::Result<Vec<(String, i64)>> {
-    let mut candidates: Vec<(String, i64)> = KEYWORDS
-        .iter()
-        .map(|word| ((*word).to_owned(), 1))
-        .collect();
+    fn push(candidates: &mut Vec<(String, i64)>, name: String, phase: i64) {
+        // Oracle keeps duplicate column candidates (phase 9) but does not
+        // repeat the same schema/database name when it appears in more than
+        // one attached schema (for example a temp table shadowing main).
+        if phase != 9 && candidates.iter().any(|(n, p)| *p == phase && *n == name) {
+            return;
+        }
+        candidates.push((name, phase));
+    }
+
+    let mut candidates: Vec<(String, i64)> = Vec::new();
+    for word in KEYWORDS {
+        push(&mut candidates, word.to_owned(), 1);
+    }
     for (_, name, _) in pager.database_list() {
-        candidates.push((name, 7));
+        push(&mut candidates, name, 7);
     }
     let entries = schema::load(pager)?;
     for entry in entries.iter() {
-        candidates.push((entry.name.clone(), 8));
+        push(&mut candidates, entry.name.clone(), 8);
     }
     for entry in entries.iter() {
         if entry.kind != "table" {
@@ -578,13 +588,13 @@ fn gather_candidates(pager: &mut Pager) -> rusty_sqlite::Result<Vec<(String, i64
         }
         if let Ok(Some(def)) = pager.table_def(&entry.name) {
             for column in &def.columns {
-                candidates.push((column.name.clone(), 9));
+                push(&mut candidates, column.name.clone(), 9);
             }
         }
     }
     if let Some(temp_entries) = pager.temp_schema_entries()? {
         for entry in temp_entries.iter() {
-            candidates.push((entry.name.clone(), 8));
+            push(&mut candidates, entry.name.clone(), 8);
         }
         for entry in temp_entries.iter() {
             if entry.kind != "table" {
@@ -598,7 +608,7 @@ fn gather_candidates(pager: &mut Pager) -> rusty_sqlite::Result<Vec<(String, i64
             }
             if let Ok(def) = rusty_sqlite::sql::parser::parse_table_def(sql) {
                 for column in &def.columns {
-                    candidates.push((column.name.clone(), 9));
+                    push(&mut candidates, column.name.clone(), 9);
                 }
             }
         }
