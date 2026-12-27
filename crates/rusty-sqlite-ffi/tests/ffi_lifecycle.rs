@@ -156,3 +156,12 @@ fn transfer_bindings_moves_values() {
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }
 }
+
+#[test]
+fn reset_null_returns_ok() {
+    // SQLite documents: "If S is a NULL pointer, then sqlite3_reset(S) returns SQLITE_OK."
+    // SAFETY: passing NULL is the case under test.
+    unsafe {
+        assert_eq!(sqlite3_reset(std::ptr::null_mut()), SQLITE_OK);
+    }
+}

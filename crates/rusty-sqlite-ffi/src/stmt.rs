@@ -1085,7 +1085,8 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
 /// Resets a statement so it can run again (`sqlite3_reset`).
 ///
 /// Bound parameters are kept. Returns the error code of the most recent
-/// step (if any), like SQLite.
+/// step (if any), like SQLite. A NULL statement is a no-op that returns
+/// `SQLITE_OK`, as SQLite does.
 ///
 /// # Safety
 ///
@@ -1094,7 +1095,7 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
 pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     // SAFETY: stmt is NULL or valid per the caller contract.
     let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
-        return SQLITE_MISUSE;
+        return SQLITE_OK;
     };
     let code = if stmt.db.is_null() {
         stmt.last_code
