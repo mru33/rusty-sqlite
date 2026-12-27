@@ -452,7 +452,15 @@ fn statement_readonly(statement: &Statement) -> bool {
         | Statement::Attach(_)
         | Statement::Detach(_)
         | Statement::Reindex { .. } => true,
-        Statement::Pragma(pragma) => pragma.value.is_none(),
+        Statement::Pragma(pragma) => {
+            let name = pragma.name.to_ascii_lowercase();
+            // Oracle (SQLite 3.55.0): these pragmas are not readonly in
+            // either read or set form.
+            if matches!(name.as_str(), "journal_mode" | "wal_checkpoint") {
+                return false;
+            }
+            pragma.value.is_none()
+        }
         // EXPLAIN reports the readonlyness of the statement it describes.
         Statement::Explain { statement, .. } => statement_readonly(statement),
         _ => false,
