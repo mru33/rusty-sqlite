@@ -625,18 +625,23 @@ pub unsafe extern "C" fn sqlite3_next_stmt(
 
 /// Name of the database schema at index `n` (`sqlite3_db_name`).
 ///
-/// Only `main` exists, so index 0 returns `"main"` and any other index
-/// returns NULL. The returned pointer has static lifetime.
+/// Returns `"main"` for index 0 and `"temp"` for index 1, matching the
+/// fixed schema slots SQLite always exposes. Other indices return NULL. The
+/// returned pointer has static lifetime.
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_db_name(db: *mut sqlite3, n: c_int) -> *const c_char {
-    if db.is_null() || n != 0 {
+    if db.is_null() {
         return std::ptr::null();
     }
-    c"main".as_ptr()
+    match n {
+        0 => c"main".as_ptr(),
+        1 => c"temp".as_ptr(),
+        _ => std::ptr::null(),
+    }
 }
 
 /// The most recent error message for a connection (`sqlite3_errmsg`).
@@ -828,7 +833,9 @@ pub unsafe extern "C" fn sqlite3_set_last_insert_rowid(db: *mut sqlite3, rowid: 
 /// The timeout is consulted when a statement step reports `SQLITE_BUSY`
 /// (sleeping one millisecond between retries); the pager's file locks usually
 /// block in the OS instead of returning busy. A non-positive timeout disables
-/// retries and removes any registered busy handler, as SQLite documents.
+/// retries. Calling this always clears any busy handler previously installed
+/// with `sqlite3_busy_handler`, matching SQLite (a timeout installs its own
+/// handler).
 ///
 /// # Safety
 ///
@@ -849,10 +856,8 @@ pub unsafe extern "C" fn sqlite3_busy_timeout(db: *mut sqlite3, milliseconds: c_
             Some(std::time::Duration::from_millis(milliseconds as u64))
         });
     }
-    if milliseconds <= 0 {
-        // A zero timeout removes the busy handler, like SQLite.
-        handle.busy_handler = None;
-        handle.busy_arg = std::ptr::null_mut();
-    }
+    // sqlite3_busy_timeout replaces any previously registered busy handler.
+    handle.busy_handler = None;
+    handle.busy_arg = std::ptr::null_mut();
     SQLITE_OK
 }
