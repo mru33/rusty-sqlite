@@ -844,11 +844,17 @@ impl Wal {
         };
         // A `-shm` index is only trusted when it describes exactly this
         // committed state; a stale or foreign one is ignored and the WAL
-        // scan above remains authoritative.
+        // scan above remains authoritative. A valid foreign (non-rusty-sqlite)
+        // index is never trusted or mutated: rebuild a process-local index from
+        // the WAL frames so read-only access works without touching -shm.
         if let Ok(Some(index)) = WalIndex::read(database, page_size)
             && index.matches_wal(&wal)
         {
-            wal.index = Some(index);
+            if index.owner() == WALINDEX_OWNER_MAGIC {
+                wal.index = Some(index);
+            } else {
+                wal.index = Some(WalIndex::recovered(&wal));
+            }
         }
         Ok(Some(wal))
     }

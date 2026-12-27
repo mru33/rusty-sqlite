@@ -41,7 +41,7 @@ fn wait_for_wal(database: &PathBuf) {
 }
 
 #[test]
-fn reads_committed_frames_from_sqlite3_wal_and_refuses_foreign_shm_write() {
+fn reads_committed_frames_from_sqlite3_wal_and_keeps_foreign_shm_readonly() {
     let dir = temp_dir("read");
     let database = dir.join("test.db");
 
@@ -98,16 +98,25 @@ fn reads_committed_frames_from_sqlite3_wal_and_refuses_foreign_shm_write() {
         .collect();
     assert_eq!(rows, vec![(1, "hello".to_owned()), (2, "world".to_owned())]);
 
-    // Read-write: refuse before taking locks because the -shm belongs to
-    // sqlite3's locking protocol, which we cannot participate in safely.
-    let err = match Pager::open_rw(&database) {
-        Ok(_) => panic!("rw open must refuse a foreign WAL -shm"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(err, Error::Unsupported(msg) if msg.contains("foreign") || msg.contains("not written by rusty-sqlite")),
-        "unexpected error: {err:?}"
-    );
+    // A foreign sqlite3 -shm must never be claimed/mutated (we cannot safely
+    // participate in sqlite3's byte-range lock protocol). RW open falls back to
+    // a read-only, process-local view rebuilt from WAL frames.
+    let shm_path = database.with_extension("db-shm");
+    let shm_before = fs::read(&shm_path).unwrap();
+    let mut pager = Pager::open_rw(&database).expect("rw open should fall back to read-only for foreign WAL -shm");
+    let result = executor::execute(&mut pager, "SELECT id, v FROM t ORDER BY id").unwrap();
+    let rows: Vec<(i64, String)> = result
+        .rows
+        .into_iter()
+        .map(|row| match (&row[0], &row[1]) {
+            (Value::Integer(id), Value::Text(v)) => (*id, v.clone()),
+            other => panic!("unexpected row {other:?}"),
+        })
+        .collect();
+    assert_eq!(rows, vec![(1, "hello".to_owned()), (2, "world".to_owned())]);
+    drop(pager);
+    let shm_after = fs::read(&shm_path).unwrap();
+    assert_eq!(shm_before, shm_after, "foreign -shm must not be modified");
 
     let _ = fs::remove_dir_all(&dir);
 }
