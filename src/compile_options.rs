@@ -135,8 +135,6 @@ pub const COMPILE_OPTIONS: &[&str] = &[
     // is atomic and the mutex interface is real. A single connection is
     // still used by one thread at a time.
     "THREADSAFE=1",
-    // This engine is not SQLite; the name marks the build.
-    "RUSTY_SQLITE",
 ];
 
 /// Whether the named compile option is present.
