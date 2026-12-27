@@ -6322,15 +6322,27 @@ fn dot_dbconfig(settings: &mut Settings, args: &[String]) -> DotResult {
 /// in the reference shell's line-oriented format.
 fn dot_dbtotxt(pager: &mut Pager, settings: &Settings) -> DotResult {
     let path = settings.db_filename.clone();
-    if path.is_empty() || path == ":memory:" {
+    if path.is_empty() {
         return DotResult::Error;
     }
-    let name = std::path::Path::new(&path).file_name().map_or_else(
-        || path.clone(),
-        |file_name| file_name.to_string_lossy().into_owned(),
-    );
+    let name = if path == ":memory:" {
+        "unk.db".to_owned()
+    } else {
+        std::path::Path::new(&path).file_name().map_or_else(
+            || path.clone(),
+            |file_name| file_name.to_string_lossy().into_owned(),
+        )
+    };
     let page_size = pager.header().page_size as usize;
     let page_count = pager.db_size_pages();
+    if path == ":memory:" && page_count <= 1 {
+        let is_empty = page_count == 0 || pager.read_page(1).ok().is_none_or(|page| {
+            page.len() > 105 && u16::from_be_bytes([page[103], page[104]]) == 0
+        });
+        if is_empty {
+            return DotResult::Error;
+        }
+    }
     outln!(
         "| size {} pagesize {page_size} filename {name}",
         u64::from(page_count) * page_size as u64
