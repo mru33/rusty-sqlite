@@ -1494,6 +1494,54 @@ mod tests {
     }
 
     #[test]
+    fn projected_decode_subset_out_of_order_missing_trailing_and_types() {
+        let payload = encode(&[
+            Value::Integer(7),
+            Value::Real(3.5),
+            Value::Text("hi".into()),
+            Value::Blob(vec![0xaa, 0x00]),
+            Value::Null,
+        ]);
+
+        // Out-of-order targets, subset, and one field requested twice into
+        // different slots. Field 9 is missing from the record and must leave
+        // its pre-filled NULL in place.
+        let targets = [
+            FieldTarget { field: 3, out: 2 },
+            FieldTarget { field: 1, out: 0 },
+            FieldTarget { field: 9, out: 3 },
+            FieldTarget { field: 1, out: 1 },
+        ];
+        let mut out = vec![
+            Value::Text("stale".into()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ];
+        decode_projected(&payload, &targets, &mut out).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                Value::Real(3.5),
+                Value::Real(3.5),
+                Value::Blob(vec![0xaa, 0x00]),
+                Value::Null,
+            ]
+        );
+    }
+
+    #[test]
+    fn projected_decode_rejects_truncated_body() {
+        let payload = record(&[4], &[0x00, 0x01]); // declares 4-byte int, only 2 bytes present
+        let targets = [FieldTarget { field: 0, out: 0 }];
+        let mut out = [Value::Null];
+        assert!(matches!(
+            decode_projected(&payload, &targets, &mut out),
+            Err(Error::InvalidDatabase(_))
+        ));
+    }
+
+    #[test]
     fn encode_round_trips() {
         let values = vec![
             Value::Null,
