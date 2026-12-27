@@ -84,7 +84,56 @@ fn parse(pattern: &str) -> Vec<Token> {
             }
             '\\' => {
                 index += 1;
-                Token::Literal(chars.get(index).copied().unwrap_or('\\'))
+                let escaped = chars.get(index).copied().unwrap_or('\\');
+                match escaped {
+                    'd' => Token::Class {
+                        items: vec![ClassItem::Range('0', '9')],
+                        negated: false,
+                    },
+                    'D' => Token::Class {
+                        items: vec![ClassItem::Range('0', '9')],
+                        negated: true,
+                    },
+                    's' => Token::Class {
+                        items: vec![
+                            ClassItem::Char(' '),
+                            ClassItem::Char('\t'),
+                            ClassItem::Char('\n'),
+                            ClassItem::Char('\r'),
+                            ClassItem::Char('\x0C'),
+                        ],
+                        negated: false,
+                    },
+                    'S' => Token::Class {
+                        items: vec![
+                            ClassItem::Char(' '),
+                            ClassItem::Char('\t'),
+                            ClassItem::Char('\n'),
+                            ClassItem::Char('\r'),
+                            ClassItem::Char('\x0C'),
+                        ],
+                        negated: true,
+                    },
+                    'w' => Token::Class {
+                        items: vec![
+                            ClassItem::Range('a', 'z'),
+                            ClassItem::Range('A', 'Z'),
+                            ClassItem::Range('0', '9'),
+                            ClassItem::Char('_'),
+                        ],
+                        negated: false,
+                    },
+                    'W' => Token::Class {
+                        items: vec![
+                            ClassItem::Range('a', 'z'),
+                            ClassItem::Range('A', 'Z'),
+                            ClassItem::Range('0', '9'),
+                            ClassItem::Char('_'),
+                        ],
+                        negated: true,
+                    },
+                    other => Token::Literal(other),
+                }
             }
             other => Token::Literal(other),
         };
