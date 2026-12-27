@@ -757,6 +757,168 @@ fn cte_names(tokens: &[Token]) -> Vec<String> {
     names
 }
 
+/// Token ranges `(open, close)` of CTE column-name lists in `WITH` clauses.
+fn cte_column_list_ranges(tokens: &[Token]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        if !matches!(token.kind, TokenKind::Keyword(Keyword::With)) {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if matches!(
+            tokens.get(index).map(|t| &t.kind),
+            Some(TokenKind::Keyword(Keyword::Recursive))
+        ) {
+            index += 1;
+        }
+        while tokens.get(index).and_then(token_name).is_some() {
+            index += 1; // CTE name
+            if matches!(
+                tokens.get(index).map(|t| &t.kind),
+                Some(TokenKind::Punct(Punct::LParen))
+            ) {
+                let open = index;
+                let mut depth = 0usize;
+                while index < tokens.len() {
+                    match tokens[index].kind {
+                        TokenKind::Punct(Punct::LParen) => depth += 1,
+                        TokenKind::Punct(Punct::RParen) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                ranges.push((open, index));
+                                index += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    index += 1;
+                }
+            }
+            if !matches!(
+                tokens.get(index).map(|t| &t.kind),
+                Some(TokenKind::Keyword(Keyword::As))
+            ) {
+                break;
+            }
+            index += 1; // AS
+            if !matches!(
+                tokens.get(index).map(|t| &t.kind),
+                Some(TokenKind::Punct(Punct::LParen))
+            ) {
+                break;
+            }
+            let mut depth = 0usize;
+            while index < tokens.len() {
+                match tokens[index].kind {
+                    TokenKind::Punct(Punct::LParen) => depth += 1,
+                    TokenKind::Punct(Punct::RParen) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            index += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            if matches!(
+                tokens.get(index).map(|t| &t.kind),
+                Some(TokenKind::Punct(Punct::Comma))
+            ) {
+                index += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    ranges
+}
+
+/// Token ranges `(open, close)` of CTE bodies `AS ( ... )` in `WITH` clauses.
+fn cte_body_ranges(tokens: &[Token]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        if !matches!(token.kind, TokenKind::Keyword(Keyword::With)) {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if matches!(
+            tokens.get(index).map(|t| &t.kind),
+            Some(TokenKind::Keyword(Keyword::Recursive))
+        ) {
+            index += 1;
+        }
+        while tokens.get(index).and_then(token_name).is_some() {
+            index += 1; // name
+            if matches!(
+                tokens.get(index).map(|t| &t.kind),
+                Some(TokenKind::Punct(Punct::LParen))
+            ) {
+                let mut depth = 0usize;
+                while index < tokens.len() {
+                    match tokens[index].kind {
+                        TokenKind::Punct(Punct::LParen) => depth += 1,
+                        TokenKind::Punct(Punct::RParen) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                index += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    index += 1;
+                }
+            }
+            if !matches!(
+                tokens.get(index).map(|t| &t.kind),
+                Some(TokenKind::Keyword(Keyword::As))
+            ) {
+                break;
+            }
+            index += 1; // AS
+            if !matches!(
+                tokens.get(index).map(|t| &t.kind),
+                Some(TokenKind::Punct(Punct::LParen))
+            ) {
+                break;
+            }
+            let open = index;
+            let mut depth = 0usize;
+            while index < tokens.len() {
+                match tokens[index].kind {
+                    TokenKind::Punct(Punct::LParen) => depth += 1,
+                    TokenKind::Punct(Punct::RParen) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            ranges.push((open, index));
+                            index += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            if matches!(
+                tokens.get(index).map(|t| &t.kind),
+                Some(TokenKind::Punct(Punct::Comma))
+            ) {
+                index += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    ranges
+}
+
 /// Marks the tokens that name a table (not a column, alias, index or CTE) in
 /// a view or trigger definition.
 fn table_reference_tokens(tokens: &[Token]) -> Vec<bool> {
@@ -1122,9 +1284,22 @@ fn statement_bounds(tokens: &[Token], index: usize) -> (usize, usize) {
 /// token at `index`: a FROM/JOIN item, or an UPDATE target.
 fn statement_scope_contains(tokens: &[Token], index: usize, table: &str) -> bool {
     let (start, end) = statement_bounds(tokens, index);
+    let cte_bodies = cte_body_ranges(tokens);
     let mut in_from = false;
     let mut expect_table = false;
-    for position in start..end {
+    let mut position = start;
+    while position < end {
+        // Skip CTE bodies that do not contain the target index: their FROM
+        // clauses do not put the table in scope for `index`.
+        if let Some((_, close)) = cte_bodies
+            .iter()
+            .find(|(open, close)| *open <= position && position < *close && !(*open <= index && index < *close))
+        {
+            position = *close + 1;
+            in_from = false;
+            expect_table = false;
+            continue;
+        }
         let token = &tokens[position];
         match token.kind {
             TokenKind::Keyword(Keyword::Select) => {
@@ -1156,6 +1331,7 @@ fn statement_scope_contains(tokens: &[Token], index: usize, table: &str) -> bool
                         .get(position + 1)
                         .is_some_and(|next| matches!(next.kind, TokenKind::Punct(Punct::Dot)));
                     if schema_qualified {
+                        position += 1;
                         continue;
                     }
                     if name.eq_ignore_ascii_case(table) {
@@ -1166,6 +1342,7 @@ fn statement_scope_contains(tokens: &[Token], index: usize, table: &str) -> bool
             }
             _ => {}
         }
+        position += 1;
     }
     false
 }
@@ -1192,6 +1369,7 @@ pub(super) fn rename_column_in_view_trigger(
     let aliases = alias_names(&tokens);
     let column_lists = insert_column_lists(&tokens);
     let update_of = update_of_columns(&tokens);
+    let cte_cols = cte_column_list_ranges(&tokens);
     let trigger_on = parser::parse_trigger_def(sql)
         .ok()
         .map(|trigger| trigger.table);
@@ -1205,6 +1383,7 @@ pub(super) fn rename_column_in_view_trigger(
         .filter(|(index, _)| {
             !object_columns.is_some_and(|(open, close)| *index > open && *index < close)
         })
+        .filter(|(index, _)| !cte_cols.iter().any(|(open, close)| *index > *open && *index < *close))
         .filter(|(index, _)| !is_alias_token(&tokens, *index))
         .filter(|(index, _)| {
             if let Some(qualifier) = qualifier(&tokens, *index) {
