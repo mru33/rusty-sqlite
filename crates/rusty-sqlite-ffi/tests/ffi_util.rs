@@ -155,15 +155,32 @@ fn completeness() {
 
 #[test]
 fn keywords() {
-    // SAFETY: the output pointer is writable and the text is a valid string.
+    // SAFETY: the output pointers are writable and the text is a valid string.
     unsafe {
         assert_eq!(sqlite3_keyword_count(), 147);
         let mut name: *const std::ffi::c_char = ptr::null();
-        assert_eq!(sqlite3_keyword_name(0, &mut name), SQLITE_OK);
-        assert_eq!(CStr::from_ptr(name).to_str().unwrap(), "ABORT");
-        assert_eq!(sqlite3_keyword_name(146, &mut name), SQLITE_OK);
-        assert_eq!(CStr::from_ptr(name).to_str().unwrap(), "WITHOUT");
-        assert_eq!(sqlite3_keyword_name(147, &mut name), SQLITE_ERROR);
+        let mut len: core::ffi::c_int = 0;
+        // Oracle 3.55.0 keyword order/name/length (differential).
+        assert_eq!(sqlite3_keyword_name(0, &mut name, &mut len), SQLITE_OK);
+        assert_eq!(
+            std::str::from_utf8(std::slice::from_raw_parts(name.cast::<u8>(), len as usize)).unwrap(),
+            "REINDEX"
+        );
+        assert_eq!(sqlite3_keyword_name(1, &mut name, &mut len), SQLITE_OK);
+        assert_eq!(
+            std::str::from_utf8(std::slice::from_raw_parts(name.cast::<u8>(), len as usize)).unwrap(),
+            "INDEXED"
+        );
+        assert_eq!(sqlite3_keyword_name(146, &mut name, &mut len), SQLITE_OK);
+        assert_eq!(
+            std::str::from_utf8(std::slice::from_raw_parts(name.cast::<u8>(), len as usize)).unwrap(),
+            "PRIMARY"
+        );
+        // out of range
+        let mut out_name: *const std::ffi::c_char = ptr::null();
+        let mut out_len: core::ffi::c_int = 99;
+        assert_eq!(sqlite3_keyword_name(147, &mut out_name, &mut out_len), SQLITE_ERROR);
+        assert_eq!(sqlite3_keyword_name(-1, &mut out_name, &mut out_len), SQLITE_ERROR);
 
         assert_eq!(sqlite3_keyword_check(c("select").as_ptr(), -1), 1);
         assert_eq!(sqlite3_keyword_check(c("SeLeCt").as_ptr(), 6), 1);
