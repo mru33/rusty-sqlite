@@ -264,3 +264,120 @@ pub(in crate::exec) fn dedupe(
     }
     out
 }
+
+/// Keeps the `keep` rows that sort first by `terms`, preserving scan order
+/// for tied keys. This avoids sorting the full row set for ORDER BY ... LIMIT.
+pub(in crate::exec) fn top_n_rows(
+    rows: Vec<KeyedRow>,
+    terms: &[OrderTermKey],
+    keep: usize,
+) -> Vec<KeyedRow> {
+    if keep == 0 || rows.is_empty() {
+        return Vec::new();
+    }
+    if rows.len() <= keep {
+        let mut rows = rows;
+        sort_rows_by_keys(&mut rows, terms);
+        return rows;
+    }
+    // A bounded heap only pays off when the kept prefix is much smaller than
+    // the full row set. For a large OFFSET (keep close to n), fall back to a
+    // single sort+truncate.
+    if keep > rows.len() / 2 {
+        let mut rows = rows;
+        sort_rows_by_keys(&mut rows, terms);
+        rows.truncate(keep);
+        return rows;
+    }
+    // Max-heap on (order key, scan sequence): root is the worst kept row.
+    let mut heap: Vec<(Vec<SortKey>, u32, Vec<Value>)> = Vec::with_capacity(keep);
+    for (seq, (keys, row)) in rows.into_iter().enumerate() {
+        let seq = seq as u32;
+        if heap.len() < keep {
+            heap.push((keys, seq, row));
+            let idx = heap.len() - 1;
+            heap_sift_up(&mut heap, idx, terms);
+        } else if heap_cmp(&keys, seq, &heap[0].0, heap[0].1, terms) == Ordering::Less {
+            heap[0] = (keys, seq, row);
+            heap_sift_down(&mut heap, 0, terms);
+        }
+        // Equal or worse: keep the existing row (stable tie = earlier scan).
+    }
+    heap.sort_by(|a, b| heap_cmp(&a.0, a.1, &b.0, b.1, terms));
+    heap.into_iter().map(|(k, _, v)| (k, v)).collect()
+}
+
+fn heap_cmp(
+    keys_a: &[SortKey],
+    seq_a: u32,
+    keys_b: &[SortKey],
+    seq_b: u32,
+    terms: &[OrderTermKey],
+) -> Ordering {
+    match compare_order_keys(keys_a, keys_b, terms) {
+        Ordering::Equal => seq_a.cmp(&seq_b),
+        other => other,
+    }
+}
+
+fn heap_sift_up(
+    heap: &mut [(Vec<SortKey>, u32, Vec<Value>)],
+    mut idx: usize,
+    terms: &[OrderTermKey],
+) {
+    while idx > 0 {
+        let parent = (idx - 1) / 2;
+        if heap_cmp(
+            &heap[idx].0,
+            heap[idx].1,
+            &heap[parent].0,
+            heap[parent].1,
+            terms,
+        ) == Ordering::Greater
+        {
+            heap.swap(idx, parent);
+            idx = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+fn heap_sift_down(
+    heap: &mut [(Vec<SortKey>, u32, Vec<Value>)],
+    mut idx: usize,
+    terms: &[OrderTermKey],
+) {
+    loop {
+        let left = idx * 2 + 1;
+        if left >= heap.len() {
+            break;
+        }
+        let mut largest = left;
+        let right = left + 1;
+        if right < heap.len()
+            && heap_cmp(
+                &heap[right].0,
+                heap[right].1,
+                &heap[left].0,
+                heap[left].1,
+                terms,
+            ) == Ordering::Greater
+        {
+            largest = right;
+        }
+        if heap_cmp(
+            &heap[largest].0,
+            heap[largest].1,
+            &heap[idx].0,
+            heap[idx].1,
+            terms,
+        ) == Ordering::Greater
+        {
+            heap.swap(idx, largest);
+            idx = largest;
+        } else {
+            break;
+        }
+    }
+}

@@ -459,23 +459,21 @@ pub(in crate::exec) fn execute_select_scalar(
                 // SQLite returns for a scalar subquery's first row.
                 rows.truncate(boundary);
             } else {
-                // Ties must keep their scan order, so sort before cutting:
-                // an unstable partition could reorder equal keys.
-                sort_rows_by_keys(&mut rows, &order_terms);
-                rows.truncate(boundary);
+                rows = top_n_rows(rows, &order_terms, boundary);
             }
+        } else if !order_terms.is_empty() {
+            sort_rows_by_keys(&mut rows, &order_terms);
         }
-    }
-    // DISTINCT keeps the first row of each group of equal result rows and
-    // ORDER BY then sorts those representatives, as SQLite does.
-    if select.distinct {
+    } else if select.distinct {
         let collations: Vec<Collation> = column_metas
             .iter()
             .map(|meta| meta.collation.unwrap_or_default())
             .collect();
         rows = dedupe(rows, &collations, pager.header().text_encoding);
+        sort_rows_by_keys(&mut rows, &order_terms);
+    } else {
+        sort_rows_by_keys(&mut rows, &order_terms);
     }
-    sort_rows_by_keys(&mut rows, &order_terms);
 
     let rows = rows
         .into_iter()
