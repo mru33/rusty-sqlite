@@ -42,6 +42,21 @@ fn null_file() -> Result<File> {
     Ok(OpenOptions::new().read(true).write(true).open(path)?)
 }
 
+/// Resolves the database size for an in-memory image, matching SQLite's
+/// `lockBtree` rule: the in-header size is trusted only when it is
+/// self-consistent (version-valid-for equals the change counter) and non-zero;
+/// otherwise the image size is used. A trusted size larger than the image is
+/// corruption.
+fn resolve_image_db_size(header: &mut Header, page_count: u32) -> Result<u32> {
+    let file_pages = u64::from(page_count);
+    if header.version_valid_for != header.change_counter || header.database_size_pages == 0 {
+        header.database_size_pages = page_count;
+    } else if u64::from(header.database_size_pages) > file_pages {
+        return Err(Error::InvalidDatabase("database disk image is malformed"));
+    }
+    Ok(header.database_size_pages)
+}
+
 /// Builds a fresh page 1 (database header plus an empty schema b-tree) and
 /// parses its header. This mirrors the on-disk initialisation but keeps the
 /// bytes in memory.
@@ -181,7 +196,7 @@ impl Pager {
         if image.is_empty() {
             return Self::open_memory();
         }
-        let header = Header::parse(image)?;
+        let mut header = Header::parse(image)?;
         let page_size = usize::try_from(header.page_size)
             .map_err(|_| Error::InvalidDatabase("page size does not fit in memory"))?;
         if image.len() < page_size || !image.len().is_multiple_of(page_size) {
@@ -191,12 +206,13 @@ impl Pager {
         }
         let page_count = u32::try_from(image.len() / page_size)
             .map_err(|_| Error::InvalidDatabase("database image is too large"))?;
+        let db_size_pages = resolve_image_db_size(&mut header, page_count)?;
         let mut pager = Self::open_memory_with(header.page_size, header.reserved_space)?;
         pager.cache.clear();
         pager.cache_ring.clear();
         pager.cache_ref.clear();
         let mut dirty = BTreeSet::new();
-        for index in 0..page_count {
+        for index in 0..db_size_pages {
             let start = index as usize * page_size;
             let number = index + 1;
             pager
@@ -208,8 +224,8 @@ impl Pager {
         }
         pager.dirty = dirty;
         pager.header = header;
-        pager.db_size_pages = page_count;
-        pager.original_pages = page_count;
+        pager.db_size_pages = db_size_pages;
+        pager.original_pages = db_size_pages;
         Ok(pager)
     }
 
@@ -241,7 +257,7 @@ impl Pager {
         }
 
         let image = std::fs::read(rebuilt)?;
-        let header = Header::parse(&image)?;
+        let mut header = Header::parse(&image)?;
         let page_size = usize::try_from(header.page_size)
             .map_err(|_| Error::InvalidDatabase("page size does not fit in memory"))?;
         if image.len() < page_size || !image.len().is_multiple_of(page_size) {
@@ -251,6 +267,7 @@ impl Pager {
         }
         let page_count = u32::try_from(image.len() / page_size)
             .map_err(|_| Error::InvalidDatabase("database image is too large"))?;
+        let db_size_pages = resolve_image_db_size(&mut header, page_count)?;
 
         self.invalidate_schema_cache();
         self.cache.clear();
@@ -260,7 +277,7 @@ impl Pager {
         self.journal = None;
 
         let mut dirty = BTreeSet::new();
-        for index in 0..page_count {
+        for index in 0..db_size_pages {
             let start = index as usize * page_size;
             let number = index + 1;
             self.cache
@@ -271,8 +288,8 @@ impl Pager {
         }
         self.dirty = dirty;
         self.header = header;
-        self.db_size_pages = page_count;
-        self.original_pages = page_count;
+        self.db_size_pages = db_size_pages;
+        self.original_pages = db_size_pages;
         self.cache_stamp = Some((self.header.change_counter, self.header.schema_cookie));
         self.started_writing = false;
         self.pending_page_size = None;
