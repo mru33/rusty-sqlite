@@ -681,6 +681,13 @@ impl Pager {
 
     /// Reads a single page by number (1-based).
     pub fn read_page(&mut self, page_number: u32) -> Result<Vec<u8>> {
+        Ok(self.read_page_shared(page_number)?.as_ref().clone())
+    }
+
+    /// Reads a single page by number (1-based), returning a shared handle.
+    ///
+    /// Read-only hot paths can borrow the bytes without cloning page contents.
+    pub fn read_page_shared(&mut self, page_number: u32) -> Result<Rc<Vec<u8>>> {
         self.exec_check()?;
         if page_number == 0 {
             return Err(Error::InvalidDatabase("page numbers are 1-based"));
@@ -688,7 +695,7 @@ impl Pager {
         // Staged or cached pages are newer than the WAL snapshot.
         if let Some(page) = self.cache.get(&page_number) {
             self.cache_hits += 1;
-            let page = page.as_ref().clone();
+            let page = Rc::clone(page);
             self.touch_cached(page_number);
             return Ok(page);
         }
@@ -697,7 +704,7 @@ impl Pager {
         if let Some(wal) = &self.wal
             && let Some(page) = wal.page(page_number)
         {
-            return Ok(page.to_vec());
+            return Ok(Rc::new(page.to_vec()));
         }
         let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
         let mut page = vec![0u8; self.header.page_size as usize];
@@ -714,7 +721,8 @@ impl Pager {
             }
             Err(err) => return Err(err.into()),
         }
-        self.insert_cached(page_number, Rc::new(page.clone()));
+        let page = Rc::new(page);
+        self.insert_cached(page_number, Rc::clone(&page));
         Ok(page)
     }
 

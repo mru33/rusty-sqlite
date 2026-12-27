@@ -5,7 +5,7 @@
 //! Index B-trees hold records without a separate rowid.
 //! See <https://sqlite.org/fileformat2.html#b_tree_pages>.
 
-use std::{cmp::Ordering, collections::HashSet};
+use std::{cmp::Ordering, collections::HashSet, rc::Rc};
 
 use crate::{
     error::{Error, Result},
@@ -352,14 +352,15 @@ pub(crate) fn assemble_overflow(
         if !visited.get_or_insert_with(HashSet::new).insert(next) {
             return Err(Error::InvalidDatabase("overflow chain contains a cycle"));
         }
-        let page = pager.read_page(next)?;
-        next = read_be_u32(&page, 0)?;
+        let page = pager.read_page_shared(next)?;
+        next = read_be_u32(page.as_slice(), 0)?;
         let available = usable as usize - 4;
         let take = (payload_len - payload.len()).min(available);
         let end = 4_usize
             .checked_add(take)
             .ok_or(Error::InvalidDatabase("overflow page chunk too large"))?;
         let chunk = page
+            .as_slice()
             .get(4..end)
             .ok_or(Error::InvalidDatabase("truncated overflow page"))?;
         payload.extend_from_slice(chunk);
@@ -462,12 +463,12 @@ enum Probe<'a> {
 
 enum Frame {
     Interior {
-        page: Vec<u8>,
+        page: Rc<Vec<u8>>,
         header: PageHeader,
         next: usize,
     },
     Leaf {
-        page: Vec<u8>,
+        page: Rc<Vec<u8>>,
         header: PageHeader,
         cell: usize,
     },
@@ -536,7 +537,7 @@ impl<'p> Cursor<'p> {
                         if *next % 2 == 0 {
                             let child_index = *next / 2;
                             if child_index <= header.n_cells {
-                                match child_at(page, *header, child_index) {
+                                match child_at(page.as_slice(), *header, child_index) {
                                     Ok(child) => {
                                         *next += 1;
                                         Step::Descend(child)
@@ -549,9 +550,9 @@ impl<'p> Cursor<'p> {
                         } else {
                             let cell_index = *next / 2;
                             if cell_index < header.n_cells {
-                                match header.cell_pointer(page, cell_index) {
+                                match header.cell_pointer(page.as_slice(), cell_index) {
                                     Ok(pointer) => {
-                                        let cell = page[pointer..].to_vec();
+                                        let cell = page.as_slice()[pointer..].to_vec();
                                         *next += 1;
                                         Step::Emit(cell)
                                     }
@@ -589,7 +590,7 @@ impl<'p> Cursor<'p> {
             match self.stack.last_mut()? {
                 Frame::Interior { page, header, next } => {
                     if *next <= header.n_cells {
-                        let child = match child_at(page, *header, *next) {
+                        let child = match child_at(page.as_slice(), *header, *next) {
                             Ok(child) => child,
                             Err(err) => return Some(Err(err)),
                         };
@@ -609,15 +610,15 @@ impl<'p> Cursor<'p> {
                     let index = *cell;
                     *cell += 1;
                     let usable = self.pager.header().usable_size();
-                    let pointer = match header.cell_pointer(page, index) {
+                    let pointer = match header.cell_pointer(page.as_slice(), index) {
                         Ok(pointer) => pointer,
                         Err(err) => return Some(Err(err)),
                     };
-                    let cell = &page[pointer..];
+                    let cell_bytes = &page.as_slice()[pointer..];
                     return Some(match self.kind {
-                        CursorKind::Table => read_table_leaf_cell(self.pager, usable, cell)
+                        CursorKind::Table => read_table_leaf_cell(self.pager, usable, cell_bytes)
                             .map(|(rowid, payload)| (Some(rowid), payload)),
-                        CursorKind::Index => read_index_leaf_cell(self.pager, usable, cell)
+                        CursorKind::Index => read_index_leaf_cell(self.pager, usable, cell_bytes)
                             .map(|payload| (None, payload)),
                     });
                 }
@@ -626,10 +627,10 @@ impl<'p> Cursor<'p> {
     }
 
     fn descend(&mut self, pgno: u32) -> Result<()> {
-        let page = self.pager.read_page(pgno)?;
-        let header = PageHeader::parse(&page, pgno)?;
+        let page = self.pager.read_page_shared(pgno)?;
+        let header = PageHeader::parse(page.as_slice(), pgno)?;
         let usable = self.pager.header().usable_size();
-        header.validate(&page, usable)?;
+        header.validate(page.as_slice(), usable)?;
         let frame = if header.kind == self.kind.leaf() {
             Frame::Leaf {
                 page,
@@ -672,11 +673,11 @@ impl<'p> Cursor<'p> {
             if !self.visited.insert(pgno) {
                 return Err(Error::InvalidDatabase("b-tree page referenced twice"));
             }
-            let page = self.pager.read_page(pgno)?;
-            let header = PageHeader::parse(&page, pgno)?;
+            let page = self.pager.read_page_shared(pgno)?;
+            let header = PageHeader::parse(page.as_slice(), pgno)?;
 
             let usable = self.pager.header().usable_size();
-            header.validate(&page, usable)?;
+            header.validate(page.as_slice(), usable)?;
             if header.kind == self.kind.leaf() {
                 let depth = self.stack.len() + 1;
                 match self.leaf_depth {
@@ -693,7 +694,7 @@ impl<'p> Cursor<'p> {
                     usable,
                     self.kind,
                     probe,
-                    &page,
+                    page.as_slice(),
                     header,
                     false,
                     key_info,
@@ -710,12 +711,12 @@ impl<'p> Cursor<'p> {
                 usable,
                 self.kind,
                 probe,
-                &page,
+                page.as_slice(),
                 header,
                 true,
                 key_info,
             )?;
-            let child = child_at(&page, header, chosen)?;
+            let child = child_at(page.as_slice(), header, chosen)?;
             let next = if self.kind == CursorKind::Index {
                 chosen * 2 + 1
             } else {
@@ -816,17 +817,17 @@ pub fn max_rowid(pager: &mut Pager, root: u32) -> Result<Option<i64>> {
         if !visited.insert(pgno) {
             return Err(Error::InvalidDatabase("b-tree page referenced twice"));
         }
-        let page = pager.read_page(pgno)?;
-        let header = PageHeader::parse(&page, pgno)?;
+        let page = pager.read_page_shared(pgno)?;
+        let header = PageHeader::parse(page.as_slice(), pgno)?;
         let usable = pager.header().usable_size();
-        header.validate(&page, usable)?;
+        header.validate(page.as_slice(), usable)?;
         match header.kind {
             PAGE_LEAF_TABLE => {
                 if header.n_cells == 0 {
                     return Ok(None);
                 }
-                let pointer = header.cell_pointer(&page, header.n_cells - 1)?;
-                let cell = &page[pointer..];
+                let pointer = header.cell_pointer(page.as_slice(), header.n_cells - 1)?;
+                let cell = &page.as_slice()[pointer..];
                 let (_, offset) = varint::read(cell)?;
                 let rest = cell
                     .get(offset..)
@@ -834,7 +835,7 @@ pub fn max_rowid(pager: &mut Pager, root: u32) -> Result<Option<i64>> {
                 let (rowid, _) = varint::read(rest)?;
                 return Ok(Some(rowid.cast_signed()));
             }
-            PAGE_INTERIOR_TABLE => pgno = read_be_u32(&page, header.header_offset + 8)?,
+            PAGE_INTERIOR_TABLE => pgno = read_be_u32(page.as_slice(), header.header_offset + 8)?,
             _ => return Err(Error::InvalidDatabase("expected a table b-tree")),
         }
     }
