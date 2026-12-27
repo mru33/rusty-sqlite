@@ -1435,31 +1435,12 @@ fn sha3_query(hash: &mut cli::sha3::Sha3, sql: &str, rows: &[Vec<Value>]) {
     }
 }
 
-/// Runs the query behind one `.sha3sum` table, returning its rows. The schema
-/// is read directly so the hash does not depend on how the engine renders it.
+/// Runs the query behind one `.sha3sum` table, returning its rows.
 fn sha3_table_rows(
     pager: &mut Pager,
     table: &Sha3Table,
-    schema_entries: &[schema::SchemaEntry],
+    _schema_entries: &[schema::SchemaEntry],
 ) -> rusty_sqlite::Result<Vec<Vec<Value>>> {
-    if table.label == "sqlite_schema" {
-        let mut entries: Vec<&schema::SchemaEntry> = schema_entries.iter().collect();
-        entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-        return Ok(entries
-            .iter()
-            .map(|entry| {
-                vec![
-                    Value::Text(entry.kind.clone()),
-                    Value::Text(entry.name.clone()),
-                    Value::Text(entry.table_name.clone()),
-                    entry
-                        .sql
-                        .as_ref()
-                        .map_or(Value::Null, |sql| Value::Text(sql.clone())),
-                ]
-            })
-            .collect());
-    }
     let mut rows = Vec::new();
     for result in executor::execute_all_with_params(
         pager,
