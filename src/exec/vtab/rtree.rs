@@ -369,7 +369,7 @@ impl RtreeTable {
             let max = coords[pair * 2 + 1];
             if min > max {
                 let names = &self.coord_names[pair];
-                return Err(Error::Constraint(format!(
+                return Err(Error::Message(format!(
                     "rtree constraint failed: {}.({}<={})",
                     self.name, names.min, names.max
                 )));
@@ -398,7 +398,7 @@ impl RtreeTable {
                 };
                 if let Some(index) = self.position(rowid) {
                     if !replace {
-                        return Err(Error::Constraint(format!(
+                        return Err(Error::Message(format!(
                             "UNIQUE constraint failed: {}.id",
                             self.name
                         )));
@@ -425,7 +425,7 @@ impl RtreeTable {
                     && let Some(index) = self.position(rowid)
                 {
                     if !replace {
-                        return Err(Error::Constraint(format!(
+                        return Err(Error::Message(format!(
                             "UNIQUE constraint failed: {}.id",
                             self.name
                         )));
@@ -436,7 +436,7 @@ impl RtreeTable {
                     self.entries[index] = Entry { rowid, coords, aux };
                 } else if let Some(index) = self.position(rowid) {
                     if !replace {
-                        return Err(Error::Constraint(format!(
+                        return Err(Error::Message(format!(
                             "UNIQUE constraint failed: {}.id",
                             self.name
                         )));
@@ -492,7 +492,7 @@ impl RtreeTable {
                 && let Some(index) = self.position(rowid)
             {
                 if !replace {
-                    return Err(Error::Constraint(format!(
+                    return Err(Error::Message(format!(
                         "UNIQUE constraint failed: {}.rowid",
                         self.name
                     )));
@@ -507,7 +507,7 @@ impl RtreeTable {
                 };
             } else if let Some(index) = self.position(rowid) {
                 if !replace {
-                    return Err(Error::Constraint(format!(
+                    return Err(Error::Message(format!(
                         "UNIQUE constraint failed: {}.rowid",
                         self.name
                     )));
@@ -526,7 +526,7 @@ impl RtreeTable {
             }
         } else if let Some(index) = self.position(rowid) {
             if !replace {
-                return Err(Error::Constraint(format!(
+                return Err(Error::Message(format!(
                     "UNIQUE constraint failed: {}.rowid",
                     self.name
                 )));
