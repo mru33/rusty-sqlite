@@ -107,17 +107,71 @@ impl TableSchema {
                     decl_type.clear();
                     Hidden::Hidden
                 } else if decl_type.len() > 6 && decl_type.to_ascii_uppercase().ends_with("HIDDEN") {
-                    // The parser may concatenate type tokens, e.g. "INTEGER HIDDEN"
-                    // becomes "INTEGERHIDDEN". Strip the trailing HIDDEN marker.
-                    decl_type.truncate(decl_type.len() - 6);
-                    let trimmed = decl_type.trim_end().len();
-                    decl_type.truncate(trimmed);
-                    Hidden::Hidden
+                    let before = decl_type.as_bytes()[decl_type.len() - 7];
+                    let is_boundary = if !before.is_ascii_alphabetic() {
+                        true
+                    } else {
+                        // Parser may concatenate tokens (e.g. INTEGER+HIDDEN ->
+                        // "INTEGERHIDDEN"). Only strip when the prefix is a known
+                        // type name; a single identifier like "MYHIDDEN" must keep
+                        // its type and remain visible.
+                        matches!(
+                            decl_type[..decl_type.len() - 6].to_ascii_uppercase().as_str(),
+                            "INT"
+                                | "INTEGER"
+                                | "TEXT"
+                                | "BLOB"
+                                | "REAL"
+                                | "NUMERIC"
+                                | "ANY"
+                                | "BIGINT"
+                                | "SMALLINT"
+                                | "TINYINT"
+                                | "DOUBLE"
+                                | "FLOAT"
+                                | "BOOLEAN"
+                                | "DATE"
+                                | "DATETIME"
+                        )
+                    };
+                    if is_boundary {
+                        decl_type.truncate(decl_type.len() - 6);
+                        let trimmed = decl_type.trim_end().len();
+                        decl_type.truncate(trimmed);
+                        Hidden::Hidden
+                    } else {
+                        Hidden::No
+                    }
                 } else if decl_type.len() > 6 && decl_type.to_ascii_uppercase().starts_with("HIDDEN") {
-                    // The parser may concatenate type tokens, e.g. "HIDDEN INTEGER"
-                    // becomes "HIDDENINTEGER". Strip the leading HIDDEN marker.
-                    decl_type = decl_type[6..].trim_end().to_owned();
-                    Hidden::Hidden
+                    let after = decl_type.as_bytes()[6];
+                    let is_boundary = if !after.is_ascii_alphabetic() {
+                        true
+                    } else {
+                        matches!(
+                            decl_type[6..].to_ascii_uppercase().as_str(),
+                            "INT"
+                                | "INTEGER"
+                                | "TEXT"
+                                | "BLOB"
+                                | "REAL"
+                                | "NUMERIC"
+                                | "ANY"
+                                | "BIGINT"
+                                | "SMALLINT"
+                                | "TINYINT"
+                                | "DOUBLE"
+                                | "FLOAT"
+                                | "BOOLEAN"
+                                | "DATE"
+                                | "DATETIME"
+                        )
+                    };
+                    if is_boundary {
+                        decl_type = decl_type[6..].trim_start().to_owned();
+                        Hidden::Hidden
+                    } else {
+                        Hidden::No
+                    }
                 } else {
                     Hidden::No
                 };
