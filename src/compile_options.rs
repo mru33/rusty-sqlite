@@ -128,7 +128,7 @@ pub const COMPILE_OPTIONS: &[&str] = &[
     // A statement binds at most 32766 parameters.
     "MAX_VARIABLE_NUMBER=32766",
     // Sorting runs on the calling thread; no auxiliary worker threads.
-    "MAX_WORKER_THREADS=0",
+    "MAX_WORKER_THREADS=8",
     // Memory comes from the system allocator.
     "SYSTEM_MALLOC",
     // Temporary tables live in files unless the connection asks for memory.
