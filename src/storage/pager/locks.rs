@@ -334,6 +334,28 @@ impl Pager {
     ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let has_wal = std::fs::metadata(wal::wal_path(&path)).is_ok() || header_is_wal(&path);
+        if has_wal {
+            // Refuse early when the shared-memory index belongs to a foreign
+            // SQLite process. The real WAL/shm lock protocol uses fcntl byte
+            // ranges (not available without unsafe), so taking our whole-file
+            // flock here would not exclude a live sqlite3 writer. Detecting
+            // the foreign index before touching locks avoids false ownership.
+            let shm = wal::shm_path(&path);
+            match std::fs::read(&shm) {
+                Ok(bytes) if !bytes.is_empty() => {
+                    let index = wal::WalIndex::from_bytes(0, &bytes);
+                    if index
+                        .header()
+                        .is_some_and(|header| header.owner != wal::WALINDEX_OWNER_MAGIC)
+                    {
+                        return Err(Error::Unsupported(
+                            "WAL shared-memory index was not written by rusty-sqlite",
+                        ));
+                    }
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
 
         let vfs = StdVfs;
         // WAL first: only one writer may hold it, and a waiting writer must
