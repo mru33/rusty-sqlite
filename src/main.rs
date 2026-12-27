@@ -6266,8 +6266,12 @@ fn recover_table_rows(pager: &mut Pager, entry: &schema::SchemaEntry) -> rusty_s
         let values: Vec<String> = row
             .iter()
             .map(|value| match value {
-                // The recover output spells blob literals with a capital X.
-                Value::Blob(_) => quote_value(value, "NULL").replacen("x'", "X'", 1),
+                // The recover output spells blob literals with a capital X and
+                // uppercase hex digits, like the reference shell.
+                Value::Blob(bytes) => {
+                    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+                    format!("X'{hex}'")
+                }
                 _ => quote_value(value, "NULL"),
             })
             .collect();
