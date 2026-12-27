@@ -229,7 +229,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
 
 fn needed_column_mask(info: &TableInfo, needed: Option<&NeededColumns>) -> Option<Vec<bool>> {
     let needed = needed?;
-    if needed.wildcard || needed.unsupported {
+    if needed.wildcard || needed.unsupported || needed.cond_unsupported {
         return None;
     }
     let def = info.def.as_ref()?;
@@ -239,9 +239,14 @@ fn needed_column_mask(info: &TableInfo, needed: Option<&NeededColumns>) -> Optio
     let mut mask = vec![false; info.columns.len()];
     let mut any = false;
     for (index, name) in info.columns.iter().enumerate() {
+        // Join-condition columns are read against the scanned rows too, so
+        // they must survive projection. A condition name that maps to no
+        // column of this table is simply not read from its payload (rowid
+        // pseudo-references resolve from the cursor, not the record).
         if needed
             .names
             .iter()
+            .chain(&needed.cond_names)
             .any(|needle| needle.eq_ignore_ascii_case(name))
         {
             mask[index] = true;
@@ -610,6 +615,13 @@ pub(in crate::exec) struct NeededColumns {
     /// Lower-case FROM names of the outer query, used to tell correlated
     /// subquery references from columns local to the subquery.
     outer_tables: BTreeSet<String>,
+    /// Columns read only by join conditions (`ON`/`USING`). They never appear
+    /// in the planner's covering-index view of the query, but a projected row
+    /// decode must still materialise them or join keys would read as NULL.
+    cond_names: BTreeSet<String>,
+    /// A join condition the collector cannot enumerate (e.g. `NATURAL`), so
+    /// row projection has to fall back to decoding every column.
+    cond_unsupported: bool,
 }
 
 impl NeededColumns {
@@ -620,6 +632,26 @@ impl NeededColumns {
             let name = table_ref.display_name();
             if !name.is_empty() {
                 needed.outer_tables.insert(name.to_ascii_lowercase());
+            }
+            // Join conditions are evaluated against the scanned rows, so the
+            // columns they read have to survive a projected decode even though
+            // they are not part of the planner's covering-index view.
+            if table_ref.natural {
+                needed.cond_unsupported = true;
+            }
+            match &table_ref.constraint {
+                JoinConstraint::On(expr) => {
+                    let mut cond = Self::default();
+                    cond.add(expr);
+                    if cond.wildcard || cond.unsupported {
+                        needed.cond_unsupported = true;
+                    }
+                    needed.cond_names.extend(cond.names);
+                }
+                JoinConstraint::Using(columns) => {
+                    needed.cond_names.extend(columns.iter().cloned());
+                }
+                JoinConstraint::None => {}
             }
         }
         for item in &select.items {
