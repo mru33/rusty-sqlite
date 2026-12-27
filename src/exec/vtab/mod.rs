@@ -225,14 +225,61 @@ fn insert_width_error(table: &str, expected: usize, found: usize, named: bool) -
 }
 
 /// Executes an INSERT against a virtual table.
+fn eval_returning_vtab(
+    pager: &mut Pager,
+    items: &[SelectItem],
+    table_name: &str,
+    schema: &TableSchema,
+    values: &[Value],
+    rowid: Option<i64>,
+) -> Result<Vec<Value>> {
+    let columns: Vec<String> = schema.columns.iter().map(|column| column.name.clone()).collect();
+    let collations = vec![Collation::Binary; columns.len()];
+    let affinities: Vec<Affinity> = schema
+        .columns
+        .iter()
+        .map(|column| affinity_of(&column.decl_type))
+        .collect();
+    let hidden = vec![false; schema.columns.len()];
+    let table_row = TableRow {
+        name: table_name,
+        columns: &columns,
+        values,
+        collations: &collations,
+        affinities: &affinities,
+        rowid,
+        has_rowid: rowid.is_some(),
+        hidden: &hidden,
+        merged: vec![None; columns.len()],
+        aux: None,
+    };
+    let tables = [table_row];
+    let context = RowContext::new(&tables);
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Wildcard(qualifier) => {
+                if let Some(qualifier) = qualifier
+                    && !qualifier.eq_ignore_ascii_case(table_name)
+                {
+                    return Err(Error::TableNotFound(qualifier.clone()));
+                }
+                out.extend(values.iter().cloned());
+            }
+            SelectItem::Expr { expr, .. } => {
+                let mut hooks = crate::exec::executor::ExecutorHooks { pager: &mut *pager };
+                out.push(eval::eval_with(expr, &context, &mut hooks)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(in crate::exec) fn execute_insert_virtual(
     pager: &mut Pager,
     vtab: &VTabInfo,
     insert: &Insert,
 ) -> Result<QueryResult> {
-    if !insert.returning.is_empty() {
-        return Err(Error::Unsupported("RETURNING on a virtual table"));
-    }
     if insert.with.is_some() {
         let mut resolved = insert.clone();
         crate::exec::executor::resolve_insert_ctes(&mut resolved)?;
@@ -300,15 +347,30 @@ pub(in crate::exec) fn execute_insert_virtual(
     let ignore = matches!(insert.conflict, Some(ConflictAction::Ignore));
     let mut table = write_instance(pager, vtab)?;
     table.begin_batch()?;
+    let mut returned = Vec::new();
     let mut outcome = Ok(());
     for (rowid, values) in rows {
-        let mut args = vec![Value::Null, rowid];
-        args.extend(values);
+        let mut args = vec![Value::Null, rowid.clone()];
+        args.extend(values.clone());
         match table.update_with_conflict(pager, &args, replace) {
             Ok(new_rowid) => {
                 eval::record_row_change();
-                if let Some(rowid) = new_rowid {
-                    eval::record_last_insert(rowid);
+                if let Some(rid) = new_rowid {
+                    eval::record_last_insert(rid);
+                }
+                if !insert.returning.is_empty() {
+                    let actual_rowid = new_rowid.or_else(|| match &rowid {
+                        Value::Integer(i) => Some(*i),
+                        _ => None,
+                    });
+                    returned.push(eval_returning_vtab(
+                        pager,
+                        &insert.returning,
+                        &vtab.table,
+                        &schema,
+                        &values,
+                        actual_rowid,
+                    )?);
                 }
             }
             Err(error) if ignore && is_ignorable_conflict(&error) => {}
@@ -322,9 +384,24 @@ pub(in crate::exec) fn execute_insert_virtual(
     pager.put_virtual_table(&vtab.table, table);
     outcome?;
     flushed?;
+    let columns = if insert.returning.is_empty() {
+        Vec::new()
+    } else {
+        let schema_cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+        let mut out = Vec::new();
+        for item in &insert.returning {
+            match item {
+                SelectItem::Wildcard(_) => out.extend(schema_cols.iter().cloned()),
+                SelectItem::Expr { expr, alias } => {
+                    out.push(alias.clone().unwrap_or_else(|| expr.to_string()));
+                }
+            }
+        }
+        out
+    };
     Ok(QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
+        columns,
+        rows: returned,
     })
 }
 
