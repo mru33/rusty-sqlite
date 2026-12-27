@@ -177,6 +177,94 @@ pub(in crate::exec) fn decode_row(
     Ok(values)
 }
 
+/// Reusable scratch for projected row decode, avoiding per-row allocations.
+pub(in crate::exec) struct ProjectedDecodeScratch {
+    layout: Vec<usize>,
+    affinities: Vec<Affinity>,
+    targets: Vec<record::FieldTarget>,
+    ncols: usize,
+}
+
+impl ProjectedDecodeScratch {
+    pub(in crate::exec) fn new(def: &TableDef, needed: &[bool]) -> Self {
+        let layout = stored_layout(def);
+        let affinities = column_affinities(def);
+        let mut targets = Vec::new();
+        let mut seen_col = vec![false; def.columns.len()];
+        for (position, &column) in layout.iter().enumerate() {
+            if seen_col[column] {
+                continue;
+            }
+            seen_col[column] = true;
+            if needed.get(column).copied().unwrap_or(true) {
+                targets.push(record::FieldTarget {
+                    field: position,
+                    out: column,
+                });
+            }
+        }
+        Self {
+            layout,
+            affinities,
+            targets,
+            ncols: def.columns.len(),
+        }
+    }
+
+    /// Decodes into `out`, which must be pre-filled with NULLs and have one
+    /// slot per declared column.
+    pub(in crate::exec) fn decode_row_projected_into(
+        &self,
+        def: &TableDef,
+        payload: &[u8],
+        encoding: TextEncoding,
+        rowid: Option<i64>,
+        needed: &[bool],
+        out: &mut [Value],
+    ) -> Result<()> {
+        debug_assert_eq!(out.len(), self.ncols);
+        record::decode_projected_with(payload, &self.targets, out, encoding)?;
+
+        // Defaults for missing trailing stored columns (only if needed).
+        if def
+            .defaults
+            .iter()
+            .any(|(target, _)| needed.get(*target).copied().unwrap_or(true))
+        {
+            let field_count = record::field_count(payload)?;
+            for &column in self.layout.iter().skip(field_count) {
+                if !needed.get(column).copied().unwrap_or(true) {
+                    continue;
+                }
+                if let Some((_, expr)) =
+                    def.defaults.iter().find(|(target, _)| *target == column)
+                {
+                    out[column] =
+                        eval_constant(expr)?.apply_affinity(self.affinities[column]);
+                }
+            }
+        }
+        if let Some(rowid) = rowid
+            && let Some(index) = def.columns.iter().position(|column| column.rowid_alias)
+            && needed.get(index).copied().unwrap_or(true)
+        {
+            out[index] = Value::Integer(rowid);
+        }
+        for (index, affinity) in self.affinities.iter().enumerate() {
+            if !needed.get(index).copied().unwrap_or(true) {
+                continue;
+            }
+            if *affinity == Affinity::Real
+                && let Value::Integer(integer) = &out[index]
+            {
+                out[index] = Value::Real(*integer as f64);
+            }
+        }
+        // No generated columns by caller contract.
+        Ok(())
+    }
+}
+
 /// Like [`decode_row`] but decodes only stored columns marked in `needed`.
 ///
 /// `needed` has one entry per declared column. Unneeded columns are left as
@@ -190,54 +278,9 @@ pub(in crate::exec) fn decode_row_projected(
     rowid: Option<i64>,
     needed: &[bool],
 ) -> Result<Vec<Value>> {
-    let layout = stored_layout(def);
+    let scratch = ProjectedDecodeScratch::new(def, needed);
     let mut values = vec![Value::Null; def.columns.len()];
-    let mut targets = Vec::new();
-    let mut seen_col = vec![false; def.columns.len()];
-    for (position, &column) in layout.iter().enumerate() {
-        if seen_col[column] {
-            continue;
-        }
-        seen_col[column] = true;
-        if needed.get(column).copied().unwrap_or(true) {
-            targets.push(record::FieldTarget {
-                field: position,
-                out: column,
-            });
-        }
-    }
-    record::decode_projected_with(payload, &targets, &mut values, encoding)?;
-
-    let affinities = column_affinities(def);
-    // Defaults for missing trailing stored columns (only if needed).
-    if def.defaults.iter().any(|(target, _)| needed.get(*target).copied().unwrap_or(true)) {
-        let field_count = record::field_count(payload)?;
-        for &column in layout.iter().skip(field_count) {
-            if !needed.get(column).copied().unwrap_or(true) {
-                continue;
-            }
-            if let Some((_, expr)) = def.defaults.iter().find(|(target, _)| *target == column) {
-                values[column] = eval_constant(expr)?.apply_affinity(affinities[column]);
-            }
-        }
-    }
-    if let Some(rowid) = rowid
-        && let Some(index) = def.columns.iter().position(|column| column.rowid_alias)
-        && needed.get(index).copied().unwrap_or(true)
-    {
-        values[index] = Value::Integer(rowid);
-    }
-    for (index, affinity) in affinities.iter().enumerate() {
-        if !needed.get(index).copied().unwrap_or(true) {
-            continue;
-        }
-        if *affinity == Affinity::Real
-            && let Value::Integer(integer) = values[index]
-        {
-            values[index] = Value::Real(integer as f64);
-        }
-    }
-    // No generated columns by caller contract.
+    scratch.decode_row_projected_into(def, payload, encoding, rowid, needed, &mut values)?;
     Ok(values)
 }
 

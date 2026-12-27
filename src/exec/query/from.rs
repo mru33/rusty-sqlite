@@ -346,12 +346,31 @@ pub(in crate::exec) fn scan_table(
         table::check_root_page(pager, info.root)?;
         let encoding = pager.header().text_encoding;
         let mask = needed_column_mask(info, needed);
+        let mut scratch = match (info.def.as_ref(), mask.as_deref()) {
+            (Some(def), Some(mask)) => Some((
+                super::super::ProjectedDecodeScratch::new(def, mask),
+                vec![Value::Null; def.columns.len()],
+            )),
+            _ => None,
+        };
         let mut cursor = crate::storage::btree::TableCursor::new(pager, info.root)?;
         while let Some(row) = cursor.next_row() {
             let (rowid, payload) = row?;
             let values = match (info.def.as_ref(), mask.as_deref()) {
                 (Some(def), Some(mask)) => {
-                    decode_row_projected(def, &payload, encoding, Some(rowid), mask)?
+                    let (scratch, buf) = scratch
+                        .as_mut()
+                        .expect("projected decode scratch initialized");
+                    buf.fill(Value::Null);
+                    scratch.decode_row_projected_into(
+                        def,
+                        &payload,
+                        encoding,
+                        Some(rowid),
+                        mask,
+                        buf,
+                    )?;
+                    std::mem::replace(buf, vec![Value::Null; def.columns.len()])
                 }
                 (Some(def), None) => {
                     decode_row(def, &record::parse_with(&payload, encoding)?, Some(rowid))?
@@ -367,6 +386,13 @@ pub(in crate::exec) fn scan_table(
         table::check_root_page(pager, info.root)?;
         let encoding = pager.header().text_encoding;
         let mask = needed_column_mask(info, needed);
+        let mut scratch = match (info.def.as_ref(), mask.as_deref()) {
+            (Some(def), Some(mask)) => Some((
+                super::super::ProjectedDecodeScratch::new(def, mask),
+                vec![Value::Null; def.columns.len()],
+            )),
+            _ => None,
+        };
         let mut cursor = match start {
             Some(start) => crate::storage::btree::TableCursor::seek(pager, info.root, start)?,
             None => crate::storage::btree::TableCursor::new(pager, info.root)?,
@@ -380,7 +406,19 @@ pub(in crate::exec) fn scan_table(
             }
             let values = match (info.def.as_ref(), mask.as_deref()) {
                 (Some(def), Some(mask)) => {
-                    decode_row_projected(def, &payload, encoding, Some(rowid), mask)?
+                    let (scratch, buf) = scratch
+                        .as_mut()
+                        .expect("projected decode scratch initialized");
+                    buf.fill(Value::Null);
+                    scratch.decode_row_projected_into(
+                        def,
+                        &payload,
+                        encoding,
+                        Some(rowid),
+                        mask,
+                        buf,
+                    )?;
+                    std::mem::replace(buf, vec![Value::Null; def.columns.len()])
                 }
                 (Some(def), None) => {
                     decode_row(def, &record::parse_with(&payload, encoding)?, Some(rowid))?
