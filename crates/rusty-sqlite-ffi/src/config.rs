@@ -75,6 +75,26 @@ pub const SQLITE_DBCONFIG_TRUSTED_SCHEMA: c_int = 1017;
 pub const SQLITE_DBCONFIG_STMT_SCANSTATUS: c_int = 1018;
 pub const SQLITE_DBCONFIG_REVERSE_SCANORDER: c_int = 1019;
 
+/// Hard upper bounds for each limit, matching a normal SQLite build
+/// (`SQLITE_MAX_*`).
+const HARD_LIMITS: [c_int; LIMIT_COUNT] = [
+    1_000_000_000,
+    1_000_000_000,
+    2000,
+    1000,
+    500,
+    250_000_000,
+    1000,
+    10,
+    50_000,
+    32_766,
+    1000,
+    8,
+];
+
+/// Minimum allowed value for `SQLITE_LIMIT_LENGTH`.
+const MIN_LENGTH_LIMIT: c_int = 30;
+
 /// The default limits, matching a normal SQLite build.
 pub(crate) fn default_limits() -> [c_int; LIMIT_COUNT] {
     [
@@ -257,7 +277,13 @@ pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, id: c_int, new_value: c
         return -1;
     };
     if new_value >= 0 {
-        db.limits[index] = new_value;
+        let mut value = new_value;
+        if value > HARD_LIMITS[index] {
+            value = HARD_LIMITS[index];
+        } else if id == SQLITE_LIMIT_LENGTH && value < MIN_LENGTH_LIMIT {
+            value = MIN_LENGTH_LIMIT;
+        }
+        db.limits[index] = value;
     }
     old
 }

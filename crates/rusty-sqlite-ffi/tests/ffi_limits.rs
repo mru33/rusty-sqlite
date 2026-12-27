@@ -151,3 +151,39 @@ fn limits_are_enforced_while_preparing() {
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }
 }
+
+#[test]
+fn limit_clamps_to_hard_bounds_like_sqlite() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+
+        // Above the hard max clamps to the hard max.
+        let old = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 2_147_483_647);
+        assert_eq!(old, 1_000_000_000);
+        assert_eq!(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1), 1_000_000_000);
+
+        // LENGTH has a minimum floor of 30 (SQLITE_MIN_LENGTH).
+        let old = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 0);
+        assert_eq!(old, 1_000_000_000);
+        assert_eq!(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1), 30);
+        let old = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 1);
+        assert_eq!(old, 30);
+        assert_eq!(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1), 30);
+
+        // Other limits accept 0 (no LENGTH-style floor).
+        let old = sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, 0);
+        assert_eq!(old, 1_000_000_000);
+        assert_eq!(sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, -1), 0);
+
+        // Worker threads clamp to hard max 8.
+        let old = sqlite3_limit(db, rusty_sqlite_ffi::SQLITE_LIMIT_WORKER_THREADS, 999);
+        assert_eq!(old, 0);
+        assert_eq!(
+            sqlite3_limit(db, rusty_sqlite_ffi::SQLITE_LIMIT_WORKER_THREADS, -1),
+            8
+        );
+
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
