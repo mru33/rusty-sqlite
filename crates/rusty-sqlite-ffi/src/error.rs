@@ -156,7 +156,7 @@ pub(crate) fn errstr_bytes(code: c_int) -> &'static [u8] {
     match code {
         SQLITE_OK => b"not an error\0",
         SQLITE_ERROR => b"SQL logic error\0",
-        SQLITE_INTERNAL => b"internal logic error\0",
+        SQLITE_INTERNAL => b"unknown error\0",
         SQLITE_PERM => b"access permission denied\0",
         SQLITE_ABORT => b"query aborted\0",
         SQLITE_BUSY => b"database is locked\0",
@@ -169,11 +169,19 @@ pub(crate) fn errstr_bytes(code: c_int) -> &'static [u8] {
         SQLITE_NOTFOUND => b"unknown operation\0",
         SQLITE_FULL => b"database or disk is full\0",
         SQLITE_CANTOPEN => b"unable to open database file\0",
+        15 => b"locking protocol\0",              // SQLITE_PROTOCOL
+        17 => b"database schema has changed\0",   // SQLITE_SCHEMA
         SQLITE_TOOBIG => b"string or blob too big\0",
         SQLITE_CONSTRAINT => b"constraint failed\0",
+        20 => b"datatype mismatch\0",             // SQLITE_MISMATCH
         SQLITE_MISUSE => b"bad parameter or other API misuse\0",
+        SQLITE_AUTH => b"authorization denied\0",
         SQLITE_RANGE => b"column index out of range\0",
         SQLITE_NOTADB => b"file is not a database\0",
+        27 => b"notification message\0",          // SQLITE_NOTICE
+        28 => b"warning message\0",               // SQLITE_WARNING
+        SQLITE_ROW => b"another row available\0",
+        SQLITE_DONE => b"no more rows available\0",
         _ => b"unknown error\0",
     }
 }

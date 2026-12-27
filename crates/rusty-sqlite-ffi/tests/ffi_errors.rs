@@ -7,7 +7,7 @@ use rusty_sqlite_ffi::{
     SQLITE_CONSTRAINT, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
     SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE,
     SQLITE_ERROR, SQLITE_NOMEM, SQLITE_OK, sqlite3, sqlite3_close, sqlite3_errcode,
-    sqlite3_error_offset, sqlite3_errmsg, sqlite3_exec, sqlite3_extended_errcode,
+    sqlite3_error_offset, sqlite3_errmsg, sqlite3_errstr, sqlite3_exec, sqlite3_extended_errcode,
     sqlite3_extended_result_codes, sqlite3_open, sqlite3_prepare_v2, sqlite3_stmt, sqlite3_step,
 };
 
@@ -184,5 +184,52 @@ fn null_handle_error_codes_match_sqlite_contract() {
                 .unwrap(),
             "out of memory"
         );
+    }
+}
+
+#[test]
+fn errstr_matches_sqlite_primary_codes() {
+    // Strings match SQLite 3.55 (sqlite3.c sqlite3ErrStr).
+    unsafe fn s(code: i32) -> String {
+        // SAFETY: sqlite3_errstr returns a static NUL-terminated string.
+        unsafe { CStr::from_ptr(sqlite3_errstr(code)) }
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+    // SAFETY: returns static strings.
+    unsafe {
+        assert_eq!(s(SQLITE_OK), "not an error");
+        assert_eq!(s(SQLITE_ERROR), "SQL logic error");
+        assert_eq!(s(2), "unknown error"); // SQLITE_INTERNAL
+        assert_eq!(s(3), "access permission denied"); // SQLITE_PERM
+        assert_eq!(s(4), "query aborted");
+        assert_eq!(s(5), "database is locked");
+        assert_eq!(s(6), "database table is locked");
+        assert_eq!(s(7), "out of memory");
+        assert_eq!(s(8), "attempt to write a readonly database");
+        assert_eq!(s(9), "interrupted");
+        assert_eq!(s(10), "disk I/O error");
+        assert_eq!(s(11), "database disk image is malformed");
+        assert_eq!(s(12), "unknown operation");
+        assert_eq!(s(13), "database or disk is full");
+        assert_eq!(s(14), "unable to open database file");
+        assert_eq!(s(15), "locking protocol");
+        assert_eq!(s(17), "database schema has changed");
+        assert_eq!(s(18), "string or blob too big");
+        assert_eq!(s(19), "constraint failed");
+        assert_eq!(s(20), "datatype mismatch");
+        assert_eq!(s(21), "bad parameter or other API misuse");
+        assert_eq!(s(23), "authorization denied");
+        assert_eq!(s(25), "column index out of range");
+        assert_eq!(s(26), "file is not a database");
+        assert_eq!(s(27), "notification message");
+        assert_eq!(s(28), "warning message");
+        assert_eq!(s(100), "another row available");
+        assert_eq!(s(101), "no more rows available");
+        // unknown / unmapped
+        assert_eq!(s(999), "unknown error");
+        // extended code masks to primary
+        assert_eq!(s(SQLITE_CONSTRAINT_PRIMARYKEY), "constraint failed");
     }
 }
