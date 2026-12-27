@@ -33,8 +33,92 @@ fn token_is_word(sql: &str, token: &Token, word: &str) -> bool {
         .is_some_and(|text| text.eq_ignore_ascii_case(word))
 }
 
+/// Whether `sql` ends inside a `--` line comment with no newline or an
+/// unterminated `/* ... */` block comment.
+fn ends_in_unterminated_comment(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if bytes.get(i) == Some(&b'\'') {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' | b'`' => {
+                let quote = b;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        i += 1;
+                        if bytes.get(i) == Some(&quote) {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'[' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b']' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                in_line_comment = true;
+                i += 2;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                in_block_comment = true;
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    in_line_comment || in_block_comment
+}
+
 /// Whether `sql` ends in a complete statement, like `sqlite3_complete`.
 fn complete(sql: &str) -> bool {
+    if ends_in_unterminated_comment(sql) {
+        return false;
+    }
     let Ok(tokens) = lexer::tokenize(sql) else {
         return false;
     };
@@ -155,7 +239,11 @@ pub unsafe extern "C" fn sqlite3_incomplete(sql: *const c_char) -> i64 {
                 .iter()
                 .all(|token| matches!(token.kind, TokenKind::Eof)) =>
         {
-            SQLITE_EMPTY
+            if ends_in_unterminated_comment(text) {
+                INCOMPLETE
+            } else {
+                SQLITE_EMPTY
+            }
         }
         Ok(_) if complete(text) => 0,
         _ => INCOMPLETE,

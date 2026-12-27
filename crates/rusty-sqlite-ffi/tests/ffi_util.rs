@@ -113,7 +113,12 @@ fn completeness() {
     unsafe {
         assert_eq!(sqlite3_complete(c("SELECT 1;").as_ptr()), 1);
         assert_eq!(sqlite3_complete(c("SELECT 1").as_ptr()), 0);
-        assert_eq!(sqlite3_complete(c("SELECT ';'; -- trailing").as_ptr()), 1);
+        // A `--` line comment is incomplete unless it ends with a newline.
+        assert_eq!(sqlite3_complete(c("SELECT ';'; -- trailing").as_ptr()), 0);
+        assert_eq!(sqlite3_complete(c("SELECT ';'; -- trailing\n").as_ptr()), 1);
+        // An unterminated block comment is incomplete; a closed one is not.
+        assert_eq!(sqlite3_complete(c("SELECT 1; /* block */").as_ptr()), 1);
+        assert_eq!(sqlite3_complete(c("SELECT 1; /* block").as_ptr()), 0);
         assert_eq!(sqlite3_complete(c("SELECT 'unterminated;").as_ptr()), 0);
         assert_eq!(
             sqlite3_complete(c("CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1;").as_ptr()),
@@ -126,14 +131,25 @@ fn completeness() {
 
         assert_eq!(sqlite3_incomplete(ptr::null()), i64::from(SQLITE_MISUSE));
         assert_eq!(
-            sqlite3_incomplete(c("  -- only a comment").as_ptr()),
+            sqlite3_incomplete(c("  -- only a comment\n").as_ptr()),
             SQLITE_EMPTY
         );
         assert_eq!(sqlite3_incomplete(c("SELECT 1;").as_ptr()), 0);
-        assert_eq!(
-            sqlite3_incomplete(c("SELECT 1").as_ptr()),
-            i64::from(SQLITE_ERROR)
-        );
+        let incomplete = sqlite3_incomplete(c("SELECT 1").as_ptr());
+        assert_ne!(incomplete, 0);
+        assert_ne!(incomplete, i64::from(SQLITE_EMPTY));
+        assert_eq!(incomplete & 0xff, i64::from(SQLITE_ERROR));
+        // An unterminated comment means incomplete, not "empty/comment-only".
+        let line = sqlite3_incomplete(c("-- comment").as_ptr());
+        assert_ne!(line, 0);
+        assert_ne!(line, i64::from(SQLITE_EMPTY));
+        assert_eq!(line & 0xff, i64::from(SQLITE_ERROR));
+        let block = sqlite3_incomplete(c("/* unterminated").as_ptr());
+        assert_ne!(block, 0);
+        assert_ne!(block, i64::from(SQLITE_EMPTY));
+        assert_eq!(block & 0xff, i64::from(SQLITE_ERROR));
+        assert_eq!(sqlite3_incomplete(c("-- comment\n").as_ptr()), i64::from(SQLITE_EMPTY));
+        assert_eq!(sqlite3_incomplete(c("/* comment */").as_ptr()), i64::from(SQLITE_EMPTY));
     }
 }
 
