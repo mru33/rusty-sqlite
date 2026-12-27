@@ -210,13 +210,29 @@ pub(in crate::exec) fn union_values(
     encoding: TextEncoding,
 ) -> Vec<Vec<Value>> {
     let mut rows = dedupe_values(left, collations, encoding);
+    let mut buckets: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let hash = hash_values_with(row, collations);
+        buckets.entry(hash).or_default().push(index);
+    }
     for row in dedupe_values(right, collations, encoding) {
-        match rows
-            .iter_mut()
-            .find(|existing| rows_equal(existing, &row, collations, encoding))
-        {
-            Some(existing) => *existing = row,
-            None => rows.push(row),
+        let hash = hash_values_with(&row, collations);
+        let mut found = None;
+        if let Some(indices) = buckets.get(&hash) {
+            for &index in indices {
+                if rows_equal(&rows[index], &row, collations, encoding) {
+                    found = Some(index);
+                    break;
+                }
+            }
+        }
+        match found {
+            Some(index) => rows[index] = row,
+            None => {
+                let index = rows.len();
+                rows.push(row);
+                buckets.entry(hash).or_default().push(index);
+            }
         }
     }
     rows
@@ -333,14 +349,20 @@ pub(in crate::exec) fn dedupe_values(
     collations: &[Collation],
     encoding: TextEncoding,
 ) -> Vec<Vec<Value>> {
-    let mut out: Vec<Vec<Value>> = Vec::new();
+    let mut out: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+    let mut buckets: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
     'row: for row in rows {
-        for existing in &out {
-            if rows_equal(existing, &row, collations, encoding) {
-                continue 'row;
+        let hash = hash_values_with(&row, collations);
+        if let Some(indices) = buckets.get(&hash) {
+            for &index in indices {
+                if rows_equal(&out[index], &row, collations, encoding) {
+                    continue 'row;
+                }
             }
         }
+        let index = out.len();
         out.push(row);
+        buckets.entry(hash).or_default().push(index);
     }
     out
 }

@@ -253,14 +253,20 @@ pub(in crate::exec) fn dedupe(
     collations: &[Collation],
     encoding: TextEncoding,
 ) -> Vec<KeyedRow> {
-    let mut out: Vec<KeyedRow> = Vec::new();
+    let mut out: Vec<KeyedRow> = Vec::with_capacity(rows.len());
+    let mut buckets: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
     'row: for entry in rows {
-        for existing in &out {
-            if values_equal_with(&existing.1, &entry.1, collations, encoding) {
-                continue 'row;
+        let hash = hash_values_with(&entry.1, collations);
+        if let Some(indices) = buckets.get(&hash) {
+            for &index in indices {
+                if values_equal_with(&out[index].1, &entry.1, collations, encoding) {
+                    continue 'row;
+                }
             }
         }
+        let index = out.len();
         out.push(entry);
+        buckets.entry(hash).or_default().push(index);
     }
     out
 }
