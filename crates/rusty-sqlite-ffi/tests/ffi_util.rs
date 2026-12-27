@@ -154,6 +154,43 @@ fn completeness() {
 }
 
 #[test]
+fn completeness_trigger_body_case_end_is_not_final_end() {
+    // SAFETY: every argument is a valid C string.
+    unsafe {
+        // CASE ... END inside a trigger body must not be mistaken for the
+        // trigger's final END; the statement is complete only after END;.
+        let incomplete_case = c(
+            "CREATE TRIGGER t AFTER INSERT ON x BEGIN \
+             SELECT CASE WHEN 1 THEN 1 END;",
+        );
+        let complete_case = c(
+            "CREATE TRIGGER t AFTER INSERT ON x BEGIN \
+             SELECT CASE WHEN 1 THEN 1 END; END;",
+        );
+        let incomplete_update = c(
+            "CREATE TRIGGER t AFTER INSERT ON x BEGIN \
+             UPDATE y SET a=CASE WHEN 1 THEN 2 END WHERE 1;",
+        );
+        let complete_update = c(
+            "CREATE TRIGGER t AFTER INSERT ON x BEGIN \
+             UPDATE y SET a=CASE WHEN 1 THEN 2 END WHERE 1; END;",
+        );
+
+        assert_eq!(sqlite3_complete(incomplete_case.as_ptr()), 0);
+        assert_eq!(sqlite3_complete(complete_case.as_ptr()), 1);
+        assert_eq!(sqlite3_complete(incomplete_update.as_ptr()), 0);
+        assert_eq!(sqlite3_complete(complete_update.as_ptr()), 1);
+
+        assert_ne!(
+            sqlite3_incomplete(incomplete_case.as_ptr()),
+            0,
+            "trigger body with CASE END but no final END must be incomplete"
+        );
+        assert_eq!(sqlite3_incomplete(complete_case.as_ptr()), 0);
+    }
+}
+
+#[test]
 fn keywords() {
     // SAFETY: the output pointers are writable and the text is a valid string.
     unsafe {

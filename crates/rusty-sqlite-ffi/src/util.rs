@@ -155,13 +155,23 @@ fn complete(sql: &str) -> bool {
         );
     }
     // Inside a CREATE TRIGGER a semicolon only terminates the statement after
-    // the body's END.
-    let mut in_body = false;
+    // the body's END. Track block depth so CASE ... END inside the body is not
+    // mistaken for the trigger's final END.
+    let mut body_depth: i32 = 0;
     for token in &meaningful[first..] {
         match &token.kind {
-            TokenKind::Keyword(Keyword::Begin) => in_body = true,
-            TokenKind::Keyword(Keyword::End) => in_body = false,
-            TokenKind::Punct(Punct::Semicolon) if !in_body => return true,
+            TokenKind::Keyword(Keyword::Begin) => {
+                body_depth += 1;
+            }
+            TokenKind::Keyword(Keyword::Case) if body_depth > 0 => {
+                body_depth += 1;
+            }
+            TokenKind::Keyword(Keyword::End) => {
+                if body_depth > 0 {
+                    body_depth -= 1;
+                }
+            }
+            TokenKind::Punct(Punct::Semicolon) if body_depth == 0 => return true,
             _ => {}
         }
     }
