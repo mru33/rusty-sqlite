@@ -450,8 +450,11 @@ fn statement_readonly(statement: &Statement) -> bool {
         | Statement::Release(_)
         | Statement::RollbackTo(_)
         | Statement::Attach(_)
-        | Statement::Detach(_) => true,
+        | Statement::Detach(_)
+        | Statement::Reindex { .. } => true,
         Statement::Pragma(pragma) => pragma.value.is_none(),
+        // EXPLAIN reports the readonlyness of the statement it describes.
+        Statement::Explain { statement, .. } => statement_readonly(statement),
         _ => false,
     }
 }
