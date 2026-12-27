@@ -55,8 +55,15 @@ pub struct Sha3 {
 
 impl Sha3 {
     /// Starts a hash with a 224, 256, 384 or 512 bit digest.
+    ///
+    /// Non-standard sizes follow the oracle's `sha3_agg()` rule: anything that
+    /// is not 224, 384 or 512 is treated as 256.
     pub fn new(bits: usize) -> Self {
-        let rate = (1600 - 2 * bits.next_multiple_of(32)) / 8;
+        let bits = match bits {
+            224 | 384 | 512 => bits,
+            _ => 256,
+        };
+        let rate = (1600 - 2 * bits) / 8;
         Self {
             lanes: [0; 25],
             rate,
