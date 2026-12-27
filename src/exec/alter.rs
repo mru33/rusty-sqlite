@@ -1310,7 +1310,7 @@ fn statement_scope_contains(tokens: &[Token], index: usize, table: &str) -> bool
                 in_from = true;
                 expect_table = true;
             }
-            TokenKind::Keyword(Keyword::Update) => expect_table = true,
+            TokenKind::Keyword(Keyword::Update | Keyword::Into) => expect_table = true,
             TokenKind::Keyword(
                 Keyword::Where
                 | Keyword::Group
