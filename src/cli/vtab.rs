@@ -59,7 +59,7 @@ fn fsdir_schema() -> TableSchema {
         Column::new("mode", ""),
         Column::new("mtime", ""),
         Column::new("data", ""),
-        Column::new("level", ""),
+        Column::new("level", "BLOB"),
         Column::hidden("path", ""),
         Column::hidden("dir", ""),
     ])
@@ -103,7 +103,7 @@ impl Table for FsdirTable {
         let mut path = None;
         let mut dir = None;
         let mut level = None;
-        let mut level_eq = false;
+        let mut level_op: Option<ConstraintOp> = None;
         for (position, constraint) in constraints.iter().enumerate() {
             if !constraint.usable {
                 continue;
@@ -111,11 +111,10 @@ impl Table for FsdirTable {
             match (constraint.column, constraint.op) {
                 (5, ConstraintOp::Eq) if path.is_none() => path = Some(position),
                 (6, ConstraintOp::Eq) if dir.is_none() => dir = Some(position),
-                (4, ConstraintOp::Eq | ConstraintOp::Le) if level.is_none() => {
+                (4, ConstraintOp::Eq | ConstraintOp::Le | ConstraintOp::Lt) if level.is_none() => {
                     level = Some(position);
-                    level_eq = true;
+                    level_op = Some(constraint.op);
                 }
-                (4, ConstraintOp::Lt) if level.is_none() => level = Some(position),
                 _ => {}
             }
         }
@@ -131,7 +130,12 @@ impl Table for FsdirTable {
         }
         if let Some(position) = level {
             info.used.push(position);
-            info.idx_num |= if level_eq { 0x08 } else { 0x04 };
+            info.idx_num |= match level_op {
+                Some(ConstraintOp::Lt) => 0x04,
+                Some(ConstraintOp::Eq) => 0x08,
+                Some(ConstraintOp::Le) => 0x10,
+                _ => 0,
+            };
         }
         Ok(info)
     }
@@ -179,22 +183,45 @@ impl Cursor for FsdirCursor {
         } else {
             None
         };
+        let mut min_level = 0i64;
         let mut max_level = 1_000_000_000i64;
-        if idx_num & 0x0c != 0
+        let mut impossible = false;
+        if idx_num & 0x1c != 0
             && let Some(bound) = args.get(arg)
         {
             match bound {
-                Value::Null => max_level = 1,
-                Value::Integer(number) => max_level = level_bound(*number as f64, idx_num),
-                Value::Real(number) => max_level = level_bound(*number, idx_num),
-                Value::Text(_) | Value::Blob(_) => {}
+                Value::Null => {
+                    // level = NULL is never true; level </<= NULL is never true.
+                    impossible = true;
+                }
+                Value::Integer(number) => {
+                    let (min, max) = level_bounds(*number as f64, idx_num);
+                    min_level = min;
+                    max_level = max;
+                }
+                Value::Real(number) => {
+                    let (min, max) = level_bounds(*number, idx_num);
+                    min_level = min;
+                    max_level = max;
+                }
+                Value::Text(_) | Value::Blob(_) => {
+                    // SQLite ordering: INTEGER < TEXT < BLOB. A level is INTEGER.
+                    if idx_num & 0x08 != 0 {
+                        // Eq: an integer is never equal to text/blob.
+                        impossible = true;
+                    }
+                    // Lt/Le: every integer is < text/blob, so no bound.
+                }
             }
+        }
+        if impossible {
+            return Ok(());
         }
         let (full, base_len) = match &base {
             Some(base) => (format!("{base}/{path}"), base.len() + 1),
             None => (path, 0),
         };
-        collect_fsdir(&full, base_len, 1, max_level, &mut self.rows)?;
+        collect_fsdir(&full, base_len, 1, max_level, min_level, &mut self.rows)?;
         Ok(())
     }
 
@@ -226,18 +253,38 @@ impl Cursor for FsdirCursor {
     }
 }
 
-/// Maximum level included for a `level` bound, mirroring shell.c.
-fn level_bound(limit: f64, idx_num: i64) -> i64 {
-    if limit < 1.0 {
-        1
-    } else if limit < 1.0e9 {
-        let mut max = limit as i64;
-        if idx_num & 0x08 != 0 || (max as f64) < limit {
-            max += 1;
+/// Minimum and maximum levels included for a numeric `level` bound.
+fn level_bounds(limit: f64, idx_num: i64) -> (i64, i64) {
+    if idx_num & 0x08 != 0 {
+        // Eq
+        if limit.fract() != 0.0 || !(1.0..1.0e9).contains(&limit) {
+            return (1, 0); // impossible
         }
-        max
+        let n = limit as i64;
+        (n, n)
+    } else if idx_num & 0x04 != 0 {
+        // Lt
+        if limit < 1.0 {
+            (1, 0)
+        } else if limit < 1.0e9 {
+            let max = if (limit as i64 as f64) < limit {
+                limit as i64
+            } else {
+                limit as i64 - 1
+            };
+            (0, max.max(0))
+        } else {
+            (0, 1_000_000_000)
+        }
     } else {
-        1_000_000_000
+        // Le
+        if limit < 1.0 {
+            (1, 0)
+        } else if limit < 1.0e9 {
+            (0, limit as i64)
+        } else {
+            (0, 1_000_000_000)
+        }
     }
 }
 
@@ -247,20 +294,23 @@ fn collect_fsdir(
     base_len: usize,
     level: i64,
     max_level: i64,
+    min_level: i64,
     rows: &mut Vec<FsdirRow>,
 ) -> rusty_sqlite::Result<()> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|_| Error::Message(format!("cannot stat file: {path}")))?;
-    let name = path.get(base_len..).unwrap_or(path).to_owned();
-    let data = entry_data(Path::new(path), &metadata);
-    rows.push(FsdirRow {
-        name,
-        mode: i64::from(metadata.mode()),
-        mtime: metadata.mtime(),
-        data,
-        level,
-    });
-    if metadata.is_dir() && level + 1 < max_level {
+    if level >= min_level && level <= max_level {
+        let name = path.get(base_len..).unwrap_or(path).to_owned();
+        let data = entry_data(Path::new(path), &metadata);
+        rows.push(FsdirRow {
+            name,
+            mode: i64::from(metadata.mode()),
+            mtime: metadata.mtime(),
+            data,
+            level,
+        });
+    }
+    if metadata.is_dir() && level < max_level {
         let entries = fs::read_dir(path)
             .map_err(|_| Error::Message(format!("cannot read directory: {path}")))?;
         for entry in entries {
@@ -271,7 +321,7 @@ fn collect_fsdir(
                 continue;
             }
             let child = format!("{path}/{}", name.to_string_lossy());
-            collect_fsdir(&child, base_len, level + 1, max_level, rows)?;
+            collect_fsdir(&child, base_len, level + 1, max_level, min_level, rows)?;
         }
     }
     Ok(())
