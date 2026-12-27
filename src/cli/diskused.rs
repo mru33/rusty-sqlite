@@ -206,7 +206,9 @@ fn accumulate(row: &mut SpaceUsed, stat: &Stat) {
 }
 
 fn is_autoindex(name: &str) -> bool {
-    name.len() >= 16 && name[..16].eq_ignore_ascii_case("sqlite_autoindex_")
+    const PREFIX: &str = "sqlite_autoindex_";
+    name.get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
 }
 
 /// Builds the `.diskused` report for `pager`, or returns the short message
