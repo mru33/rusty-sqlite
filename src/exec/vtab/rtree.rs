@@ -1368,7 +1368,7 @@ pub(in crate::exec) fn rtreecheck(pager: &mut Pager, args: &[Value]) -> Result<V
         {
             return Ok(Value::Text("Schema corrupt or not an rtree".to_owned()));
         }
-        return Err(Error::TableNotFound(table));
+        return Err(Error::Message("SQL logic error".to_owned()));
     };
     let kind = if vtab.module.eq_ignore_ascii_case("geopoly") {
         Kind::Geopoly
