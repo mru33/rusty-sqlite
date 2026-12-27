@@ -31,11 +31,31 @@ fn is_simple_ident(name: &str) -> bool {
 }
 
 fn replacement(name: &str, force_quote: bool) -> String {
-    if force_quote || !is_simple_ident(name) {
+    if force_quote || !is_simple_ident(name) || is_keyword_name(name) {
         quote_ident(name)
     } else {
         name.to_owned()
     }
+}
+
+fn is_keyword_name(name: &str) -> bool {
+    matches!(
+        lexer::tokenize(name),
+        Ok(tokens)
+            if matches!(
+                tokens.as_slice(),
+                [
+                    Token {
+                        kind: TokenKind::Keyword(_),
+                        ..
+                    },
+                    Token {
+                        kind: TokenKind::Eof,
+                        ..
+                    }
+                ]
+            )
+    )
 }
 
 fn token_was_quoted(sql: &str, token: &Token) -> bool {
