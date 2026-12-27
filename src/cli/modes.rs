@@ -2154,17 +2154,21 @@ fn csv_quote_blob(out: &mut Vec<u8>, bytes: &[u8], col_sep: &str) {
     }
 }
 
+fn is_ascii_space_char(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C')
+}
+
 fn relaxed_ok(bytes: &[u8], null: &str) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
-    if text.starts_with('\'') || text.starts_with(char::is_whitespace) {
+    if text.starts_with('\'') || text.starts_with(is_ascii_space_char) {
         return false;
     }
     if text.is_empty() {
         return !null.is_empty();
     }
-    if text.ends_with('\'') || text.ends_with(char::is_whitespace) {
+    if text.ends_with('\'') || text.ends_with(is_ascii_space_char) {
         return false;
     }
     if text == null {
