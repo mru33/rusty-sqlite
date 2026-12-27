@@ -636,7 +636,10 @@ fn quote_field(value: &Value, with_quotes: bool) -> String {
             }
         }
         other => {
-            let text = other.to_cli_string().replace('\'', "''");
+            // SQLite's %q/%Q use the C-string text form, which stops at the
+            // first embedded NUL (important for blob inputs).
+            let raw = other.to_cli_string();
+            let text = raw.split('\0').next().unwrap_or("").replace('\'', "''");
             if with_quotes {
                 format!("'{text}'")
             } else {
