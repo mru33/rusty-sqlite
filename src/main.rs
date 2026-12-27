@@ -6322,8 +6322,7 @@ fn dot_dbconfig(settings: &mut Settings, args: &[String]) -> DotResult {
 /// in the reference shell's line-oriented format.
 fn dot_dbtotxt(pager: &mut Pager, settings: &Settings) -> DotResult {
     let path = settings.db_filename.clone();
-    if path.is_empty() {
-        errln!("Error: no database file");
+    if path.is_empty() || path == ":memory:" {
         return DotResult::Error;
     }
     let name = std::path::Path::new(&path).file_name().map_or_else(
