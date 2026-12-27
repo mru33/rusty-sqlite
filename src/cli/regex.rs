@@ -132,6 +132,10 @@ fn parse(pattern: &str) -> Vec<Token> {
                         ],
                         negated: true,
                     },
+                    'n' => Token::Literal('\n'),
+                    't' => Token::Literal('\t'),
+                    'r' => Token::Literal('\r'),
+                    'f' => Token::Literal('\x0C'),
                     other => Token::Literal(other),
                 }
             }
@@ -178,16 +182,34 @@ fn parse_class(chars: &[char], start: usize) -> (Token, usize) {
     while index < chars.len() && chars[index] != ']' {
         let first = if chars[index] == '\\' {
             index += 1;
-            chars.get(index).copied().unwrap_or('\\')
+            let escaped = chars.get(index).copied().unwrap_or('\\');
+            match escaped {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'f' => '\x0C',
+                other => other,
+            }
         } else {
             chars[index]
         };
         if chars.get(index + 1) == Some(&'-')
             && chars.get(index + 2).is_some_and(|next| *next != ']')
         {
-            let last = chars[index + 2];
+            let last = if chars[index + 2] == '\\' {
+                match chars.get(index + 3).copied().unwrap_or('\\') {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    'f' => '\x0C',
+                    other => other,
+                }
+            } else {
+                chars[index + 2]
+            };
+            let consumed = if chars[index + 2] == '\\' { 4 } else { 3 };
             items.push(ClassItem::Range(first, last));
-            index += 3;
+            index += consumed;
         } else {
             items.push(ClassItem::Char(first));
             index += 1;
