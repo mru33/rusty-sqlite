@@ -178,15 +178,15 @@ Measured 2026-12-27 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (release bui
 | full scan (text column) | 18 ms | 65 ms |
 | filter (no index) | 10 ms | 38 ms |
 | primary key range | 5 ms | 8 ms |
-| group by value % 100 | 27 ms | 88 ms |
+| group by value % 100 | 27 ms | 49 ms |
 | order by text limit 10 | 12 ms | 118 ms |
 | join on rowid | 6 ms | 60 ms |
 | group by with 4 aggregates | 34 ms | 55 ms |
-| join + group by | 10 ms | 228 ms |
+| join + group by | 10 ms | 213 ms |
 | wide filter + aggregate | 13 ms | 54 ms |
 | order by with offset | 45 ms | 108 ms |
 
-Recent behavior-neutral wins (same bench method): bounded ORDER BY+LIMIT top-N (`bd7ec17`), streamed/projected table scans (`1a558bd`), and vectorized grouped-aggregate ORDER BY path (`select.rs`).
+Recent behavior-neutral wins (same bench method): bounded ORDER BY+LIMIT top-N (`bd7ec17`), streamed/projected table scans (`1a558bd`), vectorized grouped-aggregate ORDER BY path (`select.rs`), join-condition projection fix (`42aa0f5`), and single-key group-by fast path (`group.rs`).
 
 | Storage (100k-row bench table) | pages | page_size | file size |
 |---|---:|---:|---:|

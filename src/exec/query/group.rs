@@ -328,6 +328,44 @@ pub(in crate::exec) fn group_indices(
         return Ok(vec![(0..source.rows.len()).collect()]);
     }
     let encoding = pager.header().text_encoding;
+    // Fast path: single GROUP BY key (common case). Avoids a per-row Vec<Value>
+    // allocation for the key by storing/evaluating one Value.
+    if group_by.len() == 1 {
+        let collation = group_collations.first().copied().unwrap_or(Collation::Binary);
+        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut groups: Vec<(Value, Vec<usize>)> = Vec::new();
+        for (index, row) in source.rows.iter().enumerate() {
+            let scope = row_scope(&source.tables, row);
+            let context = RowContext::nested(&scope, outer);
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            let key = eval::eval_with(&group_by[0], &context, &mut hooks)?;
+            let hash = hash_values_with(std::slice::from_ref(&key), std::slice::from_ref(&collation));
+            let candidates = buckets.entry(hash).or_default();
+            let existing = candidates.iter().copied().find(|&group| {
+                values_equal_with(
+                    std::slice::from_ref(&groups[group].0),
+                    std::slice::from_ref(&key),
+                    std::slice::from_ref(&collation),
+                    encoding,
+                )
+            });
+            if let Some(group) = existing {
+                groups[group].1.push(index);
+            } else {
+                candidates.push(groups.len());
+                groups.push((key, vec![index]));
+            }
+        }
+        groups.sort_by(|(left, _), (right, _)| {
+            compare_values_with(
+                std::slice::from_ref(left),
+                std::slice::from_ref(right),
+                std::slice::from_ref(&collation),
+                encoding,
+            )
+        });
+        return Ok(groups.into_iter().map(|(_, indices)| indices).collect());
+    }
     let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
     for (index, row) in source.rows.iter().enumerate() {
