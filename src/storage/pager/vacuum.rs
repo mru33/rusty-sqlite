@@ -234,13 +234,13 @@ impl Pager {
     /// A no-op on databases without auto-vacuum, like SQLite. Returns the
     /// number of pages removed.
     pub fn incremental_vacuum(&mut self, max_pages: Option<u32>) -> Result<u32> {
-        if !self.is_auto_vacuum() {
-            return Ok(0);
-        }
         if !self.writable {
             return Err(Error::Message(
                 "attempt to write a readonly database".to_owned(),
             ));
+        }
+        if !self.is_auto_vacuum() {
+            return Ok(0);
         }
         let own_transaction = !self.in_transaction;
         if own_transaction {
