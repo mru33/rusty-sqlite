@@ -8,7 +8,7 @@ pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     }
     let cmf = data[0];
     let flg = data[1];
-    if cmf & 0x0f != 8 || (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0 {
+    if cmf & 0x0f != 8 || cmf >> 4 > 7 || (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0 {
         return Err("invalid zlib header".to_owned());
     }
     if flg & 0x20 != 0 {
