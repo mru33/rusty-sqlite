@@ -67,6 +67,30 @@ fn autocommit_txn_state_and_interrupt() {
 }
 
 #[test]
+fn txn_state_schema_names() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+        let main = c("main");
+        let temp = c("temp");
+        let temp_upper = c("TEMP");
+        let bogus = c("bogus");
+        let empty = c("");
+
+        // NULL and known schema names are accepted; temp is a known schema.
+        assert_eq!(sqlite3_txn_state(db, ptr::null()), SQLITE_TXN_NONE);
+        assert_eq!(sqlite3_txn_state(db, main.as_ptr()), SQLITE_TXN_NONE);
+        assert_eq!(sqlite3_txn_state(db, temp.as_ptr()), SQLITE_TXN_NONE);
+        assert_eq!(sqlite3_txn_state(db, temp_upper.as_ptr()), SQLITE_TXN_NONE);
+        // Unknown schema names return -1.
+        assert_eq!(sqlite3_txn_state(db, bogus.as_ptr()), -1);
+        assert_eq!(sqlite3_txn_state(db, empty.as_ptr()), -1);
+
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
 fn client_data_lifecycle() {
     // SAFETY: handles come from the API and are used per its contract.
     unsafe {
@@ -227,4 +251,66 @@ fn error_log_receives_formatted_messages() {
         );
     }
     assert_eq!(LOG.lock().unwrap().as_slice(), ["7:code 7 for value"]);
+}
+
+static BUSY_HANDLER_CALLS: AtomicI32 = AtomicI32::new(0);
+
+unsafe extern "C" fn counting_busy_handler(_ptr: *mut std::ffi::c_void, _count: i32) -> i32 {
+    BUSY_HANDLER_CALLS.fetch_add(1, Ordering::SeqCst);
+    0
+}
+
+#[test]
+fn busy_timeout_clears_busy_handler() {
+    // Oracle parity: sqlite3_busy_timeout() replaces any busy handler installed
+    // by sqlite3_busy_handler(), and sqlite3_busy_handler() clears a timeout.
+    unsafe {
+        let dir = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = dir.join(format!("rusty_sqlite_busy_{}_{}.db", std::process::id(), nanos));
+        let _ = std::fs::remove_file(&path);
+        let cpath = CString::new(path.to_str().unwrap()).unwrap();
+
+        let mut db1: *mut sqlite3 = ptr::null_mut();
+        assert_eq!(sqlite3_open(cpath.as_ptr(), &mut db1), SQLITE_OK);
+        assert_eq!(exec(db1, "PRAGMA journal_mode=DELETE; CREATE TABLE t(x); BEGIN EXCLUSIVE;"), SQLITE_OK);
+
+        let mut db2: *mut sqlite3 = ptr::null_mut();
+        assert_eq!(sqlite3_open(cpath.as_ptr(), &mut db2), SQLITE_OK);
+
+        BUSY_HANDLER_CALLS.store(0, Ordering::SeqCst);
+        assert_eq!(rusty_sqlite_ffi::sqlite3_busy_handler(db2, Some(counting_busy_handler), ptr::null_mut()), SQLITE_OK);
+        // busy_timeout must clear the custom handler (oracle returns BUSY after
+        // sleeping, and never calls the old handler).
+        assert_eq!(rusty_sqlite_ffi::sqlite3_busy_timeout(db2, 200), SQLITE_OK);
+
+        let start = std::time::Instant::now();
+        let rc = exec(db2, "INSERT INTO t VALUES(1);");
+        let elapsed = start.elapsed();
+
+        assert_eq!(rc, rusty_sqlite_ffi::SQLITE_BUSY);
+        assert_eq!(BUSY_HANDLER_CALLS.load(Ordering::SeqCst), 0, "busy_timeout should have cleared the custom handler");
+        assert!(elapsed.as_millis() >= 100, "busy_timeout should have waited, elapsed={}ms", elapsed.as_millis());
+
+        // And busy_handler(NULL) must clear the timeout.
+        assert_eq!(rusty_sqlite_ffi::sqlite3_busy_timeout(db2, 500), SQLITE_OK);
+        assert_eq!(rusty_sqlite_ffi::sqlite3_busy_handler(db2, None, ptr::null_mut()), SQLITE_OK);
+        let start2 = std::time::Instant::now();
+        let rc2 = exec(db2, "INSERT INTO t VALUES(1);");
+        let elapsed2 = start2.elapsed();
+        assert_eq!(rc2, rusty_sqlite_ffi::SQLITE_BUSY);
+        assert!(elapsed2.as_millis() < 200, "busy_handler(NULL) should have cleared the timeout, elapsed={}ms", elapsed2.as_millis());
+
+        assert_eq!(exec(db1, "ROLLBACK"), SQLITE_OK);
+        assert_eq!(sqlite3_close(db2), SQLITE_OK);
+        assert_eq!(sqlite3_close(db1), SQLITE_OK);
+        let _ = std::fs::remove_file(&path);
+        // also clean up -wal/-shm if any
+        let _ = std::fs::remove_file(path.with_extension("db-journal"));
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
 }

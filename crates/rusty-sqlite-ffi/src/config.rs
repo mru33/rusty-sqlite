@@ -149,8 +149,9 @@ pub(crate) fn retry_busy(db: &mut sqlite3, wait: &mut BusyWait) -> bool {
     wait.attempts += 1;
     if let Some(handler) = db.busy_handler {
         // SAFETY: the handler is a valid function pointer per its registration
-        // contract and busy_arg stays valid while it is registered.
-        return unsafe { handler(db.busy_arg) } != 0;
+        // contract and busy_arg stays valid while it is registered. The second
+        // argument is the number of prior invocations for this locking event.
+        return unsafe { handler(db.busy_arg, (wait.attempts - 1) as c_int) } != 0;
     }
     if db.busy_timeout_ms > 0 {
         let started = *wait.started.get_or_insert_with(std::time::Instant::now);
@@ -354,7 +355,9 @@ pub unsafe extern "C" fn sqlite3_progress_handler(
 ///
 /// The callback is stored and called with `arg` when a statement step reports
 /// `SQLITE_BUSY`: a non-zero return retries the statement. A NULL callback
-/// removes the handler. Returns `SQLITE_OK`.
+/// removes the handler. Registering a handler also clears any busy timeout set
+/// by `sqlite3_busy_timeout`, matching SQLite (the two share one slot).
+/// Returns `SQLITE_OK`.
 ///
 /// # Safety
 ///
@@ -363,7 +366,7 @@ pub unsafe extern "C" fn sqlite3_progress_handler(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_busy_handler(
     db: *mut sqlite3,
-    callback: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    callback: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
     arg: *mut c_void,
 ) -> c_int {
     if db.is_null() {
@@ -373,6 +376,11 @@ pub unsafe extern "C" fn sqlite3_busy_handler(
     let db = unsafe { &mut *db };
     db.busy_handler = callback;
     db.busy_arg = arg;
+    // sqlite3_busy_handler and sqlite3_busy_timeout share one slot.
+    db.busy_timeout_ms = 0;
+    if let Some(pager) = db.pager.as_mut() {
+        pager.set_lock_timeout(Some(std::time::Duration::ZERO));
+    }
     SQLITE_OK
 }
 
@@ -535,7 +543,7 @@ pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
 ///
 /// Reports `SQLITE_TXN_WRITE` when the open transaction has uncommitted
 /// writes, `SQLITE_TXN_READ` for a read transaction and `SQLITE_TXN_NONE`
-/// outside a transaction. A schema other than `main` reports -1.
+/// outside a transaction. An unknown schema name reports -1.
 ///
 /// # Safety
 ///
@@ -546,12 +554,22 @@ pub unsafe extern "C" fn sqlite3_txn_state(db: *mut sqlite3, schema: *const c_ch
     if db.is_null() {
         return -1;
     }
-    if !schema.is_null()
-        && !unsafe { core::ffi::CStr::from_ptr(schema) }
-            .to_bytes()
-            .eq_ignore_ascii_case(b"main")
-    {
-        return -1;
+    let is_temp = if schema.is_null() {
+        false
+    } else {
+        let name = unsafe { core::ffi::CStr::from_ptr(schema) }.to_bytes();
+        if name.eq_ignore_ascii_case(b"main") {
+            false
+        } else if name.eq_ignore_ascii_case(b"temp") {
+            true
+        } else {
+            return -1;
+        }
+    };
+    if is_temp {
+        // The FFI layer tracks only the main pager; temp has no
+        // independently tracked transaction state here.
+        return SQLITE_TXN_NONE;
     }
     // SAFETY: db is a live handle per the caller contract.
     let db = unsafe { &*db };
