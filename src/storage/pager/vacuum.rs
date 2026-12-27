@@ -106,9 +106,19 @@ impl Pager {
                 1 => (1, 0),
                 _ => (1, 1),
             };
+            self.pending_auto_vacuum = None;
             return self.set_auto_vacuum_fields(largest_root, incremental);
         }
+        if mode == current {
+            // A request to keep the current mode cancels any pending cross-mode
+            // change (e.g. set to 0 then back to 1 before VACUUM).
+            self.pending_auto_vacuum = None;
+            return Ok(());
+        }
         if current != 0 && mode != 0 {
+            // Switching between full and incremental applies immediately and
+            // also cancels a pending disable/enable.
+            self.pending_auto_vacuum = None;
             return self
                 .set_auto_vacuum_fields(self.header.largest_root_btree, u32::from(mode == 2));
         }
