@@ -21,9 +21,9 @@ use super::{Pager, header::Header};
 ///   adopted.
 /// * A mismatched index carrying the marker is recovered from the log: it is
 ///   ours from a crashed process.
-/// * An index without the marker is refused, matching or not: it may be a
+/// * A valid index without the marker is refused, matching or not: it may be a
 ///   live or stale `sqlite3` index, and guessing could corrupt it.
-/// * A missing index is created.
+/// * A missing or corrupt/unreadable index is recovered from the WAL.
 ///
 /// `-shm` accesses take whole-file locks in [`WalIndex`], so readers and this
 /// writer never observe a torn index.
@@ -35,12 +35,12 @@ pub(super) fn prepare_wal_index(wal: &mut Wal, database: &Path) -> Result<()> {
             index.write(database)?;
             index
         }
-        Some(_) => {
+        Some(index) if index.header().is_some() => {
             return Err(Error::Unsupported(
                 "WAL shared-memory index was not written by rusty-sqlite",
             ));
         }
-        None => {
+        _ => {
             let mut index = WalIndex::recovered(wal);
             index.claim();
             index.write(database)?;
@@ -64,7 +64,7 @@ pub(super) fn sync_wal_index_after_append(
     // Never overwrite an index we did not write: it may belong to a live
     // `sqlite3` process that appeared after this connection opened.
     if WalIndex::read(database, wal.page_size())?
-        .is_some_and(|index| index.owner() != WALINDEX_OWNER_MAGIC)
+        .is_some_and(|index| index.owner() != WALINDEX_OWNER_MAGIC && index.header().is_some())
     {
         return Err(Error::Unsupported(
             "WAL shared-memory index was not written by rusty-sqlite",
