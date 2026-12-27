@@ -334,7 +334,13 @@ pub struct Token {
 
 /// Tokenizes SQL input.
 pub fn tokenize(input: &str) -> Result<Vec<Token>> {
-    Lexer { input, pos: 0 }.run()
+    // SQLite accepts a leading UTF-8 BOM on SQL input.
+    let pos = if input.starts_with('\u{FEFF}') {
+        '\u{FEFF}'.len_utf8()
+    } else {
+        0
+    };
+    Lexer { input, pos }.run()
 }
 
 struct Lexer<'a> {
