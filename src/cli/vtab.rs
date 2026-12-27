@@ -532,6 +532,27 @@ fn gather_candidates(pager: &mut Pager) -> rusty_sqlite::Result<Vec<(String, i64
             }
         }
     }
+    if let Some(temp_entries) = pager.temp_schema_entries()? {
+        for entry in temp_entries.iter() {
+            candidates.push((entry.name.clone(), 8));
+        }
+        for entry in temp_entries.iter() {
+            if entry.kind != "table" {
+                continue;
+            }
+            let Some(sql) = entry.sql.as_deref() else {
+                continue;
+            };
+            if schema::is_create_virtual_table(sql) {
+                continue;
+            }
+            if let Ok(def) = rusty_sqlite::sql::parser::parse_table_def(sql) {
+                for column in &def.columns {
+                    candidates.push((column.name.clone(), 9));
+                }
+            }
+        }
+    }
     Ok(candidates)
 }
 
