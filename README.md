@@ -53,8 +53,67 @@ specification: a feature is accepted only when a differential test passes.
 
 The FTS, R-Tree/Geopoly, `sqlite_stmt`/`bytecode` and `zipfile` extension
 modules are implemented; byte-range locking interoperable with a live `sqlite3`
-process is not. [COMPAT.md](COMPAT.md) has the exact matrix, the parity
-dashboard and known gaps.
+process is not. [COMPAT.md](COMPAT.md) has the exact matrix and the
+behaviour-oriented status notes.
+
+## Parity status
+
+`scripts/parity.sh` measures **name-surface parity** against the reference
+`./no rust/sqlite3` (SQLite 3.55.0): it compares compile options, SQL function
+names, module names, pragma names, collations, dot-commands, output modes, and
+exported C API symbols (mean of per-area match rates).
+
+Current measured result: **98.3% weighted (767/775 names matched, 8 missing, 2 extra)**.
+
+| Area | Matched | Total | % |
+|---|---:|---:|---:|
+| compile_options | 51 | 59 | 86.4% |
+| function_list | 227 | 227 | 100.0% |
+| module_list | 18 | 18 | 100.0% |
+| pragma_list | 66 | 66 | 100.0% |
+| collation_list | 5 | 5 | 100.0% |
+| dot_commands | 67 | 67 | 100.0% |
+| output_modes | 25 | 25 | 100.0% |
+| c_api | 308 | 308 | 100.0% |
+
+### Why not 100%
+
+The remaining 8 gaps are compile-option names only. They are intentionally not
+reported because they are not truthful for this engine/build:
+
+| Missing option | Why it is not reported |
+|---|---|
+| `COMPILER=gcc-13.3.0` | This build is compiled by Rust (`rustc`), not gcc; reporting gcc would be false. |
+| `DIRECT_OVERFLOW_READ` | SQLite’s overflow-page direct-read pager optimization is not implemented/claimed. |
+| `ENABLE_CARRAY` | No working carray virtual-table module is provided (only C API name stubs exist for API surface). |
+| `ENABLE_EXPLAIN_COMMENTS` | SQLite’s VDBE bytecode EXPLAIN comments are not implemented (no VDBE bytecode engine). |
+| `MALLOC_SOFT_LIMIT=1024` | No SQLite-style allocator soft-limit mechanism is implemented. |
+| `MAX_VDBE_OP=250000000` | No VDBE op-count limit/engine is implemented. |
+| `MUTEX_PTHREADS` | Synchronization uses Rust/std primitives, not pthread mutexes. |
+| `STRICT_SUBTYPE` | STRICT function-subtype semantics are not implemented/verified as a SQLite compile option. |
+
+There are also 2 non-scoring extras: `COMPILER=rustc-...` (truthful compiler
+identity) and `toy` (an extra module name).
+
+### What this means
+
+- **High compatibility, not a proof of exact equivalence.** The parity score is a
+  name-surface dashboard, not a formal proof that every SQLite behavior matches.
+- **C API name parity is 100%, but not every C API entry point has full SQLite
+  behavior.** Some recently added symbols are compatibility stubs that return
+  documented errors for unsupported subsystems (e.g. loadable extensions/VFS
+  registration/snapshot/rtree geometry callback surfaces).
+- **SQL behavior is validated by differential tests where covered.** The project
+  uses the reference SQLite build as oracle; features are accepted when
+  differential tests pass. Some behavioral differences may still exist outside
+  covered cases.
+- **Known limitation examples:** WAL byte-range locking interoperable with a
+  live `sqlite3` process is not implemented; some C ABI surfaces are partial by
+  design (see `crates/rusty-sqlite-ffi/README.md`).
+
+So: rusty-sqlite is intended to be functionally close to SQLite on supported
+surfaces, but it should **not** be assumed to behave exactly like SQLite in
+every edge case until parity/gate coverage proves it.
 
 ## Build and test
 
