@@ -223,14 +223,14 @@ pub use compat::{
     sqlite3_activate_cerod, sqlite3_auto_extension, sqlite3_cancel_auto_extension,
     sqlite3_carray_bind, sqlite3_carray_bind_v2, sqlite3_create_module, sqlite3_create_module_v2,
     sqlite3_database_file_object, sqlite3_declare_vtab, sqlite3_drop_modules,
-    sqlite3_enable_load_extension, sqlite3_load_extension, sqlite3_mprintf,
-    sqlite3_reset_auto_extension, sqlite3_rtree_geometry_callback, sqlite3_rtree_query_callback,
-    sqlite3_snapshot_cmp, sqlite3_snapshot_free, sqlite3_snapshot_get, sqlite3_snapshot_open,
-    sqlite3_snapshot_recover, sqlite3_unlock_notify, sqlite3_vfs_find, sqlite3_vfs_register,
-    sqlite3_vfs_unregister, sqlite3_vmprintf, sqlite3_vtab_collation, sqlite3_vtab_config,
-    sqlite3_vtab_distinct, sqlite3_vtab_in, sqlite3_vtab_in_first, sqlite3_vtab_in_next,
-    sqlite3_vtab_nochange, sqlite3_vtab_on_conflict, sqlite3_vtab_rhs_value,
-    sqlite3_win32_set_directory, sqlite3_win32_set_directory16, sqlite3_win32_set_directory8,
+    sqlite3_enable_load_extension, sqlite3_load_extension, sqlite3_reset_auto_extension,
+    sqlite3_rtree_geometry_callback, sqlite3_rtree_query_callback, sqlite3_snapshot_cmp,
+    sqlite3_snapshot_free, sqlite3_snapshot_get, sqlite3_snapshot_open, sqlite3_snapshot_recover,
+    sqlite3_unlock_notify, sqlite3_vfs_find, sqlite3_vfs_register, sqlite3_vfs_unregister,
+    sqlite3_vtab_collation, sqlite3_vtab_config, sqlite3_vtab_distinct, sqlite3_vtab_in,
+    sqlite3_vtab_in_first, sqlite3_vtab_in_next, sqlite3_vtab_nochange, sqlite3_vtab_on_conflict,
+    sqlite3_vtab_rhs_value, sqlite3_win32_set_directory, sqlite3_win32_set_directory16,
+    sqlite3_win32_set_directory8,
 };
 
 /// The destructor argument of `sqlite3_bind_text`/`sqlite3_bind_blob`.

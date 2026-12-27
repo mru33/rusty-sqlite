@@ -6,9 +6,9 @@ use std::ptr;
 use rusty_sqlite_ffi::{
     SQLITE_CONSTRAINT, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
     SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE,
-    SQLITE_ERROR, SQLITE_OK, sqlite3, sqlite3_close, sqlite3_errcode, sqlite3_error_offset,
-    sqlite3_errmsg, sqlite3_exec, sqlite3_extended_errcode, sqlite3_extended_result_codes,
-    sqlite3_open, sqlite3_prepare_v2, sqlite3_stmt, sqlite3_step,
+    SQLITE_ERROR, SQLITE_NOMEM, SQLITE_OK, sqlite3, sqlite3_close, sqlite3_errcode,
+    sqlite3_error_offset, sqlite3_errmsg, sqlite3_exec, sqlite3_extended_errcode,
+    sqlite3_extended_result_codes, sqlite3_open, sqlite3_prepare_v2, sqlite3_stmt, sqlite3_step,
 };
 
 fn c(text: &str) -> CString {
@@ -169,5 +169,20 @@ fn error_offset_reports_syntax_positions_and_success_clears_error() {
         assert_eq!(rusty_sqlite_ffi::sqlite3_finalize(stmt), SQLITE_ERROR);
 
         assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn null_handle_error_codes_match_sqlite_contract() {
+    // SAFETY: passing NULL is the case under test; the C API defines it.
+    unsafe {
+        assert_eq!(sqlite3_errcode(ptr::null_mut()), SQLITE_NOMEM);
+        assert_eq!(sqlite3_extended_errcode(ptr::null_mut()), SQLITE_NOMEM);
+        assert_eq!(
+            CStr::from_ptr(sqlite3_errmsg(ptr::null_mut()))
+                .to_str()
+                .unwrap(),
+            "out of memory"
+        );
     }
 }

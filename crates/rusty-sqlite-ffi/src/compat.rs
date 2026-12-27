@@ -348,22 +348,7 @@ pub unsafe extern "C" fn sqlite3_win32_set_directory16(
     SQLITE_ERROR
 }
 
-// Minimal mprintf/vmprintf surface. We expose the names for API parity; the
-// implementation returns NULL (allocation/format unsupported in this stub).
-/// Formatted string allocation (stub; returns NULL).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_mprintf(_z_format: *const c_char) -> *mut c_char {
-    core::ptr::null_mut()
-}
-
-/// Formatted string allocation with va_list (stub; returns NULL).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_vmprintf(
-    _z_format: *const c_char,
-    _ap: *mut c_void,
-) -> *mut c_char {
-    core::ptr::null_mut()
-}
+// sqlite3_mprintf/sqlite3_vmprintf are provided by str.rs.
 
 #[cfg(target_family = "windows")]
 type c_ulong = u32;

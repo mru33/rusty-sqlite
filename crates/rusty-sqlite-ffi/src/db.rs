@@ -19,7 +19,8 @@ use crate::{
     SQLITE_OPEN_CREATE, SQLITE_OPEN_MEMORY, SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE,
     SQLITE_OPEN_URI,
     error::{
-        SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_MISUSE, SQLITE_OK, code_for, cstring, errstr_bytes,
+        SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_MISUSE, SQLITE_NOMEM, SQLITE_OK, code_for, cstring,
+        errstr_bytes,
     },
     func::{CollationEntry, FunctionEntry},
     hooks::{CommitHook, PreupdateHook, RollbackHook, UpdateHook, WalHook},
@@ -693,7 +694,7 @@ pub unsafe extern "C" fn sqlite3_errmsg16(db: *mut sqlite3) -> *const c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_errcode(db: *mut sqlite3) -> c_int {
     if db.is_null() {
-        return SQLITE_MISUSE;
+        return SQLITE_NOMEM;
     }
     // SAFETY: db is a live handle per the caller contract.
     let handle = unsafe { &*db };
@@ -712,7 +713,7 @@ pub unsafe extern "C" fn sqlite3_errcode(db: *mut sqlite3) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
     if db.is_null() {
-        return SQLITE_MISUSE;
+        return SQLITE_NOMEM;
     }
     // SAFETY: db is a live handle per the caller contract.
     unsafe { &*db }.last_code
