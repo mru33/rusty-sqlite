@@ -139,31 +139,42 @@ pub(in crate::exec) fn table_column_collation(
     expr: &Expr,
     tables: &[SourceTable],
 ) -> Option<Collation> {
-    let Expr::Column { table, name } = expr else {
-        return None;
-    };
-    let find = |source: &SourceTable| {
-        source
-            .columns
-            .iter()
-            .position(|column| column.eq_ignore_ascii_case(name))
-            .and_then(|index| source.collations.get(index).copied())
-    };
-    let find_visible = |source: &SourceTable| {
-        source
-            .columns
-            .iter()
-            .enumerate()
-            .find(|(index, column)| source.is_visible(*index) && column.eq_ignore_ascii_case(name))
-            .and_then(|(index, _)| source.effective_collation(index))
-    };
-    if let Some(qualifier) = table {
-        return tables
-            .iter()
-            .find(|source| source.name.eq_ignore_ascii_case(qualifier))
-            .and_then(find);
+    match expr {
+        Expr::Column { table, name } => {
+            let find = |source: &SourceTable| {
+                source
+                    .columns
+                    .iter()
+                    .position(|column| column.eq_ignore_ascii_case(name))
+                    .and_then(|index| source.collations.get(index).copied())
+            };
+            let find_visible = |source: &SourceTable| {
+                source
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .find(|(index, column)| {
+                        source.is_visible(*index) && column.eq_ignore_ascii_case(name)
+                    })
+                    .and_then(|(index, _)| source.effective_collation(index))
+            };
+            if let Some(qualifier) = table {
+                return tables
+                    .iter()
+                    .find(|source| source.name.eq_ignore_ascii_case(qualifier))
+                    .and_then(find);
+            }
+            tables.iter().find_map(find_visible)
+        }
+        // Collation is preserved through parentheses and unary plus, like
+        // eval's declared-collation logic.
+        Expr::Parenthesized(inner) => table_column_collation(inner, tables),
+        Expr::Unary {
+            op: crate::sql::ast::UnaryOp::Plus,
+            expr: inner,
+        } => table_column_collation(inner, tables),
+        _ => None,
     }
-    tables.iter().find_map(find_visible)
 }
 
 /// Resolves a collation name, defaulting to BINARY.
