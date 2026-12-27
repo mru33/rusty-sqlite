@@ -39,8 +39,8 @@ impl Pager {
     /// (dirty ones).
     fn cache_limit_pages(&self) -> usize {
         let configured = self.cache_size.or_else(|| {
-            (self.header.default_cache_size != 0)
-                .then_some(i64::from(self.header.default_cache_size))
+            let dcs = self.header.default_cache_size as i32;
+            (dcs != 0).then_some(i64::from(dcs))
         });
         let value = configured.unwrap_or(-2000);
         let pages = if value >= 0 {
