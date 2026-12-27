@@ -17,6 +17,9 @@ pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut reader = BitReader::new(&data[2..data.len() - 4]);
     let mut out = Vec::new();
     inflate(&mut reader, &mut out)?;
+    if reader.has_trailing_bytes() {
+        return Err("zlib stream has trailing data".to_owned());
+    }
     let expected = u32::from_be_bytes([
         data[data.len() - 4],
         data[data.len() - 3],
@@ -34,6 +37,9 @@ pub fn raw_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut reader = BitReader::new(data);
     let mut out = Vec::new();
     inflate(&mut reader, &mut out)?;
+    if reader.has_trailing_bytes() {
+        return Err("deflate stream has trailing data".to_owned());
+    }
     Ok(out)
 }
 
@@ -97,6 +103,13 @@ impl<'a> BitReader<'a> {
         };
         self.position += 1;
         Ok(byte)
+    }
+
+    /// Whether there are unconsumed bytes after the end of the DEFLATE
+    /// stream. Padding bits in the final partially-consumed byte do not
+    /// count.
+    fn has_trailing_bytes(&self) -> bool {
+        self.position < self.data.len()
     }
 }
 
