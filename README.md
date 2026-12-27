@@ -168,6 +168,38 @@ Each statement outside an explicit transaction commits on success; `execute_with
 journal or WAL; `Pager::open_memory_with(page_size, reserved_space)` chooses
 the page size and reserved space. The CLI uses it for `:memory:`.
 
+## Performance (baseline)
+
+Measured 2026-12-27 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (release build, 100k rows, same process-per-query model as oracle; both on same machine). Storage measured by building the same 100k-row table in each engine.
+
+| Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
+|---|---:|---:|
+| aggregate count/sum/avg | 12 ms | 45 ms |
+| full scan (text column) | 19 ms | 70 ms |
+| filter (no index) | 11 ms | 37 ms |
+| primary key range | 7 ms | 7 ms |
+| group by value % 100 | 25 ms | 88 ms |
+| order by text limit 10 | 14 ms | 129 ms |
+| join on rowid | 7 ms | 57 ms |
+| group by with 4 aggregates | 36 ms | 166 ms |
+| join + group by | 9 ms | 214 ms |
+| wide filter + aggregate | 12 ms | 55 ms |
+| order by with offset | 43 ms | 116 ms |
+
+| Storage (100k-row bench table) | pages | page_size | file size |
+|---|---:|---:|---:|
+| sqlite3 3.55.0 | 530 | 4096 | 2,170,880 B |
+| rusty-sqlite | 530 | 4096 | 2,170,880 B |
+
+Notes:
+- This is a **baseline snapshot**, not a claim of parity/performance. Re-run and update after meaningful changes.
+- DB size must remain **SQLite file-format compatible** (same page/record format). Size improvements are only valid when they remove real over-allocation without breaking compatibility.
+- Performance work must be behavior-neutral (differential tests/oracle still pass).
+
+```sh
+CARGO_BUILD_JOBS=2 bash scripts/bench.sh
+```
+
 ## Docker compose experiments
 
 `docker-compose.yml` defines a reproducible dev image (`docker/Dockerfile`) with the toolchain and the SQLite oracle. Two wrappers run inside it:
