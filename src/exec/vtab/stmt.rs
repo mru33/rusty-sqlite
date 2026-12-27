@@ -140,6 +140,7 @@ impl Cursor for SqliteStmtCursor {
             // and memory used. This engine runs the statement directly, so
             // the current statement is busy and has run once; counters that
             // have no equivalent stay zero.
+            let mem = statement.sql.len() as i64 + 1;
             self.rows.push(StmtRow {
                 rowid: index as i64 + 1,
                 sql: statement.sql,
@@ -153,7 +154,7 @@ impl Cursor for SqliteStmtCursor {
                     0,
                     0,
                     1,
-                    0,
+                    mem,
                 ],
             });
         }
