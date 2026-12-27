@@ -94,6 +94,7 @@ pub(crate) fn code_for(err: &Error) -> c_int {
         | Error::NoSuchColumn(_)
         | Error::AmbiguousColumn(_)
         | Error::Function(_)
+        | Error::FunctionArity(_)
         | Error::Collation(_)
         | Error::Message(_)
         | Error::Raise { .. } => SQLITE_ERROR,
