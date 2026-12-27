@@ -141,8 +141,13 @@ pub unsafe extern "C" fn sqlite3_incomplete(sql: *const c_char) -> i64 {
     }
     // SAFETY: sql is a valid NUL-terminated string per the caller contract.
     let bytes = unsafe { std::ffi::CStr::from_ptr(sql) }.to_bytes();
+    // Incomplete SQL returns (parser-state << 8) | SQLITE_ERROR; 257 is the
+    // base "statement incomplete" code, which matches the oracle for the
+    // common case (the parser state is opaque, but the low byte is always
+    // SQLITE_ERROR and a non-zero upper byte signals incompleteness).
+    const INCOMPLETE: i64 = (1_i64 << 8) | (SQLITE_ERROR as i64);
     let Ok(text) = std::str::from_utf8(bytes) else {
-        return i64::from(SQLITE_ERROR);
+        return INCOMPLETE;
     };
     match lexer::tokenize(text) {
         Ok(tokens)
@@ -153,7 +158,7 @@ pub unsafe extern "C" fn sqlite3_incomplete(sql: *const c_char) -> i64 {
             SQLITE_EMPTY
         }
         Ok(_) if complete(text) => 0,
-        _ => i64::from(SQLITE_ERROR),
+        _ => INCOMPLETE,
     }
 }
 

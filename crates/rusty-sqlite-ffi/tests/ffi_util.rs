@@ -428,3 +428,31 @@ fn normalized_sql_replaces_literals() {
         assert_eq!(rusty_sqlite_ffi::sqlite3_close(db), SQLITE_OK);
     }
 }
+
+#[test]
+fn incomplete_reports_statement_state() {
+    // SAFETY: every argument is a valid C string.
+    unsafe {
+        // Empty / whitespace / comment-only => SQLITE_EMPTY.
+        assert_eq!(sqlite3_incomplete(c("").as_ptr()), i64::from(SQLITE_EMPTY));
+        assert_eq!(
+            sqlite3_incomplete(c("  \t\n -- comment\n").as_ptr()),
+            i64::from(SQLITE_EMPTY)
+        );
+        // Complete statements => 0.
+        assert_eq!(sqlite3_incomplete(c("SELECT 1;").as_ptr()), 0);
+        assert_eq!(sqlite3_incomplete(c("BEGIN;").as_ptr()), 0);
+        // Incomplete statements return a non-zero code whose low byte is
+        // SQLITE_ERROR (1) and whose upper byte is non-zero (parser state).
+        // The oracle's base "incomplete statement" code is 257.
+        let sel = sqlite3_incomplete(c("SELECT 1").as_ptr());
+        assert_ne!(sel, 0);
+        assert_ne!(sel, i64::from(SQLITE_EMPTY));
+        assert_eq!(sel & 0xff, i64::from(SQLITE_ERROR));
+        assert_eq!(sel, 257);
+
+        let begin = sqlite3_incomplete(c("BEGIN").as_ptr());
+        assert_eq!(begin & 0xff, i64::from(SQLITE_ERROR));
+        assert_eq!(begin, 257);
+    }
+}
