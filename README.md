@@ -174,17 +174,19 @@ Measured 2026-12-27 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (release bui
 
 | Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
 |---|---:|---:|
-| aggregate count/sum/avg | 12 ms | 45 ms |
-| full scan (text column) | 19 ms | 70 ms |
-| filter (no index) | 11 ms | 37 ms |
-| primary key range | 7 ms | 7 ms |
-| group by value % 100 | 25 ms | 88 ms |
-| order by text limit 10 | 14 ms | 129 ms |
-| join on rowid | 7 ms | 57 ms |
-| group by with 4 aggregates | 36 ms | 166 ms |
-| join + group by | 9 ms | 214 ms |
-| wide filter + aggregate | 12 ms | 55 ms |
-| order by with offset | 43 ms | 116 ms |
+| aggregate count/sum/avg | 11 ms | 46 ms |
+| full scan (text column) | 18 ms | 65 ms |
+| filter (no index) | 10 ms | 38 ms |
+| primary key range | 5 ms | 8 ms |
+| group by value % 100 | 27 ms | 88 ms |
+| order by text limit 10 | 12 ms | 118 ms |
+| join on rowid | 6 ms | 60 ms |
+| group by with 4 aggregates | 34 ms | 147 ms |
+| join + group by | 10 ms | 228 ms |
+| wide filter + aggregate | 13 ms | 54 ms |
+| order by with offset | 45 ms | 108 ms |
+
+Recent behavior-neutral wins (same bench method): bounded ORDER BY+LIMIT top-N (`bd7ec17`) and streamed/projected table scans (`1a558bd`).
 
 | Storage (100k-row bench table) | pages | page_size | file size |
 |---|---:|---:|---:|
