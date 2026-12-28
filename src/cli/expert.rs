@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use rusty_sqlite::{
     exec::executor,
     sql::{
-        ast::{BinaryOp, Delete, Expr, Select, Statement, TableSource, Update},
+        ast::{BinaryOp, Delete, Expr, JoinConstraint, Select, Statement, TableSource, Update},
         lexer::{self, TokenKind},
         parser,
     },
@@ -52,6 +52,8 @@ struct Scan {
     table: String,
     alias: String,
     columns: Vec<ColumnMeta>,
+    /// Columns hidden from unqualified lookup by `USING`/`NATURAL` joins.
+    hidden: Vec<bool>,
     eq: Vec<Constraint>,
     ranges: Vec<Constraint>,
     order: Vec<Constraint>,
@@ -355,6 +357,7 @@ fn build_scan_for_table(
         table: table.to_owned(),
         alias: alias.unwrap_or(table).to_owned(),
         columns,
+        hidden: Vec::new(),
         eq: Vec::new(),
         ranges: Vec::new(),
         order: Vec::new(),
@@ -460,12 +463,74 @@ fn build_scans(pager: &mut Pager, select: &Select) -> rusty_sqlite::Result<Vec<S
             table: table_name.to_owned(),
             alias: table_ref.display_name().to_owned(),
             columns,
+            hidden: Vec::new(),
             eq: Vec::new(),
             ranges: Vec::new(),
             order: Vec::new(),
         });
     }
+    if scans.len() == select.from.len() {
+        apply_merged_columns(&mut scans, select);
+    }
     Ok(scans)
+}
+
+/// Marks the right-hand columns hidden from unqualified lookup by `USING` and
+/// `NATURAL` joins, mirroring how the executor merges those columns.
+fn apply_merged_columns(scans: &mut [Scan], select: &Select) {
+    for scan in scans.iter_mut() {
+        scan.hidden = vec![false; scan.columns.len()];
+    }
+    if scans.len() != select.from.len() {
+        return;
+    }
+    for right_index in 0..scans.len() {
+        let table_ref = &select.from[right_index];
+        if right_index == 0 {
+            continue;
+        }
+        let right_width = scans[right_index].columns.len();
+        if table_ref.natural {
+            let mut used_right = vec![false; right_width];
+            for left_index in 0..right_index {
+                let left_names: Vec<String> = scans[left_index]
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(column_index, _)| {
+                        !scans[left_index]
+                            .hidden
+                            .get(*column_index)
+                            .copied()
+                            .unwrap_or(false)
+                    })
+                    .map(|(_, column)| column.name.clone())
+                    .collect();
+                for name in left_names {
+                    if let Some(right_column) = (0..right_width).find(|&column_index| {
+                        !used_right[column_index]
+                            && !scans[right_index].hidden[column_index]
+                            && scans[right_index].columns[column_index]
+                                .name
+                                .eq_ignore_ascii_case(&name)
+                    }) {
+                        used_right[right_column] = true;
+                        scans[right_index].hidden[right_column] = true;
+                    }
+                }
+            }
+        } else if let JoinConstraint::Using(names) = &table_ref.constraint {
+            for name in names {
+                if let Some(right_column) = (0..right_width).find(|&column_index| {
+                    scans[right_index].columns[column_index]
+                        .name
+                        .eq_ignore_ascii_case(name)
+                }) {
+                    scans[right_index].hidden[right_column] = true;
+                }
+            }
+        }
+    }
 }
 
 /// The columns of a base table, or `None` for a view/virtual table that the
@@ -713,10 +778,14 @@ fn column_matches(table: Option<&str>, name: &str, scans: &[Scan]) -> Vec<(usize
         {
             continue;
         }
-        if let Some(column_index) = scan
-            .columns
-            .iter()
-            .position(|column| column.name.eq_ignore_ascii_case(name))
+        if let Some(column_index) =
+            scan.columns
+                .iter()
+                .enumerate()
+                .position(|(column_index, column)| {
+                    (table.is_some() || !scan.hidden.get(column_index).copied().unwrap_or(false))
+                        && column.name.eq_ignore_ascii_case(name)
+                })
         {
             found.push((scan_index, column_index));
         }

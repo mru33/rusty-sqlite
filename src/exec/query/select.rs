@@ -133,6 +133,21 @@ pub(in crate::exec) fn vector_switch(value: Option<&str>) -> bool {
     !value.is_some_and(|value| value.eq_ignore_ascii_case("off"))
 }
 
+/// Evaluates a preflight expression, keeping prepare-time resolution errors
+/// while ignoring runtime errors from branches SQLite never executes on an
+/// empty result.
+fn preflight_eval(
+    pager: &mut Pager,
+    expr: &Expr,
+    context: &RowContext<'_>,
+) -> Result<()> {
+    let mut hooks = ExecutorHooks { pager };
+    match eval::eval_with(expr, context, &mut hooks) {
+        Ok(_) | Err(Error::Message(_)) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn preflight_empty_select_subqueries(
     pager: &mut Pager,
     select: &Select,
@@ -165,33 +180,26 @@ fn preflight_empty_select_subqueries(
 
     for item in &select.items {
         if let SelectItem::Expr { expr, .. } = item {
-            let mut hooks = ExecutorHooks { pager };
-            let _ = eval::eval_with(expr, &context, &mut hooks)?;
+            preflight_eval(pager, expr, &context)?;
         }
     }
     if let Some(filter) = &select.filter {
-        let mut hooks = ExecutorHooks { pager };
-        let _ = eval::eval_with(filter, &context, &mut hooks)?;
+        preflight_eval(pager, filter, &context)?;
     }
     for group in &select.group_by {
-        let mut hooks = ExecutorHooks { pager };
-        let _ = eval::eval_with(group, &context, &mut hooks)?;
+        preflight_eval(pager, group, &context)?;
     }
     if let Some(having) = &select.having {
-        let mut hooks = ExecutorHooks { pager };
-        let _ = eval::eval_with(having, &context, &mut hooks)?;
+        preflight_eval(pager, having, &context)?;
     }
     for term in &select.order_by {
-        let mut hooks = ExecutorHooks { pager };
-        let _ = eval::eval_with(&term.expr, &context, &mut hooks)?;
+        preflight_eval(pager, &term.expr, &context)?;
     }
     if let Some(limit) = &select.limit {
-        let mut hooks = ExecutorHooks { pager };
-        let _ = eval::eval_with(limit, &context, &mut hooks)?;
+        preflight_eval(pager, limit, &context)?;
     }
     if let Some(offset) = &select.offset {
-        let mut hooks = ExecutorHooks { pager };
-        let _ = eval::eval_with(offset, &context, &mut hooks)?;
+        preflight_eval(pager, offset, &context)?;
     }
     Ok(())
 }
@@ -358,10 +366,102 @@ fn compile_filter_target(
     }
     // An unqualified rowid can fall through to an enclosing scope when the
     // current row is NULL-extended, so leave that to the general evaluator.
-    if !has_outer && eval::is_rowid_name(name) && tables.len() == 1 && tables[0].has_rowid {
-        return Some(FilterTarget::RowId(0));
+    // Otherwise SQLite resolves it when exactly one source has a rowid
+    // (derived tables and WITHOUT ROWID tables do not count).
+    if !has_outer && eval::is_rowid_name(name) {
+        let mut rowid_source = None;
+        for (index, source) in tables.iter().enumerate() {
+            if !source.has_rowid {
+                continue;
+            }
+            if rowid_source.is_some() {
+                return None;
+            }
+            rowid_source = Some(index);
+        }
+        if let Some(index) = rowid_source {
+            return Some(FilterTarget::RowId(index));
+        }
     }
     None
+}
+
+/// Whether any clause of `select` itself (outside subquery bodies) contains
+/// an unqualified rowid reference.
+fn select_has_unqualified_rowid(select: &Select) -> bool {
+    select.items.iter().any(|item| match item {
+        SelectItem::Expr { expr, .. } => expr_has_unqualified_rowid(expr),
+        SelectItem::Wildcard(_) => false,
+    }) || select
+        .filter
+        .as_ref()
+        .is_some_and(expr_has_unqualified_rowid)
+        || select
+            .group_by
+            .iter()
+            .any(expr_has_unqualified_rowid)
+        || select
+            .having
+            .as_ref()
+            .is_some_and(expr_has_unqualified_rowid)
+        || select
+            .order_by
+            .iter()
+            .any(|term| expr_has_unqualified_rowid(&term.expr))
+        || select
+            .window_defs
+            .iter()
+            .any(|def| window_has_unqualified_rowid(&def.spec))
+}
+
+/// Qualifies unqualified rowid references against the current SELECT scope,
+/// falling through to enclosing scopes only when the current scope has no
+/// shadowing column and no rowid-capable source. Mirrors SQLite's unqualified
+/// rowid resolution so the evaluator sees an explicit table instead of
+/// treating the pseudo-column as ambiguous.
+fn qualify_unique_rowid_refs(
+    select: &Select,
+    tables: &[SourceTable],
+    outer: Option<&RowContext<'_>>,
+) -> Option<Select> {
+    if !select_has_unqualified_rowid(select) {
+        return None;
+    }
+    let sources = rowid_sources(tables);
+    let changed = std::cell::Cell::new(false);
+    let resolve = |table: Option<&str>, name: &str| -> Option<Expr> {
+        if table.is_some() {
+            return None;
+        }
+        let qualifier = resolve_rowid_qualifier(&sources, outer, name)?;
+        changed.set(true);
+        Some(Expr::Column {
+            table: Some(qualifier),
+            name: name.to_owned(),
+        })
+    };
+    let mut qualified = select.clone();
+    for item in &mut qualified.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            *expr = rewrite_expr(expr, &resolve);
+        }
+    }
+    if let Some(filter) = &mut qualified.filter {
+        *filter = rewrite_expr(filter, &resolve);
+    }
+    for expr in &mut qualified.group_by {
+        *expr = rewrite_expr(expr, &resolve);
+    }
+    if let Some(having) = &mut qualified.having {
+        *having = rewrite_expr(having, &resolve);
+    }
+    for term in &mut qualified.order_by {
+        term.expr = rewrite_expr(&term.expr, &resolve);
+    }
+    for def in &mut qualified.window_defs {
+        rewrite_window_spec(&mut def.spec, &resolve);
+    }
+    changed.get().then_some(qualified)
 }
 
 /// Evaluates a plain literal operand, rejecting subquery-carried metadata
@@ -749,6 +849,8 @@ pub(in crate::exec) fn execute_select_scalar(
         &order_hint,
         Some(&needed),
     )?;
+    let qualified_select = qualify_unique_rowid_refs(select, &source.tables, outer);
+    let select = qualified_select.as_ref().unwrap_or(select);
     validate_qualified_ambiguity(select, &source.tables)?;
 
     if let Some(filter) = &select.filter {

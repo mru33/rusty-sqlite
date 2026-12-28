@@ -955,7 +955,7 @@ impl NeededColumns {
 
     /// Whether `index` holds every value the query reads.
     pub(in crate::exec) fn covered_by(&self, info: &TableInfo, index: &IndexInfo) -> bool {
-        if self.unsupported || info.without_rowid {
+        if self.unsupported || self.cond_unsupported || info.without_rowid {
             return false;
         }
         if self.wildcard {
@@ -970,7 +970,10 @@ impl NeededColumns {
                 }
             }
         }
-        for name in &self.names {
+        // Join-condition columns (`ON`/`USING`) are read while matching rows,
+        // so a covering index must contain them too.
+        let cond_qualified = self.cond_qualified.values().flatten();
+        for name in self.names.iter().chain(&self.cond_unqualified).chain(cond_qualified) {
             if let Some(column) = info
                 .columns
                 .iter()
@@ -2443,7 +2446,10 @@ fn query_references_output(
 
 /// Rewrites column references in an expression through `resolve`.
 #[allow(clippy::too_many_lines)]
-fn rewrite_expr(expr: &Expr, resolve: &impl Fn(Option<&str>, &str) -> Option<Expr>) -> Expr {
+pub(in crate::exec) fn rewrite_expr(
+    expr: &Expr,
+    resolve: &impl Fn(Option<&str>, &str) -> Option<Expr>,
+) -> Expr {
     let recurse = |expr: &Expr| rewrite_expr(expr, resolve);
     match expr {
         Expr::Column { table, name } => {
@@ -2587,7 +2593,7 @@ fn rewrite_expr(expr: &Expr, resolve: &impl Fn(Option<&str>, &str) -> Option<Exp
     }
 }
 
-fn rewrite_window_spec(
+pub(in crate::exec) fn rewrite_window_spec(
     window: &mut WindowSpec,
     resolve: &impl Fn(Option<&str>, &str) -> Option<Expr>,
 ) {
@@ -2609,6 +2615,245 @@ fn rewrite_window_spec(
             }
         }
     }
+}
+
+/// Column metadata needed to resolve an unqualified rowid reference.
+#[derive(Clone, Copy)]
+pub(in crate::exec) struct RowidSource<'a> {
+    name: &'a str,
+    columns: &'a [String],
+    hidden: &'a [bool],
+    has_rowid: bool,
+}
+
+impl<'a> RowidSource<'a> {
+    fn from_table(table: &'a SourceTable) -> Self {
+        Self {
+            name: &table.name,
+            columns: &table.columns,
+            hidden: &table.hidden,
+            has_rowid: table.has_rowid,
+        }
+    }
+
+    fn from_row(row: &'a TableRow<'_>) -> Self {
+        Self {
+            name: row.name,
+            columns: row.columns,
+            hidden: row.hidden,
+            has_rowid: row.has_rowid,
+        }
+    }
+}
+
+/// Metadata for every source table in a query scope.
+pub(in crate::exec) fn rowid_sources(tables: &[SourceTable]) -> Vec<RowidSource<'_>> {
+    tables.iter().map(RowidSource::from_table).collect()
+}
+
+enum ScopeRowid {
+    Unique(String),
+    Ambiguous,
+    Absent,
+}
+
+/// Resolves one name within a single scope, preferring real visible columns
+/// over pseudo-rowids.
+fn resolve_rowid_in_sources(sources: &[RowidSource<'_>], name: &str) -> ScopeRowid {
+    let mut column_table: Option<&str> = None;
+    for source in sources {
+        if source.columns.iter().enumerate().any(|(index, column)| {
+            !source.hidden.get(index).copied().unwrap_or(false)
+                && column.eq_ignore_ascii_case(name)
+        }) {
+            if column_table.is_some() {
+                return ScopeRowid::Ambiguous;
+            }
+            column_table = Some(source.name);
+        }
+    }
+    if let Some(table) = column_table {
+        return ScopeRowid::Unique(table.to_owned());
+    }
+    let mut rowid_table: Option<&str> = None;
+    for source in sources {
+        if !source.has_rowid {
+            continue;
+        }
+        if rowid_table.is_some() {
+            return ScopeRowid::Ambiguous;
+        }
+        rowid_table = Some(source.name);
+    }
+    match rowid_table {
+        Some(table) => ScopeRowid::Unique(table.to_owned()),
+        None => ScopeRowid::Absent,
+    }
+}
+
+/// Resolves an unqualified rowid alias in `sources`, falling through to
+/// enclosing scopes only when this scope has no shadowing column and no
+/// rowid-capable source.
+pub(in crate::exec) fn resolve_rowid_qualifier(
+    sources: &[RowidSource<'_>],
+    outer: Option<&RowContext<'_>>,
+    name: &str,
+) -> Option<String> {
+    if !eval::is_rowid_name(name) {
+        return None;
+    }
+    match resolve_rowid_in_sources(sources, name) {
+        ScopeRowid::Unique(table) => return (!table.is_empty()).then_some(table),
+        ScopeRowid::Ambiguous => return None,
+        ScopeRowid::Absent => {}
+    }
+    let mut scope = outer;
+    while let Some(current) = scope {
+        let outer_sources: Vec<RowidSource<'_>> =
+            current.tables.iter().map(RowidSource::from_row).collect();
+        match resolve_rowid_in_sources(&outer_sources, name) {
+            ScopeRowid::Unique(table) => return (!table.is_empty()).then_some(table),
+            ScopeRowid::Ambiguous => return None,
+            ScopeRowid::Absent => scope = current.outer,
+        }
+    }
+    None
+}
+
+/// Whether `expr` contains an unqualified rowid reference outside subquery
+/// bodies.
+pub(in crate::exec) fn expr_has_unqualified_rowid(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { table, name } => table.is_none() && eval::is_rowid_name(name),
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => false,
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => expr_has_unqualified_rowid(expr),
+        Expr::Binary { left, right, .. } => {
+            expr_has_unqualified_rowid(left) || expr_has_unqualified_rowid(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_unqualified_rowid(expr)
+                || expr_has_unqualified_rowid(low)
+                || expr_has_unqualified_rowid(high)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_unqualified_rowid(expr)
+                || list.iter().any(expr_has_unqualified_rowid)
+        }
+        Expr::Function { args, order_by, .. } => {
+            args.iter().any(expr_has_unqualified_rowid)
+                || order_by
+                    .iter()
+                    .any(|term| expr_has_unqualified_rowid(&term.expr))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            expr_has_unqualified_rowid(expr)
+                || expr_has_unqualified_rowid(pattern)
+                || escape
+                    .as_deref()
+                    .is_some_and(expr_has_unqualified_rowid)
+        }
+        Expr::Subquery(_) | Expr::Exists { .. } => false,
+        Expr::InSubquery { expr, .. } => expr_has_unqualified_rowid(expr),
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            expr_has_unqualified_rowid(expr)
+                || function_args
+                    .iter()
+                    .flatten()
+                    .any(expr_has_unqualified_rowid)
+        }
+        Expr::Row(items) => items.iter().any(expr_has_unqualified_rowid),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref().is_some_and(expr_has_unqualified_rowid)
+                || whens.iter().any(|(when, then)| {
+                    expr_has_unqualified_rowid(when) || expr_has_unqualified_rowid(then)
+                })
+                || else_expr.as_deref().is_some_and(expr_has_unqualified_rowid)
+        }
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_has_unqualified_rowid),
+        Expr::Filter { function, filter } => {
+            expr_has_unqualified_rowid(function) || expr_has_unqualified_rowid(filter)
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            expr_has_unqualified_rowid(function)
+                || filter.as_deref().is_some_and(expr_has_unqualified_rowid)
+                || window_has_unqualified_rowid(window)
+        }
+    }
+}
+
+/// Whether a window specification contains an unqualified rowid reference.
+pub(in crate::exec) fn window_has_unqualified_rowid(window: &WindowSpec) -> bool {
+    window
+        .partition_by
+        .iter()
+        .any(expr_has_unqualified_rowid)
+        || window
+            .order_by
+            .iter()
+            .any(|term| expr_has_unqualified_rowid(&term.expr))
+        || window.frame.as_ref().is_some_and(|frame| {
+            [&frame.start, &frame.end].iter().any(|bound| match bound {
+                FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                    expr_has_unqualified_rowid(expr)
+                }
+                FrameBound::UnboundedPreceding
+                | FrameBound::CurrentRow
+                | FrameBound::UnboundedFollowing => false,
+            })
+        })
+}
+
+/// Rewrites unqualified rowid references in `table_ref`'s ON clause so a join
+/// with a single rowid-capable source resolves before the join runs.
+pub(in crate::exec) fn qualify_join_on(
+    table_ref: &TableRef,
+    sources: &[RowidSource<'_>],
+    outer: Option<&RowContext<'_>>,
+) -> Option<TableRef> {
+    let on = join_on(table_ref)?;
+    if !expr_has_unqualified_rowid(on) {
+        return None;
+    }
+    let resolve = |table: Option<&str>, name: &str| -> Option<Expr> {
+        if table.is_some() {
+            return None;
+        }
+        let qualifier = resolve_rowid_qualifier(sources, outer, name)?;
+        Some(Expr::Column {
+            table: Some(qualifier),
+            name: name.to_owned(),
+        })
+    };
+    let rewritten = rewrite_expr(on, &resolve);
+    let mut replacement = table_ref.clone();
+    replacement.on = Some(rewritten.clone());
+    if matches!(replacement.constraint, JoinConstraint::On(_)) {
+        replacement.constraint = JoinConstraint::On(rewritten);
+    }
+    Some(replacement)
 }
 
 pub(in crate::exec) fn normalize_compound(
@@ -3284,6 +3529,16 @@ pub(in crate::exec) fn load_source(
                     None,
                     JoinReserve::default(),
                 )?;
+                let qualified_ref = if join_on(table)
+                    .is_some_and(expr_has_unqualified_rowid)
+                {
+                    let mut sources = rowid_sources(&source.tables);
+                    sources.extend(right.tables.iter().map(RowidSource::from_table));
+                    qualify_join_on(table, &sources, outer)
+                } else {
+                    None
+                };
+                let table = qualified_ref.as_ref().unwrap_or(table);
                 source = join(source, right, table, outer, pager)?;
             }
             Ok(source)
@@ -4220,7 +4475,16 @@ pub(in crate::exec) fn load_from_hinted(
                 info.collations.clone(),
                 info.affinities.clone(),
             )
-            .with_types(info.types.clone());
+            .with_types(info.types.clone())
+            .with_rowid(!info.without_rowid);
+            let qualified_ref = if join_on(table_ref).is_some_and(expr_has_unqualified_rowid) {
+                let mut sources = rowid_sources(&source.tables);
+                sources.push(RowidSource::from_table(&right_meta));
+                qualify_join_on(table_ref, &sources, outer)
+            } else {
+                None
+            };
+            let table_ref = qualified_ref.as_ref().unwrap_or(table_ref);
             let pairs = using_pairs(table_ref, &source.tables, &right_meta, left_width)?;
             let probe = if probe_safe {
                 probe_for_join(table_ref, &info, &source.tables, &pairs, left_width, filter)
@@ -4275,6 +4539,14 @@ pub(in crate::exec) fn load_from_hinted(
                 None,
                 JoinReserve::default(),
             )?;
+            let qualified_ref = if join_on(table_ref).is_some_and(expr_has_unqualified_rowid) {
+                let mut sources = rowid_sources(&source.tables);
+                sources.extend(right.tables.iter().map(RowidSource::from_table));
+                qualify_join_on(table_ref, &sources, outer)
+            } else {
+                None
+            };
+            let table_ref = qualified_ref.as_ref().unwrap_or(table_ref);
             source = join(source, right, table_ref, outer, pager)?;
         }
     }
