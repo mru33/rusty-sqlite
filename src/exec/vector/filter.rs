@@ -212,19 +212,67 @@ impl Filter {
             pending,
             partial,
         } = scratch;
+        let identity = is_identity(batch);
+        let len = batch.len();
+        kept.clear();
+        kept.reserve(len);
+        if self.predicate.is_leaf() {
+            self.predicate
+                .eval_leaf(batch, layout, identity, Rows::All(len), |row, value| {
+                    if value == Truth::True {
+                        kept.push(row as u32);
+                    }
+                })?;
+            return Ok(batch.take(kept.as_slice()));
+        }
+        if let Predicate::And(parts) = &self.predicate
+            && let Some((first, rest)) = parts.split_first()
+            && first.is_leaf()
+        {
+            if truth.len() < len {
+                truth.resize(len, Truth::Null);
+            }
+            let mut active = take_buffer(pending, 0);
+            active.clear();
+            first.eval_leaf(batch, layout, identity, Rows::All(len), |row, value| {
+                if value != Truth::False {
+                    truth[row] = value;
+                    active.push(row);
+                }
+            })?;
+            if !rest.is_empty() && !active.is_empty() {
+                eval_and_rest(
+                    rest,
+                    batch,
+                    layout,
+                    identity,
+                    &mut active,
+                    truth,
+                    pending,
+                    partial,
+                    0,
+                )?;
+            }
+            for &row in &active {
+                if truth[row] == Truth::True {
+                    kept.push(row as u32);
+                }
+            }
+            put_buffer(pending, 0, active);
+            return Ok(batch.take(kept.as_slice()));
+        }
         truth.clear();
-        truth.resize(batch.len(), Truth::Null);
+        truth.resize(len, Truth::Null);
         self.predicate.eval_rows(
             batch,
             layout,
-            Rows::All(batch.len()),
+            identity,
+            Rows::All(len),
             truth,
             pending,
             partial,
             0,
         )?;
-        kept.clear();
-        kept.reserve(batch.len());
         for (logical, value) in truth.iter().enumerate() {
             if *value == Truth::True {
                 kept.push(logical as u32);
@@ -238,9 +286,11 @@ impl Filter {
         let mut out = vec![Truth::Null; batch.len()];
         let mut pending_buffers = Vec::new();
         let mut partial_buffers = Vec::new();
+        let identity = is_identity(batch);
         self.predicate.eval_rows(
             batch,
             layout,
+            identity,
             Rows::All(batch.len()),
             &mut out,
             &mut pending_buffers,
@@ -251,22 +301,75 @@ impl Filter {
     }
 }
 
+/// Whether a batch's selection is the identity mapping.
+///
+/// A batch's selection is strictly increasing and holds valid physical row
+/// indexes, so it is the identity exactly when it covers every physical row.
+#[inline]
+fn is_identity(batch: &Batch) -> bool {
+    batch.len() == batch.physical_len()
+}
+
+/// Reads one predicate column with the selection lookup hoisted per predicate.
+#[derive(Clone, Copy)]
+enum ColumnView<'a> {
+    Missing,
+    Direct(&'a [Value]),
+    Selected {
+        values: &'a [Value],
+        selection: &'a [u32],
+    },
+}
+
+impl<'a> ColumnView<'a> {
+    #[inline]
+    fn new(batch: &'a Batch, column: usize, identity: bool) -> Self {
+        match batch.physical_column(column) {
+            None => Self::Missing,
+            Some(values) if identity => Self::Direct(values),
+            Some(values) => Self::Selected {
+                values,
+                selection: batch.selection(),
+            },
+        }
+    }
+
+    #[inline]
+    fn get(self, logical: usize) -> &'a Value {
+        match self {
+            Self::Direct(values) => values.get(logical).unwrap_or(&NULL_VALUE),
+            Self::Selected { values, selection } => selection
+                .get(logical)
+                .and_then(|&physical| values.get(physical as usize))
+                .unwrap_or(&NULL_VALUE),
+            Self::Missing => &NULL_VALUE,
+        }
+    }
+}
+
 impl Predicate {
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-    fn eval_rows(
+    /// Whether the predicate is a single kernel without boolean structure.
+    fn is_leaf(&self) -> bool {
+        !matches!(self, Self::And(_) | Self::Or(_) | Self::Not(_))
+    }
+
+    /// Evaluates a leaf predicate, emitting each row's truth value.
+    #[allow(clippy::too_many_lines)]
+    fn eval_leaf<F>(
         &self,
         batch: &Batch,
         layout: &ColumnLayout,
+        identity: bool,
         rows: Rows<'_>,
-        out: &mut [Truth],
-        pending_buffers: &mut Vec<Vec<usize>>,
-        partial_buffers: &mut Vec<Vec<Truth>>,
-        depth: usize,
-    ) -> Result<()> {
+        mut emit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, Truth),
+    {
         match self {
             Self::Constant(truth) => {
                 for_rows!(rows, |row| {
-                    out[row] = *truth;
+                    emit(row, *truth);
                 });
             }
             Self::Compare {
@@ -277,10 +380,9 @@ impl Predicate {
                 collation,
                 column_affinity,
             } => {
-                let values = batch.physical_column(*column);
-                let selection = batch.selection();
+                let view = ColumnView::new(batch, *column, identity);
                 for_rows!(rows, |row| {
-                    let raw = cell(values, selection, row);
+                    let raw = view.get(row);
                     let owned;
                     let value = match column_affinity {
                         Some(affinity) if converts_value(*affinity, raw) => {
@@ -294,10 +396,13 @@ impl Predicate {
                     } else {
                         compare_values(value, constant, *collation)
                     };
-                    out[row] = match ordering {
-                        None => Truth::Null,
-                        Some(ordering) => Truth::from_bool(compare_op(*op, ordering)),
-                    };
+                    emit(
+                        row,
+                        match ordering {
+                            None => Truth::Null,
+                            Some(ordering) => Truth::from_bool(compare_op(*op, ordering)),
+                        },
+                    );
                 });
             }
             Self::Is {
@@ -306,30 +411,22 @@ impl Predicate {
                 not,
                 collation,
             } => {
-                let values = batch.physical_column(*column);
-                let selection = batch.selection();
+                let view = ColumnView::new(batch, *column, identity);
                 for_rows!(rows, |row| {
-                    let value = cell(values, selection, row);
+                    let value = view.get(row);
                     let equal = match (value, constant) {
                         (Value::Null, Value::Null) => true,
                         (Value::Null, _) | (_, Value::Null) => false,
                         _ => compare_values(value, constant, *collation) == Some(Ordering::Equal),
                     };
-                    out[row] = Truth::from_bool(equal != *not);
+                    emit(row, Truth::from_bool(equal != *not));
                 });
             }
             Self::IsNull { column, not } => {
-                let values = batch.physical_column(*column);
-                let selection = batch.selection();
+                let view = ColumnView::new(batch, *column, identity);
                 for_rows!(rows, |row| {
-                    let is_null = values
-                        .and_then(|values| {
-                            selection
-                                .get(row)
-                                .and_then(|&physical| values.get(physical as usize))
-                        })
-                        .is_none_or(Value::is_null);
-                    out[row] = Truth::from_bool(is_null != *not);
+                    let is_null = view.get(row).is_null();
+                    emit(row, Truth::from_bool(is_null != *not));
                 });
             }
             Self::Between {
@@ -340,28 +437,34 @@ impl Predicate {
                 high_collation,
                 not,
             } => {
-                let values = batch.physical_column(*column);
-                let selection = batch.selection();
-                let integer_bounds = match (low, high) {
-                    (Value::Integer(low), Value::Integer(high)) => Some((*low, *high)),
-                    _ => None,
-                };
-                for_rows!(rows, |row| {
-                    let value = cell(values, selection, row);
-                    let result = match (value, integer_bounds) {
-                        (Value::Integer(value), Some((low, high))) => {
-                            Truth::from_bool(*value >= low && *value <= high)
-                        }
-                        _ => {
-                            let at_least_low =
-                                compare_truth(value, low, BinaryOp::GtEq, *low_collation);
-                            let at_most_high =
-                                compare_truth(value, high, BinaryOp::LtEq, *high_collation);
-                            and_truth(at_least_low, at_most_high)
-                        }
-                    };
-                    out[row] = if *not { result.not() } else { result };
-                });
+                let view = ColumnView::new(batch, *column, identity);
+                match (low, high) {
+                    (Value::Integer(low_bound), Value::Integer(high_bound)) => {
+                        for_rows!(rows, |row| {
+                            let result = match view.get(row) {
+                                Value::Integer(value) => {
+                                    Truth::from_bool(*value >= *low_bound && *value <= *high_bound)
+                                }
+                                value => {
+                                    between_slow(value, low, high, *low_collation, *high_collation)
+                                }
+                            };
+                            emit(row, if *not { result.not() } else { result });
+                        });
+                    }
+                    _ => {
+                        for_rows!(rows, |row| {
+                            let result = between_slow(
+                                view.get(row),
+                                low,
+                                high,
+                                *low_collation,
+                                *high_collation,
+                            );
+                            emit(row, if *not { result.not() } else { result });
+                        });
+                    }
+                }
             }
             Self::InList {
                 column,
@@ -369,18 +472,17 @@ impl Predicate {
                 not,
                 collation,
             } => {
-                let column_values = batch.physical_column(*column);
-                let selection = batch.selection();
+                let view = ColumnView::new(batch, *column, identity);
                 if values.is_empty() {
                     // An empty set is always false, even for a NULL operand:
                     // `x IN ()` is 0 and `x NOT IN ()` is 1.
                     let result = if *not { Truth::True } else { Truth::False };
                     for_rows!(rows, |row| {
-                        out[row] = result;
+                        emit(row, result);
                     });
                 } else {
                     for_rows!(rows, |row| {
-                        let value = cell(column_values, selection, row);
+                        let value = view.get(row);
                         let mut saw_null = value.is_null();
                         let mut found = false;
                         if !value.is_null() {
@@ -389,8 +491,7 @@ impl Predicate {
                                     saw_null = true;
                                     continue;
                                 }
-                                if compare_values(value, item, *collation)
-                                    == Some(Ordering::Equal)
+                                if compare_values(value, item, *collation) == Some(Ordering::Equal)
                                 {
                                     found = true;
                                     break;
@@ -404,7 +505,7 @@ impl Predicate {
                         } else {
                             Truth::False
                         };
-                        out[row] = if *not { result.not() } else { result };
+                        emit(row, if *not { result.not() } else { result });
                     });
                 }
             }
@@ -414,37 +515,71 @@ impl Predicate {
                 escape,
                 matcher,
             } => {
-                let values = batch.physical_column(*column);
-                let selection = batch.selection();
+                let view = ColumnView::new(batch, *column, identity);
                 match matcher {
                     LikeMatcher::NullEscape | LikeMatcher::NullPattern => {
                         for_rows!(rows, |row| {
-                            out[row] = Truth::Null;
+                            emit(row, Truth::Null);
                         });
                     }
                     LikeMatcher::Exact(literal) => {
                         for_rows!(rows, |row| {
-                            let value = cell(values, selection, row);
-                            out[row] =
-                                like_match_fast(value, literal, false, pattern, escape.as_ref())?;
+                            let value = view.get(row);
+                            emit(
+                                row,
+                                like_match_fast(value, literal, false, pattern, escape.as_ref())?,
+                            );
                         });
                     }
                     LikeMatcher::Prefix(prefix) => {
                         for_rows!(rows, |row| {
-                            let value = cell(values, selection, row);
-                            out[row] =
-                                like_match_fast(value, prefix, true, pattern, escape.as_ref())?;
+                            let value = view.get(row);
+                            emit(
+                                row,
+                                like_match_fast(value, prefix, true, pattern, escape.as_ref())?,
+                            );
                         });
                     }
                     LikeMatcher::General(pattern, escape) => {
                         for_rows!(rows, |row| {
-                            let value = cell(values, selection, row);
+                            let value = view.get(row);
                             let result = eval::like(value, pattern, escape.as_ref())?;
-                            out[row] = Truth::from_value(&result);
+                            emit(row, Truth::from_value(&result));
                         });
                     }
                 }
             }
+            Self::General(expr) => {
+                let encoding = current_text_encoding();
+                let mut values = Vec::with_capacity(batch.width());
+                for_rows!(rows, |row| {
+                    batch_row_values_into(batch, row, &mut values);
+                    let table = layout.table_row(&values);
+                    let context = RowContext::with_encoding(std::slice::from_ref(&table), encoding);
+                    let value = eval::eval(expr, &context)?;
+                    emit(row, Truth::from_value(&value));
+                });
+            }
+            Self::And(_) | Self::Or(_) | Self::Not(_) => {
+                unreachable!("compound predicates are not leaves");
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_rows(
+        &self,
+        batch: &Batch,
+        layout: &ColumnLayout,
+        identity: bool,
+        rows: Rows<'_>,
+        out: &mut [Truth],
+        pending_buffers: &mut Vec<Vec<usize>>,
+        partial_buffers: &mut Vec<Vec<Truth>>,
+        depth: usize,
+    ) -> Result<()> {
+        match self {
             Self::And(parts) => {
                 let Some((first, rest)) = parts.split_first() else {
                     for_rows!(rows, |row| {
@@ -455,6 +590,7 @@ impl Predicate {
                 first.eval_rows(
                     batch,
                     layout,
+                    identity,
                     rows,
                     out,
                     pending_buffers,
@@ -471,42 +607,20 @@ impl Predicate {
                         pending.push(row);
                     }
                 });
-                if pending.is_empty() {
-                    put_buffer(pending_buffers, depth, pending);
-                    return Ok(());
-                }
-                let mut partial = take_buffer(partial_buffers, depth);
-                if partial.len() < batch.len() {
-                    partial.resize(batch.len(), Truth::Null);
-                }
-                for part in rest {
-                    // Each later conjunct runs only on rows still undecided.
-                    part.eval_rows(
+                if !pending.is_empty() {
+                    eval_and_rest(
+                        rest,
                         batch,
                         layout,
-                        Rows::Some(&pending),
-                        &mut partial,
+                        identity,
+                        &mut pending,
+                        out,
                         pending_buffers,
                         partial_buffers,
-                        depth + 1,
+                        depth,
                     )?;
-                    let mut write = 0;
-                    for read in 0..pending.len() {
-                        let row = pending[read];
-                        let combined = and_truth(out[row], partial[row]);
-                        out[row] = combined;
-                        if combined != Truth::False {
-                            pending[write] = row;
-                            write += 1;
-                        }
-                    }
-                    pending.truncate(write);
-                    if pending.is_empty() {
-                        break;
-                    }
                 }
                 put_buffer(pending_buffers, depth, pending);
-                put_buffer(partial_buffers, depth, partial);
             }
             Self::Or(parts) => {
                 let Some((first, rest)) = parts.split_first() else {
@@ -518,6 +632,7 @@ impl Predicate {
                 first.eval_rows(
                     batch,
                     layout,
+                    identity,
                     rows,
                     out,
                     pending_buffers,
@@ -547,6 +662,7 @@ impl Predicate {
                     part.eval_rows(
                         batch,
                         layout,
+                        identity,
                         Rows::Some(&pending),
                         &mut partial,
                         pending_buffers,
@@ -575,6 +691,7 @@ impl Predicate {
                 inner.eval_rows(
                     batch,
                     layout,
+                    identity,
                     rows,
                     out,
                     pending_buffers,
@@ -585,16 +702,11 @@ impl Predicate {
                     out[row] = out[row].not();
                 });
             }
-            Self::General(expr) => {
-                let encoding = current_text_encoding();
-                let mut values = Vec::with_capacity(batch.width());
-                for_rows!(rows, |row| {
-                    batch_row_values_into(batch, row, &mut values);
-                    let table = layout.table_row(&values);
-                    let context = RowContext::with_encoding(std::slice::from_ref(&table), encoding);
-                    let value = eval::eval(expr, &context)?;
-                    out[row] = Truth::from_value(&value);
-                });
+            _ => {
+                debug_assert!(self.is_leaf());
+                self.eval_leaf(batch, layout, identity, rows, |row, value| {
+                    out[row] = value;
+                })?;
             }
         }
         Ok(())
@@ -866,16 +978,66 @@ fn constant_cli_text(value: &Value) -> String {
     }
 }
 
-/// Reads one logical cell from a pre-fetched column slice.
-#[inline]
-fn cell<'a>(column: Option<&'a [Value]>, selection: &[u32], logical: usize) -> &'a Value {
-    column
-        .and_then(|values| {
-            selection
-                .get(logical)
-                .and_then(|&physical| values.get(physical as usize))
-        })
-        .unwrap_or(&NULL_VALUE)
+/// Evaluates the general (non-integer-shortcut) `BETWEEN` comparison.
+fn between_slow(
+    value: &Value,
+    low: &Value,
+    high: &Value,
+    low_collation: Collation,
+    high_collation: Collation,
+) -> Truth {
+    let at_least_low = compare_truth(value, low, BinaryOp::GtEq, low_collation);
+    let at_most_high = compare_truth(value, high, BinaryOp::LtEq, high_collation);
+    and_truth(at_least_low, at_most_high)
+}
+
+/// Evaluates the remaining conjuncts of an `AND` over rows whose current
+/// result is not `FALSE`, updating `out` in place and compacting `pending`.
+#[allow(clippy::too_many_arguments)]
+fn eval_and_rest(
+    parts: &[Predicate],
+    batch: &Batch,
+    layout: &ColumnLayout,
+    identity: bool,
+    pending: &mut Vec<usize>,
+    out: &mut [Truth],
+    pending_buffers: &mut Vec<Vec<usize>>,
+    partial_buffers: &mut Vec<Vec<Truth>>,
+    depth: usize,
+) -> Result<()> {
+    let mut partial = take_buffer(partial_buffers, depth);
+    if partial.len() < batch.len() {
+        partial.resize(batch.len(), Truth::Null);
+    }
+    for part in parts {
+        // Each later conjunct runs only on rows still undecided.
+        part.eval_rows(
+            batch,
+            layout,
+            identity,
+            Rows::Some(pending),
+            &mut partial,
+            pending_buffers,
+            partial_buffers,
+            depth + 1,
+        )?;
+        let mut write = 0;
+        for read in 0..pending.len() {
+            let row = pending[read];
+            let combined = and_truth(out[row], partial[row]);
+            out[row] = combined;
+            if combined != Truth::False {
+                pending[write] = row;
+                write += 1;
+            }
+        }
+        pending.truncate(write);
+        if pending.is_empty() {
+            break;
+        }
+    }
+    put_buffer(partial_buffers, depth, partial);
+    Ok(())
 }
 
 /// Whether applying `affinity` changes a value instead of returning it
@@ -956,10 +1118,9 @@ fn like_match_fast(
 #[inline]
 fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+        && left.iter().zip(right).all(|(&left, &right)| {
+            left == right || ((left ^ right) == 0x20 && left.is_ascii_alphabetic())
+        })
 }
 
 /// Whether an expression can be evaluated once, with no row values.
