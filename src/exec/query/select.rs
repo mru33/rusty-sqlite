@@ -1670,6 +1670,8 @@ fn vector_order_column(select: &Select, columns: &[String], expr: &Expr) -> Opti
 fn sort_vector_aggregate_rows(
     select: &Select,
     columns: &[String],
+    metas: &[ColumnMeta],
+    encoding: TextEncoding,
     rows: &mut [Vec<Value>],
 ) -> Result<bool> {
     if select.order_by.is_empty() {
@@ -1684,13 +1686,17 @@ fn sort_vector_aggregate_rows(
         let Some(index) = vector_order_column(select, columns, &term.expr) else {
             return Ok(false);
         };
-        specs.push((index, term.descending));
+        let collation = metas
+            .get(index)
+            .and_then(|meta| meta.collation)
+            .unwrap_or_default();
+        specs.push((index, collation, term.descending));
     }
     rows.sort_by(|a, b| {
-        for (index, desc) in &specs {
+        for (index, collation, desc) in &specs {
             let av = a.get(*index).unwrap_or(&Value::Null);
             let bv = b.get(*index).unwrap_or(&Value::Null);
-            let mut ord = av.sort_cmp(bv);
+            let mut ord = av.sort_cmp_with_encoding(bv, *collation, encoding);
             if *desc {
                 ord = ord.reverse();
             }
@@ -1819,8 +1825,17 @@ pub(in crate::exec) fn vector_aggregate(
     Project::new(projected)
         .apply_owned(grouped, &synthetic)?
         .into_rows_into(&mut rows);
-    if !select.order_by.is_empty() && !sort_vector_aggregate_rows(select, &columns, &mut rows)? {
-        return Ok(None);
+    if !select.order_by.is_empty() {
+        let metas = output_column_metas(&vector_source(info), select, None);
+        if !sort_vector_aggregate_rows(
+            select,
+            &columns,
+            &metas,
+            pager.header().text_encoding,
+            &mut rows,
+        )? {
+            return Ok(None);
+        }
     }
     Ok(Some(QueryResult { columns, rows }))
 }
@@ -2673,8 +2688,15 @@ fn try_vector_join_aggregate(
         right_info.affinities.clone(),
     ));
     let columns = output_columns(&source_meta, select)?;
+    let output_metas = output_column_metas(&source_meta, select, None);
     if !select.order_by.is_empty()
-        && !sort_vector_aggregate_rows(select, &columns, &mut Vec::new())?
+        && !sort_vector_aggregate_rows(
+            select,
+            &columns,
+            &output_metas,
+            pager.header().text_encoding,
+            &mut Vec::new(),
+        )?
     {
         return Ok(None);
     }
@@ -2855,7 +2877,15 @@ fn try_vector_join_aggregate(
     Project::new(projected)
         .apply_owned(grouped, &synthetic)?
         .into_rows_into(&mut rows);
-    if !select.order_by.is_empty() && !sort_vector_aggregate_rows(select, &columns, &mut rows)? {
+    if !select.order_by.is_empty()
+        && !sort_vector_aggregate_rows(
+            select,
+            &columns,
+            &output_metas,
+            pager.header().text_encoding,
+            &mut rows,
+        )?
+    {
         return Ok(None);
     }
     Ok(Some(QueryResult { columns, rows }))
@@ -3193,6 +3223,110 @@ fn compare_batch_row_to_keys(
     Ordering::Equal
 }
 
+/// Whether a borrowed raw field decodes to SQL NULL (including stored NaN).
+fn raw_decodes_to_null(raw: &record::RawField<'_>) -> bool {
+    if raw.is_null() {
+        return true;
+    }
+    if raw.serial_type == 7
+        && let Ok(bytes) = <[u8; 8]>::try_from(raw.bytes)
+    {
+        return f64::from_be_bytes(bytes).is_nan();
+    }
+    false
+}
+
+/// Integer value of a raw field, without decoding non-integer storage classes.
+fn raw_integer_value(raw: &record::RawField<'_>) -> Option<i64> {
+    if !matches!(raw.serial_type, 1..=6 | 8 | 9) {
+        return None;
+    }
+    match raw.decode(TextEncoding::Utf8) {
+        Ok(Value::Integer(value)) => Some(value),
+        _ => None,
+    }
+}
+
+/// Compares a borrowed raw ORDER BY field against a kept heap key.
+///
+/// Mirrors [`compare_vector_order_values`] for the guarded BINARY/UTF-8 cases.
+/// `raw == None` is an absent trailing field, which is NULL. Returns `None`
+/// when the exact comparison needs a decoded row value.
+fn compare_raw_to_order_key(
+    raw: Option<record::RawField<'_>>,
+    key: &Value,
+    collation: Collation,
+    encoding: TextEncoding,
+    descending: bool,
+    nulls: Option<NullsOrder>,
+) -> Option<Ordering> {
+    let left_null = raw.as_ref().is_none_or(raw_decodes_to_null);
+    let right_null = key.is_null();
+    if left_null || right_null {
+        if left_null && right_null {
+            return Some(Ordering::Equal);
+        }
+        let ordering = if left_null {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        return Some(match nulls {
+            Some(NullsOrder::First) => ordering,
+            Some(NullsOrder::Last) => ordering.reverse(),
+            None => {
+                if descending {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
+            }
+        });
+    }
+    let raw = raw.expect("non-null raw comparison has a field");
+    let ordering = match key {
+        Value::Integer(right) => raw_integer_value(&raw)?.cmp(right),
+        Value::Text(right)
+            if raw.is_text()
+                && collation == Collation::Binary
+                && encoding == TextEncoding::Utf8 =>
+        {
+            raw.bytes.cmp(right.as_bytes())
+        }
+        Value::Blob(right) if raw.is_blob() => raw.bytes.cmp(right),
+        _ => return None,
+    };
+    Some(if descending {
+        ordering.reverse()
+    } else {
+        ordering
+    })
+}
+
+/// Exact comparison of a decoded row against the heap's worst keys.
+fn compare_vector_values_to_keys(
+    values: &[Value],
+    keys: &[Value],
+    specs: &[VectorOrderSpec],
+    encoding: TextEncoding,
+) -> Ordering {
+    for (index, spec) in specs.iter().enumerate() {
+        let value = values.get(spec.column).unwrap_or(&VECTOR_NULL_VALUE);
+        let ordering = compare_vector_order_values(
+            value,
+            &keys[index],
+            spec.collation,
+            encoding,
+            spec.descending,
+            spec.nulls,
+        );
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
 /// One row held by the bounded top-N heap.
 struct VectorTopRow {
     keys: Vec<Value>,
@@ -3328,6 +3462,50 @@ fn vector_order_limit(
     let boundary = limit.saturating_add(offset);
     let encoding = pager.header().text_encoding;
     let mut input = vector_input(info, layout, select.filter.as_ref(), bounds, decode_columns)?;
+
+    // The borrowed raw-key heap path is taken only when every assumption it
+    // makes is proven: no filter, UTF-8 text, BINARY collations, direct column
+    // output, no defaults or REAL-affinity conversion, and no decoded rowid
+    // alias columns. Anything else keeps the existing batch path.
+    let borrowed_order_keys = boundary > 0
+        && boundary <= MAX_HEAP_WINDOW
+        && input.filter.is_none()
+        && encoding == TextEncoding::Utf8
+        && specs.iter().all(|spec| spec.collation == Collation::Binary)
+        && expressions
+            .iter()
+            .all(|expr| vector_direct_column(expr, layout).is_some())
+        && info.defaults.is_empty()
+        && !info.without_rowid
+        && layout
+            .affinities
+            .iter()
+            .all(|affinity| *affinity != Affinity::Real)
+        && specs.iter().all(|spec| {
+            spec.column < layout.columns.len()
+                && decode_columns.is_none_or(|columns| columns.contains(&spec.column))
+        })
+        && match decode_columns {
+            Some(columns) => columns.iter().all(|&column| {
+                column < layout.columns.len() && !info.alias_indices.contains(&column)
+            }),
+            None => info.alias_indices.is_empty(),
+        };
+    if borrowed_order_keys {
+        return Ok(Some(vector_order_limit_borrowed(
+            pager,
+            info,
+            layout,
+            bounds,
+            &expressions,
+            decode_columns,
+            specs,
+            limit,
+            offset,
+            boundary,
+            columns,
+        )?));
+    }
 
     if boundary <= MAX_HEAP_WINDOW {
         let mut heap: Vec<VectorTopRow> = Vec::with_capacity(boundary);
@@ -3465,6 +3643,185 @@ fn vector_order_limit(
         )?);
     }
     Ok(Some(QueryResult { columns, rows }))
+}
+
+/// Bounded top-N heap fed directly from borrowed raw record bytes.
+///
+/// Every visited record is structurally validated and its decoded TEXT targets
+/// are checked for valid UTF-8, so decode errors keep the same timing as the
+/// eager batch scan. Only rows accepted into the heap are decoded and
+/// allocated.
+#[allow(clippy::too_many_arguments)]
+fn vector_order_limit_borrowed(
+    pager: &mut Pager,
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+    expressions: &[Expr],
+    decode_columns: Option<&[usize]>,
+    specs: &[VectorOrderSpec],
+    limit: usize,
+    offset: usize,
+    boundary: usize,
+    columns: Vec<String>,
+) -> Result<QueryResult> {
+    let encoding = pager.header().text_encoding;
+    let start = bounds.and_then(|bounds| bounds.0);
+    let end = bounds.and_then(|bounds| bounds.1);
+    if let (Some(start), Some(end)) = (start, end)
+        && start > end
+    {
+        return Ok(QueryResult {
+            columns,
+            rows: Vec::new(),
+        });
+    }
+
+    let decode_indices: Vec<usize> = match decode_columns {
+        Some(columns) => columns.to_vec(),
+        None => (0..layout.columns.len()).collect(),
+    };
+    let decode_targets: Vec<record::FieldTarget> = decode_indices
+        .iter()
+        .map(|&field| record::FieldTarget { field, out: field })
+        .collect();
+    let mut specs_for_column: Vec<Vec<usize>> = vec![Vec::new(); layout.columns.len()];
+    for (index, spec) in specs.iter().enumerate() {
+        specs_for_column[spec.column].push(index);
+    }
+
+    let mut values = vec![Value::Null; layout.columns.len()];
+    let mut heap: Vec<VectorTopRow> = Vec::with_capacity(boundary);
+    let mut raw_comparisons: Vec<Option<Option<Ordering>>> = vec![None; specs.len()];
+    let mut seq = 0usize;
+
+    {
+        let mut cursor = match start {
+            Some(rowid) => crate::storage::btree::TableCursor::seek(pager, info.root, rowid)?,
+            None => crate::storage::btree::TableCursor::new(pager, info.root)?,
+        };
+        while let Some(row) = cursor.next_row_ref() {
+            let (rowid, payload) = row?;
+            if let Some(end) = end
+                && rowid > end
+            {
+                break;
+            }
+            let current_seq = seq;
+            seq += 1;
+            let payload = payload.as_ref();
+            let heap_full = heap.len() == boundary;
+            if heap_full {
+                raw_comparisons.fill(None);
+            }
+            record::visit_fields(payload, &decode_targets, |_, raw| {
+                if raw.is_text() {
+                    std::str::from_utf8(raw.bytes)
+                        .map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
+                }
+                if heap_full {
+                    for &spec_index in &specs_for_column[raw.field] {
+                        let spec = &specs[spec_index];
+                        raw_comparisons[spec_index] =
+                            Some(compare_raw_to_order_key(
+                                Some(raw),
+                                &heap[0].keys[spec_index],
+                                spec.collation,
+                                encoding,
+                                spec.descending,
+                                spec.nulls,
+                            ));
+                    }
+                }
+                Ok(())
+            })?;
+
+            let mut must_decode = !heap_full;
+            let mut needs_value_compare = false;
+            if heap_full {
+                for spec_index in 0..specs.len() {
+                    let spec = &specs[spec_index];
+                    let ordering = match raw_comparisons[spec_index] {
+                        Some(ordering) => ordering,
+                        None => compare_raw_to_order_key(
+                            None,
+                            &heap[0].keys[spec_index],
+                            spec.collation,
+                            encoding,
+                            spec.descending,
+                            spec.nulls,
+                        ),
+                    };
+                    match ordering {
+                        Some(Ordering::Equal) => {}
+                        Some(Ordering::Less) => {
+                            must_decode = true;
+                            break;
+                        }
+                        Some(Ordering::Greater) => break,
+                        None => {
+                            must_decode = true;
+                            needs_value_compare = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !must_decode {
+                continue;
+            }
+            record::project_fields(payload, encoding, &decode_targets, &mut values)?;
+            if needs_value_compare
+                && compare_vector_values_to_keys(
+                    &values,
+                    &heap[0].keys,
+                    specs,
+                    encoding,
+                ) != Ordering::Less
+            {
+                for slot in &mut values {
+                    *slot = Value::Null;
+                }
+                continue;
+            }
+            let keys: Vec<Value> = specs
+                .iter()
+                .map(|spec| values[spec.column].clone())
+                .collect();
+            let row_values = values.clone();
+            for slot in &mut values {
+                *slot = Value::Null;
+            }
+            let entry = VectorTopRow {
+                keys,
+                seq: current_seq,
+                values: row_values,
+            };
+            if heap.len() < boundary {
+                heap.push(entry);
+                let last = heap.len() - 1;
+                vector_heap_sift_up(&mut heap, last, specs, encoding);
+            } else {
+                heap[0] = entry;
+                vector_heap_sift_down(&mut heap, 0, specs, encoding);
+            }
+        }
+    }
+
+    if seq > 0 && !info.name.is_empty() {
+        pager.record_scan(&info.name, None, i64::try_from(seq).unwrap_or(i64::MAX));
+    }
+    heap.sort_by(|left, right| vector_top_row_cmp(left, right, specs, encoding));
+    let mut rows = Vec::new();
+    for entry in heap.iter().skip(offset).take(limit) {
+        rows.push(project_vector_values(
+            expressions,
+            &entry.values,
+            layout,
+            pager,
+        )?);
+    }
+    Ok(QueryResult { columns, rows })
 }
 
 /// Selects the row indices at sorted positions `offset..offset + limit`.
