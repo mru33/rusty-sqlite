@@ -170,23 +170,23 @@ the page size and reserved space. The CLI uses it for `:memory:`.
 
 ## Performance (baseline)
 
-Measured 2026-12-27 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (release build, 100k rows, same process-per-query model as oracle; both on same machine). Storage measured by building the same 100k-row table in each engine.
+The sqlite3 column is the 2026-12-27 baseline measured with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (SQLite 3.55.0, release build, 100k rows, process-per-query). The rusty-sqlite column is a 2026-12-28 snapshot on committed code (`1f849e9`) using the release CLI, 1 warmup + 3 runs per query, median; the host was running many concurrent builds (load ~10), so these absolute numbers are noisy and will be refreshed with a clean `scripts/bench.sh` run. Storage measured by building the same 100k-row table in each engine.
 
 | Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
 |---|---:|---:|
-| aggregate count/sum/avg | 11 ms | 46 ms |
-| full scan (text column) | 18 ms | 65 ms |
-| filter (no index) | 10 ms | 38 ms |
-| primary key range | 5 ms | 8 ms |
-| group by value % 100 | 27 ms | 49 ms |
-| order by text limit 10 | 12 ms | 85 ms |
-| join on rowid | 6 ms | 60 ms |
-| group by with 4 aggregates | 34 ms | 55 ms |
-| join + group by | 10 ms | 213 ms |
-| wide filter + aggregate | 13 ms | 54 ms |
-| order by with offset | 45 ms | 86 ms |
+| aggregate count/sum/avg | 11 ms | 40 ms |
+| full scan (text column) | 18 ms | 83 ms |
+| filter (no index) | 10 ms | 47 ms |
+| primary key range | 5 ms | 3 ms |
+| group by value % 100 | 27 ms | 51 ms |
+| order by text limit 10 | 12 ms | 91 ms |
+| join on rowid | 6 ms | 14 ms |
+| group by with 4 aggregates | 34 ms | 41 ms |
+| join + group by | 10 ms | 47 ms |
+| wide filter + aggregate | 13 ms | 33 ms |
+| order by with offset | 45 ms | 57 ms |
 
-Recent behavior-neutral wins (same bench method): bounded ORDER BY+LIMIT top-N (`bd7ec17`), streamed/projected table scans (`1a558bd`), vectorized grouped-aggregate ORDER BY path (`select.rs`), join-condition projection fix (`42aa0f5`), single-key group-by fast path (`group.rs`), shared btree page reads (`3391588`), lazy ORDER BY+LIMIT projection (project only selected rows), WAL index header caching/recovery speedups (`5d251aa`), and CLI output/statement-splitting overhead reductions (`7823883`).
+Recent behavior-neutral wins: bounded ORDER BY+LIMIT top-N (`bd7ec17`), streamed/projected table scans (`1a558bd`), vectorized grouped-aggregate ORDER BY path (`select.rs`), join-condition projection fix (`42aa0f5`), single-key group-by fast path (`group.rs`), shared btree page reads (`3391588`), lazy ORDER BY+LIMIT projection (`5f77750`), WAL index header caching/recovery (`5d251aa`), CLI output/statement-splitting reductions (`7823883`), ORDER BY window selection (`d44cb60`), GROUP BY direct hash keys/scope reuse (`4ba8553`), rowid join direct probe with projected decode (`b8d01c7`), btree validation bitmap/payload fast path (`8a4c8d6`), direct vector scan columns/projected column sharing (`c000bad`), expression/LIKE fast paths (`8793ad7`), pager read-ahead/WAL page cache (`4199e92`), compiled vector aggregate keys/arguments (`5c1fec9`), and projected record decode without field clones (`1f849e9`).
 
 WAL-specific measurements (debug test profile, synthetic 67.5 MB WAL with 16,384 frames / 1,024 pages, not part of the CLI table above): `Wal::read` median **1.892 s → 0.358 s**; `WalIndex::recovered` median **4.727 ms → 2.767 ms**; 200,000 `WalIndex::lookup` calls **3.1049 s → 0.6235 s**.
 
