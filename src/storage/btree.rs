@@ -5,7 +5,9 @@
 //! Index B-trees hold records without a separate rowid.
 //! See <https://sqlite.org/fileformat2.html#b_tree_pages>.
 
-use std::{cmp::Ordering, collections::HashSet, rc::Rc};
+use std::{
+    borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashSet, rc::Rc,
+};
 
 use crate::{
     error::{Error, Result},
@@ -163,24 +165,75 @@ impl PageHeader {
         // allocating or sorting a span list. The overlap error is reported
         // only after every cell has been checked structurally, matching the
         // order of the structural checks above.
-        let mut occupied = vec![0_u64; usable_len.div_ceil(64)];
+        let words = usable_len.div_ceil(64);
+        let mut stack_bitmap = [0_u64; 64];
+        let mut heap_bitmap = Vec::new();
+        let occupied: &mut [u64] = if words <= stack_bitmap.len() {
+            &mut stack_bitmap[..words]
+        } else {
+            heap_bitmap.resize(words, 0);
+            &mut heap_bitmap
+        };
+        let kind = self.kind;
+        let max_local = usable.saturating_sub(35) as usize;
         let mut overlap = false;
         for index in 0..self.n_cells {
-            let pointer = self.cell_pointer(page, index)?;
+            let offset = self.cell_pointers + index * 2;
+            let pointer = usize::from(read_be_u16(page, offset)?);
+            if pointer < self.cell_first {
+                return Err(Error::InvalidDatabase(
+                    "cell pointer overlaps the page header",
+                ));
+            }
+            if pointer >= page.len() {
+                return Err(Error::InvalidDatabase("cell pointer out of range"));
+            }
             if pointer < self.content_start {
                 return Err(Error::InvalidDatabase(
                     "cell starts before the content area",
                 ));
             }
             let cell = &page[pointer..];
-            let len = cell_len(self.kind, cell, usable)?;
+            let len = match kind {
+                // Inline the table cell shapes so validation does not repeat
+                // the payload-size formula for ordinary local cells.
+                PAGE_LEAF_TABLE => {
+                    let (payload_len, len_len) = varint::read(cell)?;
+                    let rest = cell
+                        .get(len_len..)
+                        .ok_or(Error::InvalidDatabase("truncated cell"))?;
+                    let (_, rowid_len) = varint::read(rest)?;
+                    let payload_len = usize::try_from(payload_len).map_err(|_| {
+                        Error::InvalidDatabase("payload length does not fit in memory")
+                    })?;
+                    let local = if payload_len <= max_local {
+                        payload_len
+                    } else {
+                        local_payload_size(usable, payload_len)
+                    };
+                    let overflow = if local < payload_len { 4 } else { 0 };
+                    len_len
+                        .checked_add(rowid_len)
+                        .and_then(|total| total.checked_add(local))
+                        .and_then(|total| total.checked_add(overflow))
+                        .ok_or(Error::InvalidDatabase("cell too large"))?
+                }
+                PAGE_INTERIOR_TABLE => {
+                    let rest = cell
+                        .get(4..)
+                        .ok_or(Error::InvalidDatabase("truncated interior cell"))?;
+                    let (_, rowid_len) = varint::read(rest)?;
+                    4 + rowid_len
+                }
+                _ => cell_len(kind, cell, usable)?,
+            };
             let end = pointer
                 .checked_add(len)
                 .ok_or(Error::InvalidDatabase("cell too large"))?;
             if end > usable_len {
                 return Err(Error::InvalidDatabase("cell extends past the usable page"));
             }
-            if !overlap && mark_occupied(&mut occupied, pointer, end) {
+            if !overlap && mark_occupied(occupied, pointer, end) {
                 overlap = true;
             }
         }
@@ -189,6 +242,56 @@ impl PageHeader {
         }
         Ok(())
     }
+}
+
+/// Validated pages remembered by buffer identity.
+///
+/// The pager hands out shared, immutable page buffers, and scans such as the
+/// vector table scan open a fresh cursor (and revalidate the same interior
+/// pages) for every batch. Keeping a few strong `Rc`s makes pointer identity
+/// stable while cached, so a modified page, which the pager installs as a new
+/// `Rc`, can never hit a stale validation result.
+const VALIDATED_PAGE_CACHE_LEN: usize = 16;
+
+struct ValidatedPage {
+    page: Rc<Vec<u8>>,
+    pgno: u32,
+    usable: u32,
+}
+
+thread_local! {
+    static VALIDATED_PAGES: RefCell<Vec<ValidatedPage>> = const { RefCell::new(Vec::new()) };
+}
+
+fn validate_page(page: &Rc<Vec<u8>>, pgno: u32, header: PageHeader, usable: u32) -> Result<()> {
+    let cached = VALIDATED_PAGES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let Some(position) = cache.iter().position(|entry| {
+            entry.pgno == pgno && entry.usable == usable && Rc::ptr_eq(&entry.page, page)
+        }) else {
+            return false;
+        };
+        // Refresh on use so pages revisited by every batch stay cached.
+        let entry = cache.remove(position);
+        cache.push(entry);
+        true
+    });
+    if cached {
+        return Ok(());
+    }
+    header.validate(page.as_slice(), usable)?;
+    VALIDATED_PAGES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= VALIDATED_PAGE_CACHE_LEN {
+            cache.remove(0);
+        }
+        cache.push(ValidatedPage {
+            page: Rc::clone(page),
+            pgno,
+            usable,
+        });
+    });
+    Ok(())
 }
 
 /// Marks the bytes in `start..end` as occupied, returning whether any of
@@ -372,32 +475,37 @@ pub(crate) fn assemble_overflow(
     Ok(payload)
 }
 
-/// Reassembles a payload from its local part plus any overflow pages.
-fn assemble_payload(
+/// Returns the record payload borrowing directly from `data` when the whole
+/// payload is stored locally, and only allocates when it spills to overflow.
+fn assemble_payload_ref<'a>(
     pager: &mut Pager,
     usable: u32,
-    data: &[u8],
+    data: &'a [u8],
     payload_len: usize,
     local: usize,
-) -> Result<Vec<u8>> {
+) -> Result<Cow<'a, [u8]>> {
     if local > data.len() {
         return Err(Error::InvalidDatabase("truncated local payload"));
     }
-    // Almost every payload fits entirely in its cell; copy it out directly
-    // instead of walking the overflow-reassembly checks.
+    // Almost every payload fits entirely in its cell; borrow it straight
+    // from the cached page instead of copying it into a fresh Vec.
     if local == payload_len {
-        return Ok(data[..local].to_vec());
+        return Ok(Cow::Borrowed(&data[..local]));
     }
     let next = if local < payload_len {
         read_be_u32(data, local)?
     } else {
         0
     };
-    assemble_overflow(pager, usable, &data[..local], next, payload_len)
+    assemble_overflow(pager, usable, &data[..local], next, payload_len).map(Cow::Owned)
 }
 
 /// Reads a table leaf cell: payload length, rowid and record payload.
-fn read_table_leaf_cell(pager: &mut Pager, usable: u32, cell: &[u8]) -> Result<(i64, Vec<u8>)> {
+fn read_table_leaf_cell_ref<'a>(
+    pager: &mut Pager,
+    usable: u32,
+    cell: &'a [u8],
+) -> Result<(i64, Cow<'a, [u8]>)> {
     let (payload_len, len_len) = varint::read(cell)?;
     let (rowid, rowid_len) = varint::read(&cell[len_len..])?;
     let payload_len =
@@ -408,13 +516,32 @@ fn read_table_leaf_cell(pager: &mut Pager, usable: u32, cell: &[u8]) -> Result<(
     let data = cell
         .get(data_offset..)
         .ok_or(Error::InvalidDatabase("truncated cell"))?;
+    // The common case is a small record that fits entirely in the cell;
+    // skip the overflow-size arithmetic and borrow from the page directly.
+    if payload_len <= usable.saturating_sub(35) as usize {
+        let payload = data
+            .get(..payload_len)
+            .ok_or(Error::InvalidDatabase("truncated local payload"))?;
+        return Ok((rowid.cast_signed(), Cow::Borrowed(payload)));
+    }
     let local = local_payload_size(usable, payload_len);
-    let payload = assemble_payload(pager, usable, data, payload_len, local)?;
+    let payload = assemble_payload_ref(pager, usable, data, payload_len, local)?;
     Ok((rowid.cast_signed(), payload))
 }
 
+/// Reads a table leaf cell: payload length, rowid and record payload.
+#[cfg(test)]
+fn read_table_leaf_cell(pager: &mut Pager, usable: u32, cell: &[u8]) -> Result<(i64, Vec<u8>)> {
+    let (rowid, payload) = read_table_leaf_cell_ref(pager, usable, cell)?;
+    Ok((rowid, payload.into_owned()))
+}
+
 /// Reads an index leaf cell: payload length and record payload.
-fn read_index_leaf_cell(pager: &mut Pager, usable: u32, cell: &[u8]) -> Result<Vec<u8>> {
+fn read_index_leaf_cell_ref<'a>(
+    pager: &mut Pager,
+    usable: u32,
+    cell: &'a [u8],
+) -> Result<Cow<'a, [u8]>> {
     let (payload_len, len_len) = varint::read(cell)?;
     let payload_len =
         usize::try_from(payload_len).map_err(|_| Error::InvalidDatabase("payload too large"))?;
@@ -422,13 +549,17 @@ fn read_index_leaf_cell(pager: &mut Pager, usable: u32, cell: &[u8]) -> Result<V
         .get(len_len..)
         .ok_or(Error::InvalidDatabase("truncated cell"))?;
     let local = index_local_payload_size(usable, payload_len);
-    assemble_payload(pager, usable, data, payload_len, local)
+    assemble_payload_ref(pager, usable, data, payload_len, local)
 }
 
 /// Reads an index interior cell: a 4-byte child pointer followed by the
 /// same payload encoding as a leaf cell. Unlike table interior cells, these
 /// carry real index entries.
-fn read_index_interior_cell(pager: &mut Pager, usable: u32, cell: &[u8]) -> Result<Vec<u8>> {
+fn read_index_interior_cell_ref<'a>(
+    pager: &mut Pager,
+    usable: u32,
+    cell: &'a [u8],
+) -> Result<Cow<'a, [u8]>> {
     let rest = cell
         .get(4..)
         .ok_or(Error::InvalidDatabase("truncated interior cell"))?;
@@ -439,7 +570,7 @@ fn read_index_interior_cell(pager: &mut Pager, usable: u32, cell: &[u8]) -> Resu
         .get(len_len..)
         .ok_or(Error::InvalidDatabase("truncated cell"))?;
     let local = index_local_payload_size(usable, payload_len);
-    assemble_payload(pager, usable, data, payload_len, local)
+    assemble_payload_ref(pager, usable, data, payload_len, local)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -489,10 +620,16 @@ enum Step {
     None,
     /// Descend into a child page.
     Descend(u32),
-    /// Emit an interior index entry.
-    Emit(Vec<u8>),
+    /// Emit an interior index entry starting at this offset.
+    Emit(usize),
     /// The frame is exhausted.
     Pop,
+}
+
+/// What the top frame has for the cursor next.
+enum Top {
+    Descend(u32),
+    Leaf(usize),
 }
 
 struct Cursor<'p> {
@@ -541,99 +678,169 @@ impl<'p> Cursor<'p> {
         Ok(cursor)
     }
 
-    fn next_cell(&mut self) -> Option<Result<(Option<i64>, Vec<u8>)>> {
+    /// Returns the next table cell's rowid and record payload.
+    ///
+    /// The payload borrows directly from the cached page when it fits
+    /// entirely in the cell, so callers that only decode it avoid a per-row
+    /// `Vec` allocation and copy.
+    fn next_table_cell_ref(&mut self) -> Option<Result<(i64, Cow<'_, [u8]>)>> {
         loop {
-            if self.kind == CursorKind::Index {
-                // Index interior pages hold real entries between their
-                // children, so walk them as child0, cell0, child1, ...
-                let step =
-                    if let Some(Frame::Interior { page, header, next }) = self.stack.last_mut() {
-                        if *next % 2 == 0 {
-                            let child_index = *next / 2;
-                            if child_index <= header.n_cells {
-                                match child_at(page.as_slice(), *header, child_index) {
-                                    Ok(child) => {
-                                        *next += 1;
-                                        Step::Descend(child)
-                                    }
-                                    Err(err) => return Some(Err(err)),
-                                }
-                            } else {
-                                Step::Pop
-                            }
-                        } else {
-                            let cell_index = *next / 2;
-                            if cell_index < header.n_cells {
-                                match header.cell_pointer(page.as_slice(), cell_index) {
-                                    Ok(pointer) => {
-                                        let cell = page.as_slice()[pointer..].to_vec();
-                                        *next += 1;
-                                        Step::Emit(cell)
-                                    }
-                                    Err(err) => return Some(Err(err)),
-                                }
-                            } else {
-                                Step::Pop
-                            }
-                        }
-                    } else {
-                        Step::None
-                    };
-                match step {
-                    Step::Descend(child) => {
-                        if let Err(err) = self.descend(child) {
-                            return Some(Err(err));
-                        }
-                        continue;
-                    }
-                    Step::Emit(cell) => {
-                        return Some(
-                            read_index_interior_cell(self.pager, self.usable, &cell)
-                                .map(|payload| (None, payload)),
-                        );
-                    }
-                    Step::Pop => {
-                        self.stack.pop();
-                        continue;
-                    }
-                    Step::None => {}
-                }
-            }
-
-            match self.stack.last_mut()? {
-                Frame::Interior { page, header, next } => {
+            let top = match self.stack.last_mut() {
+                None => return None,
+                Some(Frame::Interior { page, header, next }) => {
                     if *next <= header.n_cells {
                         let child = match child_at(page.as_slice(), *header, *next) {
                             Ok(child) => child,
                             Err(err) => return Some(Err(err)),
                         };
                         *next += 1;
-                        if let Err(err) = self.descend(child) {
-                            return Some(Err(err));
-                        }
+                        Top::Descend(child)
                     } else {
                         self.stack.pop();
+                        continue;
                     }
                 }
-                Frame::Leaf { page, header, cell } => {
+                Some(Frame::Leaf { page, header, cell }) => {
                     if *cell >= header.n_cells {
                         self.stack.pop();
                         continue;
                     }
                     let index = *cell;
                     *cell += 1;
-                    let usable = self.usable;
-                    let pointer = match header.cell_pointer(page.as_slice(), index) {
-                        Ok(pointer) => pointer,
+                    match header.cell_pointer(page.as_slice(), index) {
+                        Ok(pointer) => Top::Leaf(pointer),
                         Err(err) => return Some(Err(err)),
+                    }
+                }
+            };
+            match top {
+                Top::Leaf(pointer) => {
+                    let cell_bytes = match self.stack.last() {
+                        Some(Frame::Leaf { page, .. }) => &page.as_slice()[pointer..],
+                        _ => unreachable!("table leaf pointer always has a leaf frame"),
                     };
-                    let cell_bytes = &page.as_slice()[pointer..];
-                    return Some(match self.kind {
-                        CursorKind::Table => read_table_leaf_cell(self.pager, usable, cell_bytes)
-                            .map(|(rowid, payload)| (Some(rowid), payload)),
-                        CursorKind::Index => read_index_leaf_cell(self.pager, usable, cell_bytes)
-                            .map(|payload| (None, payload)),
-                    });
+                    return Some(read_table_leaf_cell_ref(
+                        self.pager,
+                        self.usable,
+                        cell_bytes,
+                    ));
+                }
+                Top::Descend(child) => {
+                    if let Err(err) = self.descend(child) {
+                        return Some(Err(err));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the next index cell's record payload, borrowing from the
+    /// cached page when it fits entirely in the cell.
+    fn next_index_cell_ref(&mut self) -> Option<Result<Cow<'_, [u8]>>> {
+        loop {
+            // Index interior pages hold real entries between their children,
+            // so walk them as child0, cell0, child1, ...
+            let step = match self.stack.last_mut() {
+                Some(Frame::Interior { page, header, next }) => {
+                    if *next % 2 == 0 {
+                        let child_index = *next / 2;
+                        if child_index <= header.n_cells {
+                            match child_at(page.as_slice(), *header, child_index) {
+                                Ok(child) => {
+                                    *next += 1;
+                                    Step::Descend(child)
+                                }
+                                Err(err) => return Some(Err(err)),
+                            }
+                        } else {
+                            Step::Pop
+                        }
+                    } else {
+                        let cell_index = *next / 2;
+                        if cell_index < header.n_cells {
+                            match header.cell_pointer(page.as_slice(), cell_index) {
+                                Ok(pointer) => {
+                                    *next += 1;
+                                    Step::Emit(pointer)
+                                }
+                                Err(err) => return Some(Err(err)),
+                            }
+                        } else {
+                            Step::Pop
+                        }
+                    }
+                }
+                _ => Step::None,
+            };
+            match step {
+                Step::Descend(child) => {
+                    if let Err(err) = self.descend(child) {
+                        return Some(Err(err));
+                    }
+                    continue;
+                }
+                Step::Emit(pointer) => {
+                    let cell = match self.stack.last() {
+                        Some(Frame::Interior { page, .. }) => &page.as_slice()[pointer..],
+                        _ => unreachable!("interior index step always has an interior frame"),
+                    };
+                    return Some(read_index_interior_cell_ref(
+                        self.pager,
+                        self.usable,
+                        cell,
+                    ));
+                }
+                Step::Pop => {
+                    self.stack.pop();
+                    continue;
+                }
+                Step::None => {}
+            }
+
+            let top = match self.stack.last_mut() {
+                None => return None,
+                Some(Frame::Interior { page, header, next }) => {
+                    if *next <= header.n_cells {
+                        let child = match child_at(page.as_slice(), *header, *next) {
+                            Ok(child) => child,
+                            Err(err) => return Some(Err(err)),
+                        };
+                        *next += 1;
+                        Top::Descend(child)
+                    } else {
+                        self.stack.pop();
+                        continue;
+                    }
+                }
+                Some(Frame::Leaf { page, header, cell }) => {
+                    if *cell >= header.n_cells {
+                        self.stack.pop();
+                        continue;
+                    }
+                    let index = *cell;
+                    *cell += 1;
+                    match header.cell_pointer(page.as_slice(), index) {
+                        Ok(pointer) => Top::Leaf(pointer),
+                        Err(err) => return Some(Err(err)),
+                    }
+                }
+            };
+            match top {
+                Top::Leaf(pointer) => {
+                    let cell_bytes = match self.stack.last() {
+                        Some(Frame::Leaf { page, .. }) => &page.as_slice()[pointer..],
+                        _ => unreachable!("index leaf pointer always has a leaf frame"),
+                    };
+                    return Some(read_index_leaf_cell_ref(
+                        self.pager,
+                        self.usable,
+                        cell_bytes,
+                    ));
+                }
+                Top::Descend(child) => {
+                    if let Err(err) = self.descend(child) {
+                        return Some(Err(err));
+                    }
                 }
             }
         }
@@ -642,7 +849,7 @@ impl<'p> Cursor<'p> {
     fn descend(&mut self, pgno: u32) -> Result<()> {
         let page = self.pager.read_page_shared(pgno)?;
         let header = PageHeader::parse(page.as_slice(), pgno)?;
-        header.validate(page.as_slice(), self.usable)?;
+        validate_page(&page, pgno, header, self.usable)?;
         let frame = if header.kind == self.kind.leaf() {
             Frame::Leaf {
                 page,
@@ -689,7 +896,7 @@ impl<'p> Cursor<'p> {
             let header = PageHeader::parse(page.as_slice(), pgno)?;
 
             let usable = self.usable;
-            header.validate(page.as_slice(), usable)?;
+            validate_page(&page, pgno, header, usable)?;
             if header.kind == self.kind.leaf() {
                 let depth = self.stack.len() + 1;
                 match self.leaf_depth {
@@ -811,7 +1018,7 @@ fn compare_probe(
                 .get(offset + len..)
                 .ok_or(Error::InvalidDatabase("truncated index cell"))?;
             let local = index_local_payload_size(usable, payload_len);
-            let payload = assemble_payload(pager, usable, data, payload_len, local)?;
+            let payload = assemble_payload_ref(pager, usable, data, payload_len, local)?;
             let cell_values = record::parse_with(&payload, pager.header().text_encoding)?;
             Ok(key_info.compare_values(values, &cell_values))
         }
@@ -832,7 +1039,7 @@ pub fn max_rowid(pager: &mut Pager, root: u32) -> Result<Option<i64>> {
         let page = pager.read_page_shared(pgno)?;
         let header = PageHeader::parse(page.as_slice(), pgno)?;
         let usable = pager.header().usable_size();
-        header.validate(page.as_slice(), usable)?;
+        validate_page(&page, pgno, header, usable)?;
         match header.kind {
             PAGE_LEAF_TABLE => {
                 if header.n_cells == 0 {
@@ -881,11 +1088,16 @@ impl<'p> TableCursor<'p> {
 
     /// Returns the next row as `(rowid, record payload)`.
     pub fn next_row(&mut self) -> Option<Result<(i64, Vec<u8>)>> {
-        match self.inner.next_cell()? {
-            Ok((Some(rowid), payload)) => Some(Ok((rowid, payload))),
-            Ok((None, _)) => Some(Err(Error::InvalidDatabase("table leaf without a rowid"))),
+        match self.inner.next_table_cell_ref()? {
+            Ok((rowid, payload)) => Some(Ok((rowid, payload.into_owned()))),
             Err(err) => Some(Err(err)),
         }
+    }
+
+    /// Returns the next row as `(rowid, record payload)`, borrowing from the
+    /// cached page whenever the payload is stored locally.
+    pub fn next_row_ref(&mut self) -> Option<Result<(i64, Cow<'_, [u8]>)>> {
+        self.inner.next_table_cell_ref()
     }
 }
 
@@ -923,10 +1135,16 @@ impl<'p> IndexCursor<'p> {
 
     /// Returns the next entry's record payload.
     pub fn next_row(&mut self) -> Option<Result<Vec<u8>>> {
-        match self.inner.next_cell()? {
-            Ok((_, payload)) => Some(Ok(payload)),
+        match self.inner.next_index_cell_ref()? {
+            Ok(payload) => Some(Ok(payload.into_owned())),
             Err(err) => Some(Err(err)),
         }
+    }
+
+    /// Returns the next entry's record payload, borrowing from the cached
+    /// page whenever the payload is stored locally.
+    pub fn next_row_ref(&mut self) -> Option<Result<Cow<'_, [u8]>>> {
+        self.inner.next_index_cell_ref()
     }
 }
 
@@ -1091,6 +1309,39 @@ mod tests {
             assemble_overflow(&mut pager, usable, &[], page_no, usable as usize),
             Err(Error::InvalidDatabase(_))
         ));
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn borrowed_cursor_rows_borrow_local_and_own_overflow() {
+        let (dir, mut pager) = temp_pager("borrowed-rows");
+        let root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        let small = b"small".to_vec();
+        let large = vec![7_u8; 5000];
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(1, &small).unwrap();
+            writer.insert_row(2, &large).unwrap();
+        }
+        let mut cursor = TableCursor::new(&mut pager, root).unwrap();
+        {
+            let (rowid, payload) = cursor.next_row_ref().unwrap().unwrap();
+            assert_eq!(rowid, 1);
+            assert!(matches!(payload, Cow::Borrowed(_)));
+            assert_eq!(payload.as_ref(), small.as_slice());
+        }
+        {
+            let (rowid, payload) = cursor.next_row_ref().unwrap().unwrap();
+            assert_eq!(rowid, 2);
+            assert!(matches!(payload, Cow::Owned(_)));
+            assert_eq!(payload.as_ref(), large.as_slice());
+        }
+        assert!(cursor.next_row_ref().is_none());
+
+        let mut cursor = TableCursor::new(&mut pager, root).unwrap();
+        assert_eq!(cursor.next_row().unwrap().unwrap(), (1, small));
+        assert_eq!(cursor.next_row().unwrap().unwrap(), (2, large));
         drop(pager);
         let _ = fs::remove_dir_all(dir);
     }
