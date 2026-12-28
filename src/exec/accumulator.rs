@@ -239,7 +239,28 @@ pub struct SumState {
 const BIG_INT: i64 = 4_503_599_627_370_496; // 2^52
 
 impl SumState {
-    fn step(&mut self, value: &Value) {
+    /// Fast step for dense aggregate loops: handles NULL, INTEGER and REAL
+    /// inline and leaves TEXT/BLOB to the full conversion path.
+    #[inline(always)]
+    pub(crate) fn step_fast(&mut self, value: &Value) {
+        match value {
+            Value::Integer(integer) if !self.approx => {
+                if let Some(sum) = self.integer_sum.checked_add(*integer) {
+                    self.count += 1;
+                    self.integer_sum = sum;
+                } else {
+                    self.step_integer(*integer);
+                }
+            }
+            Value::Integer(integer) => self.step_integer(*integer),
+            Value::Null => {}
+            Value::Real(real) => self.step_real(*real),
+            _ => self.step(value),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn step(&mut self, value: &Value) {
         match value {
             Value::Null => {}
             Value::Integer(integer) => self.step_integer(*integer),
@@ -266,6 +287,7 @@ impl SumState {
         }
     }
 
+    #[inline]
     fn step_integer(&mut self, integer: i64) {
         self.count += 1;
         if self.approx {
@@ -284,6 +306,7 @@ impl SumState {
         }
     }
 
+    #[inline]
     fn step_real(&mut self, real: f64) {
         self.count += 1;
         if self.approx {
@@ -298,6 +321,7 @@ impl SumState {
     }
 
     /// One Kahan-Babuska-Neumaier step, verbatim from SQLite's `sumStep`.
+    #[inline]
     fn kahan_step(&mut self, addend: f64) {
         let sum = self.real_sum;
         let total = sum + addend;
@@ -309,6 +333,7 @@ impl SumState {
         self.real_sum = total;
     }
 
+    #[inline]
     fn kahan_init(&mut self, integer: i64) {
         if integer <= -BIG_INT || integer >= BIG_INT {
             let small = integer % 16384;
@@ -320,6 +345,7 @@ impl SumState {
         }
     }
 
+    #[inline]
     fn kahan_step_int64(&mut self, integer: i64) {
         if integer <= -BIG_INT || integer >= BIG_INT {
             let small = integer % 16384;
@@ -332,6 +358,7 @@ impl SumState {
     }
 
     /// The compensated real total, guarding a non-finite error term.
+    #[inline]
     fn real_total(&self) -> f64 {
         if self.real_err.is_finite() {
             self.real_sum + self.real_err
@@ -340,6 +367,7 @@ impl SumState {
         }
     }
 
+    #[inline]
     fn real_result(value: f64) -> Value {
         // SQLite's sqlite3_result_double() stores NULL for NaN (for example
         // SUM over +Inf and -Inf).
@@ -350,7 +378,7 @@ impl SumState {
         }
     }
 
-    fn finish_sum(self) -> Result<Value> {
+    pub(crate) fn finish_sum(self) -> Result<Value> {
         if self.count == 0 {
             return Ok(Value::Null);
         }
@@ -364,7 +392,7 @@ impl SumState {
         }
     }
 
-    fn finish_avg(self) -> Value {
+    pub(crate) fn finish_avg(self) -> Value {
         if self.count == 0 {
             return Value::Null;
         }
@@ -376,7 +404,7 @@ impl SumState {
         Self::real_result(total / self.count as f64)
     }
 
-    fn finish_total(self) -> Value {
+    pub(crate) fn finish_total(self) -> Value {
         let total = if self.approx {
             self.real_total()
         } else {

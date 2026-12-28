@@ -9,7 +9,7 @@ use std::{
 use crate::{
     error::{Error, Result},
     exec::{
-        accumulator::Accumulator,
+        accumulator::{Accumulator, SumState},
         batch::Batch,
         eval::{self, RowContext},
         executor::compare_values_with,
@@ -307,7 +307,7 @@ fn fold_extreme(
 
 /// Folds one `sum`-like state over a batch column.
 #[inline]
-fn fold_sum_rows(state: &mut SumAcc, reader: &ColumnReader<'_>, rows: usize) {
+fn fold_sum_rows(state: &mut SumState, reader: &ColumnReader<'_>, rows: usize) {
     if reader.identity {
         for value in reader.column.iter().take(rows) {
             state.step_fast(value);
@@ -427,7 +427,7 @@ fn fold_count_groups(counts: &mut [i64], reader: &ColumnReader<'_>, group_indice
 
 /// Folds a `sum`-like batch column into per-group states.
 #[inline]
-fn fold_sum_groups(states: &mut [SumAcc], reader: &ColumnReader<'_>, group_indices: &[usize]) {
+fn fold_sum_groups(states: &mut [SumState], reader: &ColumnReader<'_>, group_indices: &[usize]) {
     if reader.identity && reader.column.len() >= group_indices.len() {
         for (&group, value) in group_indices.iter().zip(reader.column.iter()) {
             states[group].step_fast(value);
@@ -652,195 +652,6 @@ fn eval_op(
     })
 }
 
-/// Running state of `sum`, `avg` and `total`.
-///
-/// Mirrors [`Accumulator`]'s `SumState` exactly (integer total until a real
-/// arrives, Kahan-Babuška-Neumaier compensated total, overflow tracking), but
-/// lives in the vector aggregate so the common hot loops can specialize on
-/// the accumulator variant once instead of dispatching through the
-/// seventeen-variant accumulator enum on every row.
-#[derive(Debug, Clone, Default)]
-struct SumAcc {
-    /// Compensated floating point total.
-    real_sum: f64,
-    /// Error term compensating `real_sum`.
-    real_err: f64,
-    /// Exact integer total while no floating point value has arrived.
-    integer_sum: i64,
-    /// Number of non-NULL values seen.
-    count: i64,
-    /// Whether a floating point value has arrived.
-    approx: bool,
-    /// Whether the integer total overflowed and no real has arrived since.
-    overflow: bool,
-}
-
-/// Integers at or beyond this magnitude lose precision as doubles.
-const BIG_INT: i64 = 4_503_599_627_370_496; // 2^52
-
-impl SumAcc {
-    /// Fast step for the dense hot loops: handles NULL, INTEGER and REAL
-    /// inline and leaves TEXT/BLOB to the full conversion path.
-    #[inline(always)]
-    fn step_fast(&mut self, value: &Value) {
-        match value {
-            Value::Integer(integer) if !self.approx => {
-                if let Some(sum) = self.integer_sum.checked_add(*integer) {
-                    self.count += 1;
-                    self.integer_sum = sum;
-                } else {
-                    self.step_integer(*integer);
-                }
-            }
-            Value::Integer(integer) => self.step_integer(*integer),
-            Value::Null => {}
-            Value::Real(real) => self.step_real(*real),
-            _ => self.step(value),
-        }
-    }
-
-    #[inline]
-    fn step(&mut self, value: &Value) {
-        match value {
-            Value::Null => {}
-            Value::Integer(integer) => self.step_integer(*integer),
-            Value::Real(real) => self.step_real(*real),
-            Value::Text(text) => match crate::storage::record::parse_full_number(text) {
-                Some(Value::Integer(integer)) => self.step_integer(integer),
-                Some(other) => {
-                    self.step_real(eval::numeric(&other).map_or(0.0, |number| number.to_f64()));
-                }
-                None => {
-                    self.step_real(eval::numeric(value).map_or(0.0, |number| number.to_f64()));
-                }
-            },
-            Value::Blob(_) => {
-                self.step_real(eval::numeric(value).map_or(0.0, |number| number.to_f64()));
-            }
-        }
-    }
-
-    #[inline]
-    fn step_integer(&mut self, integer: i64) {
-        self.count += 1;
-        if self.approx {
-            self.kahan_step_int64(integer);
-            if self.overflow {
-                self.integer_sum = self.integer_sum.wrapping_add(integer);
-            }
-        } else if let Some(sum) = self.integer_sum.checked_add(integer) {
-            self.integer_sum = sum;
-        } else {
-            self.overflow = true;
-            self.approx = true;
-            self.kahan_init(self.integer_sum);
-            self.kahan_step_int64(integer);
-            self.integer_sum = self.integer_sum.wrapping_add(integer);
-        }
-    }
-
-    #[inline]
-    fn step_real(&mut self, real: f64) {
-        self.count += 1;
-        if self.approx {
-            self.overflow = false;
-        } else {
-            self.kahan_init(self.integer_sum);
-            self.approx = true;
-        }
-        self.kahan_step(real);
-    }
-
-    #[inline]
-    fn kahan_step(&mut self, addend: f64) {
-        let sum = self.real_sum;
-        let total = sum + addend;
-        if sum.abs() > addend.abs() {
-            self.real_err += (sum - total) + addend;
-        } else {
-            self.real_err += (addend - total) + sum;
-        }
-        self.real_sum = total;
-    }
-
-    #[inline]
-    fn kahan_init(&mut self, integer: i64) {
-        if integer <= -BIG_INT || integer >= BIG_INT {
-            let small = integer % 16384;
-            self.real_sum = (integer - small) as f64;
-            self.real_err = small as f64;
-        } else {
-            self.real_sum = integer as f64;
-            self.real_err = 0.0;
-        }
-    }
-
-    #[inline]
-    fn kahan_step_int64(&mut self, integer: i64) {
-        if integer <= -BIG_INT || integer >= BIG_INT {
-            let small = integer % 16384;
-            let big = integer - small;
-            self.kahan_step(big as f64);
-            self.kahan_step(small as f64);
-        } else {
-            self.kahan_step(integer as f64);
-        }
-    }
-
-    #[inline]
-    fn real_total(&self) -> f64 {
-        if self.real_err.is_finite() {
-            self.real_sum + self.real_err
-        } else {
-            self.real_sum
-        }
-    }
-
-    #[inline]
-    fn real_result(value: f64) -> Value {
-        if value.is_nan() {
-            Value::Null
-        } else {
-            Value::Real(value)
-        }
-    }
-
-    fn finish_sum(self) -> Result<Value> {
-        if self.count == 0 {
-            return Ok(Value::Null);
-        }
-        if self.approx {
-            if self.overflow {
-                return Err(Error::Message("integer overflow".to_owned()));
-            }
-            Ok(Self::real_result(self.real_total()))
-        } else {
-            Ok(Value::Integer(self.integer_sum))
-        }
-    }
-
-    fn finish_avg(self) -> Value {
-        if self.count == 0 {
-            return Value::Null;
-        }
-        let total = if self.approx {
-            self.real_total()
-        } else {
-            self.integer_sum as f64
-        };
-        Self::real_result(total / self.count as f64)
-    }
-
-    fn finish_total(self) -> Value {
-        let total = if self.approx {
-            self.real_total()
-        } else {
-            self.integer_sum as f64
-        };
-        Self::real_result(total)
-    }
-}
-
 /// One aggregate's accumulator state across all groups, stored column-major
 /// with the aggregate's concrete state type so the hot loops avoid a
 /// per-row accumulator dispatch.
@@ -849,11 +660,11 @@ enum AccumulatorColumn {
     /// `count(...)`: number of non-NULL values per group.
     Count(Vec<i64>),
     /// `sum(...)` state per group.
-    Sum(Vec<SumAcc>),
+    Sum(Vec<SumState>),
     /// `avg(...)` state per group.
-    Avg(Vec<SumAcc>),
+    Avg(Vec<SumState>),
     /// `total(...)` state per group.
-    Total(Vec<SumAcc>),
+    Total(Vec<SumState>),
     /// `min(...)` best value per group.
     Min {
         best: Vec<Option<Value>>,
@@ -940,7 +751,7 @@ impl AccumulatorColumn {
         match self {
             Self::Count(counts) => counts.push(0),
             Self::Sum(states) | Self::Avg(states) | Self::Total(states) => {
-                states.push(SumAcc::default());
+                states.push(SumState::default());
             }
             Self::Min { best, .. } | Self::Max { best, .. } => best.push(None),
             Self::General(states) => {
@@ -2147,6 +1958,106 @@ mod tests {
                 ]
             );
         }
+    }
+
+    fn run_single_result(name: &str, rows: Vec<Vec<Value>>) -> Result<Vec<Vec<Value>>> {
+        let layout = layout(&["v"], &[Collation::Binary]);
+        let mut aggregate = HashAggregate::new(
+            Vec::new(),
+            vec![spec(name, column("v"))],
+            layout,
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        aggregate.push(&Batch::from_rows(&rows))?;
+        Ok(aggregate.finish()?.rows())
+    }
+
+    #[test]
+    fn sum_states_pin_shared_numerical_semantics() {
+        let value = |name: &str, rows: &[Vec<Value>]| {
+            run_single_result(name, rows.to_vec()).unwrap()[0][0].clone()
+        };
+        let row = |value: Value| vec![value];
+
+        // Empty input: sum/avg are NULL, total is 0.0.
+        assert_eq!(value("sum", &[]), Value::Null);
+        assert_eq!(value("avg", &[]), Value::Null);
+        assert_eq!(value("total", &[]), Value::Real(0.0));
+
+        // Integer input stays INTEGER for sum; avg/total are always REAL.
+        let ints = [row(Value::Integer(1)), row(Value::Integer(2))];
+        assert_eq!(value("sum", &ints), Value::Integer(3));
+        assert_eq!(value("avg", &ints), Value::Real(1.5));
+        assert_eq!(value("total", &ints), Value::Real(3.0));
+
+        // One REAL input makes sum REAL, including integral values.
+        let mixed = [row(Value::Integer(1)), row(Value::Real(2.5))];
+        assert_eq!(value("sum", &mixed), Value::Real(3.5));
+        assert_eq!(value("avg", &mixed), Value::Real(1.75));
+        assert_eq!(value("total", &mixed), Value::Real(3.5));
+
+        // Kahan-Babuska-Neumaier compensation keeps the small addend.
+        let compensated = [
+            row(Value::Real(1e16)),
+            row(Value::Real(1.0)),
+            row(Value::Real(-1e16)),
+        ];
+        assert_eq!(value("sum", &compensated), Value::Real(1.0));
+        assert_eq!(value("avg", &compensated), Value::Real(1.0 / 3.0));
+        assert_eq!(value("total", &compensated), Value::Real(1.0));
+
+        // BIG_INT splitting keeps 2^63 exact when crossing from INTEGER to REAL.
+        let big = [row(Value::Integer(i64::MAX)), row(Value::Real(1.0))];
+        assert_eq!(value("sum", &big), Value::Real(9_223_372_036_854_775_808.0));
+        assert_eq!(
+            value("avg", &big),
+            Value::Real(4_611_686_018_427_387_904.0)
+        );
+        assert_eq!(
+            value("total", &big),
+            Value::Real(9_223_372_036_854_775_808.0)
+        );
+
+        // Integer overflow errors until a REAL resets the overflow flag.
+        let overflow = [row(Value::Integer(i64::MAX)), row(Value::Integer(1))];
+        assert!(run_single_result("sum", overflow.to_vec()).is_err());
+        let overflow_then_real = [
+            row(Value::Integer(i64::MAX)),
+            row(Value::Integer(1)),
+            row(Value::Real(1.0)),
+        ];
+        assert_eq!(
+            value("sum", &overflow_then_real),
+            Value::Real(9_223_372_036_854_775_808.0)
+        );
+
+        // NaN (for example +Inf + -Inf) becomes NULL.
+        let nan = [
+            row(Value::Real(f64::INFINITY)),
+            row(Value::Real(f64::NEG_INFINITY)),
+        ];
+        assert_eq!(value("sum", &nan), Value::Null);
+        assert_eq!(value("avg", &nan), Value::Null);
+        assert_eq!(value("total", &nan), Value::Null);
+
+        // Text follows SQLite's numeric-type rules.
+        let text_ints = [
+            row(Value::Text("12".into())),
+            row(Value::Text("3".into())),
+        ];
+        assert_eq!(value("sum", &text_ints), Value::Integer(15));
+        assert_eq!(value("avg", &text_ints), Value::Real(7.5));
+        assert_eq!(value("total", &text_ints), Value::Real(15.0));
+        let text_real = [
+            row(Value::Text("1.5".into())),
+            row(Value::Text("2".into())),
+        ];
+        assert_eq!(value("sum", &text_real), Value::Real(3.5));
+        assert_eq!(value("avg", &text_real), Value::Real(1.75));
+        assert_eq!(value("total", &text_real), Value::Real(3.5));
+        let text_prefix = [row(Value::Text("123abc".into()))];
+        assert_eq!(value("sum", &text_prefix), Value::Real(123.0));
     }
 
     #[test]
