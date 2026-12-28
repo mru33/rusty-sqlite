@@ -1,6 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::sql::ast::NullsOrder;
+use std::hash::{Hash, Hasher};
 
 /// Collects the aggregate calls of an expression into `specs`.
 #[allow(clippy::too_many_lines)]
@@ -328,34 +329,29 @@ pub(in crate::exec) fn group_indices(
         return Ok(vec![(0..source.rows.len()).collect()]);
     }
     let encoding = pager.header().text_encoding;
-    // Fast path: single GROUP BY key (common case). Avoids a per-row Vec<Value>
-    // allocation for the key by storing/evaluating one Value.
+    let mut scope: Vec<TableRow<'_>> = Vec::with_capacity(source.tables.len());
+    let mut hooks = ExecutorHooks { pager };
+    // Fast path: single GROUP BY key (common case). The key itself is the hash
+    // map key, so lookup is direct and does not allocate a Vec per row or scan
+    // a bucket chain.
     if group_by.len() == 1 {
         let collation = group_collations.first().copied().unwrap_or(Collation::Binary);
-        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-        let mut groups: Vec<(Value, Vec<usize>)> = Vec::new();
+        let mut groups: HashMap<SingleGroupKey, Vec<usize>> = HashMap::new();
         for (index, row) in source.rows.iter().enumerate() {
-            let scope = row_scope(&source.tables, row);
+            fill_row_scope(&mut scope, &source.tables, row);
             let context = RowContext::nested(&scope, outer);
-            let mut hooks = ExecutorHooks { pager: &mut *pager };
-            let key = eval::eval_with(&group_by[0], &context, &mut hooks)?;
-            let hash = hash_values_with(std::slice::from_ref(&key), std::slice::from_ref(&collation));
-            let candidates = buckets.entry(hash).or_default();
-            let existing = candidates.iter().copied().find(|&group| {
-                values_equal_with(
-                    std::slice::from_ref(&groups[group].0),
-                    std::slice::from_ref(&key),
-                    std::slice::from_ref(&collation),
-                    encoding,
-                )
-            });
-            if let Some(group) = existing {
-                groups[group].1.push(index);
-            } else {
-                candidates.push(groups.len());
-                groups.push((key, vec![index]));
-            }
+            let value = eval::eval_with(&group_by[0], &context, &mut hooks)?;
+            let key = SingleGroupKey {
+                value,
+                collation,
+                encoding,
+            };
+            groups.entry(key).or_default().push(index);
         }
+        let mut groups: Vec<(Value, Vec<usize>)> = groups
+            .into_iter()
+            .map(|(key, indices)| (key.value, indices))
+            .collect();
         groups.sort_by(|(left, _), (right, _)| {
             compare_values_with(
                 std::slice::from_ref(left),
@@ -366,34 +362,142 @@ pub(in crate::exec) fn group_indices(
         });
         return Ok(groups.into_iter().map(|(_, indices)| indices).collect());
     }
-    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-    let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
+    let mut groups: HashMap<MultiGroupKey<'_>, Vec<usize>> = HashMap::new();
     for (index, row) in source.rows.iter().enumerate() {
-        let scope = row_scope(&source.tables, row);
+        fill_row_scope(&mut scope, &source.tables, row);
         let context = RowContext::nested(&scope, outer);
-        let mut hooks = ExecutorHooks { pager: &mut *pager };
-        let key = group_by
+        let values = group_by
             .iter()
             .map(|expr| eval::eval_with(expr, &context, &mut hooks))
             .collect::<Result<Vec<_>>>()?;
-
-        let hash = hash_values_with(&key, group_collations);
-        let candidates = buckets.entry(hash).or_default();
-        let existing = candidates
-            .iter()
-            .copied()
-            .find(|&group| values_equal_with(&groups[group].0, &key, group_collations, encoding));
-        if let Some(group) = existing {
-            groups[group].1.push(index);
-        } else {
-            candidates.push(groups.len());
-            groups.push((key, vec![index]));
-        }
+        let key = MultiGroupKey {
+            values,
+            collations: group_collations,
+            encoding,
+        };
+        groups.entry(key).or_default().push(index);
     }
+    let mut groups: Vec<(Vec<Value>, Vec<usize>)> = groups
+        .into_iter()
+        .map(|(key, indices)| (key.values, indices))
+        .collect();
     groups.sort_by(|(left, _), (right, _)| {
         compare_values_with(left, right, group_collations, encoding)
     });
     Ok(groups.into_iter().map(|(_, indices)| indices).collect())
+}
+
+/// Fills a reusable scope buffer for `row`, avoiding a fresh Vec allocation
+/// on every row while grouping.
+fn fill_row_scope<'a>(
+    scope: &mut Vec<TableRow<'a>>,
+    tables: &'a [SourceTable],
+    row: &'a SourceRow,
+) {
+    scope.clear();
+    let mut offset = 0;
+    for (index, table) in tables.iter().enumerate() {
+        let width = table.columns.len();
+        let merged = table
+            .merged
+            .iter()
+            .map(|merge| {
+                merge.as_ref().map(|merge| eval::MergedValue {
+                    value: merge.eval(&row.values),
+                    collation: merge.collation(),
+                    affinity: merge.affinity(),
+                })
+            })
+            .collect();
+        scope.push(TableRow {
+            name: &table.name,
+            columns: &table.columns,
+            values: row.values.get(offset..offset + width).unwrap_or(&[]),
+            collations: &table.collations,
+            affinities: &table.affinities,
+            rowid: row.rowids.get(index).copied().flatten(),
+            has_rowid: table.has_rowid,
+            hidden: &table.hidden,
+            merged,
+            aux: table.aux.as_deref(),
+        });
+        offset += width;
+    }
+}
+
+/// Hash and equality for one GROUP BY key under its collation and encoding.
+struct SingleGroupKey {
+    value: Value,
+    collation: Collation,
+    encoding: TextEncoding,
+}
+
+impl PartialEq for SingleGroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.value.sort_cmp_with_encoding(&other.value, self.collation, self.encoding)
+            == Ordering::Equal
+    }
+}
+
+impl Eq for SingleGroupKey {}
+
+impl Hash for SingleGroupKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_group_value(&self.value, self.collation, state);
+    }
+}
+
+/// Hash and equality for a multi-column GROUP BY key.
+struct MultiGroupKey<'a> {
+    values: Vec<Value>,
+    collations: &'a [Collation],
+    encoding: TextEncoding,
+}
+
+impl PartialEq for MultiGroupKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        compare_values_with(&self.values, &other.values, self.collations, self.encoding)
+            == Ordering::Equal
+    }
+}
+
+impl Eq for MultiGroupKey<'_> {}
+
+impl Hash for MultiGroupKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for (index, value) in self.values.iter().enumerate() {
+            let collation = self.collations.get(index).copied().unwrap_or_default();
+            hash_group_value(value, collation, state);
+        }
+    }
+}
+
+/// Hashes one grouping value with the same rules as `hash_values_with`:
+/// equal values under `collation` must produce equal hashes.
+fn hash_group_value<H: Hasher>(value: &Value, collation: Collation, state: &mut H) {
+    match value {
+        // Equal texts may differ byte-wise under any non-BINARY rule.
+        Value::Text(_) if collation != Collation::Binary => 3u8.hash(state),
+        Value::Null => 0u8.hash(state),
+        Value::Integer(integer) => {
+            1u8.hash(state);
+            (*integer as f64).to_bits().hash(state);
+        }
+        Value::Real(real) if real.is_nan() => 0u8.hash(state),
+        Value::Real(real) => {
+            1u8.hash(state);
+            let real = if *real == 0.0 { 0.0 } else { *real };
+            real.to_bits().hash(state);
+        }
+        Value::Text(text) => {
+            3u8.hash(state);
+            text.hash(state);
+        }
+        Value::Blob(blob) => {
+            4u8.hash(state);
+            blob.hash(state);
+        }
+    }
 }
 
 /// Evaluates an expression that may contain aggregate functions over a
