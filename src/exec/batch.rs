@@ -18,9 +18,9 @@ use crate::storage::record::Value;
 pub struct Batch {
     /// Physical columns, one value per stored row.
     ///
-    /// Shared so that selection-only operations (filter, take) never copy
-    /// column data.
-    columns: Rc<Vec<Vec<Value>>>,
+    /// Each column is shared individually so that selection-only operations
+    /// (filter, take) and direct column projections never copy column data.
+    columns: Vec<Rc<Vec<Value>>>,
     /// Logical row `i` is physical row `selection[i]`.
     selection: Vec<u32>,
     /// Number of physically stored rows, including filtered-out ones.
@@ -41,7 +41,7 @@ impl Batch {
         }
         let physical_rows = rows.len();
         Self {
-            columns: Rc::new(columns),
+            columns: columns.into_iter().map(Rc::new).collect(),
             selection: (0..rows.len() as u32).collect(),
             physical_rows,
         }
@@ -59,9 +59,34 @@ impl Batch {
             "batch columns must have equal length"
         );
         Self {
-            columns: Rc::new(columns),
+            columns: columns.into_iter().map(Rc::new).collect(),
             selection: (0..len as u32).collect(),
             physical_rows: len,
+        }
+    }
+
+    /// Builds a batch over the same rows with only the given physical
+    /// columns, sharing their storage instead of copying values.
+    ///
+    /// The selection is preserved, so logical rows stay in the same order.
+    /// Every index must be in range; an out-of-range index is a programming
+    /// error and panics.
+    #[must_use]
+    pub fn project_columns(&self, indices: &[usize]) -> Self {
+        let columns = indices
+            .iter()
+            .map(|&index| {
+                Rc::clone(
+                    self.columns
+                        .get(index)
+                        .expect("project column out of range"),
+                )
+            })
+            .collect();
+        Self {
+            columns,
+            selection: self.selection.clone(),
+            physical_rows: self.physical_rows,
         }
     }
 
@@ -98,7 +123,7 @@ impl Batch {
     /// One physical column, ignoring the selection.
     #[must_use]
     pub fn physical_column(&self, index: usize) -> Option<&[Value]> {
-        self.columns.get(index).map(Vec::as_slice)
+        self.columns.get(index).map(|column| column.as_slice())
     }
 
     /// One value: logical row `logical` of column `column`.
@@ -142,7 +167,7 @@ impl Batch {
             .map(|(_, physical)| *physical)
             .collect();
         Self {
-            columns: Rc::clone(&self.columns),
+            columns: self.columns.clone(),
             selection,
             physical_rows: self.physical_rows,
         }
@@ -171,7 +196,7 @@ impl Batch {
             })
             .collect();
         Self {
-            columns: Rc::clone(&self.columns),
+            columns: self.columns.clone(),
             selection,
             physical_rows: self.physical_rows,
         }
@@ -198,7 +223,7 @@ impl Batch {
         }
         let physical_rows = self.selection.len();
         Self {
-            columns: Rc::new(columns),
+            columns: columns.into_iter().map(Rc::new).collect(),
             selection: (0..physical_rows as u32).collect(),
             physical_rows,
         }

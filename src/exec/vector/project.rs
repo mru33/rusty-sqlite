@@ -5,7 +5,7 @@ use crate::{
     exec::{
         batch::Batch,
         eval::{self, RowContext},
-        vector::{ColumnLayout, batch_row_values},
+        vector::{ColumnLayout, batch_row_values_into},
     },
     sql::ast::Expr,
     storage::record::Value,
@@ -32,10 +32,23 @@ impl Project {
 
     /// Projects a batch.
     pub fn apply(&self, batch: &Batch, layout: &ColumnLayout) -> Result<Batch> {
+        let direct: Vec<Option<usize>> = self
+            .expressions
+            .iter()
+            .map(|expression| direct_column_index(expression, layout))
+            .collect();
+        if !self.expressions.is_empty() && direct.iter().all(Option::is_some) {
+            let indices: Vec<usize> = direct.iter().flatten().copied().collect();
+            if indices.iter().all(|&index| index < batch.width()) {
+                return Ok(batch.project_columns(&indices));
+            }
+        }
+
         let mut columns: Vec<Vec<Value>> =
             vec![Vec::with_capacity(batch.len()); self.expressions.len()];
+        let mut values = Vec::with_capacity(batch.width());
         for logical in 0..batch.len() {
-            let values = batch_row_values(batch, logical);
+            batch_row_values_into(batch, logical, &mut values);
             let table = crate::exec::eval::TableRow {
                 name: &layout.table,
                 columns: &layout.columns,
@@ -45,14 +58,42 @@ impl Project {
                 rowid: None,
                 has_rowid: false,
                 hidden: &[],
-                merged: vec![None; values.len()],
+                merged: Vec::new(),
                 aux: None,
             };
             let context = RowContext::new(std::slice::from_ref(&table));
-            for (column, expression) in columns.iter_mut().zip(&self.expressions) {
-                column.push(eval::eval(expression, &context)?);
+            for ((column, expression), index) in columns
+                .iter_mut()
+                .zip(&self.expressions)
+                .zip(&direct)
+            {
+                let value = match index {
+                    Some(index) => batch.value(*index, logical).cloned().unwrap_or(Value::Null),
+                    None => eval::eval(expression, &context)?,
+                };
+                column.push(value);
             }
         }
         Ok(Batch::from_columns(columns))
     }
+}
+
+/// The batch column index of a direct, visible column reference, if any.
+fn direct_column_index(expression: &Expr, layout: &ColumnLayout) -> Option<usize> {
+    let mut expression = expression;
+    while let Expr::Parenthesized(inner) = expression {
+        expression = inner;
+    }
+    let Expr::Column { table, name } = expression else {
+        return None;
+    };
+    if let Some(qualifier) = table
+        && !qualifier.eq_ignore_ascii_case(&layout.table)
+    {
+        return None;
+    }
+    layout
+        .columns
+        .iter()
+        .position(|column| column.eq_ignore_ascii_case(name))
 }

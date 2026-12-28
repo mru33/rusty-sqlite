@@ -34,6 +34,11 @@ pub struct ScanSpec {
     pub end: Option<i64>,
     /// Rows per batch.
     pub batch_rows: usize,
+    /// Physical columns to decode, or `None` to decode every column.
+    ///
+    /// Columns not listed are left as NULL. The batch keeps one column per
+    /// declared column so expression column indexes stay aligned.
+    pub decode_columns: Option<Vec<usize>>,
 }
 
 impl ScanSpec {
@@ -50,6 +55,7 @@ impl ScanSpec {
             start: None,
             end: None,
             batch_rows: DEFAULT_BATCH_ROWS,
+            decode_columns: None,
         }
     }
 }
@@ -61,6 +67,7 @@ impl ScanSpec {
 pub struct TableScan {
     spec: ScanSpec,
     targets: Vec<FieldTarget>,
+    real_indices: Vec<usize>,
     next_rowid: Option<i64>,
     done: bool,
 }
@@ -69,12 +76,25 @@ impl TableScan {
     /// Creates a scan.
     #[must_use]
     pub fn new(spec: ScanSpec) -> Self {
-        let targets = (0..spec.columns)
-            .map(|field| FieldTarget { field, out: field })
+        let targets = match &spec.decode_columns {
+            Some(indices) => indices
+                .iter()
+                .map(|&field| FieldTarget { field, out: field })
+                .collect(),
+            None => (0..spec.columns)
+                .map(|field| FieldTarget { field, out: field })
+                .collect(),
+        };
+        let real_indices = spec
+            .affinities
+            .iter()
+            .enumerate()
+            .filter_map(|(index, affinity)| (*affinity == Affinity::Real).then_some(index))
             .collect();
         Self {
             spec,
             targets,
+            real_indices,
             next_rowid: None,
             done: false,
         }
@@ -100,9 +120,12 @@ impl BatchSource for TableScan {
             Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
             None => TableCursor::new(pager, self.spec.root)?,
         };
-        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(batch_rows);
+        let mut columns: Vec<Vec<Value>> =
+            vec![Vec::with_capacity(batch_rows); self.spec.columns];
         let mut values = vec![Value::Null; self.spec.columns];
-        while rows.len() < batch_rows {
+        let has_defaults = !self.spec.defaults.is_empty();
+        let mut row_count = 0usize;
+        while row_count < batch_rows {
             let Some(row) = cursor.next_row() else {
                 self.done = true;
                 break;
@@ -114,9 +137,12 @@ impl BatchSource for TableScan {
                 self.done = true;
                 break;
             }
-            values.clear();
-            values.resize(self.spec.columns, Value::Null);
-            let stored = record::field_count(&payload)?;
+            // Every slot was reset to NULL when the previous row moved out.
+            let stored = if has_defaults {
+                record::field_count(&payload)?
+            } else {
+                0
+            };
             record::decode_projected_with(&payload, &self.targets, &mut values, encoding)?;
             for (index, default) in &self.spec.defaults {
                 if *index >= stored
@@ -130,8 +156,15 @@ impl BatchSource for TableScan {
                     *slot = Value::Integer(rowid);
                 }
             }
-            restore_real_affinity(&self.spec.affinities, &mut values);
-            rows.push(values.clone());
+            for &index in &self.real_indices {
+                if let Some(value) = values.get(index) {
+                    values[index] = value.apply_affinity(Affinity::Real);
+                }
+            }
+            for (column, value) in columns.iter_mut().zip(values.iter_mut()) {
+                column.push(std::mem::replace(value, Value::Null));
+            }
+            row_count += 1;
             if let Some(next) = rowid.checked_add(1) {
                 self.next_rowid = Some(next);
             } else {
@@ -140,29 +173,20 @@ impl BatchSource for TableScan {
             }
         }
 
-        if rows.is_empty() {
+        if row_count == 0 {
             return Ok(None);
         }
         if !self.spec.name.is_empty() {
             pager.record_scan(
                 &self.spec.name,
                 None,
-                i64::try_from(rows.len()).unwrap_or(i64::MAX),
+                i64::try_from(row_count).unwrap_or(i64::MAX),
             );
         }
-        Ok(Some(Batch::from_rows(&rows)))
-    }
-}
-
-/// SQLite stores integral reals as integers and restores them for
-/// REAL-affinity columns on read.
-fn restore_real_affinity(affinities: &[Affinity], values: &mut [Value]) {
-    for (index, affinity) in affinities.iter().enumerate() {
-        if *affinity == Affinity::Real
-            && let Some(value) = values.get(index)
-        {
-            values[index] = value.apply_affinity(Affinity::Real);
+        if columns.is_empty() {
+            return Ok(Some(Batch::from_rows(&vec![Vec::new(); row_count])));
         }
+        Ok(Some(Batch::from_columns(columns)))
     }
 }
 
