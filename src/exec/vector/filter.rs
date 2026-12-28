@@ -371,31 +371,42 @@ impl Predicate {
             } => {
                 let column_values = batch.physical_column(*column);
                 let selection = batch.selection();
-                for_rows!(rows, |row| {
-                    let value = cell(column_values, selection, row);
-                    let mut saw_null = value.is_null();
-                    let mut found = false;
-                    if !value.is_null() {
-                        for item in values {
-                            if item.is_null() {
-                                saw_null = true;
-                                continue;
-                            }
-                            if compare_values(value, item, *collation) == Some(Ordering::Equal) {
-                                found = true;
-                                break;
+                if values.is_empty() {
+                    // An empty set is always false, even for a NULL operand:
+                    // `x IN ()` is 0 and `x NOT IN ()` is 1.
+                    let result = if *not { Truth::True } else { Truth::False };
+                    for_rows!(rows, |row| {
+                        out[row] = result;
+                    });
+                } else {
+                    for_rows!(rows, |row| {
+                        let value = cell(column_values, selection, row);
+                        let mut saw_null = value.is_null();
+                        let mut found = false;
+                        if !value.is_null() {
+                            for item in values {
+                                if item.is_null() {
+                                    saw_null = true;
+                                    continue;
+                                }
+                                if compare_values(value, item, *collation)
+                                    == Some(Ordering::Equal)
+                                {
+                                    found = true;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    let result = if found {
-                        Truth::True
-                    } else if saw_null {
-                        Truth::Null
-                    } else {
-                        Truth::False
-                    };
-                    out[row] = if *not { result.not() } else { result };
-                });
+                        let result = if found {
+                            Truth::True
+                        } else if saw_null {
+                            Truth::Null
+                        } else {
+                            Truth::False
+                        };
+                        out[row] = if *not { result.not() } else { result };
+                    });
+                }
             }
             Self::Like {
                 column,
