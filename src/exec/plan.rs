@@ -469,7 +469,7 @@ fn describe_select(
             let rowid_equality = match &query {
                 Query::Select(inner) => inner.filter.as_ref().map(|f| {
                     match f {
-                        Expr::Binary { left, op: BinaryOp::Eq, right } => {
+                        Expr::Binary { op: BinaryOp::Eq, .. } => {
                             // check rowid column by name heuristic: column named rowid/id? rely on is_rowid via info not available; assume if left/right is Column and other side not constant
                             true
                         }

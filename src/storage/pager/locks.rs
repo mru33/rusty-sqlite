@@ -19,7 +19,7 @@ use crate::{
 use super::{
     MAGIC, Pager,
     header::{Header, clamp_database_size, initialize_database, read_header},
-    journal::{JOURNAL_SECTOR_SIZE, journal_path, recover_hot_journal},
+    journal::{journal_path, recover_hot_journal},
     wal_index::prepare_wal_index,
 };
 

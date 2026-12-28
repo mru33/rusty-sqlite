@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use rusty_sqlite::{error::Error, exec::executor, storage::pager::Pager, storage::record::Value};
+use rusty_sqlite::{exec::executor, storage::pager::Pager, storage::record::Value};
 
 const ORACLE: &str = "./no rust/sqlite3";
 

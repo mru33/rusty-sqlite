@@ -2,8 +2,6 @@
 
 use std::cmp::Ordering;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::storage::record::Value;
@@ -160,84 +158,6 @@ pub(super) fn sign(name: &str, args: &[Value]) -> Result<Value> {
             Some(_) => Value::Integer(0),
         }),
         _ => Err(Error::Function(name.to_owned())),
-    }
-}
-
-/// `zeroblob()`: a blob of N zero bytes.
-pub(super) fn zeroblob(name: &str, args: &[Value]) -> Result<Value> {
-    match args {
-        [value] => {
-            let count = numeric(value).map_or(0, |number| number.to_i64());
-            let count = usize::try_from(count.max(0)).unwrap_or(0);
-            crate::exec::executor::check_length(count)?;
-            Ok(Value::Blob(vec![0; count]))
-        }
-        _ => Err(Error::Function(name.to_owned())),
-    }
-}
-
-/// `random()`: a pseudo-random 64-bit integer.
-#[allow(clippy::unnecessary_wraps)] // The registry requires a uniform Result signature.
-pub(super) fn random(_name: &str, _args: &[Value]) -> Result<Value> {
-    Ok(Value::Integer(next_random() as i64))
-}
-
-/// `randomblob()`: N pseudo-random bytes (at least one).
-pub(super) fn randomblob(name: &str, args: &[Value]) -> Result<Value> {
-    match args {
-        [value] => {
-            let count = numeric(value).map_or(0, |number| number.to_i64());
-            let count = usize::try_from(count.max(1)).unwrap_or(1);
-            crate::exec::executor::check_length(count)?;
-            let mut bytes = vec![0u8; count];
-            for byte in &mut bytes {
-                *byte = next_random() as u8;
-            }
-            Ok(Value::Blob(bytes))
-        }
-        _ => Err(Error::Function(name.to_owned())),
-    }
-}
-
-static RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
-static RANDOM_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// xorshift64* seeded from the clock and a counter.
-fn next_random() -> u64 {
-    let mut state = RANDOM_STATE.load(AtomicOrdering::Relaxed);
-    if state == 0 {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
-        let seed = (nanos
-            ^ RANDOM_COUNTER
-                .fetch_add(1, AtomicOrdering::Relaxed)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15))
-            | 1;
-        state = match RANDOM_STATE.compare_exchange(
-            0,
-            seed,
-            AtomicOrdering::Relaxed,
-            AtomicOrdering::Relaxed,
-        ) {
-            Ok(_) => seed,
-            Err(actual) => actual,
-        };
-    }
-    loop {
-        let mut next = state;
-        next ^= next << 13;
-        next ^= next >> 7;
-        next ^= next << 17;
-        match RANDOM_STATE.compare_exchange_weak(
-            state,
-            next,
-            AtomicOrdering::Relaxed,
-            AtomicOrdering::Relaxed,
-        ) {
-            Ok(_) => return next.wrapping_mul(0x2545_F491_4F6C_DD1D),
-            Err(actual) => state = actual,
-        }
     }
 }
 
