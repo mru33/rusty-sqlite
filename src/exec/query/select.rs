@@ -3,6 +3,7 @@ use super::*;
 
 use crate::exec::batch::Batch;
 use crate::sql::ast::NullsOrder;
+use std::borrow::Cow;
 
 pub(in crate::exec) fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
     execute_select_with_outer(pager, select, None)
@@ -193,6 +194,462 @@ fn preflight_empty_select_subqueries(
     Ok(())
 }
 
+/// Inlines a top-level select-list alias in a GROUP BY or ORDER BY term.
+///
+/// `resolve_aliases` keeps an alias unexpanded when the aliased expression
+/// names a FROM table (to avoid capture in nested scopes); in the query's own
+/// clause the later `resolve_order_expr` still expands it. Doing that here,
+/// before the FROM clause is loaded, lets column pruning see the columns the
+/// alias actually reads instead of falling back to decoding every column.
+fn inline_select_alias(expr: &Expr, select: &Select) -> Expr {
+    let (collation, inner) = match expr {
+        Expr::Collate { expr, collation } => (Some(collation.as_str()), expr.as_ref()),
+        other => (None, other),
+    };
+    if let Expr::Column { table: None, name } = inner {
+        for item in &select.items {
+            if let SelectItem::Expr {
+                expr: alias_expr,
+                alias: Some(alias),
+            } = item
+                && alias.eq_ignore_ascii_case(name)
+            {
+                return match collation {
+                    Some(collation) => Expr::Collate {
+                        expr: Box::new(alias_expr.clone()),
+                        collation: collation.to_owned(),
+                    },
+                    None => alias_expr.clone(),
+                };
+            }
+        }
+    }
+    expr.clone()
+}
+
+/// A source column or rowid that a simple WHERE predicate reads directly.
+#[derive(Clone, Copy)]
+enum FilterTarget {
+    Column(usize),
+    RowId(usize),
+}
+
+/// A direct `target op constant` WHERE comparison.
+struct FastCompare {
+    target: FilterTarget,
+    op: BinaryOp,
+    constant: Value,
+    target_affinity: Option<Affinity>,
+    collation: Collation,
+    /// Whether the column appeared on the right-hand side of the comparison.
+    reversed: bool,
+}
+
+/// A direct `target BETWEEN low AND high` WHERE predicate.
+struct FastBetween {
+    target: FilterTarget,
+    low: Value,
+    high: Value,
+    low_target_affinity: Option<Affinity>,
+    high_target_affinity: Option<Affinity>,
+    low_collation: Collation,
+    high_collation: Collation,
+    not: bool,
+}
+
+/// A WHERE predicate compiled to direct row reads.
+enum FastFilter {
+    Compare(FastCompare),
+    Between(FastBetween),
+    And(Vec<FastFilter>),
+}
+
+/// Placeholder for a missing column value in a source row.
+static NULL_FILTER_VALUE: Value = Value::Null;
+
+fn is_filter_comparison(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+    )
+}
+
+/// Strips parentheses from a simple expression.
+fn strip_parentheses(mut expr: &Expr) -> &Expr {
+    while let Expr::Parenthesized(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+/// Resolves a plain column or rowid reference to its position in a source row.
+///
+/// Returns `None` for anything that needs the general evaluator: ambiguity,
+/// merged `USING`/`NATURAL` columns, missing columns, or outer-scope rowids.
+fn compile_filter_target(
+    expr: &Expr,
+    tables: &[SourceTable],
+    has_outer: bool,
+) -> Option<FilterTarget> {
+    let Expr::Column { table, name } = strip_parentheses(expr) else {
+        return None;
+    };
+    if name == "*" {
+        return None;
+    }
+    let mut offset = 0usize;
+    if let Some(qualifier) = table.as_deref() {
+        let (skip, qualifier) = eval::outer_column_table(qualifier);
+        if skip != 0 {
+            return None;
+        }
+        let mut found: Option<FilterTarget> = None;
+        for (table_index, source) in tables.iter().enumerate() {
+            if source.name.eq_ignore_ascii_case(qualifier) {
+                let candidate = if let Some(index) = source
+                    .columns
+                    .iter()
+                    .position(|column| column.eq_ignore_ascii_case(name))
+                {
+                    Some(FilterTarget::Column(offset + index))
+                } else if eval::is_rowid_name(name) && source.has_rowid {
+                    Some(FilterTarget::RowId(table_index))
+                } else {
+                    None
+                };
+                if candidate.is_some() {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = candidate;
+                }
+            }
+            offset += source.columns.len();
+        }
+        return found;
+    }
+
+    let mut found: Option<FilterTarget> = None;
+    for source in tables {
+        if let Some(index) = source.columns.iter().enumerate().find_map(|(index, column)| {
+            (!source.hidden.get(index).copied().unwrap_or(false)
+                && column.eq_ignore_ascii_case(name))
+            .then_some(index)
+        }) {
+            if source.merged.get(index).is_some_and(Option::is_some) {
+                return None;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(FilterTarget::Column(offset + index));
+        }
+        offset += source.columns.len();
+    }
+    if found.is_some() {
+        return found;
+    }
+    // An unqualified rowid can fall through to an enclosing scope when the
+    // current row is NULL-extended, so leave that to the general evaluator.
+    if !has_outer && eval::is_rowid_name(name) && tables.len() == 1 && tables[0].has_rowid {
+        return Some(FilterTarget::RowId(0));
+    }
+    None
+}
+
+/// Evaluates a plain literal operand, rejecting subquery-carried metadata
+/// (which the general evaluator handles with its affinity/collation).
+fn compile_filter_constant(expr: &Expr) -> Option<Value> {
+    match strip_parentheses(expr) {
+        Expr::Literal(literal) => match literal {
+            Literal::Null => Some(Value::Null),
+            Literal::Integer(value) => Some(Value::Integer(*value)),
+            Literal::Real(value) => Some(Value::Real(*value)),
+            Literal::Text(value) => Some(Value::Text(value.clone())),
+            Literal::Blob(value) => Some(Value::Blob(value.clone())),
+            Literal::SubqueryValue { .. } => None,
+        },
+        _ => None,
+    }
+}
+
+fn compile_fast_compare(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    tables: &[SourceTable],
+    has_outer: bool,
+    context: &RowContext<'_>,
+) -> Option<FastCompare> {
+    let (target, constant, target_on_left) =
+        if let Some(target) = compile_filter_target(left, tables, has_outer)
+            && let Some(constant) = compile_filter_constant(right)
+        {
+            (target, constant, true)
+        } else if let Some(constant) = compile_filter_constant(left)
+            && let Some(target) = compile_filter_target(right, tables, has_outer)
+        {
+            (target, constant, false)
+        } else {
+            return None;
+        };
+    let (left_affinity, right_affinity) = eval::comparison_affinities(left, right, context);
+    let collation = eval::comparison_collation(left, right, context);
+    let (target_affinity, constant_affinity) = if target_on_left {
+        (left_affinity, right_affinity)
+    } else {
+        (right_affinity, left_affinity)
+    };
+    let constant = eval::apply_optional_affinity(constant, constant_affinity);
+    Some(FastCompare {
+        target,
+        op,
+        constant,
+        target_affinity,
+        collation,
+        reversed: !target_on_left,
+    })
+}
+
+fn compile_fast_between(
+    value: &Expr,
+    low: &Expr,
+    high: &Expr,
+    not: bool,
+    tables: &[SourceTable],
+    has_outer: bool,
+    context: &RowContext<'_>,
+) -> Option<FastBetween> {
+    let target = compile_filter_target(value, tables, has_outer)?;
+    let low_value = compile_filter_constant(low)?;
+    let high_value = compile_filter_constant(high)?;
+    let (low_target_affinity, low_affinity) =
+        eval::comparison_affinities(value, low, context);
+    let (high_target_affinity, high_affinity) =
+        eval::comparison_affinities(value, high, context);
+    Some(FastBetween {
+        target,
+        low: eval::apply_optional_affinity(low_value, low_affinity),
+        high: eval::apply_optional_affinity(high_value, high_affinity),
+        low_target_affinity,
+        high_target_affinity,
+        low_collation: eval::comparison_collation(value, low, context),
+        high_collation: eval::comparison_collation(value, high, context),
+        not,
+    })
+}
+
+fn compile_fast_filter_expr(
+    filter: &Expr,
+    tables: &[SourceTable],
+    has_outer: bool,
+    context: &RowContext<'_>,
+) -> Option<FastFilter> {
+    match filter {
+        Expr::Parenthesized(inner) => {
+            compile_fast_filter_expr(inner, tables, has_outer, context)
+        }
+        Expr::Binary { left, op, right } if is_filter_comparison(*op) => {
+            compile_fast_compare(left, *op, right, tables, has_outer, context)
+                .map(FastFilter::Compare)
+        }
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            let left = compile_fast_filter_expr(left, tables, has_outer, context)?;
+            let right = compile_fast_filter_expr(right, tables, has_outer, context)?;
+            Some(FastFilter::And(vec![left, right]))
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => compile_fast_between(expr, low, high, *not, tables, has_outer, context)
+            .map(FastFilter::Between),
+        _ => None,
+    }
+}
+
+/// Compiles a simple WHERE predicate so the per-row filter loop can read
+/// source values directly without building a `RowContext` or evaluating
+/// through the expression interpreter.
+fn compile_fast_filter(
+    filter: &Expr,
+    tables: &[SourceTable],
+    outer: Option<&RowContext<'_>>,
+) -> Option<FastFilter> {
+    let empty_values: Vec<Value> = Vec::new();
+    let scope: Vec<TableRow<'_>> = tables
+        .iter()
+        .map(|table| TableRow {
+            name: &table.name,
+            columns: &table.columns,
+            values: &empty_values,
+            collations: &table.collations,
+            affinities: &table.affinities,
+            rowid: None,
+            has_rowid: table.has_rowid,
+            hidden: &table.hidden,
+            merged: Vec::new(),
+            aux: table.aux.as_deref(),
+        })
+        .collect();
+    let context = RowContext::new(&scope);
+    compile_fast_filter_expr(filter, tables, outer.is_some(), &context)
+}
+
+fn filter_target_value<'a>(target: FilterTarget, row: &'a SourceRow) -> Cow<'a, Value> {
+    match target {
+        FilterTarget::Column(index) => {
+            Cow::Borrowed(row.values.get(index).unwrap_or(&NULL_FILTER_VALUE))
+        }
+        FilterTarget::RowId(table) => Cow::Owned(
+            row.rowids
+                .get(table)
+                .copied()
+                .flatten()
+                .map_or(Value::Null, Value::Integer),
+        ),
+    }
+}
+
+fn compare_filter_value(
+    field: &Value,
+    constant: &Value,
+    target_affinity: Option<Affinity>,
+    op: BinaryOp,
+    collation: Collation,
+    reversed: bool,
+    encoding: TextEncoding,
+) -> Option<bool> {
+    let converted: Cow<'_, Value> = match target_affinity {
+        Some(affinity) => Cow::Owned(eval::apply_optional_affinity(field.clone(), Some(affinity))),
+        None => Cow::Borrowed(field),
+    };
+    let ordering = match (converted.as_ref(), constant) {
+        (Value::Integer(left), Value::Integer(right)) => left.cmp(right),
+        _ => converted
+            .as_ref()
+            .compare_with_encoding(constant, collation, encoding)?,
+    };
+    let ordering = if reversed {
+        ordering.reverse()
+    } else {
+        ordering
+    };
+    Some(match op {
+        BinaryOp::Eq => ordering == Ordering::Equal,
+        BinaryOp::NotEq => ordering != Ordering::Equal,
+        BinaryOp::Lt => ordering == Ordering::Less,
+        BinaryOp::LtEq => ordering != Ordering::Greater,
+        BinaryOp::Gt => ordering == Ordering::Greater,
+        BinaryOp::GtEq => ordering != Ordering::Less,
+        _ => false,
+    })
+}
+
+fn eval_fast_filter(filter: &FastFilter, row: &SourceRow, encoding: TextEncoding) -> bool {
+    match filter {
+        FastFilter::Compare(compare) => {
+            let field = filter_target_value(compare.target, row);
+            compare_filter_value(
+                field.as_ref(),
+                &compare.constant,
+                compare.target_affinity,
+                compare.op,
+                compare.collation,
+                compare.reversed,
+                encoding,
+            ) == Some(true)
+        }
+        FastFilter::Between(between) => {
+            let field = filter_target_value(between.target, row);
+            let low = compare_filter_value(
+                field.as_ref(),
+                &between.low,
+                between.low_target_affinity,
+                BinaryOp::GtEq,
+                between.low_collation,
+                false,
+                encoding,
+            );
+            let high = compare_filter_value(
+                field.as_ref(),
+                &between.high,
+                between.high_target_affinity,
+                BinaryOp::LtEq,
+                between.high_collation,
+                false,
+                encoding,
+            );
+            let result = match (low, high) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+            if between.not {
+                result == Some(false)
+            } else {
+                result == Some(true)
+            }
+        }
+        FastFilter::And(predicates) => predicates
+            .iter()
+            .all(|predicate| eval_fast_filter(predicate, row, encoding)),
+    }
+}
+
+/// Fills a reusable scope buffer for a row when a WHERE predicate needs the
+/// general evaluator, avoiding a fresh scope allocation per row.
+fn fill_filter_scope<'a>(
+    scope: &mut Vec<TableRow<'a>>,
+    tables: &'a [SourceTable],
+    row: &'a SourceRow,
+    has_merged: bool,
+) {
+    scope.clear();
+    let mut offset = 0;
+    for (index, table) in tables.iter().enumerate() {
+        let width = table.columns.len();
+        let merged = if has_merged && table.merged.iter().any(Option::is_some) {
+            table
+                .merged
+                .iter()
+                .map(|merge| {
+                    merge.as_ref().map(|merge| eval::MergedValue {
+                        value: merge.eval(&row.values),
+                        collation: merge.collation(),
+                        affinity: merge.affinity(),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        scope.push(TableRow {
+            name: &table.name,
+            columns: &table.columns,
+            values: row.values.get(offset..offset + width).unwrap_or(&[]),
+            collations: &table.collations,
+            affinities: &table.affinities,
+            rowid: row.rowids.get(index).copied().flatten(),
+            hidden: &table.hidden,
+            has_rowid: table.has_rowid,
+            merged,
+            aux: table.aux.as_deref(),
+        });
+        offset += width;
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_select_scalar(
     pager: &mut Pager,
@@ -267,7 +724,20 @@ pub(in crate::exec) fn execute_select_scalar(
     } else {
         Vec::new()
     };
-    let needed = NeededColumns::collect(select);
+    // Column pruning must see the columns a GROUP BY / ORDER BY alias reads,
+    // not the alias name. Resolve the same top-level alias the local group_by
+    // and resolve_order_term do later, on a temporary copy so clause semantics
+    // are unchanged.
+    let needed = {
+        let mut resolved = select.clone();
+        for group in &mut resolved.group_by {
+            *group = inline_select_alias(group, &alias_scope);
+        }
+        for term in &mut resolved.order_by {
+            term.expr = inline_select_alias(&term.expr, &alias_scope);
+        }
+        NeededColumns::collect(&resolved)
+    };
     let mut source = load_from_hinted(
         pager,
         &select.from,
@@ -281,17 +751,39 @@ pub(in crate::exec) fn execute_select_scalar(
 
     if let Some(filter) = &select.filter {
         let filter = resolve_where_aliases(pager, filter, select, &source.tables)?;
+        let encoding = pager.header().text_encoding;
         let mut kept = Vec::with_capacity(source.rows.len());
-        for row in source.rows.drain(..) {
-            let keep = {
-                let scope = row_scope(&source.tables, &row);
-                let context = RowContext::nested(&scope, outer);
-                let mut hooks = ExecutorHooks { pager: &mut *pager };
-                eval::is_truthy(&eval::eval_with(&filter, &context, &mut hooks)?)
-            };
-            if keep {
-                kept.push(row);
+        if let Some(fast) = compile_fast_filter(&filter, &source.tables, outer) {
+            for row in source.rows.drain(..) {
+                pager.exec_check()?;
+                if eval_fast_filter(&fast, &row, encoding) {
+                    kept.push(row);
+                }
             }
+        } else {
+            let keep_flags = {
+                let tables = &source.tables;
+                let has_merged = tables
+                    .iter()
+                    .any(|table| table.merged.iter().any(Option::is_some));
+                let mut scope: Vec<TableRow<'_>> = Vec::with_capacity(tables.len());
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                let mut keep_flags = Vec::with_capacity(source.rows.len());
+                for row in &source.rows {
+                    fill_filter_scope(&mut scope, tables, row, has_merged);
+                    let context = RowContext::nested(&scope, outer);
+                    keep_flags
+                        .push(eval::is_truthy(&eval::eval_with(&filter, &context, &mut hooks)?));
+                }
+                keep_flags
+            };
+            kept.extend(
+                source
+                    .rows
+                    .drain(..)
+                    .zip(keep_flags)
+                    .filter_map(|(row, keep)| keep.then_some(row)),
+            );
         }
         source.rows = kept;
     }
@@ -347,8 +839,11 @@ pub(in crate::exec) fn execute_select_scalar(
     let mut eval_rows: Vec<EvalRow> = Vec::new();
     if aggregate_query {
         for group in group_indices(&source, &group_by, &group_collations, outer, pager)? {
-            let group_rows: Vec<&SourceRow> =
-                group.iter().map(|&index| &source.rows[index]).collect();
+            let group_rows: Vec<&SourceRow> = if extremum.is_some() || having.is_some() {
+                group.iter().map(|&index| &source.rows[index]).collect()
+            } else {
+                Vec::new()
+            };
             let bare_row = match extremum {
                 Some(extremum) => extremum_row(*extremum, &group_rows, &source, outer, pager)?,
                 None => None,
@@ -1010,7 +1505,7 @@ pub(in crate::exec) fn vector_project(
             Some(filter) => filter.apply(&batch, &input.layout)?,
             None => batch,
         };
-        rows.extend(project.apply(&batch, &input.layout)?.rows());
+        rows.extend(project.apply(&batch, &input.layout)?.into_rows());
     }
     Ok(Some(QueryResult { columns, rows }))
 }
@@ -1204,7 +1699,7 @@ pub(in crate::exec) fn vector_aggregate(
         Some(having) => Filter::general(having).apply(&grouped, &synthetic)?,
         None => grouped,
     };
-    let mut rows = Project::new(projected).apply(&grouped, &synthetic)?.rows();
+    let mut rows = Project::new(projected).apply(&grouped, &synthetic)?.into_rows();
     if !select.order_by.is_empty() && !sort_vector_aggregate_rows(select, &columns, &mut rows)? {
         return Ok(None);
     }
