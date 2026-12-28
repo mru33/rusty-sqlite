@@ -1290,14 +1290,6 @@ pub fn decode_projected_with(
     encoding: TextEncoding,
 ) -> Result<()> {
     let (header_size, varint_len) = read_header_size(payload)?;
-
-    // Validate every slot once, even for fields the record does not have.
-    if targets.iter().any(|target| target.out >= out.len()) {
-        return Err(Error::InvalidDatabase(
-            "projected decode output slot out of range",
-        ));
-    }
-
     let payload_len = payload.len();
 
     // Empty targets only need the whole record validated.
@@ -1310,6 +1302,11 @@ pub fn decode_projected_with(
     if let [target] = targets {
         let target_field = target.field;
         let target_out = target.out;
+        if target_out >= out.len() {
+            return Err(Error::InvalidDatabase(
+                "projected decode output slot out of range",
+            ));
+        }
         let mut header = varint_len;
         let mut body = header_size;
         let mut field = 0usize;
@@ -1329,6 +1326,13 @@ pub fn decode_projected_with(
             field += 1;
         }
         return Ok(());
+    }
+
+    // Validate every slot once, even for fields the record does not have.
+    if targets.iter().any(|target| target.out >= out.len()) {
+        return Err(Error::InvalidDatabase(
+            "projected decode output slot out of range",
+        ));
     }
 
     // Sorted targets (the common identity projection) advance a cursor
@@ -1668,9 +1672,9 @@ fn encoded_text_len(text: &str, encoding: TextEncoding) -> usize {
 #[inline]
 pub fn decode_text(bytes: &[u8], encoding: TextEncoding) -> Result<String> {
     match encoding {
-        TextEncoding::Utf8 => std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| Error::Unsupported("non-UTF-8 text")),
+        TextEncoding::Utf8 => {
+            String::from_utf8(bytes.to_vec()).map_err(|_| Error::Unsupported("non-UTF-8 text"))
+        }
         TextEncoding::Utf16Le => Ok(decode_utf16(bytes, u16::from_le_bytes)),
         TextEncoding::Utf16Be => Ok(decode_utf16(bytes, u16::from_be_bytes)),
     }

@@ -23,6 +23,7 @@ pub const PAGE_LEAF_INDEX: u8 = 0x0a;
 /// Leaf table b-tree page.
 pub const PAGE_LEAF_TABLE: u8 = 0x0d;
 
+#[inline]
 pub(crate) fn read_be_u16(bytes: &[u8], offset: usize) -> Result<u16> {
     let slice = bytes
         .get(offset..offset + 2)
@@ -30,11 +31,22 @@ pub(crate) fn read_be_u16(bytes: &[u8], offset: usize) -> Result<u16> {
     Ok(u16::from_be_bytes([slice[0], slice[1]]))
 }
 
+#[inline]
 pub(crate) fn read_be_u32(bytes: &[u8], offset: usize) -> Result<u32> {
     let slice = bytes
         .get(offset..offset + 4)
         .ok_or(Error::InvalidDatabase("truncated u32"))?;
     Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Reads a cell varint, inlining the common single-byte case while keeping
+/// the exact error behavior of [`varint::read`] for longer or truncated input.
+#[inline]
+fn read_cell_varint(buf: &[u8]) -> Result<(u64, usize)> {
+    match buf.first() {
+        Some(&first) if first < 0x80 => Ok((u64::from(first), 1)),
+        _ => varint::read(buf),
+    }
 }
 
 /// The 8- or 12-byte header at the start of a b-tree page.
@@ -112,6 +124,7 @@ impl PageHeader {
         })
     }
 
+    #[inline]
     pub(crate) fn cell_pointer(self, page: &[u8], index: usize) -> Result<usize> {
         if index >= self.n_cells {
             return Err(Error::InvalidDatabase("cell index out of range"));
@@ -178,8 +191,10 @@ impl PageHeader {
         let max_local = usable.saturating_sub(35) as usize;
         let mut overlap = false;
         for index in 0..self.n_cells {
+            // `PageHeader::parse` already checked that the whole cell pointer
+            // array lies within the page, so this read cannot be out of bounds.
             let offset = self.cell_pointers + index * 2;
-            let pointer = usize::from(read_be_u16(page, offset)?);
+            let pointer = usize::from(u16::from_be_bytes([page[offset], page[offset + 1]]));
             if pointer < self.cell_first {
                 return Err(Error::InvalidDatabase(
                     "cell pointer overlaps the page header",
@@ -198,11 +213,9 @@ impl PageHeader {
                 // Inline the table cell shapes so validation does not repeat
                 // the payload-size formula for ordinary local cells.
                 PAGE_LEAF_TABLE => {
-                    let (payload_len, len_len) = varint::read(cell)?;
-                    let rest = cell
-                        .get(len_len..)
-                        .ok_or(Error::InvalidDatabase("truncated cell"))?;
-                    let (_, rowid_len) = varint::read(rest)?;
+                    let (payload_len, len_len) = read_cell_varint(cell)?;
+                    let rest = &cell[len_len..];
+                    let (_, rowid_len) = read_cell_varint(rest)?;
                     let payload_len = usize::try_from(payload_len).map_err(|_| {
                         Error::InvalidDatabase("payload length does not fit in memory")
                     })?;
@@ -222,7 +235,7 @@ impl PageHeader {
                     let rest = cell
                         .get(4..)
                         .ok_or(Error::InvalidDatabase("truncated interior cell"))?;
-                    let (_, rowid_len) = varint::read(rest)?;
+                    let (_, rowid_len) = read_cell_varint(rest)?;
                     4 + rowid_len
                 }
                 _ => cell_len(kind, cell, usable)?,
@@ -296,6 +309,7 @@ fn validate_page(page: &Rc<Vec<u8>>, pgno: u32, header: PageHeader, usable: u32)
 
 /// Marks the bytes in `start..end` as occupied, returning whether any of
 /// them were already marked.
+#[inline]
 fn mark_occupied(occupied: &mut [u64], start: usize, end: usize) -> bool {
     let mut pos = start;
     let mut overlap = false;
@@ -501,13 +515,14 @@ fn assemble_payload_ref<'a>(
 }
 
 /// Reads a table leaf cell: payload length, rowid and record payload.
+#[inline]
 fn read_table_leaf_cell_ref<'a>(
     pager: &mut Pager,
     usable: u32,
     cell: &'a [u8],
 ) -> Result<(i64, Cow<'a, [u8]>)> {
-    let (payload_len, len_len) = varint::read(cell)?;
-    let (rowid, rowid_len) = varint::read(&cell[len_len..])?;
+    let (payload_len, len_len) = read_cell_varint(cell)?;
+    let (rowid, rowid_len) = read_cell_varint(&cell[len_len..])?;
     let payload_len =
         usize::try_from(payload_len).map_err(|_| Error::InvalidDatabase("payload too large"))?;
     let data_offset = len_len
@@ -707,16 +722,33 @@ impl<'p> Cursor<'p> {
                     }
                     let index = *cell;
                     *cell += 1;
-                    match header.cell_pointer(page.as_slice(), index) {
-                        Ok(pointer) => Top::Leaf(pointer),
-                        Err(err) => return Some(Err(err)),
-                    }
+                    // The page was fully validated when it was entered, so the
+                    // cell pointer array is in bounds and every pointer is a
+                    // legal offset into the page. Avoid repeating the header
+                    // and bounds checks on every row.
+                    let page_bytes = page.as_slice();
+                    let offset = header.cell_pointers + index * 2;
+                    let pointer = usize::from(u16::from_be_bytes([
+                        page_bytes[offset],
+                        page_bytes[offset + 1],
+                    ]));
+                    Top::Leaf(pointer)
                 }
             };
             match top {
                 Top::Leaf(pointer) => {
                     let cell_bytes = match self.stack.last() {
-                        Some(Frame::Leaf { page, .. }) => &page.as_slice()[pointer..],
+                        Some(Frame::Leaf { page, .. }) => {
+                            let bytes = page.as_slice();
+                            match bytes.get(pointer..) {
+                                Some(cell) => cell,
+                                None => {
+                                    return Some(Err(Error::InvalidDatabase(
+                                        "cell pointer out of range",
+                                    )));
+                                }
+                            }
+                        }
                         _ => unreachable!("table leaf pointer always has a leaf frame"),
                     };
                     return Some(read_table_leaf_cell_ref(
