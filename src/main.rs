@@ -373,7 +373,11 @@ fn run_statement(
         write_stdout(report.as_bytes());
         return Ok(());
     }
-    let start = std::time::Instant::now();
+    let start = if settings.timer == TimerMode::Off {
+        None
+    } else {
+        Some(std::time::Instant::now())
+    };
     let before = pager.header().change_counter;
     let result = run_statement_inner(pager, sql, settings);
     let after = pager.header().change_counter;
@@ -384,7 +388,7 @@ fn run_statement(
     {
         outln!("changes: {changes}   total_changes: {total}");
     }
-    if settings.timer != TimerMode::Off {
+    if let Some(start) = start {
         let elapsed = start.elapsed().as_secs_f64();
         // std exposes wall-clock time only; the CPU columns stay zero.
         outln!("Run Time: real {elapsed:.6} user 0.000000 sys 0.000000");
@@ -421,22 +425,38 @@ fn run_statement_inner(
     if let Some(destination) = &settings.trace {
         trace_line(destination, sql);
     }
-    let trimmed = sql.trim_start().to_ascii_uppercase();
-    let explain = settings.explain != ExplainMode::Off
-        && trimmed.starts_with("EXPLAIN")
-        && !trimmed.starts_with("EXPLAIN QUERY PLAN");
+    let explain = settings.explain != ExplainMode::Off && {
+        let trimmed = sql.trim_start();
+        starts_with_ascii_ignore_case(trimmed, b"EXPLAIN")
+            && !starts_with_ascii_ignore_case(trimmed, b"EXPLAIN QUERY PLAN")
+    };
     let params = if settings.parameters.is_empty() {
         Params::new()
     } else {
         build_params(&settings.parameters)
     };
-    let statements = cli::split_statement_slices(sql);
+    let single_statement = [sql];
+    let split_statements;
+    let statements: &[&str] = if is_simple_single_statement(sql) {
+        &single_statement
+    } else {
+        split_statements = cli::split_statement_slices(sql);
+        &split_statements
+    };
     let mut printed_any = false;
-    for statement in statements {
+    for &statement in statements {
         let statement = statement.trim_start();
-        settings.error_context_sql = Some(statement.to_owned());
-        validate_statement_columns(pager, statement)?;
-        let results = executor::execute_all_with_params(pager, statement, &params)?;
+        if let Err(err) = validate_statement_columns(pager, statement) {
+            settings.error_context_sql = Some(statement.to_owned());
+            return Err(err);
+        }
+        let results = match executor::execute_all_with_params(pager, statement, &params) {
+            Ok(results) => results,
+            Err(err) => {
+                settings.error_context_sql = Some(statement.to_owned());
+                return Err(err);
+            }
+        };
         for result in results {
             printed_any = true;
             if settings.www_active {
@@ -457,6 +477,36 @@ fn run_statement_inner(
         write_stdout(b"</TABLE>\n<PRE>");
     }
     Ok(())
+}
+
+/// Whether `text` starts with the ASCII `prefix`, ignoring ASCII case.
+fn starts_with_ascii_ignore_case(text: &str, prefix: &[u8]) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= prefix.len()
+        && bytes[..prefix.len()]
+            .iter()
+            .zip(prefix)
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+}
+
+/// Whether `sql` is trivially a single statement, allowing the statement
+/// splitter (which lexes the whole input) to be skipped. Quoting, comments and
+/// multiple semicolons are left to the full splitter.
+fn is_simple_single_statement(sql: &str) -> bool {
+    if sql.is_empty() || sql.trim() != sql {
+        return false;
+    }
+    let bytes = sql.as_bytes();
+    if bytes
+        .iter()
+        .any(|byte| matches!(byte, b'\'' | b'"' | b'`' | b'[' | b'-' | b'/'))
+    {
+        return false;
+    }
+    match bytes.iter().position(|&byte| byte == b';') {
+        None => true,
+        Some(index) => index + 1 == bytes.len(),
+    }
 }
 
 /// Pre-validates column and function references of simple SELECT statements,

@@ -1929,18 +1929,16 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    fn encode_text(&self, text: &str, encoding: TextEncoding) -> Vec<u8> {
-        let mut out = Vec::new();
-        self.encode_text_into(&mut out, text, encoding);
-        out
-    }
-
     fn encode_text_into(&self, out: &mut Vec<u8>, text: &str, encoding: TextEncoding) {
         let bytes = text.as_bytes();
+        if encoding == TextEncoding::Plain {
+            append_plain_text(out, bytes, self.escape);
+            return;
+        }
         let bytes = &bytes[..c_string_len(bytes)];
         let start = out.len();
         match encoding {
-            TextEncoding::Plain => out.extend_from_slice(bytes),
+            TextEncoding::Plain => {}
             TextEncoding::Sql => {
                 let text = String::from_utf8_lossy(bytes);
                 let quoted = sql_quote_text(&text, self.escape == Escape::Off);
@@ -1969,17 +1967,17 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    fn encode_blob(&self, bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
+    fn append_blob(&self, out: &mut Vec<u8>, bytes: &[u8]) {
+        let start = out.len();
         match self.blob {
             BlobRender::Text => out.extend_from_slice(bytes),
-            BlobRender::Csv => csv_quote_blob(&mut out, bytes, self.col_separator),
+            BlobRender::Csv => csv_quote_blob(out, bytes, self.col_separator),
             BlobRender::Sql => {
                 out.extend_from_slice(b"x'");
-                push_hex(&mut out, bytes);
+                push_hex(out, bytes);
                 out.push(b'\'');
             }
-            BlobRender::Hex => push_hex(&mut out, bytes),
+            BlobRender::Hex => push_hex(out, bytes),
             BlobRender::Tcl => {
                 out.push(b'"');
                 for &byte in bytes {
@@ -1994,32 +1992,27 @@ impl<'a> Encoder<'a> {
                 out.push(b'"');
                 for &byte in bytes {
                     out.extend_from_slice(b"\\u00");
-                    push_hex(&mut out, &[byte]);
+                    push_hex(out, &[byte]);
                 }
                 out.push(b'"');
             }
             BlobRender::Size => {
-                write!(out, "({}-byte blob)", bytes.len()).unwrap();
+                out.extend_from_slice(b"(");
+                push_u64(out, bytes.len() as u64);
+                out.extend_from_slice(b"-byte blob)");
             }
             BlobRender::HtmlText => {
                 let len = c_string_len(bytes);
-                html_encode(&mut out, &bytes[..len]);
+                html_encode(out, &bytes[..len]);
             }
         }
         if self.escape != Escape::Off {
-            out = escape_control(&out, self.escape);
+            escape_control_in_place(out, start, self.escape);
         }
-        out
-    }
-
-    fn render_value(&self, value: &Value, char_limit: i32) -> Vec<u8> {
-        let mut out = Vec::new();
-        self.append_value(&mut out, value, char_limit);
-        out
     }
 
     fn append_value(&self, out: &mut Vec<u8>, value: &Value, char_limit: i32) {
-        let start = out.len();
+        let start = if char_limit > 0 { out.len() } else { 0 };
         match value {
             Value::Null => {
                 if self.text == TextEncoding::Html {
@@ -2032,27 +2025,20 @@ impl<'a> Encoder<'a> {
                 if let Some(format) = self.ifmt {
                     out.extend_from_slice(format_integer(*number, Some(format)).as_bytes());
                 } else {
-                    let _ = write!(out, "{number}");
+                    push_i64(out, *number);
                 }
             }
             Value::Real(number) => {
                 out.extend_from_slice(format_real(*number, self.fpfmt, self.text).as_bytes());
             }
             Value::Text(text) => self.encode_text_into(out, text, self.text),
-            Value::Blob(bytes) => {
-                let rendered = self.encode_blob(bytes);
-                out.extend_from_slice(&rendered);
-            }
+            Value::Blob(bytes) => self.append_blob(out, bytes),
         }
         if char_limit > 0 && out.len() - start > char_limit as usize {
             let limited = limit_chars(&out[start..], char_limit);
             out.truncate(start);
             out.extend_from_slice(&limited);
         }
-    }
-
-    fn render_title(&self, name: &str, encoding: TextEncoding) -> Vec<u8> {
-        self.encode_text(name, encoding)
     }
 }
 
@@ -2065,6 +2051,76 @@ fn c_string_len(bytes: &[u8]) -> usize {
         .iter()
         .position(|&byte| byte == 0)
         .unwrap_or(bytes.len())
+}
+
+/// Appends decimal digits of `number` using a stack buffer.
+fn push_u64(out: &mut Vec<u8>, mut number: u64) {
+    if number == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut buffer = [0u8; 20];
+    let mut position = buffer.len();
+    while number != 0 {
+        position -= 1;
+        buffer[position] = b'0' + (number % 10) as u8;
+        number /= 10;
+    }
+    out.extend_from_slice(&buffer[position..]);
+}
+
+/// Appends decimal digits of a signed integer using a stack buffer.
+fn push_i64(out: &mut Vec<u8>, number: i64) {
+    if number < 0 {
+        out.push(b'-');
+        push_u64(out, number.unsigned_abs());
+    } else {
+        push_u64(out, number as u64);
+    }
+}
+
+/// Appends text for the plain text encoding: truncates at the first NUL and
+/// escapes control bytes in a single pass over the bytes.
+fn append_plain_text(out: &mut Vec<u8>, bytes: &[u8], escape: Escape) {
+    if escape == Escape::Off {
+        let len = c_string_len(bytes);
+        out.extend_from_slice(&bytes[..len]);
+        return;
+    }
+    if !bytes.iter().any(|&byte| byte <= 0x1f) {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    let mut copied = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == 0 {
+            break;
+        }
+        let keep = byte > 0x1f
+            || byte == b'\t'
+            || byte == b'\n'
+            || (byte == b'\r' && bytes.get(index + 1) == Some(&b'\n'));
+        if keep {
+            index += 1;
+            continue;
+        }
+        if copied < index {
+            out.extend_from_slice(&bytes[copied..index]);
+        }
+        if escape == Escape::Symbol {
+            out.extend_from_slice(&[0xe2, 0x90, 0x80 + byte]);
+        } else {
+            out.push(b'^');
+            out.push(0x40 + byte);
+        }
+        index += 1;
+        copied = index;
+    }
+    if copied < index {
+        out.extend_from_slice(&bytes[copied..index]);
+    }
 }
 
 fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -2559,9 +2615,10 @@ pub fn print_result(
 ) {
     let style = state.info().style;
     if style == Style::Count {
-        let mut out = result.rows.len().to_string();
-        out.push('\n');
-        write_stdout(out.as_bytes());
+        let mut out = Vec::with_capacity(24);
+        push_u64(&mut out, result.rows.len() as u64);
+        out.push(b'\n');
+        write_stdout(&out);
         return;
     }
     if style == Style::Off {
@@ -2615,14 +2672,41 @@ fn print_list_like(
         }
         out.extend_from_slice(row_separator);
     }
-    for row in &result.rows {
-        for (index, value) in row.iter().enumerate() {
-            if index > 0 {
-                out.extend_from_slice(col_separator);
+    let plain_text = encoder.text == TextEncoding::Plain && state.char_limit <= 0;
+    if plain_text && result.columns.len() == 1 {
+        for row in &result.rows {
+            match row.as_slice() {
+                [Value::Text(text)] => {
+                    append_plain_text(&mut out, text.as_bytes(), encoder.escape);
+                }
+                [value] => encoder.append_value(&mut out, value, state.char_limit),
+                _ => {
+                    for (index, value) in row.iter().enumerate() {
+                        if index > 0 {
+                            out.extend_from_slice(col_separator);
+                        }
+                        encoder.append_value(&mut out, value, state.char_limit);
+                    }
+                }
             }
-            encoder.append_value(&mut out, value, state.char_limit);
+            out.extend_from_slice(row_separator);
         }
-        out.extend_from_slice(row_separator);
+    } else {
+        for row in &result.rows {
+            for (index, value) in row.iter().enumerate() {
+                if index > 0 {
+                    out.extend_from_slice(col_separator);
+                }
+                if plain_text
+                    && let Value::Text(text) = value
+                {
+                    append_plain_text(&mut out, text.as_bytes(), encoder.escape);
+                } else {
+                    encoder.append_value(&mut out, value, state.char_limit);
+                }
+            }
+            out.extend_from_slice(row_separator);
+        }
     }
     if state.row_count {
         let _ = writeln!(
@@ -2648,9 +2732,9 @@ fn write_json_object(
             out.push(b',');
         }
         let name = result.columns.get(index).map_or("", String::as_str);
-        out.extend_from_slice(&encoder.encode_text(name, TextEncoding::Json));
+        encoder.encode_text_into(out, name, TextEncoding::Json);
         out.push(b':');
-        out.extend_from_slice(&encoder.render_value(value, char_limit));
+        encoder.append_value(out, value, char_limit);
     }
     out.push(b'}');
 }
@@ -2700,7 +2784,7 @@ fn print_html(
         out.extend_from_slice(b"<tr>");
         for column in &result.columns {
             out.extend_from_slice(b"\n<th>");
-            out.extend_from_slice(&encoder.render_title(column, TextEncoding::Html));
+            encoder.encode_text_into(&mut out, column, TextEncoding::Html);
         }
         out.extend_from_slice(b"\n</tr>\n");
     }
@@ -2708,7 +2792,7 @@ fn print_html(
         out.extend_from_slice(b"<tr>");
         for value in row {
             out.extend_from_slice(b"\n<td>");
-            out.extend_from_slice(&encoder.render_value(value, state.char_limit));
+            encoder.append_value(&mut out, value, state.char_limit);
         }
         out.extend_from_slice(b"\n</tr>\n");
     }
@@ -2768,7 +2852,7 @@ fn print_insert(
             if index > 0 {
                 out.push(b',');
             }
-            out.extend_from_slice(&encoder.render_value(value, state.char_limit));
+            encoder.append_value(&mut out, value, state.char_limit);
         }
         n_ins += (out.len() - row_start) + 2;
         if n_ins >= mx_ins {
@@ -2821,6 +2905,7 @@ fn print_line(result: &executor::QueryResult, encoder: &Encoder<'_>, state: &Mod
         .unwrap_or(0);
     let separator = state.effective_col_separator();
     let mut out = Vec::new();
+    let mut rendered = Vec::new();
     for (row_index, row) in result.rows.iter().enumerate() {
         if row_index > 0 {
             out.push(b'\n');
@@ -2831,7 +2916,8 @@ fn print_line(result: &executor::QueryResult, encoder: &Encoder<'_>, state: &Mod
             spaces(&mut out, mx - width);
             out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(separator.as_bytes());
-            let rendered = encoder.render_value(value, state.char_limit);
+            rendered.clear();
+            encoder.append_value(&mut rendered, value, state.char_limit);
             let rendered = if encoder.escape == Escape::Off && encoder.blob == BlobRender::Text {
                 &rendered[..]
             } else {
@@ -3598,14 +3684,19 @@ fn print_grid(
     }
     let title_encoding = state.effective_title(state.info().style);
     let mut rows: Vec<Vec<GridCell>> = Vec::new();
+    let mut scratch = Vec::new();
     if titles != Titles::No {
         rows.push(
             result
                 .columns
                 .iter()
                 .map(|column| {
-                    let title_bytes = encoder.render_title(column, title_encoding);
-                    make_grid_cell(&limit_title_bytes(&title_bytes, state.title_limit), false)
+                    scratch.clear();
+                    encoder.encode_text_into(&mut scratch, column, title_encoding);
+                    make_grid_cell(
+                        &limit_title_bytes(&scratch, state.title_limit),
+                        false,
+                    )
                 })
                 .collect(),
         );
@@ -3619,8 +3710,10 @@ fn print_grid(
                         leaked.extend_from_slice(bytes);
                         make_grid_cell(&[], matches!(value, Value::Integer(_) | Value::Real(_)))
                     } else {
+                        scratch.clear();
+                        encoder.append_value(&mut scratch, value, state.char_limit);
                         make_grid_cell(
-                            &encoder.render_value(value, state.char_limit),
+                            &scratch,
                             matches!(value, Value::Integer(_) | Value::Real(_)),
                         )
                     }
