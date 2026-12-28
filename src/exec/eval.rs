@@ -3,7 +3,7 @@
 //! Covers three-valued logic, storage-class comparison, arithmetic
 //! coercion, `LIKE`, `BETWEEN` and `IN`.
 
-use std::{cell::Cell, cmp::Ordering};
+use std::{borrow::Cow, cell::Cell, cmp::Ordering};
 
 use crate::{
     error::{Error, Result},
@@ -269,7 +269,11 @@ impl SubqueryHooks for NoSubqueryHooks {
 
 /// Evaluates an expression against a row, without subquery support.
 pub fn eval(expr: &Expr, context: &RowContext<'_>) -> Result<Value> {
-    eval_with(expr, context, &mut NoSubqueryHooks)
+    match expr {
+        Expr::Column { table, name } => resolve_column(table.as_deref(), name, context),
+        Expr::Literal(literal) | Expr::TriggerValue { literal, .. } => Ok(literal_value(literal)),
+        _ => eval_with(expr, context, &mut NoSubqueryHooks),
+    }
 }
 
 /// SQLite's default `SQLITE_MAX_EXPR_DEPTH`.
@@ -818,16 +822,14 @@ fn eval_complex(
                 result?
             } else if name.eq_ignore_ascii_case("nullif") && args.len() == 2 {
                 let collation = comparison_collation(&args[0], &args[1], context);
-                let value = if values[0].compare_with_encoding(
-                    &values[1],
-                    collation,
-                    context.encoding,
-                ) == Some(std::cmp::Ordering::Equal)
-                {
-                    Value::Null
-                } else {
-                    values[0].clone()
-                };
+                let value =
+                    if values[0].compare_with_encoding(&values[1], collation, context.encoding)
+                        == Some(std::cmp::Ordering::Equal)
+                    {
+                        Value::Null
+                    } else {
+                        values[0].clone()
+                    };
                 crate::exec::executor::check_value_length(&value)?;
                 value
             } else if (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
@@ -844,11 +846,8 @@ fn eval_complex(
                         .unwrap_or_default();
                     let mut best = values[0].clone();
                     for value in &values[1..] {
-                        let ordering = value.sort_cmp_with_encoding(
-                            &best,
-                            collation,
-                            context.encoding,
-                        );
+                        let ordering =
+                            value.sort_cmp_with_encoding(&best, collation, context.encoding);
                         let replace = if name.eq_ignore_ascii_case("min") {
                             ordering != std::cmp::Ordering::Greater
                         } else {
@@ -870,13 +869,35 @@ fn eval_complex(
             pattern,
             escape,
         } => {
-            let value = eval_with(expr, context, hooks)?;
-            let pattern = eval_with(pattern, context, hooks)?;
-            let escape = match escape {
+            let owned_value;
+            let value = if let Expr::Column { table, name } = expr.as_ref()
+                && let Some(value) = simple_column_ref(table.as_deref(), name, context)
+            {
+                value
+            } else {
+                owned_value = eval_with(expr, context, hooks)?;
+                &owned_value
+            };
+            let owned_pattern;
+            let pattern = match pattern.as_ref() {
+                Expr::Literal(Literal::Text(text)) => Some(Cow::Borrowed(c_text(text))),
+                _ => {
+                    owned_pattern = eval_with(pattern, context, hooks)?;
+                    cli_text(&owned_pattern)
+                }
+            };
+            let escape_value = match escape {
                 Some(escape) => Some(eval_with(escape, context, hooks)?),
                 None => None,
             };
-            like(&value, &pattern, escape.as_ref())?
+            let escape = match like_escape(escape_value.as_ref())? {
+                LikeEscape::Null => return Ok(Value::Null),
+                LikeEscape::Value(escape) => escape,
+            };
+            let (Some(text), Some(pattern)) = (cli_text(value), pattern) else {
+                return Ok(Value::Null);
+            };
+            like_text(&text, &pattern, escape)?
         }
         Expr::Subquery(query) => {
             let (columns, rows) = hooks.run(query, context, true)?;
@@ -1779,6 +1800,27 @@ fn eval_operand(
             })
         }
         Expr::Parenthesized(inner) => eval_operand(inner, context, hooks),
+        Expr::Literal(literal) => Ok(Operand {
+            value: literal_value(literal),
+            affinity: match literal {
+                Literal::SubqueryValue {
+                    affinity: Some(name),
+                    ..
+                } => Some(Affinity::of_type(Some(name))),
+                _ => None,
+            },
+            collation: None,
+        }),
+        Expr::Column { table, name } => {
+            if let Some(operand) = simple_column_operand(table.as_deref(), name, context) {
+                return Ok(operand);
+            }
+            Ok(Operand {
+                value: eval_with(expr, context, hooks)?,
+                affinity: expression_affinity(expr, context),
+                collation: declared_collation(expr, context),
+            })
+        }
         Expr::Unary {
             op: UnaryOp::Plus,
             expr,
@@ -1798,6 +1840,104 @@ fn eval_operand(
             collation: declared_collation(expr, context),
         }),
     }
+}
+
+/// Borrows a plain column's value in a single-table scope, without cloning.
+fn simple_column_ref<'c>(
+    table: Option<&str>,
+    name: &str,
+    context: &'c RowContext<'_>,
+) -> Option<&'c Value> {
+    if context.outer.is_some() {
+        return None;
+    }
+    let [source] = context.tables else {
+        return None;
+    };
+    if let Some(qualifier) = table {
+        let (skip, qualifier) = outer_column_table(qualifier);
+        if skip != 0 || !source.name.eq_ignore_ascii_case(qualifier) {
+            return None;
+        }
+        let index = column_index(source, name)?;
+        return source.values.get(index);
+    }
+    let index = visible_column_index(source, name)?;
+    if let Some(merged) = source.merged.get(index).and_then(Option::as_ref) {
+        return Some(&merged.value);
+    }
+    source.values.get(index)
+}
+
+/// Evaluates a plain column operand in a single-table scope without walking
+/// the scope three times for its value, affinity and collation.
+///
+/// Returns `None` for anything non-trivial (multiple tables, outer scopes,
+/// unresolvable names) so the general path reports the exact SQLite error.
+fn simple_column_operand(
+    table: Option<&str>,
+    name: &str,
+    context: &RowContext<'_>,
+) -> Option<Operand> {
+    if context.outer.is_some() {
+        return None;
+    }
+    let [source] = context.tables else {
+        return None;
+    };
+    if let Some(qualifier) = table {
+        let (skip, qualifier) = outer_column_table(qualifier);
+        if skip != 0 || !source.name.eq_ignore_ascii_case(qualifier) {
+            return None;
+        }
+        if let Some(index) = column_index(source, name) {
+            return Some(Operand {
+                value: source.values.get(index).cloned().unwrap_or(Value::Null),
+                affinity: source.affinities.get(index).copied(),
+                collation: source.collations.get(index).copied(),
+            });
+        }
+        if is_rowid_name(name) {
+            let value = match source.rowid {
+                Some(rowid) => Value::Integer(rowid),
+                None if source.has_rowid => Value::Null,
+                None => return None,
+            };
+            return Some(Operand {
+                value,
+                affinity: source.has_rowid.then_some(Affinity::Integer),
+                collation: None,
+            });
+        }
+        return None;
+    }
+    if let Some(index) = visible_column_index(source, name) {
+        if let Some(Some(merged)) = source.merged.get(index) {
+            return Some(Operand {
+                value: merged.value.clone(),
+                affinity: merged
+                    .affinity
+                    .or_else(|| source.affinities.get(index).copied()),
+                collation: merged
+                    .collation
+                    .or_else(|| source.collations.get(index).copied()),
+            });
+        }
+        return Some(Operand {
+            value: source.values.get(index).cloned().unwrap_or(Value::Null),
+            affinity: source.affinities.get(index).copied(),
+            collation: source.collations.get(index).copied(),
+        });
+    }
+    if is_rowid_name(name) {
+        let rowid = source.rowid?;
+        return Some(Operand {
+            value: Value::Integer(rowid),
+            affinity: source.has_rowid.then_some(Affinity::Integer),
+            collation: None,
+        });
+    }
+    None
 }
 
 /// Affinity conversions SQLite applies to each side of a comparison.
@@ -1909,35 +2049,104 @@ pub(crate) fn c_text(text: &str) -> &str {
     text.split('\0').next().unwrap_or("")
 }
 
-pub(crate) fn like(value: &Value, pattern: &Value, escape: Option<&Value>) -> Result<Value> {
-    let escape = match escape {
-        None => None,
+/// The text a value contributes to a text predicate, truncated at the first
+/// NUL like SQLite's C-string view. Text values are borrowed instead of cloned.
+fn cli_text(value: &Value) -> Option<Cow<'_, str>> {
+    match value {
+        Value::Null => None,
+        Value::Text(text) => Some(Cow::Borrowed(c_text(text))),
+        _ => {
+            let mut text = value.to_cli_string();
+            let end = text.find('\0').unwrap_or(text.len());
+            text.truncate(end);
+            Some(Cow::Owned(text))
+        }
+    }
+}
+
+/// The parsed `ESCAPE` operand of a `LIKE`.
+enum LikeEscape {
+    /// The escape value is SQL NULL, making the whole predicate NULL.
+    Null,
+    /// The escape character, when one was given.
+    Value(Option<char>),
+}
+
+fn like_escape(escape: Option<&Value>) -> Result<LikeEscape> {
+    match escape {
+        None => Ok(LikeEscape::Value(None)),
         Some(escape) => {
             if escape.is_null() {
-                return Ok(Value::Null);
+                return Ok(LikeEscape::Null);
             }
-            let text = escape.to_cli_string();
-            let text = c_text(&text);
+            let text = cli_text(escape).unwrap_or(Cow::Borrowed(""));
             let mut chars = text.chars();
             match (chars.next(), chars.next()) {
-                (Some(character), None) => Some(character),
-                _ => {
-                    return Err(Error::Message(
-                        "ESCAPE expression must be a single character".to_owned(),
-                    ));
-                }
+                (Some(character), None) => Ok(LikeEscape::Value(Some(character))),
+                _ => Err(Error::Message(
+                    "ESCAPE expression must be a single character".to_owned(),
+                )),
             }
         }
-    };
-    let (Some(text), Some(pattern)) = (to_text(value), to_text(pattern)) else {
-        return Ok(Value::Null);
-    };
-    crate::exec::executor::check_like_pattern(&pattern)?;
-    let text: Vec<char> = c_text(&text).chars().collect();
-    let pattern: Vec<char> = c_text(&pattern).chars().collect();
+    }
+}
+
+fn like_text(text: &str, pattern: &str, escape: Option<char>) -> Result<Value> {
+    crate::exec::executor::check_like_pattern(pattern)?;
+    if text.is_ascii() && pattern.is_ascii() {
+        // An ASCII pattern can never contain a non-ASCII escape character, so
+        // such an escape behaves exactly like no escape.
+        let escape = escape.and_then(|character| character.is_ascii().then_some(character as u8));
+        return Ok(Value::Integer(i64::from(like_match_ascii(
+            pattern.as_bytes(),
+            text.as_bytes(),
+            escape,
+        ))));
+    }
+    let text: Vec<char> = text.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
     Ok(Value::Integer(i64::from(like_match(
         &pattern, &text, escape,
     ))))
+}
+
+pub(crate) fn like(value: &Value, pattern: &Value, escape: Option<&Value>) -> Result<Value> {
+    let escape = match like_escape(escape)? {
+        LikeEscape::Null => return Ok(Value::Null),
+        LikeEscape::Value(escape) => escape,
+    };
+    let (Some(text), Some(pattern)) = (cli_text(value), cli_text(pattern)) else {
+        return Ok(Value::Null);
+    };
+    like_text(&text, &pattern, escape)
+}
+
+/// [`like_match`] over ASCII bytes, avoiding per-call `Vec<char>` allocations.
+fn like_match_ascii(pattern: &[u8], text: &[u8], escape: Option<u8>) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some((character, rest)) if Some(*character) == escape => match rest.split_first() {
+            None => false,
+            Some((escaped, rest)) => {
+                text.first()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(escaped))
+                    && like_match_ascii(rest, &text[1..], escape)
+            }
+        },
+        Some((b'%', rest)) => {
+            let mut rest = rest;
+            while rest.first() == Some(&b'%') {
+                rest = &rest[1..];
+            }
+            (0..=text.len()).any(|skip| like_match_ascii(rest, &text[skip..], escape))
+        }
+        Some((b'_', rest)) => !text.is_empty() && like_match_ascii(rest, &text[1..], escape),
+        Some((expected, rest)) => {
+            text.first()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+                && like_match_ascii(rest, &text[1..], escape)
+        }
+    }
 }
 
 fn like_match(pattern: &[char], text: &[char], escape: Option<char>) -> bool {
