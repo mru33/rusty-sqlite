@@ -137,28 +137,22 @@ impl<'a> Statements<'a> {
         let deep = self.parser.current_statement_is_deep();
         let mut statement = parse_with_stack(deep, || self.parser.parse_one_statement())?;
         let end = self.parser.start();
-        let text = self
-            .parser
-            .input
-            .get(start..end)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
+        let text = self.parser.input.get(start..end).unwrap_or("").trim();
         match &mut statement {
             Statement::CreateTable(create) => {
-                create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
+                create.sql = stored_sql(text, &create.name, create.schema.as_deref());
             }
             Statement::CreateIndex(create) => {
-                create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
+                create.sql = stored_sql(text, &create.name, create.schema.as_deref());
             }
             Statement::CreateView(create) => {
-                create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
+                create.sql = stored_sql(text, &create.name, create.schema.as_deref());
             }
             Statement::CreateTrigger(create) => {
-                create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
+                create.sql = stored_sql(text, &create.name, create.schema.as_deref());
             }
             Statement::CreateVirtualTable(create) => {
-                create.sql = stored_sql(&text, &create.name, create.schema.as_deref());
+                create.sql = stored_sql(text, &create.name, create.schema.as_deref());
             }
             _ => {}
         }
@@ -442,7 +436,9 @@ impl<'a> Parser<'a> {
     }
 
     fn advance(&mut self) -> TokenKind {
-        let kind = self.tokens[self.pos].kind.clone();
+        // Tokens are only read forwards, so move the kind out instead of
+        // cloning its owned strings; consumed tokens keep their offsets.
+        let kind = std::mem::replace(&mut self.tokens[self.pos].kind, TokenKind::Eof);
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
         }
@@ -1086,11 +1082,13 @@ impl<'a> Parser<'a> {
         if self.eat_punct(Punct::Star) {
             return Ok(SelectItem::Wildcard(None));
         }
-        if let TokenKind::Ident(qualifier) = self.peek().clone()
+        if matches!(self.peek(), TokenKind::Ident(_))
             && matches!(self.peek_at(1), TokenKind::Punct(Punct::Dot))
             && matches!(self.peek_at(2), TokenKind::Punct(Punct::Star))
         {
-            self.advance();
+            let TokenKind::Ident(qualifier) = self.advance() else {
+                unreachable!("just checked for an identifier");
+            };
             self.advance();
             self.advance();
             return Ok(SelectItem::Wildcard(Some(qualifier)));
@@ -2687,7 +2685,8 @@ impl<'a> Parser<'a> {
     /// nesting like `((((1))))` from recursing per level.
     fn paren_run(&self) -> Option<usize> {
         let start = self.pos - 1;
-        let mut opens = 0;
+        // The already consumed LParen at `start` was moved out by `advance`.
+        let mut opens = 1;
         while matches!(
             self.tokens.get(start + opens).map(|token| &token.kind),
             Some(TokenKind::Punct(Punct::LParen))
@@ -2697,9 +2696,9 @@ impl<'a> Parser<'a> {
         if opens < 2 {
             return None;
         }
-        let mut depth = 0usize;
+        let mut depth = 1usize;
         let mut end = None;
-        for (index, token) in self.tokens.iter().enumerate().skip(start) {
+        for (index, token) in self.tokens.iter().enumerate().skip(start + 1) {
             match token.kind {
                 TokenKind::Punct(Punct::LParen) => depth += 1,
                 TokenKind::Punct(Punct::RParen) => {
@@ -2958,12 +2957,7 @@ impl<'a> Parser<'a> {
                             name: column,
                         })
                     }
-                } else if !quoted
-                    && matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "current_date" | "current_time" | "current_timestamp"
-                    )
-                {
+                } else if !quoted && is_current_time_function(&name) {
                     Ok(Expr::Function {
                         name: name.to_ascii_lowercase(),
                         args: Vec::new(),
@@ -3157,10 +3151,7 @@ impl<'a> Parser<'a> {
 
     fn parse_function_call_body(&mut self, name: String) -> Result<Expr> {
         // CURRENT_DATE and friends take no parentheses.
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "current_date" | "current_time" | "current_timestamp"
-        ) {
+        if is_current_time_function(&name) {
             return self.syntax("near \"(\": syntax error");
         }
         let distinct = self.eat_keyword(Keyword::Distinct);
@@ -4214,131 +4205,126 @@ fn is_non_deterministic(name: &str) -> bool {
     )
 }
 
+/// Whether a function name is one of SQLite's zero-argument date/time
+/// keywords, compared case-insensitively without allocating.
+fn is_current_time_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("current_date")
+        || name.eq_ignore_ascii_case("current_time")
+        || name.eq_ignore_ascii_case("current_timestamp")
+}
+
 /// Height of an expression tree, matching SQLite's `exprSetHeight` rules for
 /// the node kinds this engine keeps: parentheses and unary `+` are
-/// transparent, every other operator and function adds one level. Computed
-/// iteratively so checking never recurses on a deep tree.
+/// transparent, every other operator and function adds one level.
+///
+/// The recursion depth is bounded by the parser's own expression depth limit
+/// (and the parser runs on a large stack for deep statements), so this avoids
+/// allocating a work list for every expression checked.
 #[allow(clippy::too_many_lines)]
-fn expr_height(root: &Expr) -> usize {
-    let mut max = 0;
-    let mut stack = vec![(root, 1usize)];
-    while let Some((expr, height)) = stack.pop() {
-        if height > max {
-            max = height;
+fn expr_height(expr: &Expr) -> usize {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Parameter(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => 1,
+        Expr::Parenthesized(inner) => expr_height(inner),
+        Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+        } => expr_height(expr),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
+            expr_height(expr) + 1
         }
-        match expr {
-            Expr::Literal(_)
-            | Expr::Parameter(_)
-            | Expr::TriggerValue { .. }
-            | Expr::Column { .. }
-            | Expr::Subquery(_)
-            | Expr::Exists { .. } => {}
-            Expr::Parenthesized(inner) => stack.push((inner, height)),
-            Expr::Unary {
-                op: UnaryOp::Plus,
-                expr,
-            } => stack.push((expr, height)),
-            Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
-                stack.push((expr, height + 1));
+        Expr::Binary { left, right, .. } => expr_height(left).max(expr_height(right)) + 1,
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_height(expr)
+                .max(expr_height(low))
+                .max(expr_height(high))
+                + 1
+        }
+        Expr::InList { expr, list, .. } => {
+            1 + list
+                .iter()
+                .map(expr_height)
+                .fold(expr_height(expr), usize::max)
+        }
+        Expr::Function { args, order_by, .. } => {
+            let mut max = 0;
+            for arg in args {
+                max = max.max(expr_height(arg));
             }
-            Expr::Binary { left, right, .. } => {
-                stack.push((left, height + 1));
-                stack.push((right, height + 1));
+            for term in order_by {
+                max = max.max(expr_height(&term.expr));
             }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                stack.push((expr, height + 1));
-                stack.push((low, height + 1));
-                stack.push((high, height + 1));
+            max + 1
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            let mut max = expr_height(expr).max(expr_height(pattern));
+            if let Some(escape) = escape {
+                max = max.max(expr_height(escape));
             }
-            Expr::InList { expr, list, .. } => {
-                stack.push((expr, height + 1));
-                for item in list {
-                    stack.push((item, height + 1));
-                }
-            }
-            Expr::Function { args, order_by, .. } => {
+            max + 1
+        }
+        Expr::InSubquery { expr, .. } => expr_height(expr) + 1,
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            let mut max = expr_height(expr);
+            if let Some(args) = function_args {
                 for arg in args {
-                    stack.push((arg, height + 1));
-                }
-                for term in order_by {
-                    stack.push((&term.expr, height + 1));
+                    max = max.max(expr_height(arg));
                 }
             }
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-            } => {
-                stack.push((expr, height + 1));
-                stack.push((pattern, height + 1));
-                if let Some(escape) = escape {
-                    stack.push((escape, height + 1));
-                }
+            max + 1
+        }
+        Expr::Row(items) => 1 + items.iter().map(expr_height).max().unwrap_or(0),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            let mut max = 0;
+            if let Some(base) = base {
+                max = max.max(expr_height(base));
             }
-            Expr::InSubquery { expr, .. } => stack.push((expr, height + 1)),
-            Expr::InTable {
-                expr,
-                function_args,
-                ..
-            } => {
-                stack.push((expr, height + 1));
-                if let Some(args) = function_args {
-                    for arg in args {
-                        stack.push((arg, height + 1));
-                    }
-                }
+            for (condition, result) in whens {
+                max = max.max(expr_height(condition)).max(expr_height(result));
             }
-            Expr::Row(items) => {
-                for item in items {
-                    stack.push((item, height + 1));
-                }
+            if let Some(else_expr) = else_expr {
+                max = max.max(expr_height(else_expr));
             }
-            Expr::Case {
-                base,
-                whens,
-                else_expr,
-            } => {
-                if let Some(base) = base {
-                    stack.push((base, height + 1));
-                }
-                for (condition, result) in whens {
-                    stack.push((condition, height + 1));
-                    stack.push((result, height + 1));
-                }
-                if let Some(else_expr) = else_expr {
-                    stack.push((else_expr, height + 1));
-                }
+            max + 1
+        }
+        Expr::Raise { message, .. } => 1 + message.as_deref().map_or(0, expr_height),
+        Expr::Filter { function, filter } => expr_height(function).max(expr_height(filter) + 1),
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => {
+            let mut max = expr_height(function);
+            if let Some(filter) = filter {
+                max = max.max(expr_height(filter) + 1);
             }
-            Expr::Raise { message, .. } => {
-                if let Some(message) = message {
-                    stack.push((message, height + 1));
-                }
+            for expr in &window.partition_by {
+                max = max.max(expr_height(expr) + 1);
             }
-            Expr::Filter { function, filter } => {
-                stack.push((function, height));
-                stack.push((filter, height + 1));
+            for term in &window.order_by {
+                max = max.max(expr_height(&term.expr) + 1);
             }
-            Expr::Window {
-                function,
-                filter,
-                window,
-            } => {
-                stack.push((function, height));
-                if let Some(filter) = filter {
-                    stack.push((filter, height + 1));
-                }
-                for expr in &window.partition_by {
-                    stack.push((expr, height + 1));
-                }
-                for term in &window.order_by {
-                    stack.push((&term.expr, height + 1));
-                }
-            }
+            max
         }
     }
-    max
 }
 
 /// Applies collected prefix operators to an operand, innermost first.

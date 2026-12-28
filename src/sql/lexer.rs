@@ -4,6 +4,8 @@
 //! SQLite's tokenizer: quoted identifiers (`".."`, `[..]`, `` `..` ``),
 //! doubled-quote escapes, blob literals (`X'..'`) and both comment styles.
 
+use std::borrow::Cow;
+
 use crate::error::{Error, Result};
 
 /// A SQL keyword recognised by the lexer.
@@ -147,7 +149,17 @@ impl Keyword {
     }
 
     fn from_ident(ident: &str) -> Option<Self> {
-        Some(match ident.to_ascii_uppercase().as_str() {
+        let bytes = ident.as_bytes();
+        // Keyword spellings are ASCII and 2..=13 bytes; other words are identifiers.
+        if !(2..=13).contains(&bytes.len()) {
+            return None;
+        }
+        let mut upper = [0u8; 13];
+        for (slot, &byte) in upper.iter_mut().zip(bytes) {
+            *slot = byte.to_ascii_uppercase();
+        }
+        let upper = std::str::from_utf8(&upper[..bytes.len()]).unwrap_or_default();
+        Some(match upper {
             "ALL" => Self::All,
             "AND" => Self::And,
             "AS" => Self::As,
@@ -350,7 +362,10 @@ struct Lexer<'a> {
 
 impl Lexer<'_> {
     fn run(mut self) -> Result<Vec<Token>> {
-        let mut tokens = Vec::new();
+        // Most tokens span a few bytes; reserve a small bounded amount up
+        // front so short statements avoid repeated growth without
+        // over-allocating for huge string literals.
+        let mut tokens = Vec::with_capacity((self.input.len() / 2 + 2).min(1024));
         loop {
             self.skip_trivia()?;
             let start = self.pos;
@@ -371,14 +386,26 @@ impl Lexer<'_> {
         }
     }
 
+    /// The character starting at `pos`, which is always a character boundary.
+    fn char_at(&self, pos: usize) -> Option<char> {
+        let &byte = self.input.as_bytes().get(pos)?;
+        if byte < 0x80 {
+            Some(byte as char)
+        } else {
+            self.input[pos..].chars().next()
+        }
+    }
+
     fn peek(&self) -> Option<char> {
-        self.input[self.pos..].chars().next()
+        self.char_at(self.pos)
     }
 
     fn peek_second(&self) -> Option<char> {
-        let mut chars = self.input[self.pos..].chars();
-        chars.next();
-        chars.next()
+        let next = match self.peek()? {
+            c if c.is_ascii() => self.pos + 1,
+            c => self.pos + c.len_utf8(),
+        };
+        self.char_at(next)
     }
 
     fn bump(&mut self) -> Option<char> {
@@ -389,6 +416,15 @@ impl Lexer<'_> {
 
     fn skip_trivia(&mut self) -> Result<()> {
         loop {
+            let input = self.input;
+            let bytes = input.as_bytes();
+            while let Some(&byte) = bytes.get(self.pos) {
+                if matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
             match self.peek() {
                 Some(c) if c.is_whitespace() => {
                     self.bump();
@@ -436,11 +472,22 @@ impl Lexer<'_> {
         }
     }
 
+    /// Advances over identifier characters, including any non-ASCII bytes
+    /// (every non-ASCII character is an identifier character).
+    fn skip_ident_continue(&mut self) {
+        let bytes = self.input.as_bytes();
+        while let Some(&byte) = bytes.get(self.pos) {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
     fn ident(&mut self) -> TokenKind {
         let start = self.pos;
-        while self.peek().is_some_and(is_ident_continue) {
-            self.bump();
-        }
+        self.skip_ident_continue();
         let text = &self.input[start..self.pos];
         Keyword::from_ident(text)
             .map_or_else(|| TokenKind::Ident(text.to_owned()), TokenKind::Keyword)
@@ -486,9 +533,7 @@ impl Lexer<'_> {
                                 offset: start,
                             });
                         }
-                        while self.peek().is_some_and(is_ident_continue) {
-                            self.bump();
-                        }
+                        self.skip_ident_continue();
                     } else {
                         break;
                     }
@@ -503,9 +548,7 @@ impl Lexer<'_> {
     /// Consumes identifier characters, requiring at least one.
     fn parameter_name(&mut self, start: usize) -> Result<String> {
         let begin = self.pos;
-        while self.peek().is_some_and(is_ident_continue) {
-            self.bump();
-        }
+        self.skip_ident_continue();
         if self.pos == begin {
             // SQLite reports the bare sigil as an unrecognized token.
             return Err(self.unrecognized(start));
@@ -628,7 +671,12 @@ impl Lexer<'_> {
                 return Err(self.unrecognized_number(start));
             }
             let text = &self.input[start..self.pos];
-            let digits: String = text[2..].chars().filter(|c| *c != '_').collect();
+            let raw_digits = &text[2..];
+            let digits = if raw_digits.as_bytes().contains(&b'_') {
+                Cow::Owned(raw_digits.chars().filter(|c| *c != '_').collect::<String>())
+            } else {
+                Cow::Borrowed(raw_digits)
+            };
             let significant = digits.trim_start_matches('0');
             let value = u64::from_str_radix(significant, 16).ok();
             return match value {
@@ -664,7 +712,11 @@ impl Lexer<'_> {
         }
 
         let raw = &self.input[start..self.pos];
-        let text: String = raw.chars().filter(|c| *c != '_').collect();
+        let text = if raw.as_bytes().contains(&b'_') {
+            Cow::Owned(raw.chars().filter(|c| *c != '_').collect::<String>())
+        } else {
+            Cow::Borrowed(raw)
+        };
         if text.contains(['.', 'e', 'E']) {
             text.parse::<f64>()
                 .map(TokenKind::Real)
