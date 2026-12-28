@@ -165,7 +165,7 @@ impl BatchSource for TableScan {
         let has_defaults = !self.active_defaults.is_empty();
         let mut row_count = 0usize;
         while row_count < batch_rows {
-            let Some(row) = cursor.next_row() else {
+            let Some(row) = cursor.next_row_ref() else {
                 self.done = true;
                 break;
             };
@@ -176,13 +176,14 @@ impl BatchSource for TableScan {
                 self.done = true;
                 break;
             }
+            let payload = payload.as_ref();
             // Every slot was reset to NULL when the previous row moved out.
             let stored = if has_defaults {
-                record::field_count(&payload)?
+                record::field_count(payload)?
             } else {
                 0
             };
-            record::decode_projected_with(&payload, &self.targets, &mut values, encoding)?;
+            record::decode_projected_with(payload, &self.targets, &mut values, encoding)?;
             for (index, default) in &self.active_defaults {
                 if *index >= stored
                     && let Some(slot) = values.get_mut(*index)
