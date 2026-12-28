@@ -1,14 +1,14 @@
 //! Table scans that stream decoded rows in batches.
 
 use crate::{
-    error::Result,
+    error::{Error, Result},
     exec::{
         batch::Batch,
-        vector::{BatchSource, DEFAULT_BATCH_ROWS},
+        vector::{BatchSource, DEFAULT_BATCH_ROWS, prefilter::RecordPrefilter},
     },
     storage::{
         btree::TableCursor,
-        pager::Pager,
+        pager::{Pager, TextEncoding},
         record::{self, Affinity, FieldTarget, Value},
     },
 };
@@ -39,6 +39,12 @@ pub struct ScanSpec {
     /// Columns not listed are left as NULL. The batch keeps one column per
     /// declared column so expression column indexes stay aligned.
     pub decode_columns: Option<Vec<usize>>,
+    /// Optional conservative predicate evaluated on the raw record payload
+    /// before decoding.
+    ///
+    /// Every column referenced by the prefilter must be a direct stored
+    /// column included in the decoded columns; see [`RecordPrefilter`].
+    pub prefilter: Option<RecordPrefilter>,
 }
 
 impl ScanSpec {
@@ -56,6 +62,7 @@ impl ScanSpec {
             end: None,
             batch_rows: DEFAULT_BATCH_ROWS,
             decode_columns: None,
+            prefilter: None,
         }
     }
 }
@@ -173,6 +180,18 @@ impl TableScan {
     }
 }
 
+/// Validates text in every decoded target exactly as eager decode would.
+///
+/// Only used for UTF-8 databases; UTF-16 decoding never rejects text bytes.
+fn validate_decoded_text(payload: &[u8], targets: &[FieldTarget]) -> Result<()> {
+    record::visit_fields(payload, targets, |_, raw| {
+        if raw.is_text() {
+            std::str::from_utf8(raw.bytes).map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
+        }
+        Ok(())
+    })
+}
+
 impl BatchSource for TableScan {
     fn next_batch(&mut self, pager: &mut Pager) -> Result<Option<Batch>> {
         if self.done {
@@ -211,6 +230,22 @@ impl BatchSource for TableScan {
                 break;
             }
             let payload = payload.as_ref();
+            if let Some(prefilter) = &self.spec.prefilter {
+                // Preserve eager decode's first-error behavior, including
+                // invalid UTF-8 in decoded text columns the prefilter does
+                // not inspect.
+                if encoding == TextEncoding::Utf8 {
+                    validate_decoded_text(payload, &self.targets)?;
+                }
+                if !prefilter.matches(payload, encoding)? {
+                    if let Some(next) = rowid.checked_add(1) {
+                        self.next_rowid = Some(next);
+                        continue;
+                    }
+                    self.done = true;
+                    break;
+                }
+            }
             // Every slot was reset to NULL when the previous row moved out.
             let stored = if has_defaults {
                 record::field_count(payload)?
@@ -288,9 +323,34 @@ mod tests {
 
     use super::*;
     use crate::{
-        exec::{executor, vector::drain},
-        storage::table,
+        exec::{
+            executor,
+            vector::{ColumnLayout, drain, filter::Filter},
+        },
+        sql::{
+            ast::{BinaryOp, Statement},
+            parser,
+        },
+        storage::{btree_write::BtreeWriter, record::Collation, table},
     };
+
+    fn layout(columns: &[&str], affinities: &[Affinity]) -> ColumnLayout {
+        ColumnLayout {
+            table: "t".to_owned(),
+            columns: columns.iter().map(|column| (*column).to_owned()).collect(),
+            collations: vec![Collation::Binary; columns.len()],
+            affinities: affinities.to_vec(),
+            has_rowid: true,
+        }
+    }
+
+    fn filter_for(sql: &str, layout: &ColumnLayout) -> Filter {
+        let statement = parser::parse_statement(&format!("SELECT * FROM t WHERE {sql}")).unwrap();
+        let Statement::Select(select) = statement else {
+            panic!("expected a select");
+        };
+        Filter::compile(select.filter.as_ref().unwrap(), layout)
+    }
 
     fn temp_db(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -476,5 +536,205 @@ mod tests {
             ]]
         );
         assert!(scan.next_batch(&mut pager).unwrap().is_none());
+    }
+
+    #[test]
+    fn prefilter_rejects_non_matching_rows_and_matches_full_filter() {
+        let db = temp_db("prefilter-matches");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a INTEGER, b TEXT); \
+             INSERT INTO t VALUES (1, 'apple'), (2, 'banana'), (3, 'apricot'), \
+             (4, 'cherry'), (5, 'avocado'), (6, 'apricot');",
+        )
+        .unwrap();
+
+        let root = root_of(&mut pager, "t");
+        let layout = layout(&["a", "b"], &[Affinity::Integer, Affinity::Text]);
+        let filter = filter_for("a > 1 AND b LIKE 'a%'", &layout);
+        let prefilter = filter.prefilter(&layout).unwrap();
+        assert_eq!(prefilter.columns().collect::<Vec<_>>(), vec![0, 1]);
+
+        let mut expected = Vec::new();
+        let mut spec = ScanSpec::new(root, 2);
+        spec.batch_rows = 2;
+        let mut base = TableScan::new(spec);
+        while let Some(batch) = base.next_batch(&mut pager).unwrap() {
+            let kept = filter.apply(&batch, &layout).unwrap();
+            expected.extend(kept.rows());
+        }
+
+        let mut spec = ScanSpec::new(root, 2);
+        spec.batch_rows = 2;
+        spec.prefilter = Some(prefilter);
+        let actual = drain(&mut TableScan::new(spec), &mut pager).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual,
+            vec![
+                vec![Value::Integer(3), Value::Text("apricot".into())],
+                vec![Value::Integer(5), Value::Text("avocado".into())],
+                vec![Value::Integer(6), Value::Text("apricot".into())],
+            ]
+        );
+    }
+
+    #[test]
+    fn prefilter_advances_rowid_across_batches_and_skips() {
+        let db = temp_db("prefilter-rowid");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); \
+             INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6);",
+        )
+        .unwrap();
+
+        let root = root_of(&mut pager, "t");
+        let mut prefilter = RecordPrefilter::new();
+        assert!(prefilter.add_between_int(1, 2, 5, false));
+        let mut spec = ScanSpec::new(root, 2);
+        spec.alias_indices = vec![0];
+        spec.affinities = vec![Affinity::Integer, Affinity::Integer];
+        spec.batch_rows = 2;
+        spec.prefilter = Some(prefilter);
+        let mut scan = TableScan::new(spec);
+
+        // Row 1 is skipped inside the first batch call.
+        let first = scan.next_batch(&mut pager).unwrap().unwrap();
+        assert_eq!(
+            first.rows(),
+            vec![
+                vec![Value::Integer(2), Value::Integer(2)],
+                vec![Value::Integer(3), Value::Integer(3)],
+            ]
+        );
+        assert_eq!(scan.next_rowid, Some(4));
+
+        let second = scan.next_batch(&mut pager).unwrap().unwrap();
+        assert_eq!(
+            second.rows(),
+            vec![
+                vec![Value::Integer(4), Value::Integer(4)],
+                vec![Value::Integer(5), Value::Integer(5)],
+            ]
+        );
+        assert_eq!(scan.next_rowid, Some(6));
+
+        // Row 6 is skipped, leaving no rows for the final batch.
+        assert!(scan.next_batch(&mut pager).unwrap().is_none());
+        assert!(scan.done);
+    }
+
+    fn corrupt_scan(name: &str, payload: &[u8], prefilter: RecordPrefilter) -> Error {
+        let db = temp_db(name);
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a TEXT, b INTEGER);").unwrap();
+        let root = root_of(&mut pager, "t");
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(1, payload).unwrap();
+        }
+        let mut spec = ScanSpec::new(root, 2);
+        spec.batch_rows = 1;
+        spec.prefilter = Some(prefilter);
+        let mut scan = TableScan::new(spec);
+        drain(&mut scan, &mut pager).unwrap_err()
+    }
+
+    #[test]
+    fn prefilter_preserves_decode_validation_errors() {
+        // Field 0 is invalid UTF-8 text (not referenced by the prefilter),
+        // field 1 is integer 5, so the prefilter rejects the row. Eager decode
+        // still reports the field-0 text error first.
+        let mut prefilter = RecordPrefilter::new();
+        assert!(prefilter.add_compare_int(1, BinaryOp::Eq, 1, false));
+        let error = corrupt_scan(
+            "prefilter-utf8-before-reject",
+            &[0x03, 15, 1, 0x80, 0x05],
+            prefilter,
+        );
+        assert!(
+            matches!(error, Error::Unsupported("non-UTF-8 text")),
+            "{error:?}"
+        );
+
+        // Field 0 is integer 999 (rejected by the prefilter), field 1 is
+        // invalid UTF-8 text. Eager decode validates every decoded field.
+        let mut prefilter = RecordPrefilter::new();
+        assert!(prefilter.add_compare_int(0, BinaryOp::Eq, 1, false));
+        let error = corrupt_scan(
+            "prefilter-utf8-after-reject",
+            &[0x03, 2, 15, 0x03, 0xE7, 0x80],
+            prefilter,
+        );
+        assert!(
+            matches!(error, Error::Unsupported("non-UTF-8 text")),
+            "{error:?}"
+        );
+
+        // Field 0 is integer 5 (rejected by the prefilter), field 1 is
+        // structurally truncated. Structural errors are never hidden.
+        let mut prefilter = RecordPrefilter::new();
+        assert!(prefilter.add_compare_int(0, BinaryOp::Eq, 999, false));
+        let error = corrupt_scan(
+            "prefilter-structural-after-reject",
+            &[0x03, 1, 4, 0x05],
+            prefilter,
+        );
+        assert!(
+            matches!(error, Error::InvalidDatabase("record body truncated")),
+            "{error:?}"
+        );
+
+        // Invalid UTF-8 in field 0 precedes a structural error in field 1,
+        // matching eager decode's record-order error.
+        let mut prefilter = RecordPrefilter::new();
+        assert!(prefilter.add_compare_int(1, BinaryOp::Eq, 1, false));
+        let error = corrupt_scan("prefilter-error-order", &[0x03, 15, 4, 0x80], prefilter);
+        assert!(
+            matches!(error, Error::Unsupported("non-UTF-8 text")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn prefilter_none_keeps_existing_decode_and_errors() {
+        let db = temp_db("prefilter-none");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a TEXT, b INTEGER); \
+             INSERT INTO t VALUES ('x', 1), ('y', 2);",
+        )
+        .unwrap();
+
+        let root = root_of(&mut pager, "t");
+        let spec = ScanSpec::new(root, 2);
+        assert!(spec.prefilter.is_none());
+        let mut spec = spec;
+        spec.batch_rows = 1;
+        let rows = drain(&mut TableScan::new(spec), &mut pager).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Text("x".into()), Value::Integer(1)],
+                vec![Value::Text("y".into()), Value::Integer(2)],
+            ]
+        );
+
+        // Without a prefilter, eager decode still reports corrupt text.
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(3, &[0x02, 15, 0x80]).unwrap();
+        }
+        let mut spec = ScanSpec::new(root, 2);
+        spec.batch_rows = 1;
+        let error = drain(&mut TableScan::new(spec), &mut pager).unwrap_err();
+        assert!(
+            matches!(error, Error::Unsupported("non-UTF-8 text")),
+            "{error:?}"
+        );
     }
 }
