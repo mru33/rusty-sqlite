@@ -1,5 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use std::collections::BTreeMap;
+
 use crate::sql::ast::IndexChoice;
 
 use crate::storage::pager::TextEncoding;
@@ -227,6 +229,14 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
     })
 }
 
+fn qualifier_matches_table(qualifier: &str, info: &TableInfo) -> bool {
+    qualifier.eq_ignore_ascii_case(&info.name)
+        || qualifier.eq_ignore_ascii_case(&info.source_name)
+        || qualifier.rsplit('.').next().is_some_and(|last| {
+            last.eq_ignore_ascii_case(&info.name) || last.eq_ignore_ascii_case(&info.source_name)
+        })
+}
+
 fn needed_column_mask(info: &TableInfo, needed: Option<&NeededColumns>) -> Option<Vec<bool>> {
     let needed = needed?;
     if needed.wildcard || needed.unsupported || needed.cond_unsupported {
@@ -236,36 +246,55 @@ fn needed_column_mask(info: &TableInfo, needed: Option<&NeededColumns>) -> Optio
     if def.columns.iter().any(|column| column.generated.is_some()) {
         return None;
     }
+    // Every unqualified reference (and every unresolved/USING join condition
+    // column) must name a declared column or a rowid pseudo-reference on this
+    // table, otherwise fall back to full decode so aliases and unknown
+    // expressions keep resolving exactly as before.
+    for needle in needed.unqualified.iter().chain(&needed.cond_unqualified) {
+        if !eval::is_rowid_name(needle)
+            && !info
+                .columns
+                .iter()
+                .any(|column| column.eq_ignore_ascii_case(needle))
+        {
+            return None;
+        }
+    }
+    // Qualified references only constrain the table they name.
+    for (qualifier, names) in needed.qualified.iter().chain(&needed.cond_qualified) {
+        if !qualifier_matches_table(qualifier, info) {
+            continue;
+        }
+        for needle in names {
+            if !eval::is_rowid_name(needle)
+                && !info
+                    .columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(needle))
+            {
+                return None;
+            }
+        }
+    }
     let mut mask = vec![false; info.columns.len()];
-    let mut any = false;
     for (index, name) in info.columns.iter().enumerate() {
         // Join-condition columns are read against the scanned rows too, so
         // they must survive projection. A condition name that maps to no
         // column of this table is simply not read from its payload (rowid
         // pseudo-references resolve from the cursor, not the record).
-        if needed
-            .names
-            .iter()
-            .chain(&needed.cond_names)
-            .any(|needle| needle.eq_ignore_ascii_case(name))
-        {
-            mask[index] = true;
-            any = true;
-        }
-    }
-    // Conservative: if a referenced name doesn't map to a declared column,
-    // fall back to full decode (it may be a rowid pseudo-reference or
-    // something we don't recognize).
-    if needed.names.iter().any(|needle| {
-        !info
-            .columns
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(needle))
-    }) {
-        return None;
-    }
-    if !any {
-        return None;
+        let wanted =
+            needed
+                .unqualified
+                .iter()
+                .chain(&needed.cond_unqualified)
+                .any(|needle| needle.eq_ignore_ascii_case(name))
+                || needed.qualified.iter().chain(&needed.cond_qualified).any(
+                    |(qualifier, names)| {
+                        qualifier_matches_table(qualifier, info)
+                            && names.iter().any(|needle| needle.eq_ignore_ascii_case(name))
+                    },
+                );
+        mask[index] = wanted;
     }
     Some(mask)
 }
@@ -353,36 +382,21 @@ pub(in crate::exec) fn scan_table(
         // intermediate Vec and decode only referenced columns.
         table::check_root_page(pager, info.root)?;
         let encoding = pager.header().text_encoding;
-        let mask = needed_column_mask(info, needed);
-        let scratch = match (info.def.as_ref(), mask.as_deref()) {
-            (Some(def), Some(mask)) => Some(super::super::ProjectedDecodeScratch::new(def, mask)),
-            _ => None,
-        };
+        let (mask, decode_any, scratch) =
+            prepare_scan_decode(info, needed_column_mask(info, needed));
         let mut cursor = crate::storage::btree::TableCursor::new(pager, info.root)?;
-        while let Some(row) = cursor.next_row() {
+        while let Some(row) = cursor.next_row_ref() {
             let (rowid, payload) = row?;
-            let values = match (info.def.as_ref(), mask.as_deref()) {
-                (Some(def), Some(mask)) => {
-                    let scratch = scratch
-                        .as_ref()
-                        .expect("projected decode scratch initialized");
-                    let mut buf = Vec::with_capacity(def.columns.len() + reserve.values);
-                    buf.resize(def.columns.len(), Value::Null);
-                    scratch.decode_row_projected_into(
-                        def,
-                        &payload,
-                        encoding,
-                        Some(rowid),
-                        mask,
-                        &mut buf,
-                    )?;
-                    buf
-                }
-                (Some(def), None) => {
-                    decode_row(def, &record::parse_with(&payload, encoding)?, Some(rowid))?
-                }
-                (None, _) => record::parse_with(&payload, encoding)?,
-            };
+            let values = decode_scan_row(
+                info,
+                encoding,
+                mask.as_deref(),
+                scratch.as_ref(),
+                decode_any,
+                &payload,
+                rowid,
+                reserve.values,
+            )?;
             let mut rowids = Vec::with_capacity(1 + reserve.rowids);
             rowids.push(Some(rowid));
             rows.push(SourceRow { values, rowids });
@@ -390,72 +404,93 @@ pub(in crate::exec) fn scan_table(
     } else if let Some((start, end)) = rowid_range {
         table::check_root_page(pager, info.root)?;
         let encoding = pager.header().text_encoding;
-        let mask = needed_column_mask(info, needed);
-        let scratch = match (info.def.as_ref(), mask.as_deref()) {
-            (Some(def), Some(mask)) => Some(super::super::ProjectedDecodeScratch::new(def, mask)),
-            _ => None,
-        };
+        let (mask, decode_any, scratch) =
+            prepare_scan_decode(info, needed_column_mask(info, needed));
         let mut cursor = match start {
             Some(start) => crate::storage::btree::TableCursor::seek(pager, info.root, start)?,
             None => crate::storage::btree::TableCursor::new(pager, info.root)?,
         };
-        while let Some(row) = cursor.next_row() {
+        while let Some(row) = cursor.next_row_ref() {
             let (rowid, payload) = row?;
             if let Some(end) = end
                 && rowid > end
             {
                 break;
             }
-            let values = match (info.def.as_ref(), mask.as_deref()) {
-                (Some(def), Some(mask)) => {
-                    let scratch = scratch
-                        .as_ref()
-                        .expect("projected decode scratch initialized");
-                    let mut buf = Vec::with_capacity(def.columns.len() + reserve.values);
-                    buf.resize(def.columns.len(), Value::Null);
-                    scratch.decode_row_projected_into(
-                        def,
-                        &payload,
-                        encoding,
-                        Some(rowid),
-                        mask,
-                        &mut buf,
-                    )?;
-                    buf
-                }
-                (Some(def), None) => {
-                    decode_row(def, &record::parse_with(&payload, encoding)?, Some(rowid))?
-                }
-                (None, _) => record::parse_with(&payload, encoding)?,
-            };
+            let values = decode_scan_row(
+                info,
+                encoding,
+                mask.as_deref(),
+                scratch.as_ref(),
+                decode_any,
+                &payload,
+                rowid,
+                reserve.values,
+            )?;
             let mut rowids = Vec::with_capacity(1 + reserve.rowids);
             rowids.push(Some(rowid));
             rows.push(SourceRow { values, rowids });
         }
     } else {
+        let (mask, decode_any, scratch) =
+            prepare_scan_decode(info, needed_column_mask(info, needed));
         let scanned = if let Some((index, plan)) = range {
             // A range probe returns rows in index order; when ORDER BY wants the
             // same index in reverse, collect and flip them.
             let reverse = ordered
                 .as_ref()
                 .is_some_and(|(ordered, reverse)| *reverse && ordered.root == index.root);
-            index_scan_rows(pager, index, Some(&plan), info.root, reverse)?
+            index_scan_rows(
+                pager,
+                index,
+                Some(&plan),
+                info,
+                reverse,
+                mask.as_deref(),
+                scratch.as_ref(),
+                decode_any,
+                reserve.values,
+            )?
         } else if let Some((index, reverse)) = ordered {
-            index_scan_rows(pager, index, None, info.root, reverse)?
+            index_scan_rows(
+                pager,
+                index,
+                None,
+                info,
+                reverse,
+                mask.as_deref(),
+                scratch.as_ref(),
+                decode_any,
+                reserve.values,
+            )?
         } else if let Some(IndexChoice::Index(_)) = &info.index_choice {
             // INDEXED BY forbids the table scan: walk the named index instead.
-            index_scan_rows(pager, &info.indexes[0], None, info.root, false)?
+            index_scan_rows(
+                pager,
+                &info.indexes[0],
+                None,
+                info,
+                false,
+                mask.as_deref(),
+                scratch.as_ref(),
+                decode_any,
+                reserve.values,
+            )?
         } else {
             // Unreachable: the plain scan was handled above.
-            table::scan(pager, info.root)?
+            let mut decoded = Vec::new();
+            for (rowid, fields) in table::scan(pager, info.root)? {
+                let values = match info.def.as_ref() {
+                    Some(def) => decode_row(def, &fields, Some(rowid))?,
+                    None => fields,
+                };
+                decoded.push((rowid, values));
+            }
+            decoded
         };
 
-        for (rowid, fields) in scanned {
+        for (rowid, values) in scanned {
             pager.exec_check()?;
-            let values = match info.def.as_ref() {
-                Some(def) => decode_row(def, &fields, Some(rowid))?,
-                None => fields,
-            };
             rows.push(SourceRow {
                 values,
                 rowids: vec![Some(rowid)],
@@ -483,13 +518,83 @@ pub(in crate::exec) fn scan_table(
     })
 }
 
+/// Prepares a projected decode for a table scan: rowid aliases are filled
+/// from the rowid, so their stored fields are left out of the mask.
+fn prepare_scan_decode(
+    info: &TableInfo,
+    mut mask: Option<Vec<bool>>,
+) -> (
+    Option<Vec<bool>>,
+    bool,
+    Option<super::super::ProjectedDecodeScratch>,
+) {
+    if let Some(mask) = mask.as_mut() {
+        for &index in &info.alias_indices {
+            if let Some(slot) = mask.get_mut(index) {
+                *slot = false;
+            }
+        }
+    }
+    let decode_any = mask
+        .as_deref()
+        .is_some_and(|mask| mask.iter().any(|&needed| needed));
+    let scratch = match (info.def.as_ref(), mask.as_deref()) {
+        (Some(def), Some(mask)) if decode_any => {
+            Some(super::super::ProjectedDecodeScratch::new(def, mask))
+        }
+        _ => None,
+    };
+    (mask, decode_any, scratch)
+}
+
+/// Decodes one scanned table row into a full-width value vector, filling
+/// rowid aliases and only decoding the fields selected by `mask`.
+#[allow(clippy::too_many_arguments)]
+fn decode_scan_row(
+    info: &TableInfo,
+    encoding: TextEncoding,
+    mask: Option<&[bool]>,
+    scratch: Option<&super::super::ProjectedDecodeScratch>,
+    decode_any: bool,
+    payload: &[u8],
+    rowid: i64,
+    reserve: usize,
+) -> Result<Vec<Value>> {
+    let mut values = match (info.def.as_ref(), mask) {
+        (Some(def), Some(mask)) => {
+            let mut buf = Vec::with_capacity(def.columns.len() + reserve);
+            buf.resize(def.columns.len(), Value::Null);
+            if decode_any {
+                let scratch = scratch.expect("projected decode scratch initialized");
+                scratch.decode_row_projected_into(
+                    def,
+                    payload,
+                    encoding,
+                    Some(rowid),
+                    mask,
+                    &mut buf,
+                )?;
+            }
+            buf
+        }
+        (Some(def), None) => decode_row(def, &record::parse_with(payload, encoding)?, Some(rowid))?,
+        (None, _) => record::parse_with(payload, encoding)?,
+    };
+    for &index in &info.alias_indices {
+        if let Some(slot) = values.get_mut(index) {
+            *slot = Value::Integer(rowid);
+        }
+    }
+    Ok(values)
+}
+
 /// Rows of a WITHOUT ROWID table: an index b-tree whose records hold the
 /// primary key columns first, then the remaining columns.
 fn scan_without_rowid(pager: &mut Pager, info: &TableInfo) -> Result<Source> {
     let encoding = pager.header().text_encoding;
     let mut rows = Vec::new();
     let mut cursor = IndexCursor::seek(pager, info.root, &[])?;
-    while let Some(entry) = cursor.next_row() {
+    while let Some(entry) = cursor.next_row_ref() {
         let fields = record::parse_with(&entry?, encoding)?;
         let values = match info.def.as_ref() {
             Some(def) => decode_row(def, &fields, None)?,
@@ -649,17 +754,24 @@ impl RangePlan {
 pub(in crate::exec) struct NeededColumns {
     /// `*` or `table.*`: every column is read.
     wildcard: bool,
-    /// Referenced column names.
+    /// Referenced column names, across every table (for covering-index checks).
     names: BTreeSet<String>,
+    /// Unqualified column references, which may resolve against any table.
+    unqualified: BTreeSet<String>,
+    /// Qualified column references keyed by lower-case table name or alias.
+    qualified: BTreeMap<String, BTreeSet<String>>,
     /// An expression the collector does not understand (window).
     unsupported: bool,
     /// Lower-case FROM names of the outer query, used to tell correlated
     /// subquery references from columns local to the subquery.
     outer_tables: BTreeSet<String>,
-    /// Columns read only by join conditions (`ON`/`USING`). They never appear
-    /// in the planner's covering-index view of the query, but a projected row
-    /// decode must still materialise them or join keys would read as NULL.
-    cond_names: BTreeSet<String>,
+    /// Join-condition (`ON`/`USING`) columns without a table qualifier. They
+    /// never appear in the planner's covering-index view of the query, but a
+    /// projected row decode must still materialise them or join keys would
+    /// read as NULL.
+    cond_unqualified: BTreeSet<String>,
+    /// Qualified join-condition columns, keyed by lower-case table name.
+    cond_qualified: BTreeMap<String, BTreeSet<String>>,
     /// A join condition the collector cannot enumerate (e.g. `NATURAL`), so
     /// row projection has to fall back to decoding every column.
     cond_unsupported: bool,
@@ -687,10 +799,17 @@ impl NeededColumns {
                     if cond.wildcard || cond.unsupported {
                         needed.cond_unsupported = true;
                     }
-                    needed.cond_names.extend(cond.names);
+                    needed.cond_unqualified.extend(cond.unqualified);
+                    for (qualifier, names) in cond.qualified {
+                        needed
+                            .cond_qualified
+                            .entry(qualifier)
+                            .or_default()
+                            .extend(names);
+                    }
                 }
                 JoinConstraint::Using(columns) => {
-                    needed.cond_names.extend(columns.iter().cloned());
+                    needed.cond_unqualified.extend(columns.iter().cloned());
                 }
                 JoinConstraint::None => {}
             }
@@ -719,13 +838,28 @@ impl NeededColumns {
         needed
     }
 
+    fn add_column(&mut self, table: Option<&str>, name: &str) {
+        self.names.insert(name.to_owned());
+        match table {
+            Some(qualifier) => {
+                self.qualified
+                    .entry(qualifier.to_ascii_lowercase())
+                    .or_default()
+                    .insert(name.to_owned());
+            }
+            None => {
+                self.unqualified.insert(name.to_owned());
+            }
+        }
+    }
+
     fn add(&mut self, expr: &Expr) {
         match expr {
-            Expr::Column { name, .. } => {
+            Expr::Column { table, name } => {
                 if name == "*" {
                     self.wildcard = true;
                 } else {
-                    self.names.insert(name.clone());
+                    self.add_column(table.as_deref(), name);
                 }
             }
             Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => {}
@@ -902,7 +1036,7 @@ fn collect_query_columns(query: &Query, needed: &mut NeededColumns) {
         } else if overlapping {
             return;
         }
-        needed.names.insert(name.to_owned());
+        needed.add_column(table, name);
     });
 }
 
@@ -1660,7 +1794,7 @@ fn index_entries(
     let encoding = pager.header().text_encoding;
     let mut cursor = IndexCursor::seek_with_key_info(pager, index.root, &probe, &index.key_info)?;
     let mut entries = Vec::new();
-    while let Some(entry) = cursor.next_row() {
+    while let Some(entry) = cursor.next_row_ref() {
         let values = record::parse_with(&entry?, encoding)?;
         if let Some(plan) = plan {
             let skip = plan.skip;
@@ -1806,22 +1940,38 @@ fn covering_scan(
     Ok(Some(rows))
 }
 
-/// Fetches rows through an index range, optionally in reverse index order.
+/// Fetches rows through an index range, optionally in reverse index order,
+/// decoding only the columns selected by `mask` when projection is safe.
+#[allow(clippy::too_many_arguments)]
 fn index_scan_rows(
     pager: &mut Pager,
     index: &IndexInfo,
     plan: Option<&RangePlan>,
-    table_root: u32,
+    info: &TableInfo,
     reverse: bool,
+    mask: Option<&[bool]>,
+    scratch: Option<&super::super::ProjectedDecodeScratch>,
+    decode_any: bool,
+    reserve: usize,
 ) -> Result<Vec<(i64, Vec<Value>)>> {
     let mut rowids = index_rowids(pager, index, plan)?;
     if reverse {
         rowids.reverse();
     }
+    let encoding = pager.header().text_encoding;
     let mut rows = Vec::with_capacity(rowids.len());
     for rowid in rowids {
-        if let Some(values) = table::lookup(pager, table_root, rowid)? {
-            rows.push((rowid, values));
+        table::check_root_page(pager, info.root)?;
+        let mut cursor = crate::storage::btree::TableCursor::seek(pager, info.root, rowid)?;
+        match cursor.next_row_ref() {
+            Some(Ok((found, payload))) if found == rowid => {
+                let values = decode_scan_row(
+                    info, encoding, mask, scratch, decode_any, &payload, rowid, reserve,
+                )?;
+                rows.push((rowid, values));
+            }
+            Some(Ok(_)) | None => {}
+            Some(Err(err)) => return Err(err),
         }
     }
     Ok(rows)
@@ -4463,17 +4613,6 @@ pub(in crate::exec) fn min_bound(left: Option<i64>, right: Option<i64>) -> Optio
     }
 }
 
-/// Fetches one table row's raw payload by rowid.
-fn lookup_row_payload(pager: &mut Pager, root: u32, rowid: i64) -> Result<Option<Vec<u8>>> {
-    table::check_root_page(pager, root)?;
-    let mut cursor = crate::storage::btree::TableCursor::seek(pager, root, rowid)?;
-    match cursor.next_row() {
-        Some(Ok((found, payload))) if found == rowid => Ok(Some(payload)),
-        Some(Ok(_)) | None => Ok(None),
-        Some(Err(err)) => Err(err),
-    }
-}
-
 /// Global column slot of a plain column reference when it can be read straight
 /// from the left row without expression evaluation.
 fn direct_probe_column(expr: &Expr, tables: &[SourceTable]) -> Option<usize> {
@@ -4531,28 +4670,20 @@ fn rowid_probe_key(value: &Value, conversion: Option<Affinity>) -> Option<i64> {
 struct ProbeDecode {
     encoding: TextEncoding,
     mask: Option<Vec<bool>>,
+    decode_any: bool,
     scratch: Option<super::super::ProjectedDecodeScratch>,
 }
 
 impl ProbeDecode {
     fn new(info: &TableInfo, needed: Option<&NeededColumns>, encoding: TextEncoding) -> Self {
-        let mut mask = needed_column_mask(info, needed);
         // Rowid aliases are filled from the probed rowid below; decoding them
         // as record fields is wasted work (and would write them twice).
-        if let Some(mask) = mask.as_mut() {
-            for &index in &info.alias_indices {
-                if let Some(slot) = mask.get_mut(index) {
-                    *slot = false;
-                }
-            }
-        }
-        let scratch = match (info.def.as_ref(), mask.as_deref()) {
-            (Some(def), Some(mask)) => Some(super::super::ProjectedDecodeScratch::new(def, mask)),
-            _ => None,
-        };
+        let (mask, decode_any, scratch) =
+            prepare_scan_decode(info, needed_column_mask(info, needed));
         Self {
             encoding,
             mask,
+            decode_any,
             scratch,
         }
     }
@@ -4566,28 +4697,33 @@ impl ProbeDecode {
         rowid: i64,
         out: &mut [Value],
     ) -> Result<()> {
-        match (
-            info.def.as_ref(),
-            self.scratch.as_ref(),
-            self.mask.as_deref(),
-        ) {
-            (Some(def), Some(scratch), Some(mask)) => scratch.decode_row_projected_into(
-                def,
-                payload,
-                self.encoding,
-                Some(rowid),
-                mask,
-                out,
-            )?,
-            (def, _, _) => {
-                let fields = record::parse_with(payload, self.encoding)?;
-                let right_values = match def {
-                    Some(def) => decode_row(def, &fields, Some(rowid))?,
-                    None => fields,
-                };
-                for (slot, value) in out.iter_mut().zip(right_values) {
-                    *slot = value;
-                }
+        if let Some(mask) = self.mask.as_deref() {
+            if self.decode_any {
+                let def = info
+                    .def
+                    .as_ref()
+                    .expect("projected decode requires a table definition");
+                let scratch = self
+                    .scratch
+                    .as_ref()
+                    .expect("projected decode scratch initialized");
+                scratch.decode_row_projected_into(
+                    def,
+                    payload,
+                    self.encoding,
+                    Some(rowid),
+                    mask,
+                    out,
+                )?;
+            }
+        } else {
+            let fields = record::parse_with(payload, self.encoding)?;
+            let right_values = match info.def.as_ref() {
+                Some(def) => decode_row(def, &fields, Some(rowid))?,
+                None => fields,
+            };
+            for (slot, value) in out.iter_mut().zip(right_values) {
+                *slot = value;
             }
         }
         for &index in &info.alias_indices {
@@ -4664,7 +4800,7 @@ fn probe_rowid_direct(
         }
         last_key = Some(wanted);
 
-        let mut payload = None;
+        let mut matched = false;
         if !exhausted {
             if cursor.is_none() {
                 if !root_checked {
@@ -4676,47 +4812,73 @@ fn probe_rowid_direct(
                 )?);
             }
             loop {
-                if pending.is_none() {
-                    let next = {
-                        let open = cursor.as_mut().expect("cursor is open");
-                        open.next_row()
-                    };
-                    match next {
-                        Some(result) => pending = Some(result?),
-                        None => {
-                            cursor = None;
-                            exhausted = true;
-                        }
+                // A row that jumped past an earlier key is kept until a
+                // later left row asks for it.
+                if let Some((found, bytes)) = pending.take() {
+                    if found < wanted {
+                        continue;
                     }
-                    if exhausted {
-                        break;
+                    if found == wanted {
+                        let left_len = left_row.values.len();
+                        left_row.values.resize(left_len + right_width, Value::Null);
+                        decode.decode_into(
+                            info,
+                            &bytes,
+                            found,
+                            &mut left_row.values[left_len..],
+                        )?;
+                        left_row.rowids.push(Some(found));
+                        matched = true;
+                    } else {
+                        pending = Some((found, bytes));
                     }
+                    break;
                 }
-                match pending.as_ref() {
-                    Some((found, _)) if *found < wanted => pending = None,
-                    Some((found, _)) if *found == wanted => {
-                        payload = pending.take().map(|(_, bytes)| bytes);
+                let next = {
+                    let open = cursor.as_mut().expect("cursor is open");
+                    open.next_row_ref()
+                };
+                match next {
+                    Some(Ok((found, bytes))) => {
+                        if found < wanted {
+                            continue;
+                        }
+                        if found == wanted {
+                            // Decode straight from the page buffer without
+                            // copying the payload into a fresh Vec.
+                            let left_len = left_row.values.len();
+                            left_row.values.resize(left_len + right_width, Value::Null);
+                            decode.decode_into(
+                                info,
+                                &bytes,
+                                found,
+                                &mut left_row.values[left_len..],
+                            )?;
+                            left_row.rowids.push(Some(found));
+                            matched = true;
+                        } else {
+                            pending = Some((found, bytes.into_owned()));
+                        }
                         break;
                     }
-                    Some(_) | None => break,
+                    Some(Err(err)) => return Err(err),
+                    None => {
+                        cursor = None;
+                        exhausted = true;
+                        break;
+                    }
                 }
             }
         }
 
-        let Some(payload) = payload else {
-            if is_left_join {
-                let width = left_row.values.len();
-                left_row.values.resize(width + right_width, Value::Null);
-                left_row.rowids.push(None);
-                rows.push(left_row);
-            }
-            continue;
-        };
-        let left_len = left_row.values.len();
-        left_row.values.resize(left_len + right_width, Value::Null);
-        decode.decode_into(info, &payload, wanted, &mut left_row.values[left_len..])?;
-        left_row.rowids.push(Some(wanted));
-        rows.push(left_row);
+        if matched {
+            rows.push(left_row);
+        } else if is_left_join {
+            let width = left_row.values.len();
+            left_row.values.resize(width + right_width, Value::Null);
+            left_row.rowids.push(None);
+            rows.push(left_row);
+        }
     }
     Ok(rows)
 }
@@ -4790,25 +4952,35 @@ fn join_with_rowid_lookup(
                     _ => None,
                 }
             };
-            let payload = match rowid {
-                Some(rowid) => lookup_row_payload(pager, info.root, rowid)?,
-                None => None,
-            };
-            let Some(payload) = payload else {
-                if is_left_join {
-                    let width = left_row.values.len();
-                    left_row.values.resize(width + right_width, Value::Null);
-                    left_row.rowids.push(None);
-                    rows.push(left_row);
+            let mut matched = false;
+            if let Some(rowid) = rowid {
+                table::check_root_page(pager, info.root)?;
+                let mut cursor = crate::storage::btree::TableCursor::seek(pager, info.root, rowid)?;
+                match cursor.next_row_ref() {
+                    Some(Ok((found, payload))) if found == rowid => {
+                        let left_len = left_row.values.len();
+                        left_row.values.resize(left_len + right_width, Value::Null);
+                        decode.decode_into(
+                            info,
+                            &payload,
+                            rowid,
+                            &mut left_row.values[left_len..],
+                        )?;
+                        left_row.rowids.push(Some(rowid));
+                        matched = true;
+                    }
+                    Some(Ok(_)) | None => {}
+                    Some(Err(err)) => return Err(err),
                 }
-                continue;
-            };
-            let rowid = rowid.expect("payload implies a rowid");
-            let left_len = left_row.values.len();
-            left_row.values.resize(left_len + right_width, Value::Null);
-            decode.decode_into(info, &payload, rowid, &mut left_row.values[left_len..])?;
-            left_row.rowids.push(Some(rowid));
-            rows.push(left_row);
+            }
+            if matched {
+                rows.push(left_row);
+            } else if is_left_join {
+                let width = left_row.values.len();
+                left_row.values.resize(width + right_width, Value::Null);
+                left_row.rowids.push(None);
+                rows.push(left_row);
+            }
         }
         rows
     };
@@ -4839,7 +5011,7 @@ pub(in crate::exec) fn index_lookup(
     {
         let mut cursor =
             IndexCursor::seek_with_key_info(pager, index.root, prefix, &index.key_info)?;
-        while let Some(entry) = cursor.next_row() {
+        while let Some(entry) = cursor.next_row_ref() {
             let values = record::parse_with(&entry?, encoding)?;
             if index.key_info.compare_prefix(prefix, &values) != Ordering::Equal {
                 break;
