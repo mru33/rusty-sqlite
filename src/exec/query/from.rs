@@ -346,11 +346,8 @@ pub(in crate::exec) fn scan_table(
         table::check_root_page(pager, info.root)?;
         let encoding = pager.header().text_encoding;
         let mask = needed_column_mask(info, needed);
-        let mut scratch = match (info.def.as_ref(), mask.as_deref()) {
-            (Some(def), Some(mask)) => Some((
-                super::super::ProjectedDecodeScratch::new(def, mask),
-                vec![Value::Null; def.columns.len()],
-            )),
+        let scratch = match (info.def.as_ref(), mask.as_deref()) {
+            (Some(def), Some(mask)) => Some(super::super::ProjectedDecodeScratch::new(def, mask)),
             _ => None,
         };
         let mut cursor = crate::storage::btree::TableCursor::new(pager, info.root)?;
@@ -358,19 +355,19 @@ pub(in crate::exec) fn scan_table(
             let (rowid, payload) = row?;
             let values = match (info.def.as_ref(), mask.as_deref()) {
                 (Some(def), Some(mask)) => {
-                    let (scratch, buf) = scratch
-                        .as_mut()
+                    let scratch = scratch
+                        .as_ref()
                         .expect("projected decode scratch initialized");
-                    buf.fill(Value::Null);
+                    let mut buf = vec![Value::Null; def.columns.len()];
                     scratch.decode_row_projected_into(
                         def,
                         &payload,
                         encoding,
                         Some(rowid),
                         mask,
-                        buf,
+                        &mut buf,
                     )?;
-                    std::mem::replace(buf, vec![Value::Null; def.columns.len()])
+                    buf
                 }
                 (Some(def), None) => {
                     decode_row(def, &record::parse_with(&payload, encoding)?, Some(rowid))?
@@ -386,11 +383,8 @@ pub(in crate::exec) fn scan_table(
         table::check_root_page(pager, info.root)?;
         let encoding = pager.header().text_encoding;
         let mask = needed_column_mask(info, needed);
-        let mut scratch = match (info.def.as_ref(), mask.as_deref()) {
-            (Some(def), Some(mask)) => Some((
-                super::super::ProjectedDecodeScratch::new(def, mask),
-                vec![Value::Null; def.columns.len()],
-            )),
+        let scratch = match (info.def.as_ref(), mask.as_deref()) {
+            (Some(def), Some(mask)) => Some(super::super::ProjectedDecodeScratch::new(def, mask)),
             _ => None,
         };
         let mut cursor = match start {
@@ -406,19 +400,19 @@ pub(in crate::exec) fn scan_table(
             }
             let values = match (info.def.as_ref(), mask.as_deref()) {
                 (Some(def), Some(mask)) => {
-                    let (scratch, buf) = scratch
-                        .as_mut()
+                    let scratch = scratch
+                        .as_ref()
                         .expect("projected decode scratch initialized");
-                    buf.fill(Value::Null);
+                    let mut buf = vec![Value::Null; def.columns.len()];
                     scratch.decode_row_projected_into(
                         def,
                         &payload,
                         encoding,
                         Some(rowid),
                         mask,
-                        buf,
+                        &mut buf,
                     )?;
-                    std::mem::replace(buf, vec![Value::Null; def.columns.len()])
+                    buf
                 }
                 (Some(def), None) => {
                     decode_row(def, &record::parse_with(&payload, encoding)?, Some(rowid))?
@@ -4017,15 +4011,26 @@ pub(in crate::exec) fn load_from_hinted(
                 None
             };
             if let Some((left_exprs, lookup)) = probe {
-                source = join_with_lookup(
-                    pager,
-                    source,
-                    &info,
-                    &lookup,
-                    &left_exprs,
-                    table_ref.join == JoinKind::Left,
-                    outer,
-                )?;
+                source = match &lookup {
+                    Lookup::Rowid => join_with_rowid_lookup(
+                        pager,
+                        source,
+                        &info,
+                        &left_exprs,
+                        table_ref.join == JoinKind::Left,
+                        outer,
+                        needed,
+                    )?,
+                    Lookup::Index(_) => join_with_lookup(
+                        pager,
+                        source,
+                        &info,
+                        &lookup,
+                        &left_exprs,
+                        table_ref.join == JoinKind::Left,
+                        outer,
+                    )?,
+                };
                 apply_merges(&mut source.tables, &pairs, table_ref.join);
                 continue;
             }
@@ -4379,6 +4384,343 @@ pub(in crate::exec) fn min_bound(left: Option<i64>, right: Option<i64>) -> Optio
         (Some(left), Some(right)) => Some(left.min(right)),
         (left, right) => left.or(right),
     }
+}
+
+/// Fetches one table row's raw payload by rowid.
+fn lookup_row_payload(pager: &mut Pager, root: u32, rowid: i64) -> Result<Option<Vec<u8>>> {
+    table::check_root_page(pager, root)?;
+    let mut cursor = crate::storage::btree::TableCursor::seek(pager, root, rowid)?;
+    match cursor.next_row() {
+        Some(Ok((found, payload))) if found == rowid => Ok(Some(payload)),
+        Some(Ok(_)) | None => Ok(None),
+        Some(Err(err)) => Err(err),
+    }
+}
+
+/// Global column slot of a plain column reference when it can be read straight
+/// from the left row without expression evaluation.
+fn direct_probe_column(expr: &Expr, tables: &[SourceTable]) -> Option<usize> {
+    let Expr::Column { table, name } = expr else {
+        return None;
+    };
+    // Only the single-table left side of the first join is resolved directly;
+    // multi-table scopes keep the general evaluator so merged columns and
+    // shadowing rules stay exact.
+    let [source] = tables else {
+        return None;
+    };
+    if let Some(qualifier) = table
+        && !qualifier.eq_ignore_ascii_case(&source.name)
+    {
+        return None;
+    }
+    let column = source
+        .columns
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(name))?;
+    if table.is_none() && source.hidden.get(column).copied().unwrap_or(false) {
+        return None;
+    }
+    // A merged USING/NATURAL column reads through its merge expression, not
+    // the raw slot; leave it to the evaluator.
+    if source.merged.get(column).and_then(Option::as_ref).is_some() {
+        return None;
+    }
+    Some(column)
+}
+
+/// Converts one left-hand probe value the way the join equality would, then
+/// applies the rowid alias's INTEGER affinity.
+fn rowid_probe_key(value: &Value, conversion: Option<Affinity>) -> Option<i64> {
+    if value.is_null() || value.is_nan() {
+        return None;
+    }
+    if let Value::Integer(rowid) = value
+        && !matches!(conversion, Some(Affinity::Text | Affinity::Real))
+    {
+        return Some(*rowid);
+    }
+    let value = eval::apply_optional_affinity(value.clone(), conversion);
+    if value.is_null() || value.is_nan() {
+        return None;
+    }
+    match value.apply_affinity(Affinity::Integer) {
+        Value::Integer(rowid) => Some(rowid),
+        _ => None,
+    }
+}
+
+/// Projected decode state for right-hand rows fetched during a join probe.
+struct ProbeDecode {
+    encoding: TextEncoding,
+    mask: Option<Vec<bool>>,
+    scratch: Option<super::super::ProjectedDecodeScratch>,
+}
+
+impl ProbeDecode {
+    fn new(info: &TableInfo, needed: Option<&NeededColumns>, encoding: TextEncoding) -> Self {
+        let mask = needed_column_mask(info, needed);
+        let scratch = match (info.def.as_ref(), mask.as_deref()) {
+            (Some(def), Some(mask)) => Some(super::super::ProjectedDecodeScratch::new(def, mask)),
+            _ => None,
+        };
+        Self {
+            encoding,
+            mask,
+            scratch,
+        }
+    }
+
+    /// Decodes a raw table payload into `out`, filling rowid aliases and
+    /// applying defaults/real affinities via [`ProjectedDecodeScratch`].
+    fn decode_into(
+        &self,
+        info: &TableInfo,
+        payload: &[u8],
+        rowid: i64,
+        out: &mut [Value],
+    ) -> Result<()> {
+        match (
+            info.def.as_ref(),
+            self.scratch.as_ref(),
+            self.mask.as_deref(),
+        ) {
+            (Some(def), Some(scratch), Some(mask)) => scratch.decode_row_projected_into(
+                def,
+                payload,
+                self.encoding,
+                Some(rowid),
+                mask,
+                out,
+            )?,
+            (def, _, _) => {
+                let fields = record::parse_with(payload, self.encoding)?;
+                let right_values = match def {
+                    Some(def) => decode_row(def, &fields, Some(rowid))?,
+                    None => fields,
+                };
+                for (slot, value) in out.iter_mut().zip(right_values) {
+                    *slot = value;
+                }
+            }
+        }
+        for &index in &info.alias_indices {
+            if let Some(slot) = out.get_mut(index) {
+                *slot = Value::Integer(rowid);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Probes a rowid/INTEGER PRIMARY KEY directly for sorted left keys, keeping
+/// one table cursor and decoding only the right-hand columns the query reads.
+/// Reuses each left row's value vector for its joined row.
+#[allow(clippy::too_many_arguments)]
+fn probe_rowid_direct(
+    pager: &mut Pager,
+    left_rows: Vec<SourceRow>,
+    info: &TableInfo,
+    column: usize,
+    conversion: Option<Affinity>,
+    is_left_join: bool,
+    decode: &ProbeDecode,
+) -> Result<Vec<SourceRow>> {
+    let right_width = info.columns.len();
+    if left_rows.iter().any(|row| {
+        row.values
+            .get(column)
+            .and_then(|value| rowid_probe_key(value, conversion))
+            .is_some()
+    }) {
+        table::check_root_page(pager, info.root)?;
+    }
+    let mut rows = Vec::with_capacity(left_rows.len());
+    let mut cursor: Option<crate::storage::btree::TableCursor<'_>> = None;
+    let mut pending: Option<(i64, Vec<u8>)> = None;
+    let mut last_key: Option<i64> = None;
+    let mut exhausted = false;
+
+    for mut left_row in left_rows {
+        let wanted = left_row
+            .values
+            .get(column)
+            .and_then(|value| rowid_probe_key(value, conversion));
+
+        let Some(wanted) = wanted else {
+            if is_left_join {
+                let width = left_row.values.len();
+                left_row.values.resize(width + right_width, Value::Null);
+                left_row.rowids.push(None);
+                rows.push(left_row);
+            }
+            continue;
+        };
+
+        if last_key.is_some_and(|last| wanted <= last) {
+            cursor = None;
+            pending = None;
+            exhausted = false;
+        }
+        last_key = Some(wanted);
+
+        let mut payload = None;
+        if !exhausted {
+            if cursor.is_none() {
+                cursor = Some(crate::storage::btree::TableCursor::seek(
+                    pager, info.root, wanted,
+                )?);
+            }
+            loop {
+                if pending.is_none() {
+                    let next = {
+                        let open = cursor.as_mut().expect("cursor is open");
+                        open.next_row()
+                    };
+                    match next {
+                        Some(result) => pending = Some(result?),
+                        None => {
+                            cursor = None;
+                            exhausted = true;
+                        }
+                    }
+                    if exhausted {
+                        break;
+                    }
+                }
+                match pending.as_ref() {
+                    Some((found, _)) if *found < wanted => pending = None,
+                    Some((found, _)) if *found == wanted => {
+                        payload = pending.take().map(|(_, bytes)| bytes);
+                        break;
+                    }
+                    Some(_) | None => break,
+                }
+            }
+        }
+
+        let Some(payload) = payload else {
+            if is_left_join {
+                let width = left_row.values.len();
+                left_row.values.resize(width + right_width, Value::Null);
+                left_row.rowids.push(None);
+                rows.push(left_row);
+            }
+            continue;
+        };
+        let left_len = left_row.values.len();
+        left_row.values.resize(left_len + right_width, Value::Null);
+        decode.decode_into(info, &payload, wanted, &mut left_row.values[left_len..])?;
+        left_row.rowids.push(Some(wanted));
+        rows.push(left_row);
+    }
+    Ok(rows)
+}
+
+/// Joins one table by probing a rowid or INTEGER PRIMARY KEY for each left row.
+///
+/// Mirrors [`join_with_lookup`] but materialises the probe result straight
+/// from the table payload, decoding only the right-hand columns the query
+/// reads, and reuses the left row's value vector for the joined row.
+#[allow(clippy::too_many_lines)]
+fn join_with_rowid_lookup(
+    pager: &mut Pager,
+    mut left: Source,
+    info: &TableInfo,
+    left_exprs: &[Expr],
+    is_left_join: bool,
+    outer: Option<&RowContext<'_>>,
+    needed: Option<&NeededColumns>,
+) -> Result<Source> {
+    let right_width = info.columns.len();
+    let right_affinities = [Some(Affinity::Integer)];
+    let left_conversions: Vec<Option<Affinity>> = left_exprs
+        .iter()
+        .zip(&right_affinities)
+        .map(|(expr, right)| eval::affinity_pair(expression_affinity(expr, &left.tables), *right).0)
+        .collect();
+    let decode = ProbeDecode::new(info, needed, pager.header().text_encoding);
+    let left_rows = std::mem::take(&mut left.rows);
+
+    let rows = if left_exprs.len() == 1
+        && let Some(column) = direct_probe_column(&left_exprs[0], &left.tables)
+    {
+        probe_rowid_direct(
+            pager,
+            left_rows,
+            info,
+            column,
+            left_conversions[0],
+            is_left_join,
+            &decode,
+        )?
+    } else {
+        let mut rows = Vec::with_capacity(left_rows.len());
+        let mut keys = Vec::with_capacity(left_exprs.len());
+        for mut left_row in left_rows {
+            keys.clear();
+            let mut has_null = false;
+            {
+                let scope = row_scope(&left.tables, &left_row);
+                let context = RowContext::nested(&scope, outer);
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                for (expr, conversion) in left_exprs.iter().zip(&left_conversions) {
+                    let key = eval::eval_with(expr, &context, &mut hooks)?;
+                    // A NULL (or NaN) key never compares equal, even to an
+                    // index entry that also holds NULL.
+                    if key.is_null() || key.is_nan() {
+                        has_null = true;
+                        break;
+                    }
+                    keys.push(eval::apply_optional_affinity(key, *conversion));
+                }
+            }
+            let rowid = if has_null {
+                None
+            } else {
+                match keys
+                    .first()
+                    .map(|key| key.apply_affinity(Affinity::Integer))
+                {
+                    Some(Value::Integer(rowid)) => Some(rowid),
+                    _ => None,
+                }
+            };
+            let payload = match rowid {
+                Some(rowid) => lookup_row_payload(pager, info.root, rowid)?,
+                None => None,
+            };
+            let Some(payload) = payload else {
+                if is_left_join {
+                    let width = left_row.values.len();
+                    left_row.values.resize(width + right_width, Value::Null);
+                    left_row.rowids.push(None);
+                    rows.push(left_row);
+                }
+                continue;
+            };
+            let rowid = rowid.expect("payload implies a rowid");
+            let left_len = left_row.values.len();
+            left_row.values.resize(left_len + right_width, Value::Null);
+            decode.decode_into(info, &payload, rowid, &mut left_row.values[left_len..])?;
+            left_row.rowids.push(Some(rowid));
+            rows.push(left_row);
+        }
+        rows
+    };
+
+    left.tables.push(
+        SourceTable::new(
+            info.name.clone(),
+            info.columns.clone(),
+            info.collations.clone(),
+            info.affinities.clone(),
+        )
+        .with_types(info.types.clone())
+        .with_rowid(!info.without_rowid),
+    );
+    left.rows = rows;
+    Ok(left)
 }
 
 /// Fetches table rows through an index prefix probe.
