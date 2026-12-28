@@ -38,6 +38,38 @@ fn compare_order_values(
     }
 }
 
+/// Compares two direct ORDER BY values, fast-pathing the common storage
+/// classes before falling back to the general comparison.
+fn compare_direct_order_values(
+    left: &Value,
+    right: &Value,
+    collation: Collation,
+    encoding: TextEncoding,
+    descending: bool,
+    nulls: Option<NullsOrder>,
+) -> Ordering {
+    if nulls.is_none() {
+        let ordering = match (left, right) {
+            (Value::Integer(left), Value::Integer(right)) => Some(left.cmp(right)),
+            (Value::Text(left), Value::Text(right))
+                if collation == Collation::Binary && encoding == TextEncoding::Utf8 =>
+            {
+                Some(left.as_bytes().cmp(right.as_bytes()))
+            }
+            (Value::Blob(left), Value::Blob(right)) => Some(left.cmp(right)),
+            _ => None,
+        };
+        if let Some(ordering) = ordering {
+            return if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+        }
+    }
+    compare_order_values(left, right, collation, encoding, descending, nulls)
+}
+
 pub(in crate::exec) fn compare_order_keys(
     left: &[SortKey],
     right: &[SortKey],
@@ -506,6 +538,8 @@ pub(in crate::exec) fn resolve_direct_order_key(
     found
 }
 
+static NULL_VALUE: Value = Value::Null;
+
 enum DirectKeyValue<'a> {
     Borrowed(&'a Value),
     Owned(Value),
@@ -665,6 +699,79 @@ where
     }
 }
 
+/// Selects the sorted window for a single unmerged direct column.
+///
+/// Integer columns are gathered into a compact buffer so the repeated random
+/// accesses during selection avoid chasing per-row values. Other values are
+/// compared in place to avoid materializing a per-row key array.
+fn select_direct_column_indices(
+    source: &Source,
+    eval_rows: &[EvalRow],
+    column_offset: usize,
+    collation: Collation,
+    encoding: TextEncoding,
+    descending: bool,
+    nulls: Option<NullsOrder>,
+    offset: usize,
+    limit: usize,
+) -> Vec<usize> {
+    let len = eval_rows.len();
+    let value_at = |index: usize| -> &Value {
+        let row = &source.rows[eval_rows[index]
+            .row
+            .expect("plain rows have a source row")];
+        row.values.get(column_offset).unwrap_or(&NULL_VALUE)
+    };
+    if matches!(value_at(0), Value::Integer(_)) {
+        let mut keys = Vec::with_capacity(len);
+        for index in 0..len {
+            if let Value::Integer(value) = value_at(index) {
+                keys.push(*value);
+            } else {
+                break;
+            }
+        }
+        if keys.len() == len {
+            let mut cmp = |left: usize, right: usize| -> Ordering {
+                if left == right {
+                    return Ordering::Equal;
+                }
+                let ordering = keys[left].cmp(&keys[right]);
+                let ordering = if descending {
+                    ordering.reverse()
+                } else {
+                    ordering
+                };
+                if ordering == Ordering::Equal {
+                    left.cmp(&right)
+                } else {
+                    ordering
+                }
+            };
+            return select_indices_by(len, offset, limit, &mut cmp);
+        }
+    }
+    let mut cmp = |left: usize, right: usize| -> Ordering {
+        if left == right {
+            return Ordering::Equal;
+        }
+        let ordering = compare_direct_order_values(
+            value_at(left),
+            value_at(right),
+            collation,
+            encoding,
+            descending,
+            nulls,
+        );
+        if ordering == Ordering::Equal {
+            left.cmp(&right)
+        } else {
+            ordering
+        }
+    };
+    select_indices_by(len, offset, limit, &mut cmp)
+}
+
 pub(in crate::exec) fn select_direct_order_indices(
     source: &Source,
     eval_rows: &[EvalRow],
@@ -677,6 +784,28 @@ pub(in crate::exec) fn select_direct_order_indices(
 ) -> Vec<usize> {
     if limit == 0 || offset >= eval_rows.len() {
         return Vec::new();
+    }
+    if direct.len() == 1
+        && terms.len() == 1
+        && let DirectOrderKey::Column {
+            col,
+            offset: key_offset,
+            merged: false,
+            ..
+        } = direct[0]
+    {
+        let (_, descending, nulls) = &terms[0];
+        return select_direct_column_indices(
+            source,
+            eval_rows,
+            key_offset + col,
+            collations[0],
+            encoding,
+            *descending,
+            *nulls,
+            offset,
+            limit,
+        );
     }
     let mut cmp = |left_index: usize, right_index: usize| -> Ordering {
         if left_index == right_index {
