@@ -267,6 +267,9 @@ pub const SQLITE_DETERMINISTIC: core::ffi::c_int = 0x0000_0800;
 pub const SQLITE_DIRECTONLY: core::ffi::c_int = 0x0008_0000;
 /// `sqlite3_create_function_v2` flag: harmless, usable anywhere.
 pub const SQLITE_INNOCUOUS: core::ffi::c_int = 0x0020_0000;
+/// `sqlite3_create_function_v2` flag: the function may call
+/// `sqlite3_result_subtype()`.
+pub const SQLITE_RESULT_SUBTYPE: core::ffi::c_int = 0x0100_0000;
 
 /// `sqlite3_open_v2` flag: open read-only.
 pub const SQLITE_OPEN_READONLY: core::ffi::c_int = 0x0000_0001;

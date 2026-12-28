@@ -129,6 +129,9 @@ pub const COMPILE_OPTIONS: &[&str] = &[
     "MAX_VARIABLE_NUMBER=32766",
     // Sorting runs on the calling thread; no auxiliary worker threads.
     "MAX_WORKER_THREADS=8",
+    // A function that calls sqlite3_result_subtype() without having been
+    // registered with SQLITE_RESULT_SUBTYPE raises an error.
+    "STRICT_SUBTYPE",
     // Memory comes from the system allocator.
     "SYSTEM_MALLOC",
     // Temporary tables live in files unless the connection asks for memory.

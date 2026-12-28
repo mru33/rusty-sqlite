@@ -88,6 +88,7 @@ typedef unsigned long long sqlite3_uint64;
 #define SQLITE_DETERMINISTIC 0x000000800
 #define SQLITE_DIRECTONLY 0x000080000
 #define SQLITE_INNOCUOUS 0x000200000
+#define SQLITE_RESULT_SUBTYPE 0x001000000
 
 /* sqlite3_open_v2 flags */
 #define SQLITE_OPEN_READONLY 0x00000001

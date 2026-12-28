@@ -37,19 +37,38 @@ use crate::{
     value::{sqlite3_context, sqlite3_value},
 };
 
+/// The encoding bits of an `eTextRep` argument, without function flags.
+const ENCODING_MASK: c_int = 0x7;
+
 /// Forwards dynamically registered scalar functions to their C callbacks.
 struct DynamicFunctionSet {
     /// Connection passed to the callback through `sqlite3_context_db_handle`.
     db: *mut sqlite3,
-    /// `(lower case name, argument count, encoding rank, xFunc, app data)`,
-    /// sorted so the entry with the best encoding comes last and wins.
-    functions: Vec<(String, c_int, u8, XFunc, *mut c_void)>,
+    functions: Vec<DynamicFunction>,
+}
+
+/// A registered scalar function prepared for callback dispatch.
+struct DynamicFunction {
+    /// Lower-case name used to resolve calls.
+    name: String,
+    /// Name as registered, for error messages.
+    display_name: String,
+    /// Number of arguments, or -1 for any number.
+    n_arg: c_int,
+    /// Preference between registered encodings.
+    encoding_rank: u8,
+    /// Whether the function was registered with `SQLITE_RESULT_SUBTYPE`.
+    result_subtype: bool,
+    /// The callback to invoke.
+    x_func: XFunc,
+    /// Application data passed through `sqlite3_user_data`.
+    app_data: *mut c_void,
 }
 
 /// Preference between registered encodings: UTF-8 wins, then ANY, then the
 /// generic UTF-16, then the byte-order-specific ones.
-fn encoding_rank(text_rep: c_int) -> u8 {
-    match text_rep {
+fn encoding_rank(encoding: c_int) -> u8 {
+    match encoding {
         crate::SQLITE_UTF8 => 3,
         crate::SQLITE_ANY => 2,
         crate::SQLITE_UTF16 => 1,
@@ -60,20 +79,25 @@ fn encoding_rank(text_rep: c_int) -> u8 {
 impl DynamicFunctions for DynamicFunctionSet {
     fn call(&mut self, name: &str, args: &[Value]) -> Option<Result<Value>> {
         let arg_count = c_int::try_from(args.len()).ok()?;
-        let (_, _, _, x_func, app_data) =
-            self.functions
-                .iter()
-                .rev()
-                .find(|(entry_name, n_arg, _, x_func, _)| {
-                    entry_name.eq_ignore_ascii_case(name)
-                        && (*n_arg == arg_count || *n_arg == -1)
-                        && x_func.is_some()
-                })?;
-        let x_func = (*x_func)?;
+        let function = self
+            .functions
+            .iter()
+            .rev()
+            .find(|function| {
+                function.name.eq_ignore_ascii_case(name)
+                    && (function.n_arg == arg_count || function.n_arg == -1)
+                    && function.x_func.is_some()
+            })?;
+        let x_func = function.x_func?;
         let mut values: Vec<sqlite3_value> = args.iter().cloned().map(sqlite3_value::new).collect();
         let mut pointers: Vec<*mut sqlite3_value> =
             values.iter_mut().map(std::ptr::from_mut).collect();
-        let mut context = sqlite3_context::new(self.db, *app_data);
+        let mut context = sqlite3_context::new(
+            self.db,
+            function.app_data,
+            &function.display_name,
+            function.result_subtype,
+        );
         // SAFETY: the callback was registered by the C caller and receives
         // exactly `arg_count` argument pointers.
         unsafe { x_func(&mut context, arg_count, pointers.as_mut_ptr()) };
@@ -84,20 +108,26 @@ impl DynamicFunctions for DynamicFunctionSet {
 /// Reinstalls the dynamic scalar functions from the registrations on `db`.
 pub(crate) fn refresh_dynamic_functions(db: &mut sqlite3) {
     let db_pointer = db as *mut sqlite3;
-    let mut functions: Vec<(String, c_int, u8, XFunc, *mut c_void)> = db
+    let mut functions: Vec<DynamicFunction> = db
         .functions
         .iter()
-        .map(|((name, n_arg, text_rep), entry)| {
-            (
-                name.clone(),
-                *n_arg,
-                encoding_rank(*text_rep),
-                entry.x_func,
-                entry.app_data,
-            )
+        .map(|((name, n_arg, encoding), entry)| DynamicFunction {
+            name: name.clone(),
+            display_name: entry.name.clone(),
+            n_arg: *n_arg,
+            encoding_rank: encoding_rank(*encoding),
+            result_subtype: entry.result_subtype,
+            x_func: entry.x_func,
+            app_data: entry.app_data,
         })
         .collect();
-    functions.sort_by(|left, right| (&left.0, left.1, left.2).cmp(&(&right.0, right.1, right.2)));
+    functions.sort_by(|left, right| {
+        (&left.name, left.n_arg, left.encoding_rank).cmp(&(
+            &right.name,
+            right.n_arg,
+            right.encoding_rank,
+        ))
+    });
     if let Some(pager) = db.pager.as_mut() {
         pager.set_dynamic_functions(Some(Box::new(DynamicFunctionSet {
             db: db_pointer,
@@ -120,6 +150,8 @@ pub type XCompare =
 
 /// One registered function or aggregate.
 pub struct FunctionEntry {
+    pub(crate) name: String,
+    pub(crate) result_subtype: bool,
     pub(crate) app_data: *mut c_void,
     pub(crate) x_func: XFunc,
     #[allow(dead_code)]
@@ -231,7 +263,8 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
         return SQLITE_MISUSE;
     }
 
-    let key = (name.to_ascii_lowercase(), n_arg, text_rep);
+    let encoding = text_rep & ENCODING_MASK;
+    let key = (name.to_ascii_lowercase(), n_arg, encoding);
     if x_func.is_none() && x_step.is_none() && x_final.is_none() {
         // Removing an entry drops it, which runs its xDestroy.
         db.functions.remove(&key);
@@ -241,6 +274,8 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
     db.functions.insert(
         key,
         FunctionEntry {
+            name,
+            result_subtype: (text_rep & crate::SQLITE_RESULT_SUBTYPE) != 0,
             app_data,
             x_func,
             x_step,

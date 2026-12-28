@@ -153,6 +153,10 @@ pub struct sqlite3_context {
     error: Option<String>,
     error_code: c_int,
     subtype: u32,
+    /// The registered function name, used by the `STRICT_SUBTYPE` check.
+    function_name: String,
+    /// Whether the function was registered with `SQLITE_RESULT_SUBTYPE`.
+    result_subtype: bool,
     aux: Option<Vec<u8>>,
     /// Per-argument auxiliary data from `sqlite3_set_auxdata`, with its
     /// destructors.
@@ -182,7 +186,12 @@ impl Drop for sqlite3_context {
 
 impl sqlite3_context {
     /// Creates the context for one function invocation.
-    pub(crate) fn new(db: *mut crate::db::sqlite3, user_data: *mut c_void) -> Self {
+    pub(crate) fn new(
+        db: *mut crate::db::sqlite3,
+        user_data: *mut c_void,
+        function_name: &str,
+        result_subtype: bool,
+    ) -> Self {
         Self {
             db,
             user_data,
@@ -190,6 +199,8 @@ impl sqlite3_context {
             error: None,
             error_code: 0,
             subtype: 0,
+            function_name: function_name.to_owned(),
+            result_subtype,
             aux: None,
             auxdata: std::collections::HashMap::new(),
             pointer: None,
@@ -1059,14 +1070,27 @@ pub unsafe extern "C" fn sqlite3_result_error_toobig(context: *mut sqlite3_conte
 
 /// Sets the result subtype (`sqlite3_result_subtype`).
 ///
+/// With the `STRICT_SUBTYPE` compile option active, calling this from a
+/// function registered without `SQLITE_RESULT_SUBTYPE` records the same
+/// "misuse" error as SQLite instead of setting a subtype.
+///
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_subtype(context: *mut sqlite3_context, subtype: u32) {
-    if let Some(context) = unsafe { context_mut(context) } {
-        context.subtype = subtype;
+    let Some(context) = (unsafe { context_mut(context) }) else {
+        return;
+    };
+    if !context.result_subtype {
+        context.error = Some(format!(
+            "misuse of sqlite3_result_subtype() by {}()",
+            context.function_name
+        ));
+        context.result = Value::Null;
+        return;
     }
+    context.subtype = subtype & 0xff;
 }
 
 /// Sets a pointer result (`sqlite3_result_pointer`).
@@ -1226,6 +1250,8 @@ mod tests {
             error: None,
             error_code: 0,
             subtype: 0,
+            function_name: String::new(),
+            result_subtype: false,
             aux: None,
             auxdata: HashMap::new(),
             pointer: None,
