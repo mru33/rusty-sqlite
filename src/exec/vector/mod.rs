@@ -6,6 +6,7 @@
 
 pub mod aggregate;
 pub mod filter;
+pub mod prefilter;
 pub mod project;
 pub mod scan;
 
