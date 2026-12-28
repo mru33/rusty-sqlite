@@ -1,6 +1,10 @@
 //! Hash aggregation over batches.
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+};
 
 use crate::{
     error::{Error, Result},
@@ -8,7 +12,7 @@ use crate::{
         accumulator::Accumulator,
         batch::Batch,
         eval::{self, RowContext},
-        executor::{compare_values_with, values_equal_with},
+        executor::compare_values_with,
         vector::{ColumnLayout, batch_row_values_into},
     },
     sql::ast::{BinaryOp, Expr, Literal},
@@ -155,6 +159,155 @@ fn hash_value(hash: u64, value: &Value, collation: Collation) -> u64 {
     }
 }
 
+/// A hasher for group hashes that have already been mixed.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = hash_bytes(self.0, bytes);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+type Buckets = HashMap<u64, usize, BuildHasherDefault<KeyHasher>>;
+
+/// Whether two key parts compare equal under `collation`.
+///
+/// Integers and BINARY UTF-8 text are by far the common group keys, so they
+/// skip the generic storage-class comparison.
+#[inline]
+fn key_part_equal(
+    left: &Value,
+    right: &Value,
+    collation: Collation,
+    encoding: TextEncoding,
+) -> bool {
+    match (left, right) {
+        (Value::Integer(left), Value::Integer(right)) => left == right,
+        (Value::Text(left), Value::Text(right))
+            if collation == Collation::Binary && encoding == TextEncoding::Utf8 =>
+        {
+            left == right
+        }
+        _ => left.sort_cmp_with_encoding(right, collation, encoding) == Ordering::Equal,
+    }
+}
+
+/// Whether two multi-column group keys compare equal.
+#[inline]
+fn keys_equal(
+    left: &[Value],
+    right: &[Value],
+    collations: &[Collation],
+    encoding: TextEncoding,
+) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .enumerate()
+        .all(|(index, (left, right))| {
+            let collation = collations.get(index).copied().unwrap_or_default();
+            key_part_equal(left, right, collation, encoding)
+        })
+}
+
+/// Borrowed view of one physical batch column.
+///
+/// Hoists column and selection lookup out of the per-row loop; identity
+/// selections read the column directly.
+struct ColumnReader<'a> {
+    column: &'a [Value],
+    selection: &'a [u32],
+    identity: bool,
+}
+
+impl<'a> ColumnReader<'a> {
+    fn new(batch: &'a Batch, column: usize, selection: &'a [u32], identity: bool) -> Self {
+        Self {
+            column: batch.physical_column(column).unwrap_or(&[]),
+            selection,
+            identity,
+        }
+    }
+
+    #[inline]
+    fn get(&self, logical: usize) -> &Value {
+        if self.identity {
+            self.column.get(logical).unwrap_or(&NULL_VALUE)
+        } else {
+            let Some(&physical) = self.selection.get(logical) else {
+                return &NULL_VALUE;
+            };
+            self.column.get(physical as usize).unwrap_or(&NULL_VALUE)
+        }
+    }
+}
+
+/// Folds one direct-column aggregate over an ungrouped batch.
+fn fold_column_rows(
+    accumulator: &mut Accumulator,
+    reader: &ColumnReader<'_>,
+    rows: usize,
+    encoding: TextEncoding,
+) {
+    let direction = match accumulator {
+        Accumulator::Min { collation, .. } => Some((Ordering::Less, *collation)),
+        Accumulator::Max { collation, .. } => Some((Ordering::Greater, *collation)),
+        _ => None,
+    };
+    let Some((direction, collation)) = direction else {
+        for logical in 0..rows {
+            accumulator.step(reader.get(logical));
+        }
+        return;
+    };
+    let mut pending: Option<usize> = None;
+    for logical in 0..rows {
+        let value = reader.get(logical);
+        if value.is_null() {
+            continue;
+        }
+        let better = match pending {
+            Some(index) => {
+                value.sort_cmp_with_encoding(reader.get(index), collation, encoding) == direction
+            }
+            None => match accumulator {
+                Accumulator::Min { best, .. } | Accumulator::Max { best, .. } => {
+                    best.as_ref().is_none_or(|current| {
+                        value.sort_cmp_with_encoding(current, collation, encoding) == direction
+                    })
+                }
+                _ => unreachable!(),
+            },
+        };
+        if better {
+            pending = Some(logical);
+        }
+    }
+    if let Some(logical) = pending {
+        let value = reader.get(logical);
+        match accumulator {
+            Accumulator::Min { best, .. } | Accumulator::Max { best, .. } => {
+                *best = Some(value.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Null value borrowed when a batch cell is missing.
 static NULL_VALUE: Value = Value::Null;
 
@@ -202,9 +355,7 @@ fn eval_op(
     Ok(match op {
         ValueExpr::Star => Value::Integer(1),
         ValueExpr::Column(column) => cell(batch, *column, logical).clone(),
-        ValueExpr::ModConst(column, divisor) => {
-            eval_mod(cell(batch, *column, logical), *divisor)
-        }
+        ValueExpr::ModConst(column, divisor) => eval_mod(cell(batch, *column, logical), *divisor),
         ValueExpr::General(expr) => eval::eval(expr, context)?,
     })
 }
@@ -231,8 +382,7 @@ fn new_accumulators(
             };
             let accumulator = Accumulator::new(&spec.name, separator)?;
             if spec.name.eq_ignore_ascii_case("min") || spec.name.eq_ignore_ascii_case("max") {
-                Ok(accumulator
-                    .with_collation(collations.get(index).copied().unwrap_or_default()))
+                Ok(accumulator.with_collation(collations.get(index).copied().unwrap_or_default()))
             } else {
                 Ok(accumulator)
             }
@@ -240,9 +390,28 @@ fn new_accumulators(
         .collect()
 }
 
-struct Group {
+/// Appends a group and its per-aggregate accumulator state.
+fn push_group(
+    groups: &mut Vec<Group>,
+    accumulator_columns: &mut [Vec<Accumulator>],
     key: Vec<Value>,
     accumulators: Vec<Accumulator>,
+) -> usize {
+    let group = groups.len();
+    groups.push(Group {
+        key,
+        next_same_hash: None,
+    });
+    for (column, accumulator) in accumulator_columns.iter_mut().zip(accumulators) {
+        column.push(accumulator);
+    }
+    group
+}
+
+struct Group {
+    key: Vec<Value>,
+    /// Next group sharing the same hash bucket, if any.
+    next_same_hash: Option<usize>,
 }
 
 /// Groups rows by a key and folds aggregate arguments into accumulators.
@@ -260,7 +429,11 @@ pub struct HashAggregate {
     /// Whether any expression needs a materialized row and evaluation context.
     needs_row_values: bool,
     groups: Vec<Group>,
-    buckets: HashMap<u64, Vec<usize>>,
+    /// Accumulator columns indexed by aggregate, then by group.
+    accumulators: Vec<Vec<Accumulator>>,
+    buckets: Buckets,
+    /// Reused scratch buffer: group index of each row in the current batch.
+    group_indices: Vec<usize>,
 }
 
 impl HashAggregate {
@@ -302,6 +475,7 @@ impl HashAggregate {
             .chain(&agg_ops)
             .any(|op| matches!(op, ValueExpr::General(_)))
             || aggregates.iter().any(|spec| spec.separator.is_some());
+        let accumulator_columns = vec![Vec::new(); aggregates.len()];
         Self {
             key_ops,
             key_collations,
@@ -312,7 +486,9 @@ impl HashAggregate {
             layout,
             needs_row_values,
             groups: Vec::new(),
-            buckets: HashMap::new(),
+            accumulators: accumulator_columns,
+            buckets: HashMap::default(),
+            group_indices: Vec::new(),
         }
     }
 
@@ -335,119 +511,293 @@ impl HashAggregate {
     /// `count(*)`, or `column % constant`.
     #[allow(clippy::too_many_lines)]
     fn push_fast(&mut self, batch: &Batch) -> Result<()> {
+        let rows = batch.len();
+        if rows == 0 {
+            return Ok(());
+        }
         let key_width = self.key_ops.len();
-        let mut key_scratch: Vec<Value> = Vec::with_capacity(key_width);
-        for logical in 0..batch.len() {
-            let index = if key_width == 0 {
-                if self.groups.is_empty() {
-                    let accumulators =
-                        new_accumulators(&self.aggregates, &self.agg_collations, None)?;
-                    self.groups.push(Group {
-                        key: Vec::new(),
-                        accumulators,
-                    });
+        let encoding = self.encoding;
+        let selection = batch.selection();
+        let identity = selection
+            .iter()
+            .enumerate()
+            .all(|(index, &physical)| physical as usize == index);
+        let key_readers: Vec<Option<ColumnReader<'_>>> = self
+            .key_ops
+            .iter()
+            .map(|op| match op {
+                ValueExpr::Column(column) | ValueExpr::ModConst(column, _) => {
+                    Some(ColumnReader::new(batch, *column, selection, identity))
                 }
-                0
-            } else if key_width == 1 {
-                let owned_key;
-                let key_ref: &Value = match &self.key_ops[0] {
-                    ValueExpr::Column(column) => cell(batch, *column, logical),
-                    ValueExpr::ModConst(column, divisor) => {
-                        owned_key = eval_mod(cell(batch, *column, logical), *divisor);
-                        &owned_key
-                    }
-                    _ => unreachable!("fast path has no general key expressions"),
-                };
-                let collation = self.key_collations[0];
-                let hash = hash_value(HASH_SEED, key_ref, collation);
-                let existing = self.buckets.get(&hash).and_then(|candidates| {
-                    candidates.iter().copied().find(|&group| {
-                        self.groups[group].key[0].sort_cmp_with_encoding(
-                            key_ref,
-                            collation,
-                            self.encoding,
-                        ) == Ordering::Equal
-                    })
-                });
-                if let Some(group) = existing {
-                    group
-                } else {
-                    let accumulators =
-                        new_accumulators(&self.aggregates, &self.agg_collations, None)?;
-                    let group = self.groups.len();
-                    self.groups.push(Group {
-                        key: vec![key_ref.clone()],
-                        accumulators,
-                    });
-                    self.buckets.entry(hash).or_default().push(group);
-                    group
+                _ => None,
+            })
+            .collect();
+        let agg_readers: Vec<Option<ColumnReader<'_>>> = self
+            .agg_ops
+            .iter()
+            .map(|op| match op {
+                ValueExpr::Column(column) | ValueExpr::ModConst(column, _) => {
+                    Some(ColumnReader::new(batch, *column, selection, identity))
                 }
-            } else {
-                key_scratch.clear();
-                for op in &self.key_ops {
-                    match op {
-                        ValueExpr::Column(column) => {
-                            key_scratch.push(cell(batch, *column, logical).clone());
-                        }
-                        ValueExpr::ModConst(column, divisor) => {
-                            key_scratch.push(eval_mod(cell(batch, *column, logical), *divisor));
-                        }
-                        _ => unreachable!("fast path has no general key expressions"),
-                    }
-                }
-                let mut hash = HASH_SEED;
-                for (key_index, value) in key_scratch.iter().enumerate() {
-                    hash = hash_value(hash, value, self.key_collations[key_index]);
-                }
-                let existing = self.buckets.get(&hash).and_then(|candidates| {
-                    candidates.iter().copied().find(|&group| {
-                        values_equal_with(
-                            &self.groups[group].key,
-                            &key_scratch,
-                            &self.key_collations,
-                            self.encoding,
-                        )
-                    })
-                });
-                if let Some(group) = existing {
-                    group
-                } else {
-                    let accumulators =
-                        new_accumulators(&self.aggregates, &self.agg_collations, None)?;
-                    let group = self.groups.len();
-                    self.groups.push(Group {
-                        key: key_scratch.clone(),
-                        accumulators,
-                    });
-                    self.buckets.entry(hash).or_default().push(group);
-                    group
-                }
-            };
-            for (agg_index, accumulator) in
-                self.groups[index].accumulators.iter_mut().enumerate()
+                _ => None,
+            })
+            .collect();
+
+        if key_width == 0 {
+            if self.groups.is_empty() {
+                let accumulators = new_accumulators(&self.aggregates, &self.agg_collations, None)?;
+                push_group(
+                    &mut self.groups,
+                    &mut self.accumulators,
+                    Vec::new(),
+                    accumulators,
+                );
+            }
+            let agg_ops = &self.agg_ops;
+            let accumulators = &mut self.accumulators;
+            for (agg_index, (op, column)) in agg_ops.iter().zip(accumulators.iter_mut()).enumerate()
             {
-                match &self.agg_ops[agg_index] {
-                    ValueExpr::Star => {
-                        if let Accumulator::Count(count) = accumulator {
-                            *count += 1;
-                        } else {
-                            accumulator.step(&Value::Integer(1));
+                let accumulator = &mut column[0];
+                let reader = agg_readers[agg_index].as_ref();
+                match op {
+                    ValueExpr::Star => match accumulator {
+                        Accumulator::Count(count) => *count += rows as i64,
+                        accumulator => {
+                            for _ in 0..rows {
+                                accumulator.step(&Value::Integer(1));
+                            }
+                        }
+                    },
+                    ValueExpr::Column(_) => {
+                        if let Some(reader) = reader {
+                            fold_column_rows(accumulator, reader, rows, encoding);
                         }
                     }
-                    ValueExpr::Column(column) => {
-                        accumulator.step(cell(batch, *column, logical));
-                    }
-                    ValueExpr::ModConst(column, divisor) => {
-                        let value = eval_mod(cell(batch, *column, logical), *divisor);
-                        accumulator.step(&value);
+                    ValueExpr::ModConst(_, divisor) => {
+                        if let Some(reader) = reader {
+                            for logical in 0..rows {
+                                let value = eval_mod(reader.get(logical), *divisor);
+                                accumulator.step(&value);
+                            }
+                        }
                     }
                     ValueExpr::General(_) => {
                         unreachable!("fast path has no general aggregate expressions");
                     }
                 }
             }
+            return Ok(());
         }
+
+        let mut group_indices = std::mem::take(&mut self.group_indices);
+        group_indices.clear();
+        group_indices.reserve(rows);
+
+        if key_width == 1 {
+            let key_op = &self.key_ops[0];
+            let key_reader = key_readers[0]
+                .as_ref()
+                .expect("fast path has no general key expressions");
+            let collation = self.key_collations[0];
+            for logical in 0..rows {
+                let owned_key;
+                let key_ref = match key_op {
+                    ValueExpr::Column(_) => key_reader.get(logical),
+                    ValueExpr::ModConst(_, divisor) => {
+                        owned_key = eval_mod(key_reader.get(logical), *divisor);
+                        &owned_key
+                    }
+                    _ => unreachable!("fast path has no general key expressions"),
+                };
+                let hash = hash_value(HASH_SEED, key_ref, collation);
+                let mut candidate = self.buckets.get(&hash).copied();
+                let mut existing = None;
+                while let Some(group) = candidate {
+                    if key_part_equal(&self.groups[group].key[0], key_ref, collation, encoding) {
+                        existing = Some(group);
+                        break;
+                    }
+                    candidate = self.groups[group].next_same_hash;
+                }
+                let index = if let Some(group) = existing {
+                    group
+                } else {
+                    let accumulators =
+                        new_accumulators(&self.aggregates, &self.agg_collations, None)?;
+                    let group = push_group(
+                        &mut self.groups,
+                        &mut self.accumulators,
+                        vec![key_ref.clone()],
+                        accumulators,
+                    );
+                    let previous = self.buckets.insert(hash, group);
+                    self.groups[group].next_same_hash = previous;
+                    group
+                };
+                group_indices.push(index);
+            }
+        } else {
+            let mut key_scratch: Vec<Value> = Vec::with_capacity(key_width);
+            for logical in 0..rows {
+                key_scratch.clear();
+                for (key_index, op) in self.key_ops.iter().enumerate() {
+                    let value = match op {
+                        ValueExpr::Column(_) => key_readers[key_index]
+                            .as_ref()
+                            .expect("fast path has no general key expressions")
+                            .get(logical)
+                            .clone(),
+                        ValueExpr::ModConst(_, divisor) => eval_mod(
+                            key_readers[key_index]
+                                .as_ref()
+                                .expect("fast path has no general key expressions")
+                                .get(logical),
+                            *divisor,
+                        ),
+                        _ => unreachable!("fast path has no general key expressions"),
+                    };
+                    key_scratch.push(value);
+                }
+                let mut hash = HASH_SEED;
+                for (key_index, value) in key_scratch.iter().enumerate() {
+                    hash = hash_value(hash, value, self.key_collations[key_index]);
+                }
+                let mut candidate = self.buckets.get(&hash).copied();
+                let mut existing = None;
+                while let Some(group) = candidate {
+                    if keys_equal(
+                        &self.groups[group].key,
+                        &key_scratch,
+                        &self.key_collations,
+                        encoding,
+                    ) {
+                        existing = Some(group);
+                        break;
+                    }
+                    candidate = self.groups[group].next_same_hash;
+                }
+                let index = if let Some(group) = existing {
+                    group
+                } else {
+                    let accumulators =
+                        new_accumulators(&self.aggregates, &self.agg_collations, None)?;
+                    let group = push_group(
+                        &mut self.groups,
+                        &mut self.accumulators,
+                        key_scratch.clone(),
+                        accumulators,
+                    );
+                    let previous = self.buckets.insert(hash, group);
+                    self.groups[group].next_same_hash = previous;
+                    group
+                };
+                group_indices.push(index);
+            }
+        }
+
+        self.fold_groups(&agg_readers, &group_indices);
+        self.group_indices = group_indices;
         Ok(())
+    }
+
+    /// Folds one batch's rows into the grouped accumulator columns.
+    fn fold_groups(&mut self, agg_readers: &[Option<ColumnReader<'_>>], group_indices: &[usize]) {
+        let encoding = self.encoding;
+        let agg_ops = &self.agg_ops;
+        let accumulators = &mut self.accumulators;
+        for (agg_index, (op, column)) in agg_ops.iter().zip(accumulators.iter_mut()).enumerate() {
+            let reader = agg_readers[agg_index].as_ref();
+            match op {
+                ValueExpr::Star => {
+                    for &group in group_indices {
+                        match &mut column[group] {
+                            Accumulator::Count(count) => *count += 1,
+                            accumulator => accumulator.step(&Value::Integer(1)),
+                        }
+                    }
+                }
+                ValueExpr::Column(_) => {
+                    let Some(reader) = reader else {
+                        continue;
+                    };
+                    let direction = match column.first() {
+                        Some(Accumulator::Min { collation, .. }) => {
+                            Some((Ordering::Less, *collation))
+                        }
+                        Some(Accumulator::Max { collation, .. }) => {
+                            Some((Ordering::Greater, *collation))
+                        }
+                        _ => None,
+                    };
+                    if let Some((direction, collation)) = direction
+                        && column.len() <= group_indices.len().saturating_mul(4)
+                    {
+                        let mut pending = vec![None; column.len()];
+                        let mut touched = Vec::new();
+                        for (logical, &group) in group_indices.iter().enumerate() {
+                            let value = reader.get(logical);
+                            if value.is_null() {
+                                continue;
+                            }
+                            let better = match pending[group] {
+                                Some(index) => {
+                                    value.sort_cmp_with_encoding(
+                                        reader.get(index),
+                                        collation,
+                                        encoding,
+                                    ) == direction
+                                }
+                                None => match &column[group] {
+                                    Accumulator::Min { best, .. }
+                                    | Accumulator::Max { best, .. } => {
+                                        best.as_ref().is_none_or(|current| {
+                                            value.sort_cmp_with_encoding(
+                                                current, collation, encoding,
+                                            ) == direction
+                                        })
+                                    }
+                                    _ => continue,
+                                },
+                            };
+                            if better {
+                                if pending[group].is_none() {
+                                    touched.push(group);
+                                }
+                                pending[group] = Some(logical);
+                            }
+                        }
+                        for group in touched {
+                            let Some(logical) = pending[group].take() else {
+                                continue;
+                            };
+                            let value = reader.get(logical);
+                            match &mut column[group] {
+                                Accumulator::Min { best, .. } | Accumulator::Max { best, .. } => {
+                                    *best = Some(value.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        for (logical, &group) in group_indices.iter().enumerate() {
+                            column[group].step(reader.get(logical));
+                        }
+                    }
+                }
+                ValueExpr::ModConst(_, divisor) => {
+                    let Some(reader) = reader else {
+                        continue;
+                    };
+                    for (logical, &group) in group_indices.iter().enumerate() {
+                        let value = eval_mod(reader.get(logical), *divisor);
+                        column[group].step(&value);
+                    }
+                }
+                ValueExpr::General(_) => {
+                    unreachable!("fast path has no general aggregate expressions");
+                }
+            }
+        }
     }
 
     /// General path: materializes each row and evaluates expressions through
@@ -468,10 +818,12 @@ impl HashAggregate {
                 if self.groups.is_empty() {
                     let accumulators =
                         new_accumulators(&self.aggregates, &self.agg_collations, Some(&context))?;
-                    self.groups.push(Group {
-                        key: Vec::new(),
+                    push_group(
+                        &mut self.groups,
+                        &mut self.accumulators,
+                        Vec::new(),
                         accumulators,
-                    });
+                    );
                 }
                 0
             } else {
@@ -479,36 +831,44 @@ impl HashAggregate {
                 for (key_index, value) in key_scratch.iter().enumerate() {
                     hash = hash_value(hash, value, self.key_collations[key_index]);
                 }
-                let existing = self.buckets.get(&hash).and_then(|candidates| {
-                    candidates.iter().copied().find(|&group| {
-                        values_equal_with(
-                            &self.groups[group].key,
-                            &key_scratch,
-                            &self.key_collations,
-                            self.encoding,
-                        )
-                    })
-                });
+                let mut candidate = self.buckets.get(&hash).copied();
+                let mut existing = None;
+                while let Some(group) = candidate {
+                    if keys_equal(
+                        &self.groups[group].key,
+                        &key_scratch,
+                        &self.key_collations,
+                        self.encoding,
+                    ) {
+                        existing = Some(group);
+                        break;
+                    }
+                    candidate = self.groups[group].next_same_hash;
+                }
                 if let Some(group) = existing {
                     group
                 } else {
                     let accumulators =
                         new_accumulators(&self.aggregates, &self.agg_collations, Some(&context))?;
-                    let group = self.groups.len();
-                    self.groups.push(Group {
-                        key: key_scratch.clone(),
+                    let group = push_group(
+                        &mut self.groups,
+                        &mut self.accumulators,
+                        key_scratch.clone(),
                         accumulators,
-                    });
-                    self.buckets.entry(hash).or_default().push(group);
+                    );
+                    let previous = self.buckets.insert(hash, group);
+                    self.groups[group].next_same_hash = previous;
                     group
                 }
             };
-            for (agg_index, accumulator) in
-                self.groups[index].accumulators.iter_mut().enumerate()
-            {
-                let spec = &self.aggregates[agg_index];
-                let op = &self.agg_ops[agg_index];
+            let aggregates = &self.aggregates;
+            let agg_ops = &self.agg_ops;
+            let accumulators = &mut self.accumulators;
+            for (agg_index, column) in accumulators.iter_mut().enumerate() {
+                let spec = &aggregates[agg_index];
+                let op = &agg_ops[agg_index];
                 let value = eval_op(op, batch, logical, &context)?;
+                let accumulator = &mut column[index];
                 if let Some(separator) = &spec.separator {
                     let separator = eval::eval(separator, &context)?;
                     accumulator.step_concat(&value, Some(&separator));
@@ -524,44 +884,48 @@ impl HashAggregate {
     ///
     /// Without GROUP BY an empty input still yields one row (the aggregates'
     /// empty results); with GROUP BY it yields none.
-    pub fn finish(self) -> Result<Batch> {
+    pub fn finish(mut self) -> Result<Batch> {
         let width = self.output_width();
         let group_width = self.key_ops.len();
-        let empty_accs = if group_width == 0 && self.groups.is_empty() {
+        if group_width == 0 && self.groups.is_empty() {
             let values: Vec<Value> = Vec::new();
             let table = self.layout.table_row(&values);
             let context = RowContext::with_encoding(std::slice::from_ref(&table), self.encoding);
-            Some(new_accumulators(
-                &self.aggregates,
-                &self.agg_collations,
-                Some(&context),
-            )?)
-        } else {
-            None
-        };
-        let mut groups = self.groups;
-        if let Some(accumulators) = empty_accs {
-            groups.push(Group {
-                key: Vec::new(),
+            let accumulators =
+                new_accumulators(&self.aggregates, &self.agg_collations, Some(&context))?;
+            push_group(
+                &mut self.groups,
+                &mut self.accumulators,
+                Vec::new(),
                 accumulators,
-            });
+            );
         }
-        if groups.is_empty() {
+        let group_count = self.groups.len();
+        if group_count == 0 {
             return Ok(Batch::from_columns(vec![Vec::new(); width]));
         }
         // The scalar path sorts groups by key; the vector path must match.
         let collations = &self.key_collations;
-        groups.sort_by(|left, right| {
-            compare_values_with(&left.key, &right.key, collations, self.encoding)
+        let mut order: Vec<usize> = (0..group_count).collect();
+        order.sort_by(|&left, &right| {
+            compare_values_with(
+                &self.groups[left].key,
+                &self.groups[right].key,
+                collations,
+                self.encoding,
+            )
         });
-        let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(groups.len()); width];
-        for group in groups {
-            for (slot, value) in columns.iter_mut().zip(group.key) {
+        let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(group_count); width];
+        let mut accumulators = self.accumulators;
+        for group_index in order {
+            let key = std::mem::take(&mut self.groups[group_index].key);
+            for (slot, value) in columns.iter_mut().take(group_width).zip(key) {
                 slot.push(value);
             }
-            for (slot, accumulator) in columns.iter_mut().skip(group_width).zip(group.accumulators)
-            {
-                slot.push(accumulator.finish()?);
+            for (agg_index, accumulator_column) in accumulators.iter_mut().enumerate() {
+                let accumulator =
+                    std::mem::replace(&mut accumulator_column[group_index], Accumulator::Count(0));
+                columns[group_width + agg_index].push(accumulator.finish()?);
             }
         }
         Ok(Batch::from_columns(columns))
