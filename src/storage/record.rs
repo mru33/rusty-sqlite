@@ -984,6 +984,42 @@ fn read_serial_type(payload: &[u8], header: usize, header_size: usize) -> Result
     }
 }
 
+/// Walks the header and body of a record whose header has already been read,
+/// validating every field's bounds and calling
+/// `visit(field, serial_type, body_start, body_end)` in record order.
+///
+/// The body range is checked before `visit` is called; callers only slice
+/// `payload[body_start..body_end]` for fields they actually need.
+#[inline]
+fn walk_record_from<F>(
+    payload: &[u8],
+    header_size: usize,
+    varint_len: usize,
+    mut visit: F,
+) -> Result<()>
+where
+    F: FnMut(usize, u64, usize, usize) -> Result<()>,
+{
+    let mut header = varint_len;
+    let mut body = header_size;
+    let payload_len = payload.len();
+    let mut field = 0usize;
+    while header < header_size {
+        let (serial_type, len) = read_serial_type(payload, header, header_size)?;
+        header += len;
+        let end = body
+            .checked_add(serial_size(serial_type))
+            .ok_or(Error::InvalidDatabase("record body size overflow"))?;
+        if end > payload_len {
+            return Err(Error::InvalidDatabase("record body truncated"));
+        }
+        visit(field, serial_type, body, end)?;
+        body = end;
+        field += 1;
+    }
+    Ok(())
+}
+
 /// Parses a record payload into its values, assuming UTF-8 text.
 pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
     parse_with(payload, TextEncoding::Utf8)
@@ -1039,6 +1075,46 @@ pub struct FieldTarget {
     pub out: usize,
 }
 
+/// A borrowed view of one field inside a record payload.
+///
+/// The body bytes are borrowed directly from the record, in the database's
+/// text encoding for TEXT fields. No string or blob is allocated, so callers
+/// can inspect or compare a field before deciding to decode it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawField<'a> {
+    /// Field position in the record.
+    pub field: usize,
+    /// SQLite serial type of the field.
+    pub serial_type: u64,
+    /// Encoded body bytes, borrowed from the record payload.
+    pub bytes: &'a [u8],
+}
+
+impl RawField<'_> {
+    /// Whether this field is SQL NULL (including reserved serial types).
+    #[must_use]
+    pub fn is_null(&self) -> bool {
+        matches!(self.serial_type, 0 | 10 | 11)
+    }
+
+    /// Whether this field is TEXT.
+    #[must_use]
+    pub fn is_text(&self) -> bool {
+        self.serial_type >= 13 && self.serial_type % 2 == 1
+    }
+
+    /// Whether this field is BLOB.
+    #[must_use]
+    pub fn is_blob(&self) -> bool {
+        self.serial_type >= 12 && self.serial_type % 2 == 0
+    }
+
+    /// Decodes this field into a value, decoding TEXT from `encoding`.
+    pub fn decode(&self, encoding: TextEncoding) -> Result<Value> {
+        decode(self.serial_type, self.bytes, encoding)
+    }
+}
+
 /// Decodes only the requested fields of a record payload, assuming UTF-8
 /// text.
 ///
@@ -1059,37 +1135,6 @@ pub fn decode_projected_with(
 ) -> Result<()> {
     let (header_size, varint_len) = read_header_size(payload)?;
 
-    // The overwhelmingly common case is a single requested field (including
-    // every single-column projection and filter). Walk and validate the
-    // header/body once, decoding only that field.
-    if let [target] = targets {
-        if target.out >= out.len() {
-            return Err(Error::InvalidDatabase(
-                "projected decode output slot out of range",
-            ));
-        }
-        let mut header = varint_len;
-        let mut body = header_size;
-        let payload_len = payload.len();
-        let mut field = 0;
-        while header < header_size {
-            let (serial_type, len) = read_serial_type(payload, header, header_size)?;
-            header += len;
-            let end = body
-                .checked_add(serial_size(serial_type))
-                .ok_or(Error::InvalidDatabase("record body size overflow"))?;
-            if end > payload_len {
-                return Err(Error::InvalidDatabase("record body truncated"));
-            }
-            if field == target.field {
-                out[target.out] = decode(serial_type, &payload[body..end], encoding)?;
-            }
-            body = end;
-            field += 1;
-        }
-        return Ok(());
-    }
-
     // Validate every slot once, even for fields the record does not have.
     if targets.iter().any(|target| target.out >= out.len()) {
         return Err(Error::InvalidDatabase(
@@ -1097,71 +1142,131 @@ pub fn decode_projected_with(
         ));
     }
 
-    if targets.is_empty() {
-        let mut header = varint_len;
-        let mut body = header_size;
-        let payload_len = payload.len();
-        while header < header_size {
-            let (serial_type, len) = read_serial_type(payload, header, header_size)?;
-            header += len;
-            let end = body
-                .checked_add(serial_size(serial_type))
-                .ok_or(Error::InvalidDatabase("record body size overflow"))?;
-            if end > payload_len {
-                return Err(Error::InvalidDatabase("record body truncated"));
-            }
-            body = end;
-        }
-        return Ok(());
-    }
-
-    let mut header = varint_len;
-    let mut body = header_size;
-    let payload_len = payload.len();
-    let mut field = 0;
     // Sorted targets (the common identity projection) advance a cursor
     // instead of rescanning the list for every field.
     let sorted = targets
         .windows(2)
         .all(|pair| pair[0].field <= pair[1].field);
-    let mut cursor = 0;
-    while header < header_size {
-        let (serial_type, len) = read_serial_type(payload, header, header_size)?;
-        header += len;
-        let end = body
-            .checked_add(serial_size(serial_type))
-            .ok_or(Error::InvalidDatabase("record body size overflow"))?;
-        if end > payload_len {
-            return Err(Error::InvalidDatabase("record body truncated"));
-        }
+    let mut cursor = 0usize;
+    walk_record_from(payload, header_size, varint_len, |field, serial_type, start, end| {
         if sorted {
-            let start = cursor;
+            let begin = cursor;
             while cursor < targets.len() && targets[cursor].field == field {
                 cursor += 1;
             }
-            if start != cursor {
+            if begin != cursor {
                 assign_targets(
-                    &targets[start..cursor],
+                    &targets[begin..cursor],
                     out,
                     serial_type,
-                    &payload[body..end],
+                    &payload[start..end],
                     encoding,
                 )?;
             }
-        } else {
+        } else if targets.iter().any(|target| target.field == field) {
             assign_filtered_targets(
                 targets,
                 field,
                 out,
                 serial_type,
-                &payload[body..end],
+                &payload[start..end],
                 encoding,
             )?;
         }
-        body = end;
-        field += 1;
-    }
-    Ok(())
+        Ok(())
+    })
+}
+
+/// Projects selected fields of a record payload into `out[target.out]`,
+/// decoding TEXT from `encoding`.
+///
+/// This is [`decode_projected_with`] with the encoding next to the payload,
+/// for callers such as predicate prefilters and key projections. Skipped
+/// fields only advance the body offset and their body slices are never
+/// materialized or decoded. The whole record is validated even when
+/// `targets` is empty or names only absent trailing fields; absent targets
+/// leave their output slots untouched.
+pub fn project_fields(
+    payload: &[u8],
+    encoding: TextEncoding,
+    targets: &[FieldTarget],
+    out: &mut [Value],
+) -> Result<()> {
+    decode_projected_with(payload, targets, out, encoding)
+}
+
+/// Visits the selected fields of a record payload without allocating.
+///
+/// `visit` is called once per matching target, in record field order, with
+/// the target and a borrowed [`RawField`]. Fields that no target names are
+/// skipped without slicing their body or decoding them. Every field in the
+/// record is still bounds-checked, so malformed or truncated records fail
+/// even when the requested field is absent or `targets` is empty.
+pub fn visit_fields<'a, F>(
+    payload: &'a [u8],
+    targets: &[FieldTarget],
+    mut visit: F,
+) -> Result<()>
+where
+    F: FnMut(FieldTarget, RawField<'a>) -> Result<()>,
+{
+    let (header_size, varint_len) = read_header_size(payload)?;
+    let sorted = targets
+        .windows(2)
+        .all(|pair| pair[0].field <= pair[1].field);
+    let mut cursor = 0usize;
+    walk_record_from(payload, header_size, varint_len, |field, serial_type, start, end| {
+        if sorted {
+            let begin = cursor;
+            while cursor < targets.len() && targets[cursor].field == field {
+                cursor += 1;
+            }
+            for target in &targets[begin..cursor] {
+                visit(
+                    *target,
+                    RawField {
+                        field,
+                        serial_type,
+                        bytes: &payload[start..end],
+                    },
+                )?;
+            }
+        } else if targets.iter().any(|target| target.field == field) {
+            let bytes = &payload[start..end];
+            for target in targets.iter().filter(|target| target.field == field) {
+                visit(
+                    *target,
+                    RawField {
+                        field,
+                        serial_type,
+                        bytes,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Returns the encoded body of one field without allocating, or `None` when
+/// the record has fewer fields.
+///
+/// The whole record is validated, including fields after `field`.
+pub fn raw_field<'a>(payload: &'a [u8], field: usize) -> Result<Option<RawField<'a>>> {
+    let mut found = None;
+    visit_fields(payload, &[FieldTarget { field, out: 0 }], |_, raw| {
+        found = Some(raw);
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Byte length of one field's encoded body, or `None` when the record has
+/// fewer fields.
+///
+/// The whole record is validated, including fields after `field`.
+pub fn field_len(payload: &[u8], field: usize) -> Result<Option<usize>> {
+    Ok(raw_field(payload, field)?.map(|raw| raw.bytes.len()))
 }
 
 /// Decodes one field once and writes it to every matching target slot.
@@ -1320,21 +1425,20 @@ pub fn decode_text(bytes: &[u8], encoding: TextEncoding) -> Result<String> {
 /// Converts UTF-16 bytes to UTF-8 the way SQLite does.
 fn decode_utf16(bytes: &[u8], unit: impl Fn([u8; 2]) -> u16) -> String {
     let mut out = String::with_capacity(bytes.len());
-    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().copied().map(unit).collect();
-    let mut index = 0;
-    while index < units.len() {
-        let unit = units[index];
-        index += 1;
-        let code = if (0xD800..=0xDFFF).contains(&unit) {
+    let mut units = bytes.as_chunks::<2>().0.iter();
+    while let Some(first) = units.next() {
+        let code_unit = unit(*first);
+        let code = if (0xD800..=0xDFFF).contains(&code_unit) {
             // SQLite combines any surrogate with the following unit without
             // checking that it is the matching half of a pair; a surrogate
             // with nothing after it becomes the replacement character.
-            units.get(index).map(|next| {
-                index += 1;
-                0x1_0000 + (u32::from(unit & 0x3FF) << 10) + u32::from(next & 0x3FF)
+            units.next().map(|next| {
+                0x1_0000
+                    + (u32::from(code_unit & 0x3FF) << 10)
+                    + u32::from(unit(*next) & 0x3FF)
             })
         } else {
-            Some(u32::from(unit))
+            Some(u32::from(code_unit))
         };
         out.push(code.and_then(char::from_u32).unwrap_or('\u{FFFD}'));
     }
@@ -2158,5 +2262,308 @@ mod tests {
         let mut out = vec![sentinel.clone(), sentinel];
         decode_projected(&payload, &targets, &mut out).unwrap();
         assert_eq!(out, vec![Value::Integer(5), Value::Text("sentinel".into())]);
+    }
+
+    fn invalid_message<T: std::fmt::Debug>(result: Result<T>) -> &'static str {
+        match result {
+            Err(Error::InvalidDatabase(message)) => message,
+            other => panic!("expected InvalidDatabase, got {other:?}"),
+        }
+    }
+
+    fn assert_invalid<T: std::fmt::Debug>(result: Result<T>, expected: &str) {
+        assert_eq!(invalid_message(result), expected);
+    }
+
+    #[test]
+    fn raw_field_access_matches_parse_for_every_serial_type() {
+        // Values chosen so `encode` emits every integer width (serial types
+        // 1..=6), the 0/1 shortcuts (8, 9), REAL (7), TEXT and BLOB.
+        let values = vec![
+            Value::Null,
+            Value::Integer(0),
+            Value::Integer(1),
+            Value::Integer(-1),
+            Value::Integer(300),
+            Value::Integer(-70_000),
+            Value::Integer(1_000_000),
+            Value::Integer(1 << 40),
+            Value::Integer(i64::MIN),
+            Value::Real(1.5),
+            Value::Text("hello".into()),
+            Value::Blob(vec![0, 1, 2]),
+        ];
+        for encoding in [
+            TextEncoding::Utf8,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ] {
+            let payload = encode_with(&values, encoding);
+            let parsed = parse_with(&payload, encoding).unwrap();
+
+            for (field, expected) in parsed.iter().enumerate() {
+                let raw = raw_field(&payload, field).unwrap().unwrap();
+                assert_eq!(raw.field, field);
+                assert_eq!(
+                    field_len(&payload, field).unwrap(),
+                    Some(raw.bytes.len()),
+                    "{encoding:?} field {field}"
+                );
+                assert_eq!(raw.decode(encoding).unwrap(), *expected);
+                assert_eq!(raw.is_null(), matches!(expected, Value::Null));
+                assert_eq!(raw.is_blob(), matches!(expected, Value::Blob(_)));
+                assert_eq!(raw.is_text(), matches!(expected, Value::Text(_)));
+            }
+
+            // Missing trailing fields are absent, not errors.
+            assert!(raw_field(&payload, values.len()).unwrap().is_none());
+            assert_eq!(field_len(&payload, values.len() + 5).unwrap(), None);
+
+            // `project_fields` writes the same values as a full parse.
+            let targets: Vec<FieldTarget> = (0..values.len())
+                .map(|field| FieldTarget { field, out: field })
+                .collect();
+            let mut out = vec![Value::Null; values.len()];
+            project_fields(&payload, encoding, &targets, &mut out).unwrap();
+            assert_eq!(out, parsed);
+
+            // `visit_fields` visits every requested field once, in record
+            // order, with the same borrowed bytes.
+            let mut visited = Vec::new();
+            visit_fields(&payload, &targets, |target, raw| {
+                visited.push((target, raw));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(visited.len(), values.len());
+            for (field, (target, raw)) in visited.into_iter().enumerate() {
+                assert_eq!(target, FieldTarget { field, out: field });
+                assert_eq!(raw.field, field);
+                assert_eq!(raw.decode(encoding).unwrap(), parsed[field]);
+            }
+        }
+    }
+
+    #[test]
+    fn raw_field_classifies_reserved_and_empty_serial_types() {
+        // Serial types 0/10/11 are NULL, 12 is the empty blob, 13 is empty
+        // text, and 7 is an eight-byte real.
+        let payload = record(&[0, 10, 11, 12, 13, 7], &[0; 8]);
+        let parsed = parse(&payload).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Blob(Vec::new()),
+                Value::Text(String::new()),
+                Value::Real(0.0),
+            ]
+        );
+        for field in 0..3 {
+            let raw = raw_field(&payload, field).unwrap().unwrap();
+            assert!(raw.is_null() && !raw.is_text() && !raw.is_blob());
+            assert_eq!(raw.bytes, &[]);
+        }
+        let blob = raw_field(&payload, 3).unwrap().unwrap();
+        assert!(blob.is_blob() && !blob.is_null() && !blob.is_text());
+        assert_eq!(blob.bytes, &[]);
+
+        let text = raw_field(&payload, 4).unwrap().unwrap();
+        assert!(text.is_text() && !text.is_blob() && !text.is_null());
+        assert_eq!(text.bytes, &[]);
+
+        let real = raw_field(&payload, 5).unwrap().unwrap();
+        assert!(!real.is_text() && !real.is_blob() && !real.is_null());
+        assert_eq!(real.bytes.len(), 8);
+        assert_eq!(real.decode(TextEncoding::Utf8).unwrap(), Value::Real(0.0));
+    }
+
+    #[test]
+    fn visit_fields_handles_out_of_order_duplicate_and_missing_targets() {
+        let values = vec![
+            Value::Integer(7),
+            Value::Real(3.5),
+            Value::Text("hi".into()),
+            Value::Blob(vec![0xaa, 0x00]),
+            Value::Null,
+        ];
+        let payload = encode(&values);
+
+        // Out-of-order targets, a repeated field going to two slots, and a
+        // missing trailing field.
+        let targets = [
+            FieldTarget { field: 3, out: 2 },
+            FieldTarget { field: 1, out: 0 },
+            FieldTarget { field: 9, out: 3 },
+            FieldTarget { field: 1, out: 1 },
+        ];
+        let mut seen = Vec::new();
+        visit_fields(&payload, &targets, |target, raw| {
+            seen.push((target, raw.field, raw.bytes.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        // Fields are visited in record order; within a field, targets keep
+        // their input order. Field 9 is absent and never visited.
+        assert_eq!(
+            seen,
+            vec![
+                (FieldTarget { field: 1, out: 0 }, 1, 3.5f64.to_be_bytes().to_vec()),
+                (FieldTarget { field: 1, out: 1 }, 1, 3.5f64.to_be_bytes().to_vec()),
+                (
+                    FieldTarget { field: 3, out: 2 },
+                    3,
+                    vec![0xaa, 0x00]
+                ),
+            ]
+        );
+
+        // The same targets through `project_fields`; field 9 leaves its slot
+        // untouched and the repeated field fills both slots.
+        let sentinel = Value::Text("sentinel".into());
+        let mut out = vec![sentinel.clone(), sentinel.clone(), sentinel.clone(), sentinel];
+        project_fields(&payload, TextEncoding::Utf8, &targets, &mut out).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                values[1].clone(),
+                values[1].clone(),
+                values[3].clone(),
+                Value::Text("sentinel".into()),
+            ]
+        );
+
+        // Sorted targets still write shared output slots in record order, so
+        // the later field wins.
+        let targets = [
+            FieldTarget { field: 1, out: 0 },
+            FieldTarget { field: 3, out: 0 },
+            FieldTarget { field: 0, out: 1 },
+        ];
+        let mut out = vec![Value::Null; 2];
+        project_fields(&payload, TextEncoding::Utf8, &targets, &mut out).unwrap();
+        assert_eq!(out, vec![values[3].clone(), values[0].clone()]);
+    }
+
+    #[test]
+    fn visit_fields_propagates_visitor_errors() {
+        let payload = encode(&[Value::Integer(1), Value::Integer(2)]);
+        let targets = [
+            FieldTarget { field: 0, out: 0 },
+            FieldTarget { field: 1, out: 1 },
+        ];
+        let mut visits = 0;
+        let result = visit_fields(&payload, &targets, |target, _| {
+            visits += 1;
+            if target.field == 0 {
+                Err(Error::Unsupported("stop here"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(result, Err(Error::Unsupported("stop here"))));
+        assert_eq!(visits, 1);
+    }
+
+    #[test]
+    fn raw_and_projected_apis_preserve_record_errors() {
+        // (payload, expected message) covering malformed headers, a serial
+        // type varint crossing the header end, a truncated body and an
+        // empty payload.
+        let cases: [(&[u8], &str); 5] = [
+            (&[], "truncated varint"),
+            (&[0x00], "record header size out of range"),
+            (&[0x05, 0x00], "record header size out of range"),
+            (&[0x02, 0x80, 0x01, 0x2a], "truncated varint"),
+            (&[0x02, 0x04, 0x00], "record body truncated"),
+        ];
+        let targets = [FieldTarget { field: 0, out: 0 }];
+        for (payload, expected) in cases {
+            assert_invalid(parse(payload), expected);
+            assert_invalid(parse_with(payload, TextEncoding::Utf8), expected);
+            assert_invalid(
+                decode_projected(payload, &targets, &mut [Value::Null]),
+                expected,
+            );
+            assert_invalid(
+                decode_projected(payload, &[], &mut []),
+                expected,
+            );
+            assert_invalid(
+                project_fields(
+                    payload,
+                    TextEncoding::Utf8,
+                    &targets,
+                    &mut [Value::Null],
+                ),
+                expected,
+            );
+            assert_invalid(
+                project_fields(payload, TextEncoding::Utf8, &[], &mut []),
+                expected,
+            );
+            assert_invalid(raw_field(payload, 0), expected);
+            assert_invalid(field_len(payload, 0), expected);
+            assert_invalid(
+                visit_fields(payload, &[], |_, _| panic!("must not visit")),
+                expected,
+            );
+            assert_invalid(
+                visit_fields(payload, &targets, |_, _| panic!("must not visit")),
+                expected,
+            );
+        }
+
+        // Slot validation happens after the header check, matching
+        // `decode_projected`: a bad slot on a well-formed record reports the
+        // slot, while a malformed header is reported first.
+        let bad_slot = [FieldTarget { field: 0, out: 1 }];
+        assert_invalid(
+            project_fields(
+                &[0x02, 0x00],
+                TextEncoding::Utf8,
+                &bad_slot,
+                &mut [Value::Null],
+            ),
+            "projected decode output slot out of range",
+        );
+        assert_invalid(
+            project_fields(&[0x00], TextEncoding::Utf8, &bad_slot, &mut [Value::Null]),
+            "record header size out of range",
+        );
+    }
+
+    #[test]
+    fn empty_targets_still_validate_the_whole_record() {
+        // A valid record with no requested fields succeeds without visiting.
+        let payload = encode(&[Value::Text("hello".into()), Value::Integer(3)]);
+        let mut visits = 0;
+        visit_fields(&payload, &[], |_, _| {
+            visits += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(visits, 0);
+        assert_invalid(
+            visit_fields(&[0x02, 0x04, 0x00], &[], |_, _| panic!("must not visit")),
+            "record body truncated",
+        );
+    }
+
+    #[test]
+    fn raw_text_field_reports_invalid_utf8_when_decoded() {
+        // serial = 13 + 2 * len for TEXT; the body is invalid UTF-8.
+        let payload = [0x02, 15, 0x80];
+        let raw = raw_field(&payload, 0).unwrap().unwrap();
+        assert!(raw.is_text());
+        assert_eq!(raw.bytes, &[0x80]);
+        assert!(matches!(
+            raw.decode(TextEncoding::Utf8),
+            Err(Error::Unsupported("non-UTF-8 text"))
+        ));
+        // The raw access itself does not decode the text.
+        assert_eq!(field_len(&payload, 0).unwrap(), Some(1));
     }
 }
