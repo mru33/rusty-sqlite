@@ -4,11 +4,11 @@ use crate::{
     error::Result,
     exec::{
         batch::Batch,
-        eval::{self, RowContext},
+        eval::{self, RowContext, TableRow},
         vector::{ColumnLayout, batch_row_values_into},
     },
-    sql::ast::Expr,
-    storage::record::{Value, current_text_encoding},
+    sql::ast::{BinaryOp, Expr, Literal},
+    storage::record::{Affinity, Collation, Value, current_text_encoding},
 };
 
 /// Evaluates one expression per output column for every row.
@@ -31,29 +31,22 @@ impl Project {
     }
 
     /// Projects a batch.
+    #[allow(clippy::too_many_lines)]
     pub fn apply(&self, batch: &Batch, layout: &ColumnLayout) -> Result<Batch> {
-        if !self.expressions.is_empty() {
-            let mut indices = Vec::with_capacity(self.expressions.len());
-            let mut all_direct = true;
-            for expression in &self.expressions {
-                match direct_column_index(expression, layout) {
-                    Some(index) if index < batch.width() => indices.push(index),
-                    _ => {
-                        all_direct = false;
-                        break;
-                    }
-                }
-            }
-            if all_direct {
-                return Ok(batch.project_columns(&indices));
-            }
-        }
-
         let direct: Vec<Option<usize>> = self
             .expressions
             .iter()
             .map(|expression| direct_column_index(expression, layout))
             .collect();
+        if !self.expressions.is_empty()
+            && direct
+                .iter()
+                .all(|index| index.is_some_and(|index| index < batch.width()))
+        {
+            let indices: Vec<usize> = direct.iter().flatten().copied().collect();
+            return Ok(batch.project_columns(&indices));
+        }
+
         let mut needed = Vec::new();
         let mut all_columns = false;
         for (expression, index) in self.expressions.iter().zip(&direct) {
@@ -66,44 +59,175 @@ impl Project {
         } else {
             needed.sort_unstable();
             needed.dedup();
-            needed.retain(|&index| index < batch.width());
         }
 
+        let selection = batch.selection();
+        let direct_columns: Vec<Option<&[Value]>> = direct
+            .iter()
+            .map(|index| index.and_then(|index| batch.physical_column(index)))
+            .collect();
+        let fast: Vec<FastExpr<'_>> = self
+            .expressions
+            .iter()
+            .zip(&direct)
+            .map(|(expression, index)| {
+                if index.is_none() {
+                    FastExpr::compile(expression, layout, batch)
+                } else {
+                    FastExpr::Eval
+                }
+            })
+            .collect();
         let mut columns: Vec<Vec<Value>> =
             vec![Vec::with_capacity(batch.len()); self.expressions.len()];
         let encoding = current_text_encoding();
-        let mut values = vec![Value::Null; batch.width()];
-        for logical in 0..batch.len() {
-            if all_columns {
+
+        if all_columns {
+            let mut values = Vec::with_capacity(batch.width());
+            for (logical, &selected) in selection.iter().enumerate() {
                 batch_row_values_into(batch, logical, &mut values);
-            } else {
-                for &index in &needed {
-                    values[index] = batch.value(index, logical).cloned().unwrap_or(Value::Null);
-                }
+                let table = table_row(
+                    layout,
+                    &layout.columns,
+                    &values,
+                    &layout.collations,
+                    &layout.affinities,
+                );
+                project_row(
+                    self,
+                    &direct,
+                    &direct_columns,
+                    &fast,
+                    selected as usize,
+                    &mut columns,
+                    &table,
+                    encoding,
+                )?;
             }
-            let table = crate::exec::eval::TableRow {
-                name: &layout.table,
-                columns: &layout.columns,
-                values: &values,
-                collations: &layout.collations,
-                affinities: &layout.affinities,
-                rowid: None,
-                has_rowid: false,
-                hidden: &[],
-                merged: Vec::new(),
-                aux: None,
+        } else if needed.is_empty() {
+            for &selected in selection {
+                let table = table_row(layout, &[], &[], &[], &[]);
+                project_row(
+                    self,
+                    &direct,
+                    &direct_columns,
+                    &fast,
+                    selected as usize,
+                    &mut columns,
+                    &table,
+                    encoding,
+                )?;
+            }
+        } else if needed.len() == 1 {
+            let index = needed[0];
+            let table_columns = std::slice::from_ref(&layout.columns[index]);
+            let collations: &[Collation] = layout
+                .collations
+                .get(index)
+                .map_or(&[], std::slice::from_ref);
+            let affinities: &[Affinity] = layout
+                .affinities
+                .get(index)
+                .map_or(&[], std::slice::from_ref);
+            let source = if index < batch.width() {
+                batch.physical_column(index)
+            } else {
+                None
             };
-            let context = RowContext::with_encoding(std::slice::from_ref(&table), encoding);
-            for ((column, expression), index) in columns
-                .iter_mut()
-                .zip(&self.expressions)
-                .zip(&direct)
-            {
-                let value = match index {
-                    Some(index) => batch.value(*index, logical).cloned().unwrap_or(Value::Null),
-                    None => eval::eval(expression, &context)?,
-                };
-                column.push(value);
+            let null = Value::Null;
+            for &selected in selection {
+                let physical = selected as usize;
+                let value = source
+                    .and_then(|column| column.get(physical))
+                    .unwrap_or(&null);
+                let table = table_row(
+                    layout,
+                    table_columns,
+                    std::slice::from_ref(value),
+                    collations,
+                    affinities,
+                );
+                project_row(
+                    self,
+                    &direct,
+                    &direct_columns,
+                    &fast,
+                    physical,
+                    &mut columns,
+                    &table,
+                    encoding,
+                )?;
+            }
+        } else if layout.collations.len() == layout.columns.len()
+            && layout.affinities.len() == layout.columns.len()
+        {
+            let table_columns: Vec<String> = needed
+                .iter()
+                .map(|&index| layout.columns[index].clone())
+                .collect();
+            let collations: Vec<_> = needed
+                .iter()
+                .map(|&index| layout.collations[index])
+                .collect();
+            let affinities: Vec<_> = needed
+                .iter()
+                .map(|&index| layout.affinities[index])
+                .collect();
+            let sources: Vec<Option<&[Value]>> = needed
+                .iter()
+                .map(|&index| {
+                    if index < batch.width() {
+                        batch.physical_column(index)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut values = vec![Value::Null; needed.len()];
+            for &selected in selection {
+                let physical = selected as usize;
+                for (slot, source) in sources.iter().enumerate() {
+                    if let Some(column) = source {
+                        values[slot] = column.get(physical).cloned().unwrap_or(Value::Null);
+                    }
+                }
+                let table = table_row(layout, &table_columns, &values, &collations, &affinities);
+                project_row(
+                    self,
+                    &direct,
+                    &direct_columns,
+                    &fast,
+                    physical,
+                    &mut columns,
+                    &table,
+                    encoding,
+                )?;
+            }
+        } else {
+            let mut values = vec![Value::Null; batch.width()];
+            for (logical, &selected) in selection.iter().enumerate() {
+                for &index in &needed {
+                    if let Some(slot) = values.get_mut(index) {
+                        *slot = batch.value(index, logical).cloned().unwrap_or(Value::Null);
+                    }
+                }
+                let table = table_row(
+                    layout,
+                    &layout.columns,
+                    &values,
+                    &layout.collations,
+                    &layout.affinities,
+                );
+                project_row(
+                    self,
+                    &direct,
+                    &direct_columns,
+                    &fast,
+                    selected as usize,
+                    &mut columns,
+                    &table,
+                    encoding,
+                )?;
             }
         }
         Ok(Batch::from_columns(columns))
@@ -134,6 +258,201 @@ impl Project {
         }
         self.apply(&batch, layout)
     }
+}
+
+/// Builds the evaluation view of one row.
+fn table_row<'a>(
+    layout: &'a ColumnLayout,
+    columns: &'a [String],
+    values: &'a [Value],
+    collations: &'a [Collation],
+    affinities: &'a [Affinity],
+) -> TableRow<'a> {
+    TableRow {
+        name: &layout.table,
+        columns,
+        values,
+        collations,
+        affinities,
+        rowid: None,
+        has_rowid: false,
+        hidden: &[],
+        merged: Vec::new(),
+        aux: None,
+    }
+}
+
+/// Evaluates every output expression for one row and appends to the columns.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn project_row(
+    project: &Project,
+    direct: &[Option<usize>],
+    direct_columns: &[Option<&[Value]>],
+    fast: &[FastExpr<'_>],
+    physical: usize,
+    columns: &mut [Vec<Value>],
+    table: &TableRow<'_>,
+    encoding: crate::storage::pager::TextEncoding,
+) -> Result<()> {
+    let context = RowContext::with_encoding(std::slice::from_ref(table), encoding);
+    for (output, expression) in project.expressions.iter().enumerate() {
+        let value = if direct[output].is_some() {
+            direct_columns[output]
+                .and_then(|column| column.get(physical))
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else if let Some(value) = fast[output].eval(physical) {
+            value
+        } else {
+            eval::eval(expression, &context)?
+        };
+        columns[output].push(value);
+    }
+    Ok(())
+}
+
+/// A simple operand whose value can be read straight from the batch.
+enum FastOperand<'a> {
+    /// A layout column and its physical column, or `None` when the batch
+    /// does not have that column (which evaluates as NULL).
+    Column(Option<&'a [Value]>),
+    /// An integer literal.
+    Integer(i64),
+}
+
+/// An expression shape evaluated without the generic evaluator.
+///
+/// Only plain integer arithmetic is handled; anything else, including a
+/// column value that is not an integer, falls back to [`eval::eval`].
+enum FastExpr<'a> {
+    Eval,
+    Arithmetic {
+        left: FastOperand<'a>,
+        op: BinaryOp,
+        right: FastOperand<'a>,
+    },
+}
+
+impl<'a> FastExpr<'a> {
+    fn compile(expression: &Expr, layout: &ColumnLayout, batch: &'a Batch) -> Self {
+        let expression = strip_parentheses(expression);
+        let Expr::Binary { left, op, right } = expression else {
+            return Self::Eval;
+        };
+        if !matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
+        ) {
+            return Self::Eval;
+        }
+        let (Some(left), Some(right)) = (
+            FastOperand::compile(left, layout, batch),
+            FastOperand::compile(right, layout, batch),
+        ) else {
+            return Self::Eval;
+        };
+        Self::Arithmetic {
+            left,
+            op: *op,
+            right,
+        }
+    }
+
+    fn eval(&self, physical: usize) -> Option<Value> {
+        match self {
+            Self::Eval => None,
+            Self::Arithmetic { left, op, right } => {
+                let left = left.integer(physical)?;
+                let right = right.integer(physical)?;
+                let (IntOperand::Integer(left), IntOperand::Integer(right)) = (left, right) else {
+                    return Some(Value::Null);
+                };
+                arithmetic(*op, left, right)
+            }
+        }
+    }
+}
+
+/// The integer value of an operand, or NULL when the cell is NULL or absent.
+enum IntOperand {
+    Null,
+    Integer(i64),
+}
+
+impl<'a> FastOperand<'a> {
+    fn compile(expression: &Expr, layout: &ColumnLayout, batch: &'a Batch) -> Option<Self> {
+        let expression = strip_parentheses(expression);
+        match expression {
+            Expr::Column { .. } => {
+                let index = direct_column_index(expression, layout)?;
+                let column = if index < batch.width() {
+                    batch.physical_column(index)
+                } else {
+                    None
+                };
+                Some(Self::Column(column))
+            }
+            Expr::Literal(Literal::Integer(value)) => Some(Self::Integer(*value)),
+            _ => None,
+        }
+    }
+
+    /// The operand as an integer, or `None` when it must fall back to eval.
+    fn integer(&self, physical: usize) -> Option<IntOperand> {
+        match self {
+            Self::Column(None) => Some(IntOperand::Null),
+            Self::Column(Some(column)) => match column.get(physical) {
+                Some(Value::Integer(value)) => Some(IntOperand::Integer(*value)),
+                Some(Value::Null) | None => Some(IntOperand::Null),
+                _ => None,
+            },
+            Self::Integer(value) => Some(IntOperand::Integer(*value)),
+        }
+    }
+}
+
+/// Integer arithmetic matching [`eval::eval`].
+fn arithmetic(op: BinaryOp, left: i64, right: i64) -> Option<Value> {
+    if op == BinaryOp::Rem {
+        if right == 0 {
+            return Some(Value::Null);
+        }
+        return Some(Value::Integer(left.wrapping_rem(right)));
+    }
+    if op == BinaryOp::Div && right == 0 {
+        return Some(Value::Null);
+    }
+    let integer = match op {
+        BinaryOp::Add => left.checked_add(right),
+        BinaryOp::Sub => left.checked_sub(right),
+        BinaryOp::Mul => left.checked_mul(right),
+        BinaryOp::Div => left.checked_div(right),
+        _ => return None,
+    };
+    Some(if let Some(value) = integer {
+        Value::Integer(value)
+    } else {
+        let real = match op {
+            BinaryOp::Add => left as f64 + right as f64,
+            BinaryOp::Sub => left as f64 - right as f64,
+            BinaryOp::Mul => left as f64 * right as f64,
+            BinaryOp::Div => left as f64 / right as f64,
+            _ => return None,
+        };
+        if real.is_nan() {
+            Value::Null
+        } else {
+            Value::Real(real)
+        }
+    })
+}
+
+fn strip_parentheses(mut expression: &Expr) -> &Expr {
+    while let Expr::Parenthesized(inner) = expression {
+        expression = inner;
+    }
+    expression
 }
 
 /// Collects the layout columns an expression may read.
@@ -478,6 +797,325 @@ mod tests {
             vec![
                 vec![Value::Null, Value::Integer(1)],
                 vec![Value::Null, Value::Integer(2)],
+            ]
+        );
+    }
+
+    fn eval_rows(expression: &Expr, layout: &ColumnLayout, rows: &[Vec<Value>]) -> Vec<Vec<Value>> {
+        let encoding = current_text_encoding();
+        rows.iter()
+            .map(|row| {
+                let table = TableRow {
+                    name: &layout.table,
+                    columns: &layout.columns,
+                    values: row,
+                    collations: &layout.collations,
+                    affinities: &layout.affinities,
+                    rowid: None,
+                    has_rowid: false,
+                    hidden: &[],
+                    merged: Vec::new(),
+                    aux: None,
+                };
+                let context = RowContext::with_encoding(std::slice::from_ref(&table), encoding);
+                vec![eval::eval(expression, &context).unwrap()]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mixed_integer_arithmetic_matches_eval_for_all_operators() {
+        let layout = layout();
+        let rows = vec![
+            vec![
+                Value::Integer(7),
+                Value::Integer(2),
+                Value::Text("a".into()),
+            ],
+            vec![
+                Value::Integer(-7),
+                Value::Integer(2),
+                Value::Text("b".into()),
+            ],
+            vec![
+                Value::Integer(i64::MAX),
+                Value::Integer(1),
+                Value::Text("c".into()),
+            ],
+            vec![
+                Value::Integer(1),
+                Value::Integer(0),
+                Value::Text("d".into()),
+            ],
+            vec![
+                Value::Integer(i64::MIN),
+                Value::Integer(-1),
+                Value::Text("e".into()),
+            ],
+        ];
+        let batch = Batch::from_rows(&rows);
+        for op in [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::Rem,
+        ] {
+            let expression = Expr::Binary {
+                left: Box::new(column("a")),
+                op,
+                right: Box::new(column("b")),
+            };
+            let output = Project::new(vec![expression.clone()])
+                .apply(&batch, &layout)
+                .unwrap();
+            assert_eq!(output.rows(), eval_rows(&expression, &layout, &rows));
+        }
+    }
+
+    #[test]
+    fn mixed_integer_arithmetic_falls_back_for_non_integer_values() {
+        let layout = layout();
+        let rows = vec![
+            vec![
+                Value::Integer(5),
+                Value::Integer(1),
+                Value::Text("a".into()),
+            ],
+            vec![
+                Value::Text("12".into()),
+                Value::Integer(1),
+                Value::Text("b".into()),
+            ],
+            vec![Value::Real(1.5), Value::Integer(1), Value::Text("c".into())],
+            vec![Value::Null, Value::Integer(1), Value::Text("d".into())],
+            vec![
+                Value::Text("abc".into()),
+                Value::Integer(1),
+                Value::Text("e".into()),
+            ],
+        ];
+        let batch = Batch::from_rows(&rows);
+        for expression in [
+            Expr::Binary {
+                left: Box::new(column("a")),
+                op: BinaryOp::Add,
+                right: Box::new(Expr::Literal(Literal::Integer(1))),
+            },
+            Expr::Binary {
+                left: Box::new(Expr::Literal(Literal::Integer(10))),
+                op: BinaryOp::Sub,
+                right: Box::new(column("a")),
+            },
+            Expr::Binary {
+                left: Box::new(column("a")),
+                op: BinaryOp::Div,
+                right: Box::new(column("b")),
+            },
+        ] {
+            let output = Project::new(vec![expression.clone()])
+                .apply(&batch, &layout)
+                .unwrap();
+            assert_eq!(output.rows(), eval_rows(&expression, &layout, &rows));
+        }
+    }
+
+    #[test]
+    fn mixed_projection_preserves_selection_for_borrowed_and_fast_columns() {
+        let batch = Batch::from_rows(&[
+            vec![Value::Integer(1), Value::Text("a".into())],
+            vec![Value::Integer(2), Value::Text("b".into())],
+            vec![Value::Integer(3), Value::Text("c".into())],
+        ])
+        .filter(&[true, true, true])
+        .take(&[0, 2]);
+        let project = Project::new(vec![
+            Expr::Binary {
+                left: Box::new(column("a")),
+                op: BinaryOp::Add,
+                right: Box::new(Expr::Literal(Literal::Integer(1))),
+            },
+            column("b"),
+        ]);
+        let output = project.apply(&batch, &layout()).unwrap();
+        assert_eq!(
+            output.rows(),
+            vec![
+                vec![Value::Integer(2), Value::Text("a".into())],
+                vec![Value::Integer(4), Value::Text("c".into())],
+            ]
+        );
+        let expected = vec![
+            vec![Value::Integer(2), Value::Text("a".into())],
+            vec![Value::Integer(4), Value::Text("c".into())],
+        ];
+        let owned = project.apply_owned(batch, &layout()).unwrap();
+        assert_eq!(owned.rows(), expected);
+        assert_eq!(owned.into_rows(), expected);
+    }
+
+    #[test]
+    fn mixed_projection_preserves_collation_and_affinity_for_subset_of_columns() {
+        let layout = ColumnLayout {
+            table: "t".to_owned(),
+            columns: vec!["a".into(), "b".into(), "c".into()],
+            collations: vec![Collation::Binary, Collation::NoCase, Collation::Binary],
+            affinities: vec![Affinity::Integer, Affinity::Text, Affinity::Blob],
+            has_rowid: false,
+        };
+        let batch = Batch::from_rows(&[
+            vec![
+                Value::Integer(1),
+                Value::Text("10".into()),
+                Value::Text("x".into()),
+            ],
+            vec![
+                Value::Integer(2),
+                Value::Text("abc".into()),
+                Value::Text("y".into()),
+            ],
+            vec![
+                Value::Integer(3),
+                Value::Text("ABC".into()),
+                Value::Text("z".into()),
+            ],
+        ]);
+        let no_case = Expr::Binary {
+            left: Box::new(column("b")),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(Literal::Text("ABC".into()))),
+        };
+        let text_affinity = Expr::Binary {
+            left: Box::new(column("b")),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(Literal::Integer(10))),
+        };
+        let add = Expr::Binary {
+            left: Box::new(column("a")),
+            op: BinaryOp::Add,
+            right: Box::new(Expr::Literal(Literal::Integer(1))),
+        };
+        let single_columns = Project::new(vec![no_case, text_affinity]);
+        assert_eq!(
+            single_columns.apply(&batch, &layout).unwrap().rows(),
+            vec![
+                vec![Value::Integer(0), Value::Integer(1)],
+                vec![Value::Integer(1), Value::Integer(0)],
+                vec![Value::Integer(1), Value::Integer(0)],
+            ]
+        );
+        let project = Project::new(vec![
+            single_columns.expressions[0].clone(),
+            single_columns.expressions[1].clone(),
+            add,
+        ]);
+        let output = project.apply(&batch, &layout).unwrap();
+        assert_eq!(
+            output.rows(),
+            vec![
+                vec![Value::Integer(0), Value::Integer(1), Value::Integer(2),],
+                vec![Value::Integer(1), Value::Integer(0), Value::Integer(3),],
+                vec![Value::Integer(1), Value::Integer(0), Value::Integer(4),],
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_projection_preserves_missing_column_errors() {
+        let missing = Expr::Binary {
+            left: Box::new(column("missing")),
+            op: BinaryOp::Add,
+            right: Box::new(Expr::Literal(Literal::Integer(1))),
+        };
+        let fast = Expr::Binary {
+            left: Box::new(column("a")),
+            op: BinaryOp::Add,
+            right: Box::new(Expr::Literal(Literal::Integer(1))),
+        };
+        let error = Project::new(vec![fast, missing])
+            .apply(&batch(), &layout())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::error::Error::NoSuchColumn(name) if name == "missing"
+        ));
+    }
+
+    #[test]
+    fn mixed_projection_falls_back_when_layout_metadata_is_incomplete() {
+        let layout = ColumnLayout {
+            table: "t".to_owned(),
+            columns: vec!["a".into(), "b".into(), "c".into()],
+            collations: vec![Collation::Binary],
+            affinities: vec![Affinity::Integer],
+            has_rowid: false,
+        };
+        let rows = vec![
+            vec![
+                Value::Integer(1),
+                Value::Text("abc".into()),
+                Value::Text("x".into()),
+            ],
+            vec![
+                Value::Integer(2),
+                Value::Text("ABC".into()),
+                Value::Text("y".into()),
+            ],
+        ];
+        let expression = Expr::Binary {
+            left: Box::new(column("a")),
+            op: BinaryOp::Add,
+            right: Box::new(column("b")),
+        };
+        let output = Project::new(vec![expression.clone()])
+            .apply(&Batch::from_rows(&rows), &layout)
+            .unwrap();
+        assert_eq!(output.rows(), eval_rows(&expression, &layout, &rows));
+    }
+
+    #[test]
+    fn mixed_projection_with_out_of_range_expression_columns_is_null() {
+        let narrow = Batch::from_rows(&[vec![Value::Integer(1)], vec![Value::Integer(2)]]);
+        let arithmetic = Expr::Binary {
+            left: Box::new(column("c")),
+            op: BinaryOp::Add,
+            right: Box::new(Expr::Literal(Literal::Integer(1))),
+        };
+        let upper = Expr::Function {
+            name: "upper".to_owned(),
+            args: vec![column("c")],
+            distinct: false,
+            order_by: Vec::new(),
+        };
+        let literal = Expr::Binary {
+            left: Box::new(Expr::Literal(Literal::Integer(1))),
+            op: BinaryOp::Add,
+            right: Box::new(Expr::Literal(Literal::Integer(2))),
+        };
+        let multi = Expr::Binary {
+            left: Box::new(column("a")),
+            op: BinaryOp::Eq,
+            right: Box::new(column("c")),
+        };
+        let project = Project::new(vec![arithmetic, upper, literal, multi, column("a")]);
+        let output = project.apply(&narrow, &layout()).unwrap();
+        assert_eq!(
+            output.rows(),
+            vec![
+                vec![
+                    Value::Null,
+                    Value::Null,
+                    Value::Integer(3),
+                    Value::Null,
+                    Value::Integer(1),
+                ],
+                vec![
+                    Value::Null,
+                    Value::Null,
+                    Value::Integer(3),
+                    Value::Null,
+                    Value::Integer(2),
+                ],
             ]
         );
     }
