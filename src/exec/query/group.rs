@@ -528,6 +528,9 @@ pub(in crate::exec) fn group_indices(
     if group_by.is_empty() {
         return Ok(vec![(0..source.rows.len()).collect()]);
     }
+    if source.rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let encoding = pager.header().text_encoding;
     let has_merged = source
         .tables
@@ -543,6 +546,19 @@ pub(in crate::exec) fn group_indices(
     if group_by.len() == 1 {
         let collation = group_collations.first().copied().unwrap_or(Collation::Binary);
         let fast_key = compile_fast_key(&group_by[0], &source.tables);
+        if let Some(FastKeyExpr::ModConst { value, divisor }) = &fast_key {
+            let (value, divisor) = (*value, *divisor);
+            if divisor == 0 {
+                return Ok(vec![(0..source.rows.len()).collect()]);
+            }
+            if let Some(abs) = divisor.checked_abs()
+                && let Ok(abs) = usize::try_from(abs)
+                && abs <= 1024
+                && source.rows.len() >= abs
+            {
+                return Ok(group_indices_mod_dense(source, value, divisor, abs));
+            }
+        }
         let mut groups: GroupMap<SingleGroupKey> = GroupMap::default();
         for (index, row) in source.rows.iter().enumerate() {
             let value = if let Some(fast_key) = &fast_key {
@@ -604,6 +620,57 @@ pub(in crate::exec) fn group_indices(
         compare_values_with(left, right, group_collations, encoding)
     });
     Ok(groups.into_iter().map(|(_, indices)| indices).collect())
+}
+
+/// Groups `direct % divisor` rows by direct lookup when the divisor is small.
+///
+/// The remainder of a non-NULL number always lies in `-(d-1)..=(d-1)`, so
+/// the group slot is an array index and the slots already come out in SQLite's
+/// key order (NULL first, then ascending numbers): no hash table and no final
+/// sort. `divisor` is non-zero and `abs_divisor` is `|divisor| <= 1024`.
+fn group_indices_mod_dense(
+    source: &Source,
+    value: DirectValue,
+    divisor: i64,
+    abs_divisor: usize,
+) -> Vec<Vec<usize>> {
+    let offset = abs_divisor as i64;
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); abs_divisor * 2];
+    for (index, row) in source.rows.iter().enumerate() {
+        let slot = match value {
+            DirectValue::Column(column) => dense_mod_slot(
+                row.values.get(column).unwrap_or(&NULL_VALUE),
+                divisor,
+                offset,
+            ),
+            DirectValue::RowId(table) => match row.rowids.get(table).copied().flatten() {
+                Some(rowid) => {
+                    let slot = rowid.wrapping_rem(divisor) + offset;
+                    slot as usize
+                }
+                None => 0,
+            },
+        };
+        groups[slot].push(index);
+    }
+    groups
+        .into_iter()
+        .filter(|indices| !indices.is_empty())
+        .collect()
+}
+
+/// The dense group slot for one `value % divisor` result: 0 for NULL and
+/// `remainder + |divisor|` otherwise.
+fn dense_mod_slot(value: &Value, divisor: i64, offset: i64) -> usize {
+    match value {
+        Value::Null => 0,
+        Value::Integer(integer) => (integer.wrapping_rem(divisor) + offset) as usize,
+        _ => match eval_mod_value(value, divisor) {
+            Value::Integer(result) => (result + offset) as usize,
+            Value::Real(result) => (result as i64 + offset) as usize,
+            _ => 0,
+        },
+    }
 }
 
 /// Fills a reusable scope buffer for `row`, avoiding a fresh Vec allocation
@@ -745,29 +812,32 @@ pub(in crate::exec) fn eval_group(
     bare_row: Option<usize>,
 ) -> Result<Value> {
     let substituted = substitute_aggregates(expr, rows, source, outer, pager)?;
-    let empty_values: Vec<Value> = Vec::new();
-    let empty_scope: Vec<TableRow<'_>> = source
-        .tables
-        .iter()
-        .map(|table| TableRow {
-            name: &table.name,
-            columns: &table.columns,
-            values: &empty_values,
-            collations: &table.collations,
-            affinities: &table.affinities,
-            rowid: None,
-            hidden: &table.hidden,
-            has_rowid: false,
-            merged: Vec::new(),
-            aux: None,
-        })
-        .collect();
     let chosen = bare_row
         .and_then(|index| rows.get(index))
         .or_else(|| rows.first());
+    let empty_values: Vec<Value> = Vec::new();
+    let empty_scope: Vec<TableRow<'_>>;
     let scope = match chosen {
         Some(row) => row_scope(&source.tables, row),
-        None => empty_scope,
+        None => {
+            empty_scope = source
+                .tables
+                .iter()
+                .map(|table| TableRow {
+                    name: &table.name,
+                    columns: &table.columns,
+                    values: &empty_values,
+                    collations: &table.collations,
+                    affinities: &table.affinities,
+                    rowid: None,
+                    hidden: &table.hidden,
+                    has_rowid: false,
+                    merged: Vec::new(),
+                    aux: None,
+                })
+                .collect();
+            empty_scope
+        }
     };
     let context = RowContext::nested(&scope, outer);
     let mut hooks = ExecutorHooks { pager };
@@ -1076,10 +1146,14 @@ pub(in crate::exec) fn substitute_aggregates(
             distinct,
             order_by,
         } if eval::is_aggregate(name, args.len()) => {
-            let ordered = filtered_and_ordered_rows(rows, None, order_by, source, outer, pager)?;
-            Expr::Literal(value_to_literal(aggregate(
-                name, args, *distinct, &ordered, source, outer, pager,
-            )?))
+            let value = if order_by.is_empty() {
+                aggregate(name, args, *distinct, rows, source, outer, pager)?
+            } else {
+                let ordered =
+                    filtered_and_ordered_rows(rows, None, order_by, source, outer, pager)?;
+                aggregate(name, args, *distinct, &ordered, source, outer, pager)?
+            };
+            Expr::Literal(value_to_literal(value))
         }
         Expr::Filter { function, filter } => {
             if let Some(aggregate) = find_aggregate(filter) {
@@ -1444,25 +1518,33 @@ fn filtered_and_ordered_rows<'a>(
     outer: Option<&RowContext<'_>>,
     pager: &mut Pager,
 ) -> Result<Vec<&'a SourceRow>> {
-    let mut kept: Vec<&'a SourceRow> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let scope = row_scope(&source.tables, row);
-        let context = RowContext::nested(&scope, outer);
-        if let Some(filter) = filter {
+    let has_merged = source
+        .tables
+        .iter()
+        .any(|table| table.merged.iter().any(Option::is_some));
+    let kept: Vec<&'a SourceRow> = if let Some(filter) = filter {
+        let mut kept = Vec::with_capacity(rows.len());
+        let mut scope: Vec<TableRow<'_>> = Vec::with_capacity(source.tables.len());
+        for row in rows {
+            fill_row_scope(&mut scope, &source.tables, row, has_merged);
+            let context = RowContext::nested(&scope, outer);
             let mut hooks = ExecutorHooks { pager: &mut *pager };
-            if !eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
-                continue;
+            if eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+                kept.push(*row);
             }
         }
-        kept.push(*row);
-    }
+        kept
+    } else {
+        rows.to_vec()
+    };
     if order_by.is_empty() {
         return Ok(kept);
     }
     let encoding = pager.header().text_encoding;
     let mut keyed: Vec<(Vec<(Value, Collation)>, &'a SourceRow)> = Vec::with_capacity(kept.len());
+    let mut scope: Vec<TableRow<'_>> = Vec::with_capacity(source.tables.len());
     for row in kept {
-        let scope = row_scope(&source.tables, row);
+        fill_row_scope(&mut scope, &source.tables, row, has_merged);
         let context = RowContext::nested(&scope, outer);
         let mut keys = Vec::with_capacity(order_by.len());
         for term in order_by {
