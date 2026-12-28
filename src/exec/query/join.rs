@@ -71,7 +71,10 @@ pub(in crate::exec) fn resolve_right_column(
         .position(|column| column.eq_ignore_ascii_case(name))
 }
 
-/// Joins one table by probing it for each left row.
+/// Joins one table by probing an index for each left row.
+///
+/// Rowid lookups are handled by `join_with_rowid_lookup`; this function only
+/// accepts [`Lookup::Index`].
 ///
 /// The probe key is converted the way the join's equality would convert its
 /// left operand, so the index sees the same value the comparison would use.
@@ -84,19 +87,19 @@ pub(in crate::exec) fn join_with_lookup(
     is_left_join: bool,
     outer: Option<&RowContext<'_>>,
 ) -> Result<Source> {
-    let right_width = info.columns.len();
-    let right_affinities: Vec<Option<Affinity>> = match lookup {
-        Lookup::Rowid => vec![Some(Affinity::Integer)],
-        Lookup::Index(index) => (0..left_exprs.len())
-            .map(|position| {
-                index
-                    .column_indices
-                    .get(position)
-                    .and_then(|&column| info.affinities.get(column))
-                    .copied()
-            })
-            .collect(),
+    let Lookup::Index(index) = lookup else {
+        return Err(Error::InvalidDatabase("join lookup requires an index"));
     };
+    let right_width = info.columns.len();
+    let right_affinities: Vec<Option<Affinity>> = (0..left_exprs.len())
+        .map(|position| {
+            index
+                .column_indices
+                .get(position)
+                .and_then(|&column| info.affinities.get(column))
+                .copied()
+        })
+        .collect();
     let left_conversions: Vec<Option<Affinity>> = left_exprs
         .iter()
         .zip(&right_affinities)
@@ -124,16 +127,7 @@ pub(in crate::exec) fn join_with_lookup(
         let matches = if has_null {
             Vec::new()
         } else {
-            match lookup {
-                Lookup::Rowid => match keys[0].apply_affinity(Affinity::Integer) {
-                    Value::Integer(rowid) => match table::lookup(pager, info.root, rowid)? {
-                        Some(values) => vec![(rowid, values)],
-                        None => Vec::new(),
-                    },
-                    _ => Vec::new(),
-                },
-                Lookup::Index(index) => index_lookup(pager, index, &keys, info.root)?,
-            }
+            index_lookup(pager, index, &keys, info.root)?
         };
 
         if matches.is_empty() {
