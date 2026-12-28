@@ -265,25 +265,6 @@ impl ProjectedDecodeScratch {
     }
 }
 
-/// Like [`decode_row`] but decodes only stored columns marked in `needed`.
-///
-/// `needed` has one entry per declared column. Unneeded columns are left as
-/// NULL. This is only safe when the caller has proven unneeded columns are
-/// never read; callers must fall back to [`decode_row`] for generated columns
-/// or when projection is not provably safe.
-pub(in crate::exec) fn decode_row_projected(
-    def: &TableDef,
-    payload: &[u8],
-    encoding: TextEncoding,
-    rowid: Option<i64>,
-    needed: &[bool],
-) -> Result<Vec<Value>> {
-    let scratch = ProjectedDecodeScratch::new(def, needed);
-    let mut values = vec![Value::Null; def.columns.len()];
-    scratch.decode_row_projected_into(def, payload, encoding, rowid, needed, &mut values)?;
-    Ok(values)
-}
-
 /// Computes generated columns in dependency order.
 ///
 /// With `virtual_only`, stored generated columns are left as read from the

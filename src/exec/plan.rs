@@ -1193,14 +1193,3 @@ fn collect_subqueries(expr: &Expr, out: &mut Vec<(SubqueryKind, Query)>, in_filt
         | Expr::TriggerValue { .. } => {}
     }
 }
-
-/// Unused metadata helper kept for the join describer's future cost model.
-#[allow(dead_code)]
-fn join_width(info: &TableInfo) -> usize {
-    column_count(&[super::SourceTable::new(
-        info.name.clone(),
-        info.columns.clone(),
-        info.collations.clone(),
-        info.affinities.clone(),
-    )])
-}

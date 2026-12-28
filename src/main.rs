@@ -613,8 +613,6 @@ struct Heredoc {
 /// A `.testcase` in progress.
 struct TestcaseState {
     name: String,
-    #[allow(dead_code)]
-    error_prefix: Option<String>,
 }
 
 /// Session state shared by the REPL, dot-commands and `.read` files.
@@ -4153,14 +4151,10 @@ fn lint_fkey_indexes(pager: &mut Pager, args: &[String]) -> DotResult {
 /// `.testcase [OPTIONS] NAME`: starts capturing output for a later `.check`.
 fn dot_testcase(settings: &mut Settings, args: &[String]) -> DotResult {
     let mut name = String::new();
-    let mut error_prefix = None;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
-            "--error-prefix" => {
-                index += 1;
-                error_prefix = args.get(index).cloned();
-            }
+            "--error-prefix" => index += 1,
             other => {
                 if !name.is_empty() {
                     name.push(' ');
@@ -4170,7 +4164,7 @@ fn dot_testcase(settings: &mut Settings, args: &[String]) -> DotResult {
         }
         index += 1;
     }
-    settings.testcase = Some(TestcaseState { name, error_prefix });
+    settings.testcase = Some(TestcaseState { name });
     capture_start();
     DotResult::Continue
 }
