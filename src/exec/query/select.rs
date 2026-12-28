@@ -1,6 +1,9 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+use crate::exec::batch::Batch;
+use crate::sql::ast::NullsOrder;
+
 pub(in crate::exec) fn execute_select(pager: &mut Pager, select: &Select) -> Result<QueryResult> {
     execute_select_with_outer(pager, select, None)
 }
@@ -632,15 +635,23 @@ pub(in crate::exec) fn try_vector_select(
     if select.with.is_some()
         || select.distinct
         || !select.window_defs.is_empty()
-        || select.limit.is_some()
-        || select.offset.is_some()
         || select.from.len() != 1
     {
         return Ok(None);
     }
-    // ORDER BY is only supported here for aggregate queries; the result is
-    // sorted after aggregation when the terms map to output columns.
-    if !select.order_by.is_empty() && !is_aggregate_query(select) {
+    let aggregate_query = is_aggregate_query(select);
+    let has_limit = select.limit.is_some() || select.offset.is_some();
+    if has_limit && aggregate_query {
+        // Aggregate queries with LIMIT/OFFSET stay on the scalar path.
+        return Ok(None);
+    }
+    // ORDER BY is only supported here for aggregate queries, or for simple
+    // non-aggregate ORDER BY ... LIMIT/OFFSET queries below.
+    if !select.order_by.is_empty() && !aggregate_query && !has_limit {
+        return Ok(None);
+    }
+    if has_limit && select.order_by.is_empty() {
+        // Plain LIMIT/OFFSET without ORDER BY stays on the scalar path.
         return Ok(None);
     }
     let table_ref = &select.from[0];
@@ -755,7 +766,6 @@ pub(in crate::exec) fn try_vector_select(
     }
 
     let decode_columns = vector_decode_columns(select, &info);
-    let aggregate_query = is_aggregate_query(select);
     if aggregate_query {
         return vector_aggregate(
             pager,
@@ -764,6 +774,36 @@ pub(in crate::exec) fn try_vector_select(
             &layout,
             bounds,
             decode_columns.as_deref(),
+        );
+    }
+    if has_limit {
+        let Some(specs) = resolve_vector_order_specs(select, &info, pager) else {
+            return Ok(None);
+        };
+        let (limit, offset) = match row_limits(pager, select) {
+            Ok((Some(limit), offset)) => (limit, offset),
+            // Invalid or unbounded LIMIT/OFFSET falls back to the scalar path,
+            // preserving its exact error and full-sort behavior.
+            _ => return Ok(None),
+        };
+        let mut decode_columns = decode_columns;
+        if let Some(columns) = &mut decode_columns {
+            for spec in &specs {
+                columns.push(spec.column);
+            }
+            columns.sort_unstable();
+            columns.dedup();
+        }
+        return vector_order_limit(
+            pager,
+            select,
+            &info,
+            &layout,
+            bounds,
+            decode_columns.as_deref(),
+            &specs,
+            limit,
+            offset,
         );
     }
     vector_project(
@@ -1335,6 +1375,558 @@ pub(in crate::exec) fn trivial_scalar_select(select: &Select) -> Option<&Expr> {
         return None;
     }
     Some(expr)
+}
+
+/// One ORDER BY term of the vectorized ORDER BY + LIMIT/OFFSET path, mapped
+/// to a physical column of the scanned table.
+#[derive(Clone, Copy)]
+struct VectorOrderSpec {
+    column: usize,
+    collation: Collation,
+    descending: bool,
+    nulls: Option<NullsOrder>,
+}
+
+/// Resolves ORDER BY terms to physical columns for the vectorized path.
+///
+/// Returns `None` when any term is not a plain column reference after alias /
+/// ordinal resolution, so the scalar path handles expressions, rowid
+/// pseudo-columns and invalid collations exactly as before.
+fn resolve_vector_order_specs(
+    select: &Select,
+    info: &TableInfo,
+    pager: &mut Pager,
+) -> Option<Vec<VectorOrderSpec>> {
+    let source = vector_source(info);
+    let mut specs = Vec::with_capacity(select.order_by.len());
+    for term in &select.order_by {
+        let resolved = resolve_order_term(&term.expr, select, &source).ok()?;
+        if validate_explicit_order_collation(&resolved, pager).is_err() {
+            return None;
+        }
+        let column = vector_order_physical_column(&resolved, info)?;
+        let collation = scope_collation(&resolved, &source.tables, None);
+        specs.push(VectorOrderSpec {
+            column,
+            collation,
+            descending: term.descending,
+            nulls: term.nulls,
+        });
+    }
+    Some(specs)
+}
+
+/// The physical column read by an ORDER BY expression that is a plain column
+/// reference, possibly wrapped in parentheses or an explicit COLLATE.
+fn vector_order_physical_column(expr: &Expr, info: &TableInfo) -> Option<usize> {
+    let mut inner = expr;
+    loop {
+        match inner {
+            Expr::Collate { expr, .. } | Expr::Parenthesized(expr) => inner = expr,
+            _ => break,
+        }
+    }
+    let Expr::Column { table, name } = inner else {
+        return None;
+    };
+    if table
+        .as_deref()
+        .is_some_and(|qualifier| !qualifier.eq_ignore_ascii_case(&info.name))
+    {
+        return None;
+    }
+    info.columns
+        .iter()
+        .position(|column| column.eq_ignore_ascii_case(name))
+}
+
+fn compare_vector_order_values(
+    left: &Value,
+    right: &Value,
+    collation: Collation,
+    encoding: TextEncoding,
+    descending: bool,
+    nulls: Option<NullsOrder>,
+) -> Ordering {
+    if nulls.is_none() {
+        let ordering = match (left, right) {
+            (Value::Integer(left), Value::Integer(right)) => Some(left.cmp(right)),
+            (Value::Text(left), Value::Text(right))
+                if collation == Collation::Binary && encoding == TextEncoding::Utf8 =>
+            {
+                Some(left.as_bytes().cmp(right.as_bytes()))
+            }
+            (Value::Blob(left), Value::Blob(right)) => Some(left.cmp(right)),
+            _ => None,
+        };
+        if let Some(ordering) = ordering {
+            return if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+        }
+    }
+    if let Some(nulls) = nulls {
+        let left_null = left.is_null();
+        let right_null = right.is_null();
+        if left_null != right_null {
+            let ordering = if left_null {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+            return if nulls == NullsOrder::First {
+                ordering
+            } else {
+                ordering.reverse()
+            };
+        }
+    }
+    let ordering = left.sort_cmp_with_encoding(right, collation, encoding);
+    if descending {
+        ordering.reverse()
+    } else {
+        ordering
+    }
+}
+
+fn compare_vector_order_keys(
+    left: &[Value],
+    right: &[Value],
+    specs: &[VectorOrderSpec],
+    encoding: TextEncoding,
+) -> Ordering {
+    for (index, spec) in specs.iter().enumerate() {
+        let ordering = compare_vector_order_values(
+            &left[index],
+            &right[index],
+            spec.collation,
+            encoding,
+            spec.descending,
+            spec.nulls,
+        );
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
+static VECTOR_NULL_VALUE: Value = Value::Null;
+
+fn compare_batch_row_to_keys(
+    batch: &Batch,
+    logical: usize,
+    specs: &[VectorOrderSpec],
+    keys: &[Value],
+    encoding: TextEncoding,
+) -> Ordering {
+    for (index, spec) in specs.iter().enumerate() {
+        let value = batch
+            .value(spec.column, logical)
+            .unwrap_or(&VECTOR_NULL_VALUE);
+        let ordering = compare_vector_order_values(
+            value,
+            &keys[index],
+            spec.collation,
+            encoding,
+            spec.descending,
+            spec.nulls,
+        );
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
+/// One row held by the bounded top-N heap.
+struct VectorTopRow {
+    keys: Vec<Value>,
+    seq: usize,
+    values: Vec<Value>,
+}
+
+fn vector_top_row_cmp(
+    left: &VectorTopRow,
+    right: &VectorTopRow,
+    specs: &[VectorOrderSpec],
+    encoding: TextEncoding,
+) -> Ordering {
+    match compare_vector_order_keys(&left.keys, &right.keys, specs, encoding) {
+        Ordering::Equal => left.seq.cmp(&right.seq),
+        other => other,
+    }
+}
+
+fn vector_heap_sift_up(
+    heap: &mut [VectorTopRow],
+    mut index: usize,
+    specs: &[VectorOrderSpec],
+    encoding: TextEncoding,
+) {
+    while index > 0 {
+        let parent = (index - 1) / 2;
+        if vector_top_row_cmp(&heap[index], &heap[parent], specs, encoding)
+            == Ordering::Greater
+        {
+            heap.swap(index, parent);
+            index = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+fn vector_heap_sift_down(
+    heap: &mut [VectorTopRow],
+    mut index: usize,
+    specs: &[VectorOrderSpec],
+    encoding: TextEncoding,
+) {
+    loop {
+        let left = index * 2 + 1;
+        if left >= heap.len() {
+            break;
+        }
+        let mut largest = left;
+        let right = left + 1;
+        if right < heap.len()
+            && vector_top_row_cmp(&heap[right], &heap[left], specs, encoding)
+                == Ordering::Greater
+        {
+            largest = right;
+        }
+        if vector_top_row_cmp(&heap[largest], &heap[index], specs, encoding)
+            == Ordering::Greater
+        {
+            heap.swap(index, largest);
+            index = largest;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Direct batch column index of a select expression, mirroring `Project`.
+fn vector_direct_column(expression: &Expr, layout: &ColumnLayout) -> Option<usize> {
+    let mut expression = expression;
+    while let Expr::Parenthesized(inner) = expression {
+        expression = inner;
+    }
+    let Expr::Column { table, name } = expression else {
+        return None;
+    };
+    if let Some(qualifier) = table
+        && !qualifier.eq_ignore_ascii_case(&layout.table)
+    {
+        return None;
+    }
+    layout
+        .columns
+        .iter()
+        .position(|column| column.eq_ignore_ascii_case(name))
+}
+
+/// Evaluates the select list for one already materialized row.
+fn project_vector_values(
+    expressions: &[Expr],
+    values: &[Value],
+    layout: &ColumnLayout,
+    pager: &mut Pager,
+) -> Result<Vec<Value>> {
+    let mut projected = Vec::with_capacity(expressions.len());
+    for expression in expressions {
+        if let Some(index) = vector_direct_column(expression, layout) {
+            projected.push(values.get(index).cloned().unwrap_or(Value::Null));
+        } else {
+            let table = layout.table_row(values);
+            let context = RowContext::new(std::slice::from_ref(&table));
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            projected.push(eval::eval_with(expression, &context, &mut hooks)?);
+        }
+    }
+    Ok(projected)
+}
+
+/// Vectorized non-aggregate `ORDER BY ... LIMIT/OFFSET` over one base table.
+///
+/// Small `LIMIT + OFFSET` windows use a bounded in-memory heap while scanning;
+/// larger windows keep only the referenced columns column-wise and select the
+/// requested sorted window without materializing scalar rows.
+#[allow(clippy::too_many_arguments)]
+fn vector_order_limit(
+    pager: &mut Pager,
+    select: &Select,
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+    decode_columns: Option<&[usize]>,
+    specs: &[VectorOrderSpec],
+    limit: usize,
+    offset: usize,
+) -> Result<Option<QueryResult>> {
+    const MAX_HEAP_WINDOW: usize = 1024;
+
+    let Some(expressions) = vector_item_expressions(select, info, false) else {
+        return Ok(None);
+    };
+    let columns = output_columns(&vector_source(info), select)?;
+    let boundary = limit.saturating_add(offset);
+    let encoding = pager.header().text_encoding;
+    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds, decode_columns)?;
+
+    if boundary <= MAX_HEAP_WINDOW {
+        let mut heap: Vec<VectorTopRow> = Vec::with_capacity(boundary);
+        let mut seq = 0usize;
+        while let Some(batch) = input.scan.next_batch(pager)? {
+            let batch = match &input.filter {
+                Some(filter) => filter.apply(&batch, &input.layout)?,
+                None => batch,
+            };
+            for logical in 0..batch.len() {
+                let current_seq = seq;
+                seq += 1;
+                let accepted = if boundary == 0 {
+                    false
+                } else if heap.len() < boundary {
+                    true
+                } else {
+                    compare_batch_row_to_keys(
+                        &batch,
+                        logical,
+                        specs,
+                        &heap[0].keys,
+                        encoding,
+                    ) == Ordering::Less
+                };
+                if !accepted {
+                    continue;
+                }
+                let keys = specs
+                    .iter()
+                    .map(|spec| {
+                        batch
+                            .value(spec.column, logical)
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect();
+                let values = crate::exec::vector::batch_row_values(&batch, logical);
+                let entry = VectorTopRow {
+                    keys,
+                    seq: current_seq,
+                    values,
+                };
+                if heap.len() < boundary {
+                    heap.push(entry);
+                    let last = heap.len() - 1;
+                    vector_heap_sift_up(&mut heap, last, specs, encoding);
+                } else {
+                    heap[0] = entry;
+                    vector_heap_sift_down(&mut heap, 0, specs, encoding);
+                }
+            }
+        }
+        heap.sort_by(|left, right| vector_top_row_cmp(left, right, specs, encoding));
+        let mut rows = Vec::new();
+        for entry in heap.iter().skip(offset).take(limit) {
+            rows.push(project_vector_values(
+                &expressions,
+                &entry.values,
+                layout,
+                pager,
+            )?);
+        }
+        return Ok(Some(QueryResult { columns, rows }));
+    }
+
+    // Larger windows: keep only the referenced columns column-wise, then
+    // partition/select the requested sorted window.
+    let needed_columns: Vec<usize> = match decode_columns {
+        Some(columns) => columns.to_vec(),
+        None => (0..layout.columns.len()).collect(),
+    };
+    let mut collected: Vec<Vec<Value>> = needed_columns
+        .iter()
+        .map(|_| Vec::new())
+        .collect();
+    let mut row_count = 0usize;
+    while let Some(batch) = input.scan.next_batch(pager)? {
+        let batch = match &input.filter {
+            Some(filter) => filter.apply(&batch, &input.layout)?,
+            None => batch,
+        };
+        for logical in 0..batch.len() {
+            for (slot, &column) in needed_columns.iter().enumerate() {
+                collected[slot].push(
+                    batch
+                        .value(column, logical)
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+            }
+            row_count += 1;
+        }
+    }
+    let spec_slots: Vec<usize> = specs
+        .iter()
+        .map(|spec| {
+            needed_columns
+                .iter()
+                .position(|&column| column == spec.column)
+                .expect("order key column is decoded")
+        })
+        .collect();
+    let mut compare = |left: usize, right: usize| -> Ordering {
+        if left == right {
+            return Ordering::Equal;
+        }
+        for (spec, &slot) in specs.iter().zip(&spec_slots) {
+            let ordering = compare_vector_order_values(
+                &collected[slot][left],
+                &collected[slot][right],
+                spec.collation,
+                encoding,
+                spec.descending,
+                spec.nulls,
+            );
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        left.cmp(&right)
+    };
+    let selected = select_vector_positions(row_count, offset, limit, &mut compare);
+    let mut rows = Vec::with_capacity(selected.len());
+    for index in selected {
+        let mut values = vec![Value::Null; layout.columns.len()];
+        for (slot, &column) in needed_columns.iter().enumerate() {
+            values[column] = collected[slot][index].clone();
+        }
+        rows.push(project_vector_values(
+            &expressions,
+            &values,
+            layout,
+            pager,
+        )?);
+    }
+    Ok(Some(QueryResult { columns, rows }))
+}
+
+/// Selects the row indices at sorted positions `offset..offset + limit`.
+fn select_vector_positions(
+    len: usize,
+    offset: usize,
+    limit: usize,
+    compare: &mut impl FnMut(usize, usize) -> Ordering,
+) -> Vec<usize> {
+    if limit == 0 || offset >= len {
+        return Vec::new();
+    }
+    let end = offset.saturating_add(limit).min(len);
+    let take = end - offset;
+    if offset == 0 {
+        if take.saturating_mul(4) < len {
+            return top_n_vector_positions(0..len, take, compare);
+        }
+        let mut indices: Vec<usize> = (0..len).collect();
+        indices.select_nth_unstable_by(take - 1, |&left, &right| compare(left, right));
+        indices.truncate(take);
+        indices.sort_unstable_by(|&left, &right| compare(left, right));
+        return indices;
+    }
+    let mut indices: Vec<usize> = (0..len).collect();
+    indices.select_nth_unstable_by(offset, |&left, &right| compare(left, right));
+    if end == len {
+        indices[offset..].sort_unstable_by(|&left, &right| compare(left, right));
+        return indices[offset..].to_vec();
+    }
+    let pivot = indices[offset];
+    if take == 1 {
+        return vec![pivot];
+    }
+    let need = take - 1;
+    let right = &mut indices[offset + 1..];
+    let rest = if need.saturating_mul(4) < right.len() {
+        top_n_vector_positions(right.iter().copied(), need, compare)
+    } else {
+        right.select_nth_unstable_by(need - 1, |&left, &right| compare(left, right));
+        let mut picked = right[..need].to_vec();
+        picked.sort_unstable_by(|&left, &right| compare(left, right));
+        picked
+    };
+    let mut out = Vec::with_capacity(take);
+    out.push(pivot);
+    out.extend(rest);
+    out
+}
+
+fn top_n_vector_positions<I>(
+    iter: I,
+    keep: usize,
+    compare: &mut impl FnMut(usize, usize) -> Ordering,
+) -> Vec<usize>
+where
+    I: IntoIterator<Item = usize>,
+{
+    if keep == 0 {
+        return Vec::new();
+    }
+    let mut heap: Vec<usize> = Vec::with_capacity(keep);
+    for index in iter {
+        if heap.len() < keep {
+            heap.push(index);
+            let last = heap.len() - 1;
+            vector_index_sift_up(&mut heap, last, compare);
+        } else if compare(index, heap[0]) == Ordering::Less {
+            heap[0] = index;
+            vector_index_sift_down(&mut heap, 0, compare);
+        }
+    }
+    heap.sort_unstable_by(|&left, &right| compare(left, right));
+    heap
+}
+
+fn vector_index_sift_up(
+    heap: &mut [usize],
+    mut index: usize,
+    compare: &mut impl FnMut(usize, usize) -> Ordering,
+) {
+    while index > 0 {
+        let parent = (index - 1) / 2;
+        if compare(heap[index], heap[parent]) == Ordering::Greater {
+            heap.swap(index, parent);
+            index = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+fn vector_index_sift_down(
+    heap: &mut [usize],
+    mut index: usize,
+    compare: &mut impl FnMut(usize, usize) -> Ordering,
+) {
+    loop {
+        let left = index * 2 + 1;
+        if left >= heap.len() {
+            break;
+        }
+        let mut largest = left;
+        let right = left + 1;
+        if right < heap.len() && compare(heap[right], heap[left]) == Ordering::Greater {
+            largest = right;
+        }
+        if compare(heap[largest], heap[index]) == Ordering::Greater {
+            heap.swap(index, largest);
+            index = largest;
+        } else {
+            break;
+        }
+    }
 }
 
 /// Validates explicit `COLLATE` names before the direct ORDER BY key path
