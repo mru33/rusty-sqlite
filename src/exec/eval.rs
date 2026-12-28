@@ -425,7 +425,14 @@ fn eval_logic(
         if is_false(&left) {
             return Ok(Value::Integer(0));
         }
-        and3(&left, &eval_with(right, context, hooks)?)
+        let right = eval_with(right, context, hooks)?;
+        if is_false(&right) {
+            Value::Integer(0)
+        } else if left.is_null() || right.is_null() {
+            Value::Null
+        } else {
+            Value::Integer(1)
+        }
     } else {
         // Likewise `x OR 1` is 1 without evaluating `x`.
         if integer_constant(right).is_some_and(|value| value != 0) {
@@ -435,7 +442,14 @@ fn eval_logic(
         if truthy(&left) {
             return Ok(Value::Integer(1));
         }
-        or3(&left, &eval_with(right, context, hooks)?)
+        let right = eval_with(right, context, hooks)?;
+        if truthy(&right) {
+            Value::Integer(1)
+        } else if left.is_null() || right.is_null() {
+            Value::Null
+        } else {
+            Value::Integer(0)
+        }
     })
 }
 
@@ -645,6 +659,18 @@ fn eval_comparison(
     context: &RowContext<'_>,
     hooks: &mut impl SubqueryHooks,
 ) -> Result<Value> {
+    if !may_be_row(left) && !may_be_row(right) {
+        let left_operand = eval_scalar_operand_ref(left, context, hooks)?;
+        let right_operand = eval_scalar_operand_ref(right, context, hooks)?;
+        return Ok(compare_operands(
+            op,
+            &left_operand,
+            &right_operand,
+            left,
+            right,
+            context,
+        ));
+    }
     match (
         eval_row_operand(left, context, hooks)?,
         eval_row_operand(right, context, hooks)?,
@@ -711,27 +737,25 @@ fn eval_complex(
             high,
             not,
         } => {
-            let value = eval_operand(expr, context, hooks)?;
-            let low_operand = eval_operand(low, context, hooks)?;
-            let high_operand = eval_operand(high, context, hooks)?;
+            let value = eval_scalar_operand_ref(expr, context, hooks)?;
+            let low_operand = eval_scalar_operand_ref(low, context, hooks)?;
+            let high_operand = eval_scalar_operand_ref(high, context, hooks)?;
 
-            let (value_affinity, low_affinity) =
-                affinity_pair(value.affinity, low_operand.affinity);
-            let at_least_low = apply_binary(
+            let at_least_low = compare_operands(
                 BinaryOp::GtEq,
-                &apply_optional_affinity(value.value.clone(), value_affinity),
-                &apply_optional_affinity(low_operand.value, low_affinity),
-                comparison_collation(expr, low, context),
-                context.encoding,
+                &value,
+                &low_operand,
+                expr,
+                low,
+                context,
             );
-            let (value_affinity, high_affinity) =
-                affinity_pair(value.affinity, high_operand.affinity);
-            let at_most_high = apply_binary(
+            let at_most_high = compare_operands(
                 BinaryOp::LtEq,
-                &apply_optional_affinity(value.value, value_affinity),
-                &apply_optional_affinity(high_operand.value, high_affinity),
-                comparison_collation(expr, high, context),
-                context.encoding,
+                &value,
+                &high_operand,
+                expr,
+                high,
+                context,
             );
             let result = and3(&at_least_low, &at_most_high);
             if *not { logical_not(&result) } else { result }
@@ -1842,6 +1866,237 @@ fn eval_operand(
     }
 }
 
+/// Placeholder for a missing column value in a borrowed operand.
+static NULL_VALUE: Value = Value::Null;
+
+/// An evaluated scalar operand that borrows a column value when possible.
+struct ScalarOperand<'a> {
+    value: Cow<'a, Value>,
+    affinity: Option<Affinity>,
+}
+
+/// Whether an expression may evaluate to a row value in a comparison.
+fn may_be_row(expr: &Expr) -> bool {
+    match expr {
+        Expr::Row(_) | Expr::Subquery(_) => true,
+        Expr::Parenthesized(inner) => may_be_row(inner),
+        _ => false,
+    }
+}
+
+/// Evaluates a scalar comparison operand, borrowing plain column values.
+fn eval_scalar_operand_ref<'a>(
+    expr: &'a Expr,
+    context: &'a RowContext<'_>,
+    hooks: &mut impl SubqueryHooks,
+) -> Result<ScalarOperand<'a>> {
+    match expr {
+        Expr::Parenthesized(inner) => eval_scalar_operand_ref(inner, context, hooks),
+        Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+        } => eval_scalar_operand_ref(expr, context, hooks),
+        Expr::Column { table, name } => {
+            if let Some(operand) = lookup_column_operand_ref(table.as_deref(), name, context) {
+                return Ok(operand);
+            }
+            let operand = eval_operand(expr, context, hooks)?;
+            Ok(ScalarOperand {
+                value: Cow::Owned(operand.value),
+                affinity: operand.affinity,
+            })
+        }
+        Expr::Literal(literal) => Ok(ScalarOperand {
+            value: Cow::Owned(literal_value(literal)),
+            affinity: match literal {
+                Literal::SubqueryValue {
+                    affinity: Some(name),
+                    ..
+                } => Some(Affinity::of_type(Some(name))),
+                _ => None,
+            },
+        }),
+        Expr::Collate { expr, collation } => {
+            if hooks.resolve_collation(collation).is_none() {
+                return Err(Error::Collation(collation.clone()));
+            }
+            eval_scalar_operand_ref(expr, context, hooks)
+        }
+        _ => {
+            let operand = eval_operand(expr, context, hooks)?;
+            Ok(ScalarOperand {
+                value: Cow::Owned(operand.value),
+                affinity: operand.affinity,
+            })
+        }
+    }
+}
+
+/// Looks up a plain column operand without cloning its value.
+///
+/// Returns `None` for outer scopes, ambiguous names, and missing columns so
+/// the general evaluator reports the exact SQLite error.
+fn lookup_column_operand_ref<'a>(
+    table: Option<&str>,
+    name: &str,
+    context: &'a RowContext<'_>,
+) -> Option<ScalarOperand<'a>> {
+    if context.outer.is_some() {
+        return None;
+    }
+    if let Some(qualifier) = table {
+        let (skip, qualifier) = outer_column_table(qualifier);
+        if skip != 0 {
+            return None;
+        }
+        let mut found: Option<ScalarOperand<'a>> = None;
+        for source in context.tables {
+            if !source.name.eq_ignore_ascii_case(qualifier) {
+                continue;
+            }
+            let candidate = if let Some(index) = column_index(source, name) {
+                Some(ScalarOperand {
+                    value: Cow::Borrowed(source.values.get(index).unwrap_or(&NULL_VALUE)),
+                    affinity: source.affinities.get(index).copied(),
+                })
+            } else if is_rowid_name(name) {
+                match source.rowid {
+                    Some(rowid) => Some(ScalarOperand {
+                        value: Cow::Owned(Value::Integer(rowid)),
+                        affinity: source.has_rowid.then_some(Affinity::Integer),
+                    }),
+                    None if source.has_rowid => Some(ScalarOperand {
+                        value: Cow::Borrowed(&NULL_VALUE),
+                        affinity: source.has_rowid.then_some(Affinity::Integer),
+                    }),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if candidate.is_some() {
+                if found.is_some() {
+                    return None;
+                }
+                found = candidate;
+            }
+        }
+        return found;
+    }
+
+    let mut found: Option<ScalarOperand<'a>> = None;
+    for source in context.tables {
+        let Some(index) = visible_column_index(source, name) else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        found = Some(if let Some(Some(merged)) = source.merged.get(index) {
+            ScalarOperand {
+                value: Cow::Borrowed(&merged.value),
+                affinity: merged
+                    .affinity
+                    .or_else(|| source.affinities.get(index).copied()),
+            }
+        } else {
+            ScalarOperand {
+                value: Cow::Borrowed(source.values.get(index).unwrap_or(&NULL_VALUE)),
+                affinity: source.affinities.get(index).copied(),
+            }
+        });
+    }
+    if found.is_some() {
+        return found;
+    }
+    if is_rowid_name(name) && context.tables.len() == 1 {
+        let source = &context.tables[0];
+        let rowid = source.rowid?;
+        return Some(ScalarOperand {
+            value: Cow::Owned(Value::Integer(rowid)),
+            affinity: source.has_rowid.then_some(Affinity::Integer),
+        });
+    }
+    None
+}
+
+/// Whether applying `affinity` would change `value`.
+fn affinity_changes(value: &Value, affinity: Affinity) -> bool {
+    match affinity {
+        Affinity::Blob => false,
+        Affinity::Text => matches!(value, Value::Integer(_) | Value::Real(_)),
+        Affinity::Numeric | Affinity::Integer => {
+            matches!(value, Value::Text(_) | Value::Real(_))
+        }
+        Affinity::Real => matches!(value, Value::Text(_) | Value::Integer(_)),
+    }
+}
+
+/// Applies an optional affinity without cloning when it is a no-op.
+fn apply_affinity_cow<'a>(value: &'a Value, affinity: Option<Affinity>) -> Cow<'a, Value> {
+    match affinity {
+        Some(affinity) if affinity_changes(value, affinity) => {
+            Cow::Owned(value.apply_affinity(affinity))
+        }
+        _ => Cow::Borrowed(value),
+    }
+}
+
+/// Whether `op` holds for `ordering`.
+fn comparison_matches(op: BinaryOp, ordering: Ordering) -> bool {
+    match op {
+        BinaryOp::Eq => ordering == Ordering::Equal,
+        BinaryOp::NotEq => ordering != Ordering::Equal,
+        BinaryOp::Lt => ordering == Ordering::Less,
+        BinaryOp::LtEq => ordering != Ordering::Greater,
+        BinaryOp::Gt => ordering == Ordering::Greater,
+        BinaryOp::GtEq => ordering != Ordering::Less,
+        _ => false,
+    }
+}
+
+/// Applies a comparison operator to two already-evaluated values.
+fn compare_values(
+    op: BinaryOp,
+    left: &Value,
+    right: &Value,
+    collation: Collation,
+    encoding: TextEncoding,
+) -> Value {
+    match left.compare_with_encoding(right, collation, encoding) {
+        Some(ordering) => Value::Integer(i64::from(comparison_matches(op, ordering))),
+        None => Value::Null,
+    }
+}
+
+/// Compares two scalar operands, applying SQLite's affinity rules and only
+/// resolving a collation when both sides are text.
+fn compare_operands(
+    op: BinaryOp,
+    left: &ScalarOperand<'_>,
+    right: &ScalarOperand<'_>,
+    left_expr: &Expr,
+    right_expr: &Expr,
+    context: &RowContext<'_>,
+) -> Value {
+    let (left_affinity, right_affinity) = affinity_pair(left.affinity, right.affinity);
+    let left_value = apply_affinity_cow(&left.value, left_affinity);
+    let right_value = apply_affinity_cow(&right.value, right_affinity);
+    if let (Value::Integer(left), Value::Integer(right)) =
+        (left_value.as_ref(), right_value.as_ref())
+    {
+        return Value::Integer(i64::from(comparison_matches(op, left.cmp(right))));
+    }
+    let collation = if matches!(left_value.as_ref(), Value::Text(_))
+        && matches!(right_value.as_ref(), Value::Text(_))
+    {
+        comparison_collation(left_expr, right_expr, context)
+    } else {
+        Collation::default()
+    };
+    compare_values(op, &left_value, &right_value, collation, context.encoding)
+}
+
 /// Borrows a plain column's value in a single-table scope, without cloning.
 fn simple_column_ref<'c>(
     table: Option<&str>,
@@ -2014,16 +2269,6 @@ fn and3(left: &Value, right: &Value) -> Value {
     }
 }
 
-fn or3(left: &Value, right: &Value) -> Value {
-    if truthy(left) || truthy(right) {
-        Value::Integer(1)
-    } else if left.is_null() || right.is_null() {
-        Value::Null
-    } else {
-        Value::Integer(0)
-    }
-}
-
 fn logical_not(value: &Value) -> Value {
     if value.is_null() {
         Value::Null
@@ -2122,31 +2367,70 @@ pub(crate) fn like(value: &Value, pattern: &Value, escape: Option<&Value>) -> Re
 }
 
 /// [`like_match`] over ASCII bytes, avoiding per-call `Vec<char>` allocations.
+///
+/// Walks the text once, remembering the last `%` as the backtrack point, so
+/// the cost is linear in the text length instead of recursing per character.
 fn like_match_ascii(pattern: &[u8], text: &[u8], escape: Option<u8>) -> bool {
-    match pattern.split_first() {
-        None => text.is_empty(),
-        Some((character, rest)) if Some(*character) == escape => match rest.split_first() {
-            None => false,
-            Some((escaped, rest)) => {
-                text.first()
-                    .is_some_and(|actual| actual.eq_ignore_ascii_case(escaped))
-                    && like_match_ascii(rest, &text[1..], escape)
+    let mut pattern_index = 0usize;
+    let mut text_index = 0usize;
+    let mut star: Option<(usize, usize)> = None;
+    while text_index < text.len() {
+        let current = pattern.get(pattern_index).copied();
+        match current {
+            Some(byte) if Some(byte) == escape => {
+                let Some(&escaped) = pattern.get(pattern_index + 1) else {
+                    return false;
+                };
+                if text[text_index].eq_ignore_ascii_case(&escaped) {
+                    pattern_index += 2;
+                    text_index += 1;
+                    continue;
+                }
             }
-        },
-        Some((b'%', rest)) => {
-            let mut rest = rest;
-            while rest.first() == Some(&b'%') {
-                rest = &rest[1..];
+            Some(b'%') => {
+                while pattern.get(pattern_index) == Some(&b'%') {
+                    pattern_index += 1;
+                }
+                if pattern_index == pattern.len() {
+                    return true;
+                }
+                star = Some((pattern_index, text_index));
+                continue;
             }
-            (0..=text.len()).any(|skip| like_match_ascii(rest, &text[skip..], escape))
+            Some(b'_') => {
+                pattern_index += 1;
+                text_index += 1;
+                continue;
+            }
+            Some(expected) if text[text_index].eq_ignore_ascii_case(&expected) => {
+                pattern_index += 1;
+                text_index += 1;
+                continue;
+            }
+            _ => {}
         }
-        Some((b'_', rest)) => !text.is_empty() && like_match_ascii(rest, &text[1..], escape),
-        Some((expected, rest)) => {
-            text.first()
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-                && like_match_ascii(rest, &text[1..], escape)
+        let Some((star_pattern, star_text)) = star else {
+            return false;
+        };
+        let next_text = star_text + 1;
+        if next_text > text.len() {
+            return false;
         }
+        star = Some((star_pattern, next_text));
+        pattern_index = star_pattern;
+        text_index = next_text;
     }
+    while pattern_index < pattern.len() {
+        let byte = pattern[pattern_index];
+        if Some(byte) == escape {
+            return false;
+        }
+        if byte != b'%' {
+            return false;
+        }
+        pattern_index += 1;
+    }
+    true
 }
 
 fn like_match(pattern: &[char], text: &[char], escape: Option<char>) -> bool {
