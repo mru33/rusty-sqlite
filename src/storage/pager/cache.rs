@@ -11,9 +11,12 @@ use super::Pager;
 /// reads of a database do not have to grow the cache.
 pub const PCACHE_INIT_PAGES: usize = 20;
 
+/// Number of consecutive pages read ahead for an isolated page miss.
+const READAHEAD_INITIAL_PAGES: usize = 16;
+
 /// Maximum number of consecutive pages read from the database file in one
-/// positioned read.
-const READAHEAD_PAGES: usize = 16;
+/// positioned read once the access pattern looks sequential.
+const READAHEAD_PAGES: usize = 64;
 
 impl Pager {
     /// Marks a cached page as recently used.
@@ -25,11 +28,18 @@ impl Pager {
 
     /// Number of consecutive pages to read ahead on a file cache miss.
     ///
-    /// The window is bounded by the cache limit so read-ahead never loads
-    /// more pages than the cache can hold.
-    pub(super) fn readahead_pages(&self) -> u32 {
-        let pages = self.cache_limit_pages().clamp(1, READAHEAD_PAGES);
-        pages as u32
+    /// The window starts small so an isolated read does not pull in a whole
+    /// region, and grows once the preceding page is already cached, which
+    /// is what a sequential scan looks like. The window is bounded by the
+    /// cache limit so read-ahead never loads more pages than the cache can
+    /// hold.
+    pub(super) fn readahead_pages(&self, page_number: u32) -> u32 {
+        let preferred = if page_number > 1 && self.cache.contains_key(&(page_number - 1)) {
+            READAHEAD_PAGES
+        } else {
+            READAHEAD_INITIAL_PAGES
+        };
+        self.cache_limit_pages().clamp(1, preferred) as u32
     }
 
     /// Adds a page to the cache and evicts clean pages beyond the limit.

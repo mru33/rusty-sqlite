@@ -731,14 +731,15 @@ impl Pager {
             self.insert_cached(page_number, Rc::clone(&page));
             return Ok(page);
         }
-        // File-backed pages are read in a small window so a sequential scan
-        // pays one positioned read per window instead of one per page.
+        // File-backed pages are read in a window so a sequential scan pays
+        // one positioned read per window instead of one per page.
+        let readahead = self.readahead_pages(page_number);
         if self.path.is_some()
             && self.wal.is_none()
             && page_number <= self.db_size_pages
-            && self.readahead_pages() > 1
+            && readahead > 1
         {
-            return self.read_page_with_readahead(page_number);
+            return self.read_page_with_readahead(page_number, readahead);
         }
         let page = Rc::new(self.read_file_page(page_number)?);
         self.insert_cached(page_number, Rc::clone(&page));
@@ -772,10 +773,14 @@ impl Pager {
     /// never replaced by older file contents. If the window read fails, the
     /// requested page is read on its own so errors and truncated files behave
     /// exactly like a single-page read.
-    fn read_page_with_readahead(&mut self, page_number: u32) -> Result<Rc<Vec<u8>>> {
+    fn read_page_with_readahead(
+        &mut self,
+        page_number: u32,
+        readahead: u32,
+    ) -> Result<Rc<Vec<u8>>> {
         let page_size = self.header.page_size as usize;
         let remaining = self.db_size_pages - page_number + 1;
-        let window = self.readahead_pages().min(remaining).max(1) as usize;
+        let window = readahead.min(remaining).max(1) as usize;
         let total = window
             .checked_mul(page_size)
             .ok_or(Error::InvalidDatabase("page read is too large"))?;
