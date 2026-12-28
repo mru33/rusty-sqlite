@@ -2,6 +2,7 @@
 use super::*;
 
 use crate::exec::batch::Batch;
+use crate::exec::vector::prefilter::RecordPrefilter;
 use crate::sql::ast::NullsOrder;
 use std::borrow::Cow;
 
@@ -1566,6 +1567,40 @@ fn vector_decode_columns(select: &Select, info: &TableInfo) -> Option<Vec<usize>
     Some(columns)
 }
 
+/// Whether every column a prefilter inspects is a direct stored column of
+/// `info` that is decoded into the batch.
+fn prefilter_is_safe(
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    decode_columns: Option<&[usize]>,
+    prefilter: &RecordPrefilter,
+) -> bool {
+    if prefilter.is_empty() || info.without_rowid || info.vtab.is_some() {
+        return false;
+    }
+    let Some(def) = info.def.as_ref() else {
+        return false;
+    };
+    if def.columns.iter().any(|column| column.generated.is_some()) {
+        return false;
+    }
+    if layout.columns.len() != info.columns.len()
+        || !layout
+            .columns
+            .iter()
+            .zip(&info.columns)
+            .all(|(layout, column)| layout.eq_ignore_ascii_case(column))
+    {
+        return false;
+    }
+    prefilter.columns().all(|column| {
+        column < info.columns.len()
+            && !info.alias_indices.contains(&column)
+            && !info.defaults.iter().any(|(target, _)| *target == column)
+            && decode_columns.is_none_or(|columns| columns.contains(&column))
+    })
+}
+
 pub(in crate::exec) fn vector_input(
     info: &TableInfo,
     layout: &ColumnLayout,
@@ -1588,9 +1623,16 @@ pub(in crate::exec) fn vector_input(
     spec.end = bounds.and_then(|bounds| bounds.1);
     spec.batch_rows = DEFAULT_BATCH_ROWS;
     spec.decode_columns = decode_columns.map(<[usize]>::to_vec);
+    let compiled_filter = filter.map(|expr| Filter::compile(expr, layout));
+    if let Some(filter) = compiled_filter.as_ref()
+        && let Some(prefilter) = filter.prefilter(layout)
+        && prefilter_is_safe(info, layout, decode_columns, &prefilter)
+    {
+        spec.prefilter = Some(prefilter);
+    }
     Ok(VectorInput {
         scan: TableScan::new(spec),
-        filter: filter.map(|expr| Filter::compile(expr, layout)),
+        filter: compiled_filter,
         layout: layout.clone(),
     })
 }
@@ -2372,6 +2414,211 @@ impl JoinProbeDecode {
     }
 }
 
+/// Evaluates `value % divisor` with SQLite's arithmetic semantics, matching
+/// the vector aggregate's compiled `ModConst` evaluator.
+#[inline]
+fn join_mod_value(value: &Value, divisor: i64) -> Value {
+    match value {
+        Value::Null => Value::Null,
+        Value::Integer(integer) => {
+            if divisor == 0 {
+                Value::Null
+            } else {
+                Value::Integer(integer.wrapping_rem(divisor))
+            }
+        }
+        _ => {
+            let Some(left) = eval::numeric(value) else {
+                return Value::Null;
+            };
+            if divisor == 0 {
+                return Value::Null;
+            }
+            let result = left.to_i64().wrapping_rem(divisor);
+            match left {
+                eval::Num::Real(_) => Value::Real(result as f64),
+                eval::Num::Int(_) => Value::Integer(result),
+            }
+        }
+    }
+}
+
+/// Number of entries in the direct-mapped integer group cache.
+const JOIN_GROUP_INT_CACHE_LEN: usize = 256;
+
+/// Group counters for the fused join shape `GROUP BY column % divisor` with a
+/// single `count(*)` aggregate.
+///
+/// Integer keys (including integral REALs, which SQLite groups with the equal
+/// INTEGER) are indexed through a small direct-mapped cache in front of a hash
+/// map. Any other key is looked up with the same comparison rules the general
+/// aggregate uses.
+struct JoinModCountGroups {
+    keys: Vec<Value>,
+    counts: Vec<i64>,
+    int_groups: HashMap<i64, usize>,
+    real_groups: HashMap<u64, usize>,
+    other_groups: Vec<usize>,
+    int_cache_keys: [i64; JOIN_GROUP_INT_CACHE_LEN],
+    int_cache_groups: [u32; JOIN_GROUP_INT_CACHE_LEN],
+    null_group: Option<usize>,
+    encoding: TextEncoding,
+}
+
+impl JoinModCountGroups {
+    fn new(encoding: TextEncoding) -> Self {
+        Self {
+            keys: Vec::new(),
+            counts: Vec::new(),
+            int_groups: HashMap::new(),
+            real_groups: HashMap::new(),
+            other_groups: Vec::new(),
+            int_cache_keys: [0; JOIN_GROUP_INT_CACHE_LEN],
+            int_cache_groups: [u32::MAX; JOIN_GROUP_INT_CACHE_LEN],
+            null_group: None,
+            encoding,
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, raw: &Value, divisor: i64) {
+        let key = join_mod_value(raw, divisor);
+        self.add_key(key);
+    }
+
+    #[inline]
+    fn cached_int_group(&self, key: i64) -> Option<usize> {
+        let slot = (key as u64 as usize) & (JOIN_GROUP_INT_CACHE_LEN - 1);
+        let group = self.int_cache_groups[slot];
+        if group != u32::MAX && self.int_cache_keys[slot] == key {
+            Some(group as usize)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn cache_int_group(&mut self, key: i64, group: usize) {
+        let slot = (key as u64 as usize) & (JOIN_GROUP_INT_CACHE_LEN - 1);
+        self.int_cache_keys[slot] = key;
+        self.int_cache_groups[slot] = group as u32;
+    }
+
+    #[inline]
+    fn add_integer(&mut self, integer: i64, original: Value) {
+        if let Some(group) = self.cached_int_group(integer) {
+            self.counts[group] += 1;
+            return;
+        }
+        let group = match self.int_groups.get(&integer) {
+            Some(&group) => group,
+            None => {
+                let group = self.keys.len();
+                self.keys.push(original);
+                self.counts.push(0);
+                self.int_groups.insert(integer, group);
+                group
+            }
+        };
+        self.cache_int_group(integer, group);
+        self.counts[group] += 1;
+    }
+
+    #[inline]
+    fn add_null(&mut self) {
+        let group = match self.null_group {
+            Some(group) => group,
+            None => {
+                let group = self.keys.len();
+                self.keys.push(Value::Null);
+                self.counts.push(0);
+                self.null_group = Some(group);
+                group
+            }
+        };
+        self.counts[group] += 1;
+    }
+
+    #[inline]
+    fn add_real(&mut self, real: f64) {
+        let bits = if real == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            real.to_bits()
+        };
+        let group = match self.real_groups.get(&bits) {
+            Some(&group) => group,
+            None => {
+                let group = self.keys.len();
+                self.keys.push(Value::Real(real));
+                self.counts.push(0);
+                self.real_groups.insert(bits, group);
+                group
+            }
+        };
+        self.counts[group] += 1;
+    }
+
+    fn add_key(&mut self, key: Value) {
+        match key {
+            Value::Null => self.add_null(),
+            Value::Integer(integer) => {
+                self.add_integer(integer, Value::Integer(integer));
+            }
+            Value::Real(real) => {
+                if real.is_nan() {
+                    self.add_null();
+                } else if real.is_finite()
+                    && real >= -9_223_372_036_854_775_808.0
+                    && real < 9_223_372_036_854_775_808.0
+                    && (real as i64) as f64 == real
+                {
+                    let integer = real as i64;
+                    // Keep the first-seen REAL representation for output while
+                    // grouping it with equal INTEGER keys, like HashAggregate.
+                    self.add_integer(integer, Value::Real(real));
+                } else {
+                    self.add_real(real);
+                }
+            }
+            key => {
+                if let Some(group) = self.other_groups.iter().copied().find(|&group| {
+                    self.keys[group].sort_cmp_with_encoding(&key, Collation::Binary, self.encoding)
+                        == Ordering::Equal
+                }) {
+                    self.counts[group] += 1;
+                    return;
+                }
+                let group = self.keys.len();
+                self.keys.push(key);
+                self.counts.push(1);
+                self.other_groups.push(group);
+            }
+        }
+    }
+
+    fn into_batch(mut self, collation: Collation) -> Batch {
+        let mut order: Vec<usize> = (0..self.keys.len()).collect();
+        order.sort_by(
+            |&left, &right| match (&self.keys[left], &self.keys[right]) {
+                (Value::Integer(left), Value::Integer(right)) => left.cmp(right),
+                _ => self.keys[left].sort_cmp_with_encoding(
+                    &self.keys[right],
+                    collation,
+                    self.encoding,
+                ),
+            },
+        );
+        let mut key_column = Vec::with_capacity(order.len());
+        let mut count_column = Vec::with_capacity(order.len());
+        for index in order {
+            key_column.push(std::mem::replace(&mut self.keys[index], Value::Null));
+            count_column.push(Value::Integer(self.counts[index]));
+        }
+        Batch::from_columns(vec![key_column, count_column])
+    }
+}
+
 /// Fused rowid-join into the vector aggregate for plain inner joins whose
 /// right table is probed by rowid or an INTEGER PRIMARY KEY alias.
 ///
@@ -2680,6 +2927,43 @@ fn try_vector_join_aggregate(
         }
     }
 
+    let count_star_only = aggregates.len() == 1
+        && aggregates[0].name.eq_ignore_ascii_case("count")
+        && crate::exec::vector::aggregate::is_star_argument(&aggregates[0].arg)
+        && aggregates[0].separator.is_none();
+    let direct_count = count_star_only
+        && rewritten_group_by.is_empty()
+        && projected.len() == 1
+        && matches!(
+            &projected[0],
+            Expr::Column { table: None, name } if name == &aggregate_column_name(0)
+        )
+        && select.order_by.is_empty();
+    let direct_group = if count_star_only
+        && rewritten_group_by.len() == 1
+        && group_collations.first().copied() == Some(Collation::Binary)
+    {
+        match &rewritten_group_by[0] {
+            Expr::Binary {
+                left,
+                op: BinaryOp::Rem,
+                right,
+            } => match (left.as_ref(), right.as_ref()) {
+                (Expr::Column { table: None, name }, Expr::Literal(Literal::Integer(divisor))) => {
+                    flat_layout
+                        .columns
+                        .iter()
+                        .position(|column| column.eq_ignore_ascii_case(name))
+                        .map(|slot| (slot, *divisor))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let mut source_meta = vector_source(&left_info);
     source_meta.tables.push(SourceTable::new(
         right_info.name.clone(),
@@ -2735,13 +3019,20 @@ fn try_vector_join_aggregate(
         Some(decode) => decode.with_encoding(encoding),
         None => return Ok(None),
     };
-    let mut aggregate = HashAggregate::new(
-        rewritten_group_by,
-        aggregates,
-        flat_layout,
-        group_collations,
-        encoding,
-    );
+    let direct_group_collation = group_collations.first().copied().unwrap_or_default();
+    let mut aggregate = if direct_count || direct_group.is_some() {
+        None
+    } else {
+        Some(HashAggregate::new(
+            rewritten_group_by,
+            aggregates,
+            flat_layout,
+            group_collations,
+            encoding,
+        ))
+    };
+    let mut direct_count_rows: i64 = 0;
+    let mut group_counts = direct_group.map(|_| JoinModCountGroups::new(encoding));
     let right_has_flat = flat_right.iter().any(|&needed| needed);
     let flat_width = flat_sources.len();
     let batch_width = flat_width.max(1);
@@ -2759,9 +3050,13 @@ fn try_vector_join_aggregate(
         if batch.is_empty() {
             continue;
         }
-        let mut columns: Vec<Vec<Value>> = (0..batch_width)
-            .map(|_| Vec::with_capacity(batch.len()))
-            .collect();
+        let mut columns: Vec<Vec<Value>> = if direct_count || direct_group.is_some() {
+            Vec::new()
+        } else {
+            (0..batch_width)
+                .map(|_| Vec::with_capacity(batch.len()))
+                .collect()
+        };
         {
             let mut cursor: Option<crate::storage::btree::TableCursor<'_>> = None;
             let mut pending: Option<(i64, Vec<u8>)> = None;
@@ -2847,6 +3142,25 @@ fn try_vector_join_aggregate(
                 if !matched {
                     continue;
                 }
+                if direct_count {
+                    direct_count_rows += 1;
+                    continue;
+                }
+                if let Some((slot, divisor)) = direct_group {
+                    let raw = match flat_sources[slot] {
+                        JoinFlatSource::Left(column) => {
+                            batch.value(column, logical).unwrap_or(&VALUE_NONE)
+                        }
+                        JoinFlatSource::Right(column) => {
+                            right_values.get(column).unwrap_or(&VALUE_NONE)
+                        }
+                    };
+                    group_counts
+                        .as_mut()
+                        .expect("direct group accumulator initialized")
+                        .add(raw, divisor);
+                    continue;
+                }
                 if flat_width == 0 {
                     columns[0].push(Value::Null);
                 } else {
@@ -2866,13 +3180,29 @@ fn try_vector_join_aggregate(
                 }
             }
         }
+        if direct_count || direct_group.is_some() {
+            continue;
+        }
         let joined = Batch::from_columns(columns);
         if !joined.is_empty() {
-            aggregate.push(&joined)?;
+            aggregate
+                .as_mut()
+                .expect("general join aggregate initialized")
+                .push(&joined)?;
         }
     }
 
-    let grouped = aggregate.finish()?;
+    if direct_count {
+        return Ok(Some(QueryResult {
+            columns,
+            rows: vec![vec![Value::Integer(direct_count_rows)]],
+        }));
+    }
+    let grouped = match (group_counts, aggregate) {
+        (Some(groups), _) => groups.into_batch(direct_group_collation),
+        (None, Some(aggregate)) => aggregate.finish()?,
+        (None, None) => unreachable!("either direct grouping or HashAggregate is configured"),
+    };
     let mut rows = Vec::new();
     Project::new(projected)
         .apply_owned(grouped, &synthetic)?
@@ -3948,5 +4278,282 @@ fn validate_explicit_order_collation(expr: &Expr, pager: &mut Pager) -> Result<(
         }
         Expr::Parenthesized(inner) => validate_explicit_order_collation(inner, pager),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::vector::prefilter::RawTerm;
+    use crate::sql::ast::ColumnDef;
+
+    #[test]
+    fn join_mod_value_matches_sqlite_semantics() {
+        assert_eq!(join_mod_value(&Value::Null, 10), Value::Null);
+        assert_eq!(join_mod_value(&Value::Integer(17), 5), Value::Integer(2));
+        assert_eq!(join_mod_value(&Value::Integer(-7), 5), Value::Integer(-2));
+        assert_eq!(join_mod_value(&Value::Integer(17), 0), Value::Null);
+        assert_eq!(join_mod_value(&Value::Real(17.9), 5), Value::Real(2.0));
+        assert_eq!(
+            join_mod_value(&Value::Text("17x".to_owned()), 5),
+            Value::Integer(2)
+        );
+        assert_eq!(
+            join_mod_value(&Value::Text("x".to_owned()), 5),
+            Value::Integer(0)
+        );
+    }
+
+    #[test]
+    fn join_mod_groups_merge_equal_numeric_keys_and_nulls() {
+        let mut groups = JoinModCountGroups::new(TextEncoding::Utf8);
+        groups.add(&Value::Integer(15), 10);
+        groups.add(&Value::Real(25.0), 10);
+        groups.add(&Value::Null, 10);
+        groups.add(&Value::Integer(-5), 10);
+        groups.add(&Value::Real(-15.9), 10);
+        groups.add(&Value::Real(36.0), 10);
+        groups.add(&Value::Integer(26), 10);
+        groups.add_key(Value::Real(7.5));
+        groups.add_key(Value::Real(7.5));
+        groups.add_key(Value::Real(f64::NAN));
+        let batch = groups.into_batch(Collation::Binary);
+        assert_eq!(
+            batch.rows(),
+            vec![
+                vec![Value::Null, Value::Integer(2)],
+                vec![Value::Integer(-5), Value::Integer(2)],
+                vec![Value::Integer(5), Value::Integer(2)],
+                vec![Value::Real(6.0), Value::Integer(2)],
+                vec![Value::Real(7.5), Value::Integer(2)],
+            ]
+        );
+    }
+
+    fn prefilter_for(column: usize) -> RecordPrefilter {
+        let mut prefilter = RecordPrefilter::new();
+        assert!(prefilter.add_term(
+            column,
+            RawTerm::BetweenInt {
+                low: 0,
+                high: 10,
+                not: false,
+            }
+        ));
+        prefilter
+    }
+
+    fn column_def(name: &str) -> ColumnDef {
+        ColumnDef {
+            name: name.to_owned(),
+            rowid_alias: false,
+            collation: None,
+            type_name: None,
+            generated: None,
+        }
+    }
+
+    fn direct_table_info(
+        columns: Vec<ColumnDef>,
+        alias_indices: Vec<usize>,
+        defaults: Vec<(usize, Expr)>,
+    ) -> TableInfo {
+        let width = columns.len();
+        TableInfo {
+            name: "t".to_owned(),
+            source_name: "t".to_owned(),
+            root: 2,
+            columns: columns.iter().map(|column| column.name.clone()).collect(),
+            collations: vec![Collation::Binary; width],
+            affinities: vec![Affinity::Blob; width],
+            types: vec![None; width],
+            alias_indices,
+            indexes: Vec::new(),
+            index_names: Vec::new(),
+            stats: Statistics::default(),
+            index_choice: None,
+            without_rowid: false,
+            defaults,
+            def: Some(std::rc::Rc::new(TableDef {
+                columns,
+                without_rowid: false,
+                strict: false,
+                primary_key: Vec::new(),
+                not_null: Vec::new(),
+                defaults: Vec::new(),
+                checks: Vec::new(),
+                auto_indexes: Vec::new(),
+                autoincrement: false,
+                foreign_keys: Vec::new(),
+            })),
+            vtab: None,
+        }
+    }
+
+    fn layout_for(info: &TableInfo) -> ColumnLayout {
+        ColumnLayout {
+            table: info.name.clone(),
+            columns: info.columns.clone(),
+            collations: info.collations.clone(),
+            affinities: info.affinities.clone(),
+            has_rowid: true,
+        }
+    }
+
+    #[test]
+    fn prefilter_is_safe_requires_direct_decoded_columns() {
+        let plain_info =
+            direct_table_info(vec![column_def("a"), column_def("b")], Vec::new(), Vec::new());
+        let plain_layout = layout_for(&plain_info);
+        let on_a = prefilter_for(0);
+        assert!(prefilter_is_safe(&plain_info, &plain_layout, None, &on_a));
+        assert!(prefilter_is_safe(
+            &plain_info,
+            &plain_layout,
+            Some(&[0, 1]),
+            &on_a
+        ));
+        assert!(!prefilter_is_safe(
+            &plain_info,
+            &plain_layout,
+            Some(&[1]),
+            &on_a
+        ));
+        assert!(!prefilter_is_safe(
+            &plain_info,
+            &plain_layout,
+            None,
+            &RecordPrefilter::new()
+        ));
+        let mut mismatched_layout = plain_layout.clone();
+        mismatched_layout.columns[0] = "other".to_owned();
+        assert!(!prefilter_is_safe(
+            &plain_info,
+            &mismatched_layout,
+            None,
+            &on_a
+        ));
+
+        let alias_info =
+            direct_table_info(vec![column_def("a"), column_def("b")], vec![0], Vec::new());
+        assert!(!prefilter_is_safe(&alias_info, &plain_layout, None, &on_a));
+        assert!(prefilter_is_safe(
+            &alias_info,
+            &plain_layout,
+            None,
+            &prefilter_for(1)
+        ));
+
+        let default_info = direct_table_info(
+            vec![column_def("a"), column_def("b")],
+            Vec::new(),
+            vec![(0, Expr::Literal(Literal::Integer(0)))],
+        );
+        assert!(!prefilter_is_safe(
+            &default_info,
+            &plain_layout,
+            None,
+            &on_a
+        ));
+        assert!(prefilter_is_safe(
+            &default_info,
+            &plain_layout,
+            None,
+            &prefilter_for(1)
+        ));
+
+        let mut generated_columns = vec![column_def("a"), column_def("b")];
+        generated_columns[1].generated = Some(GeneratedColumn {
+            expr: Expr::Literal(Literal::Integer(1)),
+            kind: GeneratedKind::Virtual,
+        });
+        let generated_info = direct_table_info(generated_columns, Vec::new(), Vec::new());
+        assert!(!prefilter_is_safe(
+            &generated_info,
+            &plain_layout,
+            None,
+            &on_a
+        ));
+
+        let mut no_def =
+            direct_table_info(vec![column_def("a"), column_def("b")], Vec::new(), Vec::new());
+        no_def.def = None;
+        assert!(!prefilter_is_safe(&no_def, &plain_layout, None, &on_a));
+    }
+
+    #[test]
+    fn fused_join_direct_paths_and_fallbacks() {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        let setup = "CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER);\
+            CREATE TABLE b(id INTEGER PRIMARY KEY, v);\
+            INSERT INTO a VALUES (1, 1), (2, 2), (3, 3), (4, 4);\
+            INSERT INTO b VALUES (1, 25.0), (2, 15), (3, NULL), (4, -5);";
+        crate::exec::executor::execute_all(&mut pager, setup).expect("failed to seed memory db");
+
+        let run = |pager: &mut Pager, sql: &str| -> Vec<Vec<Value>> {
+            crate::exec::executor::execute(pager, sql)
+                .expect("query failed")
+                .rows
+        };
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE a.id < 4;"
+            ),
+            vec![vec![Value::Integer(3)]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE a.id < 0;"
+            ),
+            vec![vec![Value::Integer(0)]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT b.v % 10 AS g, count(*) FROM a JOIN b ON a.id = b.id \
+                 GROUP BY g ORDER BY g;"
+            ),
+            vec![
+                vec![Value::Null, Value::Integer(1)],
+                vec![Value::Integer(-5), Value::Integer(1)],
+                vec![Value::Real(5.0), Value::Integer(2)],
+            ]
+        );
+        // Unsupported shapes fall back to the general join aggregate path.
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) FROM a LEFT JOIN b ON a.id = b.id;"
+            ),
+            vec![vec![Value::Integer(4)]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE b.v IS NOT NULL;"
+            ),
+            vec![vec![Value::Integer(3)]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) + 1 FROM a JOIN b ON a.id = b.id WHERE a.id < 4;"
+            ),
+            vec![vec![Value::Integer(4)]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT b.v % 10 AS g, count(*), count(b.v) FROM a JOIN b \
+                 ON a.id = b.id GROUP BY g ORDER BY g;"
+            ),
+            vec![
+                vec![Value::Null, Value::Integer(1), Value::Integer(0)],
+                vec![Value::Integer(-5), Value::Integer(1), Value::Integer(1)],
+                vec![Value::Real(5.0), Value::Integer(2), Value::Integer(2)],
+            ]
+        );
     }
 }
