@@ -728,33 +728,32 @@ fn missing_database_path_matches_oracle() {
     let dir = TempDir::new("missing-db-path");
     let missing = dir.join("no-such-directory").join("missing.db");
 
-    // Known pre-existing error-message divergence (not streaming-specific):
-    // ours prints `error: I/O error: No such file or directory (os error 2)`
-    // and the reference shell prints `Error: unable to open database
-    // "<path>": unable to open database file`. Both exit 1 with empty stdout.
+    // Both shells report the reference open message with exit 1 and empty
+    // stdout.
+    let expected = format!(
+        "Error: unable to open database \"{}\": unable to open database file\n",
+        missing.display()
+    );
     let ours = run_argv(cli(), &missing, &["SELECT 1;"], None);
     let reference = run_argv(REFERENCE_SHELL, &missing, &["SELECT 1;"], None);
-    assert_eq!(
-        ours.code, reference.code,
-        "missing database path: exit code differs"
-    );
+    assert_same_outcome("missing database path", &ours, &reference);
     assert_eq!(ours.code, Some(1));
-    assert!(ours.stdout.is_empty(), "missing database path: expected empty stdout");
+    assert!(
+        ours.stdout.is_empty(),
+        "missing database path: expected empty stdout"
+    );
     assert!(
         reference.stdout.is_empty(),
         "missing database path: expected empty stdout"
     );
     assert_eq!(
-        String::from_utf8_lossy(&ours.stderr),
-        "error: I/O error: No such file or directory (os error 2)\n",
+        ours.stderr,
+        expected.as_bytes(),
         "missing database path: unexpected ours stderr"
     );
     assert_eq!(
-        String::from_utf8_lossy(&reference.stderr),
-        format!(
-            "Error: unable to open database \"{}\": unable to open database file\n",
-            missing.display()
-        ),
+        reference.stderr,
+        expected.as_bytes(),
         "missing database path: unexpected reference stderr"
     );
 
@@ -762,22 +761,18 @@ fn missing_database_path_matches_oracle() {
     let script = b"SELECT 1;\n";
     let ours_stdin = run_stdin(cli(), &missing, script, None);
     let reference_stdin = run_stdin(REFERENCE_SHELL, &missing, script, None);
+    assert_same_outcome(
+        "missing database path (stdin)",
+        &ours_stdin,
+        &reference_stdin,
+    );
     assert_eq!(ours_stdin.code, Some(1));
     assert_eq!(reference_stdin.code, Some(1));
     assert!(ours_stdin.stdout.is_empty());
     assert!(reference_stdin.stdout.is_empty());
-    assert_eq!(
-        ours_stdin.stderr,
-        b"error: I/O error: No such file or directory (os error 2)\n"
-    );
+    assert_eq!(ours_stdin.stderr, expected.as_bytes());
     assert_eq!(ours_stdin.stderr, ours.stderr);
-    assert_eq!(
-        String::from_utf8_lossy(&reference_stdin.stderr),
-        format!(
-            "Error: unable to open database \"{}\": unable to open database file\n",
-            missing.display()
-        )
-    );
+    assert_eq!(reference_stdin.stderr, expected.as_bytes());
 
     // A non-existent database file in an existing directory is created by
     // both shells instead of failing.

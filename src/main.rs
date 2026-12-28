@@ -262,10 +262,21 @@ fn main() -> ExitCode {
         errln!("{USAGE}");
         return ExitCode::FAILURE;
     };
+    let mut pager = match open_database(path) {
+        Ok(pager) => pager,
+        Err(err) => {
+            let reason = match &err {
+                rusty_sqlite::Error::Io(_) => "unable to open database file".to_owned(),
+                other => other.to_string(),
+            };
+            errln!("Error: unable to open database \"{path}\": {reason}");
+            return ExitCode::FAILURE;
+        }
+    };
     let result = if commands.is_empty() {
-        repl(path)
+        repl(&mut pager, path)
     } else {
-        run_commands(path, commands)
+        run_commands(&mut pager, path, commands)
     };
     flush_stdout();
     match result {
@@ -300,8 +311,11 @@ fn open_database(path: &str) -> rusty_sqlite::Result<Pager> {
 
 /// Runs command-line arguments in order: each is a dot-command or a chunk
 /// of SQL, sharing one session (`rusty-sqlite db ".dump"`, `db "SQL1" "SQL2"`).
-fn run_commands(path: &str, commands: &[String]) -> rusty_sqlite::Result<i32> {
-    let mut pager = open_database(path)?;
+fn run_commands(
+    pager: &mut Pager,
+    path: &str,
+    commands: &[String],
+) -> rusty_sqlite::Result<i32> {
     let mut settings = Settings {
         db_filename: path.to_owned(),
         ..Settings::default()
@@ -312,7 +326,7 @@ fn run_commands(path: &str, commands: &[String]) -> rusty_sqlite::Result<i32> {
         settings.error_prefix = Some(format!("argv[{}]:", index + 2));
         echo_input(&settings, command);
         if command.starts_with('.') {
-            match dot_command(command, &mut pager, &mut settings) {
+            match dot_command(command, pager, &mut settings) {
                 Ok(DotResult::Quit) => {
                     settings.error_prefix = None;
                     break;
@@ -323,7 +337,7 @@ fn run_commands(path: &str, commands: &[String]) -> rusty_sqlite::Result<i32> {
                     break;
                 }
                 Ok(DotResult::Read(target)) => {
-                    match read_file(&target, &mut pager, &mut settings, 1) {
+                    match read_file(&target, pager, &mut settings, 1) {
                         Ok((DotResult::Fatal, _)) => {
                             errors += 1;
                             settings.error_prefix = None;
@@ -345,7 +359,7 @@ fn run_commands(path: &str, commands: &[String]) -> rusty_sqlite::Result<i32> {
             }
         } else {
             let expert = settings.pending_expert.is_some();
-            let result = run_statement(&mut pager, command, &mut settings);
+            let result = run_statement(pager, command, &mut settings);
             if let Err(err) = result {
                 let context = settings
                     .error_context_sql
@@ -1876,18 +1890,17 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// The interactive loop over standard input.
-fn repl(path: &str) -> rusty_sqlite::Result<i32> {
+fn repl(pager: &mut Pager, path: &str) -> rusty_sqlite::Result<i32> {
     let stdin = std::io::stdin();
     let interactive = stdin.is_terminal();
     let mut input = stdin.lock();
 
-    let mut pager = open_database(path)?;
     let mut settings = Settings {
         db_filename: path.to_owned(),
         interactive,
         ..Settings::default()
     };
-    let (result, errors) = run_input(&mut input, &mut pager, &mut settings, interactive, 0)?;
+    let (result, errors) = run_input(&mut input, pager, &mut settings, interactive, 0)?;
     print_test_summary(&settings);
     if settings.tests_run > 0 {
         return if settings.tests_failed > 0 {
