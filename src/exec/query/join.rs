@@ -1013,7 +1013,7 @@ fn plan_hash_join(
             };
             let left_ref = classify_join_column(left, left_tables, right_table);
             let right_ref = classify_join_column(right, left_tables, right_table);
-            let (left_column, left_visible, right_column, right_visible) =
+            let (left_column, left_visible, right_column, right_visible, operands_swapped) =
                 match (left_ref, right_ref) {
                     (
                         Some(JoinColumnRef::Left {
@@ -1024,8 +1024,8 @@ fn plan_hash_join(
                             local,
                             visible: right_visible,
                         }),
-                    )
-                    | (
+                    ) => (global, left_visible, local, right_visible, false),
+                    (
                         Some(JoinColumnRef::Right {
                             local,
                             visible: right_visible,
@@ -1034,13 +1034,20 @@ fn plan_hash_join(
                             global,
                             visible: left_visible,
                         }),
-                    ) => (global, left_visible, local, right_visible),
+                    ) => (global, left_visible, local, right_visible, true),
                     _ => return None,
                 };
             let left_affinity = eval::expression_affinity(left, &context);
             let right_affinity = eval::expression_affinity(right, &context);
             let (left_conversion, right_conversion) =
                 eval::affinity_pair(left_affinity, right_affinity);
+            // `affinity_pair` follows the written operand order; map its
+            // conversions back to the left/right table sides.
+            let (left_conversion, right_conversion) = if operands_swapped {
+                (right_conversion, left_conversion)
+            } else {
+                (left_conversion, right_conversion)
+            };
             let collation = eval::comparison_collation(left, right, &context);
             if !is_hashable_collation(collation) {
                 return None;
@@ -1462,6 +1469,14 @@ mod tests {
                 ),
                 (
                     "SELECT ta.id, tb.id FROM tb JOIN ta ON tb.k = ta.k",
+                    "1|10\n2|20",
+                ),
+                (
+                    "SELECT ta.id, tb.id FROM ta JOIN tb ON tb.k = ta.k",
+                    "1|10\n2|20",
+                ),
+                (
+                    "SELECT ta.id, tb.id FROM tb JOIN ta ON ta.k = tb.k",
                     "1|10\n2|20",
                 ),
                 (
