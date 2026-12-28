@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use rusty_sqlite::{
     exec::executor,
     sql::{
-        ast::{BinaryOp, Delete, Expr, JoinConstraint, Select, Statement, TableSource, Update},
+        ast::{BinaryOp, Delete, Expr, Select, Statement, Update},
         lexer::{self, TokenKind},
         parser,
     },
@@ -57,6 +57,28 @@ struct Scan {
     eq: Vec<Constraint>,
     ranges: Vec<Constraint>,
     order: Vec<Constraint>,
+}
+
+impl super::ScanColumns for Scan {
+    fn table_name(&self) -> &str {
+        &self.table
+    }
+
+    fn alias_name(&self) -> &str {
+        &self.alias
+    }
+
+    fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    fn column_name(&self, index: usize) -> &str {
+        &self.columns[index].name
+    }
+
+    fn is_hidden(&self, index: usize) -> bool {
+        self.hidden.get(index).copied().unwrap_or(false)
+    }
 }
 
 /// A candidate `CREATE INDEX` statement.
@@ -292,26 +314,6 @@ fn validate_statement(
     }
 }
 
-/// Validates a simple SELECT's column and function references without
-/// running it, for the shell's prepare-time error checks on empty tables.
-pub fn validate_select(pager: &mut Pager, select: &Select) -> rusty_sqlite::Result<()> {
-    if select.with.is_some() || select.from.is_empty() {
-        return Ok(());
-    }
-    if !select
-        .from
-        .iter()
-        .all(|table| matches!(table.source, TableSource::Table(_)))
-    {
-        return Ok(());
-    }
-    let scans = build_scans(pager, select)?;
-    if scans.len() != select.from.len() {
-        return Ok(());
-    }
-    validate_select_columns(select, &scans)
-}
-
 /// Collects the scans and constraints of a SELECT, then creates candidate
 /// indexes for each scan.
 fn create_candidates_for_select(
@@ -319,12 +321,10 @@ fn create_candidates_for_select(
     select: &Select,
     created: &mut Vec<Candidate>,
 ) -> rusty_sqlite::Result<()> {
+    super::validate_select(pager, select)?;
     let mut scans = build_scans(pager, select)?;
     if scans.is_empty() {
         return Ok(());
-    }
-    if scans.len() == select.from.len() {
-        validate_select_columns(select, &scans)?;
     }
     if let Some(filter) = &select.filter {
         collect_constraints(filter, &mut scans);
@@ -470,67 +470,12 @@ fn build_scans(pager: &mut Pager, select: &Select) -> rusty_sqlite::Result<Vec<S
         });
     }
     if scans.len() == select.from.len() {
-        apply_merged_columns(&mut scans, select);
+        let hidden = super::merged_hidden_columns(&scans, select);
+        for (scan, hidden) in scans.iter_mut().zip(hidden) {
+            scan.hidden = hidden;
+        }
     }
     Ok(scans)
-}
-
-/// Marks the right-hand columns hidden from unqualified lookup by `USING` and
-/// `NATURAL` joins, mirroring how the executor merges those columns.
-fn apply_merged_columns(scans: &mut [Scan], select: &Select) {
-    for scan in scans.iter_mut() {
-        scan.hidden = vec![false; scan.columns.len()];
-    }
-    if scans.len() != select.from.len() {
-        return;
-    }
-    for right_index in 0..scans.len() {
-        let table_ref = &select.from[right_index];
-        if right_index == 0 {
-            continue;
-        }
-        let right_width = scans[right_index].columns.len();
-        if table_ref.natural {
-            let mut used_right = vec![false; right_width];
-            for left_index in 0..right_index {
-                let left_names: Vec<String> = scans[left_index]
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(column_index, _)| {
-                        !scans[left_index]
-                            .hidden
-                            .get(*column_index)
-                            .copied()
-                            .unwrap_or(false)
-                    })
-                    .map(|(_, column)| column.name.clone())
-                    .collect();
-                for name in left_names {
-                    if let Some(right_column) = (0..right_width).find(|&column_index| {
-                        !used_right[column_index]
-                            && !scans[right_index].hidden[column_index]
-                            && scans[right_index].columns[column_index]
-                                .name
-                                .eq_ignore_ascii_case(&name)
-                    }) {
-                        used_right[right_column] = true;
-                        scans[right_index].hidden[right_column] = true;
-                    }
-                }
-            }
-        } else if let JoinConstraint::Using(names) = &table_ref.constraint {
-            for name in names {
-                if let Some(right_column) = (0..right_width).find(|&column_index| {
-                    scans[right_index].columns[column_index]
-                        .name
-                        .eq_ignore_ascii_case(name)
-                }) {
-                    scans[right_index].hidden[right_column] = true;
-                }
-            }
-        }
-    }
 }
 
 /// The columns of a base table, or `None` for a view/virtual table that the
@@ -579,178 +524,6 @@ fn table_columns(pager: &mut Pager, table: &str) -> rusty_sqlite::Result<Option<
     Ok(Some(columns))
 }
 
-/// Checks every column reference in a single-table-shape SELECT against the
-/// scans, reporting `no such column` for names that cannot resolve.
-fn validate_select_columns(select: &Select, scans: &[Scan]) -> rusty_sqlite::Result<()> {
-    let aliases: Vec<String> = select
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            rusty_sqlite::sql::ast::SelectItem::Expr {
-                alias: Some(alias), ..
-            } => Some(alias.clone()),
-            _ => None,
-        })
-        .collect();
-    let check = |expr: &Expr| -> rusty_sqlite::Result<()> {
-        let mut found_error: Option<rusty_sqlite::Error> = None;
-        visit_columns(expr, &mut |table, name| {
-            if found_error.is_some() || name == "*" {
-                return;
-            }
-            if table.is_none() && aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name)) {
-                return;
-            }
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                "rowid" | "_rowid_" | "oid"
-            ) && !scans.is_empty()
-            {
-                let known_qualifier = table.as_deref().is_none_or(|qualifier| {
-                    scans.iter().any(|scan| {
-                        scan.alias.eq_ignore_ascii_case(qualifier)
-                            || scan.table.eq_ignore_ascii_case(qualifier)
-                    })
-                });
-                if known_qualifier {
-                    return;
-                }
-            }
-            match column_matches(table.as_deref(), name, scans).len() {
-                0 => found_error = Some(rusty_sqlite::Error::NoSuchColumn(name.to_owned())),
-                1 => {}
-                _ => found_error = Some(rusty_sqlite::Error::AmbiguousColumn(name.to_owned())),
-            }
-        });
-        if let Some(err) = found_error {
-            return Err(err);
-        }
-        check_functions(expr)
-    };
-    for item in &select.items {
-        if let rusty_sqlite::sql::ast::SelectItem::Expr { expr, .. } = item {
-            check(expr)?;
-        }
-    }
-    if let Some(filter) = &select.filter {
-        check(filter)?;
-    }
-    if let Some(having) = &select.having {
-        check(having)?;
-    }
-    for expr in &select.group_by {
-        check(expr)?;
-    }
-    for term in &select.order_by {
-        check(&term.expr)?;
-    }
-    for table in &select.from {
-        if let Some(on) = table.join_on() {
-            check(on)?;
-        }
-    }
-    Ok(())
-}
-
-/// Calls `f` for each column reference in an expression.
-fn visit_columns(expr: &Expr, f: &mut impl FnMut(&Option<String>, &str)) {
-    match expr {
-        Expr::Column { table, name } => f(table, name),
-        Expr::Unary { expr, .. }
-        | Expr::Parenthesized(expr)
-        | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::InSubquery { expr, .. } => visit_columns(expr, f),
-        Expr::Binary { left, right, .. } => {
-            visit_columns(left, f);
-            visit_columns(right, f);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            visit_columns(expr, f);
-            visit_columns(low, f);
-            visit_columns(high, f);
-        }
-        Expr::InList { expr, list, .. } => {
-            visit_columns(expr, f);
-            for item in list {
-                visit_columns(item, f);
-            }
-        }
-        Expr::Function { args, order_by, .. } => {
-            for arg in args {
-                visit_columns(arg, f);
-            }
-            for term in order_by {
-                visit_columns(&term.expr, f);
-            }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-        } => {
-            visit_columns(expr, f);
-            visit_columns(pattern, f);
-            if let Some(escape) = escape {
-                visit_columns(escape, f);
-            }
-        }
-        Expr::InTable {
-            expr,
-            function_args,
-            ..
-        } => {
-            visit_columns(expr, f);
-            if let Some(args) = function_args {
-                for arg in args {
-                    visit_columns(arg, f);
-                }
-            }
-        }
-        Expr::Row(items) => {
-            for item in items {
-                visit_columns(item, f);
-            }
-        }
-        Expr::Case {
-            base,
-            whens,
-            else_expr,
-        } => {
-            if let Some(base) = base {
-                visit_columns(base, f);
-            }
-            for (when, then) in whens {
-                visit_columns(when, f);
-                visit_columns(then, f);
-            }
-            if let Some(else_expr) = else_expr {
-                visit_columns(else_expr, f);
-            }
-        }
-        Expr::Filter { function, filter } => {
-            visit_columns(function, f);
-            visit_columns(filter, f);
-        }
-        Expr::Window {
-            function, filter, ..
-        } => {
-            visit_columns(function, f);
-            if let Some(filter) = filter {
-                visit_columns(filter, f);
-            }
-        }
-        Expr::Literal(_)
-        | Expr::Parameter(_)
-        | Expr::TriggerValue { .. }
-        | Expr::Subquery(_)
-        | Expr::Exists { .. }
-        | Expr::Raise { .. } => {}
-    }
-}
-
 /// Finds the scan/column a column expression refers to, with an optional
 /// explicit COLLATE override.
 fn column_target(expr: &Expr, scans: &[Scan]) -> Option<(usize, usize, Option<String>)> {
@@ -768,159 +541,18 @@ fn column_target(expr: &Expr, scans: &[Scan]) -> Option<(usize, usize, Option<St
     }
 }
 
-/// Every scan/column pair a possibly qualified column name could refer to.
-fn column_matches(table: Option<&str>, name: &str, scans: &[Scan]) -> Vec<(usize, usize)> {
-    let mut found = Vec::new();
+/// Resolves a possibly qualified column name when exactly one scan matches.
+fn resolve_column(table: Option<&str>, name: &str, scans: &[Scan]) -> Option<(usize, usize)> {
+    let mut found = None;
     for (scan_index, scan) in scans.iter().enumerate() {
-        if let Some(qualifier) = table
-            && !scan.alias.eq_ignore_ascii_case(qualifier)
-            && !scan.table.eq_ignore_ascii_case(qualifier)
-        {
-            continue;
-        }
-        if let Some(column_index) =
-            scan.columns
-                .iter()
-                .enumerate()
-                .position(|(column_index, column)| {
-                    (table.is_some() || !scan.hidden.get(column_index).copied().unwrap_or(false))
-                        && column.name.eq_ignore_ascii_case(name)
-                })
-        {
-            found.push((scan_index, column_index));
+        if let Some(column_index) = super::scan_column_match(table, name, scan) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((scan_index, column_index));
         }
     }
     found
-}
-
-/// Resolves a possibly qualified column name when exactly one scan matches.
-fn resolve_column(table: Option<&str>, name: &str, scans: &[Scan]) -> Option<(usize, usize)> {
-    let matches = column_matches(table, name, scans);
-    if matches.len() == 1 {
-        matches.first().copied()
-    } else {
-        None
-    }
-}
-
-/// Reports an unknown function in an expression the way prepare would.
-fn check_functions(expr: &Expr) -> rusty_sqlite::Result<()> {
-    let mut missing: Option<String> = None;
-    visit_functions(expr, &mut |name| {
-        if missing.is_none() && rusty_sqlite::exec::eval::functions::lookup(name).is_none() {
-            missing = Some(name.to_owned());
-        }
-    });
-    if let Some(name) = missing {
-        return Err(rusty_sqlite::Error::Function(name));
-    }
-    Ok(())
-}
-
-/// Calls `f` for each scalar function name in an expression.
-#[allow(clippy::too_many_lines)]
-fn visit_functions(expr: &Expr, f: &mut impl FnMut(&str)) {
-    match expr {
-        Expr::Function {
-            name,
-            args,
-            order_by,
-            ..
-        } => {
-            f(name);
-            for arg in args {
-                visit_functions(arg, f);
-            }
-            for term in order_by {
-                visit_functions(&term.expr, f);
-            }
-        }
-        Expr::Unary { expr, .. }
-        | Expr::Parenthesized(expr)
-        | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::InSubquery { expr, .. } => visit_functions(expr, f),
-        Expr::Binary { left, right, .. } => {
-            visit_functions(left, f);
-            visit_functions(right, f);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            visit_functions(expr, f);
-            visit_functions(low, f);
-            visit_functions(high, f);
-        }
-        Expr::InList { expr, list, .. } => {
-            visit_functions(expr, f);
-            for item in list {
-                visit_functions(item, f);
-            }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-        } => {
-            visit_functions(expr, f);
-            visit_functions(pattern, f);
-            if let Some(escape) = escape {
-                visit_functions(escape, f);
-            }
-        }
-        Expr::InTable {
-            expr,
-            function_args,
-            ..
-        } => {
-            visit_functions(expr, f);
-            if let Some(args) = function_args {
-                for arg in args {
-                    visit_functions(arg, f);
-                }
-            }
-        }
-        Expr::Row(items) => {
-            for item in items {
-                visit_functions(item, f);
-            }
-        }
-        Expr::Case {
-            base,
-            whens,
-            else_expr,
-        } => {
-            if let Some(base) = base {
-                visit_functions(base, f);
-            }
-            for (when, then) in whens {
-                visit_functions(when, f);
-                visit_functions(then, f);
-            }
-            if let Some(else_expr) = else_expr {
-                visit_functions(else_expr, f);
-            }
-        }
-        Expr::Filter { function, filter } => {
-            visit_functions(function, f);
-            visit_functions(filter, f);
-        }
-        Expr::Window {
-            function, filter, ..
-        } => {
-            visit_functions(function, f);
-            if let Some(filter) = filter {
-                visit_functions(filter, f);
-            }
-        }
-        Expr::Literal(_)
-        | Expr::Parameter(_)
-        | Expr::TriggerValue { .. }
-        | Expr::Column { .. }
-        | Expr::Subquery(_)
-        | Expr::Exists { .. }
-        | Expr::Raise { .. } => {}
-    }
 }
 
 /// Adds equality/range constraints from a WHERE or ON expression.
@@ -1349,7 +981,7 @@ fn needed_columns(select: &Select, columns: &[ColumnMeta]) -> Option<Vec<usize>>
     let mut needed = Vec::new();
     let add_expr = |expr: &Expr, needed: &mut Vec<usize>| -> bool {
         let mut ok = true;
-        visit_columns(expr, &mut |_table, name| {
+        super::visit_columns(expr, &mut |_table, name| {
             if !ok {
                 return;
             }
