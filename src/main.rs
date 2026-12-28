@@ -2000,9 +2000,18 @@ fn error_context(sql: &str, offset: usize) -> String {
         }
     }
     let code = String::from_utf8_lossy(&bytes[start..start + len]);
+    // Match C's `isspace` in the C locale, which the reference shell uses to
+    // fold whitespace in the echoed line: unlike Rust's
+    // `is_ascii_whitespace`, it also includes the vertical tab (0x0b).
     let code: String = code
         .chars()
-        .map(|c| if c.is_ascii_whitespace() { ' ' } else { c })
+        .map(|c| {
+            if c.is_ascii_whitespace() || c == '\u{000b}' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     if offset < 25 {
         format!("\n  {code}\n  {}^--- error here", " ".repeat(offset))
