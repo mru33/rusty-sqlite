@@ -68,6 +68,17 @@ pub struct TableScan {
     spec: ScanSpec,
     targets: Vec<FieldTarget>,
     decoded_indices: Vec<usize>,
+    /// Declared column index -> compact source column index.
+    ///
+    /// Every undecoded column maps to one shared NULL source column, so a
+    /// batch only allocates and fills it once.
+    column_map: Vec<usize>,
+    /// Number of distinct source columns built per batch.
+    source_columns: usize,
+    /// Whether the compact source columns need remapping to declared order.
+    needs_remap: bool,
+    /// Reusable per-row decode buffer, always reset to NULL after a row.
+    values: Vec<Value>,
     active_defaults: Vec<(usize, Value)>,
     active_aliases: Vec<usize>,
     real_indices: Vec<usize>,
@@ -104,6 +115,25 @@ impl TableScan {
             .enumerate()
             .filter_map(|(index, &is_decoded)| is_decoded.then_some(index))
             .collect();
+        let mut column_map = vec![0usize; spec.columns];
+        let mut source_columns = 0usize;
+        let mut null_source = None;
+        for (index, &is_decoded) in decoded.iter().enumerate() {
+            if is_decoded {
+                column_map[index] = source_columns;
+                source_columns += 1;
+            } else if let Some(null_index) = null_source {
+                column_map[index] = null_index;
+            } else {
+                null_source = Some(source_columns);
+                column_map[index] = source_columns;
+                source_columns += 1;
+            }
+        }
+        let needs_remap = column_map
+            .iter()
+            .enumerate()
+            .any(|(index, &source)| index != source);
         let active_defaults: Vec<(usize, Value)> = spec
             .defaults
             .iter()
@@ -125,10 +155,15 @@ impl TableScan {
                     .then_some(index)
             })
             .collect();
+        let values = vec![Value::Null; spec.columns];
         Self {
             spec,
             targets,
             decoded_indices,
+            column_map,
+            source_columns,
+            needs_remap,
+            values,
             active_defaults,
             active_aliases,
             real_indices,
@@ -157,11 +192,10 @@ impl BatchSource for TableScan {
             Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
             None => TableCursor::new(pager, self.spec.root)?,
         };
-        let mut columns: Vec<Vec<Value>> = vec![Vec::new(); self.spec.columns];
+        let mut columns: Vec<Vec<Value>> = vec![Vec::new(); self.source_columns];
         for &index in &self.decoded_indices {
-            columns[index] = Vec::with_capacity(batch_rows);
+            columns[self.column_map[index]] = Vec::with_capacity(batch_rows);
         }
-        let mut values = vec![Value::Null; self.spec.columns];
         let has_defaults = !self.active_defaults.is_empty();
         let mut row_count = 0usize;
         while row_count < batch_rows {
@@ -183,27 +217,34 @@ impl BatchSource for TableScan {
             } else {
                 0
             };
-            record::decode_projected_with(payload, &self.targets, &mut values, encoding)?;
+            if let Err(error) =
+                record::decode_projected_with(payload, &self.targets, &mut self.values, encoding)
+            {
+                for &index in &self.decoded_indices {
+                    self.values[index] = Value::Null;
+                }
+                return Err(error);
+            }
             for (index, default) in &self.active_defaults {
                 if *index >= stored
-                    && let Some(slot) = values.get_mut(*index)
+                    && let Some(slot) = self.values.get_mut(*index)
                 {
                     *slot = default.clone();
                 }
             }
             for &index in &self.active_aliases {
-                if let Some(slot) = values.get_mut(index) {
+                if let Some(slot) = self.values.get_mut(index) {
                     *slot = Value::Integer(rowid);
                 }
             }
             for &index in &self.real_indices {
-                if let Some(value) = values.get(index) {
-                    values[index] = value.apply_affinity(Affinity::Real);
+                if let Some(value) = self.values.get(index) {
+                    self.values[index] = value.apply_affinity(Affinity::Real);
                 }
             }
             for &index in &self.decoded_indices {
-                let value = std::mem::replace(&mut values[index], Value::Null);
-                columns[index].push(value);
+                let value = std::mem::replace(&mut self.values[index], Value::Null);
+                columns[self.column_map[index]].push(value);
             }
             row_count += 1;
             if let Some(next) = rowid.checked_add(1) {
@@ -232,7 +273,12 @@ impl BatchSource for TableScan {
                 column.resize(row_count, Value::Null);
             }
         }
-        Ok(Some(Batch::from_columns(columns)))
+        let batch = Batch::from_columns(columns);
+        if self.needs_remap {
+            Ok(Some(batch.into_project_columns(&self.column_map)))
+        } else {
+            Ok(Some(batch))
+        }
     }
 }
 
@@ -382,5 +428,53 @@ mod tests {
                 vec![Value::Integer(2), Value::Null, Value::Integer(7)],
             ]
         );
+    }
+
+    #[test]
+    fn undecoded_columns_share_one_null_source() {
+        let db = temp_db("shared-null");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a, b, c); INSERT INTO t VALUES (1, 'x', 'p'), (2, 'y', 'q'), (3, 'z', 'r');",
+        )
+        .unwrap();
+
+        let root = root_of(&mut pager, "t");
+        let mut spec = ScanSpec::new(root, 3);
+        spec.decode_columns = Some(vec![1]);
+        spec.batch_rows = 2;
+        let mut scan = TableScan::new(spec);
+
+        let first = scan.next_batch(&mut pager).unwrap().unwrap();
+        assert_eq!(first.width(), 3);
+        assert_eq!(first.len(), 2);
+        let a = first.physical_column(0).unwrap();
+        let b = first.physical_column(1).unwrap();
+        let c = first.physical_column(2).unwrap();
+        assert_eq!(a, &[Value::Null, Value::Null]);
+        assert_eq!(b, &[Value::Text("x".into()), Value::Text("y".into())]);
+        assert_eq!(c, &[Value::Null, Value::Null]);
+        assert!(std::ptr::eq(a.as_ptr(), c.as_ptr()));
+        assert_eq!(
+            first.rows(),
+            vec![
+                vec![Value::Null, Value::Text("x".into()), Value::Null],
+                vec![Value::Null, Value::Text("y".into()), Value::Null],
+            ]
+        );
+
+        let second = scan.next_batch(&mut pager).unwrap().unwrap();
+        assert_eq!(second.width(), 3);
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second.rows(),
+            vec![vec![
+                Value::Null,
+                Value::Text("z".into()),
+                Value::Null
+            ]]
+        );
+        assert!(scan.next_batch(&mut pager).unwrap().is_none());
     }
 }
