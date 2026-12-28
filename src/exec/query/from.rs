@@ -230,6 +230,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
 }
 
 fn qualifier_matches_table(qualifier: &str, info: &TableInfo) -> bool {
+    let (_, qualifier) = eval::outer_column_table(qualifier);
     qualifier.eq_ignore_ascii_case(&info.name)
         || qualifier.eq_ignore_ascii_case(&info.source_name)
         || qualifier.rsplit('.').next().is_some_and(|last| {
@@ -574,6 +575,11 @@ fn decode_scan_row(
                     mask,
                     &mut buf,
                 )?;
+            } else {
+                // Even when no stored column is projected, the record header
+                // and body must be validated so corrupt payloads still raise
+                // InvalidDatabase like a full decode would.
+                record::decode_projected_with(payload, &[], &mut [], encoding)?;
             }
             buf
         }
@@ -842,6 +848,7 @@ impl NeededColumns {
         self.names.insert(name.to_owned());
         match table {
             Some(qualifier) => {
+                let (_, qualifier) = eval::outer_column_table(qualifier);
                 self.qualified
                     .entry(qualifier.to_ascii_lowercase())
                     .or_default()
@@ -4715,6 +4722,10 @@ impl ProbeDecode {
                     mask,
                     out,
                 )?;
+            } else {
+                // Preserve record validation when every stored field is
+                // projected away.
+                record::decode_projected_with(payload, &[], &mut [], self.encoding)?;
             }
         } else {
             let fields = record::parse_with(payload, self.encoding)?;
