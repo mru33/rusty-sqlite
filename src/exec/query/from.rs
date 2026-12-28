@@ -270,6 +270,13 @@ fn needed_column_mask(info: &TableInfo, needed: Option<&NeededColumns>) -> Optio
     Some(mask)
 }
 
+/// Extra capacity reserved for the right-hand tail appended by a join.
+#[derive(Clone, Copy, Default)]
+pub(in crate::exec) struct JoinReserve {
+    values: usize,
+    rowids: usize,
+}
+
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn scan_table(
     pager: &mut Pager,
@@ -277,6 +284,7 @@ pub(in crate::exec) fn scan_table(
     filter: Option<&Expr>,
     order: &[(Expr, bool)],
     needed: Option<&NeededColumns>,
+    reserve: JoinReserve,
 ) -> Result<Source> {
     if let Some(vtab) = &info.vtab {
         return scan_named(pager, vtab, &info.name, filter);
@@ -358,7 +366,8 @@ pub(in crate::exec) fn scan_table(
                     let scratch = scratch
                         .as_ref()
                         .expect("projected decode scratch initialized");
-                    let mut buf = vec![Value::Null; def.columns.len()];
+                    let mut buf = Vec::with_capacity(def.columns.len() + reserve.values);
+                    buf.resize(def.columns.len(), Value::Null);
                     scratch.decode_row_projected_into(
                         def,
                         &payload,
@@ -374,10 +383,9 @@ pub(in crate::exec) fn scan_table(
                 }
                 (None, _) => record::parse_with(&payload, encoding)?,
             };
-            rows.push(SourceRow {
-                values,
-                rowids: vec![Some(rowid)],
-            });
+            let mut rowids = Vec::with_capacity(1 + reserve.rowids);
+            rowids.push(Some(rowid));
+            rows.push(SourceRow { values, rowids });
         }
     } else if let Some((start, end)) = rowid_range {
         table::check_root_page(pager, info.root)?;
@@ -403,7 +411,8 @@ pub(in crate::exec) fn scan_table(
                     let scratch = scratch
                         .as_ref()
                         .expect("projected decode scratch initialized");
-                    let mut buf = vec![Value::Null; def.columns.len()];
+                    let mut buf = Vec::with_capacity(def.columns.len() + reserve.values);
+                    buf.resize(def.columns.len(), Value::Null);
                     scratch.decode_row_projected_into(
                         def,
                         &payload,
@@ -419,10 +428,9 @@ pub(in crate::exec) fn scan_table(
                 }
                 (None, _) => record::parse_with(&payload, encoding)?,
             };
-            rows.push(SourceRow {
-                values,
-                rowids: vec![Some(rowid)],
-            });
+            let mut rowids = Vec::with_capacity(1 + reserve.rowids);
+            rowids.push(Some(rowid));
+            rows.push(SourceRow { values, rowids });
         }
     } else {
         let scanned = if let Some((index, plan)) = range {
@@ -562,9 +570,10 @@ pub(in crate::exec) fn load_table(
     filter: Option<&Expr>,
     order: &[(Expr, bool)],
     needed: Option<&NeededColumns>,
+    reserve: JoinReserve,
 ) -> Result<Source> {
     let info = table_info(pager, table_ref)?;
-    scan_table(pager, &info, filter, order, needed)
+    scan_table(pager, &info, filter, order, needed, reserve)
 }
 
 /// A probe derived from comparison constraints on one index.
@@ -3035,6 +3044,7 @@ pub(in crate::exec) fn load_source(
     row_cap: Option<usize>,
     order: &[(Expr, bool)],
     needed: Option<&NeededColumns>,
+    reserve: JoinReserve,
 ) -> Result<Source> {
     match &table_ref.source {
         TableSource::Table(_) => {
@@ -3064,7 +3074,7 @@ pub(in crate::exec) fn load_source(
             }
             let target = resolve_table_database(pager, table_ref.schema.as_deref(), name)?;
             with_database(pager, target, |sub| {
-                load_table(sub, table_ref, filter, order, needed)
+                load_table(sub, table_ref, filter, order, needed, reserve)
             })
         }
         // The outer query applies WHERE after the FROM clause; pushing it
@@ -3107,7 +3117,16 @@ pub(in crate::exec) fn load_source(
                 }],
             };
             for table in tables {
-                let right = load_source(pager, table, None, outer, None, &[], None)?;
+                let right = load_source(
+                    pager,
+                    table,
+                    None,
+                    outer,
+                    None,
+                    &[],
+                    None,
+                    JoinReserve::default(),
+                )?;
                 source = join(source, right, table, outer, pager)?;
             }
             Ok(source)
@@ -3921,7 +3940,16 @@ pub(in crate::exec) fn load_from_hinted(
         });
     }
     if from.len() == 1 {
-        return load_source(pager, &from[0], filter, outer, row_cap, order, needed);
+        return load_source(
+            pager,
+            &from[0],
+            filter,
+            outer,
+            row_cap,
+            order,
+            needed,
+            JoinReserve::default(),
+        );
     }
 
     // Reorder an all-inner join when statistics show a cheaper starting
@@ -3966,6 +3994,30 @@ pub(in crate::exec) fn load_from_hinted(
         None
     };
 
+    // Reserve room for the right-hand tail of the first table's rows so the
+    // join probe does not have to reallocate every row's value vector. The
+    // prefetched metadata is reused by the next iteration.
+    let mut prefetched_info: Option<TableInfo> = None;
+    let first_reserve = if tables_ref[0].table_name().is_some()
+        && let Some(name) = tables_ref[1].table_name()
+    {
+        match resolve_table_database(pager, tables_ref[1].schema.as_deref(), name)
+            .and_then(|target| with_database(pager, target, |sub| table_info(sub, &tables_ref[1])))
+        {
+            Ok(info) => {
+                let reserve = JoinReserve {
+                    values: info.columns.len(),
+                    rowids: 1,
+                };
+                prefetched_info = Some(info);
+                reserve
+            }
+            Err(_) => JoinReserve::default(),
+        }
+    } else {
+        JoinReserve::default()
+    };
+
     let mut source = Source {
         tables: Vec::new(),
         rows: vec![SourceRow {
@@ -3984,13 +4036,21 @@ pub(in crate::exec) fn load_from_hinted(
                 None,
                 &[],
                 needed,
+                first_reserve,
             )?;
             continue;
         }
         if table_ref.table_name().is_some() {
             let name = table_ref.table_name().unwrap_or_default();
             let target = resolve_table_database(pager, table_ref.schema.as_deref(), name)?;
-            let info = with_database(pager, target, |sub| table_info(sub, table_ref))?;
+            let info = if position == 1 {
+                match prefetched_info.take() {
+                    Some(info) => info,
+                    None => with_database(pager, target, |sub| table_info(sub, table_ref))?,
+                }
+            } else {
+                with_database(pager, target, |sub| table_info(sub, table_ref))?
+            };
             let probe_safe = target.is_main()
                 && matches!(
                     table_ref.join,
@@ -4007,6 +4067,7 @@ pub(in crate::exec) fn load_from_hinted(
             let pairs = using_pairs(table_ref, &source.tables, &right_meta, left_width)?;
             let probe = if probe_safe {
                 probe_for_join(table_ref, &info, &source.tables, &pairs, left_width, filter)
+                    .filter(|(left_exprs, _)| probe_covers_on(table_ref, &info, left_exprs))
             } else {
                 None
             };
@@ -4036,11 +4097,27 @@ pub(in crate::exec) fn load_from_hinted(
             }
             let constant_filter = constants[original_index].as_ref();
             let right = with_database(pager, target, |sub| {
-                scan_table(sub, &info, constant_filter, &[], None)
+                scan_table(
+                    sub,
+                    &info,
+                    constant_filter,
+                    &[],
+                    None,
+                    JoinReserve::default(),
+                )
             })?;
             source = join(source, right, table_ref, outer, pager)?;
         } else {
-            let right = load_source(pager, table_ref, None, outer, None, &[], None)?;
+            let right = load_source(
+                pager,
+                table_ref,
+                None,
+                outer,
+                None,
+                &[],
+                None,
+                JoinReserve::default(),
+            )?;
             source = join(source, right, table_ref, outer, pager)?;
         }
     }
@@ -4459,7 +4536,16 @@ struct ProbeDecode {
 
 impl ProbeDecode {
     fn new(info: &TableInfo, needed: Option<&NeededColumns>, encoding: TextEncoding) -> Self {
-        let mask = needed_column_mask(info, needed);
+        let mut mask = needed_column_mask(info, needed);
+        // Rowid aliases are filled from the probed rowid below; decoding them
+        // as record fields is wasted work (and would write them twice).
+        if let Some(mask) = mask.as_mut() {
+            for &index in &info.alias_indices {
+                if let Some(slot) = mask.get_mut(index) {
+                    *slot = false;
+                }
+            }
+        }
         let scratch = match (info.def.as_ref(), mask.as_deref()) {
             (Some(def), Some(mask)) => Some(super::super::ProjectedDecodeScratch::new(def, mask)),
             _ => None,
@@ -4513,6 +4599,27 @@ impl ProbeDecode {
     }
 }
 
+/// Whether every conjunct of the join's ON clause is represented by the
+/// expressions the probe evaluates.
+///
+/// [`probe_for_join`] replaces the whole ON clause with the probe, but
+/// [`align_join_probe`] keeps only one expression per right column (and only
+/// the leading index prefix). Extra conjuncts, such as a second equality on
+/// the same right column, cannot be folded into the probe; reject it so the
+/// caller falls back to the nested-loop join and evaluates the full ON clause.
+fn probe_covers_on(table_ref: &TableRef, info: &TableInfo, left_exprs: &[Expr]) -> bool {
+    let Some(on) = join_on(table_ref) else {
+        return true;
+    };
+    let equalities = join_equalities(Some(on), info);
+    if equalities.len() != split_conjuncts(on).len() || left_exprs.len() < equalities.len() {
+        return false;
+    }
+    equalities
+        .iter()
+        .all(|(expr, _)| left_exprs.contains(*expr))
+}
+
 /// Probes a rowid/INTEGER PRIMARY KEY directly for sorted left keys, keeping
 /// one table cursor and decoding only the right-hand columns the query reads.
 /// Reuses each left row's value vector for its joined row.
@@ -4527,18 +4634,11 @@ fn probe_rowid_direct(
     decode: &ProbeDecode,
 ) -> Result<Vec<SourceRow>> {
     let right_width = info.columns.len();
-    if left_rows.iter().any(|row| {
-        row.values
-            .get(column)
-            .and_then(|value| rowid_probe_key(value, conversion))
-            .is_some()
-    }) {
-        table::check_root_page(pager, info.root)?;
-    }
     let mut rows = Vec::with_capacity(left_rows.len());
     let mut cursor: Option<crate::storage::btree::TableCursor<'_>> = None;
     let mut pending: Option<(i64, Vec<u8>)> = None;
     let mut last_key: Option<i64> = None;
+    let mut root_checked = false;
     let mut exhausted = false;
 
     for mut left_row in left_rows {
@@ -4567,6 +4667,10 @@ fn probe_rowid_direct(
         let mut payload = None;
         if !exhausted {
             if cursor.is_none() {
+                if !root_checked {
+                    table::check_root_page(pager, info.root)?;
+                    root_checked = true;
+                }
                 cursor = Some(crate::storage::btree::TableCursor::seek(
                     pager, info.root, wanted,
                 )?);
