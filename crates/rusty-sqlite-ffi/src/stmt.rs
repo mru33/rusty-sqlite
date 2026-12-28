@@ -912,8 +912,17 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
             };
             pager.reset_scan_stats();
             match executor::execute_with_params(pager, &sql, &params) {
-                Err(err) if code_for(&err) == crate::SQLITE_BUSY && retry_busy(db, &mut wait) => {
-                    continue;
+                Err(err) if code_for(&err) == crate::SQLITE_BUSY => {
+                    if db.interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+                        break Err(rusty_sqlite::Error::Interrupted);
+                    }
+                    if retry_busy(db, &mut wait) {
+                        continue;
+                    }
+                    if db.interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+                        break Err(rusty_sqlite::Error::Interrupted);
+                    }
+                    break Err(err);
                 }
                 other => break other,
             }

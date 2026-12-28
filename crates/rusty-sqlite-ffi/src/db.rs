@@ -49,7 +49,7 @@ pub struct sqlite3 {
     /// Busy timeout in milliseconds (`sqlite3_busy_timeout`).
     pub(crate) busy_timeout_ms: c_int,
     /// Application busy handler (`sqlite3_busy_handler`).
-    pub(crate) busy_handler: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    pub(crate) busy_handler: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
     /// Argument passed to the busy handler.
     pub(crate) busy_arg: *mut c_void,
     /// Functions registered through `sqlite3_create_function_v2`.
@@ -147,7 +147,7 @@ impl Drop for sqlite3 {
 }
 
 impl sqlite3 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             pager: None,
             last_error: cstring("not an error"),
@@ -727,7 +727,7 @@ pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
 /// A static English description of a result code (`sqlite3_errstr`).
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_errstr(code: c_int) -> *const c_char {
-    errstr_bytes(code & 0xff).as_ptr().cast::<c_char>()
+    errstr_bytes(code).as_ptr().cast::<c_char>()
 }
 
 /// Rows changed by the most recent INSERT/UPDATE/DELETE (`sqlite3_changes`).
@@ -831,11 +831,12 @@ pub unsafe extern "C" fn sqlite3_set_last_insert_rowid(db: *mut sqlite3, rowid: 
 /// (`sqlite3_busy_timeout`).
 ///
 /// The timeout is consulted when a statement step reports `SQLITE_BUSY`
-/// (sleeping one millisecond between retries); the pager's file locks usually
-/// block in the OS instead of returning busy. A non-positive timeout disables
-/// retries. Calling this always clears any busy handler previously installed
-/// with `sqlite3_busy_handler`, matching SQLite (a timeout installs its own
-/// handler).
+/// (sleeping one millisecond between retries until the timeout elapses or
+/// `sqlite3_interrupt` is called). The pager's lock timeout is set to zero so
+/// lock contention returns `SQLITE_BUSY` to the retry loop instead of blocking
+/// inside the OS. A non-positive timeout disables retries. Calling this always
+/// clears any busy handler previously installed with `sqlite3_busy_handler`,
+/// matching SQLite (a timeout installs its own handler).
 ///
 /// # Safety
 ///
@@ -849,12 +850,8 @@ pub unsafe extern "C" fn sqlite3_busy_timeout(db: *mut sqlite3, milliseconds: c_
     let handle = unsafe { &mut *db };
     handle.busy_timeout_ms = milliseconds.max(0);
     if let Some(pager) = handle.pager.as_mut() {
-        // The busy timeout also governs file-lock waits.
-        pager.set_lock_timeout(if milliseconds <= 0 {
-            Some(std::time::Duration::ZERO)
-        } else {
-            Some(std::time::Duration::from_millis(milliseconds as u64))
-        });
+        // Let retry_busy own waits so interrupt checks run between retries.
+        pager.set_lock_timeout(Some(std::time::Duration::ZERO));
     }
     // sqlite3_busy_timeout replaces any previously registered busy handler.
     handle.busy_handler = None;

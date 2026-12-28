@@ -233,3 +233,33 @@ fn errstr_matches_sqlite_primary_codes() {
         assert_eq!(s(SQLITE_CONSTRAINT_PRIMARYKEY), "constraint failed");
     }
 }
+
+#[test]
+fn errstr_uses_full_extended_code_like_sqlite() {
+    unsafe fn s(code: i32) -> String {
+        // SAFETY: returns a static NUL-terminated string.
+        unsafe { CStr::from_ptr(sqlite3_errstr(code)) }
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    // SAFETY: returns static strings.
+    unsafe {
+        // Oracle special case: ABORT_ROLLBACK has its own message.
+        assert_eq!(s(516), "abort due to ROLLBACK"); // SQLITE_ABORT_ROLLBACK
+        assert_eq!(s(4), "query aborted"); // primary ABORT
+        // Other extended codes fall back to the primary message.
+        assert_eq!(s(1555), "constraint failed"); // CONSTRAINT_PRIMARYKEY
+        assert_eq!(s(2067), "constraint failed"); // CONSTRAINT_UNIQUE
+        assert_eq!(s(787), "constraint failed");  // CONSTRAINT_FOREIGNKEY
+        assert_eq!(s(1299), "constraint failed"); // CONSTRAINT_NOTNULL
+        assert_eq!(s(275), "constraint failed");  // CONSTRAINT_CHECK
+        assert_eq!(s(261), "database is locked");  // BUSY_RECOVERY
+        assert_eq!(s(539), "notification message"); // NOTICE_RECOVER_WAL
+        assert_eq!(s(256), "not an error"); // OK_LOAD_PERMANENTLY
+        // Unknown / out of range still unknown.
+        assert_eq!(s(999), "unknown error");
+        assert_eq!(s(-1), "unknown error");
+    }
+}

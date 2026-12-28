@@ -139,10 +139,14 @@ impl BusyWait {
 ///
 /// Calls the application busy handler when one is registered (non-zero means
 /// retry). Otherwise honours `sqlite3_busy_timeout` by sleeping one
-/// millisecond between attempts. Attempts are bounded so a handler that always
-/// returns non-zero cannot loop forever.
+/// millisecond between attempts. `sqlite3_interrupt` stops the retry loop
+/// before and after each attempt. Attempts are bounded so a handler that
+/// always returns non-zero cannot loop forever.
 pub(crate) fn retry_busy(db: &mut sqlite3, wait: &mut BusyWait) -> bool {
     const MAX_ATTEMPTS: u32 = 1_000_000;
+    if db.interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     if wait.attempts >= MAX_ATTEMPTS {
         return false;
     }
@@ -151,13 +155,14 @@ pub(crate) fn retry_busy(db: &mut sqlite3, wait: &mut BusyWait) -> bool {
         // SAFETY: the handler is a valid function pointer per its registration
         // contract and busy_arg stays valid while it is registered. The second
         // argument is the number of prior invocations for this locking event.
-        return unsafe { handler(db.busy_arg, (wait.attempts - 1) as c_int) } != 0;
+        let should_retry = unsafe { handler(db.busy_arg, (wait.attempts - 1) as c_int) } != 0;
+        return should_retry && !db.interrupted.load(std::sync::atomic::Ordering::Relaxed);
     }
     if db.busy_timeout_ms > 0 {
         let started = *wait.started.get_or_insert_with(std::time::Instant::now);
         if started.elapsed().as_millis() < db.busy_timeout_ms as u128 {
             std::thread::sleep(std::time::Duration::from_millis(1));
-            return true;
+            return !db.interrupted.load(std::sync::atomic::Ordering::Relaxed);
         }
     }
     false
@@ -688,7 +693,7 @@ pub unsafe extern "C" fn sqlite3_set_errmsg(
     // SAFETY: db is a live handle per the caller contract.
     let db = unsafe { &mut *db };
     let text = if message.is_null() {
-        let bytes = errstr_bytes(errcode & 0xff);
+        let bytes = errstr_bytes(errcode);
         String::from_utf8_lossy(&bytes[..bytes.len().saturating_sub(1)]).into_owned()
     } else {
         // SAFETY: message is a valid NUL-terminated string.
@@ -1244,4 +1249,174 @@ pub unsafe extern "C" fn sqlite3_autovacuum_pages(
     });
     refresh_autovacuum_pages(db);
     SQLITE_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::sqlite3_busy_timeout;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI32},
+    };
+
+    struct HandlerState {
+        counts: Mutex<Vec<c_int>>,
+        result: AtomicI32,
+    }
+
+    unsafe extern "C" fn recording_busy_handler(arg: *mut c_void, count: c_int) -> c_int {
+        // SAFETY: the test keeps the HandlerState alive for the whole retry.
+        let state = unsafe { &*arg.cast::<HandlerState>() };
+        state.counts.lock().unwrap().push(count);
+        state.result.load(Ordering::SeqCst)
+    }
+
+    unsafe extern "C" fn interrupting_busy_handler(arg: *mut c_void, _count: c_int) -> c_int {
+        // SAFETY: the test passes a live Arc<AtomicBool> for the whole retry.
+        let flag = unsafe { &*arg.cast::<AtomicBool>() };
+        flag.store(true, Ordering::Relaxed);
+        1
+    }
+
+    unsafe extern "C" fn busy_always(_arg: *mut c_void, _count: c_int) -> c_int {
+        1
+    }
+
+    #[test]
+    fn retry_busy_honours_handler_timeout_and_interrupt() {
+        let mut db = sqlite3::new();
+
+        // With neither a handler nor a timeout there is no retry.
+        let mut wait = BusyWait::new();
+        assert!(!retry_busy(&mut db, &mut wait));
+
+        // The handler receives the number of prior calls and its return value
+        // decides whether to retry.
+        let mut state = HandlerState {
+            counts: Mutex::new(Vec::new()),
+            result: AtomicI32::new(1),
+        };
+        db.busy_handler = Some(recording_busy_handler);
+        db.busy_arg = (&raw mut state).cast::<c_void>();
+        let mut wait = BusyWait::new();
+        assert!(retry_busy(&mut db, &mut wait));
+        assert!(retry_busy(&mut db, &mut wait));
+        state.result.store(0, Ordering::SeqCst);
+        assert!(!retry_busy(&mut db, &mut wait));
+        assert_eq!(*state.counts.lock().unwrap(), [0, 1, 2]);
+
+        // An interrupt stops retrying before invoking the handler again.
+        state.result.store(1, Ordering::SeqCst);
+        db.interrupted.store(true, Ordering::Relaxed);
+        let before = state.counts.lock().unwrap().len();
+        assert!(!retry_busy(&mut db, &mut wait));
+        assert_eq!(state.counts.lock().unwrap().len(), before);
+        db.interrupted.store(false, Ordering::Relaxed);
+
+        // An interrupt raised by the handler also stops retrying.
+        let flag = Arc::new(AtomicBool::new(false));
+        db.interrupted = Arc::clone(&flag);
+        db.busy_handler = Some(interrupting_busy_handler);
+        db.busy_arg = Arc::as_ptr(&flag).cast_mut().cast::<c_void>();
+        let mut wait = BusyWait::new();
+        assert!(!retry_busy(&mut db, &mut wait));
+        assert!(flag.load(Ordering::Relaxed));
+        db.interrupted.store(false, Ordering::Relaxed);
+
+        // With no handler, the timeout sleeps in one-millisecond steps until
+        // the configured budget is exhausted.
+        db.busy_handler = None;
+        db.busy_arg = std::ptr::null_mut();
+        db.busy_timeout_ms = 20;
+        let mut wait = BusyWait::new();
+        let started = std::time::Instant::now();
+        let mut retries = 0;
+        while retry_busy(&mut db, &mut wait) {
+            retries += 1;
+        }
+        let elapsed = started.elapsed();
+        assert!(retries >= 1, "busy timeout should retry at least once");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(20),
+            "busy timeout should wait for its budget, elapsed={}ms",
+            elapsed.as_millis()
+        );
+
+        // Interrupting a connection while it is waiting on the timeout stops
+        // the retry loop promptly instead of waiting out the whole budget.
+        db.busy_timeout_ms = 10_000;
+        db.interrupted.store(false, Ordering::Relaxed);
+        let interrupt_flag = Arc::clone(&db.interrupted);
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            interrupt_flag.store(true, Ordering::Relaxed);
+        });
+        let mut wait = BusyWait::new();
+        let started = std::time::Instant::now();
+        while retry_busy(&mut db, &mut wait) {}
+        let interrupted_after = started.elapsed();
+        setter.join().unwrap();
+        assert!(
+            interrupted_after < std::time::Duration::from_secs(5),
+            "interrupt should end the busy wait, elapsed={}ms",
+            interrupted_after.as_millis()
+        );
+    }
+
+    #[test]
+    fn busy_registration_slots_replace_each_other() {
+        let mut db = sqlite3::new();
+        let db_ptr: *mut sqlite3 = &raw mut db;
+        let marker = 0x1usize as *mut c_void;
+
+        // Registering a handler clears any timeout and records the callback.
+        // SAFETY: db is a live stack handle for the duration of the calls and
+        // busy_always is a valid function pointer.
+        assert_eq!(
+            unsafe { sqlite3_busy_handler(db_ptr, Some(busy_always), marker) },
+            SQLITE_OK
+        );
+        assert_eq!(db.busy_timeout_ms, 0);
+        assert!(db.busy_handler.is_some());
+        assert_eq!(db.busy_arg, marker);
+
+        // sqlite3_busy_timeout replaces the handler in the shared slot.
+        // SAFETY: as above; no callback is installed by the timeout itself.
+        assert_eq!(unsafe { sqlite3_busy_timeout(db_ptr, 25) }, SQLITE_OK);
+        assert_eq!(db.busy_timeout_ms, 25);
+        assert!(db.busy_handler.is_none());
+        assert!(db.busy_arg.is_null());
+
+        // sqlite3_busy_handler replaces the timeout in the shared slot.
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { sqlite3_busy_handler(db_ptr, Some(busy_always), marker) },
+            SQLITE_OK
+        );
+        assert_eq!(db.busy_timeout_ms, 0);
+        assert!(db.busy_handler.is_some());
+
+        // NULL handlers remove the slot contents; NULL connections report
+        // SQLITE_MISUSE.
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { sqlite3_busy_handler(db_ptr, None, std::ptr::null_mut()) },
+            SQLITE_OK
+        );
+        assert!(db.busy_handler.is_none());
+        assert_eq!(db.busy_timeout_ms, 0);
+        // SAFETY: passing NULL is the case under test.
+        assert_eq!(
+            unsafe { sqlite3_busy_timeout(std::ptr::null_mut(), 10) },
+            SQLITE_MISUSE
+        );
+        // SAFETY: passing NULL is the case under test.
+        assert_eq!(
+            unsafe {
+                sqlite3_busy_handler(std::ptr::null_mut(), None, std::ptr::null_mut())
+            },
+            SQLITE_MISUSE
+        );
+    }
 }
