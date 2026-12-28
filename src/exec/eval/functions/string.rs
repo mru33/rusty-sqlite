@@ -471,6 +471,7 @@ struct FormatFlags {
     space: bool,
     zero: bool,
     alternate: bool,
+    alternate2: bool,
     comma: bool,
 }
 
@@ -482,6 +483,10 @@ fn argument(args: &[Value], index: &mut usize) -> Value {
 
 fn integer_of(value: &Value) -> i64 {
     numeric(value).map_or(0, |number| number.to_i64())
+}
+
+fn int_arg(value: &Value) -> i32 {
+    integer_of(value) as i32
 }
 
 fn real_of(value: &Value) -> f64 {
@@ -517,7 +522,7 @@ fn format_text(format: &str, args: &[Value]) -> Result<String> {
                 Some('0') => flags.zero = true,
                 Some('#') => flags.alternate = true,
                 Some(',') => flags.comma = true,
-                Some('!') => flags.comma = false,
+                Some('!') => flags.alternate2 = true,
                 _ => break,
             }
             index += 1;
@@ -525,23 +530,27 @@ fn format_text(format: &str, args: &[Value]) -> Result<String> {
         let mut width: Option<usize> = None;
         if chars.get(index) == Some(&'*') {
             index += 1;
-            let value = integer_of(&argument(args, &mut arg_index));
+            let value = int_arg(&argument(args, &mut arg_index));
             if value < 0 {
                 flags.left = true;
-                width = usize::try_from(value.unsigned_abs()).ok();
+                width = Some(if value >= -2_147_483_647 {
+                    (-value) as usize
+                } else {
+                    0
+                });
             } else {
-                width = usize::try_from(value).ok();
+                width = Some(value as usize);
             }
         } else {
-            let mut value = 0usize;
+            let mut value = 0u32;
             let mut any = false;
             while let Some(digit) = chars.get(index).and_then(|c| c.to_digit(10)) {
                 any = true;
-                value = value.saturating_mul(10).saturating_add(digit as usize);
+                value = value.wrapping_mul(10).wrapping_add(digit);
                 index += 1;
             }
             if any {
-                width = Some(value);
+                width = Some((value & 0x7fff_ffff) as usize);
             }
         }
         let mut precision: Option<usize> = None;
@@ -549,17 +558,24 @@ fn format_text(format: &str, args: &[Value]) -> Result<String> {
             index += 1;
             if chars.get(index) == Some(&'*') {
                 index += 1;
-                let value = integer_of(&argument(args, &mut arg_index));
+                let mut value = int_arg(&argument(args, &mut arg_index));
+                if value < 0 {
+                    value = if value >= -2_147_483_647 {
+                        -value
+                    } else {
+                        -1
+                    };
+                }
                 if value >= 0 {
-                    precision = usize::try_from(value).ok();
+                    precision = Some(value as usize);
                 }
             } else {
-                let mut value = 0usize;
+                let mut value = 0u32;
                 while let Some(digit) = chars.get(index).and_then(|c| c.to_digit(10)) {
-                    value = value.saturating_mul(10).saturating_add(digit as usize);
+                    value = value.wrapping_mul(10).wrapping_add(digit);
                     index += 1;
                 }
-                precision = Some(value);
+                precision = Some((value & 0x7fff_ffff) as usize);
             }
         }
         // SQLite accepts (and ignores) the C length modifiers `l` and `ll`.
@@ -579,16 +595,37 @@ fn format_text(format: &str, args: &[Value]) -> Result<String> {
         if let Some(width) = width {
             crate::exec::executor::check_length(width)?;
         }
-        if let Some(precision) = precision {
-            crate::exec::executor::check_length(precision)?;
-        }
         let value = argument(args, &mut arg_index);
         out.push_str(&format_conversion(
             &value, conversion, flags, width, precision,
-        ));
+        )?);
         crate::exec::executor::check_length(out.len())?;
     }
     Ok(out)
+}
+
+fn check_precision_length(precision: Option<usize>) -> Result<()> {
+    if let Some(precision) = precision {
+        crate::exec::executor::check_length(precision)?;
+    }
+    Ok(())
+}
+
+fn truncate_text(text: &str, precision: Option<usize>, count_chars: bool) -> String {
+    let Some(precision) = precision else {
+        return text.to_owned();
+    };
+    if count_chars {
+        text.chars().take(precision).collect()
+    } else if precision >= text.len() {
+        text.to_owned()
+    } else {
+        let mut end = precision;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_owned()
+    }
 }
 
 fn format_conversion(
@@ -597,67 +634,103 @@ fn format_conversion(
     flags: FormatFlags,
     width: Option<usize>,
     precision: Option<usize>,
-) -> String {
+) -> Result<String> {
     match conversion {
-        'd' | 'i' => format_integer(value, 10, false, true, flags, width, precision),
-        'u' => format_integer(value, 10, false, false, flags, width, precision),
-        'x' => format_integer(value, 16, false, false, flags, width, precision),
-        'X' => format_integer(value, 16, true, false, flags, width, precision),
-        'o' => format_integer(value, 8, false, false, flags, width, precision),
-        'f' | 'e' | 'E' | 'g' | 'G' => format_float(value, conversion, flags, width, precision),
-        'c' => {
-            let text = value.to_cli_string();
-            pad_text(text.chars().take(1).collect(), flags, width)
+        'd' | 'i' => {
+            check_precision_length(precision)?;
+            Ok(format_integer(value, 10, false, true, flags, width, precision))
         }
-        'q' => pad_text(quote_field(value, false), flags, width),
-        'Q' => pad_text(quote_field(value, true), flags, width),
-        'w' => pad_text(quote_json(value), flags, width),
+        'u' => {
+            check_precision_length(precision)?;
+            Ok(format_integer(value, 10, false, false, flags, width, precision))
+        }
+        'x' => {
+            check_precision_length(precision)?;
+            Ok(format_integer(value, 16, false, false, flags, width, precision))
+        }
+        'X' => {
+            check_precision_length(precision)?;
+            Ok(format_integer(value, 16, true, false, flags, width, precision))
+        }
+        'o' => {
+            check_precision_length(precision)?;
+            Ok(format_integer(value, 8, false, false, flags, width, precision))
+        }
+        'f' | 'e' | 'E' | 'g' | 'G' => {
+            check_precision_length(precision)?;
+            Ok(format_float(value, conversion, flags, width, precision))
+        }
+        'c' => {
+            check_precision_length(precision)?;
+            let body = match value.to_cli_string().chars().next() {
+                Some(character) => {
+                    let repeats = precision.map_or(1, |precision| precision.max(1));
+                    let length = character
+                        .len_utf8()
+                        .checked_mul(repeats)
+                        .unwrap_or(usize::MAX);
+                    crate::exec::executor::check_length(length)?;
+                    character.to_string().repeat(repeats)
+                }
+                None => String::new(),
+            };
+            Ok(pad_text(body, flags, width, true))
+        }
+        'q' | 'Q' | 'w' => {
+            let raw = match value {
+                Value::Null => {
+                    if conversion == 'Q' {
+                        "NULL".to_owned()
+                    } else {
+                        "(NULL)".to_owned()
+                    }
+                }
+                other => other
+                    .to_cli_string()
+                    .split('\0')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned(),
+            };
+            let text = truncate_text(&raw, precision, flags.alternate2);
+            let body = match conversion {
+                'w' => quote_json(&text),
+                'Q' if !matches!(value, Value::Null) => quote_field(&text, true),
+                _ => quote_field(&text, false),
+            };
+            Ok(pad_text(body, flags, width, flags.alternate2))
+        }
         // `%b` renders nothing in SQLite 3.55 for ordinary values.
-        'b' => pad_text(String::new(), flags, width),
+        'b' => Ok(pad_text(String::new(), flags, width, flags.alternate2)),
         // `%s`, `%z` and anything unknown render as text.
         _ => {
-            let text = value.to_cli_string();
-            let text = match precision {
-                Some(precision) => text.chars().take(precision).collect(),
-                None => text,
-            };
-            pad_text(text, flags, width)
+            let raw = value.to_cli_string();
+            let text = raw.split('\0').next().unwrap_or("");
+            let text = truncate_text(text, precision, flags.alternate2);
+            Ok(pad_text(text, flags, width, flags.alternate2))
         }
     }
 }
 
-fn quote_field(value: &Value, with_quotes: bool) -> String {
-    match value {
-        Value::Null => {
-            if with_quotes {
-                "NULL".to_owned()
-            } else {
-                "(NULL)".to_owned()
-            }
-        }
-        other => {
-            // SQLite's %q/%Q use the C-string text form, which stops at the
-            // first embedded NUL (important for blob inputs).
-            let raw = other.to_cli_string();
-            let text = raw.split('\0').next().unwrap_or("").replace('\'', "''");
-            if with_quotes {
-                format!("'{text}'")
-            } else {
-                text
-            }
-        }
+fn quote_field(text: &str, with_quotes: bool) -> String {
+    let text = text.replace('\'', "''");
+    if with_quotes {
+        format!("'{text}'")
+    } else {
+        text
     }
 }
 
-fn quote_json(value: &Value) -> String {
-    match value {
-        Value::Null => "(NULL)".to_owned(),
-        other => other.to_cli_string().replace('"', "\"\""),
-    }
+fn quote_json(text: &str) -> String {
+    text.replace('"', "\"\"")
 }
 
-fn pad_text(body: String, flags: FormatFlags, width: Option<usize>) -> String {
-    let length = body.chars().count();
+fn pad_text(body: String, flags: FormatFlags, width: Option<usize>, count_chars: bool) -> String {
+    let length = if count_chars {
+        body.chars().count()
+    } else {
+        body.len()
+    };
     let Some(width) = width.filter(|width| *width > length) else {
         return body;
     };
