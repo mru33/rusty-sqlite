@@ -108,6 +108,32 @@ impl Project {
         }
         Ok(Batch::from_columns(columns))
     }
+
+    /// Projects an owned batch.
+    ///
+    /// Behaves exactly like [`Project::apply`], but direct-column projections
+    /// consume the batch so the selected column buffers stay uniquely owned.
+    /// A subsequent [`Batch::into_rows`] or [`Batch::into_rows_into`] can then
+    /// move cell values out instead of cloning them.
+    pub fn apply_owned(&self, batch: Batch, layout: &ColumnLayout) -> Result<Batch> {
+        if !self.expressions.is_empty() {
+            let mut indices = Vec::with_capacity(self.expressions.len());
+            let mut all_direct = true;
+            for expression in &self.expressions {
+                match direct_column_index(expression, layout) {
+                    Some(index) if index < batch.width() => indices.push(index),
+                    _ => {
+                        all_direct = false;
+                        break;
+                    }
+                }
+            }
+            if all_direct {
+                return Ok(batch.into_project_columns(&indices));
+            }
+        }
+        self.apply(&batch, layout)
+    }
 }
 
 /// Collects the layout columns an expression may read.
@@ -322,6 +348,136 @@ mod tests {
                 vec![Value::Text("hi".into()), Value::Integer(1)],
                 vec![Value::Text("there".into()), Value::Integer(2)],
                 vec![Value::Text("ok".into()), Value::Integer(3)],
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_owned_direct_projection_matches_apply_with_order_and_duplicates() {
+        let project = Project::new(vec![column("c"), column("a"), column("c")]);
+        let borrowed = project.apply(&batch(), &layout()).unwrap();
+        let owned = project.apply_owned(batch(), &layout()).unwrap();
+        assert_eq!(owned.rows(), borrowed.rows());
+        assert_eq!(owned.selection(), borrowed.selection());
+        assert_eq!(owned.physical_len(), borrowed.physical_len());
+        assert_eq!(
+            owned.rows(),
+            vec![
+                vec![
+                    Value::Text("hi".into()),
+                    Value::Integer(1),
+                    Value::Text("hi".into()),
+                ],
+                vec![
+                    Value::Text("there".into()),
+                    Value::Integer(2),
+                    Value::Text("there".into()),
+                ],
+                vec![
+                    Value::Text("ok".into()),
+                    Value::Integer(3),
+                    Value::Text("ok".into()),
+                ],
+            ]
+        );
+        assert_eq!(owned.into_rows(), borrowed.rows());
+    }
+
+    #[test]
+    fn apply_owned_preserves_selection_for_direct_projection() {
+        let batch = batch().filter(&[false, true, true]).take(&[0, 1]);
+        let project = Project::new(vec![column("b"), column("a")]);
+        let borrowed = project.apply(&batch, &layout()).unwrap();
+        let owned = project.apply_owned(batch, &layout()).unwrap();
+        assert_eq!(owned.selection(), &[1, 2]);
+        assert_eq!(owned.physical_len(), 3);
+        assert_eq!(owned.rows(), borrowed.rows());
+        assert_eq!(
+            owned.rows(),
+            vec![
+                vec![Value::Text("y".into()), Value::Integer(2)],
+                vec![Value::Text("z".into()), Value::Integer(3)],
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_owned_matches_apply_for_mixed_expressions() {
+        let project = Project::new(vec![
+            Expr::Binary {
+                left: Box::new(column("a")),
+                op: BinaryOp::Add,
+                right: Box::new(Expr::Literal(Literal::Integer(1))),
+            },
+            column("b"),
+            Expr::Function {
+                name: "upper".to_owned(),
+                args: vec![column("c")],
+                distinct: false,
+                order_by: Vec::new(),
+            },
+        ]);
+        let borrowed = project.apply(&batch(), &layout()).unwrap();
+        let owned = project.apply_owned(batch(), &layout()).unwrap();
+        assert_eq!(owned, borrowed);
+        assert_eq!(
+            owned.rows(),
+            vec![
+                vec![
+                    Value::Integer(2),
+                    Value::Text("x".into()),
+                    Value::Text("HI".into()),
+                ],
+                vec![
+                    Value::Integer(3),
+                    Value::Text("y".into()),
+                    Value::Text("THERE".into()),
+                ],
+                vec![
+                    Value::Integer(4),
+                    Value::Text("z".into()),
+                    Value::Text("OK".into()),
+                ],
+            ]
+        );
+        assert_eq!(owned.into_rows().len(), 3);
+    }
+
+    #[test]
+    fn apply_owned_matches_apply_for_empty_expressions_and_zero_width_batches() {
+        let empty_project = Project::new(Vec::new());
+        let borrowed = empty_project.apply(&batch(), &layout()).unwrap();
+        let owned = empty_project.apply_owned(batch(), &layout()).unwrap();
+        assert_eq!(owned, borrowed);
+        assert_eq!(owned.width(), 0);
+        assert!(owned.is_empty());
+
+        let zero_width = Batch::from_rows(&[vec![], vec![]]);
+        let project = Project::new(vec![column("a")]);
+        let borrowed = project.apply(&zero_width, &layout()).unwrap();
+        let owned = project.apply_owned(zero_width, &layout()).unwrap();
+        assert_eq!(owned, borrowed);
+        assert_eq!(owned.rows(), vec![vec![Value::Null], vec![Value::Null]]);
+    }
+
+    #[test]
+    fn apply_owned_matches_apply_for_empty_batch_and_out_of_range_columns() {
+        let empty = Batch::from_rows(&[]);
+        let project = Project::new(vec![column("a")]);
+        let borrowed = project.apply(&empty, &layout()).unwrap();
+        let owned = project.apply_owned(empty, &layout()).unwrap();
+        assert_eq!(owned, borrowed);
+
+        let narrow = Batch::from_rows(&[vec![Value::Integer(1)], vec![Value::Integer(2)]]);
+        let out_of_range = Project::new(vec![column("c"), column("a")]);
+        let borrowed = out_of_range.apply(&narrow, &layout()).unwrap();
+        let owned = out_of_range.apply_owned(narrow, &layout()).unwrap();
+        assert_eq!(owned, borrowed);
+        assert_eq!(
+            owned.rows(),
+            vec![
+                vec![Value::Null, Value::Integer(1)],
+                vec![Value::Null, Value::Integer(2)],
             ]
         );
     }

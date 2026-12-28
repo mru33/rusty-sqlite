@@ -90,6 +90,50 @@ impl Batch {
         }
     }
 
+    /// Consumes the batch and keeps only the given physical columns.
+    ///
+    /// This has the same result as [`Batch::project_columns`], but moves the
+    /// uniquely owned column buffers out of `self` instead of cloning their
+    /// `Rc`s, so a direct projection does not keep a second strong reference
+    /// alive. Duplicate indices remain shared and are therefore cloned per
+    /// selected cell by [`Batch::into_rows`].
+    ///
+    /// The selection is preserved, so logical rows stay in the same order.
+    /// Every index must be in range; an out-of-range index is a programming
+    /// error and panics.
+    #[must_use]
+    pub fn into_project_columns(self, indices: &[usize]) -> Self {
+        let Batch {
+            columns,
+            selection,
+            physical_rows,
+        } = self;
+        let mut remaining: Vec<Option<Rc<Vec<Value>>>> = columns.into_iter().map(Some).collect();
+        let mut taken_at: Vec<Option<usize>> = vec![None; remaining.len()];
+        let mut selected: Vec<Rc<Vec<Value>>> = Vec::with_capacity(indices.len());
+        for &index in indices {
+            let slot = remaining
+                .get_mut(index)
+                .expect("project column out of range");
+            match slot.take() {
+                Some(column) => {
+                    taken_at[index] = Some(selected.len());
+                    selected.push(column);
+                }
+                None => {
+                    let position = taken_at[index].expect("project column out of range");
+                    let duplicate = Rc::clone(&selected[position]);
+                    selected.push(duplicate);
+                }
+            }
+        }
+        Self {
+            columns: selected,
+            selection,
+            physical_rows,
+        }
+    }
+
     /// Number of logical rows.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -168,16 +212,28 @@ impl Batch {
     /// value semantics are identical to [`Batch::rows`].
     #[must_use]
     pub fn into_rows(self) -> Vec<Vec<Value>> {
+        let mut rows = Vec::with_capacity(self.selection.len());
+        self.into_rows_into(&mut rows);
+        rows
+    }
+
+    /// Consumes the batch and appends every logical row to `rows`, left to
+    /// right.
+    ///
+    /// The values, ordering and ownership behavior are identical to
+    /// [`Batch::rows`] and [`Batch::into_rows`]; only the destination differs,
+    /// so callers can avoid a transient outer row vector per batch.
+    pub fn into_rows_into(self, rows: &mut Vec<Vec<Value>>) {
         let Batch {
             columns, selection, ..
         } = self;
         let width = columns.len();
+        rows.reserve(selection.len());
         // Unwrap columns that we exclusively own so their cells can be moved
         // out below. Shared columns stay behind an `Rc` and are cloned per
         // selected cell, preserving the sharing for the other holders.
         let mut columns: Vec<Result<Vec<Value>, Rc<Vec<Value>>>> =
             columns.into_iter().map(Rc::try_unwrap).collect();
-        let mut rows = Vec::with_capacity(selection.len());
         for physical in selection {
             let physical = physical as usize;
             let mut row = Vec::with_capacity(width);
@@ -190,7 +246,6 @@ impl Batch {
             }
             rows.push(row);
         }
-        rows
     }
 
     /// Keeps the logical rows selected by `keep`, intersecting the selection.
@@ -426,5 +481,164 @@ mod tests {
         assert_eq!(Batch::from_rows(&[]).into_rows(), Vec::<Vec<Value>>::new());
         let zero_width = Batch::from_rows(&[vec![], vec![]]);
         assert_eq!(zero_width.into_rows(), vec![Vec::<Value>::new(); 2]);
+    }
+
+    #[test]
+    fn into_rows_into_appends_to_existing_destination() {
+        let mut destination = vec![vec![Value::Text("existing".into())]];
+        let batch = Batch::from_rows(&rows()).filter(&[false, true, true]);
+        batch.into_rows_into(&mut destination);
+        assert_eq!(
+            destination,
+            vec![
+                vec![Value::Text("existing".into())],
+                rows()[1].clone(),
+                rows()[2].clone(),
+            ]
+        );
+    }
+
+    #[test]
+    fn into_rows_into_matches_into_rows_for_selection_and_projection() {
+        let batch = Batch::from_rows(&rows());
+        let filtered = batch.filter(&[true, false, true]).take(&[0, 1]);
+        let expected = filtered.clone().into_project_columns(&[1, 0]).into_rows();
+        let mut destination = Vec::new();
+        filtered
+            .into_project_columns(&[1, 0])
+            .into_rows_into(&mut destination);
+        assert_eq!(destination, expected);
+        assert_eq!(
+            destination,
+            vec![
+                vec![Value::Text("a".into()), Value::Integer(1)],
+                vec![Value::Text("c".into()), Value::Integer(3)],
+            ]
+        );
+    }
+
+    #[test]
+    fn into_rows_into_handles_empty_and_zero_width_batches() {
+        let mut destination = vec![vec![Value::Integer(9)]];
+        Batch::from_rows(&[]).into_rows_into(&mut destination);
+        assert_eq!(destination, vec![vec![Value::Integer(9)]]);
+
+        Batch::from_rows(&[vec![], vec![]]).into_rows_into(&mut destination);
+        assert_eq!(
+            destination,
+            vec![
+                vec![Value::Integer(9)],
+                Vec::<Value>::new(),
+                Vec::<Value>::new(),
+            ]
+        );
+    }
+
+    #[test]
+    fn into_project_columns_moves_unique_columns_without_extra_refs() {
+        let batch = Batch::from_rows(&rows());
+        let projected = batch.into_project_columns(&[1]);
+        assert_eq!(projected.selection(), &[0, 1, 2]);
+        assert_eq!(projected.physical_len(), 3);
+        assert_eq!(projected.len(), 3);
+        assert!(
+            projected
+                .columns
+                .iter()
+                .all(|column| Rc::strong_count(column) == 1)
+        );
+        assert_eq!(
+            projected.into_rows(),
+            vec![
+                vec![Value::Text("a".into())],
+                vec![Value::Null],
+                vec![Value::Text("c".into())],
+            ]
+        );
+    }
+
+    #[test]
+    fn into_project_columns_preserves_selection_order_and_reordering() {
+        let batch = Batch::from_rows(&rows());
+        let filtered = batch.filter(&[false, true, true]).take(&[0, 1]);
+        let projected = filtered.into_project_columns(&[1, 0]);
+        assert_eq!(projected.selection(), &[1, 2]);
+        assert_eq!(projected.physical_len(), 3);
+        assert_eq!(projected.len(), 2);
+        assert_eq!(
+            projected.into_rows(),
+            vec![
+                vec![Value::Null, Value::Integer(2)],
+                vec![Value::Text("c".into()), Value::Integer(3)],
+            ]
+        );
+    }
+
+    #[test]
+    fn into_project_columns_keeps_duplicate_indices_shared() {
+        let batch = Batch::from_rows(&rows());
+        let projected = batch.into_project_columns(&[0, 0, 1]);
+        assert!(Rc::ptr_eq(&projected.columns[0], &projected.columns[1]));
+        assert_eq!(Rc::strong_count(&projected.columns[0]), 2);
+        assert_eq!(projected.selection(), &[0, 1, 2]);
+        assert_eq!(
+            projected.into_rows(),
+            vec![
+                vec![
+                    Value::Integer(1),
+                    Value::Integer(1),
+                    Value::Text("a".into()),
+                ],
+                vec![Value::Integer(2), Value::Integer(2), Value::Null],
+                vec![
+                    Value::Integer(3),
+                    Value::Integer(3),
+                    Value::Text("c".into()),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn into_project_columns_keeps_shared_source_intact() {
+        let batch = Batch::from_rows(&rows());
+        let shared = batch.clone();
+        let projected = batch.into_project_columns(&[1]);
+        assert!(
+            projected
+                .columns
+                .iter()
+                .all(|column| Rc::strong_count(column) == 2)
+        );
+        assert_eq!(
+            projected.into_rows(),
+            vec![
+                vec![Value::Text("a".into())],
+                vec![Value::Null],
+                vec![Value::Text("c".into())],
+            ]
+        );
+        assert_eq!(shared.rows(), rows());
+        assert_eq!(shared.into_rows(), rows());
+    }
+
+    #[test]
+    fn into_project_columns_handles_empty_and_zero_width_batches() {
+        let empty = Batch::from_rows(&[]).into_project_columns(&[]);
+        assert_eq!(empty.width(), 0);
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.into_rows(), Vec::<Vec<Value>>::new());
+
+        let zero_width = Batch::from_rows(&[vec![], vec![]]).into_project_columns(&[]);
+        assert_eq!(zero_width.width(), 0);
+        assert_eq!(zero_width.len(), 2);
+        assert_eq!(zero_width.selection(), &[0, 1]);
+        assert_eq!(zero_width.into_rows(), vec![Vec::<Value>::new(); 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "project column out of range")]
+    fn into_project_columns_panics_out_of_range() {
+        let _ = Batch::from_rows(&rows()).into_project_columns(&[2]);
     }
 }
