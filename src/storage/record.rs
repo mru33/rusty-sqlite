@@ -1154,38 +1154,23 @@ fn read_serial_type(payload: &[u8], header: usize, header_size: usize) -> Result
     }
 }
 
-/// Walks the header and body of a record whose header has already been read,
-/// validating every field's bounds and calling
-/// `visit(field, serial_type, body_start, body_end)` in record order.
-///
-/// The body range is checked before `visit` is called; callers only slice
-/// `payload[body_start..body_end]` for fields they actually need.
+/// Validates the header and body bounds of a record whose header size has
+/// already been read.
 #[inline]
-fn walk_record_from<F>(
-    payload: &[u8],
-    header_size: usize,
-    varint_len: usize,
-    mut visit: F,
-) -> Result<()>
-where
-    F: FnMut(usize, u64, usize, usize) -> Result<()>,
-{
+fn validate_record_body(payload: &[u8], header_size: usize, varint_len: usize) -> Result<()> {
     let mut header = varint_len;
     let mut body = header_size;
     let payload_len = payload.len();
-    let mut field = 0usize;
     while header < header_size {
         let (serial_type, len) = read_serial_type(payload, header, header_size)?;
         header += len;
-        let end = body
-            .checked_add(serial_size(serial_type))
-            .ok_or(Error::InvalidDatabase("record body size overflow"))?;
+        let Some(end) = body.checked_add(serial_size(serial_type)) else {
+            return Err(Error::InvalidDatabase("record body size overflow"));
+        };
         if end > payload_len {
             return Err(Error::InvalidDatabase("record body truncated"));
         }
-        visit(field, serial_type, body, end)?;
         body = end;
-        field += 1;
     }
     Ok(())
 }
@@ -1206,16 +1191,17 @@ pub fn parse_with(payload: &[u8], encoding: TextEncoding) -> Result<Vec<Value>> 
     let mut values = Vec::with_capacity((header_size - varint_len).min(64));
     let mut header = varint_len;
     let mut body = header_size;
+    let payload_len = payload.len();
     while header < header_size {
         let (serial_type, len) = read_serial_type(payload, header, header_size)?;
         header += len;
-        let end = body
-            .checked_add(serial_size(serial_type))
-            .ok_or(Error::InvalidDatabase("record body size overflow"))?;
-        let value = payload
-            .get(body..end)
-            .ok_or(Error::InvalidDatabase("record body truncated"))?;
-        values.push(decode(serial_type, value, encoding)?);
+        let Some(end) = body.checked_add(serial_size(serial_type)) else {
+            return Err(Error::InvalidDatabase("record body size overflow"));
+        };
+        if end > payload_len {
+            return Err(Error::InvalidDatabase("record body truncated"));
+        }
+        values.push(decode(serial_type, &payload[body..end], encoding)?);
         body = end;
     }
     Ok(values)
@@ -1312,13 +1298,57 @@ pub fn decode_projected_with(
         ));
     }
 
+    let payload_len = payload.len();
+
+    // Empty targets only need the whole record validated.
+    if targets.is_empty() {
+        return validate_record_body(payload, header_size, varint_len);
+    }
+
+    // Single-target projections (the common scan shape) avoid the
+    // cursor/target bookkeeping entirely.
+    if let [target] = targets {
+        let target_field = target.field;
+        let target_out = target.out;
+        let mut header = varint_len;
+        let mut body = header_size;
+        let mut field = 0usize;
+        while header < header_size {
+            let (serial_type, len) = read_serial_type(payload, header, header_size)?;
+            header += len;
+            let Some(end) = body.checked_add(serial_size(serial_type)) else {
+                return Err(Error::InvalidDatabase("record body size overflow"));
+            };
+            if end > payload_len {
+                return Err(Error::InvalidDatabase("record body truncated"));
+            }
+            if field == target_field {
+                out[target_out] = decode(serial_type, &payload[body..end], encoding)?;
+            }
+            body = end;
+            field += 1;
+        }
+        return Ok(());
+    }
+
     // Sorted targets (the common identity projection) advance a cursor
     // instead of rescanning the list for every field.
     let sorted = targets
         .windows(2)
         .all(|pair| pair[0].field <= pair[1].field);
+    let mut header = varint_len;
+    let mut body = header_size;
+    let mut field = 0usize;
     let mut cursor = 0usize;
-    walk_record_from(payload, header_size, varint_len, |field, serial_type, start, end| {
+    while header < header_size {
+        let (serial_type, len) = read_serial_type(payload, header, header_size)?;
+        header += len;
+        let Some(end) = body.checked_add(serial_size(serial_type)) else {
+            return Err(Error::InvalidDatabase("record body size overflow"));
+        };
+        if end > payload_len {
+            return Err(Error::InvalidDatabase("record body truncated"));
+        }
         if sorted {
             let begin = cursor;
             while cursor < targets.len() && targets[cursor].field == field {
@@ -1329,7 +1359,7 @@ pub fn decode_projected_with(
                     &targets[begin..cursor],
                     out,
                     serial_type,
-                    &payload[start..end],
+                    &payload[body..end],
                     encoding,
                 )?;
             }
@@ -1339,12 +1369,14 @@ pub fn decode_projected_with(
                 field,
                 out,
                 serial_type,
-                &payload[start..end],
+                &payload[body..end],
                 encoding,
             )?;
         }
-        Ok(())
-    })
+        body = end;
+        field += 1;
+    }
+    Ok(())
 }
 
 /// Projects selected fields of a record payload into `out[target.out]`,
@@ -1381,41 +1413,93 @@ where
     F: FnMut(FieldTarget, RawField<'a>) -> Result<()>,
 {
     let (header_size, varint_len) = read_header_size(payload)?;
+    if targets.is_empty() {
+        return validate_record_body(payload, header_size, varint_len);
+    }
+    let payload_len = payload.len();
+
+    if let [target] = targets {
+        let target = *target;
+        let mut header = varint_len;
+        let mut body = header_size;
+        let mut field = 0usize;
+        while header < header_size {
+            let (serial_type, len) = read_serial_type(payload, header, header_size)?;
+            header += len;
+            let Some(end) = body.checked_add(serial_size(serial_type)) else {
+                return Err(Error::InvalidDatabase("record body size overflow"));
+            };
+            if end > payload_len {
+                return Err(Error::InvalidDatabase("record body truncated"));
+            }
+            if field == target.field {
+                visit(
+                    target,
+                    RawField {
+                        field,
+                        serial_type,
+                        bytes: &payload[body..end],
+                    },
+                )?;
+            }
+            body = end;
+            field += 1;
+        }
+        return Ok(());
+    }
+
     let sorted = targets
         .windows(2)
         .all(|pair| pair[0].field <= pair[1].field);
+    let mut header = varint_len;
+    let mut body = header_size;
+    let mut field = 0usize;
     let mut cursor = 0usize;
-    walk_record_from(payload, header_size, varint_len, |field, serial_type, start, end| {
+    while header < header_size {
+        let (serial_type, len) = read_serial_type(payload, header, header_size)?;
+        header += len;
+        let Some(end) = body.checked_add(serial_size(serial_type)) else {
+            return Err(Error::InvalidDatabase("record body size overflow"));
+        };
+        if end > payload_len {
+            return Err(Error::InvalidDatabase("record body truncated"));
+        }
         if sorted {
             let begin = cursor;
             while cursor < targets.len() && targets[cursor].field == field {
                 cursor += 1;
             }
-            for target in &targets[begin..cursor] {
-                visit(
-                    *target,
-                    RawField {
-                        field,
-                        serial_type,
-                        bytes: &payload[start..end],
-                    },
-                )?;
+            if begin != cursor {
+                let bytes = &payload[body..end];
+                for target in &targets[begin..cursor] {
+                    visit(
+                        *target,
+                        RawField {
+                            field,
+                            serial_type,
+                            bytes,
+                        },
+                    )?;
+                }
             }
-        } else if targets.iter().any(|target| target.field == field) {
-            let bytes = &payload[start..end];
-            for target in targets.iter().filter(|target| target.field == field) {
-                visit(
-                    *target,
-                    RawField {
-                        field,
-                        serial_type,
-                        bytes,
-                    },
-                )?;
+        } else {
+            for target in targets {
+                if target.field == field {
+                    visit(
+                        *target,
+                        RawField {
+                            field,
+                            serial_type,
+                            bytes: &payload[body..end],
+                        },
+                    )?;
+                }
             }
         }
-        Ok(())
-    })
+        body = end;
+        field += 1;
+    }
+    Ok(())
 }
 
 /// Returns the encoded body of one field without allocating, or `None` when
