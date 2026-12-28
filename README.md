@@ -63,23 +63,26 @@ behaviour-oriented status notes.
 names, module names, pragma names, collations, dot-commands, output modes, and
 exported C API symbols (mean of per-area match rates).
 
-Current measured result: **98.3% weighted (767/775 names matched, 8 missing, 2 extra)**.
+Current measured result: **98.4% weighted (766/775 names matched, 9 missing, 2 extra)**.
 
 | Area | Matched | Total | % |
 |---|---:|---:|---:|
-| compile_options | 51 | 59 | 86.4% |
+| compile_options | 52 | 59 | 88.1% |
 | function_list | 227 | 227 | 100.0% |
 | module_list | 18 | 18 | 100.0% |
 | pragma_list | 66 | 66 | 100.0% |
 | collation_list | 5 | 5 | 100.0% |
 | dot_commands | 67 | 67 | 100.0% |
 | output_modes | 25 | 25 | 100.0% |
-| c_api | 308 | 308 | 100.0% |
+| c_api | 306 | 308 | 99.4% |
 
 ### Why not 100%
 
-The remaining 8 gaps are compile-option names only. They are intentionally not
-reported because they are not truthful for this engine/build:
+The remaining 9 missing names are 7 compile-option names plus 2 C API symbol
+names.
+
+The 7 compile-option gaps are intentionally not reported because they are not
+truthful for this engine/build:
 
 | Missing option | Why it is not reported |
 |---|---|
@@ -90,7 +93,15 @@ reported because they are not truthful for this engine/build:
 | `MALLOC_SOFT_LIMIT=1024` | No SQLite-style allocator soft-limit mechanism is implemented. |
 | `MAX_VDBE_OP=250000000` | No VDBE op-count limit/engine is implemented. |
 | `MUTEX_PTHREADS` | Synchronization uses Rust/std primitives, not pthread mutexes. |
-| `STRICT_SUBTYPE` | STRICT function-subtype semantics are not implemented/verified as a SQLite compile option. |
+
+`STRICT_SUBTYPE` is now implemented and reported by `PRAGMA compile_options`:
+calling `sqlite3_result_subtype()` from a function not registered with
+`SQLITE_RESULT_SUBTYPE` raises an error.
+
+The 2 C API names missing from the parity scan are `sqlite3_mprintf` and
+`sqlite3_vmprintf`. Both are exported from `crates/rusty-sqlite-ffi/src/str.rs`
+through the `mprintf_shim!` macro, which the script’s `fn sqlite3_...` source
+grep does not match; this is a name-scan limitation, not an absent export.
 
 There are also 2 non-scoring extras: `COMPILER=rustc-...` (truthful compiler
 identity) and `toy` (an extra module name).
@@ -99,10 +110,12 @@ identity) and `toy` (an extra module name).
 
 - **High compatibility, not a proof of exact equivalence.** The parity score is a
   name-surface dashboard, not a formal proof that every SQLite behavior matches.
-- **C API name parity is 100%, but not every C API entry point has full SQLite
-  behavior.** Some recently added symbols are compatibility stubs that return
-  documented errors for unsupported subsystems (e.g. loadable extensions/VFS
-  registration/snapshot/rtree geometry callback surfaces).
+- **C API name parity is near-complete, but not every C API entry point has
+  full SQLite behavior.** The script reports 306/308 because it does not
+  detect the two macro-generated exports `sqlite3_mprintf` and
+  `sqlite3_vmprintf`. Some recently added symbols are compatibility stubs that
+  return documented errors for unsupported subsystems (e.g. loadable
+  extensions/VFS registration/snapshot/rtree geometry callback surfaces).
 - **SQL behavior is validated by differential tests where covered.** The project
   uses the reference SQLite build as oracle; features are accepted when
   differential tests pass. Some behavioral differences may still exist outside

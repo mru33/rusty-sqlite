@@ -1,6 +1,6 @@
 # Functional parity report (rusty-sqlite vs SQLite 3.55.0)
 
-Date: 2026-12-27 (workspace snapshot)  
+Date: 2026-12-28 (workspace snapshot)
 Reference oracle: `./no rust/sqlite3` (SQLite 3.55.0)  
 Scope: practical estimate of behavioral parity and a work plan to close gaps, respecting project constraints (no external deps, no `unsafe` in engine; FFI crate is the sanctioned unsafe boundary).
 
@@ -8,7 +8,7 @@ Scope: practical estimate of behavioral parity and a work plan to close gaps, re
 
 | Signal | What it measures | Current result | Notes |
 |---|---|---:|---|
-| `scripts/parity.sh` | **Name-surface parity** (compile options, function names, modules, pragmas, collations, dot-commands, output modes, C API symbol names). Mean of per-area match rates. | **98.3% weighted (767/775 matched, 8 missing, 2 extra)** | Good for surface area; **not** behavioral correctness. |
+| `scripts/parity.sh` | **Name-surface parity** (compile options, function names, modules, pragmas, collations, dot-commands, output modes, C API symbol names). Mean of per-area match rates. | **98.4% weighted (766/775 matched, 9 missing, 2 extra)** | Good for surface area; **not** behavioral correctness. |
 | `COMPAT.md` | Coarse feature checklist (done/partial/open) backed by tests named in matrix. | **53 done / 0 partial / 0 open** | Coarse; a "done" row can still have edge-case gaps. |
 | Differential tests (`cargo test ...`) | Behavior compared to oracle/reference expectations for covered cases. | Many pass (targeted runs only in this session) | No single aggregated behavioral pass-rate reported. |
 | `scripts/gate.sh` | Full parity gate (intended for 100% parity claim). | **Not run** | Project rule: run only when 100% parity is reached; also expensive. |
@@ -17,21 +17,21 @@ Scope: practical estimate of behavioral parity and a work plan to close gaps, re
 
 | Area | Matched | Total | Missing | Extra | % |
 |---|---:|---:|---:|---:|---:|
-| compile_options | 51 | 59 | 8 | 1 | 86.4% |
+| compile_options | 52 | 59 | 7 | 1 | 88.1% |
 | function_list | 227 | 227 | 0 | 0 | 100.0% |
 | module_list | 18 | 18 | 0 | 1 | 100.0% |
 | pragma_list | 66 | 66 | 0 | 0 | 100.0% |
 | collation_list | 5 | 5 | 0 | 0 | 100.0% |
 | dot_commands | 67 | 67 | 0 | 0 | 100.0% |
 | output_modes | 25 | 25 | 0 | 0 | 100.0% |
-| c_api | 308 | 308 | 0 | 0 | 100.0% |
-| **TOTAL** | **767** | **775** | **8** | **2** | **98.3%** |
+| c_api | 306 | 308 | 2 | 0 | 99.4% |
+| **TOTAL** | **766** | **775** | **9** | **2** | **98.4%** |
 
 ## 2) Honest behavioral estimate
 
 There is **no proven single behavioral parity percentage** yet. Based on evidence:
 
-- **Surface/name parity:** 98.3% (measured).
+- **Surface/name parity:** 98.4% (measured).
 - **Coarse feature coverage:** 53/53 matrix rows marked done (coarse).
 - **Behavioral parity (estimate, not a gate result):**
   - **Core SQL semantics (covered areas): ~90-95%** confidence for common paths (SELECT/DML/DDL/transactions/indexes/triggers/views/CTEs/window basics/functions), because these have differential tests and active fixes.
@@ -43,7 +43,7 @@ This is an engineering estimate, not a certification. The only defensible "100%"
 
 ### A. Name-surface gaps that should *not* be "fixed" by lying
 
-Compile options missing (8) are intentionally not reported because they are not truthful for this engine:
+Compile options missing (7) are intentionally not reported because they are not truthful for this engine:
 
 - `COMPILER=gcc-13.3.0` (real compiler is rustc)
 - `DIRECT_OVERFLOW_READ` (not implemented)
@@ -52,7 +52,10 @@ Compile options missing (8) are intentionally not reported because they are not 
 - `MALLOC_SOFT_LIMIT=1024` (no SQLite malloc soft limit)
 - `MAX_VDBE_OP=250000000` (no VDBE op-count limit)
 - `MUTEX_PTHREADS` (Rust/std sync, not pthread mutexes)
-- `STRICT_SUBTYPE` (not implemented/verified)
+
+`STRICT_SUBTYPE` is implemented and reported by `PRAGMA compile_options`: calling `sqlite3_result_subtype()` from a function not registered with `SQLITE_RESULT_SUBTYPE` raises an error.
+
+C API names missing from the scan (2): `sqlite3_mprintf` and `sqlite3_vmprintf`. Both are exported via the `mprintf_shim!` macro in `crates/rusty-sqlite-ffi/src/str.rs`, which `scripts/parity.sh`'s `fn sqlite3_...` source grep does not match; this is a name-scan limitation, not an absent export.
 
 Extras (non-scoring): `COMPILER=rustc-...` (truthful), `toy` (extra module name).
 
@@ -71,7 +74,7 @@ Known example (confirmed earlier): alias resolution in WHERE/subquery contexts.
 
 ### C. C API: names complete, behavior partial
 
-`scripts/parity.sh` C API area is 100% by symbol name, but some symbols are compatibility stubs.
+`scripts/parity.sh` reports the C API area as 306/308 (99.4%) by symbol name. The two missing names (`sqlite3_mprintf`, `sqlite3_vmprintf`) are exported via the `mprintf_shim!` macro, which the script's source grep does not match. Beyond the name scan, some symbols are compatibility stubs.
 
 Stub/limited surfaces (by design/current state): loadable extensions (`sqlite3_load_extension`, auto-extension), VFS registration/find, snapshot APIs, unlock notify, rtree geometry/query callbacks, carray bind, win32 directory setters, virtual-table helper APIs, `mprintf/vmprintf` limited behavior, etc.
 
@@ -115,7 +118,7 @@ CARGO_BUILD_JOBS=2 cargo test --test <targeted>   # targeted differential/behavi
 4. **Known-gap ledger**: maintain a list of confirmed behavioral mismatches with repro SQL/C API calls, expected oracle result, actual result, file owner.
 
 Suggested metric to publish:
-- `Name-surface parity`: 98.3% (measured)
+- `Name-surface parity`: 98.4% (measured)
 - `Feature-matrix rows`: 53/53 done (coarse)
 - `Behavioral differential suites`: X/Y passing (needs aggregation)
 - `Known confirmed behavioral gaps`: N (tracked list)
