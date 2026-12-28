@@ -2,6 +2,7 @@
 use super::*;
 
 use crate::storage::pager::Pager;
+use std::hash::{Hash, Hasher};
 
 pub(in crate::exec) fn affinity_name(affinity: Affinity) -> &'static str {
     match affinity {
@@ -50,39 +51,51 @@ pub(in crate::exec) fn values_equal_with(
         && compare_values_with(left, right, collations, encoding) == Ordering::Equal
 }
 
+/// Hashes one grouping value with its collation into `state`.
+///
+/// This is the canonical per-value hashing rule shared by grouping maps and
+/// row-key hashing. Equal values under `collation` must produce equal hashes.
+/// Every text under a non-BINARY collation shares one bucket: the exact
+/// comparison then decides, which is correct for any collation.
+pub(in crate::exec) fn hash_group_value_into<H: Hasher>(
+    value: &Value,
+    collation: Collation,
+    state: &mut H,
+) {
+    match value {
+        // Equal texts may differ byte-wise under any non-BINARY rule.
+        Value::Text(_) if collation != Collation::Binary => 3u8.hash(state),
+        Value::Null => 0u8.hash(state),
+        Value::Integer(integer) => {
+            1u8.hash(state);
+            (*integer as f64).to_bits().hash(state);
+        }
+        Value::Real(real) if real.is_nan() => 0u8.hash(state),
+        Value::Real(real) => {
+            1u8.hash(state);
+            let real = if *real == 0.0 { 0.0 } else { *real };
+            real.to_bits().hash(state);
+        }
+        Value::Text(text) => {
+            3u8.hash(state);
+            text.hash(state);
+        }
+        Value::Blob(blob) => {
+            4u8.hash(state);
+            blob.hash(state);
+        }
+    }
+}
+
 /// Hashes a grouping key so that values equal under `collations` collide.
 ///
 /// Every text under a non-BINARY collation shares one bucket: the exact
 /// comparison then decides, which is correct for any collation.
 pub(in crate::exec) fn hash_values_with(values: &[Value], collations: &[Collation]) -> u64 {
-    use std::hash::{Hash, Hasher};
-
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (index, value) in values.iter().enumerate() {
         let collation = collations.get(index).copied().unwrap_or_default();
-        match value {
-            // Equal texts may differ byte-wise under any non-BINARY rule.
-            Value::Text(_) if collation != Collation::Binary => 3u8.hash(&mut hasher),
-            Value::Null => 0u8.hash(&mut hasher),
-            Value::Integer(integer) => {
-                1u8.hash(&mut hasher);
-                (*integer as f64).to_bits().hash(&mut hasher);
-            }
-            Value::Real(real) if real.is_nan() => 0u8.hash(&mut hasher),
-            Value::Real(real) => {
-                1u8.hash(&mut hasher);
-                let real = if *real == 0.0 { 0.0 } else { *real };
-                real.to_bits().hash(&mut hasher);
-            }
-            Value::Text(text) => {
-                3u8.hash(&mut hasher);
-                text.hash(&mut hasher);
-            }
-            Value::Blob(blob) => {
-                4u8.hash(&mut hasher);
-                blob.hash(&mut hasher);
-            }
-        }
+        hash_group_value_into(value, collation, &mut hasher);
     }
     hasher.finish()
 }

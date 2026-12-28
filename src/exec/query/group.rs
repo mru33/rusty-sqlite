@@ -433,7 +433,10 @@ fn compile_fast_key(expr: &Expr, tables: &[SourceTable]) -> Option<FastKeyExpr> 
 }
 
 /// Evaluates `value % divisor` with SQLite's exact arithmetic semantics.
-fn eval_mod_value(value: &Value, divisor: i64) -> Value {
+///
+/// Canonical modulo helper for fast-path key evaluation. Other modules with
+/// duplicate modulo logic should reuse this instead of keeping a private copy.
+pub(in crate::exec) fn eval_mod_value(value: &Value, divisor: i64) -> Value {
     match value {
         Value::Null => Value::Null,
         Value::Integer(integer) => {
@@ -740,7 +743,7 @@ impl Eq for SingleGroupKey {}
 
 impl Hash for SingleGroupKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_group_value(&self.value, self.collation, state);
+        hash_group_value_into(&self.value, self.collation, state);
     }
 }
 
@@ -764,35 +767,7 @@ impl Hash for MultiGroupKey<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         for (index, value) in self.values.iter().enumerate() {
             let collation = self.collations.get(index).copied().unwrap_or_default();
-            hash_group_value(value, collation, state);
-        }
-    }
-}
-
-/// Hashes one grouping value with the same rules as `hash_values_with`:
-/// equal values under `collation` must produce equal hashes.
-fn hash_group_value<H: Hasher>(value: &Value, collation: Collation, state: &mut H) {
-    match value {
-        // Equal texts may differ byte-wise under any non-BINARY rule.
-        Value::Text(_) if collation != Collation::Binary => 3u8.hash(state),
-        Value::Null => 0u8.hash(state),
-        Value::Integer(integer) => {
-            1u8.hash(state);
-            (*integer as f64).to_bits().hash(state);
-        }
-        Value::Real(real) if real.is_nan() => 0u8.hash(state),
-        Value::Real(real) => {
-            1u8.hash(state);
-            let real = if *real == 0.0 { 0.0 } else { *real };
-            real.to_bits().hash(state);
-        }
-        Value::Text(text) => {
-            3u8.hash(state);
-            text.hash(state);
-        }
-        Value::Blob(blob) => {
-            4u8.hash(state);
-            blob.hash(state);
+            hash_group_value_into(value, collation, state);
         }
     }
 }
@@ -1741,4 +1716,106 @@ fn filtered_and_ordered_rows<'a>(
         Ordering::Equal
     });
     Ok(keyed.into_iter().map(|(_, row)| row).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::hash_map::DefaultHasher;
+
+    fn hash_of<T: Hash>(value: &T) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn group_key_hashes_match_hash_values_with_for_all_value_variants() {
+        let values = [
+            Value::Null,
+            Value::Integer(0),
+            Value::Integer(-1),
+            Value::Integer(7),
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Real(0.0),
+            Value::Real(-0.0),
+            Value::Real(-1.5),
+            Value::Real(f64::INFINITY),
+            Value::Real(f64::NEG_INFINITY),
+            Value::Real(f64::NAN),
+            Value::Text(String::new()),
+            Value::Text("A".to_owned()),
+            Value::Text("a".to_owned()),
+            Value::Text("a ".to_owned()),
+            Value::Text("é".to_owned()),
+            Value::Blob(Vec::new()),
+            Value::Blob(vec![0, 1]),
+            Value::Blob(vec![0, 1, 2]),
+        ];
+        let collations = [
+            Collation::Binary,
+            Collation::NoCase,
+            Collation::RTrim,
+            Collation::Decimal,
+            Collation::Uint,
+            Collation::Custom(7),
+        ];
+        let encodings = [
+            TextEncoding::Utf8,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ];
+        for value in &values {
+            for collation in collations {
+                let expected = hash_values_with(
+                    std::slice::from_ref(value),
+                    std::slice::from_ref(&collation),
+                );
+                for encoding in encodings {
+                    let single = SingleGroupKey {
+                        value: value.clone(),
+                        collation,
+                        encoding,
+                    };
+                    assert_eq!(
+                        hash_of(&single),
+                        expected,
+                        "single value={value:?} collation={collation:?} encoding={encoding:?}"
+                    );
+                    let multi = MultiGroupKey {
+                        values: vec![value.clone()],
+                        collations: std::slice::from_ref(&collation),
+                        encoding,
+                    };
+                    assert_eq!(
+                        hash_of(&multi),
+                        expected,
+                        "multi value={value:?} collation={collation:?} encoding={encoding:?}"
+                    );
+                }
+            }
+        }
+        for left in &values {
+            for right in &values {
+                for left_collation in collations {
+                    for right_collation in collations {
+                        let values = [left.clone(), right.clone()];
+                        let collations = [left_collation, right_collation];
+                        let expected = hash_values_with(&values, &collations);
+                        let multi = MultiGroupKey {
+                            values: values.to_vec(),
+                            collations: &collations,
+                            encoding: TextEncoding::Utf8,
+                        };
+                        assert_eq!(
+                            hash_of(&multi),
+                            expected,
+                            "multi values={values:?} collations={collations:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
