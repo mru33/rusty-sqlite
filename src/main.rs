@@ -217,12 +217,16 @@ macro_rules! outln {
 
 fn main() -> ExitCode {
     cli::vtab::register();
+    let mut arg_iter = std::env::args();
+    let program = arg_iter
+        .next()
+        .unwrap_or_else(|| "rusty-sqlite".to_owned());
     let mut options_done = false;
     let mut args = Vec::new();
-    for arg in std::env::args().skip(1) {
+    for arg in arg_iter {
         if !options_done {
             match arg.as_str() {
-                "--" => {
+                "-" | "--" => {
                     options_done = true;
                     continue;
                 }
@@ -236,7 +240,19 @@ fn main() -> ExitCode {
                     flush_stdout();
                     return ExitCode::SUCCESS;
                 }
-                _ => {}
+                _ => {
+                    if arg.starts_with('-') {
+                        let shown = if arg.starts_with("--") {
+                            &arg[1..]
+                        } else {
+                            arg.as_str()
+                        };
+                        errln!(
+                            "{program}: Error: unknown option: {shown}\nUse -help for a list of options."
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
         }
         args.push(arg);
@@ -253,7 +269,7 @@ fn main() -> ExitCode {
     };
     flush_stdout();
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
             if !err.to_string().is_empty() {
                 errln!("error: {err}");
@@ -284,7 +300,7 @@ fn open_database(path: &str) -> rusty_sqlite::Result<Pager> {
 
 /// Runs command-line arguments in order: each is a dot-command or a chunk
 /// of SQL, sharing one session (`rusty-sqlite db ".dump"`, `db "SQL1" "SQL2"`).
-fn run_commands(path: &str, commands: &[String]) -> rusty_sqlite::Result<()> {
+fn run_commands(path: &str, commands: &[String]) -> rusty_sqlite::Result<i32> {
     let mut pager = open_database(path)?;
     let mut settings = Settings {
         db_filename: path.to_owned(),
@@ -350,8 +366,11 @@ fn run_commands(path: &str, commands: &[String]) -> rusty_sqlite::Result<()> {
         return if settings.tests_failed > 0 {
             Err(rusty_sqlite::Error::Message(String::new()))
         } else {
-            Ok(())
+            Ok(settings.exit_code.unwrap_or(0))
         };
+    }
+    if let Some(code) = settings.exit_code {
+        return Ok(code);
     }
     if errors > 0 {
         // The failure is already reported; an empty message asks `main` for a
@@ -359,7 +378,7 @@ fn run_commands(path: &str, commands: &[String]) -> rusty_sqlite::Result<()> {
         // summary either).
         return Err(rusty_sqlite::Error::Message(String::new()));
     }
-    Ok(())
+    Ok(0)
 }
 
 fn run_statement(
@@ -687,6 +706,8 @@ struct Settings {
     heredoc: Option<Heredoc>,
     /// Nonce accepted by `.nonce` (set by the `-nonce` command-line option).
     nonce: Option<String>,
+    /// Non-zero exit status requested by `.exit CODE`.
+    exit_code: Option<i32>,
 }
 
 impl Default for Settings {
@@ -736,6 +757,7 @@ impl Default for Settings {
             session_filters: Vec::new(),
             heredoc: None,
             nonce: None,
+            exit_code: None,
         }
     }
 }
@@ -787,29 +809,32 @@ fn default_dbconfig() -> Vec<(String, bool)> {
 /// The `SQLITE_LIMIT_*` names and defaults shown by `.limit`, in the order the
 /// reference shell prints them (the shell's `aLimit` table).
 fn default_limits() -> Vec<(String, i64)> {
-    const LIMITS: &[(&str, i64)] = &[
-        ("length", 1_000_000_000),
-        ("sql_length", 1_000_000_000),
-        ("column", 2000),
-        ("expr_depth", 1000),
-        ("parser_depth", 2500),
-        ("compound_select", 500),
-        ("vdbe_op", 250_000_000),
-        ("function_arg", 1000),
-        ("attached", 10),
-        ("like_pattern_length", 50_000),
-        ("variable_number", 32766),
-        ("trigger_depth", 1000),
-        ("worker_threads", 0),
-        ("schema", 10_000_000),
-        ("trigger_steps", 65_000),
-        ("ctes", 50_000),
-    ];
     LIMITS
         .iter()
-        .map(|(name, value)| ((*name).to_owned(), *value))
+        .map(|(name, value, _)| ((*name).to_owned(), *value))
         .collect()
 }
+
+/// The `SQLITE_LIMIT_*` names, defaults and hard upper bounds, in the order
+/// the reference shell prints them.
+const LIMITS: &[(&str, i64, i64)] = &[
+    ("length", 1_000_000_000, 1_000_000_000),
+    ("sql_length", 1_000_000_000, 1_000_000_000),
+    ("column", 2000, 2000),
+    ("expr_depth", 1000, 1000),
+    ("parser_depth", 2500, 2500),
+    ("compound_select", 500, 500),
+    ("vdbe_op", 250_000_000, 250_000_000),
+    ("function_arg", 1000, 1000),
+    ("attached", 10, 10),
+    ("like_pattern_length", 50_000, 50_000),
+    ("variable_number", 32766, 32766),
+    ("trigger_depth", 1000, 1000),
+    ("worker_threads", 0, 8),
+    ("schema", 10_000_000, 10_000_000),
+    ("trigger_steps", 65_000, 65_000),
+    ("ctes", 50_000, 50_000),
+];
 
 /// The `.timer` setting: 0 is off, 1 prints one statement, 2 is permanent.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1095,78 +1120,81 @@ enum DotResult {
     Fatal,
 }
 
-/// Every dot-command, used for prefix matching (`.tab`, `.head`).
-const DOT_COMMANDS: &[&str] = &[
-    "archive",
-    "auth",
-    "backup",
-    "bail",
-    "cd",
-    "changes",
-    "check",
-    "clone",
-    "connection",
-    "crlf",
-    "databases",
-    "dbconfig",
-    "dbinfo",
-    "dbtotxt",
-    "diskused",
-    "dump",
-    "echo",
-    "eqp",
-    "excel",
-    "exit",
-    "expert",
-    "explain",
-    "filectrl",
-    "fullschema",
-    "headers",
-    "help",
-    "import",
-    "imposter",
-    "indexes",
-    "intck",
-    "limit",
-    "lint",
-    "load",
-    "log",
-    "mode",
-    "nonce",
-    "nullvalue",
-    "once",
-    "open",
-    "output",
-    "parameter",
-    "print",
-    "progress",
-    "prompt",
-    "quit",
-    "read",
-    "recover",
-    "restore",
-    "safe",
-    "save",
-    "scanstats",
-    "schema",
-    "separator",
-    "session",
-    "sha3sum",
-    "shell",
-    "show",
-    "stats",
-    "system",
-    "tables",
-    "testcase",
-    "timeout",
-    "timer",
-    "trace",
-    "version",
-    "vfsinfo",
-    "vfslist",
-    "vfsname",
-    "width",
-    "www",
+/// Every dot-command in the reference shell's dispatch order, with the
+/// minimum abbreviation length (`None` requires an exact name). This mirrors
+/// the reference `do_meta_command()` if-chain so ambiguous prefixes such as
+/// `.s` resolve to the same command (`.scanstats`).
+const DOT_COMMAND_TABLE: &[(&str, Option<usize>)] = &[
+    ("auth", Some(1)),
+    ("archive", Some(1)),
+    ("backup", Some(3)),
+    ("save", Some(3)),
+    ("bail", Some(3)),
+    ("cd", None),
+    ("changes", Some(3)),
+    ("check", Some(3)),
+    ("clone", Some(1)),
+    ("connection", Some(1)),
+    ("crlf", Some(1)),
+    ("databases", Some(2)),
+    ("dbconfig", Some(3)),
+    ("dbinfo", Some(3)),
+    ("dbtotxt", Some(3)),
+    ("diskused", None),
+    ("dump", Some(1)),
+    ("echo", Some(1)),
+    ("eqp", Some(1)),
+    ("exit", Some(1)),
+    ("explain", Some(1)),
+    ("expert", Some(1)),
+    ("filectrl", Some(1)),
+    ("fullschema", Some(1)),
+    ("headers", Some(1)),
+    ("help", Some(1)),
+    ("import", Some(1)),
+    ("imposter", Some(1)),
+    ("indexes", Some(1)),
+    ("intck", Some(1)),
+    ("limits", Some(5)),
+    ("lint", Some(3)),
+    ("load", Some(1)),
+    ("log", Some(1)),
+    ("mode", Some(1)),
+    ("nonce", None),
+    ("nullvalue", Some(1)),
+    ("open", Some(2)),
+    ("output", Some(1)),
+    ("once", Some(1)),
+    ("excel", None),
+    ("www", None),
+    ("parameter", Some(3)),
+    ("print", Some(3)),
+    ("progress", Some(3)),
+    ("prompt", Some(1)),
+    ("quit", Some(1)),
+    ("read", None),
+    ("recover", Some(1)),
+    ("restore", Some(3)),
+    ("safe", None),
+    ("scanstats", Some(1)),
+    ("schema", Some(1)),
+    ("session", Some(3)),
+    ("separator", Some(1)),
+    ("sha3sum", Some(4)),
+    ("shell", Some(1)),
+    ("system", Some(1)),
+    ("show", Some(1)),
+    ("stats", Some(1)),
+    ("tables", Some(2)),
+    ("testcase", None),
+    ("timeout", Some(5)),
+    ("timer", Some(5)),
+    ("trace", Some(1)),
+    ("version", Some(1)),
+    ("vfsinfo", Some(1)),
+    ("vfslist", Some(1)),
+    ("vfsname", Some(1)),
+    ("width", Some(1)),
 ];
 
 /// Maximum `.read` nesting depth.
@@ -1462,14 +1490,14 @@ fn read_file(
             "input nesting limit ({MAX_INPUT_DEPTH}) reached; check recursion"
         )));
     }
-    if path.is_empty() {
-        errln!("usage: .read FILE");
-        return Ok((DotResult::Continue, 1));
-    }
     let Ok(file) = File::open(path) else {
         errln!("Error: cannot open \"{path}\"");
         return Ok((DotResult::Continue, 1));
     };
+    if file.metadata().is_ok_and(|metadata| metadata.is_dir()) {
+        errln!("Error: cannot open \"{path}\"");
+        return Ok((DotResult::Continue, 1));
+    }
     let mut reader = BufReader::new(file);
     let saved_name = std::mem::replace(&mut settings.input_name, path.to_owned());
     let saved_line = std::mem::take(&mut settings.line_number);
@@ -1759,7 +1787,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// The interactive loop over standard input.
-fn repl(path: &str) -> rusty_sqlite::Result<()> {
+fn repl(path: &str) -> rusty_sqlite::Result<i32> {
     let stdin = std::io::stdin();
     let interactive = stdin.is_terminal();
     let mut input = stdin.lock();
@@ -1776,13 +1804,16 @@ fn repl(path: &str) -> rusty_sqlite::Result<()> {
         return if settings.tests_failed > 0 {
             Err(rusty_sqlite::Error::Message(String::new()))
         } else {
-            Ok(())
+            Ok(settings.exit_code.unwrap_or(0))
         };
+    }
+    if let Some(code) = settings.exit_code {
+        return Ok(code);
     }
     if matches!(result, DotResult::Fatal) || (errors > 0 && !interactive) {
         return Err(rusty_sqlite::Error::Message(String::new()));
     }
-    Ok(())
+    Ok(0)
 }
 
 /// The location prefix the shell puts before errors, like
@@ -2211,10 +2242,11 @@ fn dot_command(
         return Ok(DotResult::Continue);
     };
     let name = command.strip_prefix('.').unwrap_or(command);
-    let command = if name == "limits" {
-        "limit"
-    } else {
-        resolve_dot_command(name)?
+    let Some(command) = resolve_dot_command(name) else {
+        errln!(
+            "Error: unknown command or invalid arguments:  \"{name}\". Enter \".help\" for help"
+        );
+        return Ok(DotResult::Error);
     };
     let argument = args.get(1).map(String::as_str);
 
@@ -2230,7 +2262,19 @@ fn dot_command(
     }
 
     match command {
-        "quit" | "exit" => return Ok(DotResult::Quit),
+        "quit" => return Ok(DotResult::Quit),
+        "exit" => {
+            if let Some(argument) = argument {
+                let code = shell_integer_value(argument) as i32;
+                if code != 0 {
+                    settings.exit_code = Some(code);
+                    // A non-zero `.exit` terminates the whole shell, even
+                    // inside a `.read` file, like the reference `cli_exit()`.
+                    return Ok(DotResult::Fatal);
+                }
+            }
+            return Ok(DotResult::Quit);
+        }
         "help" => dot_help(&args),
         "tables" => {
             let pattern = argument.unwrap_or("%");
@@ -2288,7 +2332,8 @@ fn dot_command(
         }
         "read" => {
             let Some(target) = argument else {
-                return Err(rusty_sqlite::Error::Message("usage: .read FILE".to_owned()));
+                errln!("Usage: .read FILE");
+                return Ok(DotResult::Error);
             };
             return Ok(DotResult::Read(target.to_owned()));
         }
@@ -2471,6 +2516,85 @@ fn shell_integer(arg: &str) -> Option<i64> {
         digits.parse::<i64>().ok().map(|value| sign * value)
     } else {
         None
+    }
+}
+
+/// The reference shell's `integerValue()`: an optional sign, decimal or
+/// `0x` hexadecimal digits up to the first unrecognized character, and an
+/// optional size suffix. Overflow saturates to the `i64` range.
+fn shell_integer_value(arg: &str) -> i64 {
+    const MULTIPLIERS: &[(&str, u64)] = &[
+        ("KiB", 1024),
+        ("MiB", 1024 * 1024),
+        ("GiB", 1024 * 1024 * 1024),
+        ("KB", 1000),
+        ("MB", 1_000_000),
+        ("GB", 1_000_000_000),
+        ("K", 1000),
+        ("M", 1_000_000),
+        ("G", 1_000_000_000),
+    ];
+    let overflow = |negative: bool| {
+        if negative {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    };
+    let bytes = arg.as_bytes();
+    let mut index = 0usize;
+    let mut negative = false;
+    if bytes.first() == Some(&b'-') {
+        negative = true;
+        index += 1;
+    } else if bytes.first() == Some(&b'+') {
+        index += 1;
+    }
+    let mut value: u64 = 0;
+    if bytes.get(index) == Some(&b'0') && bytes.get(index + 1) == Some(&b'x') {
+        index += 2;
+        while let Some(&byte) = bytes.get(index) {
+            let Some(digit) = char::from(byte).to_digit(16) else {
+                break;
+            };
+            if value > 0x0fff_ffff_ffff_ffff {
+                return overflow(negative);
+            }
+            value = (value << 4) + u64::from(digit);
+            index += 1;
+        }
+    } else {
+        while let Some(&byte) = bytes.get(index) {
+            if !byte.is_ascii_digit() {
+                break;
+            }
+            if value >= 922_337_203_685_477_580
+                && (value > 922_337_203_685_477_580 || byte >= b'8')
+            {
+                return overflow(negative);
+            }
+            value = value * 10 + u64::from(byte - b'0');
+            index += 1;
+        }
+    }
+    let suffix = arg.get(index..).unwrap_or("");
+    for &(name, multiplier) in MULTIPLIERS {
+        if suffix.eq_ignore_ascii_case(name) {
+            if (i64::MAX as u64) / multiplier < value {
+                return overflow(negative);
+            }
+            value *= multiplier;
+            break;
+        }
+    }
+    if negative {
+        if value >= 0x8000_0000_0000_0000 {
+            i64::MIN
+        } else {
+            -(value as i64)
+        }
+    } else {
+        value as i64
     }
 }
 
@@ -2894,23 +3018,19 @@ fn set_explain(settings: &mut Settings, argument: Option<&str>) {
     };
 }
 
-/// Resolves a possibly abbreviated dot-command name (`.tab` -> `tables`).
-/// Abbreviations must be unique.
-fn resolve_dot_command(name: &str) -> rusty_sqlite::Result<&'static str> {
-    let matches: Vec<&'static str> = DOT_COMMANDS
-        .iter()
-        .copied()
-        .filter(|command| command.starts_with(name))
-        .collect();
-    match matches.len() {
-        0 => Err(rusty_sqlite::Error::Message(format!(
-            "unknown command: .{name}"
-        ))),
-        1 => Ok(matches[0]),
-        _ => Err(rusty_sqlite::Error::Message(format!(
-            "ambiguous command: .{name}"
-        ))),
+/// Resolves a possibly abbreviated dot-command name (`.tab` -> `tables`,
+/// `.s` -> `scanstats`) using the reference shell's order and minimum lengths.
+fn resolve_dot_command(name: &str) -> Option<&'static str> {
+    for &(command, min_length) in DOT_COMMAND_TABLE {
+        let matched = match min_length {
+            Some(min) => name.len() >= min && command.starts_with(name),
+            None => name == command,
+        };
+        if matched {
+            return Some(if command == "limits" { "limit" } else { command });
+        }
     }
+    None
 }
 
 /// Splits a dot-command line into arguments, honouring single and double
@@ -5625,8 +5745,20 @@ fn dot_limit(settings: &mut Settings, args: &[String]) -> DotResult {
                 let (known, value) = &settings.limits[position];
                 outln!("{known:>20} {value}");
             } else {
-                let value = shell_integer(&args[2]).unwrap_or(0);
-                settings.limits[position].1 = value;
+                let value = shell_integer_value(&args[2]) as i32;
+                if value >= 0 {
+                    let upper = LIMITS
+                        .get(position)
+                        .map_or(i64::MAX, |(_, _, maximum)| *maximum);
+                    let mut clamped = i64::from(value);
+                    if clamped > upper {
+                        clamped = upper;
+                    }
+                    if settings.limits[position].0 == "length" && clamped < 30 {
+                        clamped = 30;
+                    }
+                    settings.limits[position].1 = clamped;
+                }
             }
             DotResult::Continue
         }
