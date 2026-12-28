@@ -275,6 +275,38 @@ fn compare_extreme(
     }
 }
 
+/// Whether `value` would replace the current best of a min/max accumulator.
+///
+/// Mirrors the strict comparison in [`Accumulator::step`]: equal values keep
+/// the first row, which is also the row SQLite uses as the bare-column
+/// representative.
+#[inline]
+fn extremum_improves(accumulator: &Accumulator, value: &Value, encoding: TextEncoding) -> bool {
+    match accumulator {
+        Accumulator::Min { best, collation } => {
+            !value.is_null()
+                && best.as_ref().is_none_or(|current| {
+                    compare_extreme(value, current, *collation, encoding) == Ordering::Less
+                })
+        }
+        Accumulator::Max { best, collation } => {
+            !value.is_null()
+                && best.as_ref().is_none_or(|current| {
+                    compare_extreme(value, current, *collation, encoding) == Ordering::Greater
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Steps one accumulator and reports whether a min/max extremum was replaced.
+#[inline]
+fn step_extremum(accumulator: &mut Accumulator, value: &Value, encoding: TextEncoding) -> bool {
+    let improves = extremum_improves(accumulator, value, encoding);
+    accumulator.step(value);
+    improves
+}
+
 /// Folds one min/max accumulator over a batch, cloning the winning value once.
 fn fold_extreme(
     best: &mut Option<Value>,
@@ -476,6 +508,10 @@ pub struct HashAggregate {
     agg_ops: Vec<ValueExpr>,
     /// Argument collations for min/max, resolved once from the layout.
     agg_collations: Vec<Collation>,
+    /// Index of the query's last min/max aggregate. SQLite takes bare columns
+    /// (and thus each group's key representative) from the row that supplied
+    /// this extremum.
+    extremum_aggregate: Option<usize>,
     layout: ColumnLayout,
     /// Whether any expression needs a materialized row and evaluation context.
     needs_row_values: bool,
@@ -491,6 +527,9 @@ pub struct HashAggregate {
     /// Reused scratch buffers for deferred min/max folding.
     pending_best: Vec<Option<usize>>,
     touched_groups: Vec<usize>,
+    /// Reused scratch buffer of `(group, logical row)` key representative
+    /// updates from the extremum aggregate.
+    representative_updates: Vec<(usize, usize)>,
 }
 
 impl HashAggregate {
@@ -527,6 +566,9 @@ impl HashAggregate {
             .iter()
             .map(|spec| eval::sort_collation(&spec.arg, &context))
             .collect();
+        let extremum_aggregate = aggregates.iter().rposition(|spec| {
+            spec.name.eq_ignore_ascii_case("min") || spec.name.eq_ignore_ascii_case("max")
+        });
         let needs_row_values = key_ops
             .iter()
             .chain(&agg_ops)
@@ -540,6 +582,7 @@ impl HashAggregate {
             aggregates,
             agg_ops,
             agg_collations,
+            extremum_aggregate,
             layout,
             needs_row_values,
             groups: Vec::new(),
@@ -550,6 +593,7 @@ impl HashAggregate {
             int_cache_groups: [u32::MAX; INT_CACHE_LEN],
             pending_best: Vec::new(),
             touched_groups: Vec::new(),
+            representative_updates: Vec::new(),
         }
     }
 
@@ -571,6 +615,57 @@ impl HashAggregate {
         let slot = (key as u64 as usize) & (INT_CACHE_LEN - 1);
         self.int_cache_keys[slot] = key;
         self.int_cache_groups[slot] = group as u32;
+    }
+
+    /// Replaces a group's key representative with the key evaluated on the
+    /// row that supplied the extremum. The new key compares equal to the old
+    /// one, so hashing and the integer cache stay valid.
+    fn update_group_key(
+        &mut self,
+        group: usize,
+        logical: usize,
+        key_readers: &[Option<ColumnReader<'_>>],
+    ) {
+        let key_width = self.key_ops.len();
+        if key_width == 1 {
+            let value = match &self.key_ops[0] {
+                ValueExpr::Column(_) => key_readers[0]
+                    .as_ref()
+                    .expect("fast path has no general key expressions")
+                    .get(logical)
+                    .clone(),
+                ValueExpr::ModConst(_, divisor) => eval_mod(
+                    key_readers[0]
+                        .as_ref()
+                        .expect("fast path has no general key expressions")
+                        .get(logical),
+                    *divisor,
+                ),
+                _ => unreachable!("fast path has no general key expressions"),
+            };
+            self.groups[group].key[0] = value;
+            return;
+        }
+        let key = &mut self.groups[group].key;
+        key.clear();
+        for (key_index, op) in self.key_ops.iter().enumerate() {
+            let value = match op {
+                ValueExpr::Column(_) => key_readers[key_index]
+                    .as_ref()
+                    .expect("fast path has no general key expressions")
+                    .get(logical)
+                    .clone(),
+                ValueExpr::ModConst(_, divisor) => eval_mod(
+                    key_readers[key_index]
+                        .as_ref()
+                        .expect("fast path has no general key expressions")
+                        .get(logical),
+                    *divisor,
+                ),
+                _ => unreachable!("fast path has no general key expressions"),
+            };
+            key.push(value);
+        }
     }
 
     /// Finds or creates the group for a single-column key.
@@ -834,6 +929,12 @@ impl HashAggregate {
         }
 
         self.fold_groups(&agg_readers, &group_indices);
+        let mut updates = std::mem::take(&mut self.representative_updates);
+        for &(group, logical) in &updates {
+            self.update_group_key(group, logical, &key_readers);
+        }
+        updates.clear();
+        self.representative_updates = updates;
         self.group_indices = group_indices;
         Ok(())
     }
@@ -841,12 +942,16 @@ impl HashAggregate {
     /// Folds one batch's rows into the grouped accumulator columns.
     fn fold_groups(&mut self, agg_readers: &[Option<ColumnReader<'_>>], group_indices: &[usize]) {
         let encoding = self.encoding;
+        let extremum_aggregate = self.extremum_aggregate;
         let agg_ops = &self.agg_ops;
         let accumulators = &mut self.accumulators;
         let mut pending_best = std::mem::take(&mut self.pending_best);
         let mut touched_groups = std::mem::take(&mut self.touched_groups);
+        let mut representative_updates = std::mem::take(&mut self.representative_updates);
+        representative_updates.clear();
         for (agg_index, (op, column)) in agg_ops.iter().zip(accumulators.iter_mut()).enumerate() {
             let reader = agg_readers[agg_index].as_ref();
+            let is_extremum = Some(agg_index) == extremum_aggregate;
             match op {
                 ValueExpr::Star => {
                     for &group in group_indices {
@@ -917,21 +1022,42 @@ impl HashAggregate {
                                 }
                                 _ => {}
                             }
+                            if is_extremum {
+                                representative_updates.push((group, logical));
+                            }
                         }
                     } else if reader.identity {
                         for (logical, &group) in group_indices.iter().enumerate() {
                             let value = reader.column.get(logical).unwrap_or(&NULL_VALUE);
-                            column[group].step(value);
+                            let improved = if is_extremum {
+                                step_extremum(&mut column[group], value, encoding)
+                            } else {
+                                column[group].step(value);
+                                false
+                            };
+                            if improved {
+                                representative_updates.push((group, logical));
+                            }
                         }
                     } else {
-                        for (&group, &physical) in
-                            group_indices.iter().zip(reader.selection.iter())
+                        for (logical, (&group, &physical)) in group_indices
+                            .iter()
+                            .zip(reader.selection.iter())
+                            .enumerate()
                         {
                             let value = reader
                                 .column
                                 .get(physical as usize)
                                 .unwrap_or(&NULL_VALUE);
-                            column[group].step(value);
+                            let improved = if is_extremum {
+                                step_extremum(&mut column[group], value, encoding)
+                            } else {
+                                column[group].step(value);
+                                false
+                            };
+                            if improved {
+                                representative_updates.push((group, logical));
+                            }
                         }
                     }
                 }
@@ -943,18 +1069,36 @@ impl HashAggregate {
                         for (logical, &group) in group_indices.iter().enumerate() {
                             let raw = reader.column.get(logical).unwrap_or(&NULL_VALUE);
                             let value = eval_mod(raw, *divisor);
-                            column[group].step(&value);
+                            let improved = if is_extremum {
+                                step_extremum(&mut column[group], &value, encoding)
+                            } else {
+                                column[group].step(&value);
+                                false
+                            };
+                            if improved {
+                                representative_updates.push((group, logical));
+                            }
                         }
                     } else {
-                        for (&group, &physical) in
-                            group_indices.iter().zip(reader.selection.iter())
+                        for (logical, (&group, &physical)) in group_indices
+                            .iter()
+                            .zip(reader.selection.iter())
+                            .enumerate()
                         {
                             let raw = reader
                                 .column
                                 .get(physical as usize)
                                 .unwrap_or(&NULL_VALUE);
                             let value = eval_mod(raw, *divisor);
-                            column[group].step(&value);
+                            let improved = if is_extremum {
+                                step_extremum(&mut column[group], &value, encoding)
+                            } else {
+                                column[group].step(&value);
+                                false
+                            };
+                            if improved {
+                                representative_updates.push((group, logical));
+                            }
                         }
                     }
                 }
@@ -965,12 +1109,15 @@ impl HashAggregate {
         }
         self.pending_best = pending_best;
         self.touched_groups = touched_groups;
+        self.representative_updates = representative_updates;
     }
 
     /// General path: materializes each row and evaluates expressions through
     /// the expression evaluator.
     fn push_general(&mut self, batch: &Batch) -> Result<()> {
         let key_width = self.key_ops.len();
+        let extremum_aggregate = self.extremum_aggregate;
+        let encoding = self.encoding;
         let mut values = Vec::with_capacity(batch.width());
         let mut key_scratch: Vec<Value> = Vec::with_capacity(key_width);
         for logical in 0..batch.len() {
@@ -1031,6 +1178,7 @@ impl HashAggregate {
             let aggregates = &self.aggregates;
             let agg_ops = &self.agg_ops;
             let accumulators = &mut self.accumulators;
+            let mut extremum_row = false;
             for (agg_index, column) in accumulators.iter_mut().enumerate() {
                 let spec = &aggregates[agg_index];
                 let op = &agg_ops[agg_index];
@@ -1039,9 +1187,16 @@ impl HashAggregate {
                 if let Some(separator) = &spec.separator {
                     let separator = eval::eval(separator, &context)?;
                     accumulator.step_concat(&value, Some(&separator));
+                } else if Some(agg_index) == extremum_aggregate {
+                    if step_extremum(accumulator, &value, encoding) {
+                        extremum_row = true;
+                    }
                 } else {
                     accumulator.step(&value);
                 }
+            }
+            if extremum_row && key_width > 0 {
+                self.groups[index].key = key_scratch.clone();
             }
         }
         Ok(())
@@ -1112,5 +1267,203 @@ impl AggregateSpec {
             return Err(Error::Function(self.name.clone()));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::record::Affinity;
+
+    fn column(name: &str) -> Expr {
+        Expr::Column {
+            table: None,
+            name: name.to_owned(),
+        }
+    }
+
+    fn spec(name: &str, arg: Expr) -> AggregateSpec {
+        AggregateSpec {
+            name: name.to_owned(),
+            arg,
+            separator: None,
+        }
+    }
+
+    fn layout(columns: &[&str], collations: &[Collation]) -> ColumnLayout {
+        ColumnLayout {
+            table: "t".to_owned(),
+            columns: columns.iter().map(|name| (*name).to_owned()).collect(),
+            collations: collations.to_vec(),
+            affinities: vec![Affinity::Blob; columns.len()],
+            has_rowid: false,
+        }
+    }
+
+    fn run(
+        group_by: Vec<Expr>,
+        aggregates: Vec<AggregateSpec>,
+        layout: ColumnLayout,
+        collations: Vec<Collation>,
+        batches: &[Vec<Vec<Value>>],
+    ) -> Vec<Vec<Value>> {
+        let mut aggregate = HashAggregate::new(
+            group_by,
+            aggregates,
+            layout,
+            collations,
+            TextEncoding::Utf8,
+        );
+        for rows in batches {
+            aggregate
+                .push(&Batch::from_rows(rows))
+                .expect("aggregate push failed");
+        }
+        aggregate.finish().expect("aggregate finish failed").rows()
+    }
+
+    #[test]
+    fn equal_integer_and_real_keys_use_last_extremum_row_as_representative() {
+        let rows = vec![
+            vec![Value::Integer(1), Value::Integer(10)],
+            vec![Value::Real(1.0), Value::Integer(30)],
+            vec![Value::Integer(1), Value::Integer(20)],
+        ];
+        let layout = layout(&["k", "v"], &[Collation::Binary, Collation::Binary]);
+
+        let min_max = run(
+            vec![column("k")],
+            vec![spec("min", column("v")), spec("max", column("v"))],
+            layout.clone(),
+            vec![Collation::Binary],
+            std::slice::from_ref(&rows),
+        );
+        assert_eq!(
+            min_max,
+            vec![vec![Value::Real(1.0), Value::Integer(10), Value::Integer(30)]]
+        );
+
+        let max_min = run(
+            vec![column("k")],
+            vec![spec("max", column("v")), spec("min", column("v"))],
+            layout,
+            vec![Collation::Binary],
+            &[rows],
+        );
+        assert_eq!(
+            max_min,
+            vec![vec![Value::Integer(1), Value::Integer(30), Value::Integer(10)]]
+        );
+    }
+
+    #[test]
+    fn equal_zero_keys_and_integer_cache_keep_extremum_representative() {
+        let layout = layout(&["k", "v"], &[Collation::Binary, Collation::Binary]);
+        let result = run(
+            vec![column("k")],
+            vec![spec("min", column("v")), spec("max", column("v"))],
+            layout,
+            vec![Collation::Binary],
+            &[
+                vec![
+                    vec![Value::Integer(0), Value::Integer(10)],
+                    vec![Value::Real(0.0), Value::Integer(20)],
+                ],
+                vec![
+                    vec![Value::Integer(0), Value::Integer(30)],
+                    vec![Value::Real(0.0), Value::Integer(40)],
+                ],
+            ],
+        );
+        assert_eq!(
+            result,
+            vec![vec![Value::Real(0.0), Value::Integer(10), Value::Integer(40)]]
+        );
+    }
+
+    #[test]
+    fn nocase_text_group_keeps_extremum_representative() {
+        let layout = layout(&["t", "v"], &[Collation::NoCase, Collation::Binary]);
+        let rows = vec![
+            vec![Value::Text("Alpha".into()), Value::Integer(1)],
+            vec![Value::Text("alpha".into()), Value::Integer(2)],
+        ];
+        let result = run(
+            vec![column("t")],
+            vec![spec("min", column("v")), spec("max", column("v"))],
+            layout,
+            vec![Collation::NoCase],
+            &[rows],
+        );
+        assert_eq!(
+            result,
+            vec![vec![
+                Value::Text("alpha".into()),
+                Value::Integer(1),
+                Value::Integer(2),
+            ]]
+        );
+    }
+
+    #[test]
+    fn general_path_keeps_extremum_representative() {
+        let layout = layout(&["k", "v"], &[Collation::Binary, Collation::Binary]);
+        let rows = vec![
+            vec![Value::Integer(1), Value::Integer(10)],
+            vec![Value::Real(1.0), Value::Integer(30)],
+        ];
+        let result = run(
+            vec![column("k")],
+            vec![spec(
+                "max",
+                Expr::Binary {
+                    left: Box::new(column("v")),
+                    op: BinaryOp::Add,
+                    right: Box::new(Expr::Literal(Literal::Integer(0))),
+                },
+            )],
+            layout,
+            vec![Collation::Binary],
+            &[rows],
+        );
+        assert_eq!(
+            result,
+            vec![vec![Value::Real(1.0), Value::Integer(30)]]
+        );
+    }
+
+    #[test]
+    fn multi_column_key_updates_only_representative_row() {
+        let layout = layout(
+            &["a", "b", "v"],
+            &[Collation::Binary, Collation::Binary, Collation::Binary],
+        );
+        let rows = vec![
+            vec![
+                Value::Integer(1),
+                Value::Text("x".into()),
+                Value::Integer(5),
+            ],
+            vec![
+                Value::Real(1.0),
+                Value::Text("x".into()),
+                Value::Integer(9),
+            ],
+        ];
+        let result = run(
+            vec![column("a"), column("b")],
+            vec![spec("max", column("v"))],
+            layout,
+            vec![Collation::Binary, Collation::Binary],
+            &[rows],
+        );
+        assert_eq!(
+            result,
+            vec![vec![
+                Value::Real(1.0),
+                Value::Text("x".into()),
+                Value::Integer(9),
+            ]]
+        );
     }
 }
