@@ -70,11 +70,13 @@ pub(in crate::exec) fn execute_select_inner(
     outer: Option<&RowContext<'_>>,
 ) -> Result<QueryResult> {
     check_join_tables(&select.from)?;
-    if outer.is_none()
-        && vector_enabled()
-        && let Some(result) = try_vector_select(pager, select)?
-    {
-        return Ok(result);
+    if outer.is_none() && vector_enabled() {
+        if let Some(result) = try_vector_select(pager, select)? {
+            return Ok(result);
+        }
+        if let Some(result) = try_vector_join_aggregate(pager, select)? {
+            return Ok(result);
+        }
     }
     Ok(execute_select_scalar(pager, select, outer)?.result)
 }
@@ -1705,6 +1707,1041 @@ pub(in crate::exec) fn vector_aggregate(
     }
     Ok(Some(QueryResult { columns, rows }))
 }
+
+/// Which table a synthetic join column comes from.
+#[derive(Clone, Copy)]
+enum JoinFlatSource {
+    Left(usize),
+    Right(usize),
+}
+
+/// Synthetic column name for a compact joined layout.
+fn join_flat_column_name(index: usize) -> String {
+    format!("__join_flat_{index}")
+}
+
+/// Resolves a column reference across the two joined tables, returning its
+/// side and declared column index.
+///
+/// Returns `None` for ambiguity, unknown names and rowid pseudo-columns, so
+/// the scalar path keeps handling those.
+fn resolve_join_column(
+    table: Option<&str>,
+    name: &str,
+    left: &TableInfo,
+    right: &TableInfo,
+) -> Option<(usize, usize)> {
+    if name == "*" {
+        return None;
+    }
+    if let Some(qualifier) = table {
+        let is_left = qualifier.eq_ignore_ascii_case(&left.name);
+        let is_right = qualifier.eq_ignore_ascii_case(&right.name);
+        if is_left == is_right {
+            return None;
+        }
+        if is_left {
+            return left
+                .columns
+                .iter()
+                .position(|column| column.eq_ignore_ascii_case(name))
+                .map(|index| (0, index));
+        }
+        return right
+            .columns
+            .iter()
+            .position(|column| column.eq_ignore_ascii_case(name))
+            .map(|index| (1, index));
+    }
+    let left_index = left
+        .columns
+        .iter()
+        .position(|column| column.eq_ignore_ascii_case(name));
+    let right_index = right
+        .columns
+        .iter()
+        .position(|column| column.eq_ignore_ascii_case(name));
+    match (left_index, right_index) {
+        (Some(_), Some(_)) | (None, None) => None,
+        (Some(index), None) => Some((0, index)),
+        (None, Some(index)) => Some((1, index)),
+    }
+}
+
+/// Records the columns read by a join expression and rejects constructs the
+/// narrow joined vector path does not handle.
+fn collect_join_expr_columns(
+    expr: &Expr,
+    left: &TableInfo,
+    right: &TableInfo,
+    left_needed: &mut [bool],
+    right_needed: &mut [bool],
+) -> Option<()> {
+    match expr {
+        Expr::Column { table, name } => {
+            let (side, index) = resolve_join_column(table.as_deref(), name, left, right)?;
+            if side == 0 {
+                *left_needed.get_mut(index)? = true;
+            } else {
+                *right_needed.get_mut(index)? = true;
+            }
+            Some(())
+        }
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => Some(()),
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => {
+            collect_join_expr_columns(expr, left, right, left_needed, right_needed)
+        }
+        Expr::Binary {
+            left: lhs,
+            right: rhs,
+            ..
+        } => {
+            collect_join_expr_columns(lhs, left, right, left_needed, right_needed)?;
+            collect_join_expr_columns(rhs, left, right, left_needed, right_needed)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_join_expr_columns(expr, left, right, left_needed, right_needed)?;
+            collect_join_expr_columns(low, left, right, left_needed, right_needed)?;
+            collect_join_expr_columns(high, left, right, left_needed, right_needed)
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_join_expr_columns(expr, left, right, left_needed, right_needed)?;
+            for item in list {
+                collect_join_expr_columns(item, left, right, left_needed, right_needed)?;
+            }
+            Some(())
+        }
+        Expr::Function {
+            args, order_by, ..
+        } => {
+            if !order_by.is_empty() {
+                return None;
+            }
+            for arg in args {
+                if matches!(arg, Expr::Column { table: None, name } if name == "*") {
+                    continue;
+                }
+                collect_join_expr_columns(arg, left, right, left_needed, right_needed)?;
+            }
+            Some(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            collect_join_expr_columns(expr, left, right, left_needed, right_needed)?;
+            collect_join_expr_columns(pattern, left, right, left_needed, right_needed)?;
+            if let Some(escape) = escape {
+                collect_join_expr_columns(escape, left, right, left_needed, right_needed)?;
+            }
+            Some(())
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                collect_join_expr_columns(base, left, right, left_needed, right_needed)?;
+            }
+            for (when, then) in whens {
+                collect_join_expr_columns(when, left, right, left_needed, right_needed)?;
+                collect_join_expr_columns(then, left, right, left_needed, right_needed)?;
+            }
+            if let Some(else_expr) = else_expr {
+                collect_join_expr_columns(else_expr, left, right, left_needed, right_needed)?;
+            }
+            Some(())
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                collect_join_expr_columns(message, left, right, left_needed, right_needed)?;
+            }
+            Some(())
+        }
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::InTable { .. }
+        | Expr::Row(_)
+        | Expr::Filter { .. }
+        | Expr::Window { .. } => None,
+    }
+}
+
+/// Records and validates the columns read by a left-only WHERE clause.
+fn collect_join_filter_columns(
+    expr: &Expr,
+    left: &TableInfo,
+    left_needed: &mut [bool],
+) -> Option<()> {
+    match expr {
+        Expr::Column { table, name } => {
+            if name == "*" {
+                return None;
+            }
+            let qualifier = table.as_deref()?;
+            if !qualifier.eq_ignore_ascii_case(&left.name) {
+                return None;
+            }
+            let index = left
+                .columns
+                .iter()
+                .position(|column| column.eq_ignore_ascii_case(name))?;
+            *left_needed.get_mut(index)? = true;
+            Some(())
+        }
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => Some(()),
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => collect_join_filter_columns(expr, left, left_needed),
+        Expr::Binary { left: lhs, right, .. } => {
+            collect_join_filter_columns(lhs, left, left_needed)?;
+            collect_join_filter_columns(right, left, left_needed)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_join_filter_columns(expr, left, left_needed)?;
+            collect_join_filter_columns(low, left, left_needed)?;
+            collect_join_filter_columns(high, left, left_needed)
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_join_filter_columns(expr, left, left_needed)?;
+            for item in list {
+                collect_join_filter_columns(item, left, left_needed)?;
+            }
+            Some(())
+        }
+        Expr::Function {
+            args, order_by, ..
+        } => {
+            if !order_by.is_empty() {
+                return None;
+            }
+            for arg in args {
+                if matches!(arg, Expr::Column { table: None, name } if name == "*") {
+                    continue;
+                }
+                collect_join_filter_columns(arg, left, left_needed)?;
+            }
+            Some(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            collect_join_filter_columns(expr, left, left_needed)?;
+            collect_join_filter_columns(pattern, left, left_needed)?;
+            if let Some(escape) = escape {
+                collect_join_filter_columns(escape, left, left_needed)?;
+            }
+            Some(())
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            if let Some(base) = base {
+                collect_join_filter_columns(base, left, left_needed)?;
+            }
+            for (when, then) in whens {
+                collect_join_filter_columns(when, left, left_needed)?;
+                collect_join_filter_columns(then, left, left_needed)?;
+            }
+            if let Some(else_expr) = else_expr {
+                collect_join_filter_columns(else_expr, left, left_needed)?;
+            }
+            Some(())
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                collect_join_filter_columns(message, left, left_needed)?;
+            }
+            Some(())
+        }
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::InTable { .. }
+        | Expr::Row(_)
+        | Expr::Filter { .. }
+        | Expr::Window { .. } => None,
+    }
+}
+
+/// Rewrites an expression to use the compact joined layout's synthetic
+/// columns.
+fn rewrite_join_expr(
+    expr: &Expr,
+    left: &TableInfo,
+    right: &TableInfo,
+    left_slots: &[Option<usize>],
+    right_slots: &[Option<usize>],
+) -> Option<Expr> {
+    Some(match expr {
+        Expr::Column { table, name } => {
+            let (side, index) = resolve_join_column(table.as_deref(), name, left, right)?;
+            let slot = if side == 0 {
+                left_slots.get(index).copied().flatten()?
+            } else {
+                right_slots.get(index).copied().flatten()?
+            };
+            Expr::Column {
+                table: None,
+                name: join_flat_column_name(slot),
+            }
+        }
+        Expr::Literal(literal) => Expr::Literal(literal.clone()),
+        Expr::TriggerValue {
+            literal,
+            collation,
+            affinity,
+        } => Expr::TriggerValue {
+            literal: literal.clone(),
+            collation: collation.clone(),
+            affinity: affinity.clone(),
+        },
+        Expr::Parameter(parameter) => Expr::Parameter(parameter.clone()),
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(rewrite_join_expr(expr, left, right, left_slots, right_slots)?),
+        },
+        Expr::Parenthesized(expr) => Expr::Parenthesized(Box::new(rewrite_join_expr(
+            expr, left, right, left_slots, right_slots,
+        )?)),
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(rewrite_join_expr(expr, left, right, left_slots, right_slots)?),
+            collation: collation.clone(),
+        },
+        Expr::Cast { expr, type_name } => Expr::Cast {
+            expr: Box::new(rewrite_join_expr(expr, left, right, left_slots, right_slots)?),
+            type_name: type_name.clone(),
+        },
+        Expr::Binary { left: lhs, op, right: rhs } => Expr::Binary {
+            left: Box::new(rewrite_join_expr(lhs, left, right, left_slots, right_slots)?),
+            op: *op,
+            right: Box::new(rewrite_join_expr(rhs, left, right, left_slots, right_slots)?),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        } => Expr::Between {
+            expr: Box::new(rewrite_join_expr(expr, left, right, left_slots, right_slots)?),
+            low: Box::new(rewrite_join_expr(low, left, right, left_slots, right_slots)?),
+            high: Box::new(rewrite_join_expr(high, left, right, left_slots, right_slots)?),
+            not: *not,
+        },
+        Expr::InList { expr, list, not } => Expr::InList {
+            expr: Box::new(rewrite_join_expr(expr, left, right, left_slots, right_slots)?),
+            list: list
+                .iter()
+                .map(|item| rewrite_join_expr(item, left, right, left_slots, right_slots))
+                .collect::<Option<Vec<_>>>()?,
+            not: *not,
+        },
+        Expr::Function {
+            name,
+            args,
+            distinct,
+            order_by,
+        } => {
+            if !order_by.is_empty() {
+                return None;
+            }
+            let mut rewritten_args = Vec::with_capacity(args.len());
+            for arg in args {
+                if matches!(arg, Expr::Column { table: None, name } if name == "*") {
+                    rewritten_args.push(arg.clone());
+                } else {
+                    rewritten_args.push(rewrite_join_expr(
+                        arg, left, right, left_slots, right_slots,
+                    )?);
+                }
+            }
+            Expr::Function {
+                name: name.clone(),
+                args: rewritten_args,
+                distinct: *distinct,
+                order_by: Vec::new(),
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            let escape = match escape {
+                Some(escape) => Some(Box::new(rewrite_join_expr(
+                    escape, left, right, left_slots, right_slots,
+                )?)),
+                None => None,
+            };
+            Expr::Like {
+                expr: Box::new(rewrite_join_expr(expr, left, right, left_slots, right_slots)?),
+                pattern: Box::new(rewrite_join_expr(
+                    pattern, left, right, left_slots, right_slots,
+                )?),
+                escape,
+            }
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            let base = match base {
+                Some(base) => Some(Box::new(rewrite_join_expr(
+                    base, left, right, left_slots, right_slots,
+                )?)),
+                None => None,
+            };
+            let mut rewritten_whens = Vec::with_capacity(whens.len());
+            for (when, then) in whens {
+                rewritten_whens.push((
+                    rewrite_join_expr(when, left, right, left_slots, right_slots)?,
+                    rewrite_join_expr(then, left, right, left_slots, right_slots)?,
+                ));
+            }
+            let else_expr = match else_expr {
+                Some(else_expr) => Some(Box::new(rewrite_join_expr(
+                    else_expr, left, right, left_slots, right_slots,
+                )?)),
+                None => None,
+            };
+            Expr::Case {
+                base,
+                whens: rewritten_whens,
+                else_expr,
+            }
+        }
+        Expr::Raise { action, message } => {
+            let message = match message {
+                Some(message) => Some(Box::new(rewrite_join_expr(
+                    message, left, right, left_slots, right_slots,
+                )?)),
+                None => None,
+            };
+            Expr::Raise {
+                action: action.clone(),
+                message,
+            }
+        }
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::InTable { .. }
+        | Expr::Row(_)
+        | Expr::Filter { .. }
+        | Expr::Window { .. } => return None,
+    })
+}
+
+/// Converts one left-hand probe value the way the join equality would, then
+/// applies the right rowid alias's INTEGER affinity.
+fn join_rowid_probe_key(value: &Value, conversion: Option<Affinity>) -> Option<i64> {
+    if value.is_null() || value.is_nan() {
+        return None;
+    }
+    if let Value::Integer(rowid) = value
+        && !matches!(conversion, Some(Affinity::Text | Affinity::Real))
+    {
+        return Some(*rowid);
+    }
+    let value = eval::apply_optional_affinity(value.clone(), conversion);
+    if value.is_null() || value.is_nan() {
+        return None;
+    }
+    match value.apply_affinity(Affinity::Integer) {
+        Value::Integer(rowid) => Some(rowid),
+        _ => None,
+    }
+}
+
+/// Projected decode state for right-hand rows fetched during a rowid probe.
+struct JoinProbeDecode {
+    encoding: TextEncoding,
+    mask: Vec<bool>,
+    decode_any: bool,
+    scratch: Option<crate::exec::executor::ProjectedDecodeScratch>,
+}
+
+impl JoinProbeDecode {
+    fn new(info: &TableInfo, mut mask: Vec<bool>) -> Option<Self> {
+        for &index in &info.alias_indices {
+            if let Some(slot) = mask.get_mut(index) {
+                *slot = false;
+            }
+        }
+        let decode_any = mask.iter().any(|&needed| needed);
+        let scratch = if decode_any {
+            Some(crate::exec::executor::ProjectedDecodeScratch::new(
+                info.def.as_ref()?,
+                &mask,
+            ))
+        } else {
+            None
+        };
+        Some(Self {
+            encoding: TextEncoding::Utf8,
+            mask,
+            decode_any,
+            scratch,
+        })
+    }
+
+    fn with_encoding(mut self, encoding: TextEncoding) -> Self {
+        self.encoding = encoding;
+        self
+    }
+
+    fn decode_into(
+        &self,
+        info: &TableInfo,
+        payload: &[u8],
+        rowid: i64,
+        out: &mut [Value],
+    ) -> Result<()> {
+        if self.decode_any {
+            let def = info
+                .def
+                .as_ref()
+                .expect("projected decode requires a table definition");
+            let scratch = self
+                .scratch
+                .as_ref()
+                .expect("projected decode scratch initialized");
+            scratch.decode_row_projected_into(
+                def,
+                payload,
+                self.encoding,
+                Some(rowid),
+                &self.mask,
+                out,
+            )?;
+        }
+        for &index in &info.alias_indices {
+            if let Some(slot) = out.get_mut(index) {
+                *slot = Value::Integer(rowid);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fused rowid-join into the vector aggregate for plain inner joins whose
+/// right table is probed by rowid or an INTEGER PRIMARY KEY alias.
+///
+/// Returns `None` for any shape outside the narrow supported subset so the
+/// scalar join path keeps handling it.
+#[allow(clippy::too_many_lines)]
+fn try_vector_join_aggregate(
+    pager: &mut Pager,
+    select: &Select,
+) -> Result<Option<QueryResult>> {
+    if select.with.is_some()
+        || select.values.is_some()
+        || select.distinct
+        || !select.window_defs.is_empty()
+        || select.from.len() != 2
+        || select.having.is_some()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || !is_aggregate_query(select)
+    {
+        return Ok(None);
+    }
+    if select
+        .items
+        .iter()
+        .any(|item| !matches!(item, SelectItem::Expr { .. }))
+    {
+        return Ok(None);
+    }
+    let first = &select.from[0];
+    let second = &select.from[1];
+    if !matches!(first.source, TableSource::Table(_))
+        || !matches!(second.source, TableSource::Table(_))
+        || first.join != JoinKind::Plain
+        || !matches!(first.constraint, JoinConstraint::None)
+        || first.natural
+        || !first.column_aliases.is_empty()
+        || first.indexed_by.is_some()
+        || !matches!(second.join, JoinKind::Plain | JoinKind::Inner)
+        || second.natural
+        || !matches!(second.constraint, JoinConstraint::On(_))
+        || !second.column_aliases.is_empty()
+        || second.indexed_by.is_some()
+    {
+        return Ok(None);
+    }
+    for table_ref in &select.from {
+        if table_ref
+            .schema
+            .as_deref()
+            .is_some_and(|schema| !schema.eq_ignore_ascii_case("main"))
+        {
+            return Ok(None);
+        }
+        if table_ref.schema.is_none() {
+            let name = table_ref.table_name().unwrap_or_default();
+            if name.eq_ignore_ascii_case("sqlite_temp_schema")
+                || name.eq_ignore_ascii_case("sqlite_temp_master")
+                || temp_has_object(pager, name)?
+            {
+                return Ok(None);
+            }
+            for index in 0..pager.attached_databases().len() {
+                if let Some(sub) = pager.attached_mut(index)
+                    && schema_has_object(sub, name)?
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    let Ok(left_info) = table_info(pager, first) else {
+        return Ok(None);
+    };
+    let Ok(right_info) = table_info(pager, second) else {
+        return Ok(None);
+    };
+    if left_info.name.eq_ignore_ascii_case(&right_info.name) {
+        return Ok(None);
+    }
+    for info in [&left_info, &right_info] {
+        if info.without_rowid || info.vtab.is_some() || info.def.is_none() {
+            return Ok(None);
+        }
+        if info
+            .def
+            .as_ref()
+            .is_some_and(|def| def.columns.iter().any(|column| column.generated.is_some()))
+        {
+            return Ok(None);
+        }
+    }
+
+    let Some(on) = join_on(second) else {
+        return Ok(None);
+    };
+    if split_conjuncts(on).len() != 1 {
+        return Ok(None);
+    }
+    let equalities = join_equalities(Some(on), &right_info);
+    let [(left_key_expr, right_column)] = equalities.as_slice() else {
+        return Ok(None);
+    };
+    if !right_info.alias_indices.contains(right_column) {
+        return Ok(None);
+    }
+    let Expr::Column {
+        table: left_key_table,
+        name: left_key_name,
+    } = left_key_expr
+    else {
+        return Ok(None);
+    };
+    let Some((left_key_side, left_probe_column)) = resolve_join_column(
+        left_key_table.as_deref(),
+        left_key_name,
+        &left_info,
+        &right_info,
+    ) else {
+        return Ok(None);
+    };
+    // The join key must be a column of the left table.
+    if left_key_side != 0
+        || left_info
+            .columns
+            .get(left_probe_column)
+            .is_none_or(|column| !column.eq_ignore_ascii_case(left_key_name))
+    {
+        return Ok(None);
+    }
+    if select
+        .filter
+        .as_ref()
+        .is_some_and(|filter| !only_references(filter, &left_info.name))
+    {
+        return Ok(None);
+    }
+
+    let mut group_by = Vec::with_capacity(select.group_by.len());
+    for expr in &select.group_by {
+        let Ok(resolved) = resolve_order_expr(expr, select) else {
+            return Ok(None);
+        };
+        if contains_aggregate(&resolved) {
+            return Ok(None);
+        }
+        group_by.push(resolved);
+    }
+    if select
+        .filter
+        .as_ref()
+        .is_some_and(contains_aggregate)
+    {
+        return Ok(None);
+    }
+
+    let mut left_scan_needed = vec![false; left_info.columns.len()];
+    left_scan_needed[left_probe_column] = true;
+    if let Some(filter) = &select.filter
+        && collect_join_filter_columns(filter, &left_info, &mut left_scan_needed).is_none()
+    {
+        return Ok(None);
+    }
+
+    let mut flat_left = vec![false; left_info.columns.len()];
+    let mut flat_right = vec![false; right_info.columns.len()];
+    for expr in &group_by {
+        if collect_join_expr_columns(expr, &left_info, &right_info, &mut flat_left, &mut flat_right)
+            .is_none()
+        {
+            return Ok(None);
+        }
+    }
+    let mut item_expressions = Vec::with_capacity(select.items.len());
+    for item in &select.items {
+        let SelectItem::Expr { expr, .. } = item else {
+            return Ok(None);
+        };
+        if collect_join_expr_columns(expr, &left_info, &right_info, &mut flat_left, &mut flat_right)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        item_expressions.push(expr.clone());
+    }
+
+    let mut flat_sources = Vec::new();
+    let mut flat_columns = Vec::new();
+    let mut flat_collations = Vec::new();
+    let mut flat_affinities = Vec::new();
+    let mut left_slots = vec![None; left_info.columns.len()];
+    let mut right_slots = vec![None; right_info.columns.len()];
+    for (index, &needed) in flat_left.iter().enumerate() {
+        if needed {
+            let slot = flat_columns.len();
+            left_slots[index] = Some(slot);
+            flat_columns.push(join_flat_column_name(slot));
+            flat_collations.push(
+                left_info
+                    .collations
+                    .get(index)
+                    .copied()
+                    .unwrap_or_default(),
+            );
+            flat_affinities.push(
+                left_info
+                    .affinities
+                    .get(index)
+                    .copied()
+                    .unwrap_or(Affinity::Blob),
+            );
+            flat_sources.push(JoinFlatSource::Left(index));
+            left_scan_needed[index] = true;
+        }
+    }
+    for (index, &needed) in flat_right.iter().enumerate() {
+        if needed {
+            let slot = flat_columns.len();
+            right_slots[index] = Some(slot);
+            flat_columns.push(join_flat_column_name(slot));
+            flat_collations.push(
+                right_info
+                    .collations
+                    .get(index)
+                    .copied()
+                    .unwrap_or_default(),
+            );
+            flat_affinities.push(
+                right_info
+                    .affinities
+                    .get(index)
+                    .copied()
+                    .unwrap_or(Affinity::Blob),
+            );
+            flat_sources.push(JoinFlatSource::Right(index));
+        }
+    }
+    let flat_layout = ColumnLayout {
+        table: "__rs_join".to_owned(),
+        columns: flat_columns,
+        collations: flat_collations,
+        affinities: flat_affinities,
+        has_rowid: false,
+    };
+
+    let mut rewritten_group_by = Vec::with_capacity(group_by.len());
+    for expr in &group_by {
+        let Some(rewritten) =
+            rewrite_join_expr(expr, &left_info, &right_info, &left_slots, &right_slots)
+        else {
+            return Ok(None);
+        };
+        rewritten_group_by.push(rewritten);
+    }
+    let mut rewritten_items = Vec::with_capacity(item_expressions.len());
+    for expr in &item_expressions {
+        let Some(rewritten) =
+            rewrite_join_expr(expr, &left_info, &right_info, &left_slots, &right_slots)
+        else {
+            return Ok(None);
+        };
+        rewritten_items.push(rewritten);
+    }
+
+    let mut aggregates: Vec<AggregateSpec> = Vec::new();
+    for expression in &rewritten_items {
+        if collect_aggregates(expression, &mut aggregates).is_err() {
+            return Ok(None);
+        }
+    }
+    if aggregates.iter().any(|spec| spec.check_arity().is_err()) {
+        return Ok(None);
+    }
+
+    let flat_table = flat_layout.table_row(&[]);
+    let flat_context = RowContext::new(std::slice::from_ref(&flat_table));
+    let group_collations: Vec<Collation> = rewritten_group_by
+        .iter()
+        .map(|expr| eval::sort_collation(expr, &flat_context))
+        .collect();
+    let mut synthetic = ColumnLayout {
+        table: flat_layout.table.clone(),
+        columns: Vec::new(),
+        collations: Vec::new(),
+        affinities: Vec::new(),
+        has_rowid: false,
+    };
+    for (index, expression) in rewritten_group_by.iter().enumerate() {
+        synthetic.columns.push(group_column_name(index));
+        synthetic.collations.push(group_collations[index]);
+        synthetic.affinities.push(
+            eval::expression_affinity(expression, &flat_context).unwrap_or(Affinity::Blob),
+        );
+    }
+    for index in 0..aggregates.len() {
+        synthetic.columns.push(aggregate_column_name(index));
+        synthetic.collations.push(Collation::Binary);
+        synthetic.affinities.push(Affinity::Blob);
+    }
+
+    let mut projected = Vec::with_capacity(rewritten_items.len());
+    for expression in &rewritten_items {
+        match substitute_vector_expr(expression, &rewritten_group_by, &aggregates) {
+            Ok(expression) => projected.push(expression),
+            Err(_) => return Ok(None),
+        }
+    }
+
+    let mut source_meta = vector_source(&left_info);
+    source_meta.tables.push(SourceTable::new(
+        right_info.name.clone(),
+        right_info.columns.clone(),
+        right_info.collations.clone(),
+        right_info.affinities.clone(),
+    ));
+    let columns = output_columns(&source_meta, select)?;
+    if !select.order_by.is_empty()
+        && !sort_vector_aggregate_rows(select, &columns, &mut Vec::new())?
+    {
+        return Ok(None);
+    }
+
+    let left_layout = ColumnLayout {
+        table: left_info.name.clone(),
+        columns: left_info.columns.clone(),
+        collations: left_info.collations.clone(),
+        affinities: left_info.affinities.clone(),
+        has_rowid: true,
+    };
+    let bounds = select
+        .filter
+        .as_ref()
+        .and_then(|filter| rowid_bounds(filter, &left_info));
+    let left_decode_columns: Vec<usize> = left_scan_needed
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &needed)| needed.then_some(index))
+        .collect();
+    let left_source = vector_source(&left_info);
+    let left_conversion = eval::affinity_pair(
+        expression_affinity(left_key_expr, &left_source.tables),
+        Some(Affinity::Integer),
+    )
+    .0;
+    let mut input = vector_input(
+        &left_info,
+        &left_layout,
+        select.filter.as_ref(),
+        bounds,
+        Some(&left_decode_columns),
+    )?;
+    let encoding = pager.header().text_encoding;
+    let decode = match JoinProbeDecode::new(&right_info, flat_right.clone()) {
+        Some(decode) => decode.with_encoding(encoding),
+        None => return Ok(None),
+    };
+    let mut aggregate = HashAggregate::new(
+        rewritten_group_by,
+        aggregates,
+        flat_layout,
+        group_collations,
+        encoding,
+    );
+    let right_has_flat = flat_right.iter().any(|&needed| needed);
+    let flat_width = flat_sources.len();
+    let batch_width = flat_width.max(1);
+    let right_width = right_info.columns.len();
+    let mut right_values = vec![Value::Null; right_width];
+    let mut root_checked = false;
+    let mut last_key: Option<i64> = None;
+    let mut exhausted = false;
+
+    while let Some(batch) = input.scan.next_batch(pager)? {
+        let batch = match &input.filter {
+            Some(filter) => filter.apply(&batch, &input.layout)?,
+            None => batch,
+        };
+        if batch.is_empty() {
+            continue;
+        }
+        let mut columns: Vec<Vec<Value>> = (0..batch_width)
+            .map(|_| Vec::with_capacity(batch.len()))
+            .collect();
+        {
+            let mut cursor: Option<crate::storage::btree::TableCursor<'_>> = None;
+            let mut pending: Option<(i64, Vec<u8>)> = None;
+            for logical in 0..batch.len() {
+                let key_value = batch
+                    .value(left_probe_column, logical)
+                    .unwrap_or(&VALUE_NONE);
+                let Some(wanted) = join_rowid_probe_key(key_value, left_conversion) else {
+                    continue;
+                };
+                if last_key.is_some_and(|last| wanted <= last) {
+                    cursor = None;
+                    pending = None;
+                    exhausted = false;
+                }
+                last_key = Some(wanted);
+                let mut matched = false;
+                if !exhausted {
+                    if cursor.is_none() {
+                        if !root_checked {
+                            crate::storage::table::check_root_page(pager, right_info.root)?;
+                            root_checked = true;
+                        }
+                        cursor = Some(crate::storage::btree::TableCursor::seek(
+                            pager,
+                            right_info.root,
+                            wanted,
+                        )?);
+                    }
+                    loop {
+                        if let Some((found, bytes)) = pending.take() {
+                            if found < wanted {
+                                continue;
+                            }
+                            if found == wanted {
+                                if right_has_flat {
+                                    decode.decode_into(
+                                        &right_info,
+                                        &bytes,
+                                        found,
+                                        &mut right_values,
+                                    )?;
+                                }
+                                matched = true;
+                            } else {
+                                pending = Some((found, bytes));
+                            }
+                            break;
+                        }
+                        let next = {
+                            let open = cursor.as_mut().expect("cursor is open");
+                            open.next_row_ref()
+                        };
+                        match next {
+                            Some(Ok((found, bytes))) => {
+                                if found < wanted {
+                                    continue;
+                                }
+                                if found == wanted {
+                                    if right_has_flat {
+                                        decode.decode_into(
+                                            &right_info,
+                                            &bytes,
+                                            found,
+                                            &mut right_values,
+                                        )?;
+                                    }
+                                    matched = true;
+                                } else {
+                                    pending = Some((found, bytes.into_owned()));
+                                }
+                                break;
+                            }
+                            Some(Err(err)) => return Err(err),
+                            None => {
+                                cursor = None;
+                                exhausted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !matched {
+                    continue;
+                }
+                if flat_width == 0 {
+                    columns[0].push(Value::Null);
+                } else {
+                    for (slot, source) in flat_sources.iter().enumerate() {
+                        let value = match source {
+                            JoinFlatSource::Left(column) => batch
+                                .value(*column, logical)
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                            JoinFlatSource::Right(column) => right_values
+                                .get(*column)
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        };
+                        columns[slot].push(value);
+                    }
+                }
+            }
+        }
+        let joined = Batch::from_columns(columns);
+        if !joined.is_empty() {
+            aggregate.push(&joined)?;
+        }
+    }
+
+    let grouped = aggregate.finish()?;
+    let mut rows = Project::new(projected).apply(&grouped, &synthetic)?.into_rows();
+    if !select.order_by.is_empty() && !sort_vector_aggregate_rows(select, &columns, &mut rows)? {
+        return Ok(None);
+    }
+    Ok(Some(QueryResult { columns, rows }))
+}
+
+static VALUE_NONE: Value = Value::Null;
 
 /// The select list as expressions, expanding `*`.
 pub(in crate::exec) fn vector_item_expressions(
