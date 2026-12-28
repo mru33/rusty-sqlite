@@ -152,19 +152,33 @@ pub fn execute_streaming_with_params(
             return Err(err);
         }
     };
-    bind_parameters(&mut statement, params);
+    execute_streaming_parsed_with_params(pager, sql, &mut statement, params, sink)
+}
+
+/// Executes an already-parsed statement with the same semantics as
+/// [`execute_streaming_with_params`], avoiding a second parse when the caller
+/// has already parsed and validated the SQL.
+pub fn execute_streaming_parsed_with_params(
+    pager: &mut Pager,
+    sql: &str,
+    statement: &mut Statement,
+    params: &Params,
+    sink: &mut dyn RowSink,
+) -> Result<StreamingOutcome> {
+    bind_parameters(statement, params);
     let _active = enter_statement(ActiveStatement {
         sql: sql.to_owned(),
-        ncol: streaming_statement_width(pager, &statement),
-        readonly: streaming_statement_readonly(&statement),
+        ncol: streaming_statement_width(pager, statement),
+        readonly: streaming_statement_readonly(statement),
     });
-    let Statement::Select(select) = &statement else {
-        return execute_parsed(pager, &statement).map(StreamingOutcome::Buffered);
-    };
-    pager.begin_exec();
-    let result = execute_select_streaming_guarded(pager, select, sink);
-    pager.end_exec();
-    result
+    if let Statement::Select(select) = &*statement {
+        pager.begin_exec();
+        let result = execute_select_streaming_guarded(pager, select, sink);
+        pager.end_exec();
+        result
+    } else {
+        execute_parsed(pager, statement).map(StreamingOutcome::Buffered)
+    }
 }
 
 /// Whether a statement only reads the database, for `sqlite_stmt.ro`.

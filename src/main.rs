@@ -511,21 +511,35 @@ fn run_statement_inner(
     let stream_list = stream_list_enabled(settings, explain);
     for &statement in statements {
         let statement = statement.trim_start();
-        if let Err(err) = validate_statement_columns(pager, statement) {
-            settings.error_context_sql = Some(statement.to_owned());
-            return Err(err);
-        }
+        let parsed = match validate_statement_columns(pager, statement) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                settings.error_context_sql = Some(statement.to_owned());
+                return Err(err);
+            }
+        };
         if stream_list {
             let mut sink = CliStreamSink::new(&settings.mode);
-            let outcome =
-                match executor::execute_streaming_with_params(pager, statement, &params, &mut sink)
-                {
+            let mut single = parsed.into_iter();
+            let outcome = if let (Some(mut first), None) = (single.next(), single.next()) {
+                match executor::execute_streaming_parsed_with_params(
+                    pager, statement, &mut first, &params, &mut sink,
+                ) {
                     Ok(outcome) => outcome,
                     Err(err) => {
                         settings.error_context_sql = Some(statement.to_owned());
                         return Err(err);
                     }
-                };
+                }
+            } else {
+                match executor::execute_streaming_with_params(pager, statement, &params, &mut sink) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        settings.error_context_sql = Some(statement.to_owned());
+                        return Err(err);
+                    }
+                }
+            };
             match outcome {
                 executor::StreamingOutcome::Streamed => {
                     printed_any = true;
@@ -647,14 +661,17 @@ fn is_simple_single_statement(sql: &str) -> bool {
 /// Pre-validates column and function references of simple SELECT statements,
 /// since the executor resolves them lazily per row and an empty table would
 /// otherwise hide prepare errors the reference shell reports.
-fn validate_statement_columns(pager: &mut Pager, sql: &str) -> rusty_sqlite::Result<()> {
+fn validate_statement_columns(
+    pager: &mut Pager,
+    sql: &str,
+) -> rusty_sqlite::Result<Vec<Statement>> {
     let statements = parser::parse_statements(sql)?;
     for statement in &statements {
         if let Statement::Select(select) = statement {
             cli::validate_select(pager, select)?;
         }
     }
-    Ok(())
+    Ok(statements)
 }
 
 /// On/off shell switches set by `.bail`, `.echo` and `.changes`.

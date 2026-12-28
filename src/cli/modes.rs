@@ -2081,33 +2081,48 @@ fn push_i64(out: &mut Vec<u8>, number: i64) {
 
 /// Appends text for the plain text encoding: truncates at the first NUL and
 /// escapes control bytes in a single pass over the bytes.
+#[inline]
 fn append_plain_text(out: &mut Vec<u8>, bytes: &[u8], escape: Escape) {
     if escape == Escape::Off {
         let len = c_string_len(bytes);
         out.extend_from_slice(&bytes[..len]);
         return;
     }
-    if !bytes.iter().any(|&byte| byte <= 0x1f) {
+    // Most text has no control bytes: find the first one once, then copy the
+    // whole slice in one go.
+    let Some(first_control) = bytes.iter().position(|&byte| byte <= 0x1f) else {
         out.extend_from_slice(bytes);
         return;
+    };
+    if first_control > 0 {
+        out.extend_from_slice(&bytes[..first_control]);
     }
-    let mut copied = 0usize;
-    let mut index = 0usize;
+    let mut index = first_control;
     while index < bytes.len() {
         let byte = bytes[index];
         if byte == 0 {
-            break;
+            return;
         }
         let keep = byte > 0x1f
             || byte == b'\t'
             || byte == b'\n'
             || (byte == b'\r' && bytes.get(index + 1) == Some(&b'\n'));
         if keep {
+            let start = index;
             index += 1;
+            while index < bytes.len() {
+                let next = bytes[index];
+                if next <= 0x1f
+                    && next != b'\t'
+                    && next != b'\n'
+                    && !(next == b'\r' && bytes.get(index + 1) == Some(&b'\n'))
+                {
+                    break;
+                }
+                index += 1;
+            }
+            out.extend_from_slice(&bytes[start..index]);
             continue;
-        }
-        if copied < index {
-            out.extend_from_slice(&bytes[copied..index]);
         }
         if escape == Escape::Symbol {
             out.extend_from_slice(&[0xe2, 0x90, 0x80 + byte]);
@@ -2116,10 +2131,6 @@ fn append_plain_text(out: &mut Vec<u8>, bytes: &[u8], escape: Escape) {
             out.push(0x40 + byte);
         }
         index += 1;
-        copied = index;
-    }
-    if copied < index {
-        out.extend_from_slice(&bytes[copied..index]);
     }
 }
 
@@ -2781,8 +2792,18 @@ impl<'a> ListRowRenderer<'a> {
     }
 
     /// Renders one row into the pending output buffer.
+    #[inline]
     pub fn push_row(&mut self, row: &[Value]) {
         if !self.has_columns {
+            return;
+        }
+        // Common case: one plain-text column, which needs no column separator
+        // and no scratch formatting.
+        if self.single_column_plain
+            && let [Value::Text(text)] = row
+        {
+            append_plain_text(&mut self.out, text.as_bytes(), self.encoder.escape);
+            self.out.extend_from_slice(self.row_separator);
             return;
         }
         append_list_row(

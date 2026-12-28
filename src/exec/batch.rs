@@ -104,10 +104,28 @@ impl Batch {
     #[must_use]
     pub fn into_project_columns(self, indices: &[usize]) -> Self {
         let Batch {
-            columns,
+            mut columns,
             selection,
             physical_rows,
         } = self;
+        if indices.is_empty() {
+            return Self {
+                columns: Vec::new(),
+                selection,
+                physical_rows,
+            };
+        }
+        if let [index] = *indices {
+            if index >= columns.len() {
+                panic!("project column out of range");
+            }
+            let column = columns.swap_remove(index);
+            return Self {
+                columns: vec![column],
+                selection,
+                physical_rows,
+            };
+        }
         let mut remaining: Vec<Option<Rc<Vec<Value>>>> = columns.into_iter().map(Some).collect();
         let mut taken_at: Vec<Option<usize>> = vec![None; remaining.len()];
         let mut selected: Vec<Rc<Vec<Value>>> = Vec::with_capacity(indices.len());
@@ -276,36 +294,42 @@ impl Batch {
             columns, selection, ..
         } = self;
         if columns.len() == 1 {
+            // A one-column row is already contiguous in the column, so borrow
+            // it directly instead of building and tearing down a scratch row
+            // (and avoid cloning shared column cells altogether).
             let column = columns.into_iter().next().expect("one column");
-            let mut row = Vec::with_capacity(1);
-            match Rc::try_unwrap(column) {
-                Ok(mut values) => {
-                    for physical in selection {
-                        row.clear();
-                        row.push(std::mem::replace(
-                            &mut values[physical as usize],
-                            Value::Null,
-                        ));
-                        visit(&row)?;
-                    }
-                }
-                Err(values) => {
-                    for physical in selection {
-                        row.clear();
-                        row.push(values[physical as usize].clone());
-                        visit(&row)?;
-                    }
-                }
+            for physical in selection {
+                visit(std::slice::from_ref(&column[physical as usize]))?;
             }
             return Ok(());
         }
         let width = columns.len();
+        if width == 0 {
+            for _ in selection {
+                visit(&[])?;
+            }
+            return Ok(());
+        }
         // Unwrap columns that we exclusively own so their cells can be moved
         // out below. Shared columns stay behind an `Rc` and are cloned per
         // selected cell, preserving the sharing for the other holders.
-        let mut columns: Vec<Result<Vec<Value>, Rc<Vec<Value>>>> =
+        let unwrapped: Vec<Result<Vec<Value>, Rc<Vec<Value>>>> =
             columns.into_iter().map(Rc::try_unwrap).collect();
         let mut row = Vec::with_capacity(width);
+        if unwrapped.iter().all(Result::is_ok) {
+            let mut columns: Vec<Vec<Value>> =
+                unwrapped.into_iter().map(Result::unwrap).collect();
+            for physical in selection {
+                let physical = physical as usize;
+                row.clear();
+                for column in &mut columns {
+                    row.push(std::mem::replace(&mut column[physical], Value::Null));
+                }
+                visit(&row)?;
+            }
+            return Ok(());
+        }
+        let mut columns = unwrapped;
         for physical in selection {
             let physical = physical as usize;
             row.clear();
