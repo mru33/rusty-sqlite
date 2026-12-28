@@ -150,12 +150,43 @@ impl Batch {
     #[must_use]
     pub fn rows(&self) -> Vec<Vec<Value>> {
         let width = self.columns.len();
-        let mut rows = Vec::with_capacity(self.selection.len());
-        for &physical in &self.selection {
+        let mut rows: Vec<Vec<Value>> = (0..self.selection.len())
+            .map(|_| Vec::with_capacity(width))
+            .collect();
+        for column in &self.columns {
+            for (row, &physical) in rows.iter_mut().zip(&self.selection) {
+                row.push(column[physical as usize].clone());
+            }
+        }
+        rows
+    }
+
+    /// Consumes the batch and returns every logical row, left to right.
+    ///
+    /// Unlike [`Batch::rows`], this can move cells out of columns that are no
+    /// longer shared instead of cloning them. The selection, row ordering and
+    /// value semantics are identical to [`Batch::rows`].
+    #[must_use]
+    pub fn into_rows(self) -> Vec<Vec<Value>> {
+        let Batch {
+            columns, selection, ..
+        } = self;
+        let width = columns.len();
+        // Unwrap columns that we exclusively own so their cells can be moved
+        // out below. Shared columns stay behind an `Rc` and are cloned per
+        // selected cell, preserving the sharing for the other holders.
+        let mut columns: Vec<Result<Vec<Value>, Rc<Vec<Value>>>> =
+            columns.into_iter().map(Rc::try_unwrap).collect();
+        let mut rows = Vec::with_capacity(selection.len());
+        for physical in selection {
             let physical = physical as usize;
             let mut row = Vec::with_capacity(width);
-            for column in &self.columns {
-                row.push(column[physical].clone());
+            for column in &mut columns {
+                let value = match column {
+                    Ok(values) => std::mem::replace(&mut values[physical], Value::Null),
+                    Err(values) => values[physical].clone(),
+                };
+                row.push(value);
             }
             rows.push(row);
         }
@@ -174,8 +205,8 @@ impl Batch {
             .filter(|&&keep| keep)
             .count();
         let mut selection = Vec::with_capacity(kept);
-        for (logical, &physical) in self.selection.iter().enumerate() {
-            if keep.get(logical).copied().unwrap_or(false) {
+        for (&physical, &keep) in self.selection.iter().zip(keep) {
+            if keep {
                 selection.push(physical);
             }
         }
@@ -340,5 +371,60 @@ mod tests {
             batch.rows()[1],
             vec![Value::Integer(2), Value::Text("b".into())]
         );
+    }
+
+    #[test]
+    fn into_rows_matches_rows_for_unshared_columns() {
+        let batch = Batch::from_rows(&rows());
+        assert!(batch.columns.iter().all(|column| Rc::strong_count(column) == 1));
+        assert_eq!(batch.into_rows(), rows());
+    }
+
+    #[test]
+    fn into_rows_preserves_selection_and_order() {
+        let batch = Batch::from_rows(&rows());
+        let taken = batch.filter(&[false, true, true]).take(&[0, 1]);
+        assert_eq!(
+            taken.into_rows(),
+            vec![rows()[1].clone(), rows()[2].clone()]
+        );
+        let skipped = batch.take(&[2]);
+        assert_eq!(skipped.into_rows(), vec![rows()[2].clone()]);
+    }
+
+    #[test]
+    fn into_rows_clones_only_shared_columns() {
+        let batch = Batch::from_rows(&rows());
+        let shared = batch.clone();
+        let filtered = batch.filter(&[true, false, true]);
+        assert!(filtered.columns.iter().all(|column| Rc::strong_count(column) > 1));
+        assert_eq!(
+            filtered.into_rows(),
+            vec![rows()[0].clone(), rows()[2].clone()]
+        );
+        // Consuming one batch leaves the other holders intact.
+        assert_eq!(shared.rows(), rows());
+        assert_eq!(shared.into_rows(), rows());
+    }
+
+    #[test]
+    fn into_rows_respects_projected_columns() {
+        let batch = Batch::from_rows(&rows());
+        let projected = batch.project_columns(&[1]);
+        assert_eq!(
+            projected.into_rows(),
+            vec![
+                vec![Value::Text("a".into())],
+                vec![Value::Null],
+                vec![Value::Text("c".into())],
+            ]
+        );
+    }
+
+    #[test]
+    fn into_rows_handles_empty_and_zero_width_batches() {
+        assert_eq!(Batch::from_rows(&[]).into_rows(), Vec::<Vec<Value>>::new());
+        let zero_width = Batch::from_rows(&[vec![], vec![]]);
+        assert_eq!(zero_width.into_rows(), vec![Vec::<Value>::new(); 2]);
     }
 }
