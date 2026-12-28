@@ -754,11 +754,170 @@ pub(in crate::exec) fn try_vector_select(
         return Ok(None);
     }
 
+    let decode_columns = vector_decode_columns(select, &info);
     let aggregate_query = is_aggregate_query(select);
     if aggregate_query {
-        return vector_aggregate(pager, select, &info, &layout, bounds);
+        return vector_aggregate(
+            pager,
+            select,
+            &info,
+            &layout,
+            bounds,
+            decode_columns.as_deref(),
+        );
     }
-    vector_project(pager, select, &info, &layout, bounds)
+    vector_project(
+        pager,
+        select,
+        &info,
+        &layout,
+        bounds,
+        decode_columns.as_deref(),
+    )
+}
+
+/// Physical columns referenced by a vectorized single-table SELECT.
+///
+/// Returns `None` when every column has to be decoded: a wildcard, an
+/// unsupported expression, or a name that does not map to a declared column
+/// (such as a rowid pseudo-column or an output alias used in GROUP BY).
+fn vector_decode_columns(select: &Select, info: &TableInfo) -> Option<Vec<usize>> {
+    #[derive(Default)]
+    struct Collector {
+        wildcard: bool,
+        unsupported: bool,
+        names: std::collections::BTreeSet<String>,
+    }
+
+    impl Collector {
+        fn add(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Column { name, .. } => {
+                    if name == "*" {
+                        self.wildcard = true;
+                    } else {
+                        self.names.insert(name.clone());
+                    }
+                }
+                Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => {}
+                Expr::Unary { expr, .. }
+                | Expr::Parenthesized(expr)
+                | Expr::Collate { expr, .. }
+                | Expr::Cast { expr, .. } => self.add(expr),
+                Expr::Binary { left, right, .. } => {
+                    self.add(left);
+                    self.add(right);
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    self.add(expr);
+                    self.add(low);
+                    self.add(high);
+                }
+                Expr::InList { expr, list, .. } => {
+                    self.add(expr);
+                    for item in list {
+                        self.add(item);
+                    }
+                }
+                Expr::Function { args, order_by, .. } => {
+                    for arg in args {
+                        // `count(*)` reads no column.
+                        if let Expr::Column { name, .. } = arg
+                            && name == "*"
+                        {
+                            continue;
+                        }
+                        self.add(arg);
+                    }
+                    for term in order_by {
+                        self.add(&term.expr);
+                    }
+                }
+                Expr::Like {
+                    expr,
+                    pattern,
+                    escape,
+                } => {
+                    self.add(expr);
+                    self.add(pattern);
+                    if let Some(escape) = escape {
+                        self.add(escape);
+                    }
+                }
+                Expr::Case {
+                    base,
+                    whens,
+                    else_expr,
+                } => {
+                    if let Some(base) = base {
+                        self.add(base);
+                    }
+                    for (when, then) in whens {
+                        self.add(when);
+                        self.add(then);
+                    }
+                    if let Some(else_expr) = else_expr {
+                        self.add(else_expr);
+                    }
+                }
+                Expr::Raise { message, .. } => {
+                    if let Some(message) = message {
+                        self.add(message);
+                    }
+                }
+                Expr::Filter { function, filter } => {
+                    self.add(function);
+                    self.add(filter);
+                }
+                Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::InSubquery { .. }
+                | Expr::InTable { .. }
+                | Expr::Row(_)
+                | Expr::Window { .. } => self.unsupported = true,
+            }
+        }
+    }
+
+    let mut collector = Collector::default();
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard(_) => collector.wildcard = true,
+            SelectItem::Expr { expr, .. } => collector.add(expr),
+        }
+    }
+    if let Some(filter) = &select.filter {
+        collector.add(filter);
+    }
+    for expr in &select.group_by {
+        collector.add(expr);
+    }
+    if let Some(having) = &select.having {
+        collector.add(having);
+    }
+    for term in &select.order_by {
+        collector.add(&term.expr);
+    }
+    if !select.window_defs.is_empty() {
+        collector.unsupported = true;
+    }
+    if collector.wildcard || collector.unsupported {
+        return None;
+    }
+
+    let mut columns = Vec::with_capacity(collector.names.len());
+    for name in &collector.names {
+        let index = info
+            .columns
+            .iter()
+            .position(|column| column.eq_ignore_ascii_case(name))?;
+        columns.push(index);
+    }
+    columns.sort_unstable();
+    columns.dedup();
+    Some(columns)
 }
 
 pub(in crate::exec) fn vector_input(
@@ -766,6 +925,7 @@ pub(in crate::exec) fn vector_input(
     layout: &ColumnLayout,
     filter: Option<&Expr>,
     bounds: Option<(Option<i64>, Option<i64>)>,
+    decode_columns: Option<&[usize]>,
 ) -> Result<VectorInput> {
     let mut spec = ScanSpec::new(info.root, info.columns.len());
     spec.name.clone_from(&info.name);
@@ -781,6 +941,7 @@ pub(in crate::exec) fn vector_input(
     spec.start = bounds.and_then(|bounds| bounds.0);
     spec.end = bounds.and_then(|bounds| bounds.1);
     spec.batch_rows = DEFAULT_BATCH_ROWS;
+    spec.decode_columns = decode_columns.map(<[usize]>::to_vec);
     Ok(VectorInput {
         scan: TableScan::new(spec),
         filter: filter.map(|expr| Filter::compile(expr, layout)),
@@ -794,13 +955,14 @@ pub(in crate::exec) fn vector_project(
     info: &TableInfo,
     layout: &ColumnLayout,
     bounds: Option<(Option<i64>, Option<i64>)>,
+    decode_columns: Option<&[usize]>,
 ) -> Result<Option<QueryResult>> {
     let Some(expressions) = vector_item_expressions(select, info, false) else {
         return Ok(None);
     };
     let columns = output_columns(&vector_source(info), select)?;
     let project = Project::new(expressions);
-    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds)?;
+    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds, decode_columns)?;
 
     let mut rows = Vec::new();
     while let Some(batch) = input.scan.next_batch(pager)? {
@@ -897,6 +1059,7 @@ pub(in crate::exec) fn vector_aggregate(
     info: &TableInfo,
     layout: &ColumnLayout,
     bounds: Option<(Option<i64>, Option<i64>)>,
+    decode_columns: Option<&[usize]>,
 ) -> Result<Option<QueryResult>> {
     if select.filter.as_ref().is_some_and(contains_aggregate) {
         return Ok(None);
@@ -975,7 +1138,13 @@ pub(in crate::exec) fn vector_aggregate(
         None => None,
     };
 
-    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds)?;
+    let mut input = vector_input(
+        info,
+        layout,
+        select.filter.as_ref(),
+        bounds,
+        decode_columns,
+    )?;
     let mut aggregate = HashAggregate::new(
         group_by,
         aggregates,
