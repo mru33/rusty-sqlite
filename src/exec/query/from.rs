@@ -2,6 +2,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
+use crate::exec::vector::prefilter::{RawPredicate, RecordPrefilter};
 use crate::sql::ast::IndexChoice;
 
 use crate::storage::pager::TextEncoding;
@@ -307,6 +308,358 @@ pub(in crate::exec) struct JoinReserve {
     rowids: usize,
 }
 
+/// A compiled raw-record prefilter for a scalar table scan, plus the decode
+/// targets needed to preserve eager decode's validation on skipped rows.
+struct ScanPrefilter {
+    prefilter: RecordPrefilter,
+    decode_targets: Vec<record::FieldTarget>,
+    decode_all: bool,
+}
+
+/// Compiles a conservative raw-record prefilter from a WHERE predicate.
+///
+/// Returns `None` unless every top-level AND conjunct is one of the supported
+/// predicates and refers to a direct stored column. Any unsafe conjunct
+/// disables the whole prefilter so evaluation order and errors stay intact.
+fn compile_scan_prefilter(
+    filter: Option<&Expr>,
+    info: &TableInfo,
+    mask: Option<&[bool]>,
+) -> Option<ScanPrefilter> {
+    let filter = filter?;
+    let def = info.def.as_ref()?;
+    let layout = super::super::stored_layout(def);
+    let mut predicates = Vec::new();
+    if !collect_prefilter_predicates(filter, info, def, &layout, mask, &mut predicates) {
+        return None;
+    }
+    let prefilter = RecordPrefilter::compile(&predicates)?;
+    if prefilter.is_empty() {
+        return None;
+    }
+    let (decode_targets, decode_all) = match mask {
+        None => (
+            (0..info.columns.len())
+                .map(|field| record::FieldTarget { field, out: field })
+                .collect(),
+            true,
+        ),
+        Some(mask) => {
+            let mut seen = vec![false; def.columns.len()];
+            let mut targets = Vec::new();
+            for (field, &column) in layout.iter().enumerate() {
+                if seen.get(column).copied().unwrap_or(false) {
+                    continue;
+                }
+                if let Some(slot) = seen.get_mut(column) {
+                    *slot = true;
+                }
+                if mask.get(column).copied().unwrap_or(false) {
+                    targets.push(record::FieldTarget { field, out: column });
+                }
+            }
+            (targets, false)
+        }
+    };
+    Some(ScanPrefilter {
+        prefilter,
+        decode_targets,
+        decode_all,
+    })
+}
+
+/// Collects one or more prefilter predicate descriptors, returning `false`
+/// when any conjunct is outside the conservative subset.
+#[allow(clippy::too_many_arguments)]
+fn collect_prefilter_predicates(
+    expr: &Expr,
+    info: &TableInfo,
+    def: &TableDef,
+    layout: &[usize],
+    mask: Option<&[bool]>,
+    predicates: &mut Vec<RawPredicate>,
+) -> bool {
+    let expr = peel(expr);
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            collect_prefilter_predicates(left, info, def, layout, mask, predicates)
+                && collect_prefilter_predicates(right, info, def, layout, mask, predicates)
+        }
+        Expr::Literal(Literal::Integer(value)) => *value != 0,
+        Expr::Like {
+            expr: target,
+            pattern,
+            escape,
+        } => {
+            if escape.is_some() {
+                return false;
+            }
+            let Some((column, field)) = prefilter_column(target, info, def, layout, mask) else {
+                return false;
+            };
+            if info.affinities.get(column).copied().unwrap_or_default() == Affinity::Real {
+                // Keep REAL-affinity columns on the conservative path, where
+                // stored integers are restored to reals during decode.
+                return false;
+            }
+            let Some(pattern) = prefilter_text_literal(pattern) else {
+                return false;
+            };
+            if !pattern.is_ascii()
+                || pattern.contains('\0')
+                || check_like_pattern(pattern).is_err()
+            {
+                return false;
+            }
+            let bytes = pattern.as_bytes();
+            let predicate = if !bytes.contains(&b'%') && !bytes.contains(&b'_') {
+                RawPredicate::LikeExact {
+                    column: field,
+                    literal: bytes.to_vec(),
+                }
+            } else {
+                let Some(first) = bytes.iter().position(|&byte| byte == b'%' || byte == b'_')
+                else {
+                    return false;
+                };
+                if bytes[first] != b'%' || !bytes[first..].iter().all(|&byte| byte == b'%') {
+                    return false;
+                }
+                RawPredicate::LikePrefix {
+                    column: field,
+                    prefix: bytes[..first].to_vec(),
+                }
+            };
+            predicates.push(predicate);
+            true
+        }
+        Expr::Between {
+            expr: target,
+            low,
+            high,
+            not,
+        } => {
+            let Some((column, field)) = prefilter_column(target, info, def, layout, mask) else {
+                return false;
+            };
+            let Some(low) = prefilter_integer_literal(low) else {
+                return false;
+            };
+            let Some(high) = prefilter_integer_literal(high) else {
+                return false;
+            };
+            if !integer_prefilter_affinity(info.affinities.get(column).copied().unwrap_or_default())
+            {
+                return false;
+            }
+            predicates.push(RawPredicate::BetweenInt {
+                column: field,
+                low,
+                high,
+                not: *not,
+            });
+            true
+        }
+        Expr::Binary { left, op, right }
+            if matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq
+            ) =>
+        {
+            let (column, field, constant, reversed) = if let (Some((column, field)), Some(constant)) = (
+                prefilter_column(left, info, def, layout, mask),
+                prefilter_integer_literal(right),
+            ) {
+                (column, field, constant, false)
+            } else if let (Some(constant), Some((column, field))) = (
+                prefilter_integer_literal(left),
+                prefilter_column(right, info, def, layout, mask),
+            ) {
+                (column, field, constant, true)
+            } else {
+                return false;
+            };
+            if !integer_prefilter_affinity(info.affinities.get(column).copied().unwrap_or_default())
+            {
+                return false;
+            }
+            predicates.push(RawPredicate::CompareInt {
+                column: field,
+                op: *op,
+                constant,
+                reversed,
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Resolves a direct stored column reference to `(declared column, physical
+/// field index)`, rejecting rowid aliases, defaults, generated columns,
+/// non-local qualifiers and columns outside the decode mask.
+fn prefilter_column(
+    expr: &Expr,
+    info: &TableInfo,
+    def: &TableDef,
+    layout: &[usize],
+    mask: Option<&[bool]>,
+) -> Option<(usize, usize)> {
+    let Expr::Column { table, name } = peel(expr) else {
+        return None;
+    };
+    if let Some(qualifier) = table {
+        let (depth, qualifier) = eval::outer_column_table(qualifier);
+        if depth != 0 || !qualifier_matches_table(qualifier, info) {
+            return None;
+        }
+    }
+    let column = info
+        .columns
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(name))?;
+    if info.alias_indices.contains(&column)
+        || info.defaults.iter().any(|(target, _)| *target == column)
+        || def
+            .columns
+            .get(column)
+            .is_some_and(|column| column.generated.is_some())
+        || mask.is_some_and(|mask| !mask.get(column).copied().unwrap_or(false))
+    {
+        return None;
+    }
+    let field = layout.iter().position(|&candidate| candidate == column)?;
+    Some((column, field))
+}
+
+/// Exact integer literal (including a unary minus/plus around one).
+fn prefilter_integer_literal(expr: &Expr) -> Option<i64> {
+    match peel(expr) {
+        Expr::Literal(Literal::Integer(value)) => Some(*value),
+        Expr::Unary {
+            op: crate::sql::ast::UnaryOp::Minus,
+            expr,
+        } => prefilter_integer_literal(expr)?.checked_neg(),
+        Expr::Unary {
+            op: crate::sql::ast::UnaryOp::Plus,
+            expr,
+        } => prefilter_integer_literal(expr),
+        _ => None,
+    }
+}
+
+/// Exact text literal for a LIKE pattern.
+fn prefilter_text_literal(expr: &Expr) -> Option<&str> {
+    match peel(expr) {
+        Expr::Literal(Literal::Text(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// Whether a stored integer in a column of this affinity is still compared as
+/// an integer by the full filter (`Blob`, `Numeric` and `Integer` are safe;
+/// `Text` and `Real` convert it).
+fn integer_prefilter_affinity(affinity: Affinity) -> bool {
+    matches!(
+        affinity,
+        Affinity::Blob | Affinity::Numeric | Affinity::Integer
+    )
+}
+
+/// Validates a row rejected by the prefilter the way eager decoding would, so
+/// structural errors, non-UTF-8 text and row-dependent decode errors keep
+/// their exact message and ordering.
+#[allow(clippy::too_many_arguments)]
+fn validate_rejected_scan_row(
+    info: &TableInfo,
+    encoding: TextEncoding,
+    prefilter: &ScanPrefilter,
+    mask: Option<&[bool]>,
+    scratch: Option<&super::super::ProjectedDecodeScratch>,
+    decode_any: bool,
+    payload: &[u8],
+    rowid: i64,
+    reserve: usize,
+) -> Result<()> {
+    let needs_row_eval = info.def.as_ref().is_some_and(|def| {
+        !def.defaults.is_empty()
+            || def.columns.iter().any(|column| column.generated.is_some())
+    });
+    if needs_row_eval {
+        decode_scan_row(
+            info, encoding, mask, scratch, decode_any, payload, rowid, reserve,
+        )?;
+        return Ok(());
+    }
+    if encoding != TextEncoding::Utf8 || prefilter.decode_targets.is_empty() {
+        return Ok(());
+    }
+    let extended_targets;
+    let targets = if prefilter.decode_all {
+        let field_count = record::field_count(payload)?;
+        if field_count > prefilter.decode_targets.len() {
+            extended_targets = (0..field_count)
+                .map(|field| record::FieldTarget { field, out: field })
+                .collect::<Vec<_>>();
+            &extended_targets
+        } else {
+            &prefilter.decode_targets
+        }
+    } else {
+        &prefilter.decode_targets
+    };
+    record::visit_fields(payload, targets, |_, raw| {
+        if raw.is_text() {
+            std::str::from_utf8(raw.bytes)
+                .map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
+        }
+        Ok(())
+    })
+}
+
+/// Runs the prefilter for one scanned row. `false` means the row definitely
+/// cannot satisfy the filter and may be skipped after validation.
+#[allow(clippy::too_many_arguments)]
+fn prefilter_keeps_row(
+    prefilter: Option<&ScanPrefilter>,
+    info: &TableInfo,
+    encoding: TextEncoding,
+    mask: Option<&[bool]>,
+    scratch: Option<&super::super::ProjectedDecodeScratch>,
+    decode_any: bool,
+    payload: &[u8],
+    rowid: i64,
+    reserve: usize,
+) -> Result<bool> {
+    let Some(prefilter) = prefilter else {
+        return Ok(true);
+    };
+    match prefilter.prefilter.matches(payload, encoding) {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            validate_rejected_scan_row(
+                info, encoding, prefilter, mask, scratch, decode_any, payload, rowid, reserve,
+            )?;
+            Ok(false)
+        }
+        Err(prefilter_error) => match decode_scan_row(
+            info, encoding, mask, scratch, decode_any, payload, rowid, reserve,
+        ) {
+            Err(decode_error) => Err(decode_error),
+            Ok(_) => Err(prefilter_error),
+        },
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn scan_table(
     pager: &mut Pager,
@@ -378,6 +731,7 @@ pub(in crate::exec) fn scan_table(
     let use_index = range.is_some()
         || ordered.is_some()
         || matches!(&info.index_choice, Some(IndexChoice::Index(_)));
+    let mut scan_visits = None;
     if rowid_range.is_none() && !use_index {
         // Plain full table scan: stream rows directly to avoid an
         // intermediate Vec and decode only referenced columns.
@@ -385,10 +739,14 @@ pub(in crate::exec) fn scan_table(
         let encoding = pager.header().text_encoding;
         let (mask, decode_any, scratch) =
             prepare_scan_decode(info, needed_column_mask(info, needed));
+        let prefilter = compile_scan_prefilter(filter, info, mask.as_deref());
+        let mut visited = 0usize;
         let mut cursor = crate::storage::btree::TableCursor::new(pager, info.root)?;
         while let Some(row) = cursor.next_row_ref() {
             let (rowid, payload) = row?;
-            let values = decode_scan_row(
+            visited += 1;
+            if !prefilter_keeps_row(
+                prefilter.as_ref(),
                 info,
                 encoding,
                 mask.as_deref(),
@@ -397,26 +755,8 @@ pub(in crate::exec) fn scan_table(
                 &payload,
                 rowid,
                 reserve.values,
-            )?;
-            let mut rowids = Vec::with_capacity(1 + reserve.rowids);
-            rowids.push(Some(rowid));
-            rows.push(SourceRow { values, rowids });
-        }
-    } else if let Some((start, end)) = rowid_range {
-        table::check_root_page(pager, info.root)?;
-        let encoding = pager.header().text_encoding;
-        let (mask, decode_any, scratch) =
-            prepare_scan_decode(info, needed_column_mask(info, needed));
-        let mut cursor = match start {
-            Some(start) => crate::storage::btree::TableCursor::seek(pager, info.root, start)?,
-            None => crate::storage::btree::TableCursor::new(pager, info.root)?,
-        };
-        while let Some(row) = cursor.next_row_ref() {
-            let (rowid, payload) = row?;
-            if let Some(end) = end
-                && rowid > end
-            {
-                break;
+            )? {
+                continue;
             }
             let values = decode_scan_row(
                 info,
@@ -432,6 +772,54 @@ pub(in crate::exec) fn scan_table(
             rowids.push(Some(rowid));
             rows.push(SourceRow { values, rowids });
         }
+        scan_visits = Some(visited);
+    } else if let Some((start, end)) = rowid_range {
+        table::check_root_page(pager, info.root)?;
+        let encoding = pager.header().text_encoding;
+        let (mask, decode_any, scratch) =
+            prepare_scan_decode(info, needed_column_mask(info, needed));
+        let prefilter = compile_scan_prefilter(filter, info, mask.as_deref());
+        let mut visited = 0usize;
+        let mut cursor = match start {
+            Some(start) => crate::storage::btree::TableCursor::seek(pager, info.root, start)?,
+            None => crate::storage::btree::TableCursor::new(pager, info.root)?,
+        };
+        while let Some(row) = cursor.next_row_ref() {
+            let (rowid, payload) = row?;
+            if let Some(end) = end
+                && rowid > end
+            {
+                break;
+            }
+            visited += 1;
+            if !prefilter_keeps_row(
+                prefilter.as_ref(),
+                info,
+                encoding,
+                mask.as_deref(),
+                scratch.as_ref(),
+                decode_any,
+                &payload,
+                rowid,
+                reserve.values,
+            )? {
+                continue;
+            }
+            let values = decode_scan_row(
+                info,
+                encoding,
+                mask.as_deref(),
+                scratch.as_ref(),
+                decode_any,
+                &payload,
+                rowid,
+                reserve.values,
+            )?;
+            let mut rowids = Vec::with_capacity(1 + reserve.rowids);
+            rowids.push(Some(rowid));
+            rows.push(SourceRow { values, rowids });
+        }
+        scan_visits = Some(visited);
     } else {
         let (mask, decode_any, scratch) =
             prepare_scan_decode(info, needed_column_mask(info, needed));
@@ -501,7 +889,7 @@ pub(in crate::exec) fn scan_table(
     pager.record_scan(
         &info.name,
         None,
-        i64::try_from(rows.len()).unwrap_or(i64::MAX),
+        i64::try_from(scan_visits.unwrap_or(rows.len())).unwrap_or(i64::MAX),
     );
 
     Ok(Source {
