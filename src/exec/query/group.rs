@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::exec::values::eval_mod;
 use crate::sql::ast::NullsOrder;
 use std::hash::{Hash, Hasher};
 
@@ -432,36 +433,6 @@ fn compile_fast_key(expr: &Expr, tables: &[SourceTable]) -> Option<FastKeyExpr> 
     }
 }
 
-/// Evaluates `value % divisor` with SQLite's exact arithmetic semantics.
-///
-/// Canonical modulo helper for fast-path key evaluation. Other modules with
-/// duplicate modulo logic should reuse this instead of keeping a private copy.
-pub(in crate::exec) fn eval_mod_value(value: &Value, divisor: i64) -> Value {
-    match value {
-        Value::Null => Value::Null,
-        Value::Integer(integer) => {
-            if divisor == 0 {
-                Value::Null
-            } else {
-                Value::Integer(integer.wrapping_rem(divisor))
-            }
-        }
-        _ => {
-            let Some(left) = eval::numeric(value) else {
-                return Value::Null;
-            };
-            if divisor == 0 {
-                return Value::Null;
-            }
-            let result = left.to_i64().wrapping_rem(divisor);
-            match left {
-                eval::Num::Real(_) => Value::Real(result as f64),
-                eval::Num::Int(_) => Value::Integer(result),
-            }
-        }
-    }
-}
-
 fn eval_direct_value(value: DirectValue, row: &SourceRow) -> Value {
     match value {
         DirectValue::Column(index) => row.values.get(index).cloned().unwrap_or(Value::Null),
@@ -479,10 +450,10 @@ fn eval_fast_key(expr: &FastKeyExpr, row: &SourceRow) -> Value {
         FastKeyExpr::Direct(value) => eval_direct_value(*value, row),
         FastKeyExpr::ModConst { value, divisor } => match value {
             DirectValue::Column(index) => {
-                eval_mod_value(row.values.get(*index).unwrap_or(&NULL_VALUE), *divisor)
+                eval_mod(row.values.get(*index).unwrap_or(&NULL_VALUE), *divisor)
             }
             DirectValue::RowId(table) => match row.rowids.get(*table).copied().flatten() {
-                Some(rowid) => eval_mod_value(&Value::Integer(rowid), *divisor),
+                Some(rowid) => eval_mod(&Value::Integer(rowid), *divisor),
                 None => Value::Null,
             },
         },
@@ -668,7 +639,7 @@ fn dense_mod_slot(value: &Value, divisor: i64, offset: i64) -> usize {
     match value {
         Value::Null => 0,
         Value::Integer(integer) => (integer.wrapping_rem(divisor) + offset) as usize,
-        _ => match eval_mod_value(value, divisor) {
+        _ => match eval_mod(value, divisor) {
             Value::Integer(result) => (result + offset) as usize,
             Value::Real(result) => (result as i64 + offset) as usize,
             _ => 0,

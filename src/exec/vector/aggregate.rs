@@ -12,7 +12,8 @@ use crate::{
         accumulator::{Accumulator, SumState},
         batch::Batch,
         eval::{self, RowContext},
-        executor::compare_values_with,
+        executor::{compare_values_with, hash_group_value_with, GroupHashSink},
+        values::eval_mod,
         vector::{ColumnLayout, batch_row_values_into},
     },
     sql::ast::{BinaryOp, Expr, Literal},
@@ -131,6 +132,31 @@ fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Mixes the canonical grouping hash tokens into an FNV-1a state.
+struct FnvGroupHash(u64);
+
+impl GroupHashSink for FnvGroupHash {
+    #[inline]
+    fn tag(&mut self, tag: u8) {
+        self.0 = hash_mix(self.0, u64::from(tag));
+    }
+
+    #[inline]
+    fn word(&mut self, word: u64) {
+        self.0 = hash_mix(self.0, word);
+    }
+
+    #[inline]
+    fn text(&mut self, text: &str) {
+        self.0 = hash_bytes(self.0, text.as_bytes());
+    }
+
+    #[inline]
+    fn blob(&mut self, blob: &[u8]) {
+        self.0 = hash_bytes(self.0, blob);
+    }
+}
+
 /// Hashes one value so that values equal under `collation` share a hash.
 ///
 /// This mirrors the equality rules of SQLite's value comparison: NULL and NaN
@@ -139,24 +165,9 @@ fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
 /// decides equality.
 #[inline]
 fn hash_value(hash: u64, value: &Value, collation: Collation) -> u64 {
-    match value {
-        Value::Null => hash_mix(hash, 0),
-        Value::Integer(integer) => hash_mix(hash_mix(hash, 1), (*integer as f64).to_bits()),
-        Value::Real(real) if real.is_nan() => hash_mix(hash, 0),
-        Value::Real(real) => {
-            let real = if *real == 0.0 { 0.0 } else { *real };
-            hash_mix(hash_mix(hash, 1), real.to_bits())
-        }
-        Value::Text(text) => {
-            let hash = hash_mix(hash, 3);
-            if collation == Collation::Binary {
-                hash_bytes(hash, text.as_bytes())
-            } else {
-                hash
-            }
-        }
-        Value::Blob(blob) => hash_bytes(hash_mix(hash, 4), blob),
-    }
+    let mut sink = FnvGroupHash(hash);
+    hash_group_value_with(value, collation, &mut sink);
+    sink.0
 }
 
 /// A hasher for group hashes that have already been mixed.
@@ -607,34 +618,6 @@ static NULL_VALUE: Value = Value::Null;
 #[inline]
 fn cell(batch: &Batch, column: usize, logical: usize) -> &Value {
     batch.value(column, logical).unwrap_or(&NULL_VALUE)
-}
-
-/// Evaluates `value % divisor` with SQLite's exact arithmetic semantics.
-#[inline]
-fn eval_mod(value: &Value, divisor: i64) -> Value {
-    match value {
-        Value::Null => Value::Null,
-        Value::Integer(integer) => {
-            if divisor == 0 {
-                Value::Null
-            } else {
-                Value::Integer(integer.wrapping_rem(divisor))
-            }
-        }
-        _ => {
-            let Some(left) = eval::numeric(value) else {
-                return Value::Null;
-            };
-            if divisor == 0 {
-                return Value::Null;
-            }
-            let result = left.to_i64().wrapping_rem(divisor);
-            match left {
-                eval::Num::Real(_) => Value::Real(result as f64),
-                eval::Num::Int(_) => Value::Integer(result),
-            }
-        }
-    }
 }
 
 /// Evaluates one compiled expression through the general evaluator.

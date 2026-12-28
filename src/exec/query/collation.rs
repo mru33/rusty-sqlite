@@ -51,40 +51,94 @@ pub(in crate::exec) fn values_equal_with(
         && compare_values_with(left, right, collations, encoding) == Ordering::Equal
 }
 
+/// Receiver for the canonical grouping-value hash tokens.
+///
+/// Concrete hashers choose how to mix the tokens, but every implementation
+/// consumes the same equality-preserving sequence from
+/// [`hash_group_value_with`].
+pub(in crate::exec) trait GroupHashSink {
+    /// A storage-class tag (0 NULL/NaN, 1 numeric, 3 text, 4 blob).
+    fn tag(&mut self, tag: u8);
+    /// An integer/real bit pattern after normalization.
+    fn word(&mut self, word: u64);
+    /// The bytes of a BINARY-collated text value.
+    fn text(&mut self, text: &str);
+    /// The bytes of a blob value.
+    fn blob(&mut self, blob: &[u8]);
+}
+
+/// Hashes one grouping value with its collation into `sink`.
+///
+/// This is the canonical per-value hashing rule shared by grouping maps, row
+/// keys and vector aggregation. Equal values under `collation` must produce
+/// equal hashes. Every text under a non-BINARY collation shares one bucket:
+/// the exact comparison then decides, which is correct for any collation.
+#[inline]
+pub(in crate::exec) fn hash_group_value_with<S: GroupHashSink>(
+    value: &Value,
+    collation: Collation,
+    sink: &mut S,
+) {
+    match value {
+        // Equal texts may differ byte-wise under any non-BINARY rule.
+        Value::Text(_) if collation != Collation::Binary => sink.tag(3),
+        Value::Null => sink.tag(0),
+        Value::Integer(integer) => {
+            sink.tag(1);
+            sink.word((*integer as f64).to_bits());
+        }
+        Value::Real(real) if real.is_nan() => sink.tag(0),
+        Value::Real(real) => {
+            sink.tag(1);
+            let real = if *real == 0.0 { 0.0 } else { *real };
+            sink.word(real.to_bits());
+        }
+        Value::Text(text) => {
+            sink.tag(3);
+            sink.text(text);
+        }
+        Value::Blob(blob) => {
+            sink.tag(4);
+            sink.blob(blob);
+        }
+    }
+}
+
+/// Adapts a standard [`Hasher`] to the canonical grouping hash rule.
+struct StdGroupHash<'a, H: Hasher>(&'a mut H);
+
+impl<H: Hasher> GroupHashSink for StdGroupHash<'_, H> {
+    fn tag(&mut self, tag: u8) {
+        tag.hash(self.0);
+    }
+
+    fn word(&mut self, word: u64) {
+        word.hash(self.0);
+    }
+
+    fn text(&mut self, text: &str) {
+        text.hash(self.0);
+    }
+
+    fn blob(&mut self, blob: &[u8]) {
+        blob.hash(self.0);
+    }
+}
+
 /// Hashes one grouping value with its collation into `state`.
 ///
 /// This is the canonical per-value hashing rule shared by grouping maps and
 /// row-key hashing. Equal values under `collation` must produce equal hashes.
 /// Every text under a non-BINARY collation shares one bucket: the exact
 /// comparison then decides, which is correct for any collation.
+#[inline]
 pub(in crate::exec) fn hash_group_value_into<H: Hasher>(
     value: &Value,
     collation: Collation,
     state: &mut H,
 ) {
-    match value {
-        // Equal texts may differ byte-wise under any non-BINARY rule.
-        Value::Text(_) if collation != Collation::Binary => 3u8.hash(state),
-        Value::Null => 0u8.hash(state),
-        Value::Integer(integer) => {
-            1u8.hash(state);
-            (*integer as f64).to_bits().hash(state);
-        }
-        Value::Real(real) if real.is_nan() => 0u8.hash(state),
-        Value::Real(real) => {
-            1u8.hash(state);
-            let real = if *real == 0.0 { 0.0 } else { *real };
-            real.to_bits().hash(state);
-        }
-        Value::Text(text) => {
-            3u8.hash(state);
-            text.hash(state);
-        }
-        Value::Blob(blob) => {
-            4u8.hash(state);
-            blob.hash(state);
-        }
-    }
+    let mut sink = StdGroupHash(state);
+    hash_group_value_with(value, collation, &mut sink);
 }
 
 /// Hashes a grouping key so that values equal under `collations` collide.

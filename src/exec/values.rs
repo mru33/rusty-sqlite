@@ -1,7 +1,41 @@
 //! Value helpers shared by hashing, grouping and aggregation, plus the
 //! expansion of row values into scalar expressions.
 
+use crate::exec::eval::{self, Num};
 use crate::sql::ast::{BinaryOp, Expr, UnaryOp};
+use crate::storage::record::Value;
+
+/// Evaluates `value % divisor` with SQLite's exact arithmetic semantics.
+///
+/// Canonical modulo helper for compiled fast-path key evaluation. It preserves
+/// SQLite's NULL, numeric-conversion, negative-divisor, zero-divisor and
+/// wrapping-remainder behavior.
+#[inline]
+pub(in crate::exec) fn eval_mod(value: &Value, divisor: i64) -> Value {
+    match value {
+        Value::Null => Value::Null,
+        Value::Integer(integer) => {
+            if divisor == 0 {
+                Value::Null
+            } else {
+                Value::Integer(integer.wrapping_rem(divisor))
+            }
+        }
+        _ => {
+            let Some(left) = eval::numeric(value) else {
+                return Value::Null;
+            };
+            if divisor == 0 {
+                return Value::Null;
+            }
+            let result = left.to_i64().wrapping_rem(divisor);
+            match left {
+                Num::Real(_) => Value::Real(result as f64),
+                Num::Int(_) => Value::Integer(result),
+            }
+        }
+    }
+}
 
 /// Rewrites a row-valued comparison at the root of `expr` into the
 /// equivalent scalar expression.

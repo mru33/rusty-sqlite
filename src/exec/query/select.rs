@@ -2,6 +2,7 @@
 use super::*;
 
 use crate::exec::batch::Batch;
+use crate::exec::values::eval_mod;
 use crate::exec::vector::prefilter::RecordPrefilter;
 use crate::sql::ast::NullsOrder;
 use std::borrow::Cow;
@@ -2666,35 +2667,6 @@ fn rowid_bounds_cover_filter(expr: &Expr, info: &TableInfo) -> bool {
     }
 }
 
-/// Evaluates `value % divisor` with SQLite's arithmetic semantics, matching
-/// the vector aggregate's compiled `ModConst` evaluator.
-#[inline]
-fn join_mod_value(value: &Value, divisor: i64) -> Value {
-    match value {
-        Value::Null => Value::Null,
-        Value::Integer(integer) => {
-            if divisor == 0 {
-                Value::Null
-            } else {
-                Value::Integer(integer.wrapping_rem(divisor))
-            }
-        }
-        _ => {
-            let Some(left) = eval::numeric(value) else {
-                return Value::Null;
-            };
-            if divisor == 0 {
-                return Value::Null;
-            }
-            let result = left.to_i64().wrapping_rem(divisor);
-            match left {
-                eval::Num::Real(_) => Value::Real(result as f64),
-                eval::Num::Int(_) => Value::Integer(result),
-            }
-        }
-    }
-}
-
 /// Number of entries in the direct-mapped integer group cache.
 const JOIN_GROUP_INT_CACHE_LEN: usize = 256;
 
@@ -2734,7 +2706,7 @@ impl JoinModCountGroups {
 
     #[inline]
     fn add(&mut self, raw: &Value, divisor: i64) {
-        let key = join_mod_value(raw, divisor);
+        let key = eval_mod(raw, divisor);
         self.add_key(key);
     }
 
@@ -4770,19 +4742,16 @@ mod tests {
 
     #[test]
     fn join_mod_value_matches_sqlite_semantics() {
-        assert_eq!(join_mod_value(&Value::Null, 10), Value::Null);
-        assert_eq!(join_mod_value(&Value::Integer(17), 5), Value::Integer(2));
-        assert_eq!(join_mod_value(&Value::Integer(-7), 5), Value::Integer(-2));
-        assert_eq!(join_mod_value(&Value::Integer(17), 0), Value::Null);
-        assert_eq!(join_mod_value(&Value::Real(17.9), 5), Value::Real(2.0));
+        assert_eq!(eval_mod(&Value::Null, 10), Value::Null);
+        assert_eq!(eval_mod(&Value::Integer(17), 5), Value::Integer(2));
+        assert_eq!(eval_mod(&Value::Integer(-7), 5), Value::Integer(-2));
+        assert_eq!(eval_mod(&Value::Integer(17), 0), Value::Null);
+        assert_eq!(eval_mod(&Value::Real(17.9), 5), Value::Real(2.0));
         assert_eq!(
-            join_mod_value(&Value::Text("17x".to_owned()), 5),
+            eval_mod(&Value::Text("17x".to_owned()), 5),
             Value::Integer(2)
         );
-        assert_eq!(
-            join_mod_value(&Value::Text("x".to_owned()), 5),
-            Value::Integer(0)
-        );
+        assert_eq!(eval_mod(&Value::Text("x".to_owned()), 5), Value::Integer(0));
     }
 
     #[test]
