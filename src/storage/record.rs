@@ -804,7 +804,185 @@ fn compare_int_float(integer: i64, real: f64) -> Ordering {
     }
 }
 
-/// Formats a float like SQLite 3.55 (`%!.17g` with round-trip reduction).
+/// `pow2to10(y)` from SQLite's `sqlite3FpDecode`: `floor(log10(2^y))`.
+#[inline]
+fn fp_pow2_to_10(y: i32) -> i32 {
+    (y * 78913) >> 18
+}
+
+/// `pow10to2(p)` from SQLite's `sqlite3FpDecode`: `floor(log2(10^p))`.
+#[inline]
+fn fp_pow10_to_2(p: i32) -> i32 {
+    (p * 108853) >> 15
+}
+
+/// Upper 96 bits of the 160-bit product `((a << 32) + a_lo) * b`,
+/// returning `(upper 64 bits, middle 32 bits)`.
+#[inline]
+fn fp_multiply160(a: u64, a_lo: u32, b: u64) -> (u64, u32) {
+    let mut r = u128::from(a) * u128::from(b);
+    r = r.wrapping_add((u128::from(a_lo) * u128::from(b)) >> 32);
+    ((r >> 64) as u64, ((r >> 32) & 0xffff_ffff) as u32)
+}
+
+/// Most significant 64 bits of `10^p`, matching SQLite's `powerOfTen()`.
+fn fp_power_of_ten(p: i32) -> u64 {
+    const A_BASE: [u64; 27] = [
+        0x8000_0000_0000_0000,
+        0xa000_0000_0000_0000,
+        0xc800_0000_0000_0000,
+        0xfa00_0000_0000_0000,
+        0x9c40_0000_0000_0000,
+        0xc350_0000_0000_0000,
+        0xf424_0000_0000_0000,
+        0x9896_8000_0000_0000,
+        0xbebc_2000_0000_0000,
+        0xee6b_2800_0000_0000,
+        0x9502_f900_0000_0000,
+        0xba43_b740_0000_0000,
+        0xe8d4_a510_0000_0000,
+        0x9184_e72a_0000_0000,
+        0xb5e6_20f4_8000_0000,
+        0xe35f_a931_a000_0000,
+        0x8e1b_c9bf_0400_0000,
+        0xb1a2_bc2e_c500_0000,
+        0xde0b_6b3a_7640_0000,
+        0x8ac7_2304_89e8_0000,
+        0xad78_ebc5_ac62_0000,
+        0xd8d7_26b7_177a_8000,
+        0x8786_7832_6eac_9000,
+        0xa968_163f_0a57_b400,
+        0xd3c2_1bce_cced_a100,
+        0x8459_5161_4014_84a0,
+        0xa56f_a5b9_9019_a5c8,
+    ];
+    const A_SCALE: [u64; 26] = [
+        0x8049_a4ac_0c58_11ae,
+        0xcf42_894a_5dce_35ea,
+        0xa76c_5823_38ed_2621,
+        0x873e_4f75_e222_4e68,
+        0xda7f_5bf5_9096_6848,
+        0xb080_392c_c434_9dec,
+        0x8e93_8662_882a_f53e,
+        0xe658_29b3_046b_0afa,
+        0xba12_1a46_50e4_ddeb,
+        0x964e_858c_91ba_2655,
+        0xf2d5_6790_ab41_c2a2,
+        0xc428_d05a_a475_1e4c,
+        0x9e74_d1b7_91e0_7e48,
+        0xcccc_cccc_cccc_cccc,
+        0xcecb_8f27_f420_0f3a,
+        0xa70c_3c40_a64e_6c51,
+        0x86f0_ac99_b4e8_dafd,
+        0xda01_ee64_1a70_8de9,
+        0xb01a_e745_b101_e9e4,
+        0x8e41_ade9_fbeb_c27d,
+        0xe5d3_ef28_2a24_2e81,
+        0xb9a7_4a06_37ce_2ee1,
+        0x95f8_3d0a_1fb6_9cd9,
+        0xf24a_01a7_3cf2_dccf,
+        0xc3b8_3581_09e8_4f07,
+        0x9e19_db92_b4e3_1ba9,
+    ];
+    const A_SCALE_LO: [u32; 26] = [
+        0x205b_896d,
+        0x5206_4cad,
+        0xaf2a_f2b8,
+        0x5a77_44a7,
+        0xaf39_a475,
+        0xbd8d_794e,
+        0x547e_b47b,
+        0x0cb4_a5a3,
+        0x92f3_4d62,
+        0x3a6a_07f9,
+        0xfae2_7299,
+        0xaa97_e14c,
+        0x775e_a265,
+        0xcccc_cccc,
+        0x0000_0000,
+        0x9990_90b6,
+        0x69a0_28bb,
+        0xe80e_6f48,
+        0x5ec0_5dd0,
+        0x1458_8f14,
+        0x8f16_68c9,
+        0x6d95_3e2c,
+        0x4abd_af10,
+        0xbc63_3b39,
+        0x0a86_2f81,
+        0x6c07_a2c2,
+    ];
+
+    let (g, n) = if p < 0 {
+        if p == -1 {
+            return A_SCALE[13];
+        }
+        let mut g = p / 27;
+        let mut n = p % 27;
+        if n != 0 {
+            g -= 1;
+            n += 27;
+        }
+        (g, n)
+    } else if p < 27 {
+        return A_BASE[p as usize];
+    } else {
+        (p / 27, p % 27)
+    };
+    let s = A_SCALE[(g + 13) as usize];
+    if n == 0 {
+        return s;
+    }
+    let (mut x, lo) = fp_multiply160(s, A_SCALE_LO[(g + 13) as usize], A_BASE[n as usize]);
+    if (x & (1 << 63)) == 0 {
+        x = (x << 1) | u64::from((lo >> 31) & 1);
+    }
+    x
+}
+
+/// Produces the significant digits and decimal point position for the
+/// decimal expansion used by SQLite's `sqlite3FpDecode` when formatting with
+/// `%!0.17g`.
+///
+/// SQLite requests 18 significant digits via `sqlite3Fp2Convert10`, which can
+/// yield 18, 19 or 20 digits, then rounds to 17 and strips trailing zeros.
+/// Reproducing the same digit string matters at the rounding boundaries, for
+/// example `1.0/9.0` renders as `0.1111111111111111`.
+fn fp_decode_digits(magnitude: f64) -> (Vec<u8>, i32) {
+    let bits = magnitude.to_bits();
+    let mut e = ((bits >> 52) & 0x7ff) as i32;
+    let mut v = bits & 0x000f_ffff_ffff_ffff;
+    if e == 0 {
+        let shift = v.leading_zeros() as i32;
+        v <<= shift;
+        e = -1074 - shift;
+    } else {
+        v = (v << 11) | (1 << 63);
+        e -= 1086;
+    }
+
+    // sqlite3Fp2Convert10(v, e, 18, &v, &exp).
+    let p = 17 - fp_pow2_to_10(e + 63);
+    let product = u128::from(v) * u128::from(fp_power_of_ten(p));
+    let mut h = (product >> 64) as u64;
+    let shift = -(e + fp_pow10_to_2(p) + 2);
+    h >>= shift as u32;
+    let rounded = h.wrapping_add((h << 1) & 2) >> 1;
+
+    // Extract decimal digits of `rounded`.
+    let mut digits = Vec::with_capacity(20);
+    let mut rest = rounded;
+    while rest >= 10 {
+        digits.push((rest % 10) as u8);
+        rest /= 10;
+    }
+    digits.push(rest as u8);
+    digits.reverse();
+    let i_dp = digits.len() as i32 - p;
+    (digits, i_dp)
+}
+
+/// Formats a float like SQLite 3.55 (`%!0.17g` with round-trip reduction).
 #[allow(clippy::too_many_lines, clippy::float_cmp)]
 fn format_real(value: f64) -> String {
     use std::fmt::Write as _;
@@ -826,21 +1004,13 @@ fn format_real(value: f64) -> String {
     let negative = value < 0.0;
     let magnitude = value.abs();
 
-    // 17 correctly rounded significant digits and the decimal exponent.
-    let scientific = format!("{magnitude:.16e}");
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let mut digits: Vec<u8> = mantissa
-        .bytes()
-        .filter(u8::is_ascii_digit)
-        .map(|byte| byte - b'0')
-        .collect();
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    // Position of the decimal point relative to the digits.
-    let mut i_dp = exponent + 1;
+    // SQLite decodes the value into 18-20 significant digits and then rounds
+    // them to 17, so the extra guard digits are part of the observable result.
+    let (mut digits, mut i_dp) = fp_decode_digits(magnitude);
     let mut n = digits.len();
 
     // SQLite reduces the precision when a shorter decimal round-trips.
-    let mut round = digits.len();
+    let mut round = 17;
     let round_trips = |prefix: u128, exponent: i32| -> bool {
         format!("{prefix}e{exponent}")
             .parse::<f64>()
@@ -1613,6 +1783,37 @@ mod tests {
         assert_eq!(Value::Real(1.5).to_cli_string(), "1.5");
         assert_eq!(Value::Real(2.0).to_cli_string(), "2.0");
         assert_eq!(Value::Real(-2.25).to_cli_string(), "-2.25");
+    }
+
+    #[test]
+    fn renders_repeating_and_extreme_reals_like_sqlite() {
+        let cases = [
+            (-5.0 / 15.0, "-0.33333333333333332"),
+            (1.0 / 3.0, "0.33333333333333332"),
+            (2.0 / 3.0, "0.66666666666666663"),
+            (1.0 / 9.0, "0.1111111111111111"),
+            (1.0 / 7.0, "0.14285714285714285"),
+            (1.025_641_025_641_025_6, "1.0256410256410256"),
+            (49.47, "49.47"),
+            (0.1, "0.1"),
+            (1e16, "10000000000000000.0"),
+            (1e17, "1.0e+17"),
+            (1e-5, "1.0e-05"),
+            (1e-4, "0.0001"),
+            (5e-324, "4.9406564584124654e-324"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (-0.0, "0.0"),
+            (f64::INFINITY, "Inf"),
+            (f64::NEG_INFINITY, "-Inf"),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                Value::Real(value).to_cli_string(),
+                expected,
+                "formatting {value:e}"
+            );
+        }
+        assert_eq!(Value::Real(f64::NAN).to_cli_string(), "NaN");
     }
 
     #[test]
