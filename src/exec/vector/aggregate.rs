@@ -275,38 +275,6 @@ fn compare_extreme(
     }
 }
 
-/// Whether `value` would replace the current best of a min/max accumulator.
-///
-/// Mirrors the strict comparison in [`Accumulator::step`]: equal values keep
-/// the first row, which is also the row SQLite uses as the bare-column
-/// representative.
-#[inline]
-fn extremum_improves(accumulator: &Accumulator, value: &Value, encoding: TextEncoding) -> bool {
-    match accumulator {
-        Accumulator::Min { best, collation } => {
-            !value.is_null()
-                && best.as_ref().is_none_or(|current| {
-                    compare_extreme(value, current, *collation, encoding) == Ordering::Less
-                })
-        }
-        Accumulator::Max { best, collation } => {
-            !value.is_null()
-                && best.as_ref().is_none_or(|current| {
-                    compare_extreme(value, current, *collation, encoding) == Ordering::Greater
-                })
-        }
-        _ => false,
-    }
-}
-
-/// Steps one accumulator and reports whether a min/max extremum was replaced.
-#[inline]
-fn step_extremum(accumulator: &mut Accumulator, value: &Value, encoding: TextEncoding) -> bool {
-    let improves = extremum_improves(accumulator, value, encoding);
-    accumulator.step(value);
-    improves
-}
-
 /// Folds one min/max accumulator over a batch, cloning the winning value once.
 fn fold_extreme(
     best: &mut Option<Value>,
@@ -337,40 +305,77 @@ fn fold_extreme(
     }
 }
 
+/// Folds one `sum`-like state over a batch column.
+#[inline]
+fn fold_sum_rows(state: &mut SumAcc, reader: &ColumnReader<'_>, rows: usize) {
+    if reader.identity {
+        for value in reader.column.iter().take(rows) {
+            state.step_fast(value);
+        }
+    } else {
+        for &physical in reader.selection.iter().take(rows) {
+            let value = reader
+                .column
+                .get(physical as usize)
+                .unwrap_or(&NULL_VALUE);
+            state.step_fast(value);
+        }
+    }
+}
+
+/// Counts non-NULL values of a batch column.
+#[inline]
+fn fold_count_rows(count: &mut i64, reader: &ColumnReader<'_>, rows: usize) {
+    if reader.identity {
+        for value in reader.column.iter().take(rows) {
+            if !value.is_null() {
+                *count += 1;
+            }
+        }
+    } else {
+        for &physical in reader.selection.iter().take(rows) {
+            if reader
+                .column
+                .get(physical as usize)
+                .is_some_and(|value| !value.is_null())
+            {
+                *count += 1;
+            }
+        }
+    }
+}
+
 /// Folds one direct-column aggregate over an ungrouped batch.
 fn fold_column_rows(
-    accumulator: &mut Accumulator,
+    column: &mut AccumulatorColumn,
     reader: &ColumnReader<'_>,
     rows: usize,
     encoding: TextEncoding,
 ) {
-    match accumulator {
-        Accumulator::Count(count) => {
-            if reader.identity {
-                for value in reader.column.iter().take(rows) {
-                    if !value.is_null() {
-                        *count += 1;
-                    }
-                }
-            } else {
-                for &physical in reader.selection.iter().take(rows) {
-                    if reader
-                        .column
-                        .get(physical as usize)
-                        .is_some_and(|value| !value.is_null())
-                    {
-                        *count += 1;
-                    }
-                }
-            }
+    match column {
+        AccumulatorColumn::Count(counts) => {
+            fold_count_rows(&mut counts[0], reader, rows);
         }
-        Accumulator::Min { best, collation } => {
-            fold_extreme(best, *collation, Ordering::Less, reader, rows, encoding);
+        AccumulatorColumn::Sum(states)
+        | AccumulatorColumn::Avg(states)
+        | AccumulatorColumn::Total(states) => {
+            fold_sum_rows(&mut states[0], reader, rows);
         }
-        Accumulator::Max { best, collation } => {
-            fold_extreme(best, *collation, Ordering::Greater, reader, rows, encoding);
+        AccumulatorColumn::Min { best, collation } => {
+            fold_extreme(&mut best[0], *collation, Ordering::Less, reader, rows, encoding);
         }
-        accumulator => {
+        AccumulatorColumn::Max { best, collation } => {
+            fold_extreme(
+                &mut best[0],
+                *collation,
+                Ordering::Greater,
+                reader,
+                rows,
+                encoding,
+            );
+        }
+        AccumulatorColumn::General(states) => {
+            let accumulator = &mut states[0];
             if reader.identity {
                 for value in reader.column.iter().take(rows) {
                     accumulator.step(value);
@@ -383,6 +388,213 @@ fn fold_column_rows(
                         .unwrap_or(&NULL_VALUE);
                     accumulator.step(value);
                 }
+            }
+        }
+    }
+}
+
+/// Counts non-NULL values of a batch column per group.
+#[inline]
+fn fold_count_groups(counts: &mut [i64], reader: &ColumnReader<'_>, group_indices: &[usize]) {
+    if reader.identity && reader.column.len() >= group_indices.len() {
+        for (&group, value) in group_indices.iter().zip(reader.column.iter()) {
+            if !value.is_null() {
+                counts[group] += 1;
+            }
+        }
+    } else if reader.identity {
+        for (logical, &group) in group_indices.iter().enumerate() {
+            if reader
+                .column
+                .get(logical)
+                .is_some_and(|value| !value.is_null())
+            {
+                counts[group] += 1;
+            }
+        }
+    } else {
+        for (&group, &physical) in group_indices.iter().zip(reader.selection.iter()) {
+            if reader
+                .column
+                .get(physical as usize)
+                .is_some_and(|value| !value.is_null())
+            {
+                counts[group] += 1;
+            }
+        }
+    }
+}
+
+/// Folds a `sum`-like batch column into per-group states.
+#[inline]
+fn fold_sum_groups(states: &mut [SumAcc], reader: &ColumnReader<'_>, group_indices: &[usize]) {
+    if reader.identity && reader.column.len() >= group_indices.len() {
+        for (&group, value) in group_indices.iter().zip(reader.column.iter()) {
+            states[group].step_fast(value);
+        }
+    } else if reader.identity {
+        for (logical, &group) in group_indices.iter().enumerate() {
+            let value = reader.column.get(logical).unwrap_or(&NULL_VALUE);
+            states[group].step_fast(value);
+        }
+    } else {
+        for (&group, &physical) in group_indices.iter().zip(reader.selection.iter()) {
+            let value = reader
+                .column
+                .get(physical as usize)
+                .unwrap_or(&NULL_VALUE);
+            states[group].step_fast(value);
+        }
+    }
+}
+
+/// Folds a `group_concat`-style batch column into per-group accumulators.
+fn fold_general_groups(
+    states: &mut [Accumulator],
+    reader: &ColumnReader<'_>,
+    group_indices: &[usize],
+) {
+    if reader.identity && reader.column.len() >= group_indices.len() {
+        for (&group, value) in group_indices.iter().zip(reader.column.iter()) {
+            states[group].step(value);
+        }
+    } else if reader.identity {
+        for (logical, &group) in group_indices.iter().enumerate() {
+            let value = reader.column.get(logical).unwrap_or(&NULL_VALUE);
+            states[group].step(value);
+        }
+    } else {
+        for (&group, &physical) in group_indices.iter().zip(reader.selection.iter()) {
+            let value = reader
+                .column
+                .get(physical as usize)
+                .unwrap_or(&NULL_VALUE);
+            states[group].step(value);
+        }
+    }
+}
+
+/// Steps one min/max best value and reports whether the encoding-aware
+/// comparison saw an improvement.
+#[inline]
+fn step_extreme_value(
+    best: &mut Option<Value>,
+    collation: Collation,
+    direction: Ordering,
+    value: &Value,
+    encoding: TextEncoding,
+) -> bool {
+    let improved = !value.is_null()
+        && best.as_ref().is_none_or(|current| {
+            compare_extreme(value, current, collation, encoding) == direction
+        });
+    if improved {
+        *best = Some(value.clone());
+    }
+    improved
+}
+
+/// Folds a min/max batch column into per-group best values.
+///
+/// When there are not many more rows than groups, the winning value of each
+/// group is chosen first and cloned once per batch.
+#[allow(clippy::too_many_arguments)]
+fn fold_extreme_groups(
+    best: &mut [Option<Value>],
+    collation: Collation,
+    direction: Ordering,
+    reader: &ColumnReader<'_>,
+    group_indices: &[usize],
+    encoding: TextEncoding,
+    is_extremum: bool,
+    pending_best: &mut Vec<Option<usize>>,
+    touched_groups: &mut Vec<usize>,
+    representative_updates: &mut Vec<(usize, usize)>,
+) {
+    if best.len() <= group_indices.len().saturating_mul(4) {
+        pending_best.resize(best.len(), None);
+        touched_groups.clear();
+        if reader.identity && reader.column.len() >= group_indices.len() {
+            let column = reader.column;
+            for (logical, &group) in group_indices.iter().enumerate() {
+                let value = &column[logical];
+                if value.is_null() {
+                    continue;
+                }
+                let better = match pending_best[group] {
+                    Some(index) => {
+                        compare_extreme(value, &column[index], collation, encoding) == direction
+                    }
+                    None => best[group].as_ref().is_none_or(|current| {
+                        compare_extreme(value, current, collation, encoding) == direction
+                    }),
+                };
+                if better {
+                    if pending_best[group].is_none() {
+                        touched_groups.push(group);
+                    }
+                    pending_best[group] = Some(logical);
+                }
+            }
+        } else {
+            for (logical, &group) in group_indices.iter().enumerate() {
+                let value = reader.get(logical);
+                if value.is_null() {
+                    continue;
+                }
+                let better = match pending_best[group] {
+                    Some(index) => {
+                        compare_extreme(value, reader.get(index), collation, encoding) == direction
+                    }
+                    None => best[group].as_ref().is_none_or(|current| {
+                        compare_extreme(value, current, collation, encoding) == direction
+                    }),
+                };
+                if better {
+                    if pending_best[group].is_none() {
+                        touched_groups.push(group);
+                    }
+                    pending_best[group] = Some(logical);
+                }
+            }
+        }
+        for &group in touched_groups.iter() {
+            let Some(logical) = pending_best[group].take() else {
+                continue;
+            };
+            best[group] = Some(reader.get(logical).clone());
+            if is_extremum {
+                representative_updates.push((group, logical));
+            }
+        }
+        return;
+    }
+    if reader.identity && reader.column.len() >= group_indices.len() {
+        let column = reader.column;
+        for (logical, &group) in group_indices.iter().enumerate() {
+            let improved = step_extreme_value(
+                &mut best[group],
+                collation,
+                direction,
+                &column[logical],
+                encoding,
+            );
+            if improved && is_extremum {
+                representative_updates.push((group, logical));
+            }
+        }
+    } else {
+        for (logical, &group) in group_indices.iter().enumerate() {
+            let value = reader.get(logical);
+            let improved = step_extreme_value(
+                &mut best[group],
+                collation,
+                direction,
+                value,
+                encoding,
+            );
+            if improved && is_extremum {
+                representative_updates.push((group, logical));
             }
         }
     }
@@ -440,52 +652,416 @@ fn eval_op(
     })
 }
 
-fn new_accumulators(
+/// Running state of `sum`, `avg` and `total`.
+///
+/// Mirrors [`Accumulator`]'s `SumState` exactly (integer total until a real
+/// arrives, Kahan-Babuška-Neumaier compensated total, overflow tracking), but
+/// lives in the vector aggregate so the common hot loops can specialize on
+/// the accumulator variant once instead of dispatching through the
+/// seventeen-variant accumulator enum on every row.
+#[derive(Debug, Clone, Default)]
+struct SumAcc {
+    /// Compensated floating point total.
+    real_sum: f64,
+    /// Error term compensating `real_sum`.
+    real_err: f64,
+    /// Exact integer total while no floating point value has arrived.
+    integer_sum: i64,
+    /// Number of non-NULL values seen.
+    count: i64,
+    /// Whether a floating point value has arrived.
+    approx: bool,
+    /// Whether the integer total overflowed and no real has arrived since.
+    overflow: bool,
+}
+
+/// Integers at or beyond this magnitude lose precision as doubles.
+const BIG_INT: i64 = 4_503_599_627_370_496; // 2^52
+
+impl SumAcc {
+    /// Fast step for the dense hot loops: handles NULL, INTEGER and REAL
+    /// inline and leaves TEXT/BLOB to the full conversion path.
+    #[inline(always)]
+    fn step_fast(&mut self, value: &Value) {
+        match value {
+            Value::Integer(integer) if !self.approx => {
+                if let Some(sum) = self.integer_sum.checked_add(*integer) {
+                    self.count += 1;
+                    self.integer_sum = sum;
+                } else {
+                    self.step_integer(*integer);
+                }
+            }
+            Value::Integer(integer) => self.step_integer(*integer),
+            Value::Null => {}
+            Value::Real(real) => self.step_real(*real),
+            _ => self.step(value),
+        }
+    }
+
+    #[inline]
+    fn step(&mut self, value: &Value) {
+        match value {
+            Value::Null => {}
+            Value::Integer(integer) => self.step_integer(*integer),
+            Value::Real(real) => self.step_real(*real),
+            Value::Text(text) => match crate::storage::record::parse_full_number(text) {
+                Some(Value::Integer(integer)) => self.step_integer(integer),
+                Some(other) => {
+                    self.step_real(eval::numeric(&other).map_or(0.0, |number| number.to_f64()));
+                }
+                None => {
+                    self.step_real(eval::numeric(value).map_or(0.0, |number| number.to_f64()));
+                }
+            },
+            Value::Blob(_) => {
+                self.step_real(eval::numeric(value).map_or(0.0, |number| number.to_f64()));
+            }
+        }
+    }
+
+    #[inline]
+    fn step_integer(&mut self, integer: i64) {
+        self.count += 1;
+        if self.approx {
+            self.kahan_step_int64(integer);
+            if self.overflow {
+                self.integer_sum = self.integer_sum.wrapping_add(integer);
+            }
+        } else if let Some(sum) = self.integer_sum.checked_add(integer) {
+            self.integer_sum = sum;
+        } else {
+            self.overflow = true;
+            self.approx = true;
+            self.kahan_init(self.integer_sum);
+            self.kahan_step_int64(integer);
+            self.integer_sum = self.integer_sum.wrapping_add(integer);
+        }
+    }
+
+    #[inline]
+    fn step_real(&mut self, real: f64) {
+        self.count += 1;
+        if self.approx {
+            self.overflow = false;
+        } else {
+            self.kahan_init(self.integer_sum);
+            self.approx = true;
+        }
+        self.kahan_step(real);
+    }
+
+    #[inline]
+    fn kahan_step(&mut self, addend: f64) {
+        let sum = self.real_sum;
+        let total = sum + addend;
+        if sum.abs() > addend.abs() {
+            self.real_err += (sum - total) + addend;
+        } else {
+            self.real_err += (addend - total) + sum;
+        }
+        self.real_sum = total;
+    }
+
+    #[inline]
+    fn kahan_init(&mut self, integer: i64) {
+        if integer <= -BIG_INT || integer >= BIG_INT {
+            let small = integer % 16384;
+            self.real_sum = (integer - small) as f64;
+            self.real_err = small as f64;
+        } else {
+            self.real_sum = integer as f64;
+            self.real_err = 0.0;
+        }
+    }
+
+    #[inline]
+    fn kahan_step_int64(&mut self, integer: i64) {
+        if integer <= -BIG_INT || integer >= BIG_INT {
+            let small = integer % 16384;
+            let big = integer - small;
+            self.kahan_step(big as f64);
+            self.kahan_step(small as f64);
+        } else {
+            self.kahan_step(integer as f64);
+        }
+    }
+
+    #[inline]
+    fn real_total(&self) -> f64 {
+        if self.real_err.is_finite() {
+            self.real_sum + self.real_err
+        } else {
+            self.real_sum
+        }
+    }
+
+    #[inline]
+    fn real_result(value: f64) -> Value {
+        if value.is_nan() {
+            Value::Null
+        } else {
+            Value::Real(value)
+        }
+    }
+
+    fn finish_sum(self) -> Result<Value> {
+        if self.count == 0 {
+            return Ok(Value::Null);
+        }
+        if self.approx {
+            if self.overflow {
+                return Err(Error::Message("integer overflow".to_owned()));
+            }
+            Ok(Self::real_result(self.real_total()))
+        } else {
+            Ok(Value::Integer(self.integer_sum))
+        }
+    }
+
+    fn finish_avg(self) -> Value {
+        if self.count == 0 {
+            return Value::Null;
+        }
+        let total = if self.approx {
+            self.real_total()
+        } else {
+            self.integer_sum as f64
+        };
+        Self::real_result(total / self.count as f64)
+    }
+
+    fn finish_total(self) -> Value {
+        let total = if self.approx {
+            self.real_total()
+        } else {
+            self.integer_sum as f64
+        };
+        Self::real_result(total)
+    }
+}
+
+/// One aggregate's accumulator state across all groups, stored column-major
+/// with the aggregate's concrete state type so the hot loops avoid a
+/// per-row accumulator dispatch.
+#[derive(Debug, Clone)]
+enum AccumulatorColumn {
+    /// `count(...)`: number of non-NULL values per group.
+    Count(Vec<i64>),
+    /// `sum(...)` state per group.
+    Sum(Vec<SumAcc>),
+    /// `avg(...)` state per group.
+    Avg(Vec<SumAcc>),
+    /// `total(...)` state per group.
+    Total(Vec<SumAcc>),
+    /// `min(...)` best value per group.
+    Min {
+        best: Vec<Option<Value>>,
+        collation: Collation,
+    },
+    /// `max(...)` best value per group.
+    Max {
+        best: Vec<Option<Value>>,
+        collation: Collation,
+    },
+    /// Any other aggregate, using the shared accumulator.
+    General(Vec<Accumulator>),
+}
+
+/// State needed to append one group to an [`AccumulatorColumn`].
+enum InitialState {
+    Unit,
+    General(Accumulator),
+}
+
+/// Builds the empty accumulator columns for the aggregate specs.
+fn new_accumulator_columns(
     aggregates: &[AggregateSpec],
     collations: &[Collation],
-    context: Option<&RowContext<'_>>,
-) -> Result<Vec<Accumulator>> {
+) -> Vec<AccumulatorColumn> {
     aggregates
         .iter()
         .enumerate()
         .map(|(index, spec)| {
-            let separator = match &spec.separator {
-                Some(expr) => {
-                    let Some(context) = context else {
-                        return Err(Error::Message(
-                            "aggregate separator requires a row context".to_owned(),
-                        ));
-                    };
-                    Some(eval::eval(expr, context)?.to_cli_string())
+            let collation = collations.get(index).copied().unwrap_or_default();
+            if spec.name.eq_ignore_ascii_case("count") {
+                AccumulatorColumn::Count(Vec::new())
+            } else if spec.name.eq_ignore_ascii_case("sum") {
+                AccumulatorColumn::Sum(Vec::new())
+            } else if spec.name.eq_ignore_ascii_case("avg") {
+                AccumulatorColumn::Avg(Vec::new())
+            } else if spec.name.eq_ignore_ascii_case("total") {
+                AccumulatorColumn::Total(Vec::new())
+            } else if spec.name.eq_ignore_ascii_case("min") {
+                AccumulatorColumn::Min {
+                    best: Vec::new(),
+                    collation,
                 }
-                None => None,
-            };
-            let accumulator = Accumulator::new(&spec.name, separator)?;
-            if spec.name.eq_ignore_ascii_case("min") || spec.name.eq_ignore_ascii_case("max") {
-                Ok(accumulator.with_collation(collations.get(index).copied().unwrap_or_default()))
+            } else if spec.name.eq_ignore_ascii_case("max") {
+                AccumulatorColumn::Max {
+                    best: Vec::new(),
+                    collation,
+                }
             } else {
-                Ok(accumulator)
+                AccumulatorColumn::General(Vec::new())
             }
         })
         .collect()
 }
 
+impl AccumulatorColumn {
+    /// Validates and builds the initial state of a new group for this column.
+    fn prepare_initial(
+        &self,
+        spec: &AggregateSpec,
+        context: Option<&RowContext<'_>>,
+    ) -> Result<InitialState> {
+        let separator = match &spec.separator {
+            Some(expr) => {
+                let Some(context) = context else {
+                    return Err(Error::Message(
+                        "aggregate separator requires a row context".to_owned(),
+                    ));
+                };
+                Some(eval::eval(expr, context)?.to_cli_string())
+            }
+            None => None,
+        };
+        match self {
+            Self::General(_) => Ok(InitialState::General(Accumulator::new(
+                &spec.name, separator,
+            )?)),
+            _ => Ok(InitialState::Unit),
+        }
+    }
+
+    /// Appends one new group's initial state.
+    fn push_initial(&mut self, initial: InitialState) {
+        match self {
+            Self::Count(counts) => counts.push(0),
+            Self::Sum(states) | Self::Avg(states) | Self::Total(states) => {
+                states.push(SumAcc::default());
+            }
+            Self::Min { best, .. } | Self::Max { best, .. } => best.push(None),
+            Self::General(states) => {
+                let InitialState::General(accumulator) = initial else {
+                    unreachable!("general accumulator column requires an accumulator");
+                };
+                states.push(accumulator);
+            }
+        }
+    }
+
+    /// Steps one group's state.
+    #[inline]
+    fn step(&mut self, group: usize, value: &Value, encoding: TextEncoding) {
+        match self {
+            Self::Count(counts) => {
+                if !value.is_null() {
+                    counts[group] += 1;
+                }
+            }
+            Self::Sum(states) | Self::Avg(states) | Self::Total(states) => {
+                states[group].step(value);
+            }
+            Self::Min { best, collation } => {
+                if !value.is_null()
+                    && best[group].as_ref().is_none_or(|current| {
+                        compare_extreme(value, current, *collation, encoding) == Ordering::Less
+                    })
+                {
+                    best[group] = Some(value.clone());
+                }
+            }
+            Self::Max { best, collation } => {
+                if !value.is_null()
+                    && best[group].as_ref().is_none_or(|current| {
+                        compare_extreme(value, current, *collation, encoding) == Ordering::Greater
+                    })
+                {
+                    best[group] = Some(value.clone());
+                }
+            }
+            Self::General(states) => states[group].step(value),
+        }
+    }
+
+    /// Steps one group's `group_concat`-style state with an explicit
+    /// separator. Other accumulators ignore it, matching
+    /// [`Accumulator::step_concat`].
+    fn step_concat(&mut self, group: usize, value: &Value, separator: &Value) {
+        if let Self::General(states) = self {
+            states[group].step_concat(value, Some(separator));
+        }
+    }
+
+    /// Whether stepping `value` would improve a min/max state.
+    #[inline]
+    fn extremum_improves(&self, group: usize, value: &Value, encoding: TextEncoding) -> bool {
+        match self {
+            Self::Min { best, collation } => {
+                !value.is_null()
+                    && best[group].as_ref().is_none_or(|current| {
+                        compare_extreme(value, current, *collation, encoding) == Ordering::Less
+                    })
+            }
+            Self::Max { best, collation } => {
+                !value.is_null()
+                    && best[group].as_ref().is_none_or(|current| {
+                        compare_extreme(value, current, *collation, encoding) == Ordering::Greater
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Steps one group's state and reports whether a min/max extremum was
+    /// replaced.
+    #[inline]
+    fn step_extremum(&mut self, group: usize, value: &Value, encoding: TextEncoding) -> bool {
+        let improves = self.extremum_improves(group, value, encoding);
+        self.step(group, value, encoding);
+        improves
+    }
+
+    /// Extracts and finishes one group's state.
+    fn take_finish(&mut self, group: usize) -> Result<Value> {
+        Ok(match self {
+            Self::Count(counts) => Value::Integer(std::mem::replace(&mut counts[group], 0)),
+            Self::Sum(states) => std::mem::take(&mut states[group]).finish_sum()?,
+            Self::Avg(states) => std::mem::take(&mut states[group]).finish_avg(),
+            Self::Total(states) => std::mem::take(&mut states[group]).finish_total(),
+            Self::Min { best, .. } | Self::Max { best, .. } => {
+                best[group].take().unwrap_or(Value::Null)
+            }
+            Self::General(states) => {
+                std::mem::replace(&mut states[group], Accumulator::Count(0)).finish()?
+            }
+        })
+    }
+}
+
 /// Appends a group and its per-aggregate accumulator state.
 fn push_group(
     groups: &mut Vec<Group>,
-    accumulator_columns: &mut [Vec<Accumulator>],
+    accumulator_columns: &mut [AccumulatorColumn],
+    aggregates: &[AggregateSpec],
     key: Vec<Value>,
-    accumulators: Vec<Accumulator>,
-) -> usize {
+    context: Option<&RowContext<'_>>,
+) -> Result<usize> {
+    let mut initials = Vec::with_capacity(accumulator_columns.len());
+    for (column, spec) in accumulator_columns.iter().zip(aggregates) {
+        initials.push(column.prepare_initial(spec, context)?);
+    }
     let group = groups.len();
     groups.push(Group {
         key,
         next_same_hash: None,
     });
-    for (column, accumulator) in accumulator_columns.iter_mut().zip(accumulators) {
-        column.push(accumulator);
+    for (column, initial) in accumulator_columns.iter_mut().zip(initials) {
+        column.push_initial(initial);
     }
-    group
+    Ok(group)
 }
 
 struct Group {
@@ -506,8 +1082,6 @@ pub struct HashAggregate {
     encoding: TextEncoding,
     aggregates: Vec<AggregateSpec>,
     agg_ops: Vec<ValueExpr>,
-    /// Argument collations for min/max, resolved once from the layout.
-    agg_collations: Vec<Collation>,
     /// Index of the query's last min/max aggregate. SQLite takes bare columns
     /// (and thus each group's key representative) from the row that supplied
     /// this extremum.
@@ -517,7 +1091,7 @@ pub struct HashAggregate {
     needs_row_values: bool,
     groups: Vec<Group>,
     /// Accumulator columns indexed by aggregate, then by group.
-    accumulators: Vec<Vec<Accumulator>>,
+    accumulators: Vec<AccumulatorColumn>,
     buckets: Buckets,
     /// Reused scratch buffer: group index of each row in the current batch.
     group_indices: Vec<usize>,
@@ -574,14 +1148,13 @@ impl HashAggregate {
             .chain(&agg_ops)
             .any(|op| matches!(op, ValueExpr::General(_)))
             || aggregates.iter().any(|spec| spec.separator.is_some());
-        let accumulator_columns = vec![Vec::new(); aggregates.len()];
+        let accumulator_columns = new_accumulator_columns(&aggregates, &agg_collations);
         Self {
             key_ops,
             key_collations,
             encoding,
             aggregates,
             agg_ops,
-            agg_collations,
             extremum_aggregate,
             layout,
             needs_row_values,
@@ -668,6 +1241,39 @@ impl HashAggregate {
         }
     }
 
+    /// Finds or creates the group for one single-column key value.
+    #[inline]
+    fn intern_single_value(&mut self, value: &Value) -> Result<usize> {
+        match value {
+            Value::Integer(integer) => match self.cached_int_group(*integer) {
+                Some(group) => Ok(group),
+                None => self.intern_single_key(value),
+            },
+            _ => self.intern_single_key(value),
+        }
+    }
+
+    /// Finds or creates the group for `raw % divisor`.
+    #[inline]
+    fn intern_mod_value(&mut self, raw: &Value, divisor: i64) -> Result<usize> {
+        match raw {
+            Value::Integer(integer) if divisor != 0 => {
+                let remainder = integer.wrapping_rem(divisor);
+                match self.cached_int_group(remainder) {
+                    Some(group) => Ok(group),
+                    None => {
+                        let key = Value::Integer(remainder);
+                        self.intern_single_key(&key)
+                    }
+                }
+            }
+            _ => {
+                let key = eval_mod(raw, divisor);
+                self.intern_single_key(&key)
+            }
+        }
+    }
+
     /// Finds or creates the group for a single-column key.
     fn intern_single_key(&mut self, key: &Value) -> Result<usize> {
         let integer = match key {
@@ -694,13 +1300,13 @@ impl HashAggregate {
         let index = if let Some(group) = existing {
             group
         } else {
-            let accumulators = new_accumulators(&self.aggregates, &self.agg_collations, None)?;
             let group = push_group(
                 &mut self.groups,
                 &mut self.accumulators,
+                &self.aggregates,
                 vec![key.clone()],
-                accumulators,
-            );
+                None,
+            )?;
             let previous = self.buckets.insert(hash, group);
             self.groups[group].next_same_hash = previous;
             group
@@ -764,32 +1370,31 @@ impl HashAggregate {
 
         if key_width == 0 {
             if self.groups.is_empty() {
-                let accumulators = new_accumulators(&self.aggregates, &self.agg_collations, None)?;
                 push_group(
                     &mut self.groups,
                     &mut self.accumulators,
+                    &self.aggregates,
                     Vec::new(),
-                    accumulators,
-                );
+                    None,
+                )?;
             }
             let agg_ops = &self.agg_ops;
             let accumulators = &mut self.accumulators;
             for (agg_index, (op, column)) in agg_ops.iter().zip(accumulators.iter_mut()).enumerate()
             {
-                let accumulator = &mut column[0];
                 let reader = agg_readers[agg_index].as_ref();
                 match op {
-                    ValueExpr::Star => match accumulator {
-                        Accumulator::Count(count) => *count += rows as i64,
-                        accumulator => {
+                    ValueExpr::Star => match column {
+                        AccumulatorColumn::Count(counts) => counts[0] += rows as i64,
+                        column => {
                             for _ in 0..rows {
-                                accumulator.step(&Value::Integer(1));
+                                column.step(0, &Value::Integer(1), encoding);
                             }
                         }
                     },
                     ValueExpr::Column(_) => {
                         if let Some(reader) = reader {
-                            fold_column_rows(accumulator, reader, rows, encoding);
+                            fold_column_rows(column, reader, rows, encoding);
                         }
                     }
                     ValueExpr::ModConst(_, divisor) => {
@@ -797,7 +1402,7 @@ impl HashAggregate {
                             if reader.identity {
                                 for raw in reader.column.iter().take(rows) {
                                     let value = eval_mod(raw, *divisor);
-                                    accumulator.step(&value);
+                                    column.step(0, &value, encoding);
                                 }
                             } else {
                                 for &physical in reader.selection.iter().take(rows) {
@@ -806,7 +1411,7 @@ impl HashAggregate {
                                         .get(physical as usize)
                                         .unwrap_or(&NULL_VALUE);
                                     let value = eval_mod(raw, *divisor);
-                                    accumulator.step(&value);
+                                    column.step(0, &value, encoding);
                                 }
                             }
                         }
@@ -832,40 +1437,62 @@ impl HashAggregate {
                 ValueExpr::ModConst(_, divisor) => Some(*divisor),
                 _ => unreachable!("fast path has no general key expressions"),
             };
+            let dense =
+                key_reader.identity && key_reader.column.len() >= rows;
             match mod_divisor {
                 None => {
-                    for logical in 0..rows {
-                        let value = key_reader.get(logical);
-                        let index = match value {
-                            Value::Integer(integer) => match self.cached_int_group(*integer) {
-                                Some(group) => group,
-                                None => self.intern_single_key(value)?,
-                            },
-                            _ => self.intern_single_key(value)?,
-                        };
-                        group_indices.push(index);
+                    if dense {
+                        let column = key_reader.column;
+                        for value in &column[..rows] {
+                            let index = match value {
+                                Value::Integer(integer) => match self.cached_int_group(*integer)
+                                {
+                                    Some(group) => group,
+                                    None => self.intern_single_key(value)?,
+                                },
+                                _ => self.intern_single_key(value)?,
+                            };
+                            group_indices.push(index);
+                        }
+                    } else {
+                        for logical in 0..rows {
+                            let value = key_reader.get(logical);
+                            let index = self.intern_single_value(value)?;
+                            group_indices.push(index);
+                        }
                     }
                 }
                 Some(divisor) => {
-                    for logical in 0..rows {
-                        let raw = key_reader.get(logical);
-                        let index = match raw {
-                            Value::Integer(integer) if divisor != 0 => {
-                                let remainder = integer.wrapping_rem(divisor);
-                                match self.cached_int_group(remainder) {
-                                    Some(group) => group,
-                                    None => {
-                                        let key = Value::Integer(remainder);
-                                        self.intern_single_key(&key)?
+                    if dense && divisor != 0 {
+                        let column = key_reader.column;
+                        for raw in &column[..rows] {
+                            let index = match raw {
+                                Value::Integer(integer) => {
+                                    let remainder = integer.wrapping_rem(divisor);
+                                    match self.cached_int_group(remainder) {
+                                        Some(group) => group,
+                                        None => {
+                                            let key = Value::Integer(remainder);
+                                            self.intern_single_key(&key)?
+                                        }
                                     }
                                 }
-                            }
-                            _ => {
-                                let key = eval_mod(raw, divisor);
-                                self.intern_single_key(&key)?
-                            }
-                        };
-                        group_indices.push(index);
+                                _ => self.intern_mod_value(raw, divisor)?,
+                            };
+                            group_indices.push(index);
+                        }
+                    } else if dense {
+                        let column = key_reader.column;
+                        for raw in &column[..rows] {
+                            let index = self.intern_mod_value(raw, divisor)?;
+                            group_indices.push(index);
+                        }
+                    } else {
+                        for logical in 0..rows {
+                            let raw = key_reader.get(logical);
+                            let index = self.intern_mod_value(raw, divisor)?;
+                            group_indices.push(index);
+                        }
                     }
                 }
             }
@@ -912,14 +1539,13 @@ impl HashAggregate {
                 let index = if let Some(group) = existing {
                     group
                 } else {
-                    let accumulators =
-                        new_accumulators(&self.aggregates, &self.agg_collations, None)?;
                     let group = push_group(
                         &mut self.groups,
                         &mut self.accumulators,
+                        &self.aggregates,
                         key_scratch.clone(),
-                        accumulators,
-                    );
+                        None,
+                    )?;
                     let previous = self.buckets.insert(hash, group);
                     self.groups[group].next_same_hash = previous;
                     group
@@ -953,111 +1579,61 @@ impl HashAggregate {
             let reader = agg_readers[agg_index].as_ref();
             let is_extremum = Some(agg_index) == extremum_aggregate;
             match op {
-                ValueExpr::Star => {
-                    for &group in group_indices {
-                        match &mut column[group] {
-                            Accumulator::Count(count) => *count += 1,
-                            accumulator => accumulator.step(&Value::Integer(1)),
+                ValueExpr::Star => match column {
+                    AccumulatorColumn::Count(counts) => {
+                        for &group in group_indices {
+                            counts[group] += 1;
                         }
                     }
-                }
+                    column => {
+                        for &group in group_indices {
+                            column.step(group, &Value::Integer(1), encoding);
+                        }
+                    }
+                },
                 ValueExpr::Column(_) => {
                     let Some(reader) = reader else {
                         continue;
                     };
-                    let direction = match column.first() {
-                        Some(Accumulator::Min { collation, .. }) => {
-                            Some((Ordering::Less, *collation))
+                    match column {
+                        AccumulatorColumn::Count(counts) => {
+                            fold_count_groups(counts, reader, group_indices);
                         }
-                        Some(Accumulator::Max { collation, .. }) => {
-                            Some((Ordering::Greater, *collation))
+                        AccumulatorColumn::Sum(states)
+                        | AccumulatorColumn::Avg(states)
+                        | AccumulatorColumn::Total(states) => {
+                            fold_sum_groups(states, reader, group_indices);
                         }
-                        _ => None,
-                    };
-                    if let Some((direction, collation)) = direction
-                        && column.len() <= group_indices.len().saturating_mul(4)
-                    {
-                        pending_best.resize(column.len(), None);
-                        touched_groups.clear();
-                        for (logical, &group) in group_indices.iter().enumerate() {
-                            let value = reader.get(logical);
-                            if value.is_null() {
-                                continue;
-                            }
-                            let better = match pending_best[group] {
-                                Some(index) => {
-                                    compare_extreme(
-                                        value,
-                                        reader.get(index),
-                                        collation,
-                                        encoding,
-                                    ) == direction
-                                }
-                                None => match &column[group] {
-                                    Accumulator::Min { best, .. }
-                                    | Accumulator::Max { best, .. } => {
-                                        best.as_ref().is_none_or(|current| {
-                                            compare_extreme(value, current, collation, encoding)
-                                                == direction
-                                        })
-                                    }
-                                    _ => continue,
-                                },
-                            };
-                            if better {
-                                if pending_best[group].is_none() {
-                                    touched_groups.push(group);
-                                }
-                                pending_best[group] = Some(logical);
-                            }
+                        AccumulatorColumn::Min { best, collation } => {
+                            fold_extreme_groups(
+                                best,
+                                *collation,
+                                Ordering::Less,
+                                reader,
+                                group_indices,
+                                encoding,
+                                is_extremum,
+                                &mut pending_best,
+                                &mut touched_groups,
+                                &mut representative_updates,
+                            );
                         }
-                        for &group in &touched_groups {
-                            let Some(logical) = pending_best[group].take() else {
-                                continue;
-                            };
-                            let value = reader.get(logical);
-                            match &mut column[group] {
-                                Accumulator::Min { best, .. } | Accumulator::Max { best, .. } => {
-                                    *best = Some(value.clone());
-                                }
-                                _ => {}
-                            }
-                            if is_extremum {
-                                representative_updates.push((group, logical));
-                            }
+                        AccumulatorColumn::Max { best, collation } => {
+                            fold_extreme_groups(
+                                best,
+                                *collation,
+                                Ordering::Greater,
+                                reader,
+                                group_indices,
+                                encoding,
+                                is_extremum,
+                                &mut pending_best,
+                                &mut touched_groups,
+                                &mut representative_updates,
+                            );
                         }
-                    } else if reader.identity {
-                        for (logical, &group) in group_indices.iter().enumerate() {
-                            let value = reader.column.get(logical).unwrap_or(&NULL_VALUE);
-                            let improved = if is_extremum {
-                                step_extremum(&mut column[group], value, encoding)
-                            } else {
-                                column[group].step(value);
-                                false
-                            };
-                            if improved {
-                                representative_updates.push((group, logical));
-                            }
-                        }
-                    } else {
-                        for (logical, (&group, &physical)) in group_indices
-                            .iter()
-                            .zip(reader.selection.iter())
-                            .enumerate()
-                        {
-                            let value = reader
-                                .column
-                                .get(physical as usize)
-                                .unwrap_or(&NULL_VALUE);
-                            let improved = if is_extremum {
-                                step_extremum(&mut column[group], value, encoding)
-                            } else {
-                                column[group].step(value);
-                                false
-                            };
-                            if improved {
-                                representative_updates.push((group, logical));
-                            }
+                        AccumulatorColumn::General(states) => {
+                            fold_general_groups(states, reader, group_indices);
                         }
                     }
                 }
@@ -1069,13 +1645,9 @@ impl HashAggregate {
                         for (logical, &group) in group_indices.iter().enumerate() {
                             let raw = reader.column.get(logical).unwrap_or(&NULL_VALUE);
                             let value = eval_mod(raw, *divisor);
-                            let improved = if is_extremum {
-                                step_extremum(&mut column[group], &value, encoding)
-                            } else {
-                                column[group].step(&value);
-                                false
-                            };
-                            if improved {
+                            let improved = column.extremum_improves(group, &value, encoding);
+                            column.step(group, &value, encoding);
+                            if improved && is_extremum {
                                 representative_updates.push((group, logical));
                             }
                         }
@@ -1090,13 +1662,9 @@ impl HashAggregate {
                                 .get(physical as usize)
                                 .unwrap_or(&NULL_VALUE);
                             let value = eval_mod(raw, *divisor);
-                            let improved = if is_extremum {
-                                step_extremum(&mut column[group], &value, encoding)
-                            } else {
-                                column[group].step(&value);
-                                false
-                            };
-                            if improved {
+                            let improved = column.extremum_improves(group, &value, encoding);
+                            column.step(group, &value, encoding);
+                            if improved && is_extremum {
                                 representative_updates.push((group, logical));
                             }
                         }
@@ -1130,14 +1698,13 @@ impl HashAggregate {
             }
             let index = if key_width == 0 {
                 if self.groups.is_empty() {
-                    let accumulators =
-                        new_accumulators(&self.aggregates, &self.agg_collations, Some(&context))?;
                     push_group(
                         &mut self.groups,
                         &mut self.accumulators,
+                        &self.aggregates,
                         Vec::new(),
-                        accumulators,
-                    );
+                        Some(&context),
+                    )?;
                 }
                 0
             } else {
@@ -1162,14 +1729,13 @@ impl HashAggregate {
                 if let Some(group) = existing {
                     group
                 } else {
-                    let accumulators =
-                        new_accumulators(&self.aggregates, &self.agg_collations, Some(&context))?;
                     let group = push_group(
                         &mut self.groups,
                         &mut self.accumulators,
+                        &self.aggregates,
                         key_scratch.clone(),
-                        accumulators,
-                    );
+                        Some(&context),
+                    )?;
                     let previous = self.buckets.insert(hash, group);
                     self.groups[group].next_same_hash = previous;
                     group
@@ -1183,16 +1749,15 @@ impl HashAggregate {
                 let spec = &aggregates[agg_index];
                 let op = &agg_ops[agg_index];
                 let value = eval_op(op, batch, logical, &context)?;
-                let accumulator = &mut column[index];
                 if let Some(separator) = &spec.separator {
                     let separator = eval::eval(separator, &context)?;
-                    accumulator.step_concat(&value, Some(&separator));
+                    column.step_concat(index, &value, &separator);
                 } else if Some(agg_index) == extremum_aggregate {
-                    if step_extremum(accumulator, &value, encoding) {
+                    if column.step_extremum(index, &value, encoding) {
                         extremum_row = true;
                     }
                 } else {
-                    accumulator.step(&value);
+                    column.step(index, &value, encoding);
                 }
             }
             if extremum_row && key_width > 0 {
@@ -1213,14 +1778,13 @@ impl HashAggregate {
             let values: Vec<Value> = Vec::new();
             let table = self.layout.table_row(&values);
             let context = RowContext::with_encoding(std::slice::from_ref(&table), self.encoding);
-            let accumulators =
-                new_accumulators(&self.aggregates, &self.agg_collations, Some(&context))?;
             push_group(
                 &mut self.groups,
                 &mut self.accumulators,
+                &self.aggregates,
                 Vec::new(),
-                accumulators,
-            );
+                Some(&context),
+            )?;
         }
         let group_count = self.groups.len();
         if group_count == 0 {
@@ -1245,9 +1809,7 @@ impl HashAggregate {
                 slot.push(value);
             }
             for (agg_index, accumulator_column) in accumulators.iter_mut().enumerate() {
-                let accumulator =
-                    std::mem::replace(&mut accumulator_column[group_index], Accumulator::Count(0));
-                columns[group_width + agg_index].push(accumulator.finish()?);
+                columns[group_width + agg_index].push(accumulator_column.take_finish(group_index)?);
             }
         }
         Ok(Batch::from_columns(columns))
@@ -1307,13 +1869,26 @@ mod tests {
         collations: Vec<Collation>,
         batches: &[Vec<Vec<Value>>],
     ) -> Vec<Vec<Value>> {
-        let mut aggregate = HashAggregate::new(
+        run_with_encoding(
             group_by,
             aggregates,
             layout,
             collations,
             TextEncoding::Utf8,
-        );
+            batches,
+        )
+    }
+
+    fn run_with_encoding(
+        group_by: Vec<Expr>,
+        aggregates: Vec<AggregateSpec>,
+        layout: ColumnLayout,
+        collations: Vec<Collation>,
+        encoding: TextEncoding,
+        batches: &[Vec<Vec<Value>>],
+    ) -> Vec<Vec<Value>> {
+        let mut aggregate =
+            HashAggregate::new(group_by, aggregates, layout, collations, encoding);
         for rows in batches {
             aggregate
                 .push(&Batch::from_rows(rows))
@@ -1465,5 +2040,145 @@ mod tests {
                 Value::Integer(9),
             ]]
         );
+    }
+
+    #[test]
+    fn non_extremum_mod_const_does_not_replace_group_representative() {
+        let layout = layout(&["k", "v"], &[Collation::NoCase, Collation::Binary]);
+        let mod10 = Expr::Binary {
+            left: Box::new(column("v")),
+            op: BinaryOp::Rem,
+            right: Box::new(Expr::Literal(Literal::Integer(10))),
+        };
+        let first: Vec<Vec<Value>> = (0..1024)
+            .map(|_| vec![Value::Text("a".into()), Value::Integer(19)])
+            .collect();
+        let second = vec![vec![Value::Text("A".into()), Value::Integer(22)]];
+        let result = run_with_encoding(
+            vec![column("k")],
+            vec![spec("min", mod10.clone()), spec("min", column("v"))],
+            layout.clone(),
+            vec![Collation::NoCase],
+            TextEncoding::Utf8,
+            &[first, second],
+        );
+        assert_eq!(
+            result,
+            vec![vec![
+                Value::Text("a".into()),
+                Value::Integer(2),
+                Value::Integer(19),
+            ]]
+        );
+
+        // Same scenario with a non-identity selection: keep only the rows
+        // whose physical index is even from a wider first batch, so the
+        // selected rows still fill one group before the second batch.
+        let wide_first: Vec<Vec<Value>> = (0..2048)
+            .map(|index| {
+                let key = if index % 2 == 0 { "a" } else { "z" };
+                vec![Value::Text(key.into()), Value::Integer(19)]
+            })
+            .collect();
+        let keep: Vec<bool> = (0..2048).map(|index| index % 2 == 0).collect();
+        let filtered_first = Batch::from_rows(&wide_first).filter(&keep);
+        let wide_second = vec![
+            vec![Value::Text("z".into()), Value::Integer(5)],
+            vec![Value::Text("A".into()), Value::Integer(22)],
+        ];
+        let keep_second = [false, true];
+        let filtered_second = Batch::from_rows(&wide_second).filter(&keep_second);
+        let mut aggregate = HashAggregate::new(
+            vec![column("k")],
+            vec![spec("min", mod10), spec("min", column("v"))],
+            layout,
+            vec![Collation::NoCase],
+            TextEncoding::Utf8,
+        );
+        aggregate.push(&filtered_first).expect("aggregate push failed");
+        aggregate.push(&filtered_second).expect("aggregate push failed");
+        let result = aggregate.finish().expect("aggregate finish failed").rows();
+        assert_eq!(
+            result,
+            vec![vec![
+                Value::Text("a".into()),
+                Value::Integer(2),
+                Value::Integer(19),
+            ]]
+        );
+    }
+
+    #[test]
+    fn min_max_use_aggregate_encoding_for_non_default_text_encoding() {
+        // UTF-8 byte order puts U+E000 before U+10000, while UTF-16 code
+        // unit order (D800 DC00 < E000) puts the supplementary character
+        // first. The aggregate's explicit encoding must decide both the
+        // improvement test and the stored value.
+        let high_bmp = "\u{e000}";
+        let supplementary = "\u{10000}";
+        let layout = layout(&["k", "v"], &[Collation::Binary, Collation::Binary]);
+        for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+            let _guard = crate::storage::record::enter_text_encoding(TextEncoding::Utf8);
+            let first_batch = vec![
+                vec![Value::Integer(1), Value::Text(high_bmp.into())],
+                vec![Value::Integer(2), Value::Text("row 2".into())],
+                vec![Value::Integer(3), Value::Text("row 3".into())],
+                vec![Value::Integer(4), Value::Text("row 4".into())],
+                vec![Value::Integer(5), Value::Text("row 5".into())],
+            ];
+            let second_batch = vec![vec![
+                Value::Integer(1),
+                Value::Text(supplementary.into()),
+            ]];
+            let result = run_with_encoding(
+                vec![column("k")],
+                vec![spec("min", column("v")), spec("max", column("v"))],
+                layout.clone(),
+                vec![Collation::Binary],
+                encoding,
+                &[first_batch, second_batch],
+            );
+            assert_eq!(
+                result[0],
+                vec![
+                    Value::Integer(1),
+                    Value::Text(supplementary.into()),
+                    Value::Text(high_bmp.into()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn general_path_min_max_uses_aggregate_encoding() {
+        let high_bmp = "\u{e000}";
+        let supplementary = "\u{10000}";
+        let layout = layout(&["k", "v"], &[Collation::Binary, Collation::Binary]);
+        for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+            let _guard = crate::storage::record::enter_text_encoding(TextEncoding::Utf8);
+            let rows = vec![
+                vec![Value::Integer(1), Value::Text(high_bmp.into())],
+                vec![Value::Integer(1), Value::Text(supplementary.into())],
+            ];
+            let result = run_with_encoding(
+                vec![column("k")],
+                vec![
+                    spec("min", Expr::Parenthesized(Box::new(column("v")))),
+                    spec("max", Expr::Parenthesized(Box::new(column("v")))),
+                ],
+                layout.clone(),
+                vec![Collation::Binary],
+                encoding,
+                &[rows],
+            );
+            assert_eq!(
+                result,
+                vec![vec![
+                    Value::Integer(1),
+                    Value::Text(supplementary.into()),
+                    Value::Text(high_bmp.into()),
+                ]]
+            );
+        }
     }
 }
