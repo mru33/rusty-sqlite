@@ -84,6 +84,11 @@ pub struct TableScan {
     source_columns: usize,
     /// Whether the compact source columns need remapping to declared order.
     needs_remap: bool,
+    /// Decoded declared columns, used by the combined prefilter walk.
+    decoded_mask: Vec<bool>,
+    /// Union of decoded and prefilter columns when they can be validated and
+    /// evaluated in one record walk.
+    prefilter_targets: Option<Vec<FieldTarget>>,
     /// Reusable per-row decode buffer, always reset to NULL after a row.
     values: Vec<Value>,
     active_defaults: Vec<(usize, Value)>,
@@ -97,7 +102,7 @@ impl TableScan {
     /// Creates a scan.
     #[must_use]
     pub fn new(spec: ScanSpec) -> Self {
-        let targets = match &spec.decode_columns {
+        let targets: Vec<FieldTarget> = match &spec.decode_columns {
             Some(indices) => indices
                 .iter()
                 .map(|&field| FieldTarget { field, out: field })
@@ -153,7 +158,7 @@ impl TableScan {
             .copied()
             .filter(|index| decoded.get(*index).copied().unwrap_or(false))
             .collect();
-        let real_indices = spec
+        let real_indices: Vec<usize> = spec
             .affinities
             .iter()
             .enumerate()
@@ -163,6 +168,27 @@ impl TableScan {
             })
             .collect();
         let values = vec![Value::Null; spec.columns];
+        let prefilter_targets = spec.prefilter.as_ref().and_then(|prefilter| {
+            let all_targets_in_range = targets
+                .iter()
+                .all(|target| target.out < spec.columns && target.field < spec.columns);
+            let prefilter_columns_decoded = prefilter
+                .columns()
+                .all(|column| decoded.get(column).copied().unwrap_or(false));
+            if !all_targets_in_range || !prefilter_columns_decoded {
+                return None;
+            }
+            let mut fields: Vec<usize> = targets.iter().map(|target| target.field).collect();
+            fields.extend(prefilter.columns());
+            fields.sort_unstable();
+            fields.dedup();
+            Some(
+                fields
+                    .into_iter()
+                    .map(|field| FieldTarget { field, out: field })
+                    .collect(),
+            )
+        });
         Self {
             spec,
             targets,
@@ -170,6 +196,8 @@ impl TableScan {
             column_map,
             source_columns,
             needs_remap,
+            decoded_mask: decoded,
+            prefilter_targets,
             values,
             active_defaults,
             active_aliases,
@@ -192,6 +220,35 @@ fn validate_decoded_text(payload: &[u8], targets: &[FieldTarget]) -> Result<()> 
     })
 }
 
+/// Validates decoded text and evaluates the prefilter in one record walk.
+///
+/// `targets` is the union of the decoded and prefilter columns. The text
+/// check only applies to decoded columns, matching eager decode's error
+/// order for UTF-8 databases.
+fn validate_and_prefilter(
+    payload: &[u8],
+    targets: &[FieldTarget],
+    decoded_mask: &[bool],
+    prefilter: &RecordPrefilter,
+    encoding: TextEncoding,
+) -> Result<bool> {
+    let validate_text = encoding == TextEncoding::Utf8;
+    let mut kept = true;
+    record::visit_fields(payload, targets, |_, raw| {
+        if validate_text
+            && raw.is_text()
+            && decoded_mask.get(raw.field).copied().unwrap_or(false)
+        {
+            std::str::from_utf8(raw.bytes).map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
+        }
+        if !prefilter.may_match(raw.field, &raw, encoding)? {
+            kept = false;
+        }
+        Ok(())
+    })?;
+    Ok(kept)
+}
+
 impl BatchSource for TableScan {
     fn next_batch(&mut self, pager: &mut Pager) -> Result<Option<Batch>> {
         if self.done {
@@ -201,6 +258,9 @@ impl BatchSource for TableScan {
             && start > end
         {
             self.done = true;
+            if !self.spec.name.is_empty() {
+                pager.record_scan(&self.spec.name, None, 0);
+            }
             return Ok(None);
         }
 
@@ -217,6 +277,7 @@ impl BatchSource for TableScan {
         }
         let has_defaults = !self.active_defaults.is_empty();
         let mut row_count = 0usize;
+        let mut visited = 0usize;
         while row_count < batch_rows {
             let Some(row) = cursor.next_row_ref() else {
                 self.done = true;
@@ -229,15 +290,27 @@ impl BatchSource for TableScan {
                 self.done = true;
                 break;
             }
+            visited += 1;
             let payload = payload.as_ref();
             if let Some(prefilter) = &self.spec.prefilter {
                 // Preserve eager decode's first-error behavior, including
                 // invalid UTF-8 in decoded text columns the prefilter does
                 // not inspect.
-                if encoding == TextEncoding::Utf8 {
-                    validate_decoded_text(payload, &self.targets)?;
-                }
-                if !prefilter.matches(payload, encoding)? {
+                let kept = if let Some(prefilter_targets) = &self.prefilter_targets {
+                    validate_and_prefilter(
+                        payload,
+                        prefilter_targets,
+                        &self.decoded_mask,
+                        prefilter,
+                        encoding,
+                    )?
+                } else {
+                    if encoding == TextEncoding::Utf8 {
+                        validate_decoded_text(payload, &self.targets)?;
+                    }
+                    prefilter.matches(payload, encoding)?
+                };
+                if !kept {
                     if let Some(next) = rowid.checked_add(1) {
                         self.next_rowid = Some(next);
                         continue;
@@ -252,9 +325,12 @@ impl BatchSource for TableScan {
             } else {
                 0
             };
-            if let Err(error) =
-                record::decode_projected_with(payload, &self.targets, &mut self.values, encoding)
-            {
+            if let Err(error) = record::decode_projected_with(
+                payload,
+                &self.targets,
+                &mut self.values,
+                encoding,
+            ) {
                 for &index in &self.decoded_indices {
                     self.values[index] = Value::Null;
                 }
@@ -290,15 +366,15 @@ impl BatchSource for TableScan {
             }
         }
 
-        if row_count == 0 {
-            return Ok(None);
-        }
         if !self.spec.name.is_empty() {
             pager.record_scan(
                 &self.spec.name,
                 None,
-                i64::try_from(row_count).unwrap_or(i64::MAX),
+                i64::try_from(visited).unwrap_or(i64::MAX),
             );
+        }
+        if row_count == 0 {
+            return Ok(None);
         }
         if columns.is_empty() {
             return Ok(Some(Batch::from_rows(&vec![Vec::new(); row_count])));
@@ -396,6 +472,224 @@ mod tests {
         });
         let actual = drain(&mut scan, &mut pager).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn scan_covers_all_serial_types() {
+        let db = temp_db("direct-serial-types");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a,b,c,d,e,f,g,h,i,j,k,l);",
+        )
+        .unwrap();
+        let root = root_of(&mut pager, "t");
+        let row1 = record::encode(&[
+            Value::Null,
+            Value::Integer(-1),
+            Value::Integer(-32_768),
+            Value::Integer(-8_388_608),
+            Value::Integer(i64::from(i32::MIN)),
+            Value::Integer(-(1i64 << 39)),
+            Value::Integer(i64::MIN),
+            Value::Real(1.5),
+            Value::Integer(0),
+            Value::Integer(1),
+            Value::Text("héllo".to_owned()),
+            Value::Blob(vec![1, 2, 3]),
+        ]);
+        // Reserved serial types 10 and 11, plus missing trailing fields.
+        let row2 = vec![3, 10, 11];
+        // Zero-length TEXT and BLOB bodies.
+        let row3 = vec![3, 13, 12];
+        // A stored NaN REAL decodes as NULL.
+        let mut row4 = vec![2, 7];
+        row4.extend_from_slice(&f64::NAN.to_be_bytes());
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(1, &row1).unwrap();
+            writer.insert_row(2, &row2).unwrap();
+            writer.insert_row(3, &row3).unwrap();
+            writer.insert_row(4, &row4).unwrap();
+        }
+
+        let mut spec = ScanSpec::new(root, 12);
+        spec.batch_rows = 3;
+        let rows = drain(&mut TableScan::new(spec), &mut pager).unwrap();
+        let nulls = vec![Value::Null; 12];
+        let mut row3_expected = vec![Value::Null; 12];
+        row3_expected[0] = Value::Text(String::new());
+        row3_expected[1] = Value::Blob(Vec::new());
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::Null,
+                    Value::Integer(-1),
+                    Value::Integer(-32_768),
+                    Value::Integer(-8_388_608),
+                    Value::Integer(i64::from(i32::MIN)),
+                    Value::Integer(-(1i64 << 39)),
+                    Value::Integer(i64::MIN),
+                    Value::Real(1.5),
+                    Value::Integer(0),
+                    Value::Integer(1),
+                    Value::Text("héllo".to_owned()),
+                    Value::Blob(vec![1, 2, 3]),
+                ],
+                nulls.clone(),
+                row3_expected,
+                nulls.clone(),
+            ]
+        );
+
+        // Projecting only TEXT/BLOB still reports missing fields as NULL.
+        let mut spec = ScanSpec::new(root, 12);
+        spec.decode_columns = Some(vec![10, 11]);
+        spec.batch_rows = 2;
+        let rows = drain(&mut TableScan::new(spec), &mut pager).unwrap();
+        let mut row1_expected = nulls.clone();
+        row1_expected[10] = Value::Text("héllo".to_owned());
+        row1_expected[11] = Value::Blob(vec![1, 2, 3]);
+        assert_eq!(
+            rows,
+            vec![row1_expected, nulls.clone(), nulls.clone(), nulls]
+        );
+    }
+
+    #[test]
+    fn scan_applies_defaults_aliases_and_real_affinity() {
+        let db = temp_db("direct-fallbacks");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, x REAL, y INTEGER DEFAULT 7); \
+             INSERT INTO t(id, x) VALUES (1, 5), (2, 2.5);",
+        )
+        .unwrap();
+
+        let root = root_of(&mut pager, "t");
+        let mut spec = ScanSpec::new(root, 3);
+        spec.alias_indices = vec![0];
+        spec.affinities = vec![Affinity::Integer, Affinity::Real, Affinity::Integer];
+        spec.defaults = vec![(2, Value::Integer(7))];
+        spec.batch_rows = 1;
+        let rows = drain(&mut TableScan::new(spec), &mut pager).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::Integer(1),
+                    Value::Real(5.0),
+                    Value::Integer(7),
+                ],
+                vec![
+                    Value::Integer(2),
+                    Value::Real(2.5),
+                    Value::Integer(7),
+                ],
+            ]
+        );
+
+        // Decoding only the REAL column still takes the fallback path for
+        // its affinity conversion.
+        let mut spec = ScanSpec::new(root, 3);
+        spec.alias_indices = vec![0];
+        spec.affinities = vec![Affinity::Integer, Affinity::Real, Affinity::Integer];
+        spec.decode_columns = Some(vec![1]);
+        spec.batch_rows = 1;
+        let rows = drain(&mut TableScan::new(spec), &mut pager).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Null, Value::Real(5.0), Value::Null],
+                vec![Value::Null, Value::Real(2.5), Value::Null],
+            ]
+        );
+    }
+
+    fn raw_scan_error(
+        name: &str,
+        payload: &[u8],
+        decode_columns: Option<Vec<usize>>,
+    ) -> Error {
+        let db = temp_db(name);
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a, b, c);").unwrap();
+        let root = root_of(&mut pager, "t");
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(1, payload).unwrap();
+        }
+        let mut spec = ScanSpec::new(root, 3);
+        spec.decode_columns = decode_columns;
+        spec.batch_rows = 1;
+        let mut scan = TableScan::new(spec);
+        drain(&mut scan, &mut pager).unwrap_err()
+    }
+
+    #[test]
+    fn scan_reports_malformed_records() {
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("direct-empty", &[], "truncated varint"),
+            ("direct-zero-header", &[0], "record header size out of range"),
+            ("direct-large-header", &[5, 0], "record header size out of range"),
+            ("direct-truncated", &[2, 4], "record body truncated"),
+            ("direct-truncated-real", &[2, 7, 0, 0], "record body truncated"),
+        ];
+        for (name, payload, expected) in cases {
+            let error = raw_scan_error(name, payload, Some(vec![0]));
+            match error {
+                Error::InvalidDatabase(reason) => assert_eq!(reason, *expected, "{name}"),
+                other => panic!("{name}: unexpected error {other:?}"),
+            }
+        }
+
+        let error = raw_scan_error("direct-invalid-utf8", &[2, 15, 0x80], Some(vec![0]));
+        assert!(
+            matches!(error, Error::Unsupported("non-UTF-8 text")),
+            "{error:?}"
+        );
+        let error = raw_scan_error("direct-invalid-utf8-multi", &[3, 0, 15, 0x80], Some(vec![0, 1]));
+        assert!(
+            matches!(error, Error::Unsupported("non-UTF-8 text")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn scan_reads_utf16_text() {
+        for (tag, pragma, encoding) in [
+            ("le", "UTF-16le", TextEncoding::Utf16Le),
+            ("be", "UTF-16be", TextEncoding::Utf16Be),
+        ] {
+            let db = temp_db(&format!("direct-utf16-{tag}"));
+            {
+                let mut pager = Pager::open_or_create(&db).unwrap();
+                executor::execute_all(
+                    &mut pager,
+                    &format!(
+                        "PRAGMA encoding='{pragma}';
+                         CREATE TABLE t(a TEXT, b INTEGER);
+                         INSERT INTO t VALUES ('héllo', 7), ('x', 2);"
+                    ),
+                )
+                .unwrap();
+            }
+            let mut pager = Pager::open(&db).unwrap();
+            assert_eq!(pager.header().text_encoding, encoding);
+            let root = root_of(&mut pager, "t");
+            let mut spec = ScanSpec::new(root, 2);
+            spec.batch_rows = 1;
+            let rows = drain(&mut TableScan::new(spec), &mut pager).unwrap();
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Value::Text("héllo".to_owned()), Value::Integer(7)],
+                    vec![Value::Text("x".to_owned()), Value::Integer(2)],
+                ]
+            );
+        }
     }
 
     #[test]
@@ -625,6 +919,90 @@ mod tests {
         // Row 6 is skipped, leaving no rows for the final batch.
         assert!(scan.next_batch(&mut pager).unwrap().is_none());
         assert!(scan.done);
+    }
+
+    #[test]
+    fn scan_stats_count_prefilter_skipped_rows() {
+        let db = temp_db("scanstats-skipped");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); \
+             INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6);",
+        )
+        .unwrap();
+
+        let root = root_of(&mut pager, "t");
+        let mut prefilter = RecordPrefilter::new();
+        assert!(prefilter.add_between_int(1, 2, 5, false));
+        let mut spec = ScanSpec::new(root, 2);
+        spec.name = "t".to_owned();
+        spec.alias_indices = vec![0];
+        spec.affinities = vec![Affinity::Integer, Affinity::Integer];
+        spec.batch_rows = 2;
+        spec.prefilter = Some(prefilter);
+        let mut scan = TableScan::new(spec);
+        let rows = drain(&mut scan, &mut pager).unwrap();
+        assert_eq!(rows.len(), 4);
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 6);
+    }
+
+    #[test]
+    fn scan_stats_record_prefiltered_batch_with_no_retained_rows() {
+        let db = temp_db("scanstats-none-retained");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); \
+             INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6);",
+        )
+        .unwrap();
+
+        let root = root_of(&mut pager, "t");
+        let mut prefilter = RecordPrefilter::new();
+        assert!(prefilter.add_between_int(1, 100, 200, false));
+        let mut spec = ScanSpec::new(root, 2);
+        spec.name = "t".to_owned();
+        spec.alias_indices = vec![0];
+        spec.affinities = vec![Affinity::Integer, Affinity::Integer];
+        spec.batch_rows = 2;
+        spec.prefilter = Some(prefilter);
+        let mut scan = TableScan::new(spec);
+        assert!(scan.next_batch(&mut pager).unwrap().is_none());
+        assert!(scan.done);
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 6);
+    }
+
+    #[test]
+    fn scan_stats_record_empty_scan() {
+        let db = temp_db("scanstats-empty");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(x);").unwrap();
+
+        let root = root_of(&mut pager, "t");
+        let mut spec = ScanSpec::new(root, 1);
+        spec.name = "t".to_owned();
+        let mut scan = TableScan::new(spec);
+        assert!(scan.next_batch(&mut pager).unwrap().is_none());
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 0);
     }
 
     fn corrupt_scan(name: &str, payload: &[u8], prefilter: RecordPrefilter) -> Error {
