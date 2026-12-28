@@ -1,7 +1,7 @@
 //! The page cache: a clock-evicting map of page number to shared bytes,
 //! bounded by `PRAGMA cache_size`.
 
-use std::rc::Rc;
+use std::{collections::hash_map::Entry, rc::Rc};
 
 use super::Pager;
 
@@ -103,14 +103,27 @@ impl Pager {
             let Some(page_number) = self.cache_ring.pop_front() else {
                 return false;
             };
-            if !self.cache.contains_key(&page_number) {
-                self.cache_ref.remove(&page_number);
-                continue;
-            }
-            if let Some(referenced) = self.cache_ref.get_mut(&page_number)
-                && *referenced
-            {
-                *referenced = false;
+            // The ring and the cache are kept in step: every insert adds one
+            // ring entry only for a new page, and every eviction removes both.
+            // Looking the page up once in `cache_ref` avoids the extra
+            // membership probe the old code did per clock step.
+            let mut reference = match self.cache_ref.entry(page_number) {
+                Entry::Occupied(entry) => entry,
+                Entry::Vacant(_) => {
+                    // Defensive path for a ring entry whose reference bit is
+                    // gone: keep the dirty-page rule and evict clean bytes.
+                    if self.dirty.contains(&page_number) {
+                        self.cache_ring.push_back(page_number);
+                        continue;
+                    }
+                    if self.cache.remove(&page_number).is_some() {
+                        return true;
+                    }
+                    continue;
+                }
+            };
+            if *reference.get() {
+                *reference.get_mut() = false;
                 self.cache_ring.push_back(page_number);
                 continue;
             }
@@ -122,7 +135,7 @@ impl Pager {
                 continue;
             }
             self.cache.remove(&page_number);
-            self.cache_ref.remove(&page_number);
+            reference.remove();
             return true;
         }
         false
@@ -134,6 +147,8 @@ impl Pager {
         self.cache_ref.clear();
         let mut pages: Vec<u32> = self.cache.keys().copied().collect();
         pages.sort_unstable();
+        self.cache_ring.reserve(pages.len());
+        self.cache_ref.reserve(pages.len());
         for page_number in pages {
             self.cache_ref.insert(page_number, true);
             self.cache_ring.push_back(page_number);
