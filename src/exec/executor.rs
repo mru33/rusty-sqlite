@@ -107,6 +107,227 @@ pub struct QueryResult {
     pub rows: Vec<Vec<Value>>,
 }
 
+/// Receives one result's column names and rows as they are produced.
+///
+/// `columns` is called once before any row. `row` borrows a scratch row that
+/// is only valid for the duration of the call.
+pub trait RowSink {
+    /// Reports the output column names before any row is delivered.
+    fn columns(&mut self, columns: &[String]) -> Result<()>;
+    /// Receives one row; the slice is only valid during this call.
+    fn row(&mut self, values: &[Value]) -> Result<()>;
+}
+
+/// Outcome of [`execute_streaming_with_params`].
+#[derive(Debug)]
+pub enum StreamingOutcome {
+    /// Every row was delivered to the sink.
+    Streamed,
+    /// The statement was not streamable; the complete result is returned.
+    Buffered(QueryResult),
+}
+
+/// Executes one SQL statement with bound parameters, delivering rows to
+/// `sink` when it is a plain vectorized SELECT.
+///
+/// The statement and transaction semantics are identical to
+/// [`execute_with_params`]. Statements outside the streaming fast path return
+/// [`StreamingOutcome::Buffered`] and never call `sink`.
+pub fn execute_streaming_with_params(
+    pager: &mut Pager,
+    sql: &str,
+    params: &Params,
+    sink: &mut dyn RowSink,
+) -> Result<StreamingOutcome> {
+    let mut statement = match parser::parse_statement(sql) {
+        Ok(statement) => statement,
+        Err(err) => {
+            // Comment-only SQL has no statement, matching execute_all_with_params.
+            if parser::parse_statements(sql)?.is_empty() {
+                return Ok(StreamingOutcome::Buffered(QueryResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                }));
+            }
+            return Err(err);
+        }
+    };
+    bind_parameters(&mut statement, params);
+    let _active = enter_statement(ActiveStatement {
+        sql: sql.to_owned(),
+        ncol: streaming_statement_width(pager, &statement),
+        readonly: streaming_statement_readonly(&statement),
+    });
+    let Statement::Select(select) = &statement else {
+        return execute_parsed(pager, &statement).map(StreamingOutcome::Buffered);
+    };
+    pager.begin_exec();
+    let result = execute_select_streaming_guarded(pager, select, sink);
+    pager.end_exec();
+    result
+}
+
+/// Whether a statement only reads the database, for `sqlite_stmt.ro`.
+fn streaming_statement_readonly(statement: &Statement) -> bool {
+    match statement {
+        Statement::Select(_)
+        | Statement::Compound(_)
+        | Statement::Values(_)
+        | Statement::Explain {
+            query_plan: true, ..
+        }
+        | Statement::Begin(_)
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::Release(_)
+        | Statement::RollbackTo(_) => true,
+        Statement::Explain { statement, .. } => streaming_statement_readonly(statement),
+        _ => false,
+    }
+}
+
+/// Result-column count of a statement when it can be known without running
+/// it; used by `sqlite_stmt.ncol`.
+fn streaming_statement_width(pager: &mut Pager, statement: &Statement) -> i64 {
+    match statement {
+        Statement::Select(select) => streaming_select_width(pager, select),
+        Statement::Compound(compound) => compound
+            .parts
+            .first()
+            .map_or(0, |select| streaming_select_width(pager, select)),
+        _ => 0,
+    }
+}
+
+fn streaming_select_width(pager: &mut Pager, select: &Select) -> i64 {
+    if let Some(values) = &select.values {
+        return values.first().map_or(0, |row| row.len() as i64);
+    }
+    let mut width = 0i64;
+    for item in &select.items {
+        match item {
+            SelectItem::Expr { .. } => width += 1,
+            SelectItem::Wildcard(qualifier) => {
+                let mut wildcard = 0i64;
+                for table_ref in &select.from {
+                    let source_name = match &table_ref.source {
+                        TableSource::Table(name)
+                        | TableSource::TableValuedFunction { name, .. } => name.as_str(),
+                        _ => continue,
+                    };
+                    if let Some(qualifier) = qualifier
+                        && !qualifier.eq_ignore_ascii_case(source_name)
+                        && !table_ref
+                            .alias
+                            .as_deref()
+                            .is_some_and(|alias| qualifier.eq_ignore_ascii_case(alias))
+                    {
+                        continue;
+                    }
+                    if let TableSource::Table(name) = &table_ref.source
+                        && let Ok(Some(def)) = pager.table_def(name)
+                    {
+                        wildcard += def.columns.len() as i64;
+                        continue;
+                    }
+                    ensure_builtins();
+                    if let Some(module) = crate::ext::find_module(source_name)
+                        && module.eponymous()
+                        && let Ok(schema) =
+                            vtab::table_schema(pager, module.name(), source_name, &[])
+                    {
+                        wildcard += schema
+                            .columns
+                            .iter()
+                            .filter(|column| column.hidden == crate::ext::Hidden::No)
+                            .count() as i64;
+                    }
+                }
+                width += wildcard;
+            }
+        }
+    }
+    width
+}
+
+fn stream_or_buffer(
+    pager: &mut Pager,
+    select: &Select,
+    sink: &mut dyn RowSink,
+) -> Result<StreamingOutcome> {
+    // Same statement prelude/postlude as dispatch::execute_statement.
+    vtab::fts5_clear_state();
+    pager.exec_check()?;
+    pager.enter_statement();
+    let result = match execute_select_streaming(pager, select, sink) {
+        Ok(Some(())) => Ok(StreamingOutcome::Streamed),
+        Ok(None) => execute_select(pager, select).map(StreamingOutcome::Buffered),
+        Err(err) => Err(err),
+    };
+    let result = match result {
+        Ok(outcome) => sequence::finish_statement(pager).map(|()| outcome),
+        Err(err) => Err(err),
+    };
+    pager.leave_statement();
+    result
+}
+
+fn execute_select_streaming_guarded(
+    pager: &mut Pager,
+    select: &Select,
+    sink: &mut dyn RowSink,
+) -> Result<StreamingOutcome> {
+    // `now` must be the same for every date/time function in the statement.
+    let _now = eval::functions::date::StatementNowGuard::enter();
+    // Shell extension functions keep per-statement state (stmtrand).
+    let _shell_state = eval::functions::shell::StatementStateGuard::enter();
+    // Text comparisons and encodings follow the database's encoding for the
+    // whole statement, including nested subqueries and triggers.
+    let _encoding = record::enter_text_encoding(pager.header().text_encoding);
+
+    if !pager.is_writable() {
+        return stream_or_buffer(pager, select, sink);
+    }
+
+    if !pager.in_transaction() {
+        pager.begin()?;
+        return match stream_or_buffer(pager, select, sink) {
+            Ok(outcome) => {
+                if let Err(err) = finish_statement_foreign_keys(pager)
+                    .and_then(|()| check_commit_foreign_keys_for_commit(pager))
+                {
+                    let _ = pager.rollback();
+                    return Err(err);
+                }
+                pager.commit_transaction()?;
+                Ok(outcome)
+            }
+            Err(err) => {
+                // FAIL keeps the changes the statement already made.
+                match raise_action(&err) {
+                    Some(RaiseAction::Fail) => pager.commit_transaction()?,
+                    Some(RaiseAction::Rollback) => {
+                        let _ = pager.rollback();
+                    }
+                    _ => {
+                        if matches!(conflict_action(&err), Some(ConflictAction::Fail)) {
+                            pager.commit_transaction()?;
+                        } else {
+                            let _ = pager.rollback();
+                        }
+                    }
+                }
+                Err(err)
+            }
+        };
+    }
+
+    // Inside an explicit transaction, SELECTs never write, so they do not
+    // need the statement savepoint.
+    stream_or_buffer(pager, select, sink)
+}
+
 /// A subquery's cached result: column metadata and rows.
 pub(in crate::exec) type CachedSubquery = (Vec<eval::SubqueryColumn>, Vec<Vec<Value>>);
 
@@ -1952,5 +2173,188 @@ mod tests {
                 "{sql} should fall back"
             );
         }
+    }
+
+    #[derive(Default)]
+    struct CollectSink {
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+        fail_on_row: Option<usize>,
+    }
+
+    impl RowSink for CollectSink {
+        fn columns(&mut self, columns: &[String]) -> Result<()> {
+            self.columns = columns.to_vec();
+            Ok(())
+        }
+
+        fn row(&mut self, values: &[Value]) -> Result<()> {
+            if self.fail_on_row == Some(self.rows.len()) {
+                return Err(Error::Message("sink stop".into()));
+            }
+            self.rows.push(values.to_vec());
+            Ok(())
+        }
+    }
+
+    fn seeded_streaming_pager(name: &str) -> Pager {
+        let db = temp_db(name);
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        execute_all(
+            &mut pager,
+            "CREATE TABLE t(a INTEGER, b TEXT);
+             INSERT INTO t VALUES
+                 (1, 'one'), (2, NULL), (3, 'three'), (4, 'four');",
+        )
+        .unwrap();
+        pager
+    }
+
+    #[test]
+    fn streaming_row_sink_matches_buffered_result() {
+        let mut pager = seeded_streaming_pager("streaming-match");
+        for sql in [
+            "SELECT a FROM t;",
+            "SELECT a, b FROM t WHERE a > 1;",
+            "SELECT b, b FROM t;",
+            "SELECT a + 1, b FROM t;",
+        ] {
+            let expected = execute_with_params(&mut pager, sql, &Params::new()).unwrap();
+            let mut sink = CollectSink::default();
+            let outcome =
+                execute_streaming_with_params(&mut pager, sql, &Params::new(), &mut sink).unwrap();
+            assert!(matches!(outcome, StreamingOutcome::Streamed), "{sql}");
+            assert_eq!(sink.columns, expected.columns, "{sql}");
+            assert_eq!(sink.rows, expected.rows, "{sql}");
+        }
+    }
+
+    #[test]
+    fn streaming_falls_back_without_calling_sink() {
+        let mut pager = seeded_streaming_pager("streaming-fallback");
+        for sql in [
+            "SELECT count(*) FROM t;",
+            "SELECT a FROM t ORDER BY a LIMIT 2;",
+            "SELECT a FROM t LIMIT 2;",
+            "SELECT DISTINCT a FROM t;",
+        ] {
+            let expected = execute_with_params(&mut pager, sql, &Params::new()).unwrap();
+            let mut sink = CollectSink::default();
+            let outcome =
+                execute_streaming_with_params(&mut pager, sql, &Params::new(), &mut sink).unwrap();
+            match outcome {
+                StreamingOutcome::Buffered(result) => {
+                    assert_eq!(result.columns, expected.columns, "{sql}");
+                    assert_eq!(result.rows, expected.rows, "{sql}");
+                }
+                StreamingOutcome::Streamed => panic!("{sql} should be buffered"),
+            }
+            assert!(sink.columns.is_empty(), "{sql}");
+            assert!(sink.rows.is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn streaming_handles_comment_only_sql_like_execute_all() {
+        let mut pager = Pager::open_memory().unwrap();
+        let mut sink = CollectSink::default();
+        let outcome =
+            execute_streaming_with_params(&mut pager, "-- comment", &Params::new(), &mut sink)
+                .unwrap();
+        match outcome {
+            StreamingOutcome::Buffered(result) => {
+                assert!(result.columns.is_empty());
+                assert!(result.rows.is_empty());
+            }
+            StreamingOutcome::Streamed => panic!("comment-only SQL should be buffered"),
+        }
+        assert!(sink.columns.is_empty());
+        assert!(sink.rows.is_empty());
+        assert!(
+            execute_all_with_params(&mut pager, "-- comment", &Params::new())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn streaming_sink_error_propagates_and_rolls_back_implicit_transaction() {
+        let mut pager = seeded_streaming_pager("streaming-sink-error");
+        let mut sink = CollectSink {
+            fail_on_row: Some(1),
+            ..CollectSink::default()
+        };
+        let err = execute_streaming_with_params(
+            &mut pager,
+            "SELECT a FROM t;",
+            &Params::new(),
+            &mut sink,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Message(ref message) if message == "sink stop"),
+            "{err}"
+        );
+        assert_eq!(sink.rows.len(), 1);
+        assert!(!pager.in_transaction());
+    }
+
+    #[test]
+    fn streaming_runs_statement_prelude_for_interrupt_and_progress() {
+        use crate::storage::pager::ExecControl;
+
+        for use_progress in [false, true] {
+            let name = if use_progress {
+                "streaming-progress"
+            } else {
+                "streaming-interrupt"
+            };
+            let mut pager = seeded_streaming_pager(name);
+            let control = || ExecControl {
+                interrupted: Box::new(move || !use_progress),
+                progress: if use_progress {
+                    Some(Box::new(move || false))
+                } else {
+                    None
+                },
+                interval: 1,
+                countdown: 0,
+            };
+
+            pager.set_exec_control(Some(control()));
+            let mut sink = CollectSink::default();
+            let err = execute_streaming_with_params(
+                &mut pager,
+                "SELECT a FROM t;",
+                &Params::new(),
+                &mut sink,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Interrupted), "streaming {name}");
+            assert!(sink.columns.is_empty());
+            assert!(sink.rows.is_empty());
+
+            pager.set_exec_control(Some(control()));
+            let err = execute_with_params(&mut pager, "SELECT a FROM t;", &Params::new())
+                .unwrap_err();
+            assert!(matches!(err, Error::Interrupted), "buffered {name}");
+            pager.set_exec_control(None);
+        }
+    }
+
+    #[test]
+    fn streaming_active_statement_metadata_matches_buffered() {
+        let mut pager = Pager::open_memory().unwrap();
+        let sql = "SELECT sql, ncol, ro FROM sqlite_stmt;";
+        let expected = execute_with_params(&mut pager, sql, &Params::new()).unwrap();
+        let mut sink = CollectSink::default();
+        let outcome =
+            execute_streaming_with_params(&mut pager, sql, &Params::new(), &mut sink).unwrap();
+        match outcome {
+            StreamingOutcome::Buffered(result) => assert_eq!(result, expected),
+            StreamingOutcome::Streamed => panic!("sqlite_stmt query should be buffered"),
+        }
+        assert!(sink.columns.is_empty());
+        assert!(sink.rows.is_empty());
     }
 }

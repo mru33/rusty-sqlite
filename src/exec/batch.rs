@@ -227,8 +227,26 @@ impl Batch {
         let Batch {
             columns, selection, ..
         } = self;
-        let width = columns.len();
         rows.reserve(selection.len());
+        if columns.len() == 1 {
+            let column = columns.into_iter().next().expect("one column");
+            match Rc::try_unwrap(column) {
+                Ok(mut values) => {
+                    for physical in selection {
+                        let value =
+                            std::mem::replace(&mut values[physical as usize], Value::Null);
+                        rows.push(vec![value]);
+                    }
+                }
+                Err(values) => {
+                    for physical in selection {
+                        rows.push(vec![values[physical as usize].clone()]);
+                    }
+                }
+            }
+            return;
+        }
+        let width = columns.len();
         // Unwrap columns that we exclusively own so their cells can be moved
         // out below. Shared columns stay behind an `Rc` and are cloned per
         // selected cell, preserving the sharing for the other holders.
@@ -246,6 +264,61 @@ impl Batch {
             }
             rows.push(row);
         }
+    }
+
+    /// Consumes the batch and visits every logical row in order, reusing one
+    /// scratch row buffer instead of allocating a `Vec<Value>` per row.
+    pub fn for_each_row(
+        self,
+        mut visit: impl FnMut(&[Value]) -> crate::error::Result<()>,
+    ) -> crate::error::Result<()> {
+        let Batch {
+            columns, selection, ..
+        } = self;
+        if columns.len() == 1 {
+            let column = columns.into_iter().next().expect("one column");
+            let mut row = Vec::with_capacity(1);
+            match Rc::try_unwrap(column) {
+                Ok(mut values) => {
+                    for physical in selection {
+                        row.clear();
+                        row.push(std::mem::replace(
+                            &mut values[physical as usize],
+                            Value::Null,
+                        ));
+                        visit(&row)?;
+                    }
+                }
+                Err(values) => {
+                    for physical in selection {
+                        row.clear();
+                        row.push(values[physical as usize].clone());
+                        visit(&row)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let width = columns.len();
+        // Unwrap columns that we exclusively own so their cells can be moved
+        // out below. Shared columns stay behind an `Rc` and are cloned per
+        // selected cell, preserving the sharing for the other holders.
+        let mut columns: Vec<Result<Vec<Value>, Rc<Vec<Value>>>> =
+            columns.into_iter().map(Rc::try_unwrap).collect();
+        let mut row = Vec::with_capacity(width);
+        for physical in selection {
+            let physical = physical as usize;
+            row.clear();
+            for column in &mut columns {
+                let value = match column {
+                    Ok(values) => std::mem::replace(&mut values[physical], Value::Null),
+                    Err(values) => values[physical].clone(),
+                };
+                row.push(value);
+            }
+            visit(&row)?;
+        }
+        Ok(())
     }
 
     /// Keeps the logical rows selected by `keep`, intersecting the selection.
@@ -640,5 +713,93 @@ mod tests {
     #[should_panic(expected = "project column out of range")]
     fn into_project_columns_panics_out_of_range() {
         let _ = Batch::from_rows(&rows()).into_project_columns(&[2]);
+    }
+
+    #[test]
+    fn for_each_row_matches_into_rows() {
+        let batch = Batch::from_rows(&rows());
+        let mut visited = Vec::new();
+        batch
+            .clone()
+            .for_each_row(|row| {
+                visited.push(row.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, batch.clone().into_rows());
+
+        let filtered = batch.filter(&[false, true, true]).take(&[0, 1]);
+        let mut visited = Vec::new();
+        filtered
+            .clone()
+            .for_each_row(|row| {
+                visited.push(row.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            visited,
+            vec![rows()[1].clone(), rows()[2].clone()]
+        );
+        assert_eq!(visited, filtered.into_rows());
+    }
+
+    #[test]
+    fn for_each_row_handles_shared_projection_columns() {
+        let batch = Batch::from_rows(&rows());
+        let shared = batch.clone();
+        let projected = batch.into_project_columns(&[1]);
+        assert!(projected.columns.iter().all(|column| Rc::strong_count(column) == 2));
+        let mut visited = Vec::new();
+        projected
+            .for_each_row(|row| {
+                visited.push(row.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            visited,
+            vec![
+                vec![Value::Text("a".into())],
+                vec![Value::Null],
+                vec![Value::Text("c".into())],
+            ]
+        );
+        assert_eq!(shared.rows(), rows());
+    }
+
+    #[test]
+    fn for_each_row_handles_empty_and_zero_width_batches() {
+        let mut visits = 0usize;
+        Batch::from_rows(&[])
+            .for_each_row(|_| {
+                visits += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visits, 0);
+
+        let mut widths = Vec::new();
+        Batch::from_rows(&[vec![], vec![]])
+            .for_each_row(|row| {
+                widths.push(row.len());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(widths, vec![0, 0]);
+    }
+
+    #[test]
+    fn for_each_row_stops_and_propagates_callback_error() {
+        let mut visited = Vec::new();
+        let result = Batch::from_rows(&rows()).for_each_row(|row| {
+            visited.push(row.to_vec());
+            if visited.len() == 2 {
+                return Err(crate::error::Error::Message("stop".into()));
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(crate::error::Error::Message(message)) if message == "stop"));
+        assert_eq!(visited, vec![rows()[0].clone(), rows()[1].clone()]);
     }
 }

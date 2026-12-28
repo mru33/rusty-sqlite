@@ -1223,15 +1223,23 @@ fn project_lazy_row(
 // Vectorized execution
 // ---------------------------------------------------------------------------
 
-/// Runs a SELECT through the vectorized pipeline when it is supported.
+/// The validated inputs shared by the buffered and streaming vectorized
+/// SELECT paths.
+struct VectorSelectPlan {
+    info: TableInfo,
+    layout: ColumnLayout,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+    decode_columns: Option<Vec<usize>>,
+    aggregate_query: bool,
+    has_limit: bool,
+}
+
+/// Runs the vectorized single-table SELECT shape checks once.
 ///
 /// Returns `None` whenever anything is outside the fast path, so the caller
 /// falls back to [`execute_select_scalar`].
 #[allow(clippy::too_many_lines)]
-pub(in crate::exec) fn try_vector_select(
-    pager: &mut Pager,
-    select: &Select,
-) -> Result<Option<QueryResult>> {
+fn prepare_vector_select(pager: &mut Pager, select: &Select) -> Result<Option<VectorSelectPlan>> {
     if select.with.is_some()
         || select.distinct
         || !select.window_defs.is_empty()
@@ -1366,6 +1374,35 @@ pub(in crate::exec) fn try_vector_select(
     }
 
     let decode_columns = vector_decode_columns(select, &info);
+    Ok(Some(VectorSelectPlan {
+        info,
+        layout,
+        bounds,
+        decode_columns,
+        aggregate_query,
+        has_limit,
+    }))
+}
+
+/// Runs a SELECT through the vectorized pipeline when it is supported.
+///
+/// Returns `None` whenever anything is outside the fast path, so the caller
+/// falls back to [`execute_select_scalar`].
+pub(in crate::exec) fn try_vector_select(
+    pager: &mut Pager,
+    select: &Select,
+) -> Result<Option<QueryResult>> {
+    let Some(plan) = prepare_vector_select(pager, select)? else {
+        return Ok(None);
+    };
+    let VectorSelectPlan {
+        info,
+        layout,
+        bounds,
+        decode_columns,
+        aggregate_query,
+        has_limit,
+    } = plan;
     if aggregate_query {
         return vector_aggregate(
             pager,
@@ -1413,6 +1450,37 @@ pub(in crate::exec) fn try_vector_select(
         &layout,
         bounds,
         decode_columns.as_deref(),
+    )
+}
+
+/// Runs a SELECT through the streaming vectorized projection path when it is
+/// supported, delivering rows to `sink` instead of materializing them.
+///
+/// Returns `None` before calling `sink` whenever the query is outside the
+/// streaming fast path, so the caller can execute the ordinary path once.
+pub(in crate::exec) fn execute_select_streaming(
+    pager: &mut Pager,
+    select: &Select,
+    sink: &mut dyn RowSink,
+) -> Result<Option<()>> {
+    check_join_tables(&select.from)?;
+    if !vector_enabled() {
+        return Ok(None);
+    }
+    let Some(plan) = prepare_vector_select(pager, select)? else {
+        return Ok(None);
+    };
+    if plan.aggregate_query || plan.has_limit {
+        return Ok(None);
+    }
+    vector_project_stream(
+        pager,
+        select,
+        &plan.info,
+        &plan.layout,
+        plan.bounds,
+        plan.decode_columns.as_deref(),
+        sink,
     )
 }
 
@@ -1666,6 +1734,38 @@ pub(in crate::exec) fn vector_project(
         projected.into_rows_into(&mut rows);
     }
     Ok(Some(QueryResult { columns, rows }))
+}
+
+pub(in crate::exec) fn vector_project_stream(
+    pager: &mut Pager,
+    select: &Select,
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+    decode_columns: Option<&[usize]>,
+    sink: &mut dyn RowSink,
+) -> Result<Option<()>> {
+    let Some(expressions) = vector_item_expressions(select, info, false) else {
+        return Ok(None);
+    };
+    let columns = output_columns(&vector_source(info), select)?;
+    let project = Project::new(expressions);
+    let mut input = vector_input(info, layout, select.filter.as_ref(), bounds, decode_columns)?;
+
+    sink.columns(&columns)?;
+    while let Some(scanned) = input.scan.next_batch(pager)? {
+        let batch = match &input.filter {
+            Some(filter) => {
+                let filtered = filter.apply(&scanned, &input.layout)?;
+                drop(scanned);
+                filtered
+            }
+            None => scanned,
+        };
+        let projected = project.apply_owned(batch, &input.layout)?;
+        projected.for_each_row(|row| sink.row(row))?;
+    }
+    Ok(Some(()))
 }
 
 fn vector_order_column(select: &Select, columns: &[String], expr: &Expr) -> Option<usize> {

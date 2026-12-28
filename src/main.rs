@@ -306,6 +306,7 @@ fn run_commands(path: &str, commands: &[String]) -> rusty_sqlite::Result<i32> {
         db_filename: path.to_owned(),
         ..Settings::default()
     };
+    settings.stream_list_output = commands.len() == 1 && !commands[0].starts_with('.');
     let mut errors = 0usize;
     for (index, command) in commands.iter().enumerate() {
         settings.error_prefix = Some(format!("argv[{}]:", index + 2));
@@ -436,6 +437,50 @@ fn connection_change_counts(pager: &mut Pager) -> Option<(i64, i64)> {
     }
 }
 
+/// Streams default list-mode rows into the CLI output buffer.
+struct CliStreamSink<'a> {
+    renderer: cli::modes::ListRowRenderer<'a>,
+}
+
+impl<'a> CliStreamSink<'a> {
+    fn new(state: &'a ModeState) -> Self {
+        Self {
+            renderer: cli::modes::ListRowRenderer::new(state),
+        }
+    }
+
+    fn finish(self) {
+        self.renderer.finish();
+    }
+}
+
+impl executor::RowSink for CliStreamSink<'_> {
+    fn columns(&mut self, columns: &[String]) -> rusty_sqlite::Result<()> {
+        self.renderer.begin(columns);
+        Ok(())
+    }
+
+    fn row(&mut self, values: &[Value]) -> rusty_sqlite::Result<()> {
+        self.renderer.push_row(values);
+        Ok(())
+    }
+}
+
+/// Whether this statement can use the streaming default list renderer.
+fn stream_list_enabled(settings: &Settings, explain: bool) -> bool {
+    settings.stream_list_output
+        && !settings.www_active
+        && !explain
+        && settings.mode.mode == Mode::List
+        && settings.mode.text == cli::modes::TextEncoding::Plain
+        && matches!(
+            settings.titles_override.unwrap_or(settings.mode.titles),
+            Titles::No
+        )
+        && settings.mode.char_limit <= 0
+        && !settings.mode.row_count
+}
+
 fn run_statement_inner(
     pager: &mut Pager,
     sql: &str,
@@ -463,11 +508,36 @@ fn run_statement_inner(
         &split_statements
     };
     let mut printed_any = false;
+    let stream_list = stream_list_enabled(settings, explain);
     for &statement in statements {
         let statement = statement.trim_start();
         if let Err(err) = validate_statement_columns(pager, statement) {
             settings.error_context_sql = Some(statement.to_owned());
             return Err(err);
+        }
+        if stream_list {
+            let mut sink = CliStreamSink::new(&settings.mode);
+            let outcome =
+                match executor::execute_streaming_with_params(pager, statement, &params, &mut sink)
+                {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        settings.error_context_sql = Some(statement.to_owned());
+                        return Err(err);
+                    }
+                };
+            match outcome {
+                executor::StreamingOutcome::Streamed => {
+                    printed_any = true;
+                    sink.finish();
+                }
+                executor::StreamingOutcome::Buffered(result) => {
+                    printed_any = true;
+                    // `stream_list` excludes .www and EXPLAIN output.
+                    cli::modes::print_result(&result, &settings.mode, settings.titles_override);
+                }
+            }
+            continue;
         }
         let results = match executor::execute_all_with_params(pager, statement, &params) {
             Ok(results) => results,
@@ -620,6 +690,9 @@ struct TestcaseState {
 struct Settings {
     /// Output mode and its options.
     mode: ModeState,
+    /// Whether the current invocation has a single SQL argument, allowing
+    /// list output to stream rows instead of materializing the result.
+    stream_list_output: bool,
     /// Named modes saved with `.mode --tag`.
     saved_modes: Vec<(String, ModeState)>,
     /// Output mode saved by `.mode --once`.
@@ -712,6 +785,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             mode: ModeState::default(),
+            stream_list_output: false,
             saved_modes: Vec::new(),
             mode_once: None,
             explain: ExplainMode::Auto,
@@ -6849,4 +6923,38 @@ fn valid_layout(names: &[String], columns: usize, screen_width: usize) -> Option
     widths[columns - 1] = width;
     let total: usize = widths.iter().sum::<usize>() + 2 * (columns - 1);
     (total <= screen_width).then_some(widths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_list_enabled_only_for_default_list_output() {
+        let mut settings = Settings::default();
+        assert!(!stream_list_enabled(&settings, false));
+        settings.stream_list_output = true;
+        assert!(stream_list_enabled(&settings, false));
+        assert!(!stream_list_enabled(&settings, true));
+        settings.www_active = true;
+        assert!(!stream_list_enabled(&settings, false));
+        settings.www_active = false;
+        settings.mode.titles = Titles::Yes;
+        assert!(!stream_list_enabled(&settings, false));
+        settings.mode.titles = Titles::No;
+        settings.titles_override = Some(Titles::Always);
+        assert!(!stream_list_enabled(&settings, false));
+        settings.titles_override = None;
+        settings.mode.char_limit = 1;
+        assert!(!stream_list_enabled(&settings, false));
+        settings.mode.char_limit = 0;
+        settings.mode.row_count = true;
+        assert!(!stream_list_enabled(&settings, false));
+        settings.mode.row_count = false;
+        settings.mode.text = cli::modes::TextEncoding::Sql;
+        assert!(!stream_list_enabled(&settings, false));
+        settings.mode.text = cli::modes::TextEncoding::Plain;
+        settings.mode.mode = Mode::Csv;
+        assert!(!stream_list_enabled(&settings, false));
+    }
 }

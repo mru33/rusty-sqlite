@@ -2649,6 +2649,49 @@ fn header_visible(titles: Titles, rows: usize) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn append_list_row(
+    out: &mut Vec<u8>,
+    encoder: &Encoder<'_>,
+    char_limit: i32,
+    plain_text: bool,
+    single_column_plain: bool,
+    col_separator: &[u8],
+    row_separator: &[u8],
+    row: &[Value],
+) {
+    if single_column_plain {
+        match row {
+            [Value::Text(text)] => {
+                append_plain_text(out, text.as_bytes(), encoder.escape);
+            }
+            [value] => encoder.append_value(out, value, char_limit),
+            _ => {
+                for (index, value) in row.iter().enumerate() {
+                    if index > 0 {
+                        out.extend_from_slice(col_separator);
+                    }
+                    encoder.append_value(out, value, char_limit);
+                }
+            }
+        }
+    } else {
+        for (index, value) in row.iter().enumerate() {
+            if index > 0 {
+                out.extend_from_slice(col_separator);
+            }
+            if plain_text
+                && let Value::Text(text) = value
+            {
+                append_plain_text(out, text.as_bytes(), encoder.escape);
+            } else {
+                encoder.append_value(out, value, char_limit);
+            }
+        }
+    }
+    out.extend_from_slice(row_separator);
+}
+
 fn print_list_like(
     result: &executor::QueryResult,
     encoder: &Encoder<'_>,
@@ -2673,40 +2716,18 @@ fn print_list_like(
         out.extend_from_slice(row_separator);
     }
     let plain_text = encoder.text == TextEncoding::Plain && state.char_limit <= 0;
-    if plain_text && result.columns.len() == 1 {
-        for row in &result.rows {
-            match row.as_slice() {
-                [Value::Text(text)] => {
-                    append_plain_text(&mut out, text.as_bytes(), encoder.escape);
-                }
-                [value] => encoder.append_value(&mut out, value, state.char_limit),
-                _ => {
-                    for (index, value) in row.iter().enumerate() {
-                        if index > 0 {
-                            out.extend_from_slice(col_separator);
-                        }
-                        encoder.append_value(&mut out, value, state.char_limit);
-                    }
-                }
-            }
-            out.extend_from_slice(row_separator);
-        }
-    } else {
-        for row in &result.rows {
-            for (index, value) in row.iter().enumerate() {
-                if index > 0 {
-                    out.extend_from_slice(col_separator);
-                }
-                if plain_text
-                    && let Value::Text(text) = value
-                {
-                    append_plain_text(&mut out, text.as_bytes(), encoder.escape);
-                } else {
-                    encoder.append_value(&mut out, value, state.char_limit);
-                }
-            }
-            out.extend_from_slice(row_separator);
-        }
+    let single_column_plain = plain_text && result.columns.len() == 1;
+    for row in &result.rows {
+        append_list_row(
+            &mut out,
+            encoder,
+            state.char_limit,
+            plain_text,
+            single_column_plain,
+            col_separator,
+            row_separator,
+            row,
+        );
     }
     if state.row_count {
         let _ = writeln!(
@@ -2717,6 +2738,69 @@ fn print_list_like(
         );
     }
     write_stdout(&out);
+}
+
+/// Renders list-mode rows incrementally for a streaming statement.
+///
+/// Rows are buffered as rendered bytes and written by [`Self::finish`], so
+/// execution errors still produce no partial output. Headers and row counts
+/// are not rendered; callers only use this for headerless, row-count-free
+/// list output.
+pub struct ListRowRenderer<'a> {
+    encoder: Encoder<'a>,
+    col_separator: &'a [u8],
+    row_separator: &'a [u8],
+    char_limit: i32,
+    plain_text: bool,
+    has_columns: bool,
+    single_column_plain: bool,
+    out: Vec<u8>,
+}
+
+impl<'a> ListRowRenderer<'a> {
+    /// Starts a list-mode renderer for `state`.
+    #[must_use]
+    pub fn new(state: &'a ModeState) -> Self {
+        let encoder = Encoder::new(state);
+        Self {
+            col_separator: state.effective_col_separator().as_bytes(),
+            row_separator: state.effective_row_separator().as_bytes(),
+            char_limit: state.char_limit,
+            plain_text: encoder.text == TextEncoding::Plain && state.char_limit <= 0,
+            encoder,
+            has_columns: false,
+            single_column_plain: false,
+            out: Vec::new(),
+        }
+    }
+
+    /// Records the result's column names before any row is pushed.
+    pub fn begin(&mut self, columns: &[String]) {
+        self.has_columns = !columns.is_empty();
+        self.single_column_plain = self.plain_text && columns.len() == 1;
+    }
+
+    /// Renders one row into the pending output buffer.
+    pub fn push_row(&mut self, row: &[Value]) {
+        if !self.has_columns {
+            return;
+        }
+        append_list_row(
+            &mut self.out,
+            &self.encoder,
+            self.char_limit,
+            self.plain_text,
+            self.single_column_plain,
+            self.col_separator,
+            self.row_separator,
+            row,
+        );
+    }
+
+    /// Writes all rendered rows to the current output stream.
+    pub fn finish(self) {
+        write_stdout(&self.out);
+    }
 }
 
 fn write_json_object(
@@ -3914,4 +3998,46 @@ fn column_has_wide(rows: &[Vec<GridCell>], column: usize) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_row_renderer_matches_list_layout() {
+        let state = ModeState::default();
+        let columns = vec!["a".to_owned(), "b".to_owned()];
+        let mut renderer = ListRowRenderer::new(&state);
+        renderer.begin(&columns);
+        renderer.push_row(&[Value::Text("x".into()), Value::Null]);
+        renderer.push_row(&[Value::Integer(1), Value::Text("y|z".into())]);
+        assert_eq!(renderer.out, b"x|\n1|y|z\n");
+
+        let mut renderer = ListRowRenderer::new(&state);
+        renderer.begin(&[]);
+        renderer.push_row(&[Value::Integer(1)]);
+        assert!(renderer.out.is_empty());
+    }
+
+    #[test]
+    fn list_row_renderer_uses_state_null_and_separators() {
+        let mut state = ModeState::default();
+        state.nullvalue = "NULL".to_owned();
+        state.col_separator = ",".to_owned();
+        state.row_separator = ";".to_owned();
+        let columns = vec!["a".to_owned(), "b".to_owned()];
+        let mut renderer = ListRowRenderer::new(&state);
+        renderer.begin(&columns);
+        renderer.push_row(&[Value::Null, Value::Text("v".into())]);
+        assert_eq!(renderer.out, b"NULL,v;");
+
+        let mut state = ModeState::default();
+        state.row_separator = ";".to_owned();
+        let columns = vec!["a".to_owned()];
+        let mut renderer = ListRowRenderer::new(&state);
+        renderer.begin(&columns);
+        renderer.push_row(&[Value::Text("text".into())]);
+        assert_eq!(renderer.out, b"text;");
+    }
 }
