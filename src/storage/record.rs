@@ -1058,6 +1058,38 @@ pub fn decode_projected_with(
     encoding: TextEncoding,
 ) -> Result<()> {
     let (header_size, varint_len) = read_header_size(payload)?;
+
+    // The overwhelmingly common case is a single requested field (including
+    // every single-column projection and filter). Walk and validate the
+    // header/body once, decoding only that field.
+    if let [target] = targets {
+        if target.out >= out.len() {
+            return Err(Error::InvalidDatabase(
+                "projected decode output slot out of range",
+            ));
+        }
+        let mut header = varint_len;
+        let mut body = header_size;
+        let payload_len = payload.len();
+        let mut field = 0;
+        while header < header_size {
+            let (serial_type, len) = read_serial_type(payload, header, header_size)?;
+            header += len;
+            let end = body
+                .checked_add(serial_size(serial_type))
+                .ok_or(Error::InvalidDatabase("record body size overflow"))?;
+            if end > payload_len {
+                return Err(Error::InvalidDatabase("record body truncated"));
+            }
+            if field == target.field {
+                out[target.out] = decode(serial_type, &payload[body..end], encoding)?;
+            }
+            body = end;
+            field += 1;
+        }
+        return Ok(());
+    }
+
     // Validate every slot once, even for fields the record does not have.
     if targets.iter().any(|target| target.out >= out.len()) {
         return Err(Error::InvalidDatabase(
@@ -1065,8 +1097,27 @@ pub fn decode_projected_with(
         ));
     }
 
+    if targets.is_empty() {
+        let mut header = varint_len;
+        let mut body = header_size;
+        let payload_len = payload.len();
+        while header < header_size {
+            let (serial_type, len) = read_serial_type(payload, header, header_size)?;
+            header += len;
+            let end = body
+                .checked_add(serial_size(serial_type))
+                .ok_or(Error::InvalidDatabase("record body size overflow"))?;
+            if end > payload_len {
+                return Err(Error::InvalidDatabase("record body truncated"));
+            }
+            body = end;
+        }
+        return Ok(());
+    }
+
     let mut header = varint_len;
     let mut body = header_size;
+    let payload_len = payload.len();
     let mut field = 0;
     // Sorted targets (the common identity projection) advance a cursor
     // instead of rescanning the list for every field.
@@ -1077,17 +1128,13 @@ pub fn decode_projected_with(
     while header < header_size {
         let (serial_type, len) = read_serial_type(payload, header, header_size)?;
         header += len;
-        let size = serial_size(serial_type);
         let end = body
-            .checked_add(size)
+            .checked_add(serial_size(serial_type))
             .ok_or(Error::InvalidDatabase("record body size overflow"))?;
-        let bytes = payload
-            .get(body..end)
-            .ok_or(Error::InvalidDatabase("record body truncated"))?;
+        if end > payload_len {
+            return Err(Error::InvalidDatabase("record body truncated"));
+        }
         if sorted {
-            while cursor < targets.len() && targets[cursor].field < field {
-                cursor += 1;
-            }
             let start = cursor;
             while cursor < targets.len() && targets[cursor].field == field {
                 cursor += 1;
@@ -1097,7 +1144,7 @@ pub fn decode_projected_with(
                     &targets[start..cursor],
                     out,
                     serial_type,
-                    bytes,
+                    &payload[body..end],
                     encoding,
                 )?;
             }
@@ -1107,7 +1154,7 @@ pub fn decode_projected_with(
                 field,
                 out,
                 serial_type,
-                bytes,
+                &payload[body..end],
                 encoding,
             )?;
         }
@@ -1130,15 +1177,9 @@ fn assign_targets(
     };
     let value = decode(serial_type, bytes, encoding)?;
     for target in rest {
-        let slot = out.get_mut(target.out).ok_or(Error::InvalidDatabase(
-            "projected decode output slot out of range",
-        ))?;
-        *slot = value.clone();
+        out[target.out] = value.clone();
     }
-    let slot = out.get_mut(first.out).ok_or(Error::InvalidDatabase(
-        "projected decode output slot out of range",
-    ))?;
-    *slot = value;
+    out[first.out] = value;
     Ok(())
 }
 
@@ -1157,15 +1198,9 @@ fn assign_filtered_targets(
     };
     let value = decode(serial_type, bytes, encoding)?;
     for target in matches {
-        let slot = out.get_mut(target.out).ok_or(Error::InvalidDatabase(
-            "projected decode output slot out of range",
-        ))?;
-        *slot = value.clone();
+        out[target.out] = value.clone();
     }
-    let slot = out.get_mut(first.out).ok_or(Error::InvalidDatabase(
-        "projected decode output slot out of range",
-    ))?;
-    *slot = value;
+    out[first.out] = value;
     Ok(())
 }
 
@@ -1271,6 +1306,7 @@ fn encoded_text_len(text: &str, encoding: TextEncoding) -> usize {
 /// UTF-16 follows SQLite's lenient conversion: unpaired surrogates become
 /// U+FFFD and a trailing odd byte is ignored. UTF-8 stays strict and reports
 /// invalid text as [`Error::Unsupported`].
+#[inline]
 pub fn decode_text(bytes: &[u8], encoding: TextEncoding) -> Result<String> {
     match encoding {
         TextEncoding::Utf8 => std::str::from_utf8(bytes)
@@ -1345,6 +1381,7 @@ pub fn compare_records(left: &[u8], right: &[u8]) -> Ordering {
     }
 }
 
+#[inline]
 fn serial_size(serial_type: u64) -> usize {
     match serial_type {
         0 | 8 | 9 | 10 | 11 => 0, // empty, integer 0/1, reserved
@@ -1358,6 +1395,7 @@ fn serial_size(serial_type: u64) -> usize {
     }
 }
 
+#[inline]
 fn decode(serial_type: u64, body: &[u8], encoding: TextEncoding) -> Result<Value> {
     Ok(match serial_type {
         0 | 10 | 11 => Value::Null,
@@ -1382,6 +1420,7 @@ fn decode(serial_type: u64, body: &[u8], encoding: TextEncoding) -> Result<Value
 }
 
 /// Reads a big-endian two's-complement integer of 1 to 8 bytes.
+#[inline]
 fn read_signed_be(bytes: &[u8]) -> i64 {
     match bytes.len() {
         1 => i64::from(bytes[0] as i8),
