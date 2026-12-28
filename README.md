@@ -183,24 +183,24 @@ the page size and reserved space. The CLI uses it for `:memory:`.
 
 ## Performance (baseline)
 
-Measured 2026-12-28 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (release build, 100k rows, same process-per-query model as oracle; both on same machine, load average ~7 under concurrent sessions). Storage measured by building the same 100k-row table in each engine.
+Measured 2026-12-28 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` on commit `7551970` (release build, 100k rows, same process-per-query model as oracle; both on same machine, load average 4.28). Storage measured by building the same 100k-row table in each engine.
 
 | Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
 |---|---:|---:|
-| aggregate count/sum/avg | 12 ms | 16 ms |
-| full scan (text column) | 20 ms | 29 ms |
-| filter (no index) | 11 ms | 15 ms |
-| primary key range | 6 ms | 8 ms |
-| group by value % 100 | 27 ms | **15 ms** |
-| order by text limit 10 | 12 ms | 17 ms |
-| join on rowid | 6 ms | 7 ms |
-| group by with 4 aggregates | 38 ms | **21 ms** |
-| join + group by | 9 ms | 12 ms |
-| wide filter + aggregate | 12 ms | 20 ms |
-| order by with offset | 47 ms | **26 ms** |
-| **Total** | **200 ms** | **186 ms** |
+| aggregate count/sum/avg | 27 ms | **18 ms** |
+| full scan (text column) | 33 ms | **27 ms** |
+| filter (no index) | 16 ms | 18 ms |
+| primary key range | 9 ms | 8 ms |
+| group by value % 100 | 35 ms | **17 ms** |
+| order by text limit 10 | 16 ms | 18 ms |
+| join on rowid | 9 ms | 10 ms |
+| group by with 4 aggregates | 46 ms | **24 ms** |
+| join + group by | 12 ms | 13 ms |
+| wide filter + aggregate | 15 ms | 20 ms |
+| order by with offset | 54 ms | **30 ms** |
+| **Total** | **272 ms** | **203 ms** |
 
-Recent behavior-neutral wins: bounded ORDER BY+LIMIT top-N (`bd7ec17`), streamed/projected table scans (`1a558bd`), vectorized grouped-aggregate ORDER BY path (`select.rs`), join-condition projection fix (`42aa0f5`), single-key group-by fast path (`e1f30c7`), shared btree page reads (`3391588`), lazy ORDER BY+LIMIT projection (`5f77750`), WAL index header caching/recovery (`5d251aa`), CLI output/statement-splitting reductions (`7823883`), ORDER BY window selection (`d44cb60`), GROUP BY direct hash keys/scope reuse (`4ba8553`), rowid join direct probe with projected decode (`b8d01c7`), btree validation bitmap/payload fast path (`8a4c8d6`), direct vector scan columns/projected column sharing (`c000bad`), expression/LIKE fast paths (`8793ad7`), pager read-ahead/WAL page cache (`4199e92`), compiled vector aggregate keys/arguments (`5c1fec9`), projected record decode without field clones (`1f849e9`), vector ORDER BY LIMIT (`76ace4c`), consuming vector projections (`464ebb3`), fused rowid joins into vector aggregates (`022f749`), and further filter/aggregate/parser/CLI optimizations through `0e70ec9`.
+Recent behavior-neutral wins: bounded ORDER BY+LIMIT top-N (`bd7ec17`), streamed/projected table scans (`1a558bd`), vectorized grouped-aggregate ORDER BY path (`select.rs`), join-condition projection fix (`42aa0f5`), single-key group-by fast path (`e1f30c7`), shared btree page reads (`3391588`), lazy ORDER BY+LIMIT projection (`5f77750`), WAL index header caching/recovery (`5d251aa`), CLI output/statement-splitting reductions (`7823883`), ORDER BY window selection (`d44cb60`), GROUP BY direct hash keys/scope reuse (`4ba8553`), rowid join direct probe with projected decode (`b8d01c7`), btree validation bitmap/payload fast path (`8a4c8d6`), direct vector scan columns/projected column sharing (`c000bad`), expression/LIKE fast paths (`8793ad7`), pager read-ahead/WAL page cache (`4199e92`), compiled vector aggregate keys/arguments (`5c1fec9`), projected record decode without field clones (`1f849e9`), vector ORDER BY LIMIT (`76ace4c`), consuming vector projections (`464ebb3`), fused rowid joins into vector aggregates (`022f749`), hash joins (`933160b`, `0f7044c`), streaming vector list output (`0314745`), single-target record decode fast paths (`aebfe97`), and shared grouping/SumState helpers (`cdb51f6`, `7551970`).
 
 WAL-specific measurements (debug test profile, synthetic 67.5 MB WAL with 16,384 frames / 1,024 pages, not part of the CLI table above): `Wal::read` median **1.892 s → 0.358 s**; `WalIndex::recovered` median **4.727 ms → 2.767 ms**; 200,000 `WalIndex::lookup` calls **3.1049 s → 0.6235 s**.
 
