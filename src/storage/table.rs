@@ -32,9 +32,9 @@ pub fn scan(pager: &mut Pager, root_page: u32) -> Result<Vec<(i64, Vec<Value>)>>
     let encoding = pager.header().text_encoding;
     let mut rows = Vec::new();
     let mut cursor = TableCursor::new(pager, root_page)?;
-    while let Some(row) = cursor.next_row() {
+    while let Some(row) = cursor.next_row_ref() {
         let (rowid, payload) = row?;
-        rows.push((rowid, record::parse_with(&payload, encoding)?));
+        rows.push((rowid, record::parse_with(payload.as_ref(), encoding)?));
     }
     Ok(rows)
 }
@@ -53,14 +53,14 @@ pub fn scan_range(
         Some(start) => TableCursor::seek(pager, root_page, start)?,
         None => TableCursor::new(pager, root_page)?,
     };
-    while let Some(row) = cursor.next_row() {
+    while let Some(row) = cursor.next_row_ref() {
         let (rowid, payload) = row?;
         if let Some(end) = end
             && rowid > end
         {
             break;
         }
-        rows.push((rowid, record::parse_with(&payload, encoding)?));
+        rows.push((rowid, record::parse_with(payload.as_ref(), encoding)?));
     }
     Ok(rows)
 }
@@ -70,9 +70,9 @@ pub fn lookup(pager: &mut Pager, root_page: u32, rowid: i64) -> Result<Option<Ve
     check_root_page(pager, root_page)?;
     let encoding = pager.header().text_encoding;
     let mut cursor = TableCursor::seek(pager, root_page, rowid)?;
-    match cursor.next_row() {
+    match cursor.next_row_ref() {
         Some(Ok((found, payload))) if found == rowid => {
-            Ok(Some(record::parse_with(&payload, encoding)?))
+            Ok(Some(record::parse_with(payload.as_ref(), encoding)?))
         }
         Some(Ok(_)) | None => Ok(None),
         Some(Err(err)) => Err(err),
