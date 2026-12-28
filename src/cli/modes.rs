@@ -1930,37 +1930,43 @@ impl<'a> Encoder<'a> {
     }
 
     fn encode_text(&self, text: &str, encoding: TextEncoding) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_text_into(&mut out, text, encoding);
+        out
+    }
+
+    fn encode_text_into(&self, out: &mut Vec<u8>, text: &str, encoding: TextEncoding) {
         let bytes = text.as_bytes();
         let bytes = &bytes[..c_string_len(bytes)];
-        let text = String::from_utf8_lossy(bytes);
-        let mut out = Vec::new();
+        let start = out.len();
         match encoding {
             TextEncoding::Plain => out.extend_from_slice(bytes),
             TextEncoding::Sql => {
+                let text = String::from_utf8_lossy(bytes);
                 let quoted = sql_quote_text(&text, self.escape == Escape::Off);
                 out.extend_from_slice(quoted.as_bytes());
             }
             TextEncoding::Csv => {
-                csv_quote_text(&mut out, bytes, self.col_separator);
+                csv_quote_text(out, bytes, self.col_separator);
             }
             TextEncoding::Html => {
-                html_encode(&mut out, bytes);
+                html_encode(out, bytes);
             }
-            TextEncoding::Tcl => tcl_text(&mut out, bytes),
-            TextEncoding::Json => json_text(&mut out, bytes),
+            TextEncoding::Tcl => tcl_text(out, bytes),
+            TextEncoding::Json => json_text(out, bytes),
             TextEncoding::Relaxed => {
                 if relaxed_ok(bytes, self.null) {
                     out.extend_from_slice(bytes);
                 } else {
+                    let text = String::from_utf8_lossy(bytes);
                     let quoted = sql_quote_text(&text, self.escape == Escape::Off);
                     out.extend_from_slice(quoted.as_bytes());
                 }
             }
         }
         if self.escape != Escape::Off {
-            out = escape_control(&out, self.escape);
+            escape_control_in_place(out, start, self.escape);
         }
-        out
     }
 
     fn encode_blob(&self, bytes: &[u8]) -> Vec<u8> {
@@ -2007,25 +2013,42 @@ impl<'a> Encoder<'a> {
     }
 
     fn render_value(&self, value: &Value, char_limit: i32) -> Vec<u8> {
-        let mut out = match value {
+        let mut out = Vec::new();
+        self.append_value(&mut out, value, char_limit);
+        out
+    }
+
+    fn append_value(&self, out: &mut Vec<u8>, value: &Value, char_limit: i32) {
+        let start = out.len();
+        match value {
             Value::Null => {
                 if self.text == TextEncoding::Html {
-                    let mut encoded = Vec::new();
-                    html_encode(&mut encoded, self.null.as_bytes());
-                    encoded
+                    html_encode(out, self.null.as_bytes());
                 } else {
-                    self.null.as_bytes().to_vec()
+                    out.extend_from_slice(self.null.as_bytes());
                 }
             }
-            Value::Integer(number) => format_integer(*number, self.ifmt).into_bytes(),
-            Value::Real(number) => format_real(*number, self.fpfmt, self.text).into_bytes(),
-            Value::Text(text) => self.encode_text(text, self.text),
-            Value::Blob(bytes) => self.encode_blob(bytes),
-        };
-        if char_limit > 0 && out.len() > char_limit as usize {
-            out = limit_chars(&out, char_limit);
+            Value::Integer(number) => {
+                if let Some(format) = self.ifmt {
+                    out.extend_from_slice(format_integer(*number, Some(format)).as_bytes());
+                } else {
+                    let _ = write!(out, "{number}");
+                }
+            }
+            Value::Real(number) => {
+                out.extend_from_slice(format_real(*number, self.fpfmt, self.text).as_bytes());
+            }
+            Value::Text(text) => self.encode_text_into(out, text, self.text),
+            Value::Blob(bytes) => {
+                let rendered = self.encode_blob(bytes);
+                out.extend_from_slice(&rendered);
+            }
         }
-        out
+        if char_limit > 0 && out.len() - start > char_limit as usize {
+            let limited = limit_chars(&out[start..], char_limit);
+            out.truncate(start);
+            out.extend_from_slice(&limited);
+        }
     }
 
     fn render_title(&self, name: &str, encoding: TextEncoding) -> Vec<u8> {
@@ -2238,6 +2261,24 @@ fn escape_control(bytes: &[u8], escape: Escape) -> Vec<u8> {
         index += 1;
     }
     out
+}
+
+/// Escapes control bytes in `out[start..]` in place, leaving the buffer
+/// untouched when there is nothing to escape (the common case).
+fn escape_control_in_place(out: &mut Vec<u8>, start: usize, escape: Escape) {
+    let bytes = &out[start..];
+    let needs_escape = bytes.iter().enumerate().any(|(index, &byte)| {
+        !(byte > 0x1f
+            || byte == b'\t'
+            || byte == b'\n'
+            || (byte == b'\r' && bytes.get(index + 1) == Some(&b'\n')))
+    });
+    if !needs_escape {
+        return;
+    }
+    let escaped = escape_control(bytes, escape);
+    out.truncate(start);
+    out.extend_from_slice(&escaped);
 }
 
 fn format_integer(number: i64, format: Option<&str>) -> String {
@@ -2560,26 +2601,28 @@ fn print_list_like(
     if result.columns.is_empty() {
         return;
     }
-    let mut out = Vec::new();
+    let col_separator = state.effective_col_separator().as_bytes();
+    let row_separator = state.effective_row_separator().as_bytes();
+    let mut out = Vec::with_capacity(result.rows.len().saturating_mul(16));
     let title_encoding = state.effective_title(state.info().style);
     let show_header = header_visible(titles, result.rows.len());
     if show_header {
         for (index, column) in result.columns.iter().enumerate() {
             if index > 0 {
-                out.extend_from_slice(state.effective_col_separator().as_bytes());
+                out.extend_from_slice(col_separator);
             }
-            out.extend_from_slice(&encoder.render_title(column, title_encoding));
+            encoder.encode_text_into(&mut out, column, title_encoding);
         }
-        out.extend_from_slice(state.effective_row_separator().as_bytes());
+        out.extend_from_slice(row_separator);
     }
     for row in &result.rows {
         for (index, value) in row.iter().enumerate() {
             if index > 0 {
-                out.extend_from_slice(state.effective_col_separator().as_bytes());
+                out.extend_from_slice(col_separator);
             }
-            out.extend_from_slice(&encoder.render_value(value, state.char_limit));
+            encoder.append_value(&mut out, value, state.char_limit);
         }
-        out.extend_from_slice(state.effective_row_separator().as_bytes());
+        out.extend_from_slice(row_separator);
     }
     if state.row_count {
         let _ = writeln!(

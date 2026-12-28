@@ -40,6 +40,10 @@ use rusty_sqlite::{
 
 const USAGE: &str = "usage: rusty-sqlite [options] <database.db> [SQL or .command]...";
 
+/// Capacity of the buffered stdout writers (larger than the 8 KiB default so
+/// batch output needs fewer write syscalls).
+const OUTPUT_BUFFER_SIZE: usize = 64 * 1024;
+
 /// Where shell output currently goes (controlled by `.output`/`.once`).
 enum OutputTarget {
     Stdout(BufWriter<std::io::Stdout>),
@@ -51,7 +55,10 @@ thread_local! {
     /// Buffered output shared by query results and dot-commands, plus the
     /// destination name shown by `.show` (empty means stdout).
     static OUTPUT: RefCell<(OutputTarget, String)> = RefCell::new((
-        OutputTarget::Stdout(BufWriter::new(std::io::stdout())),
+        OutputTarget::Stdout(BufWriter::with_capacity(
+            OUTPUT_BUFFER_SIZE,
+            std::io::stdout(),
+        )),
         String::new(),
     ));
     /// Output captured between `.testcase` and `.check`.
@@ -159,7 +166,10 @@ fn redirect_output(target: &str) -> std::io::Result<()> {
     flush_stdout();
     let (new_target, name) = match target {
         "" | "stdout" => (
-            OutputTarget::Stdout(BufWriter::new(std::io::stdout())),
+            OutputTarget::Stdout(BufWriter::with_capacity(
+                OUTPUT_BUFFER_SIZE,
+                std::io::stdout(),
+            )),
             String::new(),
         ),
         "stderr" => (
@@ -187,7 +197,10 @@ fn reset_output() {
     flush_stdout();
     OUTPUT.with(|out| {
         *out.borrow_mut() = (
-            OutputTarget::Stdout(BufWriter::new(std::io::stdout())),
+            OutputTarget::Stdout(BufWriter::with_capacity(
+                OUTPUT_BUFFER_SIZE,
+                std::io::stdout(),
+            )),
             String::new(),
         );
     });
@@ -412,14 +425,15 @@ fn run_statement_inner(
     let explain = settings.explain != ExplainMode::Off
         && trimmed.starts_with("EXPLAIN")
         && !trimmed.starts_with("EXPLAIN QUERY PLAN");
-    let params = build_params(&settings.parameters);
-    let statements = cli::split_statements(sql);
+    let params = if settings.parameters.is_empty() {
+        Params::new()
+    } else {
+        build_params(&settings.parameters)
+    };
+    let statements = cli::split_statement_slices(sql);
     let mut printed_any = false;
     for statement in statements {
         let statement = statement.trim_start();
-        if !has_sql(statement) {
-            continue;
-        }
         settings.error_context_sql = Some(statement.to_owned());
         validate_statement_columns(pager, statement)?;
         let results = executor::execute_all_with_params(pager, statement, &params)?;

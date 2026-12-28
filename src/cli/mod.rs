@@ -12,8 +12,17 @@ use rusty_sqlite::sql::lexer::{self, Punct, TokenKind};
 /// Splits SQL into statement texts at top-level semicolons. Semicolons inside
 /// strings, comments and trigger bodies do not split.
 pub fn split_statements(sql: &str) -> Vec<String> {
+    split_statement_slices(sql)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Borrowing variant of [`split_statements`] for callers that only read the
+/// statement text.
+pub fn split_statement_slices(sql: &str) -> Vec<&str> {
     let Ok(tokens) = lexer::tokenize(sql) else {
-        return vec![sql.to_owned()];
+        return vec![sql];
     };
     let mut out = Vec::new();
     let mut start = 0;
@@ -65,7 +74,7 @@ pub fn split_statements(sql: &str) -> Vec<String> {
                     raw.trim_end()
                 };
                 if !piece.trim().is_empty() {
-                    out.push(piece.to_owned());
+                    out.push(piece);
                 }
                 start = token.end;
                 saw_create = false;
@@ -87,7 +96,7 @@ pub fn split_statements(sql: &str) -> Vec<String> {
                 .any(|token| !matches!(token.kind, TokenKind::Eof))
         })
     {
-        out.push(rest.to_owned());
+        out.push(rest);
     }
     out
 }
