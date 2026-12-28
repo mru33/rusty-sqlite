@@ -1419,7 +1419,8 @@ pub(in crate::exec) fn try_vector_select(
 ///
 /// Returns `None` when every column has to be decoded: a wildcard, an
 /// unsupported expression, or a name that does not map to a declared column
-/// (such as a rowid pseudo-column or an output alias used in GROUP BY).
+/// (such as a rowid pseudo-column). GROUP BY and ORDER BY aliases and
+/// ordinals are resolved before collecting their columns.
 fn vector_decode_columns(select: &Select, info: &TableInfo) -> Option<Vec<usize>> {
     #[derive(Default)]
     struct Collector {
@@ -1531,13 +1532,19 @@ fn vector_decode_columns(select: &Select, info: &TableInfo) -> Option<Vec<usize>
         collector.add(filter);
     }
     for expr in &select.group_by {
-        collector.add(expr);
+        match resolve_order_expr(expr, select) {
+            Ok(resolved) => collector.add(&resolved),
+            Err(_) => return None,
+        }
     }
     if let Some(having) = &select.having {
         collector.add(having);
     }
     for term in &select.order_by {
-        collector.add(&term.expr);
+        match resolve_order_expr(&term.expr, select) {
+            Ok(resolved) => collector.add(&resolved),
+            Err(_) => return None,
+        }
     }
     if !select.window_defs.is_empty() {
         collector.unsupported = true;
@@ -1604,12 +1611,17 @@ pub(in crate::exec) fn vector_project(
     let mut input = vector_input(info, layout, select.filter.as_ref(), bounds, decode_columns)?;
 
     let mut rows = Vec::new();
-    while let Some(batch) = input.scan.next_batch(pager)? {
+    while let Some(scanned) = input.scan.next_batch(pager)? {
         let batch = match &input.filter {
-            Some(filter) => filter.apply(&batch, &input.layout)?,
-            None => batch,
+            Some(filter) => {
+                let filtered = filter.apply(&scanned, &input.layout)?;
+                drop(scanned);
+                filtered
+            }
+            None => scanned,
         };
-        rows.extend(project.apply(&batch, &input.layout)?.into_rows());
+        let projected = project.apply_owned(batch, &input.layout)?;
+        projected.into_rows_into(&mut rows);
     }
     Ok(Some(QueryResult { columns, rows }))
 }
@@ -1803,7 +1815,10 @@ pub(in crate::exec) fn vector_aggregate(
         Some(having) => Filter::general(having).apply(&grouped, &synthetic)?,
         None => grouped,
     };
-    let mut rows = Project::new(projected).apply(&grouped, &synthetic)?.into_rows();
+    let mut rows = Vec::new();
+    Project::new(projected)
+        .apply_owned(grouped, &synthetic)?
+        .into_rows_into(&mut rows);
     if !select.order_by.is_empty() && !sort_vector_aggregate_rows(select, &columns, &mut rows)? {
         return Ok(None);
     }
@@ -2836,7 +2851,10 @@ fn try_vector_join_aggregate(
     }
 
     let grouped = aggregate.finish()?;
-    let mut rows = Project::new(projected).apply(&grouped, &synthetic)?.into_rows();
+    let mut rows = Vec::new();
+    Project::new(projected)
+        .apply_owned(grouped, &synthetic)?
+        .into_rows_into(&mut rows);
     if !select.order_by.is_empty() && !sort_vector_aggregate_rows(select, &columns, &mut rows)? {
         return Ok(None);
     }
