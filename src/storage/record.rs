@@ -949,6 +949,41 @@ fn format_real(value: f64) -> String {
     out
 }
 
+/// Reads and validates the record header size, returning `(header_size,
+/// varint_len)`.
+#[inline]
+fn read_header_size(payload: &[u8]) -> Result<(usize, usize)> {
+    if let Some(&first) = payload.first()
+        && first < 0x80
+    {
+        let header_size = usize::from(first);
+        if header_size == 0 || header_size > payload.len() {
+            return Err(Error::InvalidDatabase("record header size out of range"));
+        }
+        return Ok((header_size, 1));
+    }
+    let (header_size, varint_len) = varint::read(payload)?;
+    let header_size = usize::try_from(header_size)
+        .map_err(|_| Error::InvalidDatabase("record header too large"))?;
+    if header_size < varint_len || header_size > payload.len() {
+        return Err(Error::InvalidDatabase("record header size out of range"));
+    }
+    Ok((header_size, varint_len))
+}
+
+/// Reads one serial type from the record header.
+///
+/// The caller guarantees `header < header_size <= payload.len()`.
+#[inline]
+fn read_serial_type(payload: &[u8], header: usize, header_size: usize) -> Result<(u64, usize)> {
+    let first = payload[header];
+    if first < 0x80 {
+        Ok((u64::from(first), 1))
+    } else {
+        varint::read(&payload[header..header_size])
+    }
+}
+
 /// Parses a record payload into its values, assuming UTF-8 text.
 pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
     parse_with(payload, TextEncoding::Utf8)
@@ -957,20 +992,16 @@ pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
 /// Parses a record payload into its values, decoding TEXT fields from
 /// `encoding` into UTF-8.
 pub fn parse_with(payload: &[u8], encoding: TextEncoding) -> Result<Vec<Value>> {
-    let (header_size, varint_len) = varint::read(payload)?;
-    let header_size = usize::try_from(header_size)
-        .map_err(|_| Error::InvalidDatabase("record header too large"))?;
-    if header_size < varint_len || header_size > payload.len() {
-        return Err(Error::InvalidDatabase("record header size out of range"));
-    }
+    let (header_size, varint_len) = read_header_size(payload)?;
 
     // Walk the header and body with two cursors: no intermediate Vec of
-    // serial types, and the values are built in one pass.
-    let mut values = Vec::new();
+    // serial types, and the values are built in one pass. Each serial type
+    // takes at least one header byte, so the header bounds the field count.
+    let mut values = Vec::with_capacity((header_size - varint_len).min(64));
     let mut header = varint_len;
     let mut body = header_size;
     while header < header_size {
-        let (serial_type, len) = varint::read(&payload[header..header_size])?;
+        let (serial_type, len) = read_serial_type(payload, header, header_size)?;
         header += len;
         let end = body
             .checked_add(serial_size(serial_type))
@@ -986,18 +1017,13 @@ pub fn parse_with(payload: &[u8], encoding: TextEncoding) -> Result<Vec<Value>> 
 
 /// Number of fields stored in a record payload.
 pub fn field_count(payload: &[u8]) -> Result<usize> {
-    let (header_size, varint_len) = varint::read(payload)?;
-    let header_size = usize::try_from(header_size)
-        .map_err(|_| Error::InvalidDatabase("record header too large"))?;
-    if header_size < varint_len || header_size > payload.len() {
-        return Err(Error::InvalidDatabase("record header size out of range"));
-    }
+    let (header_size, varint_len) = read_header_size(payload)?;
     let mut header = varint_len;
     let mut count = 0;
     while header < header_size {
         // Restrict the serial-type varint to the header, exactly like `parse`:
         // it must never consume the first body byte.
-        let (_, len) = varint::read(&payload[header..header_size])?;
+        let (_, len) = read_serial_type(payload, header, header_size)?;
         header += len;
         count += 1;
     }
@@ -1031,12 +1057,7 @@ pub fn decode_projected_with(
     out: &mut [Value],
     encoding: TextEncoding,
 ) -> Result<()> {
-    let (header_size, varint_len) = varint::read(payload)?;
-    let header_size = usize::try_from(header_size)
-        .map_err(|_| Error::InvalidDatabase("record header too large"))?;
-    if header_size < varint_len || header_size > payload.len() {
-        return Err(Error::InvalidDatabase("record header size out of range"));
-    }
+    let (header_size, varint_len) = read_header_size(payload)?;
     // Validate every slot once, even for fields the record does not have.
     if targets.iter().any(|target| target.out >= out.len()) {
         return Err(Error::InvalidDatabase(
@@ -1054,7 +1075,7 @@ pub fn decode_projected_with(
         .all(|pair| pair[0].field <= pair[1].field);
     let mut cursor = 0;
     while header < header_size {
-        let (serial_type, len) = varint::read(&payload[header..header_size])?;
+        let (serial_type, len) = read_serial_type(payload, header, header_size)?;
         header += len;
         let size = serial_size(serial_type);
         let end = body
@@ -1071,16 +1092,19 @@ pub fn decode_projected_with(
             while cursor < targets.len() && targets[cursor].field == field {
                 cursor += 1;
             }
-            assign_targets(
-                targets[start..cursor].iter(),
-                out,
-                serial_type,
-                bytes,
-                encoding,
-            )?;
+            if start != cursor {
+                assign_targets(
+                    &targets[start..cursor],
+                    out,
+                    serial_type,
+                    bytes,
+                    encoding,
+                )?;
+            }
         } else {
-            assign_targets(
-                targets.iter().filter(|target| target.field == field),
+            assign_filtered_targets(
+                targets,
+                field,
                 out,
                 serial_type,
                 bytes,
@@ -1093,27 +1117,55 @@ pub fn decode_projected_with(
     Ok(())
 }
 
-/// Decodes one field once and writes it to every target slot.
-fn assign_targets<'a>(
-    targets: impl Iterator<Item = &'a FieldTarget>,
+/// Decodes one field once and writes it to every matching target slot.
+fn assign_targets(
+    targets: &[FieldTarget],
     out: &mut [Value],
     serial_type: u64,
     bytes: &[u8],
     encoding: TextEncoding,
 ) -> Result<()> {
-    let mut decoded: Option<Value> = None;
-    for target in targets {
+    let Some((first, rest)) = targets.split_first() else {
+        return Ok(());
+    };
+    let value = decode(serial_type, bytes, encoding)?;
+    for target in rest {
         let slot = out.get_mut(target.out).ok_or(Error::InvalidDatabase(
             "projected decode output slot out of range",
         ))?;
-        *slot = if let Some(value) = &decoded {
-            value.clone()
-        } else {
-            let value = decode(serial_type, bytes, encoding)?;
-            decoded = Some(value.clone());
-            value
-        };
+        *slot = value.clone();
     }
+    let slot = out.get_mut(first.out).ok_or(Error::InvalidDatabase(
+        "projected decode output slot out of range",
+    ))?;
+    *slot = value;
+    Ok(())
+}
+
+/// Like [`assign_targets`], for unsorted target lists.
+fn assign_filtered_targets(
+    targets: &[FieldTarget],
+    field: usize,
+    out: &mut [Value],
+    serial_type: u64,
+    bytes: &[u8],
+    encoding: TextEncoding,
+) -> Result<()> {
+    let mut matches = targets.iter().filter(|target| target.field == field);
+    let Some(first) = matches.next() else {
+        return Ok(());
+    };
+    let value = decode(serial_type, bytes, encoding)?;
+    for target in matches {
+        let slot = out.get_mut(target.out).ok_or(Error::InvalidDatabase(
+            "projected decode output slot out of range",
+        ))?;
+        *slot = value.clone();
+    }
+    let slot = out.get_mut(first.out).ok_or(Error::InvalidDatabase(
+        "projected decode output slot out of range",
+    ))?;
+    *slot = value;
     Ok(())
 }
 
@@ -1331,15 +1383,37 @@ fn decode(serial_type: u64, body: &[u8], encoding: TextEncoding) -> Result<Value
 
 /// Reads a big-endian two's-complement integer of 1 to 8 bytes.
 fn read_signed_be(bytes: &[u8]) -> i64 {
-    let mut value: i64 = 0;
-    for &byte in bytes {
-        value = (value << 8) | i64::from(byte);
+    match bytes.len() {
+        1 => i64::from(bytes[0] as i8),
+        2 => i64::from(i16::from_be_bytes([bytes[0], bytes[1]])),
+        3 => {
+            let raw = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], 0]);
+            i64::from(raw >> 8)
+        }
+        4 => i64::from(i32::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ])),
+        6 => {
+            let raw = u64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], 0, 0,
+            ]);
+            (raw as i64) >> 16
+        }
+        8 => i64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+        _ => {
+            let mut value: i64 = 0;
+            for &byte in bytes {
+                value = (value << 8) | i64::from(byte);
+            }
+            let bits = bytes.len() * 8;
+            if bits < 64 && bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
+                value -= 1 << bits;
+            }
+            value
+        }
     }
-    let bits = bytes.len() * 8;
-    if bits < 64 && bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
-        value -= 1 << bits;
-    }
-    value
 }
 
 #[cfg(test)]
