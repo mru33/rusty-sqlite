@@ -25,7 +25,7 @@ mod cli;
 use cli::modes::{Mode, ModeState, Titles};
 
 use rusty_sqlite::{
-    exec::{executor, params::Params},
+    exec::{eval::functions, executor, params::Params},
     sql::{
         ast::{Statement, TableDef},
         lexer::{Keyword, Punct, TokenKind},
@@ -3632,28 +3632,22 @@ fn is_keyword(name: &str) -> bool {
     )
 }
 
-/// SQLite `LIKE` matching (`%`, `_`, optional escape, ASCII case-insensitive).
+/// SQLite `LIKE` matching through the engine's canonical `like()` function
+/// (`%`, `_`, optional escape, ASCII case-insensitive). Dot-command patterns
+/// follow SQLite's `LIKE` semantics, including its handling of trailing
+/// escapes, collapsed `%` runs and embedded NULs.
 fn like_match(name: &str, pattern: &str, escape: Option<u8>) -> bool {
-    fn helper(name: &[u8], pattern: &[u8], escape: Option<u8>) -> bool {
-        match pattern.split_first() {
-            None => name.is_empty(),
-            Some((byte, rest)) if Some(*byte) == escape => match rest.split_first() {
-                Some((literal, rest)) => {
-                    name.first().is_some_and(|actual| actual == literal)
-                        && helper(&name[1..], rest, escape)
-                }
-                None => name.first() == Some(byte) && helper(&name[1..], &[], escape),
-            },
-            Some((b'%', rest)) => (0..=name.len()).any(|skip| helper(&name[skip..], rest, escape)),
-            Some((b'_', rest)) => !name.is_empty() && helper(&name[1..], rest, escape),
-            Some((expected, rest)) => {
-                name.first()
-                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-                    && helper(&name[1..], rest, escape)
-            }
-        }
+    let mut args = vec![
+        Value::Text(pattern.to_owned()),
+        Value::Text(name.to_owned()),
+    ];
+    if let Some(escape) = escape {
+        args.push(Value::Text(char::from(escape).to_string()));
     }
-    helper(name.as_bytes(), pattern.as_bytes(), escape)
+    matches!(
+        functions::call_scalar("like", &args),
+        Ok(Value::Integer(1))
+    )
 }
 
 /// `.connection [close] [#]`: list, switch to, or close auxiliary
