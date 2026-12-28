@@ -6,6 +6,38 @@ use crate::sql::ast::NullsOrder;
 /// NULLS FIRST/LAST.
 pub(in crate::exec) type OrderTermKey = (Expr, bool, Option<NullsOrder>);
 
+fn compare_order_values(
+    left: &Value,
+    right: &Value,
+    collation: Collation,
+    encoding: TextEncoding,
+    descending: bool,
+    nulls: Option<NullsOrder>,
+) -> Ordering {
+    if let Some(nulls) = nulls {
+        let left_null = left.is_null();
+        let right_null = right.is_null();
+        if left_null != right_null {
+            let ordering = if left_null {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+            return if nulls == NullsOrder::First {
+                ordering
+            } else {
+                ordering.reverse()
+            };
+        }
+    }
+    let ordering = left.sort_cmp_with_encoding(right, collation, encoding);
+    if descending {
+        ordering.reverse()
+    } else {
+        ordering
+    }
+}
+
 pub(in crate::exec) fn compare_order_keys(
     left: &[SortKey],
     right: &[SortKey],
@@ -14,28 +46,14 @@ pub(in crate::exec) fn compare_order_keys(
     for (index, (_, descending, nulls)) in terms.iter().enumerate() {
         let (left_value, collation, encoding) = &left[index];
         let right_value = &right[index].0;
-        if let Some(nulls) = nulls {
-            let left_null = left_value.is_null();
-            let right_null = right_value.is_null();
-            if left_null != right_null {
-                let ordering = if left_null {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                };
-                return if *nulls == NullsOrder::First {
-                    ordering
-                } else {
-                    ordering.reverse()
-                };
-            }
-        }
-        let ordering = left_value.sort_cmp_with_encoding(right_value, *collation, *encoding);
-        let ordering = if *descending {
-            ordering.reverse()
-        } else {
-            ordering
-        };
+        let ordering = compare_order_values(
+            left_value,
+            right_value,
+            *collation,
+            *encoding,
+            *descending,
+            *nulls,
+        );
         if ordering != Ordering::Equal {
             return ordering;
         }
@@ -386,4 +404,324 @@ fn heap_sift_down(
             break;
         }
     }
+}
+
+fn is_rowid_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("rowid")
+        || name.eq_ignore_ascii_case("_rowid_")
+        || name.eq_ignore_ascii_case("oid")
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::exec) enum DirectOrderKey {
+    /// Flat column in the flattened source row.
+    Column {
+        table: usize,
+        col: usize,
+        offset: usize,
+        merged: bool,
+    },
+    /// Rowid of a source table.
+    Rowid { table: usize },
+}
+
+fn table_offset(tables: &[SourceTable], table: usize) -> usize {
+    tables
+        .iter()
+        .take(table)
+        .map(|table| table.columns.len())
+        .sum()
+}
+
+fn strip_value_wrappers(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Collate { expr: inner, .. } | Expr::Parenthesized(inner) => {
+                expr = inner.as_ref();
+            }
+            _ => return expr,
+        }
+    }
+}
+
+/// Resolves a simple ORDER BY column reference to a direct row read.
+///
+/// Returns `None` for expressions that are not plain column references, or
+/// when resolution is ambiguous / would require outer-scope fallback.
+pub(in crate::exec) fn resolve_direct_order_key(
+    expr: &Expr,
+    tables: &[SourceTable],
+) -> Option<DirectOrderKey> {
+    let Expr::Column { table, name } = strip_value_wrappers(expr) else {
+        return None;
+    };
+    if let Some(qualifier) = table {
+        let mut found: Option<DirectOrderKey> = None;
+        for (ti, t) in tables.iter().enumerate() {
+            if !t.name.eq_ignore_ascii_case(qualifier) {
+                continue;
+            }
+            let candidate =
+                if let Some(ci) = t.columns.iter().position(|c| c.eq_ignore_ascii_case(name)) {
+                    Some(DirectOrderKey::Column {
+                        table: ti,
+                        col: ci,
+                        offset: table_offset(tables, ti),
+                        merged: false, // qualified lookup uses raw column value
+                    })
+                } else if is_rowid_name(name) && t.has_rowid {
+                    Some(DirectOrderKey::Rowid { table: ti })
+                } else {
+                    None
+                };
+            if let Some(candidate) = candidate {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(candidate);
+            }
+        }
+        return found;
+    }
+
+    let mut found: Option<DirectOrderKey> = None;
+    for (ti, t) in tables.iter().enumerate() {
+        if let Some(ci) = t.columns.iter().enumerate().position(|(ci, c)| {
+            !t.hidden.get(ci).copied().unwrap_or(false) && c.eq_ignore_ascii_case(name)
+        }) {
+            if found.is_some() {
+                return None;
+            }
+            let merged = t.merged.get(ci).and_then(Option::as_ref).is_some();
+            found = Some(DirectOrderKey::Column {
+                table: ti,
+                col: ci,
+                offset: table_offset(tables, ti),
+                merged,
+            });
+        }
+    }
+    // Unqualified pseudo-rowid lookups fall back to expression evaluation: its
+    // resolution differs for NULL-extended outer-join rows and outer scopes.
+    found
+}
+
+enum DirectKeyValue<'a> {
+    Borrowed(&'a Value),
+    Owned(Value),
+}
+
+impl DirectKeyValue<'_> {
+    fn value(&self) -> &Value {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+fn direct_key_value<'a>(
+    key: DirectOrderKey,
+    tables: &[SourceTable],
+    row: &'a SourceRow,
+) -> DirectKeyValue<'a> {
+    match key {
+        DirectOrderKey::Column {
+            table,
+            col,
+            offset,
+            merged,
+        } => {
+            if merged
+                && let Some(merge) = tables
+                    .get(table)
+                    .and_then(|table| table.merged.get(col))
+                    .and_then(Option::as_ref)
+            {
+                return DirectKeyValue::Owned(merge.eval(&row.values));
+            }
+            row.values.get(offset + col).map_or_else(
+                || DirectKeyValue::Owned(Value::Null),
+                DirectKeyValue::Borrowed,
+            )
+        }
+        DirectOrderKey::Rowid { table } => DirectKeyValue::Owned(
+            row.rowids
+                .get(table)
+                .copied()
+                .flatten()
+                .map_or(Value::Null, Value::Integer),
+        ),
+    }
+}
+
+/// Selects the row indices at sorted positions `offset..offset + limit` using
+/// `cmp`, which must define a total order over `0..len`.
+fn select_indices_by<F>(len: usize, offset: usize, limit: usize, cmp: &mut F) -> Vec<usize>
+where
+    F: FnMut(usize, usize) -> Ordering,
+{
+    if limit == 0 || offset >= len {
+        return Vec::new();
+    }
+    let end = offset.saturating_add(limit).min(len);
+    let take = end - offset;
+    if offset == 0 {
+        if take.saturating_mul(4) < len {
+            return top_n_indices(0..len, take, cmp);
+        }
+        let mut indices: Vec<usize> = (0..len).collect();
+        indices.select_nth_unstable_by(take - 1, |&left, &right| cmp(left, right));
+        indices.truncate(take);
+        indices.sort_unstable_by(|&left, &right| cmp(left, right));
+        return indices;
+    }
+    // Partition once at the first wanted position, then only rank the right
+    // side enough to fill the rest of the window.
+    let mut indices: Vec<usize> = (0..len).collect();
+    indices.select_nth_unstable_by(offset, |&left, &right| cmp(left, right));
+    if end == len {
+        indices[offset..].sort_unstable_by(|&left, &right| cmp(left, right));
+        return indices[offset..].to_vec();
+    }
+    let pivot = indices[offset];
+    if take == 1 {
+        return vec![pivot];
+    }
+    let need = take - 1;
+    let right = &mut indices[offset + 1..];
+    let rest = if need.saturating_mul(4) < right.len() {
+        top_n_indices(right.iter().copied(), need, cmp)
+    } else {
+        right.select_nth_unstable_by(need - 1, |&left, &right| cmp(left, right));
+        let mut picked = right[..need].to_vec();
+        picked.sort_unstable_by(|&left, &right| cmp(left, right));
+        picked
+    };
+    let mut out = Vec::with_capacity(take);
+    out.push(pivot);
+    out.extend(rest);
+    out
+}
+
+fn top_n_indices<I, F>(iter: I, keep: usize, cmp: &mut F) -> Vec<usize>
+where
+    I: IntoIterator<Item = usize>,
+    F: FnMut(usize, usize) -> Ordering,
+{
+    if keep == 0 {
+        return Vec::new();
+    }
+    let mut heap: Vec<usize> = Vec::with_capacity(keep);
+    for index in iter {
+        if heap.len() < keep {
+            heap.push(index);
+            let last = heap.len() - 1;
+            heap_sift_up_indices(&mut heap, last, cmp);
+        } else if cmp(index, heap[0]) == Ordering::Less {
+            heap[0] = index;
+            heap_sift_down_indices(&mut heap, 0, cmp);
+        }
+    }
+    heap.sort_unstable_by(|&left, &right| cmp(left, right));
+    heap
+}
+
+fn heap_sift_up_indices<F>(heap: &mut [usize], mut index: usize, cmp: &mut F)
+where
+    F: FnMut(usize, usize) -> Ordering,
+{
+    while index > 0 {
+        let parent = (index - 1) / 2;
+        if cmp(heap[index], heap[parent]) == Ordering::Greater {
+            heap.swap(index, parent);
+            index = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+fn heap_sift_down_indices<F>(heap: &mut [usize], mut index: usize, cmp: &mut F)
+where
+    F: FnMut(usize, usize) -> Ordering,
+{
+    loop {
+        let left = index * 2 + 1;
+        if left >= heap.len() {
+            break;
+        }
+        let mut largest = left;
+        let right = left + 1;
+        if right < heap.len() && cmp(heap[right], heap[left]) == Ordering::Greater {
+            largest = right;
+        }
+        if cmp(heap[largest], heap[index]) == Ordering::Greater {
+            heap.swap(largest, index);
+            index = largest;
+        } else {
+            break;
+        }
+    }
+}
+
+pub(in crate::exec) fn select_direct_order_indices(
+    source: &Source,
+    eval_rows: &[EvalRow],
+    direct: &[DirectOrderKey],
+    terms: &[OrderTermKey],
+    collations: &[Collation],
+    encoding: TextEncoding,
+    offset: usize,
+    limit: usize,
+) -> Vec<usize> {
+    if limit == 0 || offset >= eval_rows.len() {
+        return Vec::new();
+    }
+    let mut cmp = |left_index: usize, right_index: usize| -> Ordering {
+        if left_index == right_index {
+            return Ordering::Equal;
+        }
+        let left_row = &source.rows[eval_rows[left_index]
+            .row
+            .expect("plain rows have a source row")];
+        let right_row = &source.rows[eval_rows[right_index]
+            .row
+            .expect("plain rows have a source row")];
+        for (index, (_, descending, nulls)) in terms.iter().enumerate() {
+            let key = direct[index];
+            let left_key = direct_key_value(key, &source.tables, left_row);
+            let right_key = direct_key_value(key, &source.tables, right_row);
+            let ordering = compare_order_values(
+                left_key.value(),
+                right_key.value(),
+                collations[index],
+                encoding,
+                *descending,
+                *nulls,
+            );
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        left_index.cmp(&right_index)
+    };
+    select_indices_by(eval_rows.len(), offset, limit, &mut cmp)
+}
+
+pub(in crate::exec) fn select_keyed_indices(
+    keyed: &[(Vec<SortKey>, usize)],
+    terms: &[OrderTermKey],
+    offset: usize,
+    limit: usize,
+) -> Vec<usize> {
+    let mut cmp = |left: usize, right: usize| match compare_order_keys(
+        &keyed[left].0,
+        &keyed[right].0,
+        terms,
+    ) {
+        Ordering::Equal => keyed[left].1.cmp(&keyed[right].1),
+        other => other,
+    };
+    select_indices_by(keyed.len(), offset, limit, &mut cmp)
 }

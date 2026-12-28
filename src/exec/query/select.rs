@@ -201,7 +201,11 @@ pub(in crate::exec) fn execute_select_scalar(
             let mut q = Query::Select(select.clone());
             crate::exec::executor::resolve_query_ctes(&mut q)?;
             if let Query::Select(resolved) = q {
-                return execute_values_rows(pager, resolved.values.as_deref().unwrap_or(rows), outer);
+                return execute_values_rows(
+                    pager,
+                    resolved.values.as_deref().unwrap_or(rows),
+                    outer,
+                );
             }
         }
         return execute_values_rows(pager, rows, outer);
@@ -397,116 +401,80 @@ pub(in crate::exec) fn execute_select_scalar(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let no_windows = item_windows.iter().all(|w| w.is_empty())
-        && order_windows.iter().all(|w| w.is_empty());
+    let no_windows =
+        item_windows.iter().all(|w| w.is_empty()) && order_windows.iter().all(|w| w.is_empty());
     let lazy_limit = if !select.distinct && no_windows {
         limit.map(|l| l.saturating_add(offset))
     } else {
         None
     };
 
+    let preselected = lazy_limit.is_some();
     let mut rows: Vec<KeyedRow> = if let Some(boundary) = lazy_limit {
-        // Fast path: compute ORDER BY keys for all rows but project only the
-        // rows that survive ORDER BY/LIMIT (or natural-order LIMIT).
+        // Fast path: rank rows first and project only the rows that survive
+        // ORDER BY/LIMIT/OFFSET (or natural-order LIMIT/OFFSET).
         if order_terms.is_empty() {
-            // No ORDER BY: keep natural scan order, project only first boundary rows.
-            let take = boundary.min(eval_rows.len());
-            let mut out = Vec::with_capacity(take);
-            for (row_index, eval_row) in eval_rows.iter().take(take).enumerate() {
+            // No ORDER BY: keep natural scan order, project only the wanted window.
+            let end = boundary.min(eval_rows.len());
+            let mut out = Vec::with_capacity(end.saturating_sub(offset));
+            for eval_row in eval_rows.iter().take(end).skip(offset) {
                 pager.exec_check()?;
-                let mut projected = Vec::new();
-                for item in &select.items {
-                    match item {
-                        SelectItem::Wildcard(qualifier) => {
-                            let qualifier = qualifier.as_deref();
-                            if let Some(group) = &eval_row.group {
-                                if let Some(&index) = group.first() {
-                                    projected.extend(visible_row_values_for(
-                                        &source,
-                                        &source.rows[index],
-                                        qualifier,
-                                    )?);
-                                } else {
-                                    let width = wildcard_columns(&source.tables, qualifier)?.len();
-                                    projected.extend(std::iter::repeat_n(Value::Null, width));
-                                }
-                            } else {
-                                let index = eval_row.row.expect("plain rows have a source row");
-                                projected.extend(visible_row_values_for(
-                                    &source,
-                                    &source.rows[index],
-                                    qualifier,
-                                )?);
-                            }
-                        }
-                        SelectItem::Expr { expr, .. } => {
-                            projected.push(eval_eval_row(expr, eval_row, &source, outer, pager)?);
-                        }
-                    }
-                }
-                let _ = row_index;
+                let projected = project_lazy_row(select, eval_row, &source, outer, pager)?;
                 out.push((Vec::new(), projected));
             }
             out
         } else {
-            // ORDER BY + LIMIT: compute keys for all rows, select top boundary,
-            // then project only selected rows.
-            let mut keyed: Vec<(Vec<(Value, Collation, TextEncoding)>, usize)> =
-                Vec::with_capacity(eval_rows.len());
-            for (row_index, eval_row) in eval_rows.iter().enumerate() {
-                pager.exec_check()?;
-                let order_keys = order_terms
-                    .iter()
-                    .zip(&order_collations)
-                    .map(|((expr, _, _), collation)| {
-                        Ok((
-                            eval_eval_row(expr, eval_row, &source, outer, pager)?,
-                            *collation,
-                            pager.header().text_encoding,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                keyed.push((order_keys, row_index));
-            }
-            keyed.sort_by(|(left, _), (right, _)| compare_order_keys(left, right, &order_terms));
-            if keyed.len() > boundary {
-                keyed.truncate(boundary);
-            }
-            let selected = keyed;
-            let mut out = Vec::with_capacity(selected.len());
-            for (order_keys, row_index) in selected {
-                let eval_row = &eval_rows[row_index];
-                let mut projected = Vec::new();
-                for item in &select.items {
-                    match item {
-                        SelectItem::Wildcard(qualifier) => {
-                            let qualifier = qualifier.as_deref();
-                            if let Some(group) = &eval_row.group {
-                                if let Some(&index) = group.first() {
-                                    projected.extend(visible_row_values_for(
-                                        &source,
-                                        &source.rows[index],
-                                        qualifier,
-                                    )?);
-                                } else {
-                                    let width = wildcard_columns(&source.tables, qualifier)?.len();
-                                    projected.extend(std::iter::repeat_n(Value::Null, width));
-                                }
-                            } else {
-                                let index = eval_row.row.expect("plain rows have a source row");
-                                projected.extend(visible_row_values_for(
-                                    &source,
-                                    &source.rows[index],
-                                    qualifier,
-                                )?);
-                            }
-                        }
-                        SelectItem::Expr { expr, .. } => {
-                            projected.push(eval_eval_row(expr, eval_row, &source, outer, pager)?);
-                        }
+            // ORDER BY + LIMIT: select only [offset, offset + limit) in sort
+            // order, then project those rows.
+            let encoding = pager.header().text_encoding;
+            let wanted = limit.unwrap_or(0);
+            let direct_keys: Option<Vec<DirectOrderKey>> = order_terms
+                .iter()
+                .map(|(expr, _, _)| resolve_direct_order_key(expr, &source.tables))
+                .collect();
+            let selected: Vec<usize> =
+                if !aggregate_query && let Some(direct) = direct_keys.as_deref() {
+                    for (expr, _, _) in &order_terms {
+                        validate_explicit_order_collation(expr, pager)?;
                     }
-                }
-                out.push((order_keys, projected));
+                    select_direct_order_indices(
+                        &source,
+                        &eval_rows,
+                        direct,
+                        &order_terms,
+                        &order_collations,
+                        encoding,
+                        offset,
+                        wanted,
+                    )
+                } else {
+                    let mut keyed: Vec<(Vec<SortKey>, usize)> = Vec::with_capacity(eval_rows.len());
+                    for (row_index, eval_row) in eval_rows.iter().enumerate() {
+                        pager.exec_check()?;
+                        let order_keys = order_terms
+                            .iter()
+                            .zip(&order_collations)
+                            .map(|((expr, _, _), collation)| {
+                                Ok((
+                                    eval_eval_row(expr, eval_row, &source, outer, pager)?,
+                                    *collation,
+                                    encoding,
+                                ))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        keyed.push((order_keys, row_index));
+                    }
+                    select_keyed_indices(&keyed, &order_terms, offset, wanted)
+                        .into_iter()
+                        .map(|index| keyed[index].1)
+                        .collect()
+                };
+            let mut out = Vec::with_capacity(selected.len());
+            for row_index in selected {
+                pager.exec_check()?;
+                let eval_row = &eval_rows[row_index];
+                let projected = project_lazy_row(select, eval_row, &source, outer, pager)?;
+                out.push((Vec::new(), projected));
             }
             out
         }
@@ -591,16 +559,61 @@ pub(in crate::exec) fn execute_select_scalar(
         sort_rows_by_keys(&mut rows, &order_terms);
     }
 
-    let rows = rows
-        .into_iter()
-        .skip(offset)
-        .take(limit.unwrap_or(usize::MAX))
-        .map(|(_, row)| row)
-        .collect();
+    let rows = if preselected {
+        rows.into_iter().map(|(_, row)| row).collect()
+    } else {
+        rows.into_iter()
+            .skip(offset)
+            .take(limit.unwrap_or(usize::MAX))
+            .map(|(_, row)| row)
+            .collect()
+    };
     Ok(SelectOutput {
         result: QueryResult { columns, rows },
         columns: column_metas,
     })
+}
+
+/// Projects one row for the lazy ORDER BY/LIMIT path, where no window
+/// substitution is needed.
+fn project_lazy_row(
+    select: &Select,
+    eval_row: &EvalRow,
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<Vec<Value>> {
+    let mut projected = Vec::new();
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard(qualifier) => {
+                let qualifier = qualifier.as_deref();
+                if let Some(group) = &eval_row.group {
+                    if let Some(&index) = group.first() {
+                        projected.extend(visible_row_values_for(
+                            source,
+                            &source.rows[index],
+                            qualifier,
+                        )?);
+                    } else {
+                        let width = wildcard_columns(&source.tables, qualifier)?.len();
+                        projected.extend(std::iter::repeat_n(Value::Null, width));
+                    }
+                } else {
+                    let index = eval_row.row.expect("plain rows have a source row");
+                    projected.extend(visible_row_values_for(
+                        source,
+                        &source.rows[index],
+                        qualifier,
+                    )?);
+                }
+            }
+            SelectItem::Expr { expr, .. } => {
+                projected.push(eval_eval_row(expr, eval_row, source, outer, pager)?);
+            }
+        }
+    }
+    Ok(projected)
 }
 
 // ---------------------------------------------------------------------------
@@ -1153,4 +1166,17 @@ pub(in crate::exec) fn trivial_scalar_select(select: &Select) -> Option<&Expr> {
         return None;
     }
     Some(expr)
+}
+
+/// Validates explicit `COLLATE` names before the direct ORDER BY key path
+/// reads values without evaluating the expression tree.
+fn validate_explicit_order_collation(expr: &Expr, pager: &mut Pager) -> Result<()> {
+    match expr {
+        Expr::Collate { expr, collation } => {
+            resolve_collation(pager, Some(collation.as_str()))?;
+            validate_explicit_order_collation(expr, pager)
+        }
+        Expr::Parenthesized(inner) => validate_explicit_order_collation(inner, pager),
+        _ => Ok(()),
+    }
 }
