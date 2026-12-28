@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use std::collections::HashMap;
 
 pub(in crate::exec) fn lookup_kind(info: &TableInfo, column_index: usize) -> Option<Lookup> {
     if info.alias_indices.contains(&column_index) {
@@ -789,6 +790,364 @@ pub(in crate::exec) fn join_probe_collation(
         .unwrap_or_default()
 }
 
+/// Canonical hash key for one equality operand.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum JoinKeyPart {
+    Integer(i64),
+    Real(u64),
+    Text(String),
+    NoCaseText(String, usize),
+    RTrimText(String),
+    Blob(Vec<u8>),
+}
+
+/// Which side of the join a column reference came from.
+enum JoinColumnRef {
+    Left { global: usize, visible: bool },
+    Right { local: usize, visible: bool },
+}
+
+/// One equality term of a hash join.
+struct HashJoinTerm {
+    left_column: usize,
+    left_visible: bool,
+    right_column: usize,
+    right_visible: bool,
+    left_conversion: Option<Affinity>,
+    right_conversion: Option<Affinity>,
+    collation: Collation,
+}
+
+#[derive(Clone, Copy)]
+enum JoinKeySide {
+    Left,
+    Right,
+}
+
+/// Whether a collation can be canonicalized into an equality-preserving key.
+fn is_hashable_collation(collation: Collation) -> bool {
+    matches!(
+        collation,
+        Collation::Binary | Collation::NoCase | Collation::RTrim
+    )
+}
+
+/// Canonicalizes a value into a hashable, SQLite-equality-preserving key part.
+///
+/// Returns `None` for NULL and NaN, which never compare equal. Integral reals
+/// within the integer range fold to the matching integer so `1 = 1.0` shares
+/// a bucket.
+#[allow(clippy::float_cmp)]
+fn hash_join_key_part(value: &Value, collation: Collation) -> Option<JoinKeyPart> {
+    match value {
+        Value::Null => None,
+        Value::Integer(integer) => Some(JoinKeyPart::Integer(*integer)),
+        Value::Real(real) => {
+            if real.is_nan() {
+                return None;
+            }
+            if *real >= i64::MIN as f64 && *real < i64::MAX as f64 {
+                let integer = *real as i64;
+                if *real == integer as f64 {
+                    return Some(JoinKeyPart::Integer(integer));
+                }
+            }
+            Some(JoinKeyPart::Real(real.to_bits()))
+        }
+        Value::Text(text) => match collation {
+            Collation::Binary => Some(JoinKeyPart::Text(text.clone())),
+            Collation::NoCase => {
+                let bytes = text.as_bytes();
+                let end = bytes
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .unwrap_or(bytes.len());
+                let lowered = bytes[..end]
+                    .iter()
+                    .map(|byte| byte.to_ascii_lowercase())
+                    .collect();
+                let prefix = String::from_utf8(lowered).ok()?;
+                Some(JoinKeyPart::NoCaseText(prefix, bytes.len()))
+            }
+            Collation::RTrim => Some(JoinKeyPart::RTrimText(
+                text.trim_end_matches(' ').to_owned(),
+            )),
+            Collation::Decimal | Collation::Uint | Collation::Custom(_) => None,
+        },
+        Value::Blob(blob) => Some(JoinKeyPart::Blob(blob.clone())),
+    }
+}
+
+/// Computes the hash key of one row on one side of the join.
+fn row_hash_key(
+    row: &SourceRow,
+    terms: &[HashJoinTerm],
+    side: JoinKeySide,
+    tables: &[SourceTable],
+) -> Option<Vec<JoinKeyPart>> {
+    let mut key = Vec::with_capacity(terms.len());
+    for term in terms {
+        let (column, visible, conversion) = match side {
+            JoinKeySide::Left => (term.left_column, term.left_visible, term.left_conversion),
+            JoinKeySide::Right => (term.right_column, term.right_visible, term.right_conversion),
+        };
+        let value = if visible {
+            visible_value(tables, &row.values, column)
+        } else {
+            row.values.get(column).cloned().unwrap_or(Value::Null)
+        };
+        let value = eval::apply_optional_affinity(value, conversion);
+        key.push(hash_join_key_part(&value, term.collation)?);
+    }
+    Some(key)
+}
+
+/// Classifies a plain column expression as a left or right join column.
+///
+/// Anything else (expressions, rowid pseudo-columns, outer references, or
+/// ambiguous unqualified names) returns `None` so the caller falls back to
+/// the general nested-loop join.
+fn classify_join_column(
+    expr: &Expr,
+    left_tables: &[SourceTable],
+    right_table: &SourceTable,
+) -> Option<JoinColumnRef> {
+    let Expr::Column { table, name } = expr else {
+        return None;
+    };
+    let mut matches = 0usize;
+    let mut found = None;
+    let mut offset = 0usize;
+    if let Some(qualifier) = table {
+        for source in left_tables {
+            if source.name.eq_ignore_ascii_case(qualifier)
+                && let Some(local) = source
+                    .columns
+                    .iter()
+                    .position(|column| column.eq_ignore_ascii_case(name))
+            {
+                matches += 1;
+                found = Some(JoinColumnRef::Left {
+                    global: offset + local,
+                    visible: false,
+                });
+            }
+            offset += source.columns.len();
+        }
+        if right_table.name.eq_ignore_ascii_case(qualifier)
+            && let Some(local) = right_table
+                .columns
+                .iter()
+                .position(|column| column.eq_ignore_ascii_case(name))
+        {
+            matches += 1;
+            found = Some(JoinColumnRef::Right {
+                local,
+                visible: false,
+            });
+        }
+    } else {
+        for source in left_tables {
+            if let Some(local) = source
+                .columns
+                .iter()
+                .enumerate()
+                .find(|(index, column)| {
+                    source.is_visible(*index) && column.eq_ignore_ascii_case(name)
+                })
+                .map(|(index, _)| index)
+            {
+                matches += 1;
+                found = Some(JoinColumnRef::Left {
+                    global: offset + local,
+                    visible: true,
+                });
+            }
+            offset += source.columns.len();
+        }
+        if let Some(local) = right_table
+            .columns
+            .iter()
+            .enumerate()
+            .find(|(index, column)| {
+                right_table.is_visible(*index) && column.eq_ignore_ascii_case(name)
+            })
+            .map(|(index, _)| index)
+        {
+            matches += 1;
+            found = Some(JoinColumnRef::Right {
+                local,
+                visible: true,
+            });
+        }
+    }
+    if matches == 1 { found } else { None }
+}
+
+/// Plans a hash join when the join condition is a conjunction of plain-column
+/// equalities with hashable collations. Anything else falls back.
+fn plan_hash_join(
+    left_tables: &[SourceTable],
+    right_tables: &[SourceTable],
+    tables: &[SourceTable],
+    on: Option<&Expr>,
+    pairs: &[UsingPair],
+    outer: Option<&RowContext<'_>>,
+) -> Option<Vec<HashJoinTerm>> {
+    let [right_table] = right_tables else {
+        return None;
+    };
+    let left_width = column_count(left_tables);
+    let scope = metadata_scope(tables);
+    let context = RowContext::nested(&scope, outer);
+    let mut terms = Vec::new();
+    if let Some(on) = on {
+        for conjunct in split_conjuncts(on) {
+            let Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } = conjunct
+            else {
+                return None;
+            };
+            let left_ref = classify_join_column(left, left_tables, right_table);
+            let right_ref = classify_join_column(right, left_tables, right_table);
+            let (left_column, left_visible, right_column, right_visible) =
+                match (left_ref, right_ref) {
+                    (
+                        Some(JoinColumnRef::Left {
+                            global,
+                            visible: left_visible,
+                        }),
+                        Some(JoinColumnRef::Right {
+                            local,
+                            visible: right_visible,
+                        }),
+                    )
+                    | (
+                        Some(JoinColumnRef::Right {
+                            local,
+                            visible: right_visible,
+                        }),
+                        Some(JoinColumnRef::Left {
+                            global,
+                            visible: left_visible,
+                        }),
+                    ) => (global, left_visible, local, right_visible),
+                    _ => return None,
+                };
+            let left_affinity = eval::expression_affinity(left, &context);
+            let right_affinity = eval::expression_affinity(right, &context);
+            let (left_conversion, right_conversion) =
+                eval::affinity_pair(left_affinity, right_affinity);
+            let collation = eval::comparison_collation(left, right, &context);
+            if !is_hashable_collation(collation) {
+                return None;
+            }
+            terms.push(HashJoinTerm {
+                left_column,
+                left_visible,
+                right_column,
+                right_visible,
+                left_conversion,
+                right_conversion,
+                collation,
+            });
+        }
+    } else if !pairs.is_empty() {
+        for pair in pairs {
+            let (left_table, left_column) = locate_column(left_tables, pair.left);
+            let right_local = pair.right.checked_sub(left_width)?;
+            if right_local >= right_table.columns.len() {
+                return None;
+            }
+            let declared_left = left_tables[left_table].affinities.get(left_column).copied();
+            let declared_right = right_table.affinities.get(right_local).copied();
+            let (left_cross, right_cross) = eval::affinity_pair(declared_left, declared_right);
+            if !is_hashable_collation(pair.collation) {
+                return None;
+            }
+            terms.push(HashJoinTerm {
+                left_column: pair.left,
+                left_visible: true,
+                right_column: right_local,
+                right_visible: false,
+                left_conversion: left_cross.or(declared_left),
+                right_conversion: right_cross.or(declared_right),
+                collation: pair.collation,
+            });
+        }
+    } else {
+        return None;
+    }
+    if terms.is_empty() { None } else { Some(terms) }
+}
+
+/// Runs the hash join, preserving the nested-loop join's output row order.
+fn run_hash_join(
+    left_rows: &[SourceRow],
+    left_tables: &[SourceTable],
+    right_rows: &[SourceRow],
+    right_tables: &[SourceTable],
+    terms: &[HashJoinTerm],
+    join: JoinKind,
+) -> Vec<SourceRow> {
+    let left_width = column_count(left_tables);
+    let right_width = column_count(right_tables);
+    let right_table_count = right_tables.len();
+    let left_table_count = left_tables.len();
+    let is_left = matches!(join, JoinKind::Left | JoinKind::Full);
+    let is_right = matches!(join, JoinKind::Right | JoinKind::Full);
+
+    let mut index: HashMap<Vec<JoinKeyPart>, Vec<usize>> = HashMap::with_capacity(right_rows.len());
+    for (right_index, right_row) in right_rows.iter().enumerate() {
+        if let Some(key) = row_hash_key(right_row, terms, JoinKeySide::Right, right_tables) {
+            index.entry(key).or_default().push(right_index);
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut right_matched = vec![false; right_rows.len()];
+    for left_row in left_rows {
+        let matches = row_hash_key(left_row, terms, JoinKeySide::Left, left_tables)
+            .and_then(|key| index.get(&key))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut matched = false;
+        for &right_index in matches {
+            let right_row = &right_rows[right_index];
+            let mut values = left_row.values.clone();
+            values.extend(right_row.values.iter().cloned());
+            let mut rowids = left_row.rowids.clone();
+            rowids.extend(right_row.rowids.iter().copied());
+            rows.push(SourceRow { values, rowids });
+            matched = true;
+            right_matched[right_index] = true;
+        }
+        if !matched && is_left {
+            let mut values = left_row.values.clone();
+            values.extend(std::iter::repeat_n(Value::Null, right_width));
+            let mut rowids = left_row.rowids.clone();
+            rowids.extend(std::iter::repeat_n(None, right_table_count));
+            rows.push(SourceRow { values, rowids });
+        }
+    }
+    if is_right {
+        for (right_index, right_row) in right_rows.iter().enumerate() {
+            if right_matched[right_index] {
+                continue;
+            }
+            let mut values = vec![Value::Null; left_width];
+            values.extend(right_row.values.iter().cloned());
+            let mut rowids = vec![None; left_table_count];
+            rowids.extend(right_row.rowids.iter().copied());
+            rows.push(SourceRow { values, rowids });
+        }
+    }
+    rows
+}
+
 /// Nested-loop join of `right` into `left`.
 pub(in crate::exec) fn join(
     mut left: Source,
@@ -811,6 +1170,28 @@ pub(in crate::exec) fn join(
     tables.extend(right.tables);
 
     let mut rows = Vec::new();
+    if let Some(terms) = plan_hash_join(
+        &tables[..left_table_count],
+        &tables[left_table_count..],
+        &tables,
+        on.as_ref(),
+        &pairs,
+        outer,
+    ) {
+        rows = run_hash_join(
+            &left.rows,
+            &tables[..left_table_count],
+            &right.rows,
+            &tables[left_table_count..],
+            &terms,
+            table_ref.join,
+        );
+        apply_merges(&mut tables, &pairs, table_ref.join);
+        left.tables = tables;
+        left.rows = rows;
+        return Ok(left);
+    }
+
     let mut right_matched = vec![false; right.rows.len()];
     for left_row in &left.rows {
         let mut matched = false;
@@ -861,4 +1242,237 @@ pub(in crate::exec) fn join(
     left.tables = tables;
     left.rows = rows;
     Ok(left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(pager: &mut Pager, sql: &str) {
+        crate::exec::executor::execute_all(pager, sql).unwrap();
+    }
+
+    fn query(pager: &mut Pager, sql: &str) -> String {
+        crate::exec::executor::execute(pager, sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(Value::to_cli_string)
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn check_queries(pager: &mut Pager, queries: &[(&str, &str)]) {
+        for (sql, expected) in queries {
+            assert_eq!(&query(pager, sql), expected, "query: {sql}");
+        }
+    }
+
+    #[test]
+    fn hash_join_key_preserves_equality() {
+        assert_eq!(hash_join_key_part(&Value::Null, Collation::Binary), None);
+        assert_eq!(
+            hash_join_key_part(&Value::Real(f64::NAN), Collation::Binary),
+            None
+        );
+        assert_eq!(
+            hash_join_key_part(&Value::Integer(1), Collation::Binary),
+            hash_join_key_part(&Value::Real(1.0), Collation::Binary)
+        );
+        assert_eq!(
+            hash_join_key_part(&Value::Integer(0), Collation::Binary),
+            hash_join_key_part(&Value::Real(-0.0), Collation::Binary)
+        );
+        assert_eq!(
+            hash_join_key_part(&Value::Integer(i64::MIN), Collation::Binary),
+            hash_join_key_part(&Value::Real(i64::MIN as f64), Collation::Binary)
+        );
+        assert_ne!(
+            hash_join_key_part(&Value::Integer(1), Collation::Binary),
+            hash_join_key_part(&Value::Text("1".to_owned()), Collation::Binary)
+        );
+        assert_eq!(
+            hash_join_key_part(&Value::Text("Abc".to_owned()), Collation::NoCase),
+            hash_join_key_part(&Value::Text("aBC".to_owned()), Collation::NoCase)
+        );
+        // SQLite's NOCASE comparison stops at a NUL in the left operand but
+        // still requires equal lengths, so bytes after it do not distinguish.
+        assert_eq!(
+            hash_join_key_part(&Value::Text("a\0b".to_owned()), Collation::NoCase),
+            hash_join_key_part(&Value::Text("A\0c".to_owned()), Collation::NoCase)
+        );
+        assert_ne!(
+            hash_join_key_part(&Value::Text("a\0b".to_owned()), Collation::NoCase),
+            hash_join_key_part(&Value::Text("A\0bc".to_owned()), Collation::NoCase)
+        );
+        assert_eq!(
+            hash_join_key_part(&Value::Text("a ".to_owned()), Collation::RTrim),
+            hash_join_key_part(&Value::Text("a".to_owned()), Collation::RTrim)
+        );
+        assert_eq!(
+            hash_join_key_part(&Value::Text("1".to_owned()), Collation::Decimal),
+            None
+        );
+    }
+
+    #[test]
+    fn hash_join_end_to_end_kinds_duplicates_nulls_and_composite_keys() {
+        let mut pager = Pager::open_memory().unwrap();
+        setup(
+            &mut pager,
+            "CREATE TABLE l(id INTEGER, k INTEGER, a INTEGER, b INTEGER, v TEXT);
+             CREATE TABLE r(id INTEGER, k INTEGER, a INTEGER, b INTEGER, w TEXT);
+             INSERT INTO l VALUES
+               (1, 1, 1, 1, 'l1'), (2, 1, 1, 2, 'l2'),
+               (3, NULL, 1, 1, 'l3'), (4, 2, 2, 1, 'l4'),
+               (5, 9, 9, 9, 'l5');
+             INSERT INTO r VALUES
+               (10, 1, 1, 1, 'r10'), (11, 1, 1, 2, 'r11'),
+               (12, 2, 2, 1, 'r12'), (13, NULL, 2, 2, 'r13'),
+               (14, 3, 3, 3, 'r14');
+             CREATE TABLE ni(id INTEGER, k);
+             CREATE TABLE nr(id INTEGER, k);
+             INSERT INTO ni VALUES (1, 1), (2, 1);
+             INSERT INTO nr VALUES (10, 1.0), (11, 2.0);",
+        );
+        check_queries(
+            &mut pager,
+            &[
+                (
+                    "SELECT l.id, r.id FROM l JOIN r ON l.k = r.k",
+                    "1|10\n1|11\n2|10\n2|11\n4|12",
+                ),
+                (
+                    "SELECT l.id, r.id FROM l LEFT JOIN r ON l.k = r.k",
+                    "1|10\n1|11\n2|10\n2|11\n3|\n4|12\n5|",
+                ),
+                (
+                    "SELECT l.id, r.id FROM l RIGHT JOIN r ON l.k = r.k",
+                    "1|10\n1|11\n2|10\n2|11\n4|12\n|13\n|14",
+                ),
+                (
+                    "SELECT l.id, r.id FROM l FULL JOIN r ON l.k = r.k",
+                    "1|10\n1|11\n2|10\n2|11\n3|\n4|12\n5|\n|13\n|14",
+                ),
+                (
+                    "SELECT l.id, r.id FROM l JOIN r ON l.a = r.a AND l.b = r.b",
+                    "1|10\n2|11\n3|10\n4|12",
+                ),
+                (
+                    "SELECT l.id, r.id FROM l JOIN r ON l.b = r.b AND l.a = r.a",
+                    "1|10\n2|11\n3|10\n4|12",
+                ),
+                (
+                    "SELECT ni.id, nr.id FROM ni JOIN nr ON ni.k = nr.k",
+                    "1|10\n2|10",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn hash_join_end_to_end_using_natural_collations_and_affinity() {
+        let mut pager = Pager::open_memory().unwrap();
+        setup(
+            &mut pager,
+            "CREATE TABLE lk(id INTEGER, k INTEGER, v TEXT);
+             CREATE TABLE rk(id INTEGER, k INTEGER, w TEXT);
+             INSERT INTO lk VALUES
+               (1, 1, 'a'), (2, 1, 'b'), (3, NULL, 'c'), (4, 2, 'd');
+             INSERT INTO rk VALUES
+               (10, 1, 'x'), (11, 1, 'y'), (12, 2, 'z'),
+               (13, NULL, 'q'), (14, 3, 'p');
+             CREATE TABLE nleft(k INTEGER, v TEXT);
+             CREATE TABLE nright(k INTEGER, w TEXT);
+             INSERT INTO nleft VALUES (1, 'a'), (1, 'b'), (NULL, 'c'), (2, 'd');
+             INSERT INTO nright VALUES
+               (1, 'x'), (1, 'y'), (2, 'z'), (NULL, 'q'), (3, 'p');
+             CREATE TABLE ln(id INTEGER, k TEXT COLLATE NOCASE);
+             CREATE TABLE rn(id INTEGER, k TEXT);
+             INSERT INTO ln VALUES (1, 'Abc'), (2, 'x'), (3, 'zzz');
+             INSERT INTO rn VALUES (10, 'aBC'), (11, 'X'), (12, 'qqq');
+             CREATE TABLE lt(id INTEGER, k TEXT COLLATE RTRIM);
+             CREATE TABLE rt(id INTEGER, k TEXT);
+             INSERT INTO lt VALUES (1, 'a '), (2, 'b  '), (3, 'c');
+             INSERT INTO rt VALUES (10, 'a'), (11, 'b'), (12, 'd');
+             CREATE TABLE ta(id INTEGER, k TEXT);
+             CREATE TABLE tb(id INTEGER, k INTEGER);
+             INSERT INTO ta VALUES (1, '10'), (2, '20'), (3, 'x'), (4, NULL);
+             INSERT INTO tb VALUES (10, 10), (20, 20), (30, NULL);
+             CREATE TABLE ld(id INTEGER, k TEXT COLLATE DECIMAL);
+             CREATE TABLE rd(id INTEGER, k TEXT);
+             INSERT INTO ld VALUES (1, '10'), (2, '010'), (3, '2'), (4, 'x');
+             INSERT INTO rd VALUES (10, '10'), (11, '2.0');",
+        );
+        check_queries(
+            &mut pager,
+            &[
+                (
+                    "SELECT lk.id, rk.id FROM lk JOIN rk USING(k)",
+                    "1|10\n1|11\n2|10\n2|11\n4|12",
+                ),
+                (
+                    "SELECT lk.id, rk.id FROM lk LEFT JOIN rk USING(k)",
+                    "1|10\n1|11\n2|10\n2|11\n3|\n4|12",
+                ),
+                (
+                    "SELECT lk.id, rk.id FROM lk RIGHT JOIN rk USING(k)",
+                    "1|10\n1|11\n2|10\n2|11\n4|12\n|13\n|14",
+                ),
+                (
+                    "SELECT lk.id, rk.id FROM lk FULL JOIN rk USING(k)",
+                    "1|10\n1|11\n2|10\n2|11\n3|\n4|12\n|13\n|14",
+                ),
+                (
+                    "SELECT nleft.v, nright.w FROM nleft NATURAL JOIN nright",
+                    "a|x\na|y\nb|x\nb|y\nd|z",
+                ),
+                (
+                    "SELECT nleft.v, nright.w FROM nleft NATURAL LEFT JOIN nright",
+                    "a|x\na|y\nb|x\nb|y\nc|\nd|z",
+                ),
+                (
+                    "SELECT nleft.v, nright.w FROM nleft NATURAL RIGHT JOIN nright",
+                    "a|x\na|y\nb|x\nb|y\nd|z\n|q\n|p",
+                ),
+                (
+                    "SELECT nleft.v, nright.w FROM nleft NATURAL FULL JOIN nright",
+                    "a|x\na|y\nb|x\nb|y\nc|\nd|z\n|q\n|p",
+                ),
+                (
+                    "SELECT ln.id, rn.id FROM ln JOIN rn ON ln.k = rn.k",
+                    "1|10\n2|11",
+                ),
+                (
+                    "SELECT ln.id, rn.id FROM ln LEFT JOIN rn ON ln.k = rn.k",
+                    "1|10\n2|11\n3|",
+                ),
+                (
+                    "SELECT lt.id, rt.id FROM lt JOIN rt ON lt.k = rt.k",
+                    "1|10\n2|11",
+                ),
+                (
+                    "SELECT ta.id, tb.id FROM ta JOIN tb ON ta.k = tb.k",
+                    "1|10\n2|20",
+                ),
+                (
+                    "SELECT ta.id, tb.id FROM tb JOIN ta ON tb.k = ta.k",
+                    "1|10\n2|20",
+                ),
+                (
+                    "SELECT ld.id, rd.id FROM ld JOIN rd ON ld.k = rd.k",
+                    "1|10\n2|10\n3|11",
+                ),
+                (
+                    "SELECT ld.id, rd.id FROM ld LEFT JOIN rd ON ld.k = rd.k",
+                    "1|10\n2|10\n3|11\n4|",
+                ),
+            ],
+        );
+    }
 }
