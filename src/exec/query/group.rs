@@ -885,17 +885,33 @@ pub(in crate::exec) fn query_extrema<'a>(
     select: &'a Select,
     order_terms: &'a [(Expr, bool, Option<NullsOrder>)],
 ) -> Vec<(&'a str, &'a Expr, bool)> {
-    let mut found = Vec::new();
+    let mut found: Vec<(&'a str, &'a Expr, bool)> = Vec::new();
+    let mut collect_unique = |expr: &'a Expr| {
+        let mut local = Vec::new();
+        collect_extrema(expr, &mut local);
+        for (name, arg, distinct) in local {
+            // SQLite deduplicates identical aggregate expressions: a repeated
+            // min()/max() keeps its first position rather than becoming the
+            // last extremum.
+            if !found.iter().any(|(existing_name, existing_arg, existing_distinct)| {
+                existing_name.eq_ignore_ascii_case(name)
+                    && *existing_arg == arg
+                    && *existing_distinct == distinct
+            }) {
+                found.push((name, arg, distinct));
+            }
+        }
+    };
     for item in &select.items {
         if let SelectItem::Expr { expr, .. } = item {
-            collect_extrema(expr, &mut found);
+            collect_unique(expr);
         }
     }
     if let Some(having) = &select.having {
-        collect_extrema(having, &mut found);
+        collect_unique(having);
     }
     for (expr, _, _) in order_terms {
-        collect_extrema(expr, &mut found);
+        collect_unique(expr);
     }
     found
 }
