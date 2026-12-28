@@ -121,6 +121,10 @@ struct PrefilterColumn {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecordPrefilter {
     columns: Vec<PrefilterColumn>,
+    /// Cached [`FieldTarget`]s matching `columns` one-to-one, kept sorted by
+    /// physical field index so [`RecordPrefilter::matches`] can pass this
+    /// slice directly to `visit_fields` without allocating.
+    targets: Vec<FieldTarget>,
 }
 
 impl RecordPrefilter {
@@ -222,15 +226,30 @@ impl RecordPrefilter {
             .binary_search_by_key(&column, |entry| entry.column)
         {
             Ok(index) => self.columns[index].terms.push(term),
-            Err(index) => self.columns.insert(
-                index,
-                PrefilterColumn {
-                    column,
-                    terms: vec![term],
-                },
-            ),
+            Err(index) => {
+                self.columns.insert(
+                    index,
+                    PrefilterColumn {
+                        column,
+                        terms: vec![term],
+                    },
+                );
+                self.rebuild_targets();
+            }
         }
         true
+    }
+
+    /// Rebuilds the cached [`FieldTarget`]s from `columns` after the set of
+    /// referenced columns changes.
+    fn rebuild_targets(&mut self) {
+        self.targets.clear();
+        for (out, entry) in self.columns.iter().enumerate() {
+            self.targets.push(FieldTarget {
+                field: entry.column,
+                out,
+            });
+        }
     }
 
     /// Adds an ASCII `LIKE 'prefix%'` term.
@@ -293,12 +312,7 @@ impl RecordPrefilter {
         else {
             return Ok(true);
         };
-        for term in &self.columns[index].terms {
-            if !eval_term(term, raw, encoding)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        eval_terms(&self.columns[index].terms, raw, encoding)
     }
 
     /// Evaluates the prefilter against a complete record payload.
@@ -308,28 +322,32 @@ impl RecordPrefilter {
     /// [`visit_fields`](crate::storage::record::visit_fields), even when a
     /// term rejects an earlier field, so structural errors are never hidden.
     pub fn matches(&self, payload: &[u8], encoding: TextEncoding) -> Result<bool> {
-        let targets: Vec<FieldTarget> = self
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(out, entry)| FieldTarget {
-                field: entry.column,
-                out,
-            })
-            .collect();
         let mut kept = true;
-        visit_fields(payload, &targets, |target, raw| {
-            let column = self.columns[target.out].column;
+        visit_fields(payload, &self.targets, |target, raw| {
             // Evaluate every matching field, even after a rejection, so an
             // invalid UTF-8 error in a later inspected LIKE field is still
             // reported like eager decode would.
-            if !self.may_match(column, &raw, encoding)? {
+            if !eval_terms(&self.columns[target.out].terms, &raw, encoding)? {
                 kept = false;
             }
             Ok(())
         })?;
         Ok(kept)
     }
+}
+
+/// Evaluates every term for one column against one raw field, stopping at the
+/// first definitive rejection.
+///
+/// Returns `Ok(true)` when all terms are inconclusive or match, and `Ok(false)`
+/// only when one term definitively rejects the row.
+fn eval_terms(terms: &[RawTerm], raw: &RawField<'_>, encoding: TextEncoding) -> Result<bool> {
+    for term in terms {
+        if !eval_term(term, raw, encoding)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Evaluates one term against one raw field.
@@ -1059,10 +1077,251 @@ mod tests {
         assert_eq!(prefilter.term_count(), 0);
         assert_eq!(prefilter.columns().count(), 0);
         assert!(!prefilter.has_column(0));
+        assert!(prefilter.targets.is_empty());
         let payload = encode(&[Value::Null, Value::Integer(1), Value::Text("x".into())]);
         assert!(prefilter.matches(&payload, TextEncoding::Utf8).unwrap());
         assert!(prefilter
             .matches(&single(Value::Blob(vec![1, 2, 3])), TextEncoding::Utf8)
             .unwrap());
+    }
+
+    fn expected_targets(entries: &[(usize, usize)]) -> Vec<FieldTarget> {
+        entries
+            .iter()
+            .map(|&(field, out)| FieldTarget { field, out })
+            .collect()
+    }
+
+    fn cmp_term(op: BinaryOp, constant: i64) -> RawTerm {
+        RawTerm::CompareInt {
+            op,
+            reversed: false,
+            constant,
+        }
+    }
+
+    #[test]
+    fn cached_targets_are_rebuilt_after_add_term_and_compile() {
+        let mut prefilter = RecordPrefilter::new();
+        assert!(prefilter.targets.is_empty());
+
+        assert!(prefilter.add_term(3, RawTerm::LikePrefix(b"row".to_vec())));
+        assert_eq!(prefilter.targets, expected_targets(&[(3, 0)]));
+
+        assert!(prefilter.add_term(1, cmp_term(BinaryOp::Eq, 7)));
+        assert_eq!(prefilter.targets, expected_targets(&[(1, 0), (3, 1)]));
+
+        assert!(prefilter.add_term(
+            2,
+            RawTerm::BetweenInt {
+                low: 0,
+                high: 10,
+                not: false,
+            }
+        ));
+        assert_eq!(
+            prefilter.targets,
+            expected_targets(&[(1, 0), (2, 1), (3, 2)])
+        );
+
+        // Inserting a new lowest column shifts every later cached `out` slot.
+        assert!(prefilter.add_term(0, cmp_term(BinaryOp::Gt, 5)));
+        assert_eq!(
+            prefilter.targets,
+            expected_targets(&[(0, 0), (1, 1), (2, 2), (3, 3)])
+        );
+        assert_eq!(prefilter.columns().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+
+        // Adding another term for an existing column leaves the targets alone.
+        assert!(prefilter.add_term(0, cmp_term(BinaryOp::Lt, 10)));
+        assert_eq!(
+            prefilter.targets,
+            expected_targets(&[(0, 0), (1, 1), (2, 2), (3, 3)])
+        );
+        assert_eq!(prefilter.term_count(), 5);
+
+        // Rejected terms change neither the terms nor the cached targets.
+        assert!(!prefilter.add_term(4, RawTerm::LikePrefix(b"bad%".to_vec())));
+        assert_eq!(
+            prefilter.targets,
+            expected_targets(&[(0, 0), (1, 1), (2, 2), (3, 3)])
+        );
+        assert_eq!(prefilter.term_count(), 5);
+        assert!(!prefilter.has_column(4));
+
+        // `compile` produces the same columns, terms and cached targets as the
+        // equivalent sequence of incremental adds.
+        let compiled = RecordPrefilter::compile(&[
+            RawPredicate::CompareInt {
+                column: 0,
+                op: BinaryOp::Gt,
+                constant: 5,
+                reversed: false,
+            },
+            RawPredicate::CompareInt {
+                column: 0,
+                op: BinaryOp::Lt,
+                constant: 10,
+                reversed: false,
+            },
+            RawPredicate::LikePrefix {
+                column: 3,
+                prefix: b"row".to_vec(),
+            },
+            RawPredicate::CompareInt {
+                column: 1,
+                op: BinaryOp::Eq,
+                constant: 7,
+                reversed: false,
+            },
+            RawPredicate::BetweenInt {
+                column: 2,
+                low: 0,
+                high: 10,
+                not: false,
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            compiled.targets,
+            expected_targets(&[(0, 0), (1, 1), (2, 2), (3, 3)])
+        );
+        assert_eq!(compiled, prefilter);
+
+        // Adding columns after `compile` also rebuilds the cache.
+        let mut extended = RecordPrefilter::compile(&[RawPredicate::CompareInt {
+            column: 2,
+            op: BinaryOp::Eq,
+            constant: 7,
+            reversed: false,
+        }])
+        .unwrap();
+        assert_eq!(extended.targets, expected_targets(&[(2, 0)]));
+        assert!(extended.add_like_exact(0, "abc"));
+        assert_eq!(extended.targets, expected_targets(&[(0, 0), (2, 1)]));
+        assert_eq!(extended.columns().collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(extended.term_count(), 2);
+    }
+
+    #[test]
+    fn may_match_and_matches_stay_consistent_after_adding_terms() {
+        let mut prefilter = RecordPrefilter::compile(&[RawPredicate::CompareInt {
+            column: 1,
+            op: BinaryOp::Eq,
+            constant: 7,
+            reversed: false,
+        }])
+        .unwrap();
+
+        let payload = encode(&[Value::Text("ignored".into()), Value::Integer(7)]);
+        let raw = raw_field(&payload, 1).unwrap().unwrap();
+        assert!(prefilter.may_match(1, &raw, TextEncoding::Utf8).unwrap());
+        assert!(prefilter.matches(&payload, TextEncoding::Utf8).unwrap());
+
+        // A new term on the existing column is immediately visible to both
+        // `may_match` and `matches` without rebuilding the prefilter.
+        assert!(prefilter.add_term(1, cmp_term(BinaryOp::Lt, 10)));
+        assert_eq!(prefilter.targets, expected_targets(&[(1, 0)]));
+        assert!(prefilter.may_match(1, &raw, TextEncoding::Utf8).unwrap());
+        assert!(prefilter.matches(&payload, TextEncoding::Utf8).unwrap());
+
+        let rejected = encode(&[Value::Text("ignored".into()), Value::Integer(11)]);
+        let raw_rejected = raw_field(&rejected, 1).unwrap().unwrap();
+        assert!(!prefilter
+            .may_match(1, &raw_rejected, TextEncoding::Utf8)
+            .unwrap());
+        assert!(!prefilter.matches(&rejected, TextEncoding::Utf8).unwrap());
+
+        // A new term on a new lower column rebuilds the cached targets and is
+        // evaluated by both entry points.
+        assert!(prefilter.add_like_prefix(0, "abc"));
+        assert_eq!(prefilter.targets, expected_targets(&[(0, 0), (1, 1)]));
+        let raw0 = raw_field(&rejected, 0).unwrap().unwrap();
+        assert!(!prefilter.may_match(0, &raw0, TextEncoding::Utf8).unwrap());
+        assert!(!prefilter.matches(&rejected, TextEncoding::Utf8).unwrap());
+
+        let accepted = encode(&[
+            Value::Text("abcdef".into()),
+            Value::Integer(7),
+        ]);
+        assert!(prefilter.matches(&accepted, TextEncoding::Utf8).unwrap());
+
+        // Invalid terms remain no-ops and do not disturb the cache.
+        assert!(!prefilter.add_term(0, RawTerm::LikePrefix(b"a%".to_vec())));
+        assert_eq!(prefilter.targets, expected_targets(&[(0, 0), (1, 1)]));
+        assert_eq!(prefilter.term_count(), 3);
+    }
+
+    #[test]
+    fn matches_uses_cached_targets_and_preserves_validation_order() {
+        let mut prefilter = RecordPrefilter::compile(&[RawPredicate::CompareInt {
+            column: 0,
+            op: BinaryOp::Eq,
+            constant: 1,
+            reversed: false,
+        }])
+        .unwrap();
+        assert!(prefilter.add_like_prefix(2, "abc"));
+        // Deduplicated and sorted: column 1 has no terms and is not a target.
+        assert_eq!(prefilter.targets, expected_targets(&[(0, 0), (2, 1)]));
+
+        let (target_ptr, target_cap) =
+            (prefilter.targets.as_ptr(), prefilter.targets.capacity());
+        for _ in 0..64 {
+            assert!(prefilter
+                .matches(
+                    &encode(&[
+                        Value::Integer(1),
+                        Value::Null,
+                        Value::Text("abcdef".into()),
+                    ]),
+                    TextEncoding::Utf8,
+                )
+                .unwrap());
+            assert!(!prefilter
+                .matches(
+                    &encode(&[
+                        Value::Integer(2),
+                        Value::Null,
+                        Value::Text("abcdef".into()),
+                    ]),
+                    TextEncoding::Utf8,
+                )
+                .unwrap());
+            assert!(!prefilter
+                .matches(
+                    &encode(&[
+                        Value::Integer(1),
+                        Value::Null,
+                        Value::Text("xyz".into()),
+                    ]),
+                    TextEncoding::Utf8,
+                )
+                .unwrap());
+        }
+        assert_eq!(prefilter.targets.as_ptr(), target_ptr);
+        assert_eq!(prefilter.targets.capacity(), target_cap);
+
+        // Early rejection by column 0 still reports a structural error in a
+        // later field.
+        let truncated = manual_record(&[1, 15, 6], &[0x01, b'x']);
+        let error = prefilter
+            .matches(&truncated, TextEncoding::Utf8)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidDatabase("record body truncated")
+        ));
+
+        // Early rejection by column 0 still validates UTF-8 in the later LIKE
+        // target, reporting the eager-decode error.
+        let invalid_utf8 = manual_record(&[1, 0, 15], &[0x02, 0x80]);
+        let error = prefilter
+            .matches(&invalid_utf8, TextEncoding::Utf8)
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Unsupported("non-UTF-8 text")),
+            "unexpected error: {error:?}"
+        );
     }
 }
