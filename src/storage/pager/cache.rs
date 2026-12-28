@@ -11,12 +11,25 @@ use super::Pager;
 /// reads of a database do not have to grow the cache.
 pub const PCACHE_INIT_PAGES: usize = 20;
 
+/// Maximum number of consecutive pages read from the database file in one
+/// positioned read.
+const READAHEAD_PAGES: usize = 16;
+
 impl Pager {
     /// Marks a cached page as recently used.
     pub(super) fn touch_cached(&mut self, page_number: u32) {
         if let Some(referenced) = self.cache_ref.get_mut(&page_number) {
             *referenced = true;
         }
+    }
+
+    /// Number of consecutive pages to read ahead on a file cache miss.
+    ///
+    /// The window is bounded by the cache limit so read-ahead never loads
+    /// more pages than the cache can hold.
+    pub(super) fn readahead_pages(&self) -> u32 {
+        let pages = self.cache_limit_pages().clamp(1, READAHEAD_PAGES);
+        pages as u32
     }
 
     /// Adds a page to the cache and evicts clean pages beyond the limit.
@@ -84,8 +97,10 @@ impl Pager {
                 self.cache_ref.remove(&page_number);
                 continue;
             }
-            if self.cache_ref.get(&page_number).copied().unwrap_or(false) {
-                self.cache_ref.insert(page_number, false);
+            if let Some(referenced) = self.cache_ref.get_mut(&page_number)
+                && *referenced
+            {
+                *referenced = false;
                 self.cache_ring.push_back(page_number);
                 continue;
             }

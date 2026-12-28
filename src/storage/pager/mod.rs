@@ -586,6 +586,24 @@ mod tests {
     }
 
     #[test]
+    fn file_reads_ahead_into_the_cache() {
+        let (mut pager, path) = temp_database("readahead");
+        for _ in 0..8 {
+            pager.allocate_page().unwrap();
+        }
+        pager.commit().unwrap();
+        pager.cache.clear();
+        pager.reset_cache_ring();
+
+        let first = pager.read_page_shared(2).unwrap();
+        assert_eq!(first.len(), pager.header().page_size as usize);
+        assert!(pager.cached_page_count() >= 2);
+
+        drop(pager);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn savepoint_snapshot_shares_pages_and_rolls_back_exactly() {
         let (mut pager, path) = temp_database("savepoint-cow");
         let page_size = pager.header().page_size as usize;
@@ -700,12 +718,35 @@ impl Pager {
             return Ok(page);
         }
         self.cache_misses += 1;
-        // Committed WAL frames take precedence over the main file.
-        if let Some(wal) = &self.wal
-            && let Some(page) = wal.page(page_number)
-        {
-            return Ok(Rc::new(page.to_vec()));
+        // Committed WAL frames take precedence over the main file. Keep the
+        // first read in the cache so later reads share the bytes instead of
+        // copying the frame again.
+        let wal_page = self
+            .wal
+            .as_ref()
+            .and_then(|wal| wal.page(page_number))
+            .map(|data| data.to_vec());
+        if let Some(data) = wal_page {
+            let page = Rc::new(data);
+            self.insert_cached(page_number, Rc::clone(&page));
+            return Ok(page);
         }
+        // File-backed pages are read in a small window so a sequential scan
+        // pays one positioned read per window instead of one per page.
+        if self.path.is_some()
+            && self.wal.is_none()
+            && page_number <= self.db_size_pages
+            && self.readahead_pages() > 1
+        {
+            return self.read_page_with_readahead(page_number);
+        }
+        let page = Rc::new(self.read_file_page(page_number)?);
+        self.insert_cached(page_number, Rc::clone(&page));
+        Ok(page)
+    }
+
+    /// Reads one page from the database file.
+    fn read_file_page(&mut self, page_number: u32) -> Result<Vec<u8>> {
         let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
         let mut page = vec![0u8; self.header.page_size as usize];
         match self.read_page_at(offset, &mut page) {
@@ -721,9 +762,43 @@ impl Pager {
             }
             Err(err) => return Err(err.into()),
         }
-        let page = Rc::new(page);
-        self.insert_cached(page_number, Rc::clone(&page));
         Ok(page)
+    }
+
+    /// Reads `page_number` and the following pages in one positioned read,
+    /// caching the whole window.
+    ///
+    /// Pages already in the cache are left alone so uncommitted writes are
+    /// never replaced by older file contents. If the window read fails, the
+    /// requested page is read on its own so errors and truncated files behave
+    /// exactly like a single-page read.
+    fn read_page_with_readahead(&mut self, page_number: u32) -> Result<Rc<Vec<u8>>> {
+        let page_size = self.header.page_size as usize;
+        let remaining = self.db_size_pages - page_number + 1;
+        let window = self.readahead_pages().min(remaining).max(1) as usize;
+        let total = window
+            .checked_mul(page_size)
+            .ok_or(Error::InvalidDatabase("page read is too large"))?;
+        let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
+        let mut buffer = vec![0u8; total];
+        if self.read_page_at(offset, &mut buffer).is_err() {
+            let page = Rc::new(self.read_file_page(page_number)?);
+            self.insert_cached(page_number, Rc::clone(&page));
+            return Ok(page);
+        }
+        let mut chunks = buffer.chunks_exact(page_size);
+        let first = chunks
+            .next()
+            .ok_or(Error::InvalidDatabase("page read returned no data"))?;
+        let requested = Rc::new(first.to_vec());
+        self.insert_cached(page_number, Rc::clone(&requested));
+        for (index, chunk) in chunks.enumerate() {
+            let number = page_number + 1 + index as u32;
+            if !self.cache.contains_key(&number) {
+                self.insert_cached(number, Rc::new(chunk.to_vec()));
+            }
+        }
+        Ok(requested)
     }
 
     /// Reads exactly `buffer.len()` bytes at `offset`.
