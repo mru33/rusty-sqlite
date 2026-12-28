@@ -14,9 +14,12 @@ use crate::{
     exec::{
         batch::Batch,
         eval::{self, RowContext},
-        vector::{ColumnLayout, batch_row_values_into},
+        vector::{
+            ColumnLayout, batch_row_values_into,
+            prefilter::{RawPredicate, RecordPrefilter},
+        },
     },
-    sql::ast::{BinaryOp, Expr, UnaryOp},
+    sql::ast::{BinaryOp, Expr, Literal, UnaryOp},
     storage::record::{Affinity, Collation, Value, current_text_encoding},
 };
 
@@ -82,6 +85,8 @@ enum Predicate {
         reversed: bool,
         collation: Collation,
         column_affinity: Option<crate::storage::record::Affinity>,
+        /// Whether the source constant expression was an integer literal.
+        integer_literal: bool,
     },
     Is {
         column: usize,
@@ -100,6 +105,8 @@ enum Predicate {
         low_collation: Collation,
         high_collation: Collation,
         not: bool,
+        /// Whether both source bounds were integer literals.
+        integer_bounds: bool,
     },
     InList {
         column: usize,
@@ -190,6 +197,58 @@ impl Filter {
         Self {
             predicate: Predicate::General(expr.clone()),
         }
+    }
+
+    /// Compiles this filter into a conservative raw-record prefilter.
+    ///
+    /// Returns `Some` only when the entire top-level `AND` conjunction is
+    /// provably safe to prefilter. Every conjunct, recursively flattening
+    /// nested `AND`s, must be one of:
+    ///
+    /// - a constant `TRUE` (contributes no term);
+    /// - an integer comparison on a direct column with a `Blob`, `Numeric` or
+    ///   `Integer` declared affinity (never `Text` or `Real`);
+    /// - an integer `BETWEEN` / `NOT BETWEEN` under the same affinity rule;
+    /// - an ASCII `LIKE` exact or prefix matcher with no `ESCAPE` clause, no
+    ///   NUL and no wildcard in the literal, on a column whose declared
+    ///   affinity is not `Real`.
+    ///
+    /// Any unsupported conjunct (`OR`, `NOT`, `IN`, `IS`, `IS NULL`, a
+    /// general expression, a non-integer comparison/bound, a `LIKE` general or
+    /// NULL matcher, etc.) makes the whole method return `None`; it never
+    /// derives a prefilter from only a subset of the conjunction.
+    ///
+    /// # Caller preconditions
+    ///
+    /// [`RecordPrefilter`] does not know how columns are materialized, and
+    /// this method only sees `layout`. Before using a returned prefilter to
+    /// skip record decoding, the caller must ensure that:
+    ///
+    /// - every column in [`RecordPrefilter::columns`] is a direct stored
+    ///   column of the scanned table, is included in the decoded columns, and
+    ///   is not a rowid alias, a default-filled column, or a
+    ///   generated/computed/merged/expression column;
+    /// - for a UTF-8 database, the text of **every** decoded column target
+    ///   (not just the columns in [`RecordPrefilter::columns`]) is validated in
+    ///   record order before skipping decode, so invalid UTF-8 still reports
+    ///   the same error it would during eager decode. On UTF-16 databases this
+    ///   validation must not run (the prefilter itself only inspects UTF-8
+    ///   `LIKE` fields and keeps UTF-16 fields);
+    /// - the full [`Filter::apply`] (or [`Filter::evaluate`]) still runs on
+    ///   every row that the prefilter keeps; the prefilter is never the
+    ///   authority for three-valued logic, affinity, collation or errors.
+    ///
+    /// The prefilter only rejects a row when the filter is definitely not
+    /// `TRUE`, so it has no false negatives for those safe terms; non-integer
+    /// values in integer terms, non-text values in `LIKE`, NULLs and missing
+    /// fields are always kept.
+    #[must_use]
+    pub fn prefilter(&self, layout: &ColumnLayout) -> Option<RecordPrefilter> {
+        let mut predicates = Vec::new();
+        if !collect_prefilter(&self.predicate, layout, &mut predicates) {
+            return None;
+        }
+        RecordPrefilter::compile(&predicates)
     }
 
     /// Evaluates the predicate for every row, keeping only TRUE.
@@ -301,6 +360,144 @@ impl Filter {
     }
 }
 
+/// Collects the raw prefilter predicates for a top-level conjunction.
+///
+/// Returns `false` if any conjunct (including nested `AND` operands) is not
+/// provably safe; the caller must then discard the whole prefilter.
+fn collect_prefilter(
+    predicate: &Predicate,
+    layout: &ColumnLayout,
+    out: &mut Vec<RawPredicate>,
+) -> bool {
+    match predicate {
+        Predicate::And(parts) => {
+            for part in parts {
+                if !collect_prefilter(part, layout, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        // A constant TRUE conjunct is trivially safe and contributes no term.
+        Predicate::Constant(Truth::True) => true,
+        Predicate::Compare {
+            column,
+            constant,
+            op,
+            reversed,
+            integer_literal,
+            ..
+        } => {
+            let Value::Integer(constant) = constant else {
+                return false;
+            };
+            if !integer_literal
+                || !is_comparison(*op)
+                || !safe_integer_prefilter_affinity(layout, *column)
+            {
+                return false;
+            }
+            out.push(RawPredicate::CompareInt {
+                column: *column,
+                op: *op,
+                constant: *constant,
+                reversed: *reversed,
+            });
+            true
+        }
+        Predicate::Between {
+            column,
+            low,
+            high,
+            not,
+            integer_bounds,
+            ..
+        } => {
+            let (Value::Integer(low), Value::Integer(high)) = (low, high) else {
+                return false;
+            };
+            if !integer_bounds || !safe_integer_prefilter_affinity(layout, *column) {
+                return false;
+            }
+            out.push(RawPredicate::BetweenInt {
+                column: *column,
+                low: *low,
+                high: *high,
+                not: *not,
+            });
+            true
+        }
+        Predicate::Like {
+            column,
+            pattern,
+            escape,
+            matcher,
+        } => {
+            if escape.is_some() || !safe_like_prefilter_affinity(layout, *column) {
+                return false;
+            }
+            let Value::Text(pattern) = pattern else {
+                return false;
+            };
+            if !pattern.is_ascii() || pattern.contains('\0') {
+                return false;
+            }
+            match matcher {
+                LikeMatcher::Prefix(prefix) if is_valid_like_literal(prefix) => {
+                    out.push(RawPredicate::LikePrefix {
+                        column: *column,
+                        prefix: prefix.as_bytes().to_vec(),
+                    });
+                    true
+                }
+                LikeMatcher::Exact(literal) if is_valid_like_literal(literal) => {
+                    out.push(RawPredicate::LikeExact {
+                        column: *column,
+                        literal: literal.as_bytes().to_vec(),
+                    });
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The declared affinity of a direct column, or `None` if the column index is
+/// not part of the layout.
+fn layout_affinity(layout: &ColumnLayout, column: usize) -> Option<Affinity> {
+    (column < layout.columns.len())
+        .then(|| layout.affinities.get(column).copied().unwrap_or_default())
+}
+
+/// Whether integer comparison/between terms are safe on a column.
+///
+/// `Text` and `Real` affinities can change how a stored integer is compared
+/// after decoding, so they are excluded.
+fn safe_integer_prefilter_affinity(layout: &ColumnLayout, column: usize) -> bool {
+    matches!(
+        layout_affinity(layout, column),
+        Some(Affinity::Blob | Affinity::Numeric | Affinity::Integer)
+    )
+}
+
+/// Whether an ASCII `LIKE` exact/prefix term is safe on a column.
+///
+/// `Real` affinity rewrites decoded integers/values after decode, so it is
+/// excluded; the other affinities do not alter the text bytes `LIKE` inspects.
+fn safe_like_prefilter_affinity(layout: &ColumnLayout, column: usize) -> bool {
+    matches!(
+        layout_affinity(layout, column),
+        Some(Affinity::Blob | Affinity::Text | Affinity::Numeric | Affinity::Integer)
+    )
+}
+
+/// Whether a literal can be matched by the ASCII `LIKE` fast path.
+fn is_valid_like_literal(literal: &str) -> bool {
+    literal.is_ascii() && !literal.contains('\0') && !literal.contains('%') && !literal.contains('_')
+}
+
 /// Whether a batch's selection is the identity mapping.
 ///
 /// A batch's selection is strictly increasing and holds valid physical row
@@ -379,6 +576,7 @@ impl Predicate {
                 reversed,
                 collation,
                 column_affinity,
+                integer_literal: _,
             } => {
                 let view = ColumnView::new(batch, *column, identity);
                 for_rows!(rows, |row| {
@@ -436,6 +634,7 @@ impl Predicate {
                 low_collation,
                 high_collation,
                 not,
+                integer_bounds: _,
             } => {
                 let view = ColumnView::new(batch, *column, identity);
                 match (low, high) {
@@ -811,6 +1010,7 @@ fn compile_compare(
         reversed,
         collation,
         column_affinity,
+        integer_literal: is_integer_literal(constant_expr),
     })
 }
 
@@ -870,6 +1070,7 @@ fn compile_between(
         low_collation: eval::comparison_collation(value, low, context),
         high_collation: eval::comparison_collation(value, high, context),
         not,
+        integer_bounds: is_integer_literal(low) && is_integer_literal(high),
     })
 }
 
@@ -1123,6 +1324,19 @@ fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
         })
 }
 
+/// Whether an expression is a signed/parenthesized integer literal.
+fn is_integer_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Integer(_)) => true,
+        Expr::Parenthesized(inner) => is_integer_literal(inner),
+        Expr::Unary {
+            op: UnaryOp::Plus | UnaryOp::Minus,
+            expr: inner,
+        } => is_integer_literal(inner),
+        _ => false,
+    }
+}
+
 /// Whether an expression can be evaluated once, with no row values.
 fn is_constant(expr: &Expr) -> bool {
     match expr {
@@ -1236,7 +1450,10 @@ mod tests {
     use crate::{
         exec::vector::batch_row_values,
         sql::{ast::Statement, parser},
-        storage::record::Affinity,
+        storage::{
+            pager::TextEncoding,
+            record::{Affinity, encode},
+        },
     };
 
     fn layout() -> ColumnLayout {
@@ -1284,6 +1501,159 @@ mod tests {
         let table = layout.table_row(&values);
         let context = RowContext::new(std::slice::from_ref(&table));
         Truth::from_value(&eval::eval(expr, &context).unwrap())
+    }
+
+    fn prefilter_for(sql: &str, layout: &ColumnLayout) -> Option<RecordPrefilter> {
+        Filter::compile(&parse_filter(sql), layout).prefilter(layout)
+    }
+
+    #[test]
+    fn safe_conjunctions_produce_prefilters() {
+        let layout = layout();
+
+        let conjunction = prefilter_for("a > 1 AND b LIKE 'a%' AND b LIKE 'ABC'", &layout).unwrap();
+        assert_eq!(conjunction.term_count(), 3);
+        assert_eq!(conjunction.columns().collect::<Vec<_>>(), vec![0, 1]);
+        assert!(conjunction.has_column(0));
+        assert!(conjunction.has_column(1));
+        assert!(!conjunction.has_column(2));
+
+        let exact = prefilter_for("b LIKE 'abc'", &layout).unwrap();
+        assert_eq!(exact.term_count(), 1);
+        assert!(exact.has_column(1));
+
+        let integer_terms = prefilter_for("1 < a AND a BETWEEN 2 AND 5", &layout).unwrap();
+        assert_eq!(integer_terms.term_count(), 2);
+        assert!(integer_terms.has_column(0));
+
+        let not_between = prefilter_for("a NOT BETWEEN 2 AND 5", &layout).unwrap();
+        assert_eq!(not_between.term_count(), 1);
+
+        // Signed integer literals are still integer literals.
+        assert!(prefilter_for("a = -1", &layout).is_some());
+        assert!(prefilter_for("a BETWEEN -2 AND 2", &layout).is_some());
+
+        // A constant TRUE conjunct contributes no term.
+        let trivial = prefilter_for("a = 2 AND TRUE", &layout).unwrap();
+        assert_eq!(trivial.term_count(), 1);
+        assert!(trivial.has_column(0));
+        assert!(prefilter_for("TRUE", &layout).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unsafe_predicates_disable_prefilter() {
+        let layout = layout();
+        let unsupported = [
+            "a = 1 OR b = 'abc'",
+            "NOT (a = 1)",
+            "a IN (1, 2)",
+            "a IS NULL",
+            "a IS 1",
+            "a = 1 AND b IS NOT NULL",
+            "a = 1 AND (b = 'abc' OR c > 1)",
+            "a = 1 AND b LIKE 'a_c'",
+            "a = 1 AND b LIKE '%a'",
+            "a = 1 AND b LIKE 'a%c'",
+            "a = 1 AND b LIKE 'abc' ESCAPE '!'",
+            "a = 1 AND b LIKE 'é'",
+            "a = NULL",
+            "a = 1.5",
+            "a = 2.0",
+            "a BETWEEN 1.0 AND 3.0",
+            "a = 1 AND a = 2.0",
+            "a = '2'",
+            "a = 1 AND a = '2'",
+            "a + 1 > 2",
+            "abs(a) > 1",
+            // Unknown/merged/foreign column, and the rowid pseudo-column.
+            "a = 1 AND u.a = 1",
+            "rowid = 1",
+            "a = 1 AND rowid = 2",
+        ];
+        for sql in unsupported {
+            assert!(
+                prefilter_for(sql, &layout).is_none(),
+                "expected no prefilter for {sql}"
+            );
+        }
+
+        // Embedded NUL in the pattern is rejected even when the compiled
+        // matcher would truncate at it.
+        assert!(prefilter_for("b LIKE 'a\0b'", &layout).is_none());
+    }
+
+    #[test]
+    fn declared_affinity_guards_prefilter() {
+        let layout = layout(); // a: Integer, b: Text, c: Real
+        for sql in ["c = 1", "c BETWEEN 1 AND 3", "c LIKE 'a%'"] {
+            assert!(
+                prefilter_for(sql, &layout).is_none(),
+                "REAL affinity must not be prefiltered: {sql}"
+            );
+        }
+        assert!(prefilter_for("a = 1", &layout).is_some());
+        assert!(prefilter_for("b LIKE 'a%'", &layout).is_some());
+        // TEXT affinity converts the integer constant before comparison.
+        assert!(prefilter_for("b = 1", &layout).is_none());
+    }
+
+    #[test]
+    fn prefilter_has_no_false_negatives_and_agrees_on_safe_subset() {
+        let layout = layout();
+        let batch = batch();
+        let queries = [
+            "a > 1",
+            "a < 10",
+            "a BETWEEN 1 AND 3",
+            "a NOT BETWEEN 2 AND 5",
+            "b LIKE 'a%'",
+            "b LIKE 'abc'",
+            "a > 1 AND b LIKE 'a%'",
+            "1 < a AND 10 > a",
+            "b LIKE 'A%' AND a <= 3",
+        ];
+        for sql in queries {
+            let compiled = Filter::compile(&parse_filter(sql), &layout);
+            let prefilter = compiled.prefilter(&layout).unwrap();
+            let truth = compiled.evaluate(&batch, &layout).unwrap();
+            for row in 0..batch.len() {
+                let payload = encode(&batch_row_values(&batch, row));
+                let kept = prefilter.matches(&payload, TextEncoding::Utf8).unwrap();
+                assert!(
+                    !(truth[row] == Truth::True && !kept),
+                    "false negative for {sql} on row {row}"
+                );
+            }
+        }
+
+        // When stored values match the kernel storage classes (integers in
+        // `a`, text in `b`), the prefilter agrees with Filter exactly.
+        let exact_batch = Batch::from_rows(&[
+            vec![Value::Integer(1), Value::Text("abc".into()), Value::Null],
+            vec![Value::Integer(2), Value::Text("ABC".into()), Value::Null],
+            vec![Value::Integer(10), Value::Text("xyz".into()), Value::Null],
+            vec![Value::Integer(3), Value::Text("a_c".into()), Value::Null],
+        ]);
+        for sql in [
+            "a > 1",
+            "a BETWEEN 1 AND 3",
+            "b LIKE 'a%'",
+            "b LIKE 'abc'",
+            "a > 1 AND b LIKE 'A%'",
+        ] {
+            let compiled = Filter::compile(&parse_filter(sql), &layout);
+            let prefilter = compiled.prefilter(&layout).unwrap();
+            let truth = compiled.evaluate(&exact_batch, &layout).unwrap();
+            for row in 0..exact_batch.len() {
+                let payload = encode(&batch_row_values(&exact_batch, row));
+                let kept = prefilter.matches(&payload, TextEncoding::Utf8).unwrap();
+                assert_eq!(
+                    kept,
+                    truth[row] == Truth::True,
+                    "mismatch for {sql} on row {row}"
+                );
+            }
+        }
     }
 
     #[test]
