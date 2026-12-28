@@ -7,7 +7,7 @@
 //! `AND`/`OR` evaluate their operands left to right and only on rows whose
 //! result is still undecided.
 
-use std::cmp::Ordering;
+use std::{cell::RefCell, cmp::Ordering};
 
 use crate::{
     error::Result,
@@ -125,6 +125,54 @@ pub struct Filter {
     predicate: Predicate,
 }
 
+/// The logical rows an evaluation step still has to visit.
+///
+/// Top-level evaluation covers `0..len` without materializing an index
+/// vector; short-circuiting `AND`/`OR` passes the remaining row indexes.
+#[derive(Clone, Copy)]
+enum Rows<'a> {
+    All(usize),
+    Some(&'a [usize]),
+}
+
+macro_rules! for_rows {
+    ($rows:expr, |$row:ident| $body:block) => {
+        match $rows {
+            Rows::All(len) => {
+                for $row in 0..len $body
+            }
+            Rows::Some(rows) => {
+                for &$row in rows $body
+            }
+        }
+    };
+}
+
+/// Reusable per-thread buffers for filter evaluation.
+#[derive(Default)]
+struct FilterScratch {
+    truth: Vec<Truth>,
+    kept: Vec<u32>,
+    pending: Vec<Vec<usize>>,
+    partial: Vec<Vec<Truth>>,
+}
+
+fn take_buffer<T>(pool: &mut Vec<Vec<T>>, depth: usize) -> Vec<T> {
+    while pool.len() <= depth {
+        pool.push(Vec::new());
+    }
+    std::mem::take(&mut pool[depth])
+}
+
+fn put_buffer<T>(pool: &mut Vec<Vec<T>>, depth: usize, mut buffer: Vec<T>) {
+    buffer.clear();
+    pool[depth] = buffer;
+}
+
+thread_local! {
+    static FILTER_SCRATCH: RefCell<FilterScratch> = RefCell::new(FilterScratch::default());
+}
+
 impl Filter {
     /// Compiles an expression against a table layout.
     #[must_use]
@@ -146,34 +194,80 @@ impl Filter {
 
     /// Evaluates the predicate for every row, keeping only TRUE.
     pub fn apply(&self, batch: &Batch, layout: &ColumnLayout) -> Result<Batch> {
-        let truth = self.evaluate(batch, layout)?;
-        let keep: Vec<bool> = truth.iter().map(|value| *value == Truth::True).collect();
-        Ok(batch.filter(&keep))
+        FILTER_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut scratch) => self.apply_with(&mut scratch, batch, layout),
+            Err(_) => self.apply_with(&mut FilterScratch::default(), batch, layout),
+        })
+    }
+
+    fn apply_with(
+        &self,
+        scratch: &mut FilterScratch,
+        batch: &Batch,
+        layout: &ColumnLayout,
+    ) -> Result<Batch> {
+        let FilterScratch {
+            truth,
+            kept,
+            pending,
+            partial,
+        } = scratch;
+        truth.clear();
+        truth.resize(batch.len(), Truth::Null);
+        self.predicate.eval_rows(
+            batch,
+            layout,
+            Rows::All(batch.len()),
+            truth,
+            pending,
+            partial,
+            0,
+        )?;
+        kept.clear();
+        kept.reserve(batch.len());
+        for (logical, value) in truth.iter().enumerate() {
+            if *value == Truth::True {
+                kept.push(logical as u32);
+            }
+        }
+        Ok(batch.take(kept.as_slice()))
     }
 
     /// Evaluates the predicate for every row of a batch.
     pub fn evaluate(&self, batch: &Batch, layout: &ColumnLayout) -> Result<Vec<Truth>> {
         let mut out = vec![Truth::Null; batch.len()];
-        let rows: Vec<usize> = (0..batch.len()).collect();
-        self.predicate.eval_rows(batch, layout, &rows, &mut out)?;
+        let mut pending_buffers = Vec::new();
+        let mut partial_buffers = Vec::new();
+        self.predicate.eval_rows(
+            batch,
+            layout,
+            Rows::All(batch.len()),
+            &mut out,
+            &mut pending_buffers,
+            &mut partial_buffers,
+            0,
+        )?;
         Ok(out)
     }
 }
 
 impl Predicate {
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn eval_rows(
         &self,
         batch: &Batch,
         layout: &ColumnLayout,
-        rows: &[usize],
+        rows: Rows<'_>,
         out: &mut [Truth],
+        pending_buffers: &mut Vec<Vec<usize>>,
+        partial_buffers: &mut Vec<Vec<Truth>>,
+        depth: usize,
     ) -> Result<()> {
         match self {
             Self::Constant(truth) => {
-                for &row in rows {
+                for_rows!(rows, |row| {
                     out[row] = *truth;
-                }
+                });
             }
             Self::Compare {
                 column,
@@ -185,7 +279,7 @@ impl Predicate {
             } => {
                 let values = batch.physical_column(*column);
                 let selection = batch.selection();
-                for &row in rows {
+                for_rows!(rows, |row| {
                     let raw = cell(values, selection, row);
                     let owned;
                     let value = match column_affinity {
@@ -204,7 +298,7 @@ impl Predicate {
                         None => Truth::Null,
                         Some(ordering) => Truth::from_bool(compare_op(*op, ordering)),
                     };
-                }
+                });
             }
             Self::Is {
                 column,
@@ -214,7 +308,7 @@ impl Predicate {
             } => {
                 let values = batch.physical_column(*column);
                 let selection = batch.selection();
-                for &row in rows {
+                for_rows!(rows, |row| {
                     let value = cell(values, selection, row);
                     let equal = match (value, constant) {
                         (Value::Null, Value::Null) => true,
@@ -222,12 +316,12 @@ impl Predicate {
                         _ => compare_values(value, constant, *collation) == Some(Ordering::Equal),
                     };
                     out[row] = Truth::from_bool(equal != *not);
-                }
+                });
             }
             Self::IsNull { column, not } => {
                 let values = batch.physical_column(*column);
                 let selection = batch.selection();
-                for &row in rows {
+                for_rows!(rows, |row| {
                     let is_null = values
                         .and_then(|values| {
                             selection
@@ -236,7 +330,7 @@ impl Predicate {
                         })
                         .is_none_or(Value::is_null);
                     out[row] = Truth::from_bool(is_null != *not);
-                }
+                });
             }
             Self::Between {
                 column,
@@ -252,7 +346,7 @@ impl Predicate {
                     (Value::Integer(low), Value::Integer(high)) => Some((*low, *high)),
                     _ => None,
                 };
-                for &row in rows {
+                for_rows!(rows, |row| {
                     let value = cell(values, selection, row);
                     let result = match (value, integer_bounds) {
                         (Value::Integer(value), Some((low, high))) => {
@@ -267,7 +361,7 @@ impl Predicate {
                         }
                     };
                     out[row] = if *not { result.not() } else { result };
-                }
+                });
             }
             Self::InList {
                 column,
@@ -277,7 +371,7 @@ impl Predicate {
             } => {
                 let column_values = batch.physical_column(*column);
                 let selection = batch.selection();
-                for &row in rows {
+                for_rows!(rows, |row| {
                     let value = cell(column_values, selection, row);
                     let mut saw_null = value.is_null();
                     let mut found = false;
@@ -301,7 +395,7 @@ impl Predicate {
                         Truth::False
                     };
                     out[row] = if *not { result.not() } else { result };
-                }
+                });
             }
             Self::Like {
                 column,
@@ -313,109 +407,183 @@ impl Predicate {
                 let selection = batch.selection();
                 match matcher {
                     LikeMatcher::NullEscape | LikeMatcher::NullPattern => {
-                        for &row in rows {
+                        for_rows!(rows, |row| {
                             out[row] = Truth::Null;
-                        }
+                        });
                     }
                     LikeMatcher::Exact(literal) => {
-                        for &row in rows {
+                        for_rows!(rows, |row| {
                             let value = cell(values, selection, row);
                             out[row] =
                                 like_match_fast(value, literal, false, pattern, escape.as_ref())?;
-                        }
+                        });
                     }
                     LikeMatcher::Prefix(prefix) => {
-                        for &row in rows {
+                        for_rows!(rows, |row| {
                             let value = cell(values, selection, row);
                             out[row] =
                                 like_match_fast(value, prefix, true, pattern, escape.as_ref())?;
-                        }
+                        });
                     }
                     LikeMatcher::General(pattern, escape) => {
-                        for &row in rows {
+                        for_rows!(rows, |row| {
                             let value = cell(values, selection, row);
                             let result = eval::like(value, pattern, escape.as_ref())?;
                             out[row] = Truth::from_value(&result);
-                        }
+                        });
                     }
                 }
             }
             Self::And(parts) => {
-                let mut pending: Vec<usize> = rows.to_vec();
-                let mut saw_null = vec![false; batch.len()];
-                for part in parts {
+                let Some((first, rest)) = parts.split_first() else {
+                    for_rows!(rows, |row| {
+                        out[row] = Truth::True;
+                    });
+                    return Ok(());
+                };
+                first.eval_rows(
+                    batch,
+                    layout,
+                    rows,
+                    out,
+                    pending_buffers,
+                    partial_buffers,
+                    depth + 1,
+                )?;
+                if rest.is_empty() {
+                    return Ok(());
+                }
+                let mut pending = take_buffer(pending_buffers, depth);
+                pending.clear();
+                for_rows!(rows, |row| {
+                    if out[row] != Truth::False {
+                        pending.push(row);
+                    }
+                });
+                if pending.is_empty() {
+                    put_buffer(pending_buffers, depth, pending);
+                    return Ok(());
+                }
+                let mut partial = take_buffer(partial_buffers, depth);
+                if partial.len() < batch.len() {
+                    partial.resize(batch.len(), Truth::Null);
+                }
+                for part in rest {
+                    // Each later conjunct runs only on rows still undecided.
+                    part.eval_rows(
+                        batch,
+                        layout,
+                        Rows::Some(&pending),
+                        &mut partial,
+                        pending_buffers,
+                        partial_buffers,
+                        depth + 1,
+                    )?;
+                    let mut write = 0;
+                    for read in 0..pending.len() {
+                        let row = pending[read];
+                        let combined = and_truth(out[row], partial[row]);
+                        out[row] = combined;
+                        if combined != Truth::False {
+                            pending[write] = row;
+                            write += 1;
+                        }
+                    }
+                    pending.truncate(write);
                     if pending.is_empty() {
                         break;
                     }
-                    // Write each conjunct directly into `out`: only rows in
-                    // `pending` are touched, and decided rows are never in it.
-                    part.eval_rows(batch, layout, &pending, out)?;
-                    let mut next = Vec::with_capacity(pending.len());
-                    for row in pending {
-                        match out[row] {
-                            Truth::False => out[row] = Truth::False,
-                            Truth::True => next.push(row),
-                            Truth::Null => {
-                                saw_null[row] = true;
-                                next.push(row);
-                            }
-                        }
-                    }
-                    pending = next;
                 }
-                for row in pending {
-                    out[row] = if saw_null[row] {
-                        Truth::Null
-                    } else {
-                        Truth::True
-                    };
-                }
+                put_buffer(pending_buffers, depth, pending);
+                put_buffer(partial_buffers, depth, partial);
             }
             Self::Or(parts) => {
-                let mut pending: Vec<usize> = rows.to_vec();
-                let mut saw_null = vec![false; batch.len()];
-                for part in parts {
+                let Some((first, rest)) = parts.split_first() else {
+                    for_rows!(rows, |row| {
+                        out[row] = Truth::False;
+                    });
+                    return Ok(());
+                };
+                first.eval_rows(
+                    batch,
+                    layout,
+                    rows,
+                    out,
+                    pending_buffers,
+                    partial_buffers,
+                    depth + 1,
+                )?;
+                if rest.is_empty() {
+                    return Ok(());
+                }
+                let mut pending = take_buffer(pending_buffers, depth);
+                pending.clear();
+                for_rows!(rows, |row| {
+                    if out[row] != Truth::True {
+                        pending.push(row);
+                    }
+                });
+                if pending.is_empty() {
+                    put_buffer(pending_buffers, depth, pending);
+                    return Ok(());
+                }
+                let mut partial = take_buffer(partial_buffers, depth);
+                if partial.len() < batch.len() {
+                    partial.resize(batch.len(), Truth::Null);
+                }
+                for part in rest {
+                    // Each later disjunct runs only on rows still undecided.
+                    part.eval_rows(
+                        batch,
+                        layout,
+                        Rows::Some(&pending),
+                        &mut partial,
+                        pending_buffers,
+                        partial_buffers,
+                        depth + 1,
+                    )?;
+                    let mut write = 0;
+                    for read in 0..pending.len() {
+                        let row = pending[read];
+                        let combined = or_truth(out[row], partial[row]);
+                        out[row] = combined;
+                        if combined != Truth::True {
+                            pending[write] = row;
+                            write += 1;
+                        }
+                    }
+                    pending.truncate(write);
                     if pending.is_empty() {
                         break;
                     }
-                    part.eval_rows(batch, layout, &pending, out)?;
-                    let mut next = Vec::with_capacity(pending.len());
-                    for row in pending {
-                        match out[row] {
-                            Truth::True => out[row] = Truth::True,
-                            Truth::False => next.push(row),
-                            Truth::Null => {
-                                saw_null[row] = true;
-                                next.push(row);
-                            }
-                        }
-                    }
-                    pending = next;
                 }
-                for row in pending {
-                    out[row] = if saw_null[row] {
-                        Truth::Null
-                    } else {
-                        Truth::False
-                    };
-                }
+                put_buffer(pending_buffers, depth, pending);
+                put_buffer(partial_buffers, depth, partial);
             }
             Self::Not(inner) => {
-                inner.eval_rows(batch, layout, rows, out)?;
-                for &row in rows {
+                inner.eval_rows(
+                    batch,
+                    layout,
+                    rows,
+                    out,
+                    pending_buffers,
+                    partial_buffers,
+                    depth + 1,
+                )?;
+                for_rows!(rows, |row| {
                     out[row] = out[row].not();
-                }
+                });
             }
             Self::General(expr) => {
                 let encoding = current_text_encoding();
                 let mut values = Vec::with_capacity(batch.width());
-                for &row in rows {
+                for_rows!(rows, |row| {
                     batch_row_values_into(batch, row, &mut values);
                     let table = layout.table_row(&values);
                     let context = RowContext::with_encoding(std::slice::from_ref(&table), encoding);
                     let value = eval::eval(expr, &context)?;
                     out[row] = Truth::from_value(&value);
-                }
+                });
             }
         }
         Ok(())
@@ -749,13 +917,20 @@ fn like_match_fast(
     match value {
         Value::Null => Ok(Truth::Null),
         Value::Text(text) => {
-            let text = eval::c_text(text).as_bytes();
+            let bytes = text.as_bytes();
             let expected = literal.as_bytes();
             let matched = if prefix {
-                text.len() >= expected.len()
-                    && ascii_eq_ignore_case(&text[..expected.len()], expected)
+                // A NUL before the prefix end makes the byte comparison fail
+                // naturally because the literal itself has no NUL.
+                bytes.len() >= expected.len()
+                    && ascii_eq_ignore_case(&bytes[..expected.len()], expected)
+            } else if bytes.len() < expected.len()
+                || !ascii_eq_ignore_case(&bytes[..expected.len()], expected)
+            {
+                false
             } else {
-                text.len() == expected.len() && ascii_eq_ignore_case(text, expected)
+                // The first NUL must land exactly after the literal.
+                bytes.len() == expected.len() || bytes[expected.len()] == 0
             };
             Ok(Truth::from_bool(matched))
         }
@@ -872,6 +1047,14 @@ fn and_truth(left: Truth, right: Truth) -> Truth {
         (Truth::False, _) | (_, Truth::False) => Truth::False,
         (Truth::Null, _) | (_, Truth::Null) => Truth::Null,
         (Truth::True, Truth::True) => Truth::True,
+    }
+}
+
+fn or_truth(left: Truth, right: Truth) -> Truth {
+    match (left, right) {
+        (Truth::True, _) | (_, Truth::True) => Truth::True,
+        (Truth::Null, _) | (_, Truth::Null) => Truth::Null,
+        (Truth::False, Truth::False) => Truth::False,
     }
 }
 
