@@ -67,6 +67,9 @@ impl ScanSpec {
 pub struct TableScan {
     spec: ScanSpec,
     targets: Vec<FieldTarget>,
+    decoded_indices: Vec<usize>,
+    active_defaults: Vec<(usize, Value)>,
+    active_aliases: Vec<usize>,
     real_indices: Vec<usize>,
     next_rowid: Option<i64>,
     done: bool,
@@ -85,15 +88,49 @@ impl TableScan {
                 .map(|field| FieldTarget { field, out: field })
                 .collect(),
         };
+        let mut decoded = vec![false; spec.columns];
+        match &spec.decode_columns {
+            Some(indices) => {
+                for &index in indices {
+                    if let Some(slot) = decoded.get_mut(index) {
+                        *slot = true;
+                    }
+                }
+            }
+            None => decoded.fill(true),
+        }
+        let decoded_indices: Vec<usize> = decoded
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &is_decoded)| is_decoded.then_some(index))
+            .collect();
+        let active_defaults: Vec<(usize, Value)> = spec
+            .defaults
+            .iter()
+            .filter(|(index, _)| decoded.get(*index).copied().unwrap_or(false))
+            .cloned()
+            .collect();
+        let active_aliases: Vec<usize> = spec
+            .alias_indices
+            .iter()
+            .copied()
+            .filter(|index| decoded.get(*index).copied().unwrap_or(false))
+            .collect();
         let real_indices = spec
             .affinities
             .iter()
             .enumerate()
-            .filter_map(|(index, affinity)| (*affinity == Affinity::Real).then_some(index))
+            .filter_map(|(index, affinity)| {
+                (*affinity == Affinity::Real && decoded.get(index).copied().unwrap_or(false))
+                    .then_some(index)
+            })
             .collect();
         Self {
             spec,
             targets,
+            decoded_indices,
+            active_defaults,
+            active_aliases,
             real_indices,
             next_rowid: None,
             done: false,
@@ -120,10 +157,12 @@ impl BatchSource for TableScan {
             Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
             None => TableCursor::new(pager, self.spec.root)?,
         };
-        let mut columns: Vec<Vec<Value>> =
-            vec![Vec::with_capacity(batch_rows); self.spec.columns];
+        let mut columns: Vec<Vec<Value>> = vec![Vec::new(); self.spec.columns];
+        for &index in &self.decoded_indices {
+            columns[index] = Vec::with_capacity(batch_rows);
+        }
         let mut values = vec![Value::Null; self.spec.columns];
-        let has_defaults = !self.spec.defaults.is_empty();
+        let has_defaults = !self.active_defaults.is_empty();
         let mut row_count = 0usize;
         while row_count < batch_rows {
             let Some(row) = cursor.next_row() else {
@@ -144,14 +183,14 @@ impl BatchSource for TableScan {
                 0
             };
             record::decode_projected_with(&payload, &self.targets, &mut values, encoding)?;
-            for (index, default) in &self.spec.defaults {
+            for (index, default) in &self.active_defaults {
                 if *index >= stored
                     && let Some(slot) = values.get_mut(*index)
                 {
                     *slot = default.clone();
                 }
             }
-            for &index in &self.spec.alias_indices {
+            for &index in &self.active_aliases {
                 if let Some(slot) = values.get_mut(index) {
                     *slot = Value::Integer(rowid);
                 }
@@ -161,8 +200,9 @@ impl BatchSource for TableScan {
                     values[index] = value.apply_affinity(Affinity::Real);
                 }
             }
-            for (column, value) in columns.iter_mut().zip(values.iter_mut()) {
-                column.push(std::mem::replace(value, Value::Null));
+            for &index in &self.decoded_indices {
+                let value = std::mem::replace(&mut values[index], Value::Null);
+                columns[index].push(value);
             }
             row_count += 1;
             if let Some(next) = rowid.checked_add(1) {
@@ -185,6 +225,11 @@ impl BatchSource for TableScan {
         }
         if columns.is_empty() {
             return Ok(Some(Batch::from_rows(&vec![Vec::new(); row_count])));
+        }
+        for column in &mut columns {
+            if column.len() < row_count {
+                column.resize(row_count, Value::Null);
+            }
         }
         Ok(Some(Batch::from_columns(columns)))
     }
@@ -291,6 +336,50 @@ mod tests {
         assert_eq!(
             rows,
             vec![vec![Value::Integer(20)], vec![Value::Integer(30)]]
+        );
+    }
+
+    #[test]
+    fn decode_columns_skips_unlisted_defaults_aliases_and_affinity() {
+        let db = temp_db("decode-columns");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INTEGER DEFAULT 7); \
+             INSERT INTO t(a) VALUES ('x'), ('y');",
+        )
+        .unwrap();
+
+        let root = root_of(&mut pager, "t");
+        let mut spec = ScanSpec::new(root, 3);
+        spec.alias_indices = vec![0];
+        spec.affinities = vec![Affinity::Integer, Affinity::Text, Affinity::Integer];
+        spec.defaults = vec![(2, Value::Integer(7))];
+        spec.decode_columns = Some(vec![1]);
+        spec.batch_rows = 1;
+        let mut scan = TableScan::new(spec);
+        let rows = drain(&mut scan, &mut pager).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Null, Value::Text("x".into()), Value::Null],
+                vec![Value::Null, Value::Text("y".into()), Value::Null],
+            ]
+        );
+
+        let mut spec = ScanSpec::new(root, 3);
+        spec.alias_indices = vec![0];
+        spec.affinities = vec![Affinity::Integer, Affinity::Text, Affinity::Integer];
+        spec.defaults = vec![(2, Value::Integer(7))];
+        spec.decode_columns = Some(vec![0, 2]);
+        let mut scan = TableScan::new(spec);
+        let rows = drain(&mut scan, &mut pager).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Integer(1), Value::Null, Value::Integer(7)],
+                vec![Value::Integer(2), Value::Null, Value::Integer(7)],
+            ]
         );
     }
 }
