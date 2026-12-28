@@ -185,6 +185,30 @@ fn checksum_input(header: &[u8; 48]) -> [u8; 40] {
     input
 }
 
+/// Decodes and validates both copies of a WAL-index header.
+///
+/// Returns `None` when the index is uninitialized, torn, checksum-broken or
+/// written by an unsupported version.
+fn decode_index_header(data: &[u8]) -> Option<WalIndexHeader> {
+    if data.len() < WALINDEX_HEADER_SIZE {
+        return None;
+    }
+    let first = WalIndexHeader::decode(&data[0..48]);
+    let second = WalIndexHeader::decode(&data[48..96]);
+    if first != second || !first.is_init || first.version != WALINDEX_VERSION {
+        return None;
+    }
+    let header_bytes: [u8; 48] = data[0..48].try_into().ok()?;
+    if native_checksum(&checksum_input(&header_bytes)) != first.checksum {
+        return None;
+    }
+    let page_size = first.page_size;
+    if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+        return None;
+    }
+    Some(first)
+}
+
 /// An in-memory image of SQLite's WAL-index (`-shm`) file.
 ///
 /// The file is a 136-byte header (two copies of [`WalIndexHeader`] followed
@@ -198,6 +222,9 @@ pub struct WalIndex {
     /// Ownership marker copied from (and written to) the header.
     owner: u32,
     data: Vec<u8>,
+    /// Decoded and validated header; `data` is only mutated through the
+    /// methods below, which refresh this cache.
+    cached_header: Option<WalIndexHeader>,
 }
 
 impl WalIndex {
@@ -208,6 +235,7 @@ impl WalIndex {
             page_size,
             owner: 0,
             data: vec![0; WALINDEX_PAGE_SIZE],
+            cached_header: None,
         }
     }
 
@@ -222,10 +250,12 @@ impl WalIndex {
         } else {
             0
         };
+        let cached_header = decode_index_header(&data);
         Self {
             page_size,
             owner,
             data,
+            cached_header,
         }
     }
 
@@ -297,6 +327,7 @@ impl WalIndex {
         let bytes = header.encode();
         self.data[0..48].copy_from_slice(&bytes);
         self.data[48..96].copy_from_slice(&bytes);
+        self.cached_header = decode_index_header(&self.data);
     }
 
     /// The raw bytes of the index.
@@ -311,32 +342,11 @@ impl WalIndex {
         self.page_size
     }
 
-    fn header_copy(&self, offset: usize) -> Option<WalIndexHeader> {
-        let bytes = self.data.get(offset..offset + 48)?;
-        Some(WalIndexHeader::decode(bytes))
-    }
-
     /// The validated header, or `None` when the index is uninitialized,
     /// torn, checksum-broken or written by an unsupported version.
     #[must_use]
     pub fn header(&self) -> Option<WalIndexHeader> {
-        if self.data.len() < WALINDEX_HEADER_SIZE {
-            return None;
-        }
-        let first = self.header_copy(0)?;
-        let second = self.header_copy(48)?;
-        if first != second || !first.is_init || first.version != WALINDEX_VERSION {
-            return None;
-        }
-        let header_bytes: [u8; 48] = self.data[0..48].try_into().ok()?;
-        if native_checksum(&checksum_input(&header_bytes)) != first.checksum {
-            return None;
-        }
-        let page_size = first.page_size;
-        if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
-            return None;
-        }
-        Some(first)
+        self.cached_header
     }
 
     /// Whether the index carries a usable header.
@@ -403,9 +413,12 @@ impl WalIndex {
             hash_page(wal.mx_frame) as usize + 1
         };
         self.data = vec![0; pages * WALINDEX_PAGE_SIZE];
+        self.cached_header = None;
+        // The storage was just zeroed, so each frame only needs its page
+        // number and hash slot written; no per-frame allocation or clearing.
         for (index, &pgno) in wal.frame_pages.iter().enumerate() {
             let frame = index as u32 + 1;
-            self.append(frame, pgno)
+            self.insert_frame(frame, pgno, false)
                 .expect("frame numbers fit in the hash tables");
         }
         self.set_from_wal(wal);
@@ -444,6 +457,7 @@ impl WalIndex {
         let bytes = header.encode();
         self.data[0..48].copy_from_slice(&bytes);
         self.data[48..96].copy_from_slice(&bytes);
+        self.cached_header = decode_index_header(&self.data);
     }
 
     /// Adds one frame to the hash tables.
@@ -453,13 +467,21 @@ impl WalIndex {
         }
         let block = hash_page(frame);
         self.ensure_pages(block as usize + 1);
+        self.insert_frame(frame, pgno, true)
+    }
+
+    /// Inserts one frame into an already allocated hash table.
+    ///
+    /// When `clear_block` is set and this is the first entry of a block, the
+    /// block's page-number and hash-slot arrays are cleared first, including
+    /// leftovers from a writer that exited mid-transaction.
+    fn insert_frame(&mut self, frame: u32, pgno: u32, clear_block: bool) -> Result<()> {
+        let block = hash_page(frame);
         let base = block as usize * WALINDEX_PAGE_SIZE;
         let (pgno_offset, hash_offset, zero) = block_layout(block);
         let index = frame - zero;
 
-        // The first entry of a block clears it, including leftovers from a
-        // writer that exited mid-transaction.
-        if index == 1 {
+        if clear_block && index == 1 {
             let start = base + pgno_offset;
             let end = base + hash_offset + HASHTABLE_NSLOT * 2;
             self.data[start..end].fill(0);
@@ -650,28 +672,55 @@ fn be_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
 }
 
-fn word(bytes: &[u8], big_endian: bool) -> u32 {
-    let array: [u8; 4] = bytes.try_into().unwrap_or([0; 4]);
-    if big_endian {
-        u32::from_be_bytes(array)
-    } else {
-        u32::from_le_bytes(array)
-    }
-}
-
 fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
 }
 
 /// SQLite's cumulative WAL checksum over 32-bit words.
-pub fn checksum(big_endian: bool, mut state: [u32; 2], data: &[u8]) -> [u32; 2] {
-    for pair in data.as_chunks::<8>().0 {
-        let first = word(&pair[0..4], big_endian);
-        let second = word(&pair[4..8], big_endian);
-        state[0] = state[0].wrapping_add(first).wrapping_add(state[1]);
-        state[1] = state[1].wrapping_add(second).wrapping_add(state[0]);
+pub fn checksum(big_endian: bool, state: [u32; 2], data: &[u8]) -> [u32; 2] {
+    let mut s0 = state[0];
+    let mut s1 = state[1];
+    let chunks = data.as_chunks::<8>().0;
+    let mut pairs = chunks.chunks_exact(2);
+    if big_endian {
+        for pair in &mut pairs {
+            let a = u32::from_be_bytes([pair[0][0], pair[0][1], pair[0][2], pair[0][3]]);
+            let b = u32::from_be_bytes([pair[0][4], pair[0][5], pair[0][6], pair[0][7]]);
+            let c = u32::from_be_bytes([pair[1][0], pair[1][1], pair[1][2], pair[1][3]]);
+            let d = u32::from_be_bytes([pair[1][4], pair[1][5], pair[1][6], pair[1][7]]);
+            s0 = s0.wrapping_add(a).wrapping_add(s1);
+            s1 = s1.wrapping_add(b).wrapping_add(s0);
+            s0 = s0.wrapping_add(c).wrapping_add(s1);
+            s1 = s1.wrapping_add(d).wrapping_add(s0);
+        }
+    } else {
+        for pair in &mut pairs {
+            let a = u32::from_le_bytes([pair[0][0], pair[0][1], pair[0][2], pair[0][3]]);
+            let b = u32::from_le_bytes([pair[0][4], pair[0][5], pair[0][6], pair[0][7]]);
+            let c = u32::from_le_bytes([pair[1][0], pair[1][1], pair[1][2], pair[1][3]]);
+            let d = u32::from_le_bytes([pair[1][4], pair[1][5], pair[1][6], pair[1][7]]);
+            s0 = s0.wrapping_add(a).wrapping_add(s1);
+            s1 = s1.wrapping_add(b).wrapping_add(s0);
+            s0 = s0.wrapping_add(c).wrapping_add(s1);
+            s1 = s1.wrapping_add(d).wrapping_add(s0);
+        }
     }
-    state
+    if let Some(pair) = pairs.remainder().first() {
+        let (a, b) = if big_endian {
+            (
+                u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]),
+                u32::from_be_bytes([pair[4], pair[5], pair[6], pair[7]]),
+            )
+        } else {
+            (
+                u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]),
+                u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]),
+            )
+        };
+        s0 = s0.wrapping_add(a).wrapping_add(s1);
+        s1 = s1.wrapping_add(b).wrapping_add(s0);
+    }
+    [s0, s1]
 }
 
 /// A pseudo-random salt for a fresh WAL header. Sameness is harmless; the
@@ -1645,7 +1694,7 @@ mod tests {
         let database =
             std::env::temp_dir().join(format!("rusty-wal-index-hdr-{}.db", std::process::id()));
         let wal = index_wal(&database, 512, &[(&[(1, 0), (2, 0)], 2)]);
-        let mut index = WalIndex::recovered(&wal);
+        let index = WalIndex::recovered(&wal);
         let header = index.header().unwrap();
         assert_eq!(header.page_size, 512);
         assert_eq!(header.mx_frame, 2);
@@ -1654,14 +1703,15 @@ mod tests {
         assert!(header.is_init);
 
         // A torn second copy is rejected.
-        index.data[48] ^= 0xff;
-        assert!(index.header().is_none());
-        index.data[48] ^= 0xff;
+        let mut bytes = index.as_bytes().to_vec();
+        bytes[48] ^= 0xff;
+        assert!(WalIndex::from_bytes(512, &bytes).header().is_none());
+        bytes[48] ^= 0xff;
         // A broken checksum is rejected.
-        index.data[16] ^= 0xff;
-        assert!(index.header().is_none());
-        index.data[16] ^= 0xff;
-        assert!(index.header().is_some());
+        bytes[16] ^= 0xff;
+        assert!(WalIndex::from_bytes(512, &bytes).header().is_none());
+        bytes[16] ^= 0xff;
+        assert!(WalIndex::from_bytes(512, &bytes).header().is_some());
 
         let _ = std::fs::remove_file(wal_path(&database));
         let _ = std::fs::remove_file(&database);
