@@ -44,8 +44,12 @@ pub struct PageHeader {
     pub n_cells: usize,
     /// Offset of the header within the page (100 on page 1).
     pub header_offset: usize,
-    /// Raw cell content start offset (0 encodes 65536 on 64 KiB pages).
-    content_start: u16,
+    /// Offset of the first slot in the cell pointer array.
+    cell_pointers: usize,
+    /// Offset just past the cell pointer array (the first legal cell offset).
+    cell_first: usize,
+    /// Start of the cell content area, with the 64 KiB zero encoding resolved.
+    content_start: usize,
     /// Offset of the first freeblock, or 0 when there is none.
     first_freeblock: usize,
 }
@@ -68,27 +72,25 @@ impl PageHeader {
             return Err(Error::InvalidDatabase("page too small for b-tree header"));
         }
         let n_cells = usize::from(read_be_u16(page, header_offset + 3)?);
-        let pointer_end = header_end
+        let cell_first = header_end
             .checked_add(n_cells * 2)
             .ok_or(Error::InvalidDatabase("cell pointer array overflow"))?;
-        if pointer_end > page.len() {
+        if cell_first > page.len() {
             return Err(Error::InvalidDatabase(
                 "cell pointer array exceeds the page",
             ));
         }
-        let content_start = read_be_u16(page, header_offset + 5)?;
         // A zero offset means 65536, as in SQLite, regardless of page size.
-        let content = if content_start == 0 {
-            65536
-        } else {
-            usize::from(content_start)
+        let content_start = match read_be_u16(page, header_offset + 5)? {
+            0 => 65536,
+            offset => usize::from(offset),
         };
-        if content > page.len() {
+        if content_start > page.len() {
             return Err(Error::InvalidDatabase(
                 "cell content area starts past the page",
             ));
         }
-        if n_cells > 0 && content < pointer_end {
+        if n_cells > 0 && content_start < cell_first {
             return Err(Error::InvalidDatabase(
                 "cell content area overlaps the cell pointer array",
             ));
@@ -101,40 +103,20 @@ impl PageHeader {
             kind,
             n_cells,
             header_offset,
+            cell_pointers: header_end,
+            cell_first,
             content_start,
             first_freeblock,
         })
-    }
-
-    fn header_size(self) -> usize {
-        if matches!(self.kind, PAGE_INTERIOR_INDEX | PAGE_INTERIOR_TABLE) {
-            12
-        } else {
-            8
-        }
-    }
-
-    /// Offset of the first cell in the cell content area.
-    fn cell_first(self) -> usize {
-        self.header_offset + self.header_size() + self.n_cells * 2
-    }
-
-    /// Start of the cell content area, resolving the 64 KiB zero encoding.
-    fn content_area_start(self, _page_len: usize) -> usize {
-        if self.content_start == 0 {
-            65536
-        } else {
-            usize::from(self.content_start)
-        }
     }
 
     pub(crate) fn cell_pointer(self, page: &[u8], index: usize) -> Result<usize> {
         if index >= self.n_cells {
             return Err(Error::InvalidDatabase("cell index out of range"));
         }
-        let offset = self.header_offset + self.header_size() + index * 2;
+        let offset = self.cell_pointers + index * 2;
         let pointer = usize::from(read_be_u16(page, offset)?);
-        if pointer < self.cell_first() {
+        if pointer < self.cell_first {
             return Err(Error::InvalidDatabase(
                 "cell pointer overlaps the page header",
             ));
@@ -155,16 +137,13 @@ impl PageHeader {
         if usable_len > page.len() || usable_len < 4 {
             return Err(Error::InvalidDatabase("usable size out of range"));
         }
-        // Walk the freeblock chain, rejecting cycles and blocks that leave
-        // the usable part of the page.
+        // Walk the freeblock chain, rejecting blocks that leave the usable
+        // part of the page. The chain is required to be strictly increasing,
+        // so a bounded walk can neither loop nor revisit a block.
         let mut freeblock = self.first_freeblock;
-        let mut seen = HashSet::new();
         while freeblock != 0 {
-            if freeblock < self.cell_first() || freeblock + 4 > usable_len {
+            if freeblock < self.cell_first || freeblock + 4 > usable_len {
                 return Err(Error::InvalidDatabase("freeblock out of range"));
-            }
-            if !seen.insert(freeblock) {
-                return Err(Error::InvalidDatabase("freeblock chain contains a cycle"));
             }
             let next = usize::from(read_be_u16(page, freeblock)?);
             let size = usize::from(read_be_u16(page, freeblock + 2)?);
@@ -177,11 +156,18 @@ impl PageHeader {
             freeblock = next;
         }
 
-        let content = self.content_area_start(page.len());
-        let mut spans = Vec::with_capacity(self.n_cells);
+        if self.n_cells == 0 {
+            return Ok(());
+        }
+        // A byte bitmap detects overlapping cells in one pass without
+        // allocating or sorting a span list. The overlap error is reported
+        // only after every cell has been checked structurally, matching the
+        // order of the structural checks above.
+        let mut occupied = vec![0_u64; usable_len.div_ceil(64)];
+        let mut overlap = false;
         for index in 0..self.n_cells {
             let pointer = self.cell_pointer(page, index)?;
-            if pointer < content {
+            if pointer < self.content_start {
                 return Err(Error::InvalidDatabase(
                     "cell starts before the content area",
                 ));
@@ -194,16 +180,34 @@ impl PageHeader {
             if end > usable_len {
                 return Err(Error::InvalidDatabase("cell extends past the usable page"));
             }
-            spans.push((pointer, end));
-        }
-        spans.sort_unstable();
-        for pair in spans.windows(2) {
-            if pair[0].1 > pair[1].0 {
-                return Err(Error::InvalidDatabase("b-tree cells overlap"));
+            if !overlap && mark_occupied(&mut occupied, pointer, end) {
+                overlap = true;
             }
+        }
+        if overlap {
+            return Err(Error::InvalidDatabase("b-tree cells overlap"));
         }
         Ok(())
     }
+}
+
+/// Marks the bytes in `start..end` as occupied, returning whether any of
+/// them were already marked.
+fn mark_occupied(occupied: &mut [u64], start: usize, end: usize) -> bool {
+    let mut pos = start;
+    let mut overlap = false;
+    while pos < end {
+        let word = pos / 64;
+        let bit = pos % 64;
+        let take = (64 - bit).min(end - pos);
+        let mask = (u64::MAX >> (64 - take)) << bit;
+        if occupied[word] & mask != 0 {
+            overlap = true;
+        }
+        occupied[word] |= mask;
+        pos += take;
+    }
+    overlap
 }
 
 /// Child page number at `index` (0 through `n_cells`) of an interior page.
@@ -379,6 +383,11 @@ fn assemble_payload(
     if local > data.len() {
         return Err(Error::InvalidDatabase("truncated local payload"));
     }
+    // Almost every payload fits entirely in its cell; copy it out directly
+    // instead of walking the overflow-reassembly checks.
+    if local == payload_len {
+        return Ok(data[..local].to_vec());
+    }
     let next = if local < payload_len {
         read_be_u32(data, local)?
     } else {
@@ -488,6 +497,7 @@ enum Step {
 
 struct Cursor<'p> {
     pager: &'p mut Pager,
+    usable: u32,
     stack: Vec<Frame>,
     kind: CursorKind,
     /// Pages already entered, so a corrupt tree cannot loop forever.
@@ -498,8 +508,10 @@ struct Cursor<'p> {
 
 impl<'p> Cursor<'p> {
     fn new(pager: &'p mut Pager, root: u32, kind: CursorKind) -> Result<Self> {
+        let usable = pager.header().usable_size();
         let mut cursor = Self {
             pager,
+            usable,
             stack: Vec::new(),
             kind,
             visited: HashSet::new(),
@@ -516,8 +528,10 @@ impl<'p> Cursor<'p> {
         probe: &Probe<'_>,
         key_info: &KeyInfo,
     ) -> Result<Self> {
+        let usable = pager.header().usable_size();
         let mut cursor = Self {
             pager,
+            usable,
             stack: Vec::new(),
             kind,
             visited: HashSet::new(),
@@ -573,9 +587,8 @@ impl<'p> Cursor<'p> {
                         continue;
                     }
                     Step::Emit(cell) => {
-                        let usable = self.pager.header().usable_size();
                         return Some(
-                            read_index_interior_cell(self.pager, usable, &cell)
+                            read_index_interior_cell(self.pager, self.usable, &cell)
                                 .map(|payload| (None, payload)),
                         );
                     }
@@ -609,7 +622,7 @@ impl<'p> Cursor<'p> {
                     }
                     let index = *cell;
                     *cell += 1;
-                    let usable = self.pager.header().usable_size();
+                    let usable = self.usable;
                     let pointer = match header.cell_pointer(page.as_slice(), index) {
                         Ok(pointer) => pointer,
                         Err(err) => return Some(Err(err)),
@@ -629,8 +642,7 @@ impl<'p> Cursor<'p> {
     fn descend(&mut self, pgno: u32) -> Result<()> {
         let page = self.pager.read_page_shared(pgno)?;
         let header = PageHeader::parse(page.as_slice(), pgno)?;
-        let usable = self.pager.header().usable_size();
-        header.validate(page.as_slice(), usable)?;
+        header.validate(page.as_slice(), self.usable)?;
         let frame = if header.kind == self.kind.leaf() {
             Frame::Leaf {
                 page,
@@ -676,7 +688,7 @@ impl<'p> Cursor<'p> {
             let page = self.pager.read_page_shared(pgno)?;
             let header = PageHeader::parse(page.as_slice(), pgno)?;
 
-            let usable = self.pager.header().usable_size();
+            let usable = self.usable;
             header.validate(page.as_slice(), usable)?;
             if header.kind == self.kind.leaf() {
                 let depth = self.stack.len() + 1;
