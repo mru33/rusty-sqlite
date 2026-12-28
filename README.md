@@ -186,7 +186,7 @@ Measured 2026-12-27 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (release bui
 | wide filter + aggregate | 13 ms | 54 ms |
 | order by with offset | 45 ms | 86 ms |
 
-Recent behavior-neutral wins (same bench method): bounded ORDER BY+LIMIT top-N (`bd7ec17`), streamed/projected table scans (`1a558bd`), vectorized grouped-aggregate ORDER BY path (`select.rs`), join-condition projection fix (`42aa0f5`), single-key group-by fast path (`group.rs`), shared btree page reads (`3391588`), lazy ORDER BY+LIMIT projection (project only selected rows), and WAL index header caching/recovery speedups (`5d251aa`).
+Recent behavior-neutral wins (same bench method): bounded ORDER BY+LIMIT top-N (`bd7ec17`), streamed/projected table scans (`1a558bd`), vectorized grouped-aggregate ORDER BY path (`select.rs`), join-condition projection fix (`42aa0f5`), single-key group-by fast path (`group.rs`), shared btree page reads (`3391588`), lazy ORDER BY+LIMIT projection (project only selected rows), WAL index header caching/recovery speedups (`5d251aa`), and CLI output/statement-splitting overhead reductions (`7823883`).
 
 WAL-specific measurements (debug test profile, synthetic 67.5 MB WAL with 16,384 frames / 1,024 pages, not part of the CLI table above): `Wal::read` median **1.892 s → 0.358 s**; `WalIndex::recovered` median **4.727 ms → 2.767 ms**; 200,000 `WalIndex::lookup` calls **3.1049 s → 0.6235 s**.
 
