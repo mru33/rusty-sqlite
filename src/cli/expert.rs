@@ -536,14 +536,20 @@ fn validate_select_columns(select: &Select, scans: &[Scan]) -> rusty_sqlite::Res
             if table.is_none() && aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name)) {
                 return;
             }
-            if table.is_none()
-                && matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "rowid" | "_rowid_" | "oid"
-                )
-                && !scans.is_empty()
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "rowid" | "_rowid_" | "oid"
+            ) && !scans.is_empty()
             {
-                return;
+                let known_qualifier = table.as_deref().is_none_or(|qualifier| {
+                    scans.iter().any(|scan| {
+                        scan.alias.eq_ignore_ascii_case(qualifier)
+                            || scan.table.eq_ignore_ascii_case(qualifier)
+                    })
+                });
+                if known_qualifier {
+                    return;
+                }
             }
             match column_matches(table.as_deref(), name, scans).len() {
                 0 => found_error = Some(rusty_sqlite::Error::NoSuchColumn(name.to_owned())),
