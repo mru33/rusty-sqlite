@@ -1,10 +1,13 @@
 //! Table scans that stream decoded rows in batches.
 
 use crate::{
-    error::{Error, Result},
+    error::Result,
     exec::{
         batch::Batch,
-        vector::{BatchSource, DEFAULT_BATCH_ROWS, prefilter::RecordPrefilter},
+        vector::{
+            BatchSource, DEFAULT_BATCH_ROWS,
+            prefilter::{RecordPrefilter, validate_utf8_text},
+        },
     },
     storage::{
         btree::TableCursor,
@@ -84,8 +87,6 @@ pub struct TableScan {
     source_columns: usize,
     /// Whether the compact source columns need remapping to declared order.
     needs_remap: bool,
-    /// Decoded declared columns, used by the combined prefilter walk.
-    decoded_mask: Vec<bool>,
     /// Union of decoded and prefilter columns when they can be validated and
     /// evaluated in one record walk.
     prefilter_targets: Option<Vec<FieldTarget>>,
@@ -178,6 +179,10 @@ impl TableScan {
             if !all_targets_in_range || !prefilter_columns_decoded {
                 return None;
             }
+            let mut prefilter_slots = vec![NO_PREFILTER; spec.columns];
+            for (slot, column) in prefilter.columns().enumerate() {
+                prefilter_slots[column] = slot;
+            }
             let mut fields: Vec<usize> = targets.iter().map(|target| target.field).collect();
             fields.extend(prefilter.columns());
             fields.sort_unstable();
@@ -185,7 +190,10 @@ impl TableScan {
             Some(
                 fields
                     .into_iter()
-                    .map(|field| FieldTarget { field, out: field })
+                    .map(|field| FieldTarget {
+                        field,
+                        out: prefilter_slots[field],
+                    })
                     .collect(),
             )
         });
@@ -196,7 +204,6 @@ impl TableScan {
             column_map,
             source_columns,
             needs_remap,
-            decoded_mask: decoded,
             prefilter_targets,
             values,
             active_defaults,
@@ -208,13 +215,16 @@ impl TableScan {
     }
 }
 
+/// Marks a decoded target that has no term in the prefilter.
+const NO_PREFILTER: usize = usize::MAX;
+
 /// Validates text in every decoded target exactly as eager decode would.
 ///
 /// Only used for UTF-8 databases; UTF-16 decoding never rejects text bytes.
 fn validate_decoded_text(payload: &[u8], targets: &[FieldTarget]) -> Result<()> {
     record::visit_fields(payload, targets, |_, raw| {
         if raw.is_text() {
-            std::str::from_utf8(raw.bytes).map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
+            validate_utf8_text(raw.bytes)?;
         }
         Ok(())
     })
@@ -222,26 +232,30 @@ fn validate_decoded_text(payload: &[u8], targets: &[FieldTarget]) -> Result<()> 
 
 /// Validates decoded text and evaluates the prefilter in one record walk.
 ///
-/// `targets` is the union of the decoded and prefilter columns. The text
-/// check only applies to decoded columns, matching eager decode's error
-/// order for UTF-8 databases.
+/// `targets` is the union of the decoded and prefilter columns, with
+/// `target.out` naming the prefilter column slot (or [`NO_PREFILTER`]).
+/// The combined path is only used when every prefilter column is decoded, so
+/// every visited target's text is validated here in record order, matching
+/// eager decode's error order for UTF-8 databases. Text bytes that were just
+/// validated are not validated a second time by `may_match_validated_at`.
 fn validate_and_prefilter(
     payload: &[u8],
     targets: &[FieldTarget],
-    decoded_mask: &[bool],
     prefilter: &RecordPrefilter,
     encoding: TextEncoding,
 ) -> Result<bool> {
     let validate_text = encoding == TextEncoding::Utf8;
     let mut kept = true;
-    record::visit_fields(payload, targets, |_, raw| {
-        if validate_text
-            && raw.is_text()
-            && decoded_mask.get(raw.field).copied().unwrap_or(false)
-        {
-            std::str::from_utf8(raw.bytes).map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
+    record::visit_fields(payload, targets, |target, raw| {
+        if validate_text && raw.is_text() {
+            validate_utf8_text(raw.bytes)?;
         }
-        if !prefilter.may_match(raw.field, &raw, encoding)? {
+        // Validation above still visits later fields after a rejection, so
+        // skipping further prefilter terms cannot hide an invalid UTF-8 error.
+        if kept
+            && target.out != NO_PREFILTER
+            && !prefilter.may_match_validated_at(target.out, &raw, encoding)?
+        {
             kept = false;
         }
         Ok(())
@@ -297,13 +311,7 @@ impl BatchSource for TableScan {
                 // invalid UTF-8 in decoded text columns the prefilter does
                 // not inspect.
                 let kept = if let Some(prefilter_targets) = &self.prefilter_targets {
-                    validate_and_prefilter(
-                        payload,
-                        prefilter_targets,
-                        &self.decoded_mask,
-                        prefilter,
-                        encoding,
-                    )?
+                    validate_and_prefilter(payload, prefilter_targets, prefilter, encoding)?
                 } else {
                     if encoding == TextEncoding::Utf8 {
                         validate_decoded_text(payload, &self.targets)?;
@@ -399,6 +407,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        error::Error,
         exec::{
             executor,
             vector::{ColumnLayout, drain, filter::Filter},
@@ -1071,6 +1080,65 @@ mod tests {
         let mut prefilter = RecordPrefilter::new();
         assert!(prefilter.add_compare_int(1, BinaryOp::Eq, 1, false));
         let error = corrupt_scan("prefilter-error-order", &[0x03, 15, 4, 0x80], prefilter);
+        assert!(
+            matches!(error, Error::Unsupported("non-UTF-8 text")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn validated_like_prefilter_preserves_invalid_utf8_errors() {
+        // Field 0 is invalid UTF-8 inspected by a LIKE prefilter term, so the
+        // combined prefilter walk evaluates it with text validation disabled.
+        let db = temp_db("prefilter-like-invalid-utf8");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a TEXT, b INTEGER);").unwrap();
+        let root = root_of(&mut pager, "t");
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(1, &[0x03, 15, 1, 0x80, 0x05]).unwrap();
+        }
+        let mut prefilter = RecordPrefilter::new();
+        assert!(prefilter.add_like_prefix(0, "row 1"));
+        let mut spec = ScanSpec::new(root, 2);
+        spec.batch_rows = 1;
+        spec.prefilter = Some(prefilter);
+        let mut scan = TableScan::new(spec);
+        assert!(scan.prefilter_targets.is_some());
+        let error = drain(&mut scan, &mut pager).unwrap_err();
+        assert!(
+            matches!(error, Error::Unsupported("non-UTF-8 text")),
+            "{error:?}"
+        );
+
+        // Eager decode of the same record reports the identical error.
+        let mut spec = ScanSpec::new(root, 2);
+        spec.batch_rows = 1;
+        let eager = drain(&mut TableScan::new(spec), &mut pager).unwrap_err();
+        assert!(
+            matches!(eager, Error::Unsupported("non-UTF-8 text")),
+            "{eager:?}"
+        );
+
+        // An earlier integer rejection must still validate the later text
+        // column inspected by the LIKE term.
+        let db = temp_db("prefilter-like-invalid-utf8-after-reject");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a INTEGER, b TEXT);").unwrap();
+        let root = root_of(&mut pager, "t");
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(1, &[0x03, 1, 15, 0x05, 0x80]).unwrap();
+        }
+        let mut prefilter = RecordPrefilter::new();
+        assert!(prefilter.add_compare_int(0, BinaryOp::Eq, 1, false));
+        assert!(prefilter.add_like_prefix(1, "row 1"));
+        let mut spec = ScanSpec::new(root, 2);
+        spec.batch_rows = 1;
+        spec.prefilter = Some(prefilter);
+        let mut scan = TableScan::new(spec);
+        assert!(scan.prefilter_targets.is_some());
+        let error = drain(&mut scan, &mut pager).unwrap_err();
         assert!(
             matches!(error, Error::Unsupported("non-UTF-8 text")),
             "{error:?}"

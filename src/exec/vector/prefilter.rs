@@ -388,7 +388,26 @@ impl RecordPrefilter {
         else {
             return Ok(true);
         };
-        eval_terms(&self.columns[index].terms, raw, encoding)
+        eval_terms::<true>(&self.columns[index].terms, raw, encoding)
+    }
+
+    /// Evaluates the terms for prefilter column `index` without re-validating
+    /// text bytes.
+    ///
+    /// The caller must validate any decoded UTF-8 text in the same record
+    /// position before reporting a successful result (or before moving on to a
+    /// later field), so invalid UTF-8 still reports the eager-decode error.
+    #[inline]
+    pub(crate) fn may_match_validated_at(
+        &self,
+        index: usize,
+        raw: &RawField<'_>,
+        encoding: TextEncoding,
+    ) -> Result<bool> {
+        let Some(entry) = self.columns.get(index) else {
+            return Ok(true);
+        };
+        eval_terms::<false>(&entry.terms, raw, encoding)
     }
 
     /// Evaluates the prefilter against a complete record payload.
@@ -403,7 +422,7 @@ impl RecordPrefilter {
             // Evaluate every matching field, even after a rejection, so an
             // invalid UTF-8 error in a later inspected LIKE field is still
             // reported like eager decode would.
-            if !eval_terms(&self.columns[target.out].terms, &raw, encoding)? {
+            if !eval_terms::<true>(&self.columns[target.out].terms, &raw, encoding)? {
                 kept = false;
             }
             Ok(())
@@ -416,10 +435,16 @@ impl RecordPrefilter {
 /// first definitive rejection.
 ///
 /// Returns `Ok(true)` when all terms are inconclusive or match, and `Ok(false)`
-/// only when one term definitively rejects the row.
-fn eval_terms(terms: &[RawTerm], raw: &RawField<'_>, encoding: TextEncoding) -> Result<bool> {
+/// only when one term definitively rejects the row. When `VALIDATE` is false,
+/// callers must validate inspected UTF-8 text themselves.
+#[inline]
+fn eval_terms<const VALIDATE: bool>(
+    terms: &[RawTerm],
+    raw: &RawField<'_>,
+    encoding: TextEncoding,
+) -> Result<bool> {
     for term in terms {
-        if !eval_term(term, raw, encoding)? {
+        if !eval_term::<VALIDATE>(term, raw, encoding)? {
             return Ok(false);
         }
     }
@@ -430,10 +455,15 @@ fn eval_terms(terms: &[RawTerm], raw: &RawField<'_>, encoding: TextEncoding) -> 
 ///
 /// Returns `Ok(true)` for every case the term does not understand, so the
 /// prefilter stays conservative.
-fn eval_term(term: &RawTerm, raw: &RawField<'_>, encoding: TextEncoding) -> Result<bool> {
+#[inline]
+fn eval_term<const VALIDATE: bool>(
+    term: &RawTerm,
+    raw: &RawField<'_>,
+    encoding: TextEncoding,
+) -> Result<bool> {
     match term {
-        RawTerm::LikePrefix(literal) => eval_like(raw, encoding, literal, true),
-        RawTerm::LikeExact(literal) => eval_like(raw, encoding, literal, false),
+        RawTerm::LikePrefix(literal) => eval_like::<VALIDATE>(raw, encoding, literal, true),
+        RawTerm::LikeExact(literal) => eval_like::<VALIDATE>(raw, encoding, literal, false),
         RawTerm::CompareInt {
             op,
             reversed,
@@ -463,6 +493,7 @@ fn eval_term(term: &RawTerm, raw: &RawField<'_>, encoding: TextEncoding) -> Resu
 ///
 /// This mirrors what `record::decode` would produce for those serial types.
 /// REAL, TEXT, BLOB, NULL and reserved serial types return `None`.
+#[inline]
 fn raw_integer(raw: &RawField<'_>) -> Option<i64> {
     match raw.serial_type {
         1..=6 => Some(read_signed_be(raw.bytes)),
@@ -473,6 +504,7 @@ fn raw_integer(raw: &RawField<'_>) -> Option<i64> {
 }
 
 /// Reads a big-endian two's-complement integer of 1 to 8 bytes.
+#[inline]
 fn read_signed_be(bytes: &[u8]) -> i64 {
     match bytes.len() {
         1 => i64::from(bytes[0] as i8),
@@ -505,12 +537,26 @@ fn read_signed_be(bytes: &[u8]) -> i64 {
     }
 }
 
+/// Validates UTF-8 text bytes, fast-pathing the common all-ASCII case.
+///
+/// Returns the same error as `record::decode_text` for invalid UTF-8.
+#[inline]
+pub(crate) fn validate_utf8_text(bytes: &[u8]) -> Result<()> {
+    if bytes.is_ascii() {
+        return Ok(());
+    }
+    std::str::from_utf8(bytes)
+        .map(|_| ())
+        .map_err(|_| Error::Unsupported("non-UTF-8 text"))
+}
+
 /// Evaluates a `LIKE` prefix/exact term against a raw field.
 ///
 /// Only UTF-8 TEXT fields are inspected. NULL, numeric, blob, missing and
 /// UTF-16 fields are kept for the full filter. Invalid UTF-8 in an inspected
 /// text field is the same error `record::decode_text` reports.
-fn eval_like(
+#[inline]
+fn eval_like<const VALIDATE: bool>(
     raw: &RawField<'_>,
     encoding: TextEncoding,
     literal: &[u8],
@@ -519,7 +565,9 @@ fn eval_like(
     if encoding != TextEncoding::Utf8 || !raw.is_text() {
         return Ok(true);
     }
-    std::str::from_utf8(raw.bytes).map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
+    if VALIDATE {
+        validate_utf8_text(raw.bytes)?;
+    }
     let bytes = raw.bytes;
     let matched = if prefix {
         // A NUL before the prefix end fails naturally because the literal has
@@ -630,6 +678,7 @@ fn compare_op(op: BinaryOp, ordering: Ordering) -> bool {
 }
 
 /// ASCII case-insensitive byte comparison, matching SQLite's LIKE folding.
+#[inline]
 fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(&left, &right)| {
