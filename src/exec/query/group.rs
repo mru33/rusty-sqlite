@@ -312,6 +312,206 @@ pub(in crate::exec) fn frame_contains_aggregate(frame: &FrameSpec) -> bool {
         })
 }
 
+/// A value read directly from a row without building a `RowContext`.
+#[derive(Clone, Copy)]
+enum DirectValue {
+    /// Index into `SourceRow::values`.
+    Column(usize),
+    /// Index of the source table whose rowid is read.
+    RowId(usize),
+}
+
+/// A compiled fast evaluator for simple GROUP BY keys.
+enum FastKeyExpr {
+    Direct(DirectValue),
+    /// `direct % divisor`, the common bucket key.
+    ModConst {
+        value: DirectValue,
+        divisor: i64,
+    },
+}
+
+/// Placeholder for a missing column value in a source row.
+static NULL_VALUE: Value = Value::Null;
+
+/// Resolves a direct column (or rowid) reference against `tables`.
+///
+/// Returns `None` for anything that needs the general evaluator: outer-scope
+/// references, ambiguous names, merged join columns, or missing columns.
+fn compile_direct_value(expr: &Expr, tables: &[SourceTable]) -> Option<DirectValue> {
+    let Expr::Column { table, name } = expr else {
+        return None;
+    };
+    if name == "*" {
+        return None;
+    }
+    let mut offset = 0usize;
+    if let Some(qualifier) = table.as_deref() {
+        let mut found: Option<DirectValue> = None;
+        for (table_index, source) in tables.iter().enumerate() {
+            let width = source.columns.len();
+            if source.name.eq_ignore_ascii_case(qualifier) {
+                if let Some(index) = source
+                    .columns
+                    .iter()
+                    .position(|column| column.eq_ignore_ascii_case(name))
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(DirectValue::Column(offset + index));
+                } else if eval::is_rowid_name(name) && source.has_rowid {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(DirectValue::RowId(table_index));
+                }
+            }
+            offset += width;
+        }
+        return found;
+    }
+
+    let mut found: Option<DirectValue> = None;
+    for source in tables {
+        if let Some(index) = source
+            .columns
+            .iter()
+            .enumerate()
+            .find(|(index, column)| {
+                !source.hidden.get(*index).copied().unwrap_or(false)
+                    && column.eq_ignore_ascii_case(name)
+            })
+            .map(|(index, _)| index)
+        {
+            if source.merged.get(index).is_some_and(Option::is_some) {
+                return None;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(DirectValue::Column(offset + index));
+        }
+        offset += source.columns.len();
+    }
+    if found.is_some() {
+        return found;
+    }
+    if eval::is_rowid_name(name) && tables.len() == 1 && tables[0].has_rowid {
+        return Some(DirectValue::RowId(0));
+    }
+    None
+}
+
+fn strip_parentheses(mut expr: &Expr) -> &Expr {
+    while let Expr::Parenthesized(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn compile_fast_key(expr: &Expr, tables: &[SourceTable]) -> Option<FastKeyExpr> {
+    match expr {
+        Expr::Parenthesized(inner) => compile_fast_key(inner, tables),
+        Expr::Column { .. } => compile_direct_value(expr, tables).map(FastKeyExpr::Direct),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Rem,
+            right,
+        } => {
+            let Expr::Literal(crate::sql::ast::Literal::Integer(divisor)) = right.as_ref() else {
+                return None;
+            };
+            let value = compile_direct_value(strip_parentheses(left), tables)?;
+            Some(FastKeyExpr::ModConst {
+                value,
+                divisor: *divisor,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates `value % divisor` with SQLite's exact arithmetic semantics.
+fn eval_mod_value(value: &Value, divisor: i64) -> Value {
+    match value {
+        Value::Null => Value::Null,
+        Value::Integer(integer) => {
+            if divisor == 0 {
+                Value::Null
+            } else {
+                Value::Integer(integer.wrapping_rem(divisor))
+            }
+        }
+        _ => {
+            let Some(left) = eval::numeric(value) else {
+                return Value::Null;
+            };
+            if divisor == 0 {
+                return Value::Null;
+            }
+            let result = left.to_i64().wrapping_rem(divisor);
+            match left {
+                eval::Num::Real(_) => Value::Real(result as f64),
+                eval::Num::Int(_) => Value::Integer(result),
+            }
+        }
+    }
+}
+
+fn eval_direct_value(value: DirectValue, row: &SourceRow) -> Value {
+    match value {
+        DirectValue::Column(index) => row.values.get(index).cloned().unwrap_or(Value::Null),
+        DirectValue::RowId(table) => row
+            .rowids
+            .get(table)
+            .copied()
+            .flatten()
+            .map_or(Value::Null, Value::Integer),
+    }
+}
+
+fn eval_fast_key(expr: &FastKeyExpr, row: &SourceRow) -> Value {
+    match expr {
+        FastKeyExpr::Direct(value) => eval_direct_value(*value, row),
+        FastKeyExpr::ModConst { value, divisor } => match value {
+            DirectValue::Column(index) => {
+                eval_mod_value(row.values.get(*index).unwrap_or(&NULL_VALUE), *divisor)
+            }
+            DirectValue::RowId(table) => match row.rowids.get(*table).copied().flatten() {
+                Some(rowid) => eval_mod_value(&Value::Integer(rowid), *divisor),
+                None => Value::Null,
+            },
+        },
+    }
+}
+
+/// Fixed-seed FNV-1a hasher for grouping maps: keys are small values and the
+/// map is per-query, so a lightweight hasher beats SipHash.
+struct GroupHasher(u64);
+
+impl Default for GroupHasher {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for GroupHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for &byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+}
+
+type GroupMap<K> = HashMap<K, Vec<usize>, std::hash::BuildHasherDefault<GroupHasher>>;
+
 /// Row indexes grouped by the GROUP BY keys, in key order.
 ///
 /// SQLite sorts the groups by their keys (a sorter, not a hash table), so the
@@ -329,18 +529,29 @@ pub(in crate::exec) fn group_indices(
         return Ok(vec![(0..source.rows.len()).collect()]);
     }
     let encoding = pager.header().text_encoding;
+    let has_merged = source
+        .tables
+        .iter()
+        .any(|table| table.merged.iter().any(Option::is_some));
     let mut scope: Vec<TableRow<'_>> = Vec::with_capacity(source.tables.len());
     let mut hooks = ExecutorHooks { pager };
     // Fast path: single GROUP BY key (common case). The key itself is the hash
     // map key, so lookup is direct and does not allocate a Vec per row or scan
-    // a bucket chain.
+    // a bucket chain. Simple key expressions are read straight from the source
+    // row without building a RowContext or evaluating through the general
+    // expression interpreter.
     if group_by.len() == 1 {
         let collation = group_collations.first().copied().unwrap_or(Collation::Binary);
-        let mut groups: HashMap<SingleGroupKey, Vec<usize>> = HashMap::new();
+        let fast_key = compile_fast_key(&group_by[0], &source.tables);
+        let mut groups: GroupMap<SingleGroupKey> = GroupMap::default();
         for (index, row) in source.rows.iter().enumerate() {
-            fill_row_scope(&mut scope, &source.tables, row);
-            let context = RowContext::nested(&scope, outer);
-            let value = eval::eval_with(&group_by[0], &context, &mut hooks)?;
+            let value = if let Some(fast_key) = &fast_key {
+                eval_fast_key(fast_key, row)
+            } else {
+                fill_row_scope(&mut scope, &source.tables, row, has_merged);
+                let context = RowContext::nested(&scope, outer);
+                eval::eval_with(&group_by[0], &context, &mut hooks)?
+            };
             let key = SingleGroupKey {
                 value,
                 collation,
@@ -362,14 +573,22 @@ pub(in crate::exec) fn group_indices(
         });
         return Ok(groups.into_iter().map(|(_, indices)| indices).collect());
     }
-    let mut groups: HashMap<MultiGroupKey<'_>, Vec<usize>> = HashMap::new();
+    let fast_keys: Option<Vec<FastKeyExpr>> = group_by
+        .iter()
+        .map(|expr| compile_fast_key(expr, &source.tables))
+        .collect();
+    let mut groups: GroupMap<MultiGroupKey<'_>> = GroupMap::default();
     for (index, row) in source.rows.iter().enumerate() {
-        fill_row_scope(&mut scope, &source.tables, row);
-        let context = RowContext::nested(&scope, outer);
-        let values = group_by
-            .iter()
-            .map(|expr| eval::eval_with(expr, &context, &mut hooks))
-            .collect::<Result<Vec<_>>>()?;
+        let values = if let Some(fast_keys) = &fast_keys {
+            fast_keys.iter().map(|key| eval_fast_key(key, row)).collect()
+        } else {
+            fill_row_scope(&mut scope, &source.tables, row, has_merged);
+            let context = RowContext::nested(&scope, outer);
+            group_by
+                .iter()
+                .map(|expr| eval::eval_with(expr, &context, &mut hooks))
+                .collect::<Result<Vec<_>>>()?
+        };
         let key = MultiGroupKey {
             values,
             collations: group_collations,
@@ -393,22 +612,27 @@ fn fill_row_scope<'a>(
     scope: &mut Vec<TableRow<'a>>,
     tables: &'a [SourceTable],
     row: &'a SourceRow,
+    has_merged: bool,
 ) {
     scope.clear();
     let mut offset = 0;
     for (index, table) in tables.iter().enumerate() {
         let width = table.columns.len();
-        let merged = table
-            .merged
-            .iter()
-            .map(|merge| {
-                merge.as_ref().map(|merge| eval::MergedValue {
-                    value: merge.eval(&row.values),
-                    collation: merge.collation(),
-                    affinity: merge.affinity(),
+        let merged = if has_merged && table.merged.iter().any(Option::is_some) {
+            table
+                .merged
+                .iter()
+                .map(|merge| {
+                    merge.as_ref().map(|merge| eval::MergedValue {
+                        value: merge.eval(&row.values),
+                        collation: merge.collation(),
+                        affinity: merge.affinity(),
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         scope.push(TableRow {
             name: &table.name,
             columns: &table.columns,
@@ -434,8 +658,14 @@ struct SingleGroupKey {
 
 impl PartialEq for SingleGroupKey {
     fn eq(&self, other: &Self) -> bool {
-        self.value.sort_cmp_with_encoding(&other.value, self.collation, self.encoding)
-            == Ordering::Equal
+        match (&self.value, &other.value) {
+            (Value::Integer(left), Value::Integer(right)) => left == right,
+            _ => {
+                self.value
+                    .sort_cmp_with_encoding(&other.value, self.collation, self.encoding)
+                    == Ordering::Equal
+            }
+        }
     }
 }
 
@@ -1121,11 +1351,16 @@ pub(in crate::exec) fn aggregate(
 
     let collation = scope_collation(&args[0], &source.tables, outer);
     let encoding = pager.header().text_encoding;
+    let has_merged = source
+        .tables
+        .iter()
+        .any(|table| table.merged.iter().any(Option::is_some));
+    let mut scope: Vec<TableRow<'_>> = Vec::with_capacity(source.tables.len());
 
     if two_argument && args.len() == 2 {
         let mut accumulator = Accumulator::new(name, None)?;
         for row in rows {
-            let scope = row_scope(&source.tables, row);
+            fill_row_scope(&mut scope, &source.tables, row, has_merged);
             let context = RowContext::nested(&scope, outer);
             let mut hooks = ExecutorHooks { pager: &mut *pager };
             let first = eval::eval_with(&args[0], &context, &mut hooks)?;
@@ -1135,28 +1370,66 @@ pub(in crate::exec) fn aggregate(
         return accumulator.finish();
     }
 
+    // Fast path: a plain aggregate over a direct column (or rowid) reads the
+    // value straight from the source row, skipping scope construction and
+    // expression evaluation for every row.
+    if !distinct
+        && let Some(direct) = compile_direct_value(&args[0], &source.tables)
+    {
+        let mut accumulator = Accumulator::new(name, None)?.with_collation(collation);
+        match direct {
+            DirectValue::Column(index) => {
+                for row in rows {
+                    let value = row.values.get(index).unwrap_or(&NULL_VALUE);
+                    accumulator.step(value);
+                }
+            }
+            DirectValue::RowId(table) => {
+                for row in rows {
+                    let value = row
+                        .rowids
+                        .get(table)
+                        .copied()
+                        .flatten()
+                        .map_or(Value::Null, Value::Integer);
+                    accumulator.step(&value);
+                }
+            }
+        }
+        return accumulator.finish();
+    }
+
+    if !distinct {
+        let mut accumulator = Accumulator::new(name, None)?.with_collation(collation);
+        for row in rows {
+            fill_row_scope(&mut scope, &source.tables, row, has_merged);
+            let context = RowContext::nested(&scope, outer);
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            let value = eval::eval_with(&args[0], &context, &mut hooks)?;
+            accumulator.step(&value);
+        }
+        return accumulator.finish();
+    }
+
     let mut values = Vec::with_capacity(rows.len());
     for row in rows {
-        let scope = row_scope(&source.tables, row);
+        fill_row_scope(&mut scope, &source.tables, row, has_merged);
         let context = RowContext::nested(&scope, outer);
         let mut hooks = ExecutorHooks { pager: &mut *pager };
         values.push(eval::eval_with(&args[0], &context, &mut hooks)?);
     }
 
-    if distinct {
-        let mut unique: Vec<Value> = Vec::with_capacity(values.len());
-        for value in values {
-            if !unique.iter().any(|seen| {
-                seen.sort_cmp_with_encoding(&value, collation, encoding) == Ordering::Equal
-            }) {
-                unique.push(value);
-            }
+    let mut unique: Vec<Value> = Vec::with_capacity(values.len());
+    for value in values {
+        if !unique.iter().any(|seen| {
+            seen.sort_cmp_with_encoding(&value, collation, encoding) == Ordering::Equal
+        }) {
+            unique.push(value);
         }
-        values = unique;
     }
 
     let mut accumulator = Accumulator::new(name, None)?.with_collation(collation);
-    for value in &values {
+    for value in &unique {
         accumulator.step(value);
     }
     accumulator.finish()

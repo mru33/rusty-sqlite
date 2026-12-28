@@ -24,15 +24,19 @@ pub(in crate::exec) fn compare_values_with(
     collations: &[Collation],
     encoding: TextEncoding,
 ) -> Ordering {
-    left.iter()
-        .zip(right)
-        .enumerate()
-        .find_map(|(index, (left, right))| {
-            let collation = collations.get(index).copied().unwrap_or_default();
-            let ordering = left.sort_cmp_with_encoding(right, collation, encoding);
-            (ordering != Ordering::Equal).then_some(ordering)
-        })
-        .unwrap_or_else(|| left.len().cmp(&right.len()))
+    for (index, (left, right)) in left.iter().zip(right).enumerate() {
+        let ordering = match (left, right) {
+            (Value::Integer(left), Value::Integer(right)) => left.cmp(right),
+            _ => {
+                let collation = collations.get(index).copied().unwrap_or_default();
+                left.sort_cmp_with_encoding(right, collation, encoding)
+            }
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
 }
 
 /// Whether two rows are equal, using each column's collation.
