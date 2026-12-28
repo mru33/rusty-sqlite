@@ -127,6 +127,7 @@ impl Batch {
     }
 
     /// One value: logical row `logical` of column `column`.
+    #[inline]
     #[must_use]
     pub fn value(&self, column: usize, logical: usize) -> Option<&Value> {
         let physical = *self.selection.get(logical)? as usize;
@@ -148,9 +149,17 @@ impl Batch {
     /// Every logical row, left to right.
     #[must_use]
     pub fn rows(&self) -> Vec<Vec<Value>> {
-        (0..self.len())
-            .filter_map(|index| self.row(index))
-            .collect()
+        let width = self.columns.len();
+        let mut rows = Vec::with_capacity(self.selection.len());
+        for &physical in &self.selection {
+            let physical = physical as usize;
+            let mut row = Vec::with_capacity(width);
+            for column in &self.columns {
+                row.push(column[physical].clone());
+            }
+            rows.push(row);
+        }
+        rows
     }
 
     /// Keeps the logical rows selected by `keep`, intersecting the selection.
@@ -159,13 +168,17 @@ impl Batch {
     /// count as `false`.
     #[must_use]
     pub fn filter(&self, keep: &[bool]) -> Self {
-        let selection = self
-            .selection
+        let kept = keep
             .iter()
-            .enumerate()
-            .filter(|(logical, _)| keep.get(*logical).copied().unwrap_or(false))
-            .map(|(_, physical)| *physical)
-            .collect();
+            .take(self.selection.len())
+            .filter(|&&keep| keep)
+            .count();
+        let mut selection = Vec::with_capacity(kept);
+        for (logical, &physical) in self.selection.iter().enumerate() {
+            if keep.get(logical).copied().unwrap_or(false) {
+                selection.push(physical);
+            }
+        }
         Self {
             columns: self.columns.clone(),
             selection,

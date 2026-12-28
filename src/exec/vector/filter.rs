@@ -14,11 +14,29 @@ use crate::{
     exec::{
         batch::Batch,
         eval::{self, RowContext},
-        vector::{ColumnLayout, batch_row_values},
+        vector::{ColumnLayout, batch_row_values_into},
     },
     sql::ast::{BinaryOp, Expr, UnaryOp},
-    storage::record::{Collation, Value},
+    storage::record::{Affinity, Collation, Value, current_text_encoding},
 };
+
+/// Borrowed placeholder for a missing batch cell.
+static NULL_VALUE: Value = Value::Null;
+
+/// The precompiled shape of a constant `LIKE` pattern.
+#[derive(Debug, Clone)]
+enum LikeMatcher {
+    /// The `ESCAPE` operand is NULL, so every row is NULL.
+    NullEscape,
+    /// The pattern is NULL, so every row is NULL.
+    NullPattern,
+    /// A literal ASCII pattern with no wildcards or active escapes.
+    Exact(String),
+    /// A literal ASCII prefix followed by one or more `%`.
+    Prefix(String),
+    /// Any other pattern, evaluated through [`eval::like`] per row.
+    General(Value, Option<Value>),
+}
 
 /// A SQL three-valued truth value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +111,7 @@ enum Predicate {
         column: usize,
         pattern: Value,
         escape: Option<Value>,
+        matcher: LikeMatcher,
     },
     And(Vec<Self>),
     Or(Vec<Self>),
@@ -164,17 +183,22 @@ impl Predicate {
                 collation,
                 column_affinity,
             } => {
+                let values = batch.physical_column(*column);
+                let selection = batch.selection();
                 for &row in rows {
-                    let raw = batch.value(*column, row).unwrap_or(&Value::Null);
+                    let raw = cell(values, selection, row);
+                    let owned;
                     let value = match column_affinity {
-                        Some(affinity) => raw.apply_affinity(*affinity),
-                        None => raw.clone(),
+                        Some(affinity) if converts_value(*affinity, raw) => {
+                            owned = raw.apply_affinity(*affinity);
+                            &owned
+                        }
+                        _ => raw,
                     };
-                    let value = &value;
                     let ordering = if *reversed {
-                        constant.compare_with(value, *collation)
+                        compare_values(constant, value, *collation)
                     } else {
-                        value.compare_with(constant, *collation)
+                        compare_values(value, constant, *collation)
                     };
                     out[row] = match ordering {
                         None => Truth::Null,
@@ -188,19 +212,29 @@ impl Predicate {
                 not,
                 collation,
             } => {
+                let values = batch.physical_column(*column);
+                let selection = batch.selection();
                 for &row in rows {
-                    let value = batch.value(*column, row).unwrap_or(&Value::Null);
+                    let value = cell(values, selection, row);
                     let equal = match (value, constant) {
                         (Value::Null, Value::Null) => true,
                         (Value::Null, _) | (_, Value::Null) => false,
-                        _ => value.compare_with(constant, *collation) == Some(Ordering::Equal),
+                        _ => compare_values(value, constant, *collation) == Some(Ordering::Equal),
                     };
                     out[row] = Truth::from_bool(equal != *not);
                 }
             }
             Self::IsNull { column, not } => {
+                let values = batch.physical_column(*column);
+                let selection = batch.selection();
                 for &row in rows {
-                    let is_null = batch.value(*column, row).is_none_or(Value::is_null);
+                    let is_null = values
+                        .and_then(|values| {
+                            selection
+                                .get(row)
+                                .and_then(|&physical| values.get(physical as usize))
+                        })
+                        .is_none_or(Value::is_null);
                     out[row] = Truth::from_bool(is_null != *not);
                 }
             }
@@ -212,11 +246,26 @@ impl Predicate {
                 high_collation,
                 not,
             } => {
+                let values = batch.physical_column(*column);
+                let selection = batch.selection();
+                let integer_bounds = match (low, high) {
+                    (Value::Integer(low), Value::Integer(high)) => Some((*low, *high)),
+                    _ => None,
+                };
                 for &row in rows {
-                    let value = batch.value(*column, row).unwrap_or(&Value::Null);
-                    let at_least_low = compare_truth(value, low, BinaryOp::GtEq, *low_collation);
-                    let at_most_high = compare_truth(value, high, BinaryOp::LtEq, *high_collation);
-                    let result = and_truth(at_least_low, at_most_high);
+                    let value = cell(values, selection, row);
+                    let result = match (value, integer_bounds) {
+                        (Value::Integer(value), Some((low, high))) => {
+                            Truth::from_bool(*value >= low && *value <= high)
+                        }
+                        _ => {
+                            let at_least_low =
+                                compare_truth(value, low, BinaryOp::GtEq, *low_collation);
+                            let at_most_high =
+                                compare_truth(value, high, BinaryOp::LtEq, *high_collation);
+                            and_truth(at_least_low, at_most_high)
+                        }
+                    };
                     out[row] = if *not { result.not() } else { result };
                 }
             }
@@ -226,8 +275,10 @@ impl Predicate {
                 not,
                 collation,
             } => {
+                let column_values = batch.physical_column(*column);
+                let selection = batch.selection();
                 for &row in rows {
-                    let value = batch.value(*column, row).unwrap_or(&Value::Null);
+                    let value = cell(column_values, selection, row);
                     let mut saw_null = value.is_null();
                     let mut found = false;
                     if !value.is_null() {
@@ -236,7 +287,7 @@ impl Predicate {
                                 saw_null = true;
                                 continue;
                             }
-                            if value.compare_with(item, *collation) == Some(Ordering::Equal) {
+                            if compare_values(value, item, *collation) == Some(Ordering::Equal) {
                                 found = true;
                                 break;
                             }
@@ -256,11 +307,37 @@ impl Predicate {
                 column,
                 pattern,
                 escape,
+                matcher,
             } => {
-                for &row in rows {
-                    let value = batch.value(*column, row).unwrap_or(&Value::Null);
-                    let result = eval::like(value, pattern, escape.as_ref())?;
-                    out[row] = Truth::from_value(&result);
+                let values = batch.physical_column(*column);
+                let selection = batch.selection();
+                match matcher {
+                    LikeMatcher::NullEscape | LikeMatcher::NullPattern => {
+                        for &row in rows {
+                            out[row] = Truth::Null;
+                        }
+                    }
+                    LikeMatcher::Exact(literal) => {
+                        for &row in rows {
+                            let value = cell(values, selection, row);
+                            out[row] =
+                                like_match_fast(value, literal, false, pattern, escape.as_ref())?;
+                        }
+                    }
+                    LikeMatcher::Prefix(prefix) => {
+                        for &row in rows {
+                            let value = cell(values, selection, row);
+                            out[row] =
+                                like_match_fast(value, prefix, true, pattern, escape.as_ref())?;
+                        }
+                    }
+                    LikeMatcher::General(pattern, escape) => {
+                        for &row in rows {
+                            let value = cell(values, selection, row);
+                            let result = eval::like(value, pattern, escape.as_ref())?;
+                            out[row] = Truth::from_value(&result);
+                        }
+                    }
                 }
             }
             Self::And(parts) => {
@@ -270,11 +347,12 @@ impl Predicate {
                     if pending.is_empty() {
                         break;
                     }
-                    let mut part_out = vec![Truth::Null; batch.len()];
-                    part.eval_rows(batch, layout, &pending, &mut part_out)?;
+                    // Write each conjunct directly into `out`: only rows in
+                    // `pending` are touched, and decided rows are never in it.
+                    part.eval_rows(batch, layout, &pending, out)?;
                     let mut next = Vec::with_capacity(pending.len());
                     for row in pending {
-                        match part_out[row] {
+                        match out[row] {
                             Truth::False => out[row] = Truth::False,
                             Truth::True => next.push(row),
                             Truth::Null => {
@@ -300,11 +378,10 @@ impl Predicate {
                     if pending.is_empty() {
                         break;
                     }
-                    let mut part_out = vec![Truth::Null; batch.len()];
-                    part.eval_rows(batch, layout, &pending, &mut part_out)?;
+                    part.eval_rows(batch, layout, &pending, out)?;
                     let mut next = Vec::with_capacity(pending.len());
                     for row in pending {
-                        match part_out[row] {
+                        match out[row] {
                             Truth::True => out[row] = Truth::True,
                             Truth::False => next.push(row),
                             Truth::Null => {
@@ -330,10 +407,12 @@ impl Predicate {
                 }
             }
             Self::General(expr) => {
+                let encoding = current_text_encoding();
+                let mut values = Vec::with_capacity(batch.width());
                 for &row in rows {
-                    let values = batch_row_values(batch, row);
+                    batch_row_values_into(batch, row, &mut values);
                     let table = layout.table_row(&values);
-                    let context = RowContext::new(std::slice::from_ref(&table));
+                    let context = RowContext::with_encoding(std::slice::from_ref(&table), encoding);
                     let value = eval::eval(expr, &context)?;
                     out[row] = Truth::from_value(&value);
                 }
@@ -539,14 +618,162 @@ fn compile_like(
     if !is_constant(pattern) || escape.is_some_and(|escape| !is_constant(escape)) {
         return None;
     }
+    let pattern_value = eval::eval(pattern, context).ok()?;
+    let escape_value = escape
+        .map(|escape| eval::eval(escape, context))
+        .transpose()
+        .ok()?;
+    let matcher = compile_like_matcher(&pattern_value, escape_value.as_ref());
     Some(Predicate::Like {
         column,
-        pattern: eval::eval(pattern, context).ok()?,
-        escape: escape
-            .map(|escape| eval::eval(escape, context))
-            .transpose()
-            .ok()?,
+        pattern: pattern_value,
+        escape: escape_value,
+        matcher,
     })
+}
+
+/// Compiles a constant LIKE pattern into its cheapest exact matcher.
+fn compile_like_matcher(pattern: &Value, escape: Option<&Value>) -> LikeMatcher {
+    // Mirror `eval::like`'s escape handling: a NULL escape makes every row
+    // NULL, a non-single-character escape is an error, and an ASCII pattern
+    // ignores a non-ASCII escape character.
+    let escape_char = match escape {
+        None => None,
+        Some(escape) if escape.is_null() => return LikeMatcher::NullEscape,
+        Some(escape) => {
+            let text = constant_cli_text(escape);
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(character), None) => Some(character),
+                _ => return LikeMatcher::General(pattern.clone(), Some(escape.clone())),
+            }
+        }
+    };
+    if pattern.is_null() {
+        return LikeMatcher::NullPattern;
+    }
+    let pattern_text = constant_cli_text(pattern);
+    if crate::exec::executor::check_like_pattern(&pattern_text).is_err() {
+        return LikeMatcher::General(pattern.clone(), escape.cloned());
+    }
+    let effective_escape =
+        escape_char.and_then(|character| character.is_ascii().then_some(character as u8));
+    if !pattern_text.is_ascii() || effective_escape.is_some() {
+        return LikeMatcher::General(pattern.clone(), escape.cloned());
+    }
+    let bytes = pattern_text.as_bytes();
+    if !bytes.contains(&b'%') && !bytes.contains(&b'_') {
+        return LikeMatcher::Exact(pattern_text);
+    }
+    if let Some(first) = bytes.iter().position(|&byte| byte == b'%' || byte == b'_')
+        && bytes[first] == b'%'
+        && bytes[first..].iter().all(|&byte| byte == b'%')
+    {
+        return LikeMatcher::Prefix(pattern_text[..first].to_owned());
+    }
+    LikeMatcher::General(pattern.clone(), escape.cloned())
+}
+
+/// The text a constant value contributes to a LIKE, truncated at the first
+/// NUL like SQLite's C-string view.
+fn constant_cli_text(value: &Value) -> String {
+    match value {
+        Value::Text(text) => eval::c_text(text).to_owned(),
+        _ => {
+            let text = value.to_cli_string();
+            let end = text.find('\0').unwrap_or(text.len());
+            text[..end].to_owned()
+        }
+    }
+}
+
+/// Reads one logical cell from a pre-fetched column slice.
+#[inline]
+fn cell<'a>(column: Option<&'a [Value]>, selection: &[u32], logical: usize) -> &'a Value {
+    column
+        .and_then(|values| {
+            selection
+                .get(logical)
+                .and_then(|&physical| values.get(physical as usize))
+        })
+        .unwrap_or(&NULL_VALUE)
+}
+
+/// Whether applying `affinity` changes a value instead of returning it
+/// unchanged.
+#[inline]
+fn converts_value(affinity: Affinity, value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Blob(_) => false,
+        Value::Text(_) => matches!(
+            affinity,
+            Affinity::Numeric | Affinity::Integer | Affinity::Real
+        ),
+        Value::Integer(_) => matches!(affinity, Affinity::Text | Affinity::Real),
+        Value::Real(_) => matches!(
+            affinity,
+            Affinity::Text | Affinity::Numeric | Affinity::Integer
+        ),
+    }
+}
+
+/// Compares two values with the same result as [`Value::compare_with`],
+/// shortcutting the common integer case and NULL.
+#[inline]
+fn compare_values(left: &Value, right: &Value, collation: Collation) -> Option<Ordering> {
+    match (left, right) {
+        (Value::Null, _) | (_, Value::Null) => None,
+        (Value::Integer(left), Value::Integer(right)) => Some(left.cmp(right)),
+        (Value::Real(left), Value::Real(right)) => {
+            if left.is_nan() || right.is_nan() {
+                None
+            } else {
+                Some(left.partial_cmp(right).unwrap_or(Ordering::Equal))
+            }
+        }
+        _ => left.compare_with(right, collation),
+    }
+}
+
+/// Matches a non-NULL TEXT value against a precompiled ASCII literal or
+/// prefix, deferring non-TEXT values to the general evaluator so their
+/// string conversion stays exact.
+#[inline]
+fn like_match_fast(
+    value: &Value,
+    literal: &str,
+    prefix: bool,
+    pattern: &Value,
+    escape: Option<&Value>,
+) -> Result<Truth> {
+    match value {
+        Value::Null => Ok(Truth::Null),
+        Value::Text(text) => {
+            let text = eval::c_text(text).as_bytes();
+            let expected = literal.as_bytes();
+            let matched = if prefix {
+                text.len() >= expected.len()
+                    && ascii_eq_ignore_case(&text[..expected.len()], expected)
+            } else {
+                text.len() == expected.len() && ascii_eq_ignore_case(text, expected)
+            };
+            Ok(Truth::from_bool(matched))
+        }
+        _ => {
+            let result = eval::like(value, pattern, escape)?;
+            Ok(Truth::from_value(&result))
+        }
+    }
+}
+
+/// ASCII case-insensitive byte comparison, matching SQLite's LIKE folding.
+#[inline]
+fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
 }
 
 /// Whether an expression can be evaluated once, with no row values.
@@ -634,7 +861,7 @@ fn compare_op(op: BinaryOp, ordering: Ordering) -> bool {
 }
 
 fn compare_truth(left: &Value, right: &Value, op: BinaryOp, collation: Collation) -> Truth {
-    match left.compare_with(right, collation) {
+    match compare_values(left, right, collation) {
         None => Truth::Null,
         Some(ordering) => Truth::from_bool(compare_op(op, ordering)),
     }
