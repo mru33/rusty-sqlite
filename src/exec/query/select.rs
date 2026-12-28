@@ -2514,6 +2514,158 @@ impl JoinProbeDecode {
     }
 }
 
+/// Direct decode of the single right-hand column read by the fused join
+/// grouping fast path.
+#[derive(Clone, Copy)]
+enum DirectJoinGroupDecode {
+    Rowid { column: usize },
+    Stored {
+        column: usize,
+        field: usize,
+        real_affinity: bool,
+    },
+}
+
+/// Outcome of advancing the monotonic right rowid probe cursor.
+enum RightProbeStep {
+    Matched,
+    Ahead,
+    Exhausted,
+}
+
+fn decode_right_probe_row(
+    bytes: &[u8],
+    rowid: i64,
+    direct: Option<DirectJoinGroupDecode>,
+    decode: &JoinProbeDecode,
+    right_info: &TableInfo,
+    encoding: TextEncoding,
+    right_values: &mut [Value],
+) -> Result<()> {
+    match direct {
+        Some(DirectJoinGroupDecode::Rowid { column }) => {
+            if let Some(slot) = right_values.get_mut(column) {
+                *slot = Value::Integer(rowid);
+            }
+            Ok(())
+        }
+        Some(DirectJoinGroupDecode::Stored {
+            column,
+            field,
+            real_affinity,
+        }) => {
+            let mut value = match record::raw_field(bytes, field)? {
+                Some(raw) => raw.decode(encoding)?,
+                None => Value::Null,
+            };
+            if real_affinity
+                && let Value::Integer(integer) = value
+            {
+                value = Value::Real(integer as f64);
+            }
+            if let Some(slot) = right_values.get_mut(column) {
+                *slot = value;
+            }
+            Ok(())
+        }
+        None => decode.decode_into(right_info, bytes, rowid, right_values),
+    }
+}
+
+/// Advances the right rowid probe to `wanted`, returning whether it matched.
+#[allow(clippy::too_many_arguments)]
+fn step_right_rowid_probe(
+    cursor: &mut crate::storage::btree::TableCursor<'_>,
+    pending: &mut Option<(i64, Vec<u8>)>,
+    wanted: i64,
+    right_has_flat: bool,
+    direct_right: Option<DirectJoinGroupDecode>,
+    decode: &JoinProbeDecode,
+    right_info: &TableInfo,
+    encoding: TextEncoding,
+    right_values: &mut [Value],
+) -> Result<RightProbeStep> {
+    loop {
+        if let Some((found, bytes)) = pending.take() {
+            if found < wanted {
+                continue;
+            }
+            if found == wanted {
+                if right_has_flat {
+                    decode_right_probe_row(
+                        &bytes,
+                        found,
+                        direct_right,
+                        decode,
+                        right_info,
+                        encoding,
+                        right_values,
+                    )?;
+                }
+                return Ok(RightProbeStep::Matched);
+            }
+            *pending = Some((found, bytes));
+            return Ok(RightProbeStep::Ahead);
+        }
+        let next = cursor.next_row_ref();
+        match next {
+            Some(Ok((found, bytes))) => {
+                if found < wanted {
+                    continue;
+                }
+                if found == wanted {
+                    if right_has_flat {
+                        decode_right_probe_row(
+                            &bytes,
+                            found,
+                            direct_right,
+                            decode,
+                            right_info,
+                            encoding,
+                            right_values,
+                        )?;
+                    }
+                    return Ok(RightProbeStep::Matched);
+                }
+                *pending = Some((found, bytes.into_owned()));
+                return Ok(RightProbeStep::Ahead);
+            }
+            Some(Err(err)) => return Err(err),
+            None => return Ok(RightProbeStep::Exhausted),
+        }
+    }
+}
+
+/// Whether a WHERE clause is a conjunction of integer rowid comparisons, so
+/// the rowid scan bounds already enforce it exactly.
+fn rowid_bounds_cover_filter(expr: &Expr, info: &TableInfo) -> bool {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => rowid_bounds_cover_filter(left, info) && rowid_bounds_cover_filter(right, info),
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not: false,
+        } => {
+            is_rowid_column(expr, info)
+                && integer_constant(low).is_some()
+                && integer_constant(high).is_some()
+        }
+        Expr::Binary { left, op, right } => {
+            matches!(
+                op,
+                BinaryOp::Eq | BinaryOp::Gt | BinaryOp::GtEq | BinaryOp::Lt | BinaryOp::LtEq
+            ) && ((is_rowid_column(left, info) && integer_constant(right).is_some())
+                || (is_rowid_column(right, info) && integer_constant(left).is_some()))
+        }
+        _ => false,
+    }
+}
+
 /// Evaluates `value % divisor` with SQLite's arithmetic semantics, matching
 /// the vector aggregate's compiled `ModConst` evaluator.
 #[inline]
@@ -3107,13 +3259,6 @@ fn try_vector_join_aggregate(
         Some(Affinity::Integer),
     )
     .0;
-    let mut input = vector_input(
-        &left_info,
-        &left_layout,
-        select.filter.as_ref(),
-        bounds,
-        Some(&left_decode_columns),
-    )?;
     let encoding = pager.header().text_encoding;
     let decode = match JoinProbeDecode::new(&right_info, flat_right.clone()) {
         Some(decode) => decode.with_encoding(encoding),
@@ -3142,153 +3287,297 @@ fn try_vector_join_aggregate(
     let mut last_key: Option<i64> = None;
     let mut exhausted = false;
 
-    while let Some(batch) = input.scan.next_batch(pager)? {
-        let batch = match &input.filter {
-            Some(filter) => filter.apply(&batch, &input.layout)?,
-            None => batch,
+    let direct_group_decode = if right_info.defaults.is_empty() {
+        direct_group.and_then(|(slot, _)| {
+            let JoinFlatSource::Right(column) = *flat_sources.get(slot)? else {
+                return None;
+            };
+            if flat_right
+                .iter()
+                .enumerate()
+                .any(|(index, &needed)| needed && index != column)
+            {
+                return None;
+            }
+            if right_info.alias_indices.contains(&column) {
+                Some(DirectJoinGroupDecode::Rowid { column })
+            } else {
+                let def = right_info.def.as_ref()?;
+                let layout = crate::exec::executor::stored_layout(def);
+                let field = layout.iter().position(|&stored| stored == column)?;
+                Some(DirectJoinGroupDecode::Stored {
+                    column,
+                    field,
+                    real_affinity: right_info.affinities.get(column) == Some(&Affinity::Real),
+                })
+            }
+        })
+    } else {
+        None
+    };
+
+    let direct_left_rowid = (direct_count || direct_group.is_some())
+        && left_info.alias_indices.contains(&left_probe_column)
+        && flat_left.iter().all(|&needed| !needed)
+        && left_info.defaults.is_empty()
+        && match &select.filter {
+            None => true,
+            Some(filter) => bounds.is_some() && rowid_bounds_cover_filter(filter, &left_info),
         };
-        if batch.is_empty() {
-            continue;
-        }
-        let mut columns: Vec<Vec<Value>> = if direct_count || direct_group.is_some() {
-            Vec::new()
-        } else {
-            (0..batch_width)
-                .map(|_| Vec::with_capacity(batch.len()))
-                .collect()
-        };
-        {
-            let mut cursor: Option<crate::storage::btree::TableCursor<'_>> = None;
-            let mut pending: Option<(i64, Vec<u8>)> = None;
-            for logical in 0..batch.len() {
-                let key_value = batch
-                    .value(left_probe_column, logical)
-                    .unwrap_or(&VALUE_NONE);
-                let Some(wanted) = join_rowid_probe_key(key_value, left_conversion) else {
-                    continue;
-                };
-                if last_key.is_some_and(|last| wanted <= last) {
-                    cursor = None;
-                    pending = None;
-                    exhausted = false;
-                }
-                last_key = Some(wanted);
-                let mut matched = false;
-                if !exhausted {
-                    if cursor.is_none() {
-                        if !root_checked {
-                            crate::storage::table::check_root_page(pager, right_info.root)?;
-                            root_checked = true;
-                        }
-                        cursor = Some(crate::storage::btree::TableCursor::seek(
-                            pager,
-                            right_info.root,
-                            wanted,
-                        )?);
+
+    if direct_left_rowid {
+        let start = bounds.and_then(|bounds| bounds.0);
+        let end = bounds.and_then(|bounds| bounds.1);
+        let validation_targets: Vec<record::FieldTarget> = left_decode_columns
+            .iter()
+            .map(|&field| record::FieldTarget { field, out: field })
+            .collect();
+        let mut rowids: Vec<i64> = Vec::with_capacity(1024);
+        let mut next_rowid = start;
+        let mut done = false;
+        while !done {
+            rowids.clear();
+            let mut visited = 0usize;
+            {
+                let mut cursor = match next_rowid {
+                    Some(rowid) => {
+                        crate::storage::btree::TableCursor::seek(pager, left_info.root, rowid)?
                     }
-                    loop {
-                        if let Some((found, bytes)) = pending.take() {
-                            if found < wanted {
-                                continue;
-                            }
-                            if found == wanted {
-                                if right_has_flat {
-                                    decode.decode_into(
-                                        &right_info,
-                                        &bytes,
-                                        found,
-                                        &mut right_values,
-                                    )?;
-                                }
-                                matched = true;
-                            } else {
-                                pending = Some((found, bytes));
-                            }
-                            break;
+                    None => crate::storage::btree::TableCursor::new(pager, left_info.root)?,
+                };
+                while rowids.len() < 1024 {
+                    let Some(row) = cursor.next_row_ref() else {
+                        done = true;
+                        break;
+                    };
+                    let (rowid, payload) = row?;
+                    if let Some(end) = end
+                        && rowid > end
+                    {
+                        done = true;
+                        break;
+                    }
+                    let payload = payload.as_ref();
+                    record::visit_fields(payload, &validation_targets, |_, raw| {
+                        if raw.is_text() {
+                            std::str::from_utf8(raw.bytes)
+                                .map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
                         }
-                        let next = {
-                            let open = cursor.as_mut().expect("cursor is open");
-                            open.next_row_ref()
-                        };
-                        match next {
-                            Some(Ok((found, bytes))) => {
-                                if found < wanted {
-                                    continue;
-                                }
-                                if found == wanted {
-                                    if right_has_flat {
-                                        decode.decode_into(
-                                            &right_info,
-                                            &bytes,
-                                            found,
-                                            &mut right_values,
-                                        )?;
-                                    }
-                                    matched = true;
-                                } else {
-                                    pending = Some((found, bytes.into_owned()));
-                                }
-                                break;
+                        Ok(())
+                    })?;
+                    rowids.push(rowid);
+                    visited += 1;
+                }
+                if !left_info.name.is_empty() {
+                    pager.record_scan(
+                        &left_info.name,
+                        None,
+                        i64::try_from(visited).unwrap_or(i64::MAX),
+                    );
+                }
+            }
+            if rowids.is_empty() {
+                if done {
+                    break;
+                }
+                continue;
+            }
+            if !done {
+                next_rowid = rowids.last().and_then(|rowid| rowid.checked_add(1));
+                if next_rowid.is_none() {
+                    done = true;
+                }
+            }
+            {
+                let mut cursor: Option<crate::storage::btree::TableCursor<'_>> = None;
+                let mut pending: Option<(i64, Vec<u8>)> = None;
+                for &rowid in &rowids {
+                    let Some(wanted) =
+                        join_rowid_probe_key(&Value::Integer(rowid), left_conversion)
+                    else {
+                        continue;
+                    };
+                    if last_key.is_some_and(|last| wanted <= last) {
+                        cursor = None;
+                        pending = None;
+                        exhausted = false;
+                    }
+                    last_key = Some(wanted);
+                    let mut matched = false;
+                    if !exhausted {
+                        if cursor.is_none() {
+                            if !root_checked {
+                                crate::storage::table::check_root_page(pager, right_info.root)?;
+                                root_checked = true;
                             }
-                            Some(Err(err)) => return Err(err),
-                            None => {
+                            cursor = Some(crate::storage::btree::TableCursor::seek(
+                                pager,
+                                right_info.root,
+                                wanted,
+                            )?);
+                        }
+                        match step_right_rowid_probe(
+                            cursor.as_mut().expect("cursor is open"),
+                            &mut pending,
+                            wanted,
+                            right_has_flat,
+                            direct_group_decode,
+                            &decode,
+                            &right_info,
+                            encoding,
+                            &mut right_values,
+                        )? {
+                            RightProbeStep::Matched => matched = true,
+                            RightProbeStep::Ahead => {}
+                            RightProbeStep::Exhausted => {
                                 cursor = None;
                                 exhausted = true;
-                                break;
                             }
                         }
                     }
-                }
-                if !matched {
-                    continue;
-                }
-                if direct_count {
-                    direct_count_rows += 1;
-                    continue;
-                }
-                if let Some((slot, divisor)) = direct_group {
-                    let raw = match flat_sources[slot] {
-                        JoinFlatSource::Left(column) => {
-                            batch.value(column, logical).unwrap_or(&VALUE_NONE)
-                        }
-                        JoinFlatSource::Right(column) => {
-                            right_values.get(column).unwrap_or(&VALUE_NONE)
-                        }
-                    };
-                    group_counts
-                        .as_mut()
-                        .expect("direct group accumulator initialized")
-                        .add(raw, divisor);
-                    continue;
-                }
-                if flat_width == 0 {
-                    columns[0].push(Value::Null);
-                } else {
-                    for (slot, source) in flat_sources.iter().enumerate() {
-                        let value = match source {
-                            JoinFlatSource::Left(column) => batch
-                                .value(*column, logical)
-                                .cloned()
-                                .unwrap_or(Value::Null),
-                            JoinFlatSource::Right(column) => right_values
-                                .get(*column)
-                                .cloned()
-                                .unwrap_or(Value::Null),
+                    if !matched {
+                        continue;
+                    }
+                    if direct_count {
+                        direct_count_rows += 1;
+                        continue;
+                    }
+                    if let Some((slot, divisor)) = direct_group {
+                        let JoinFlatSource::Right(column) = flat_sources[slot] else {
+                            unreachable!("direct left scan only groups by right columns");
                         };
-                        columns[slot].push(value);
+                        let raw = right_values.get(column).unwrap_or(&VALUE_NONE);
+                        group_counts
+                            .as_mut()
+                            .expect("direct group accumulator initialized")
+                            .add(raw, divisor);
+                        continue;
                     }
                 }
             }
         }
-        if direct_count || direct_group.is_some() {
-            continue;
-        }
-        let joined = Batch::from_columns(columns);
-        if !joined.is_empty() {
-            aggregate
-                .as_mut()
-                .expect("general join aggregate initialized")
-                .push(&joined)?;
+    } else {
+        let mut input = vector_input(
+            &left_info,
+            &left_layout,
+            select.filter.as_ref(),
+            bounds,
+            Some(&left_decode_columns),
+        )?;
+        while let Some(batch) = input.scan.next_batch(pager)? {
+            let batch = match &input.filter {
+                Some(filter) => filter.apply(&batch, &input.layout)?,
+                None => batch,
+            };
+            if batch.is_empty() {
+                continue;
+            }
+            let mut columns: Vec<Vec<Value>> = if direct_count || direct_group.is_some() {
+                Vec::new()
+            } else {
+                (0..batch_width)
+                    .map(|_| Vec::with_capacity(batch.len()))
+                    .collect()
+            };
+            {
+                let mut cursor: Option<crate::storage::btree::TableCursor<'_>> = None;
+                let mut pending: Option<(i64, Vec<u8>)> = None;
+                for logical in 0..batch.len() {
+                    let key_value = batch
+                        .value(left_probe_column, logical)
+                        .unwrap_or(&VALUE_NONE);
+                    let Some(wanted) = join_rowid_probe_key(key_value, left_conversion) else {
+                        continue;
+                    };
+                    if last_key.is_some_and(|last| wanted <= last) {
+                        cursor = None;
+                        pending = None;
+                        exhausted = false;
+                    }
+                    last_key = Some(wanted);
+                    let mut matched = false;
+                    if !exhausted {
+                        if cursor.is_none() {
+                            if !root_checked {
+                                crate::storage::table::check_root_page(pager, right_info.root)?;
+                                root_checked = true;
+                            }
+                            cursor = Some(crate::storage::btree::TableCursor::seek(
+                                pager,
+                                right_info.root,
+                                wanted,
+                            )?);
+                        }
+                        match step_right_rowid_probe(
+                            cursor.as_mut().expect("cursor is open"),
+                            &mut pending,
+                            wanted,
+                            right_has_flat,
+                            direct_group_decode,
+                            &decode,
+                            &right_info,
+                            encoding,
+                            &mut right_values,
+                        )? {
+                            RightProbeStep::Matched => matched = true,
+                            RightProbeStep::Ahead => {}
+                            RightProbeStep::Exhausted => {
+                                cursor = None;
+                                exhausted = true;
+                            }
+                        }
+                    }
+                    if !matched {
+                        continue;
+                    }
+                    if direct_count {
+                        direct_count_rows += 1;
+                        continue;
+                    }
+                    if let Some((slot, divisor)) = direct_group {
+                        let raw = match flat_sources[slot] {
+                            JoinFlatSource::Left(column) => {
+                                batch.value(column, logical).unwrap_or(&VALUE_NONE)
+                            }
+                            JoinFlatSource::Right(column) => {
+                                right_values.get(column).unwrap_or(&VALUE_NONE)
+                            }
+                        };
+                        group_counts
+                            .as_mut()
+                            .expect("direct group accumulator initialized")
+                            .add(raw, divisor);
+                        continue;
+                    }
+                    if flat_width == 0 {
+                        columns[0].push(Value::Null);
+                    } else {
+                        for (slot, source) in flat_sources.iter().enumerate() {
+                            let value = match source {
+                                JoinFlatSource::Left(column) => batch
+                                    .value(*column, logical)
+                                    .cloned()
+                                    .unwrap_or(Value::Null),
+                                JoinFlatSource::Right(column) => right_values
+                                    .get(*column)
+                                    .cloned()
+                                    .unwrap_or(Value::Null),
+                            };
+                            columns[slot].push(value);
+                        }
+                    }
+                }
+            }
+            if direct_count || direct_group.is_some() {
+                continue;
+            }
+            let joined = Batch::from_columns(columns);
+            if !joined.is_empty() {
+                aggregate
+                    .as_mut()
+                    .expect("general join aggregate initialized")
+                    .push(&joined)?;
+            }
         }
     }
 
@@ -4075,6 +4364,122 @@ fn vector_order_limit(
     Ok(Some(QueryResult { columns, rows }))
 }
 
+/// Decides whether one borrowed raw order row must be decoded and whether it
+/// still needs an exact decoded comparison against the heap root.
+///
+/// The single-key specialization avoids the per-row comparison scratch and
+/// column lookup used by multi-key ORDER BY terms.
+#[allow(clippy::too_many_arguments)]
+fn decide_borrowed_order_row(
+    payload: &[u8],
+    decode_targets: &[record::FieldTarget],
+    heap: &[VectorTopRow],
+    heap_full: bool,
+    specs: &[VectorOrderSpec],
+    single_spec: Option<(VectorOrderSpec, usize)>,
+    specs_for_column: &[Vec<usize>],
+    raw_comparisons: &mut [Option<Option<Ordering>>],
+    encoding: TextEncoding,
+) -> Result<(bool, bool)> {
+    let mut must_decode = !heap_full;
+    let mut needs_value_compare = false;
+    if let Some((spec, key_field)) = single_spec {
+        let mut raw_ordering: Option<Option<Ordering>> = None;
+        record::visit_fields(payload, decode_targets, |_, raw| {
+            if raw.is_text() && !raw.bytes.is_ascii() {
+                std::str::from_utf8(raw.bytes)
+                    .map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
+            }
+            if heap_full && raw.field == key_field {
+                raw_ordering = Some(compare_raw_to_order_key(
+                    Some(raw),
+                    &heap[0].keys[0],
+                    spec.collation,
+                    encoding,
+                    spec.descending,
+                    spec.nulls,
+                ));
+            }
+            Ok(())
+        })?;
+        if heap_full {
+            let ordering = match raw_ordering {
+                Some(ordering) => ordering,
+                None => compare_raw_to_order_key(
+                    None,
+                    &heap[0].keys[0],
+                    spec.collation,
+                    encoding,
+                    spec.descending,
+                    spec.nulls,
+                ),
+            };
+            match ordering {
+                Some(Ordering::Equal | Ordering::Greater) => {}
+                Some(Ordering::Less) => must_decode = true,
+                None => {
+                    must_decode = true;
+                    needs_value_compare = true;
+                }
+            }
+        }
+        return Ok((must_decode, needs_value_compare));
+    }
+    if heap_full {
+        raw_comparisons.fill(None);
+    }
+    record::visit_fields(payload, decode_targets, |_, raw| {
+        if raw.is_text() && !raw.bytes.is_ascii() {
+            std::str::from_utf8(raw.bytes)
+                .map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
+        }
+        if heap_full {
+            for &spec_index in &specs_for_column[raw.field] {
+                let spec = &specs[spec_index];
+                raw_comparisons[spec_index] = Some(compare_raw_to_order_key(
+                    Some(raw),
+                    &heap[0].keys[spec_index],
+                    spec.collation,
+                    encoding,
+                    spec.descending,
+                    spec.nulls,
+                ));
+            }
+        }
+        Ok(())
+    })?;
+    if heap_full {
+        for spec_index in 0..specs.len() {
+            let spec = &specs[spec_index];
+            let ordering = match raw_comparisons[spec_index] {
+                Some(ordering) => ordering,
+                None => compare_raw_to_order_key(
+                    None,
+                    &heap[0].keys[spec_index],
+                    spec.collation,
+                    encoding,
+                    spec.descending,
+                    spec.nulls,
+                ),
+            };
+            match ordering {
+                Some(Ordering::Equal) => {}
+                Some(Ordering::Less) => {
+                    must_decode = true;
+                    break;
+                }
+                Some(Ordering::Greater) => break,
+                None => {
+                    must_decode = true;
+                    needs_value_compare = true;
+                    break;
+                }
+            }
+        }
+    }
+    Ok((must_decode, needs_value_compare))
+}
+
 /// Bounded top-N heap fed directly from borrowed raw record bytes.
 ///
 /// Every visited record is structurally validated and its decoded TEXT targets
@@ -4115,14 +4520,32 @@ fn vector_order_limit_borrowed(
         .iter()
         .map(|&field| record::FieldTarget { field, out: field })
         .collect();
-    let mut specs_for_column: Vec<Vec<usize>> = vec![Vec::new(); layout.columns.len()];
-    for (index, spec) in specs.iter().enumerate() {
-        specs_for_column[spec.column].push(index);
-    }
+    let single_spec = if specs.len() == 1 {
+        let spec = specs[0];
+        decode_targets
+            .iter()
+            .find(|target| target.out == spec.column)
+            .map(|target| (spec, target.field))
+    } else {
+        None
+    };
+    let specs_for_column: Vec<Vec<usize>> = if single_spec.is_some() {
+        Vec::new()
+    } else {
+        let mut map = vec![Vec::new(); layout.columns.len()];
+        for (index, spec) in specs.iter().enumerate() {
+            map[spec.column].push(index);
+        }
+        map
+    };
 
     let mut values = vec![Value::Null; layout.columns.len()];
     let mut heap: Vec<VectorTopRow> = Vec::with_capacity(boundary);
-    let mut raw_comparisons: Vec<Option<Option<Ordering>>> = vec![None; specs.len()];
+    let mut raw_comparisons: Vec<Option<Option<Ordering>>> = if single_spec.is_some() {
+        Vec::new()
+    } else {
+        vec![None; specs.len()]
+    };
     let mut seq = 0usize;
 
     {
@@ -4141,62 +4564,17 @@ fn vector_order_limit_borrowed(
             seq += 1;
             let payload = payload.as_ref();
             let heap_full = heap.len() == boundary;
-            if heap_full {
-                raw_comparisons.fill(None);
-            }
-            record::visit_fields(payload, &decode_targets, |_, raw| {
-                if raw.is_text() {
-                    std::str::from_utf8(raw.bytes)
-                        .map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
-                }
-                if heap_full {
-                    for &spec_index in &specs_for_column[raw.field] {
-                        let spec = &specs[spec_index];
-                        raw_comparisons[spec_index] =
-                            Some(compare_raw_to_order_key(
-                                Some(raw),
-                                &heap[0].keys[spec_index],
-                                spec.collation,
-                                encoding,
-                                spec.descending,
-                                spec.nulls,
-                            ));
-                    }
-                }
-                Ok(())
-            })?;
-
-            let mut must_decode = !heap_full;
-            let mut needs_value_compare = false;
-            if heap_full {
-                for spec_index in 0..specs.len() {
-                    let spec = &specs[spec_index];
-                    let ordering = match raw_comparisons[spec_index] {
-                        Some(ordering) => ordering,
-                        None => compare_raw_to_order_key(
-                            None,
-                            &heap[0].keys[spec_index],
-                            spec.collation,
-                            encoding,
-                            spec.descending,
-                            spec.nulls,
-                        ),
-                    };
-                    match ordering {
-                        Some(Ordering::Equal) => {}
-                        Some(Ordering::Less) => {
-                            must_decode = true;
-                            break;
-                        }
-                        Some(Ordering::Greater) => break,
-                        None => {
-                            must_decode = true;
-                            needs_value_compare = true;
-                            break;
-                        }
-                    }
-                }
-            }
+            let (must_decode, needs_value_compare) = decide_borrowed_order_row(
+                payload,
+                &decode_targets,
+                &heap,
+                heap_full,
+                specs,
+                single_spec,
+                &specs_for_column,
+                &mut raw_comparisons,
+                encoding,
+            )?;
             if !must_decode {
                 continue;
             }
@@ -4214,10 +4592,13 @@ fn vector_order_limit_borrowed(
                 }
                 continue;
             }
-            let keys: Vec<Value> = specs
-                .iter()
-                .map(|spec| values[spec.column].clone())
-                .collect();
+            let keys: Vec<Value> = match single_spec {
+                Some((spec, _)) => vec![values[spec.column].clone()],
+                None => specs
+                    .iter()
+                    .map(|spec| values[spec.column].clone())
+                    .collect(),
+            };
             let row_values = values.clone();
             for slot in &mut values {
                 *slot = Value::Null;
@@ -4654,6 +5035,158 @@ mod tests {
                 vec![Value::Integer(-5), Value::Integer(1), Value::Integer(1)],
                 vec![Value::Real(5.0), Value::Integer(2), Value::Integer(2)],
             ]
+        );
+    }
+
+    #[test]
+    fn borrowed_order_limit_single_key_orders_ties_nulls_and_unicode() {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        let setup = "CREATE TABLE items(id INTEGER PRIMARY KEY, value INTEGER, text TEXT);\
+            INSERT INTO items(value, text) VALUES\
+                (1, 'beta'), (2, 'alpha'), (3, NULL), (4, 'alpha'), (5, 'é'),\
+                (6, 'A'), (7, 'beta'), (8, 'a'), (9, 'z'), (10, 'A');";
+        crate::exec::executor::execute_all(&mut pager, setup)
+            .expect("failed to seed memory db");
+        let run = |pager: &mut Pager, sql: &str| -> Vec<Vec<Value>> {
+            crate::exec::executor::execute(pager, sql)
+                .expect("query failed")
+                .rows
+        };
+
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT value, text FROM items ORDER BY text LIMIT 5;"
+            ),
+            vec![
+                vec![Value::Integer(3), Value::Null],
+                vec![Value::Integer(6), Value::Text("A".to_owned())],
+                vec![Value::Integer(10), Value::Text("A".to_owned())],
+                vec![Value::Integer(8), Value::Text("a".to_owned())],
+                vec![Value::Integer(2), Value::Text("alpha".to_owned())],
+            ]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT value, text FROM items ORDER BY text DESC LIMIT 4;"
+            ),
+            vec![
+                vec![Value::Integer(5), Value::Text("é".to_owned())],
+                vec![Value::Integer(9), Value::Text("z".to_owned())],
+                vec![Value::Integer(1), Value::Text("beta".to_owned())],
+                vec![Value::Integer(7), Value::Text("beta".to_owned())],
+            ]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT value, text FROM items ORDER BY text LIMIT 2 OFFSET 2;"
+            ),
+            vec![
+                vec![Value::Integer(10), Value::Text("A".to_owned())],
+                vec![Value::Integer(8), Value::Text("a".to_owned())],
+            ]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT value, text FROM items ORDER BY text DESC NULLS FIRST LIMIT 2;"
+            ),
+            vec![
+                vec![Value::Integer(3), Value::Null],
+                vec![Value::Integer(5), Value::Text("é".to_owned())],
+            ]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT value, text FROM items ORDER BY text, value DESC LIMIT 3;"
+            ),
+            vec![
+                vec![Value::Integer(3), Value::Null],
+                vec![Value::Integer(10), Value::Text("A".to_owned())],
+                vec![Value::Integer(6), Value::Text("A".to_owned())],
+            ]
+        );
+    }
+
+    #[test]
+    fn fused_join_direct_left_scan_and_direct_group_decode() {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        let setup = "CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER);\
+            CREATE TABLE b(id INTEGER PRIMARY KEY, v);\
+            INSERT INTO a VALUES (1, 10), (2, 20), (3, 30), (5, 50), (6, 60), (7, 70);\
+            INSERT INTO b VALUES (1, 25.0), (2, 15), (3, NULL), (4, 105), (5, -5), (7, 7.5);";
+        crate::exec::executor::execute_all(&mut pager, setup)
+            .expect("failed to seed memory db");
+        let run = |pager: &mut Pager, sql: &str| -> Vec<Vec<Value>> {
+            crate::exec::executor::execute(pager, sql)
+                .expect("query failed")
+                .rows
+        };
+
+        assert_eq!(
+            run(&mut pager, "SELECT count(*) FROM a JOIN b ON a.id = b.id;"),
+            vec![vec![Value::Integer(5)]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE a.id < 7;"
+            ),
+            vec![vec![Value::Integer(4)]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE a.id BETWEEN 2 AND 5;"
+            ),
+            vec![vec![Value::Integer(3)]]
+        );
+        // A filter with a non-rowid conjunct cannot be replaced by scan bounds.
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE a.id < 7 AND a.k > 20;"
+            ),
+            vec![vec![Value::Integer(2)]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT b.v % 10 AS g, count(*) FROM a JOIN b ON a.id = b.id \
+                 WHERE a.id < 8 GROUP BY g ORDER BY g;"
+            ),
+            vec![
+                vec![Value::Null, Value::Integer(1)],
+                vec![Value::Integer(-5), Value::Integer(1)],
+                vec![Value::Real(5.0), Value::Integer(2)],
+                vec![Value::Real(7.0), Value::Integer(1)],
+            ]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT b.id % 10 AS g, count(*) FROM a JOIN b ON a.id = b.id \
+                 WHERE a.id < 6 GROUP BY g ORDER BY g;"
+            ),
+            vec![
+                vec![Value::Integer(1), Value::Integer(1)],
+                vec![Value::Integer(2), Value::Integer(1)],
+                vec![Value::Integer(3), Value::Integer(1)],
+                vec![Value::Integer(5), Value::Integer(1)],
+            ]
+        );
+        // Grouping by a left column keeps the left batch scan but still uses
+        // the fused grouping accumulator.
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT a.k % 10 AS g, count(*) FROM a JOIN b ON a.id = b.id \
+                 WHERE a.id < 8 GROUP BY g ORDER BY g;"
+            ),
+            vec![vec![Value::Integer(0), Value::Integer(5)]]
         );
     }
 }
