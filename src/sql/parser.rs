@@ -542,6 +542,7 @@ impl<'a> Parser<'a> {
     }
 
     fn ident(&mut self) -> Result<String> {
+        let index = self.pos;
         match self.advance() {
             TokenKind::Ident(name) => {
                 if is_reserved_isnull(&name) {
@@ -554,14 +555,12 @@ impl<'a> Parser<'a> {
             // identifiers anywhere a name is expected.
             TokenKind::Keyword(keyword) => match keyword.identifier_text() {
                 Some(name) => Ok(name.to_owned()),
-                None => self.syntax(format!(
-                    "expected an identifier, found Keyword({keyword:?})"
-                )),
+                None => self.syntax_near_at(index, &TokenKind::Keyword(keyword)),
             },
             // SQLite accepts a single-quoted string as an identifier in
             // schema SQL (its own shadow tables are stored that way).
             TokenKind::String(name) => Ok(name),
-            other => self.syntax(format!("expected an identifier, found {other:?}")),
+            other => self.syntax_near_at(index, &other),
         }
     }
 
@@ -634,9 +633,41 @@ impl<'a> Parser<'a> {
     /// SQLite's token-level error vocabulary: `near "X": syntax error`, or
     /// `incomplete input` at the end of the statement.
     fn syntax_near<T>(&self, kind: &TokenKind) -> Result<T> {
+        self.syntax_near_at(self.pos, kind)
+    }
+
+    /// Like [`Self::syntax_near`] for a token just consumed from `self.pos - 1`.
+    fn syntax_near_consumed<T>(&self, kind: &TokenKind) -> Result<T> {
+        self.syntax_near_at(self.pos.saturating_sub(1), kind)
+    }
+
+    /// Reports a syntax error at a specific token index.
+    ///
+    /// The reported offset is the end of the offending token so callers that
+    /// resolve it against the source text (including repeated tokens such as
+    /// two `SELECT`s) land on the right one.
+    fn syntax_near_at<T>(&self, index: usize, kind: &TokenKind) -> Result<T> {
         match kind {
             TokenKind::Eof => self.syntax("incomplete input"),
-            other => self.syntax(format!("near \"{}\": syntax error", near_token_text(other))),
+            other => {
+                let text = if matches!(other, TokenKind::Real(_)) {
+                    self.tokens
+                        .get(index)
+                        .and_then(|token| self.input.get(token.start..token.end))
+                        .unwrap_or_default()
+                        .to_owned()
+                } else {
+                    near_token_text(other)
+                };
+                let offset = self
+                    .tokens
+                    .get(index)
+                    .map_or_else(|| self.start(), |token| token.end);
+                Err(Error::Syntax {
+                    message: format!("near \"{text}\": syntax error"),
+                    offset,
+                })
+            }
         }
     }
 
@@ -685,6 +716,9 @@ impl<'a> Parser<'a> {
         }
         if self.peek_is_keyword(Keyword::Values) {
             let rows = self.parse_values_rows()?;
+            if self.compound_op_name().is_some() {
+                return self.parse_compound_statement(None, Select::values(rows));
+            }
             return Ok(Statement::Values(Values { rows }));
         }
         if self.eat_keyword(Keyword::Insert) {
@@ -871,22 +905,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_statement_with(&mut self, with: Option<With>) -> Result<Statement> {
-        let mut parts = vec![self.parse_select_part()?];
+        let first = self.parse_select_part()?;
+        self.parse_compound_statement(with, first)
+    }
+
+    /// Parses the rest of a query after its first SELECT or VALUES term.
+    fn parse_compound_statement(
+        &mut self,
+        with: Option<With>,
+        first: Select,
+    ) -> Result<Statement> {
+        let mut parts = vec![first];
         let mut ops = Vec::new();
-        loop {
-            let op = if self.eat_keyword(Keyword::Union) {
-                if self.eat_keyword(Keyword::All) {
-                    CompoundOp::UnionAll
-                } else {
-                    CompoundOp::Union
-                }
-            } else if self.eat_keyword(Keyword::Intersect) {
-                CompoundOp::Intersect
-            } else if self.eat_keyword(Keyword::Except) {
-                CompoundOp::Except
-            } else {
-                break;
-            };
+        while let Some(op) = self.eat_compound_op() {
             ops.push(op);
             parts.push(self.parse_select_part()?);
             if parts.len() > MAX_COMPOUND_SELECT {
@@ -896,7 +927,28 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let (order_by, limit, offset) = self.parse_select_tail()?;
+        // A compound whose last term is VALUES cannot take ORDER BY or LIMIT;
+        // SQLite reports the keyword itself as a syntax error instead.
+        let last_is_values = parts.last().is_some_and(|part| part.values.is_some());
+        let (order_by, limit, offset) = if last_is_values {
+            (Vec::new(), None, None)
+        } else {
+            self.parse_select_tail()?
+        };
+        if (!order_by.is_empty() || limit.is_some())
+            && let Some(op) = self.compound_op_name()
+        {
+            let clause = if order_by.is_empty() {
+                "LIMIT"
+            } else {
+                "ORDER BY"
+            };
+            return Err(Error::Syntax {
+                message: format!("{clause} clause should come after {op} not before"),
+                offset: self.input.len(),
+            });
+        }
+
         if ops.is_empty() {
             let mut select = parts.pop().expect("there is always one part");
             select.with = with;
@@ -913,6 +965,40 @@ impl<'a> Parser<'a> {
                 limit,
                 offset,
             }))
+        }
+    }
+
+    /// Consumes one compound SELECT operator, if present.
+    fn eat_compound_op(&mut self) -> Option<CompoundOp> {
+        if self.eat_keyword(Keyword::Union) {
+            if self.eat_keyword(Keyword::All) {
+                Some(CompoundOp::UnionAll)
+            } else {
+                Some(CompoundOp::Union)
+            }
+        } else if self.eat_keyword(Keyword::Intersect) {
+            Some(CompoundOp::Intersect)
+        } else if self.eat_keyword(Keyword::Except) {
+            Some(CompoundOp::Except)
+        } else {
+            None
+        }
+    }
+
+    /// The name SQLite uses for a compound operator at the current token.
+    fn compound_op_name(&self) -> Option<&'static str> {
+        if self.peek_is_keyword(Keyword::Union) {
+            if self.peek_at_is_keyword(1, Keyword::All) {
+                Some("UNION ALL")
+            } else {
+                Some("UNION")
+            }
+        } else if self.peek_is_keyword(Keyword::Intersect) {
+            Some("INTERSECT")
+        } else if self.peek_is_keyword(Keyword::Except) {
+            Some("EXCEPT")
+        } else {
+            None
         }
     }
 
@@ -2892,7 +2978,7 @@ impl<'a> Parser<'a> {
                     table: None,
                     name: name.to_owned(),
                 }),
-                None => self.syntax_near(&TokenKind::Keyword(keyword)),
+                None => self.syntax_near_consumed(&TokenKind::Keyword(keyword)),
             },
             TokenKind::Ident(name) => {
                 let quoted = self.consumed_token_is_quoted();
@@ -3014,7 +3100,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            other => self.syntax_near(&other),
+            other => self.syntax_near_consumed(&other),
         }
     }
 
@@ -3025,16 +3111,20 @@ impl<'a> Parser<'a> {
             ParameterToken::Question => {
                 let next = self.max_param.saturating_add(1);
                 if next > MAX_VARIABLE {
-                    return Err(Error::Message("too many SQL variables".to_owned()));
+                    return Err(Error::Syntax {
+                        message: "too many SQL variables".to_owned(),
+                        offset: self.input.len(),
+                    });
                 }
                 self.max_param = next;
                 (next, ParameterKind::Question)
             }
             ParameterToken::Numbered(index) => {
                 if index == 0 || index > MAX_VARIABLE {
-                    return Err(Error::Message(
-                        "variable number must be between ?1 and ?32766".to_owned(),
-                    ));
+                    return Err(Error::Syntax {
+                        message: "variable number must be between ?1 and ?32766".to_owned(),
+                        offset: self.input.len(),
+                    });
                 }
                 self.max_param = self.max_param.max(index);
                 (index, ParameterKind::Numbered(index))
@@ -3046,7 +3136,10 @@ impl<'a> Parser<'a> {
                 } else {
                     let next = self.max_param.saturating_add(1);
                     if next > MAX_VARIABLE {
-                        return Err(Error::Message("too many SQL variables".to_owned()));
+                        return Err(Error::Syntax {
+                            message: "too many SQL variables".to_owned(),
+                            offset: self.input.len(),
+                        });
                     }
                     self.max_param = next;
                     self.named_params.insert(key, next);

@@ -419,16 +419,16 @@ impl Lexer<'_> {
             let input = self.input;
             let bytes = input.as_bytes();
             while let Some(&byte) = bytes.get(self.pos) {
-                if matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                // SQLite's whitespace is exactly these ASCII bytes; vertical
+                // tab (0x0b) is an illegal token, and non-ASCII characters
+                // are identifier characters.
+                if matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
                     self.pos += 1;
                 } else {
                     break;
                 }
             }
             match self.peek() {
-                Some(c) if c.is_whitespace() => {
-                    self.bump();
-                }
                 Some('-') if self.peek_second() == Some('-') => {
                     while let Some(c) = self.bump() {
                         if c == '\n' {
@@ -513,69 +513,51 @@ impl Lexer<'_> {
                     Ok(TokenKind::Parameter(ParameterToken::Numbered(index)))
                 }
             }
-            ':' | '@' => {
-                let name = self.parameter_name(start)?;
-                Ok(TokenKind::Parameter(ParameterToken::Named { sigil, name }))
-            }
-            '$' => {
-                let begin = self.pos;
-                self.parameter_name(start)?;
-                // Tcl-style suffixes are part of the token and of the name.
+            ':' | '@' | '$' => {
+                // Mirrors SQLite's CC_VARALPHA/CC_DOLLAR scanning: Tcl-style
+                // `::` and `(...)` suffixes are part of the variable name, and
+                // a suffix failure makes the whole token illegal rather than
+                // an unterminated parameter.
+                let bytes = self.input.as_bytes();
+                let at = |index: usize| bytes.get(index).copied().unwrap_or(0);
+                let mut i = self.pos;
+                if !is_ident_byte(at(i)) {
+                    return Err(self.unrecognized(start));
+                }
+                while is_ident_byte(at(i)) {
+                    i += 1;
+                }
                 loop {
-                    if self.peek() == Some('(') {
-                        self.skip_balanced(start)?;
-                    } else if self.peek() == Some(':') && self.peek_second() == Some(':') {
-                        self.bump();
-                        self.bump();
-                        if !self.peek().is_some_and(is_ident_continue) {
-                            return Err(Error::Syntax {
-                                message: "unexpected ':'".to_owned(),
-                                offset: start,
-                            });
+                    if at(i) == b'(' {
+                        // SQLite scans to the first whitespace or `)`, not to
+                        // a balanced closing parenthesis.
+                        loop {
+                            i += 1;
+                            let byte = at(i);
+                            if byte == 0 || is_sqlite_space_byte(byte) || byte == b')' {
+                                break;
+                            }
                         }
-                        self.skip_ident_continue();
+                        if at(i) == b')' {
+                            i += 1;
+                        } else {
+                            self.pos = i;
+                            return Err(self.unrecognized(start));
+                        }
+                    } else if at(i) == b':' && at(i + 1) == b':' {
+                        i += 2;
+                        while is_ident_byte(at(i)) {
+                            i += 1;
+                        }
                     } else {
                         break;
                     }
                 }
-                let name = self.input[begin..self.pos].to_owned();
+                self.pos = i;
+                let name = self.input[start + 1..self.pos].to_owned();
                 Ok(TokenKind::Parameter(ParameterToken::Named { sigil, name }))
             }
             _ => unreachable!("parameter sigils are ? : @ $"),
-        }
-    }
-
-    /// Consumes identifier characters, requiring at least one.
-    fn parameter_name(&mut self, start: usize) -> Result<String> {
-        let begin = self.pos;
-        self.skip_ident_continue();
-        if self.pos == begin {
-            // SQLite reports the bare sigil as an unrecognized token.
-            return Err(self.unrecognized(start));
-        }
-        Ok(self.input[begin..self.pos].to_owned())
-    }
-
-    /// Skips a balanced `(...)` suffix.
-    fn skip_balanced(&mut self, start: usize) -> Result<()> {
-        let mut depth = 0usize;
-        loop {
-            match self.bump() {
-                Some('(') => depth += 1,
-                Some(')') => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(());
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    return Err(Error::Syntax {
-                        message: "unterminated parameter suffix".to_owned(),
-                        offset: start,
-                    });
-                }
-            }
         }
     }
 
@@ -662,16 +644,120 @@ impl Lexer<'_> {
 
     fn number(&mut self) -> Result<TokenKind> {
         let start = self.pos;
-        if self.peek() == Some('0') && matches!(self.peek_second(), Some('x' | 'X')) {
-            self.bump();
-            self.bump();
-            let digits_start = self.pos;
-            self.digit_run(|c| c.is_ascii_hexdigit());
-            if self.peek() == Some('_') || self.pos == digits_start {
-                return Err(self.unrecognized_number(start));
+        let bytes = self.input.as_bytes();
+        let at = |index: usize| bytes.get(index).copied().unwrap_or(0);
+        let is_digit = |byte: u8| byte.is_ascii_digit();
+        let is_hex = |byte: u8| byte.is_ascii_hexdigit();
+        let is_id = |byte: u8| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
+        };
+
+        // SQLite only treats `0x...` as hexadecimal when a hex digit follows.
+        let hex_literal = at(start) == b'0'
+            && matches!(at(start + 1), b'x' | b'X')
+            && is_hex(at(start + 2));
+        let mut i = start;
+        let mut float = false;
+        let mut qnumber = false;
+        if hex_literal {
+            i = start + 2;
+            loop {
+                let byte = at(i);
+                if is_hex(byte) {
+                    i += 1;
+                } else if byte == b'_' {
+                    qnumber = true;
+                    i += 1;
+                } else {
+                    break;
+                }
             }
-            let text = &self.input[start..self.pos];
-            let raw_digits = &text[2..];
+        } else {
+            loop {
+                let byte = at(i);
+                if is_digit(byte) {
+                    i += 1;
+                } else if byte == b'_' {
+                    qnumber = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if at(i) == b'.' {
+            float = true;
+            i += 1;
+            loop {
+                let byte = at(i);
+                if is_digit(byte) {
+                    i += 1;
+                } else if byte == b'_' {
+                    qnumber = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if matches!(at(i), b'e' | b'E') {
+            let next = at(i + 1);
+            let exponent = is_digit(next)
+                || (matches!(next, b'+' | b'-') && is_digit(at(i + 2)));
+            if exponent {
+                float = true;
+                i += 1;
+                if matches!(at(i), b'+' | b'-') {
+                    i += 1;
+                }
+                loop {
+                    let byte = at(i);
+                    if is_digit(byte) {
+                        i += 1;
+                    } else if byte == b'_' {
+                        qnumber = true;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        // Any identifier character immediately after the number makes the
+        // whole token illegal (`123abc`, `0x1g`, `1e`).
+        let mut illegal = false;
+        while is_id(at(i)) {
+            illegal = true;
+            i += 1;
+        }
+        self.pos = i;
+        if illegal {
+            return Err(self.unrecognized(start));
+        }
+        let raw = &self.input[start..self.pos];
+        if qnumber {
+            let check = if hex_literal { is_hex } else { is_digit };
+            let raw_bytes = raw.as_bytes();
+            for (index, &byte) in raw_bytes.iter().enumerate() {
+                if byte == b'_'
+                    && (index == 0
+                        || index + 1 >= raw_bytes.len()
+                        || !check(raw_bytes[index - 1])
+                        || !check(raw_bytes[index + 1]))
+                {
+                    // SQLite reports QNUMBER underscore errors from the
+                    // parser without a source position (no caret context),
+                    // while tokenizer errors carry one. An offset past the end
+                    // of the input encodes that no-position error.
+                    return Err(Error::Syntax {
+                        message: format!("unrecognized token: \"{raw}\""),
+                        offset: self.input.len(),
+                    });
+                }
+            }
+        }
+        if hex_literal {
+            let raw_digits = &raw[2..];
             let digits = if raw_digits.as_bytes().contains(&b'_') {
                 Cow::Owned(raw_digits.chars().filter(|c| *c != '_').collect::<String>())
             } else {
@@ -685,42 +771,23 @@ impl Lexer<'_> {
                 }
                 _ if significant.is_empty() => Ok(TokenKind::Integer(0)),
                 _ => Ok(TokenKind::IntegerText {
-                    text: text.to_owned(),
+                    text: raw.to_owned(),
                     hex: true,
                 }),
             };
         }
-
-        self.digit_run(|c| c.is_ascii_digit());
-        if self.peek() == Some('.') {
-            self.bump();
-            self.digit_run(|c| c.is_ascii_digit());
-        }
-        if matches!(self.peek(), Some('e' | 'E')) {
-            self.bump();
-            if matches!(self.peek(), Some('+' | '-')) {
-                self.bump();
-            }
-            let exponent_start = self.pos;
-            self.digit_run(|c| c.is_ascii_digit());
-            if self.pos == exponent_start {
-                return Err(self.unrecognized_number(start));
-            }
-        }
-        if self.peek() == Some('_') {
-            return Err(self.unrecognized_number(start));
-        }
-
-        let raw = &self.input[start..self.pos];
         let text = if raw.as_bytes().contains(&b'_') {
             Cow::Owned(raw.chars().filter(|c| *c != '_').collect::<String>())
         } else {
             Cow::Borrowed(raw)
         };
-        if text.contains(['.', 'e', 'E']) {
+        if float || text.contains(['.', 'e', 'E']) {
             text.parse::<f64>()
                 .map(TokenKind::Real)
-                .map_err(|_| self.unrecognized_number(start))
+                .map_err(|_| Error::Syntax {
+                    message: format!("unrecognized token: \"{raw}\""),
+                    offset: self.input.len(),
+                })
         } else if let Ok(value) = text.parse::<i64>() {
             Ok(TokenKind::Integer(value))
         } else {
@@ -733,25 +800,6 @@ impl Lexer<'_> {
         }
     }
 
-    /// Consumes a run of digits, allowing `_` separators only between two
-    /// digits (SQLite 3.46+ numeric literals).
-    fn digit_run(&mut self, is_digit: impl Fn(char) -> bool + Copy) {
-        let mut seen = false;
-        while self.peek().is_some_and(is_digit) {
-            self.bump();
-            seen = true;
-        }
-        if !seen {
-            return;
-        }
-        while self.peek() == Some('_') && self.peek_second().is_some_and(is_digit) {
-            self.bump();
-            while self.peek().is_some_and(is_digit) {
-                self.bump();
-            }
-        }
-    }
-
     /// Builds the `unrecognized token` error for the span from `start` to the
     /// current position.
     fn unrecognized(&self, start: usize) -> Error {
@@ -759,18 +807,6 @@ impl Lexer<'_> {
             message: format!("unrecognized token: \"{}\"", &self.input[start..self.pos]),
             offset: start,
         }
-    }
-
-    /// Like [`Self::unrecognized`], but first consumes the rest of a malformed
-    /// numeric literal so the reported token is complete.
-    fn unrecognized_number(&mut self, start: usize) -> Error {
-        while self
-            .peek()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
-        {
-            self.bump();
-        }
-        self.unrecognized(start)
     }
 
     fn punct(&mut self, c: char) -> Result<TokenKind> {
@@ -840,12 +876,7 @@ impl Lexer<'_> {
                     Punct::Pipe
                 }
             }
-            other => {
-                return Err(Error::Syntax {
-                    message: format!("unexpected character {other:?}"),
-                    offset: start,
-                });
-            }
+            _ => return Err(self.unrecognized(start)),
         };
         Ok(TokenKind::Punct(punct))
     }
@@ -864,8 +895,16 @@ fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
 }
 
-fn is_ident_continue(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '$') || !c.is_ascii()
+/// Byte form of SQLite's `IdChar`: ASCII letters/digits, `_`, `$`, or any
+/// non-ASCII byte (UTF-8 continuation bytes included).
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
+}
+
+/// ASCII whitespace as SQLite's tokenizer defines it (space, tab, newline,
+/// carriage return and form feed; vertical tab is not whitespace).
+fn is_sqlite_space_byte(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
 }
 
 #[cfg(test)]
