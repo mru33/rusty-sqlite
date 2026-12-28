@@ -811,7 +811,42 @@ pub(in crate::exec) fn eval_group(
     pager: &mut Pager,
     bare_row: Option<usize>,
 ) -> Result<Value> {
-    let substituted = substitute_aggregates(expr, rows, source, outer, pager)?;
+    // Fast path: a direct column or `column % constant` can be read straight
+    // from the row, without cloning the expression or building a scope.
+    if let Some(fast) = compile_fast_key(expr, &source.tables) {
+        let chosen = bare_row
+            .and_then(|index| rows.get(index))
+            .or_else(|| rows.first());
+        if let Some(row) = chosen {
+            return Ok(eval_fast_key(&fast, row));
+        }
+    }
+    // Fast path: an expression that is just an aggregate call needs no
+    // expression rewrite or evaluation context, only the aggregate result.
+    if let Expr::Function {
+        name,
+        args,
+        distinct,
+        order_by,
+    } = expr
+        && eval::is_aggregate(name, args.len())
+    {
+        return if order_by.is_empty() {
+            aggregate(name, args, *distinct, rows, source, outer, pager)
+        } else {
+            let ordered = filtered_and_ordered_rows(rows, None, order_by, source, outer, pager)?;
+            aggregate(name, args, *distinct, &ordered, source, outer, pager)
+        };
+    }
+    // Only rewrite the expression when it actually contains an aggregate;
+    // otherwise the substitution would just clone it.
+    let substituted;
+    let expr = if contains_aggregate_through_windows(expr) {
+        substituted = substitute_aggregates(expr, rows, source, outer, pager)?;
+        &substituted
+    } else {
+        expr
+    };
     let chosen = bare_row
         .and_then(|index| rows.get(index))
         .or_else(|| rows.first());
@@ -841,7 +876,7 @@ pub(in crate::exec) fn eval_group(
     };
     let context = RowContext::nested(&scope, outer);
     let mut hooks = ExecutorHooks { pager };
-    eval::eval_with(&substituted, &context, &mut hooks)
+    eval::eval_with(expr, &context, &mut hooks)
 }
 
 /// The `min`/`max` aggregate calls of a whole query, in evaluation order:
@@ -893,9 +928,70 @@ pub(in crate::exec) fn extremum_row(
     };
     let encoding = pager.header().text_encoding;
     let collation = scope_collation(arg, &source.tables, outer);
+    // Fast path: an unfiltered extremum over a direct column or rowid never
+    // needs a RowContext. Borrow the column value so only the new best value
+    // is cloned.
+    if row_filter.is_none()
+        && let Some(direct) = compile_direct_value(arg, &source.tables)
+    {
+        match direct {
+            DirectValue::Column(column) => {
+                let mut best: Option<(usize, &Value)> = None;
+                for (index, row) in rows.iter().enumerate() {
+                    let value = row.values.get(column).unwrap_or(&NULL_VALUE);
+                    if value.is_null() {
+                        continue;
+                    }
+                    let replace = match &best {
+                        None => true,
+                        Some((_, current)) => {
+                            let ordering =
+                                value.sort_cmp_with_encoding(current, collation, encoding);
+                            if want_max {
+                                ordering == Ordering::Greater
+                            } else {
+                                ordering == Ordering::Less
+                            }
+                        }
+                    };
+                    if replace {
+                        best = Some((index, value));
+                    }
+                }
+                return Ok(best.map(|(index, _)| index));
+            }
+            DirectValue::RowId(table) => {
+                let mut best: Option<(usize, i64)> = None;
+                for (index, row) in rows.iter().enumerate() {
+                    let Some(rowid) = row.rowids.get(table).copied().flatten() else {
+                        continue;
+                    };
+                    let replace = match best {
+                        None => true,
+                        Some((_, current)) => {
+                            if want_max {
+                                rowid > current
+                            } else {
+                                rowid < current
+                            }
+                        }
+                    };
+                    if replace {
+                        best = Some((index, rowid));
+                    }
+                }
+                return Ok(best.map(|(index, _)| index));
+            }
+        }
+    }
+    let has_merged = source
+        .tables
+        .iter()
+        .any(|table| table.merged.iter().any(Option::is_some));
+    let mut scope: Vec<TableRow<'_>> = Vec::with_capacity(source.tables.len());
     let mut best: Option<(usize, Value)> = None;
     for (index, row) in rows.iter().enumerate() {
-        let scope = row_scope(&source.tables, row);
+        fill_row_scope(&mut scope, &source.tables, row, has_merged);
         let context = RowContext::nested(&scope, outer);
         if let Some(filter) = row_filter {
             let mut hooks = ExecutorHooks { pager: &mut *pager };
@@ -1448,6 +1544,34 @@ pub(in crate::exec) fn aggregate(
     // value straight from the source row, skipping scope construction and
     // expression evaluation for every row.
     if !distinct
+        && lower == "count"
+        && let Some(direct) = compile_direct_value(&args[0], &source.tables)
+    {
+        let mut count = 0i64;
+        match direct {
+            DirectValue::Column(index) => {
+                for row in rows {
+                    if row
+                        .values
+                        .get(index)
+                        .is_some_and(|value| !value.is_null())
+                    {
+                        count += 1;
+                    }
+                }
+            }
+            DirectValue::RowId(table) => {
+                for row in rows {
+                    if row.rowids.get(table).copied().flatten().is_some() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        return Ok(Value::Integer(count));
+    }
+
+    if !distinct
         && let Some(direct) = compile_direct_value(&args[0], &source.tables)
     {
         let mut accumulator = Accumulator::new(name, None)?.with_collation(collation);
@@ -1522,7 +1646,7 @@ fn filtered_and_ordered_rows<'a>(
         .tables
         .iter()
         .any(|table| table.merged.iter().any(Option::is_some));
-    let kept: Vec<&'a SourceRow> = if let Some(filter) = filter {
+    let filtered: Option<Vec<&'a SourceRow>> = if let Some(filter) = filter {
         let mut kept = Vec::with_capacity(rows.len());
         let mut scope: Vec<TableRow<'_>> = Vec::with_capacity(source.tables.len());
         for row in rows {
@@ -1533,31 +1657,44 @@ fn filtered_and_ordered_rows<'a>(
                 kept.push(*row);
             }
         }
-        kept
+        Some(kept)
     } else {
-        rows.to_vec()
+        None
     };
     if order_by.is_empty() {
-        return Ok(kept);
+        return Ok(match filtered {
+            Some(kept) => kept,
+            None => rows.to_vec(),
+        });
     }
+    // Avoid copying the row slice when no filter was given and rows are only
+    // being sorted.
+    let candidates: &[&'a SourceRow] = match &filtered {
+        Some(kept) => kept,
+        None => rows,
+    };
     let encoding = pager.header().text_encoding;
-    let mut keyed: Vec<(Vec<(Value, Collation)>, &'a SourceRow)> = Vec::with_capacity(kept.len());
+    let collations: Vec<Collation> = order_by
+        .iter()
+        .map(|term| scope_collation(&term.expr, &source.tables, outer))
+        .collect();
+    let mut keyed: Vec<(Vec<Value>, &'a SourceRow)> = Vec::with_capacity(candidates.len());
     let mut scope: Vec<TableRow<'_>> = Vec::with_capacity(source.tables.len());
-    for row in kept {
+    for &row in candidates {
         fill_row_scope(&mut scope, &source.tables, row, has_merged);
         let context = RowContext::nested(&scope, outer);
         let mut keys = Vec::with_capacity(order_by.len());
         for term in order_by {
             let mut hooks = ExecutorHooks { pager: &mut *pager };
             let value = eval::eval_with(&term.expr, &context, &mut hooks)?;
-            keys.push((value, scope_collation(&term.expr, &source.tables, outer)));
+            keys.push(value);
         }
         keyed.push((keys, row));
     }
     keyed.sort_by(|(left, _), (right, _)| {
         for (index, term) in order_by.iter().enumerate() {
-            let (left_value, collation) = &left[index];
-            let right_value = &right[index].0;
+            let left_value = &left[index];
+            let right_value = &right[index];
             if let Some(nulls) = term.nulls {
                 let left_null = left_value.is_null();
                 let right_null = right_value.is_null();
@@ -1574,7 +1711,8 @@ fn filtered_and_ordered_rows<'a>(
                     };
                 }
             }
-            let ordering = left_value.sort_cmp_with_encoding(right_value, *collation, encoding);
+            let ordering =
+                left_value.sort_cmp_with_encoding(right_value, collations[index], encoding);
             let ordering = if term.descending {
                 ordering.reverse()
             } else {
