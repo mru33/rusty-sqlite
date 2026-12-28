@@ -340,6 +340,16 @@ impl SumState {
         }
     }
 
+    fn real_result(value: f64) -> Value {
+        // SQLite's sqlite3_result_double() stores NULL for NaN (for example
+        // SUM over +Inf and -Inf).
+        if value.is_nan() {
+            Value::Null
+        } else {
+            Value::Real(value)
+        }
+    }
+
     fn finish_sum(self) -> Result<Value> {
         if self.count == 0 {
             return Ok(Value::Null);
@@ -348,7 +358,7 @@ impl SumState {
             if self.overflow {
                 return Err(Error::Message("integer overflow".to_owned()));
             }
-            Ok(Value::Real(self.real_total()))
+            Ok(Self::real_result(self.real_total()))
         } else {
             Ok(Value::Integer(self.integer_sum))
         }
@@ -363,7 +373,7 @@ impl SumState {
         } else {
             self.integer_sum as f64
         };
-        Value::Real(total / self.count as f64)
+        Self::real_result(total / self.count as f64)
     }
 
     fn finish_total(self) -> Value {
@@ -372,7 +382,7 @@ impl SumState {
         } else {
             self.integer_sum as f64
         };
-        Value::Real(total)
+        Self::real_result(total)
     }
 }
 
