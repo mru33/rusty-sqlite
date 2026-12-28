@@ -490,23 +490,69 @@ fn starts_with_ascii_ignore_case(text: &str, prefix: &[u8]) -> bool {
 }
 
 /// Whether `sql` is trivially a single statement, allowing the statement
-/// splitter (which lexes the whole input) to be skipped. Quoting, comments and
+/// splitter (which lexes the whole input) to be skipped. Quoted text and
+/// comments are skipped by the scan; unterminated quoting, comments and
 /// multiple semicolons are left to the full splitter.
 fn is_simple_single_statement(sql: &str) -> bool {
     if sql.is_empty() || sql.trim() != sql {
         return false;
     }
     let bytes = sql.as_bytes();
-    if bytes
-        .iter()
-        .any(|byte| matches!(byte, b'\'' | b'"' | b'`' | b'[' | b'-' | b'/'))
-    {
-        return false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b';' => return index + 1 == bytes.len(),
+            quote @ (b'\'' | b'"' | b'`') => {
+                index += 1;
+                let mut closed = false;
+                while index < bytes.len() {
+                    if bytes[index] == quote {
+                        if index + 1 < bytes.len() && bytes[index + 1] == quote {
+                            index += 2;
+                            continue;
+                        }
+                        index += 1;
+                        closed = true;
+                        break;
+                    }
+                    index += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'[' => {
+                index += 1;
+                let Some(offset) = bytes[index..].iter().position(|&byte| byte == b']') else {
+                    return false;
+                };
+                index += offset + 1;
+            }
+            b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                index += 2;
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                let mut closed = false;
+                while index + 1 < bytes.len() {
+                    if bytes[index] == b'*' && bytes[index + 1] == b'/' {
+                        index += 2;
+                        closed = true;
+                        break;
+                    }
+                    index += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            _ => index += 1,
+        }
     }
-    match bytes.iter().position(|&byte| byte == b';') {
-        None => true,
-        Some(index) => index + 1 == bytes.len(),
-    }
+    true
 }
 
 /// Pre-validates column and function references of simple SELECT statements,
@@ -516,7 +562,7 @@ fn validate_statement_columns(pager: &mut Pager, sql: &str) -> rusty_sqlite::Res
     let statements = parser::parse_statements(sql)?;
     for statement in &statements {
         if let Statement::Select(select) = statement {
-            cli::expert::validate_select(pager, select)?;
+            cli::validate_select(pager, select)?;
         }
     }
     Ok(())
@@ -656,10 +702,10 @@ impl Default for Settings {
             once_pending: 0,
             parameters: Vec::new(),
             trace: None,
-            limits: default_limits(),
+            limits: Vec::new(),
             prompt_main: "rusty> ".to_owned(),
             prompt_continue: "   ...> ".to_owned(),
-            dbconfig: default_dbconfig(),
+            dbconfig: Vec::new(),
             data_version: 1,
             safe: false,
             line_number: 0,
@@ -5540,6 +5586,9 @@ fn dot_log(args: &[String]) -> DotResult {
 /// `.limit ?LIMIT? ?VALUE?`: display or record an `SQLITE_LIMIT_*` value. The
 /// engine does not enforce these limits, so they are bookkeeping only.
 fn dot_limit(settings: &mut Settings, args: &[String]) -> DotResult {
+    if settings.limits.is_empty() {
+        settings.limits = default_limits();
+    }
     if args.len() > 3 {
         eprintln!("Usage: .limit NAME ?NEW-VALUE?");
         return DotResult::Error;
@@ -6350,6 +6399,9 @@ fn recover_table_rows(pager: &mut Pager, entry: &schema::SchemaEntry) -> rusty_s
 
 /// `.dbconfig ?NAME? ?VALUE?`: list or change connection settings.
 fn dot_dbconfig(settings: &mut Settings, args: &[String]) -> DotResult {
+    if settings.dbconfig.is_empty() {
+        settings.dbconfig = default_dbconfig();
+    }
     let width = settings
         .dbconfig
         .iter()
