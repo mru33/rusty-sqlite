@@ -16,10 +16,13 @@ use crate::{
         eval::{self, RowContext},
         vector::{
             ColumnLayout, batch_row_values_into,
-            prefilter::{RawPredicate, RecordPrefilter},
+            prefilter::{
+                RawPredicate, RecordPrefilter, integer_prefilter_affinity, is_comparison_op,
+                is_integer_literal, layout_affinity, like_prefilter_affinity,
+            },
         },
     },
-    sql::ast::{BinaryOp, Expr, Literal, UnaryOp},
+    sql::ast::{BinaryOp, Expr, UnaryOp},
     storage::record::{Affinity, Collation, Value, current_text_encoding},
 };
 
@@ -392,17 +395,16 @@ fn collect_prefilter(
                 return false;
             };
             if !integer_literal
-                || !is_comparison(*op)
-                || !safe_integer_prefilter_affinity(layout, *column)
+                || !layout_affinity(layout, *column).is_some_and(integer_prefilter_affinity)
             {
                 return false;
             }
-            out.push(RawPredicate::CompareInt {
-                column: *column,
-                op: *op,
-                constant: *constant,
-                reversed: *reversed,
-            });
+            let Some(predicate) =
+                RawPredicate::compare_int(*column, *op, *constant, *reversed)
+            else {
+                return false;
+            };
+            out.push(predicate);
             true
         }
         Predicate::Between {
@@ -416,86 +418,36 @@ fn collect_prefilter(
             let (Value::Integer(low), Value::Integer(high)) = (low, high) else {
                 return false;
             };
-            if !integer_bounds || !safe_integer_prefilter_affinity(layout, *column) {
+            if !integer_bounds
+                || !layout_affinity(layout, *column).is_some_and(integer_prefilter_affinity)
+            {
                 return false;
             }
-            out.push(RawPredicate::BetweenInt {
-                column: *column,
-                low: *low,
-                high: *high,
-                not: *not,
-            });
+            out.push(RawPredicate::between_int(*column, *low, *high, *not));
             true
         }
         Predicate::Like {
             column,
             pattern,
             escape,
-            matcher,
+            ..
         } => {
-            if escape.is_some() || !safe_like_prefilter_affinity(layout, *column) {
+            if escape.is_some()
+                || !layout_affinity(layout, *column).is_some_and(like_prefilter_affinity)
+            {
                 return false;
             }
             let Value::Text(pattern) = pattern else {
                 return false;
             };
-            if !pattern.is_ascii() || pattern.contains('\0') {
+            let Some(predicate) = RawPredicate::like(*column, pattern) else {
                 return false;
-            }
-            match matcher {
-                LikeMatcher::Prefix(prefix) if is_valid_like_literal(prefix) => {
-                    out.push(RawPredicate::LikePrefix {
-                        column: *column,
-                        prefix: prefix.as_bytes().to_vec(),
-                    });
-                    true
-                }
-                LikeMatcher::Exact(literal) if is_valid_like_literal(literal) => {
-                    out.push(RawPredicate::LikeExact {
-                        column: *column,
-                        literal: literal.as_bytes().to_vec(),
-                    });
-                    true
-                }
-                _ => false,
-            }
+            };
+            out.push(predicate);
+            true
         }
         _ => false,
     }
-}
-
-/// The declared affinity of a direct column, or `None` if the column index is
-/// not part of the layout.
-fn layout_affinity(layout: &ColumnLayout, column: usize) -> Option<Affinity> {
-    (column < layout.columns.len())
-        .then(|| layout.affinities.get(column).copied().unwrap_or_default())
-}
-
-/// Whether integer comparison/between terms are safe on a column.
-///
-/// `Text` and `Real` affinities can change how a stored integer is compared
-/// after decoding, so they are excluded.
-fn safe_integer_prefilter_affinity(layout: &ColumnLayout, column: usize) -> bool {
-    matches!(
-        layout_affinity(layout, column),
-        Some(Affinity::Blob | Affinity::Numeric | Affinity::Integer)
-    )
-}
-
-/// Whether an ASCII `LIKE` exact/prefix term is safe on a column.
-///
-/// `Real` affinity rewrites decoded integers/values after decode, so it is
-/// excluded; the other affinities do not alter the text bytes `LIKE` inspects.
-fn safe_like_prefilter_affinity(layout: &ColumnLayout, column: usize) -> bool {
-    matches!(
-        layout_affinity(layout, column),
-        Some(Affinity::Blob | Affinity::Text | Affinity::Numeric | Affinity::Integer)
-    )
-}
-
-/// Whether a literal can be matched by the ASCII `LIKE` fast path.
-fn is_valid_like_literal(literal: &str) -> bool {
-    literal.is_ascii() && !literal.contains('\0') && !literal.contains('%') && !literal.contains('_')
 }
 
 /// Whether a batch's selection is the identity mapping.
@@ -929,7 +881,7 @@ fn compile(expr: &Expr, context: &RowContext<'_>) -> Predicate {
             op: UnaryOp::Not,
             expr,
         } => Predicate::Not(Box::new(compile(expr, context))),
-        Expr::Binary { left, op, right } if is_comparison(*op) => {
+        Expr::Binary { left, op, right } if is_comparison_op(*op) => {
             compile_compare(left, *op, right, context)
                 .unwrap_or_else(|| Predicate::General(expr.clone()))
         }
@@ -1324,19 +1276,6 @@ fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
         })
 }
 
-/// Whether an expression is a signed/parenthesized integer literal.
-fn is_integer_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(Literal::Integer(_)) => true,
-        Expr::Parenthesized(inner) => is_integer_literal(inner),
-        Expr::Unary {
-            op: UnaryOp::Plus | UnaryOp::Minus,
-            expr: inner,
-        } => is_integer_literal(inner),
-        _ => false,
-    }
-}
-
 /// Whether an expression can be evaluated once, with no row values.
 fn is_constant(expr: &Expr) -> bool {
     match expr {
@@ -1395,18 +1334,6 @@ fn column_index(expr: &Expr, context: &RowContext<'_>) -> Option<usize> {
         .columns
         .iter()
         .position(|column| column.eq_ignore_ascii_case(name))
-}
-
-fn is_comparison(op: BinaryOp) -> bool {
-    matches!(
-        op,
-        BinaryOp::Eq
-            | BinaryOp::NotEq
-            | BinaryOp::Lt
-            | BinaryOp::LtEq
-            | BinaryOp::Gt
-            | BinaryOp::GtEq
-    )
 }
 
 fn compare_op(op: BinaryOp, ordering: Ordering) -> bool {

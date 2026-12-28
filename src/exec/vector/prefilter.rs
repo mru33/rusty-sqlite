@@ -27,10 +27,11 @@ use std::cmp::Ordering;
 
 use crate::{
     error::{Error, Result},
-    sql::ast::BinaryOp,
+    exec::vector::ColumnLayout,
+    sql::ast::{BinaryOp, Expr, Literal, UnaryOp},
     storage::{
         pager::TextEncoding,
-        record::{visit_fields, FieldTarget, RawField},
+        record::{visit_fields, Affinity, FieldTarget, RawField},
     },
 };
 
@@ -104,6 +105,81 @@ pub enum RawPredicate {
         /// Whether this is `NOT BETWEEN`.
         not: bool,
     },
+}
+
+/// The ASCII `LIKE` pattern shapes the raw-record prefilter can evaluate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrefilterLikePattern {
+    /// ASCII `LIKE 'prefix%'` (one or more trailing `%`, empty prefix allowed).
+    Prefix(Vec<u8>),
+    /// ASCII `LIKE 'literal'` with no wildcards.
+    Exact(Vec<u8>),
+}
+
+/// Classifies a constant `LIKE` pattern for the raw-record prefilter.
+///
+/// Returns `None` when the pattern is non-ASCII, contains a NUL, exceeds the
+/// LIKE pattern limit, or is not an exact literal or a literal prefix followed
+/// only by `%` wildcards. This is the single owner of the prefilter's LIKE
+/// eligibility rules, shared by the scalar and vector compiler frontends.
+pub(crate) fn classify_like_pattern(pattern: &str) -> Option<PrefilterLikePattern> {
+    if !pattern.is_ascii()
+        || pattern.contains('\0')
+        || crate::exec::executor::check_like_pattern(pattern).is_err()
+    {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    let Some(first_wildcard) = bytes
+        .iter()
+        .position(|&byte| byte == b'%' || byte == b'_')
+    else {
+        return valid_like_literal(bytes).then(|| PrefilterLikePattern::Exact(bytes.to_vec()));
+    };
+    if bytes[first_wildcard] != b'%'
+        || !bytes[first_wildcard..].iter().all(|&byte| byte == b'%')
+    {
+        return None;
+    }
+    let prefix = &bytes[..first_wildcard];
+    valid_like_literal(prefix).then(|| PrefilterLikePattern::Prefix(prefix.to_vec()))
+}
+
+impl RawPredicate {
+    /// Builds an ASCII `LIKE` predicate for a constant pattern when it is one
+    /// of the prefilter's supported exact/prefix shapes.
+    pub(crate) fn like(column: usize, pattern: &str) -> Option<Self> {
+        match classify_like_pattern(pattern)? {
+            PrefilterLikePattern::Prefix(prefix) => Some(Self::LikePrefix { column, prefix }),
+            PrefilterLikePattern::Exact(literal) => Some(Self::LikeExact { column, literal }),
+        }
+    }
+
+    /// Builds an integer comparison predicate when `op` is one of the six
+    /// comparison operators.
+    pub(crate) fn compare_int(
+        column: usize,
+        op: BinaryOp,
+        constant: i64,
+        reversed: bool,
+    ) -> Option<Self> {
+        is_comparison_op(op).then_some(Self::CompareInt {
+            column,
+            op,
+            constant,
+            reversed,
+        })
+    }
+
+    /// Builds an integer `BETWEEN`/`NOT BETWEEN` predicate.
+    pub(crate) fn between_int(column: usize, low: i64, high: i64, not: bool) -> Self {
+        Self::BetweenInt {
+            column,
+            low,
+            high,
+            not,
+        }
+    }
 }
 
 /// All terms for one physical column.
@@ -467,8 +543,68 @@ fn valid_like_literal(literal: &[u8]) -> bool {
         && !literal.contains(&b'_')
 }
 
+/// Whether a column of `affinity` keeps stored integers comparable as integers
+/// in the full filter (`Blob`, `Numeric` and `Integer` are safe; `Text` and
+/// `Real` convert or compare differently).
+pub(crate) fn integer_prefilter_affinity(affinity: Affinity) -> bool {
+    matches!(
+        affinity,
+        Affinity::Blob | Affinity::Numeric | Affinity::Integer
+    )
+}
+
+/// Whether an ASCII `LIKE` prefilter is safe for a column of `affinity`.
+///
+/// `Real` affinity rewrites decoded integers/values after decode, so it is
+/// excluded; the other affinities do not alter the text bytes `LIKE` inspects.
+pub(crate) fn like_prefilter_affinity(affinity: Affinity) -> bool {
+    matches!(
+        affinity,
+        Affinity::Blob | Affinity::Text | Affinity::Numeric | Affinity::Integer
+    )
+}
+
+/// The declared affinity of a direct column in `layout`, or `None` if the
+/// column index is not part of the layout. Missing entries default to `Blob`.
+pub(crate) fn layout_affinity(layout: &ColumnLayout, column: usize) -> Option<Affinity> {
+    (column < layout.columns.len())
+        .then(|| layout.affinities.get(column).copied().unwrap_or_default())
+}
+
+/// Whether `expr` is an integer literal (allowing parentheses and unary
+/// plus/minus), matching how the filter compiler marks integer constants.
+pub(crate) fn is_integer_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Integer(_)) => true,
+        Expr::Parenthesized(inner) => is_integer_literal(inner),
+        Expr::Unary {
+            op: UnaryOp::Plus | UnaryOp::Minus,
+            expr: inner,
+        } => is_integer_literal(inner),
+        _ => false,
+    }
+}
+
+/// Extracts an exact integer literal (allowing parentheses and unary plus/
+/// minus around one).
+pub(crate) fn integer_literal(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Parenthesized(inner) => integer_literal(inner),
+        Expr::Literal(Literal::Integer(value)) => Some(*value),
+        Expr::Unary {
+            op: UnaryOp::Minus,
+            expr,
+        } => integer_literal(expr)?.checked_neg(),
+        Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+        } => integer_literal(expr),
+        _ => None,
+    }
+}
+
 /// Whether `op` is one of the six comparison operators.
-fn is_comparison_op(op: BinaryOp) -> bool {
+pub(crate) fn is_comparison_op(op: BinaryOp) -> bool {
     matches!(
         op,
         BinaryOp::Eq

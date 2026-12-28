@@ -2,7 +2,10 @@
 use super::*;
 use std::collections::BTreeMap;
 
-use crate::exec::vector::prefilter::{RawPredicate, RecordPrefilter};
+use crate::exec::vector::prefilter::{
+    RawPredicate, RecordPrefilter, integer_literal, integer_prefilter_affinity,
+    is_comparison_op, like_prefilter_affinity,
+};
 use crate::sql::ast::IndexChoice;
 
 use crate::storage::pager::TextEncoding;
@@ -401,38 +404,14 @@ fn collect_prefilter_predicates(
             let Some((column, field)) = prefilter_column(target, info, def, layout, mask) else {
                 return false;
             };
-            if info.affinities.get(column).copied().unwrap_or_default() == Affinity::Real {
-                // Keep REAL-affinity columns on the conservative path, where
-                // stored integers are restored to reals during decode.
+            if !like_prefilter_affinity(info.affinities.get(column).copied().unwrap_or_default()) {
                 return false;
             }
             let Some(pattern) = prefilter_text_literal(pattern) else {
                 return false;
             };
-            if !pattern.is_ascii()
-                || pattern.contains('\0')
-                || check_like_pattern(pattern).is_err()
-            {
+            let Some(predicate) = RawPredicate::like(field, pattern) else {
                 return false;
-            }
-            let bytes = pattern.as_bytes();
-            let predicate = if !bytes.contains(&b'%') && !bytes.contains(&b'_') {
-                RawPredicate::LikeExact {
-                    column: field,
-                    literal: bytes.to_vec(),
-                }
-            } else {
-                let Some(first) = bytes.iter().position(|&byte| byte == b'%' || byte == b'_')
-                else {
-                    return false;
-                };
-                if bytes[first] != b'%' || !bytes[first..].iter().all(|&byte| byte == b'%') {
-                    return false;
-                }
-                RawPredicate::LikePrefix {
-                    column: field,
-                    prefix: bytes[..first].to_vec(),
-                }
             };
             predicates.push(predicate);
             true
@@ -446,42 +425,27 @@ fn collect_prefilter_predicates(
             let Some((column, field)) = prefilter_column(target, info, def, layout, mask) else {
                 return false;
             };
-            let Some(low) = prefilter_integer_literal(low) else {
+            let Some(low) = integer_literal(low) else {
                 return false;
             };
-            let Some(high) = prefilter_integer_literal(high) else {
+            let Some(high) = integer_literal(high) else {
                 return false;
             };
             if !integer_prefilter_affinity(info.affinities.get(column).copied().unwrap_or_default())
             {
                 return false;
             }
-            predicates.push(RawPredicate::BetweenInt {
-                column: field,
-                low,
-                high,
-                not: *not,
-            });
+            predicates.push(RawPredicate::between_int(field, low, high, *not));
             true
         }
-        Expr::Binary { left, op, right }
-            if matches!(
-                op,
-                BinaryOp::Eq
-                    | BinaryOp::NotEq
-                    | BinaryOp::Lt
-                    | BinaryOp::LtEq
-                    | BinaryOp::Gt
-                    | BinaryOp::GtEq
-            ) =>
-        {
+        Expr::Binary { left, op, right } if is_comparison_op(*op) => {
             let (column, field, constant, reversed) = if let (Some((column, field)), Some(constant)) = (
                 prefilter_column(left, info, def, layout, mask),
-                prefilter_integer_literal(right),
+                integer_literal(right),
             ) {
                 (column, field, constant, false)
             } else if let (Some(constant), Some((column, field))) = (
-                prefilter_integer_literal(left),
+                integer_literal(left),
                 prefilter_column(right, info, def, layout, mask),
             ) {
                 (column, field, constant, true)
@@ -492,12 +456,10 @@ fn collect_prefilter_predicates(
             {
                 return false;
             }
-            predicates.push(RawPredicate::CompareInt {
-                column: field,
-                op: *op,
-                constant,
-                reversed,
-            });
+            let Some(predicate) = RawPredicate::compare_int(field, *op, constant, reversed) else {
+                return false;
+            };
+            predicates.push(predicate);
             true
         }
         _ => false,
@@ -541,38 +503,12 @@ fn prefilter_column(
     Some((column, field))
 }
 
-/// Exact integer literal (including a unary minus/plus around one).
-fn prefilter_integer_literal(expr: &Expr) -> Option<i64> {
-    match peel(expr) {
-        Expr::Literal(Literal::Integer(value)) => Some(*value),
-        Expr::Unary {
-            op: crate::sql::ast::UnaryOp::Minus,
-            expr,
-        } => prefilter_integer_literal(expr)?.checked_neg(),
-        Expr::Unary {
-            op: crate::sql::ast::UnaryOp::Plus,
-            expr,
-        } => prefilter_integer_literal(expr),
-        _ => None,
-    }
-}
-
 /// Exact text literal for a LIKE pattern.
 fn prefilter_text_literal(expr: &Expr) -> Option<&str> {
     match peel(expr) {
         Expr::Literal(Literal::Text(text)) => Some(text),
         _ => None,
     }
-}
-
-/// Whether a stored integer in a column of this affinity is still compared as
-/// an integer by the full filter (`Blob`, `Numeric` and `Integer` are safe;
-/// `Text` and `Real` convert it).
-fn integer_prefilter_affinity(affinity: Affinity) -> bool {
-    matches!(
-        affinity,
-        Affinity::Blob | Affinity::Numeric | Affinity::Integer
-    )
 }
 
 /// Validates a row rejected by the prefilter the way eager decoding would, so
@@ -5701,4 +5637,190 @@ pub(in crate::exec) fn index_lookup(
         }
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        exec::vector::{ColumnLayout, filter::Filter},
+        sql::{ast::Statement, parser},
+    };
+
+    fn table_info_fixture(pager: &mut Pager, table: &str) -> TableInfo {
+        let statement = parser::parse_statement(&format!("SELECT * FROM {table}")).unwrap();
+        let Statement::Select(select) = statement else {
+            panic!("expected select");
+        };
+        table_info(pager, &select.from[0]).unwrap()
+    }
+
+    fn layout_for(info: &TableInfo) -> ColumnLayout {
+        ColumnLayout {
+            table: info.name.clone(),
+            columns: info.columns.clone(),
+            collations: info.collations.clone(),
+            affinities: info.affinities.clone(),
+            has_rowid: !info.without_rowid,
+        }
+    }
+
+    fn parse_filter(sql: &str) -> Expr {
+        let statement = parser::parse_statement(&format!("SELECT * FROM t WHERE {sql}")).unwrap();
+        let Statement::Select(select) = statement else {
+            panic!("expected select for `{sql}`");
+        };
+        select
+            .filter
+            .unwrap_or_else(|| panic!("expected WHERE for `{sql}`"))
+    }
+
+    fn scalar_prefilter(
+        filter: &Expr,
+        info: &TableInfo,
+        mask: Option<&[bool]>,
+    ) -> Option<RecordPrefilter> {
+        compile_scan_prefilter(Some(filter), info, mask).map(|scan| scan.prefilter)
+    }
+
+    fn vector_prefilter(filter: &Expr, layout: &ColumnLayout) -> Option<RecordPrefilter> {
+        Filter::compile(filter, layout)
+            .prefilter(layout)
+            .filter(|prefilter| !prefilter.is_empty())
+    }
+
+    #[test]
+    fn scalar_and_vector_prefilter_compilers_agree_on_safe_and_unsafe_terms() {
+        let mut pager = Pager::open_memory().unwrap();
+        crate::exec::executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(v INTEGER, s TEXT, r REAL, b BLOB, n NUMERIC);",
+        )
+        .unwrap();
+        let info = table_info_fixture(&mut pager, "t");
+        let layout = layout_for(&info);
+        let queries = [
+            "v BETWEEN 10 AND 20",
+            "v NOT BETWEEN 10 AND 20",
+            "v > 5 AND v < 15",
+            "v >= 5 AND v <= 15",
+            "1 < v",
+            "10 > v",
+            "v = 7",
+            "v != 7",
+            "v = -1",
+            "v = 9223372036854775807",
+            "v = -9223372036854775807",
+            "s LIKE 'row 1%'",
+            "s LIKE 'row 1%%'",
+            "s LIKE 'Alpha%'",
+            "s LIKE 'abc'",
+            "s LIKE 'ABC'",
+            "s LIKE ''",
+            "s LIKE '%'",
+            "s LIKE '%%'",
+            "v = 7 AND s LIKE 'Alpha%'",
+            "v BETWEEN 10 AND 20 AND s LIKE 'row 1%'",
+            "v = 7 AND s LIKE 'alpha' AND v >= 0",
+            "n = 7",
+            "n BETWEEN 10 AND 20",
+            "n LIKE 'row 1%'",
+            "b = 7",
+            "b BETWEEN 0 AND 100",
+            "b LIKE 'abc'",
+            "t.v = 7 AND t.s LIKE 'Alpha%'",
+            "T.v = 7",
+            "v = 7 AND TRUE",
+            "TRUE",
+            "(v = 7)",
+            // Unsafe terms must disable both compilers.
+            "v = 1 OR s LIKE 'row 1%'",
+            "NOT (v = 1)",
+            "v NOT LIKE 'abc%'",
+            "v IN (1, 2)",
+            "v IS NULL",
+            "v IS NOT NULL",
+            "v = 1 AND v IS NOT NULL",
+            "FALSE",
+            "v = 7 AND FALSE",
+            "v = 7 AND NULL",
+            "v = 1.5",
+            "v = 2.0",
+            "v BETWEEN 1.0 AND 3.0",
+            "v = '2'",
+            "v = NULL",
+            "v = x'02'",
+            "s = 'abc'",
+            "s = 7",
+            "s BETWEEN 10 AND 20",
+            "s LIKE 'a_c'",
+            "s LIKE '%a'",
+            "s LIKE 'a%c'",
+            "s LIKE 'é'",
+            "s LIKE 'a\0b'",
+            "s LIKE 'a%' ESCAPE '!'",
+            "s LIKE 'a%' ESCAPE NULL",
+            "s LIKE NULL",
+            "v + 1 > 2",
+            "abs(v) > 1",
+            "coalesce(v, 0) = 0",
+            "u.v = 1",
+            "other.v = 1 AND s LIKE 'a%'",
+            "t.missing = 1",
+            "rowid = 1",
+            "_rowid_ = 1",
+            "oid = 1",
+            "v = 1 AND rowid = 2",
+            "v COLLATE NOCASE = 7",
+            "v = 7 COLLATE NOCASE",
+            "s COLLATE NOCASE LIKE 'abc'",
+            "r = 7",
+            "r > 5",
+            "r BETWEEN 10 AND 20",
+            "r LIKE 'row 1%'",
+            "v = 7 AND r = 7",
+            "v = 7 AND r LIKE 'a%'",
+        ];
+        for sql in queries {
+            let filter = parse_filter(sql);
+            let scalar = scalar_prefilter(&filter, &info, None);
+            let vector = vector_prefilter(&filter, &layout);
+            assert_eq!(
+                scalar, vector,
+                "scalar and vector prefilter compilers disagree for `{sql}`"
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_prefilter_requires_direct_stored_columns_and_decode_mask() {
+        let mut pager = Pager::open_memory().unwrap();
+        crate::exec::executor::execute_all(
+            &mut pager,
+            "CREATE TABLE managed(id INTEGER PRIMARY KEY, i INTEGER, d INTEGER DEFAULT 7, \
+             g INTEGER GENERATED ALWAYS AS (i + 1));",
+        )
+        .unwrap();
+        let info = table_info_fixture(&mut pager, "managed");
+        for sql in [
+            "id = 1",
+            "d = 7",
+            "g = 8",
+            "i = 7 AND d = 7",
+            "i = 7 AND g = 8",
+        ] {
+            let filter = parse_filter(sql);
+            assert!(
+                scalar_prefilter(&filter, &info, None).is_none(),
+                "expected no scalar prefilter for `{sql}`"
+            );
+        }
+
+        let filter = parse_filter("i = 7");
+        assert!(scalar_prefilter(&filter, &info, None).is_some());
+        // Column `i` is declared column 1; with a mask excluding it the scalar
+        // compiler must disable the prefilter.
+        assert!(scalar_prefilter(&filter, &info, Some(&[true, false, true, true])).is_none());
+        assert!(scalar_prefilter(&filter, &info, Some(&[false, true, true, true])).is_some());
+    }
 }
