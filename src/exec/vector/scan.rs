@@ -1146,6 +1146,82 @@ mod tests {
     }
 
     #[test]
+    fn prefilter_on_missing_trailing_column_is_conservative_and_keeps_defaults() {
+        // A record with only field 0, while the prefilter inspects field 2.
+        let db = temp_db("prefilter-missing-trailing-default");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a INTEGER, b TEXT, c INTEGER DEFAULT 7);",
+        )
+        .unwrap();
+        let root = root_of(&mut pager, "t");
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer
+                .insert_row(1, &record::encode(&[Value::Integer(1)]))
+                .unwrap();
+        }
+        let table_layout = layout(
+            &["a", "b", "c"],
+            &[Affinity::Integer, Affinity::Text, Affinity::Integer],
+        );
+        let filter = filter_for("c BETWEEN 0 AND 10", &table_layout);
+        let prefilter = filter.prefilter(&table_layout).unwrap();
+
+        // The missing field is kept conservatively by the prefilter, and the
+        // default is still applied before the full filter evaluates the row.
+        let mut spec = ScanSpec::new(root, 3);
+        spec.affinities = vec![Affinity::Integer, Affinity::Text, Affinity::Integer];
+        spec.defaults = vec![(2, Value::Integer(7))];
+        spec.batch_rows = 1;
+        spec.prefilter = Some(prefilter);
+        let mut scan = TableScan::new(spec);
+        let batch = scan.next_batch(&mut pager).unwrap().unwrap();
+        let expected = vec![vec![
+            Value::Integer(1),
+            Value::Null,
+            Value::Integer(7),
+        ]];
+        assert_eq!(batch.rows(), expected);
+        assert_eq!(filter.apply(&batch, &table_layout).unwrap().rows(), expected);
+
+        // Without a default, the missing field is NULL: the prefilter still
+        // keeps the row and the full filter is the authority that rejects it.
+        let db = temp_db("prefilter-missing-trailing-null");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a INTEGER, b TEXT, c INTEGER);")
+            .unwrap();
+        let root = root_of(&mut pager, "t");
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer
+                .insert_row(
+                    1,
+                    &record::encode(&[Value::Integer(1), Value::Text("x".into())]),
+                )
+                .unwrap();
+        }
+        let table_layout = layout(
+            &["a", "b", "c"],
+            &[Affinity::Integer, Affinity::Text, Affinity::Integer],
+        );
+        let filter = filter_for("c BETWEEN 0 AND 10", &table_layout);
+        let prefilter = filter.prefilter(&table_layout).unwrap();
+        let mut spec = ScanSpec::new(root, 3);
+        spec.affinities = vec![Affinity::Integer, Affinity::Text, Affinity::Integer];
+        spec.batch_rows = 1;
+        spec.prefilter = Some(prefilter);
+        let mut scan = TableScan::new(spec);
+        let batch = scan.next_batch(&mut pager).unwrap().unwrap();
+        assert_eq!(
+            batch.rows(),
+            vec![vec![Value::Integer(1), Value::Text("x".into()), Value::Null]]
+        );
+        assert!(filter.apply(&batch, &table_layout).unwrap().is_empty());
+    }
+
+    #[test]
     fn prefilter_none_keeps_existing_decode_and_errors() {
         let db = temp_db("prefilter-none");
         let mut pager = Pager::open_or_create(&db).unwrap();
