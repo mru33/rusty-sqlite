@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
-# One-command gate for rusty-sqlite: fmt, clippy, tests and the optional SLT
-# corpus.
+# One-command local quality gate for rusty-sqlite: fmt, clippy, tests and the
+# optional SLT corpus.
+#
+# This is a build-quality and regression gate, NOT a 100% name-surface parity
+# check. `scripts/parity.sh` reports name-surface coverage (98.7% currently);
+# six SQLite compile options are intentionally absent because their underlying
+# subsystems do not exist (see README.md). Do not require 100% name parity here.
 #
 # Usage:
 #   scripts/gate.sh [options] [-- <cargo test args>]

@@ -123,7 +123,7 @@ every edge case until parity/gate coverage proves it.
 Name-surface parity is only the API ceiling; behavioral parity is validated separately by differential tests against `./no rust/sqlite3` (SQLite 3.55.0).
 
 - **There is no proven 100% behavioral parity percentage yet.** An engineering estimate (not a gate result) is ~90-95% for covered common SQL semantics and ~80-90% when including the long tail of edge cases, C ABI semantics and storage interop.
-- **`scripts/gate.sh` has deliberately not been run as a 100% claim.** It is reserved for when parity is actually complete.
+- **`scripts/gate.sh` is a local quality gate** (fmt, clippy, tests, optional SLT corpus), not a 100% name-surface parity check. Six SQLite compile options remain intentionally absent because their real subsystems do not exist; `scripts/parity.sh` reports the current truthful surface (98.7%).
 - **Coverage exists for every area:** >2,000 integration tests plus 400+ unit tests, differential fuzzing, oracle-backed write tests, and the SQLLogicTest harness.
 - **Known remaining gaps:**
   - `CAST(blob AS TEXT)` and `BLOB || TEXT` cannot represent invalid UTF-8 text losslessly because `Value::Text` is a Rust `String` (tracked by one ignored differential test).
