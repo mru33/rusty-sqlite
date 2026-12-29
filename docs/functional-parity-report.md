@@ -8,7 +8,7 @@ Scope: practical estimate of behavioral parity and a work plan to close gaps, re
 
 | Signal | What it measures | Current result | Notes |
 |---|---|---:|---|
-| `scripts/parity.sh` | **Name-surface parity** (compile options, function names, modules, pragmas, collations, dot-commands, output modes, C API symbol names). Mean of per-area match rates. | **98.4% weighted (766/775 matched, 9 missing, 2 extra)** | Good for surface area; **not** behavioral correctness. |
+| `scripts/parity.sh` | **Name-surface parity** (compile options, function names, modules, pragmas, collations, dot-commands, output modes, C API symbol names). Mean of per-area match rates. | **98.6% weighted (767/775 matched, 8 missing, 2 extra)** | Good for surface area; **not** behavioral correctness. |
 | `COMPAT.md` | Coarse feature checklist (done/partial/open) backed by tests named in matrix. | **53 done / 0 partial / 0 open** | Coarse; a "done" row can still have edge-case gaps. |
 | Differential tests (`cargo test ...`) | Behavior compared to oracle/reference expectations for covered cases. | Many pass (targeted runs only in this session) | No single aggregated behavioral pass-rate reported. |
 | `scripts/gate.sh` | Full parity gate (intended for 100% parity claim). | **Not run** | Project rule: run only when 100% parity is reached; also expensive. |
@@ -17,7 +17,7 @@ Scope: practical estimate of behavioral parity and a work plan to close gaps, re
 
 | Area | Matched | Total | Missing | Extra | % |
 |---|---:|---:|---:|---:|---:|
-| compile_options | 52 | 59 | 7 | 1 | 88.1% |
+| compile_options | 53 | 59 | 6 | 1 | 89.8% |
 | function_list | 227 | 227 | 0 | 0 | 100.0% |
 | module_list | 18 | 18 | 0 | 1 | 100.0% |
 | pragma_list | 66 | 66 | 0 | 0 | 100.0% |
@@ -25,13 +25,13 @@ Scope: practical estimate of behavioral parity and a work plan to close gaps, re
 | dot_commands | 67 | 67 | 0 | 0 | 100.0% |
 | output_modes | 25 | 25 | 0 | 0 | 100.0% |
 | c_api | 306 | 308 | 2 | 0 | 99.4% |
-| **TOTAL** | **766** | **775** | **9** | **2** | **98.4%** |
+| **TOTAL** | **767** | **775** | **8** | **2** | **98.6%** |
 
 ## 2) Honest behavioral estimate
 
 There is **no proven single behavioral parity percentage** yet. Based on evidence:
 
-- **Surface/name parity:** 98.4% (measured).
+- **Surface/name parity:** 98.6% (measured).
 - **Coarse feature coverage:** 53/53 matrix rows marked done (coarse).
 - **Behavioral parity (estimate, not a gate result):**
   - **Core SQL semantics (covered areas): ~90-95%** confidence for common paths (SELECT/DML/DDL/transactions/indexes/triggers/views/CTEs/window basics/functions), because these have differential tests and active fixes.
@@ -43,15 +43,17 @@ This is an engineering estimate, not a certification. The only defensible "100%"
 
 ### A. Name-surface gaps that should *not* be "fixed" by lying
 
-Compile options missing (7) are intentionally not reported because they are not truthful for this engine:
+Compile options were re-investigated one by one against this engine. Six remain intentionally not reported because they are not truthful for this build; `DIRECT_OVERFLOW_READ` is now implemented and reported.
 
-- `COMPILER=gcc-13.3.0` (real compiler is rustc)
-- `DIRECT_OVERFLOW_READ` (not implemented)
-- `ENABLE_CARRAY` (no working carray vtab; only C API name stubs)
-- `ENABLE_EXPLAIN_COMMENTS` (no VDBE bytecode EXPLAIN comments)
-- `MALLOC_SOFT_LIMIT=1024` (no SQLite malloc soft limit)
-- `MAX_VDBE_OP=250000000` (no VDBE op-count limit)
-- `MUTEX_PTHREADS` (Rust/std sync, not pthread mutexes)
+| Option | Verdict | Evidence / reason |
+|---|---|---|
+| `COMPILER=gcc-13.3.0` | Absent (not truthful) | The engine is compiled by `rustc`; `build.rs` runs `rustc --version` and sets `COMPILER=rustc-<version>`, which `src/compile_options.rs` reports via `env!("RUSTY_SQLITE_COMPILER")`. Reporting `gcc-13.3.0` would be false. |
+| `DIRECT_OVERFLOW_READ` | Reported (implemented) | Equivalent direct overflow reads implemented: `Pager::read_page_prefix_direct` in `src/storage/pager/mod.rs` reads from the database file with `read_page_at` (positioned read) without consulting or populating the page cache when the database is file-backed, the page is uncached, there are no dirty pages, and the page is not in the WAL; it otherwise returns `false` and the cached path is used. `assemble_overflow` in `src/storage/btree.rs` reads overflow pages through it (using the 4-byte next-page slot like SQLite's `SQLITE_DIRECT_OVERFLOW_READ` path) and falls back when fewer than 4 output bytes exist. Covered by `storage::btree::tests::direct_overflow_read_bypasses_the_page_cache`, `storage::btree::tests::dirty_overflow_page_reads_from_the_cache`, `storage::pager::tests::direct_page_read_conditions_match_the_file_state`, and `tests/direct_overflow_read.rs`. |
+| `ENABLE_CARRAY` | Absent (not feasible cleanly) | SQLite's `carray` is an eponymous virtual table over C pointers (`sqlite3_value_pointer(argv[0], "carray")` / `"carray-bind"`; amalgamation `carray.c` around lines 239371+). In this engine: `Value` has only `Null/Integer/Real/Text/Blob` (`src/storage/record.rs`); `sqlite3_bind_pointer` in `crates/rusty-sqlite-ffi/src/stmt.rs` stores the pointer side-channel but binds `Value::Null` because the value model has no pointer type; `sqlite3_carray_bind`/`sqlite3_carray_bind_v2` in `crates/rusty-sqlite-ffi/src/compat.rs` return `SQLITE_ERROR`; the vtab registry is a per-thread static Rust list (`static REGISTRY: RefCell<Vec<&'static dyn Module>>` in `src/ext/mod.rs`) and `ensure_builtins` (`src/exec/vtab/mod.rs`) has no carray module. A real implementation needs a pointer-carrying value/runtime subsystem across the engine, not a clean small addition. |
+| `ENABLE_EXPLAIN_COMMENTS` | Absent (not applicable) | SQLite stores `zComment` on every `VdbeOp` and prints it in `EXPLAIN` output (`sqlite3VdbeList`; amalgamation lines ~17861 and ~90715-90841). This engine has no VDBE/opcode program: plain `EXPLAIN` returns `Err(Error::Unsupported("EXPLAIN"))` in `src/exec/dispatch.rs`, and `bytecode()` in `src/exec/vtab/bytecode.rs` is a pseudo-plan built from the AST, not VDBE comments. |
+| `MALLOC_SOFT_LIMIT=1024` | Absent (not applicable) | SQLite's `SQLITE_MALLOC_SOFT_LIMIT` caps its internal hash-table bucket allocation in `rehash()` (`new_size*sizeof(struct _ht)>SQLITE_MALLOC_SOFT_LIMIT`; amalgamation lines 15426-15431 and 40391-40395). This engine uses Rust standard collections/allocator with no SQLite hash table or allocator soft-limit hook. The FFI `sqlite3_hard_heap_limit64`/`sqlite3_soft_heap_limit64` in `crates/rusty-sqlite-ffi/src/memory.rs` only store advisory atomic values, and `PRAGMA soft_heap_limit`/`hard_heap_limit` in `src/exec/pragma.rs` are documented as no-op storage. |
+| `MAX_VDBE_OP=250000000` | Absent (not applicable) | SQLite defines `SQLITE_MAX_VDBE_OP` as the default for `SQLITE_LIMIT_VDBE_OP` and enforces it in `growOpArray()` when the VDBE op array grows (`sqlite3OomFault`/`SQLITE_NOMEM`; amalgamation lines 15004-15006, 89155-89158, 195603). This engine has no VDBE op array or opcode counter; only the `.limit vdbe_op` display/default slot exists in `src/main.rs` (`LIMITS`). |
+| `MUTEX_PTHREADS` | Absent (not truthful) | SQLite selects `SQLITE_MUTEX_PTHREADS` for Unix builds and implements `sqlite3_mutex_*` with `pthread_mutex_*` (amalgamation lines 18710-18720 and 31259-31649). This engine's locking uses Rust `std::sync::{Mutex, Condvar}` (`src/storage/vfs/locking.rs`, `crates/rusty-sqlite-ffi/src/thread.rs`), and the build links no pthread mutex symbols. Claiming pthread mutexes would be false. |
 
 `STRICT_SUBTYPE` is implemented and reported by `PRAGMA compile_options`: calling `sqlite3_result_subtype()` from a function not registered with `SQLITE_RESULT_SUBTYPE` raises an error.
 
@@ -59,7 +61,7 @@ C API names missing from the scan (2): `sqlite3_mprintf` and `sqlite3_vmprintf`.
 
 Extras (non-scoring): `COMPILER=rustc-...` (truthful), `toy` (extra module name).
 
-**Action:** keep truthful. Do not add fake compile options. Accept name-surface ceiling unless behavior is truly implemented.
+**Action:** keep truthful. `DIRECT_OVERFLOW_READ` is reported only because the direct file-read path is implemented and tested; the other six stay absent until their real underlying mechanisms exist. Accept the name-surface ceiling unless behavior is truly implemented.
 
 ### B. SQL behavior gaps (real)
 
@@ -118,7 +120,7 @@ CARGO_BUILD_JOBS=2 cargo test --test <targeted>   # targeted differential/behavi
 4. **Known-gap ledger**: maintain a list of confirmed behavioral mismatches with repro SQL/C API calls, expected oracle result, actual result, file owner.
 
 Suggested metric to publish:
-- `Name-surface parity`: 98.4% (measured)
+- `Name-surface parity`: 98.6% (measured)
 - `Feature-matrix rows`: 53/53 done (coarse)
 - `Behavioral differential suites`: X/Y passing (needs aggregation)
 - `Known confirmed behavioral gaps`: N (tracked list)
@@ -127,7 +129,7 @@ Suggested metric to publish:
 
 ### P0 (truthful / high value)
 - Fix confirmed SQL alias-resolution gap (`names.rs`) with differential test. **(blocked by avoid-list policy unless allowed)**
-- Keep compile-options truthful; do not fake.
+- Keep compile-options truthful; do not fake. `DIRECT_OVERFLOW_READ` is the only one of the seven whose real mechanism now exists; the other six remain absent.
 
 ### P1 (C API semantics)
 - Add oracle differential tests for C API behavior (not just names) for: errors/reset/finalize/changes/hooks/collation/backup/blob/serialize/stmt metadata.

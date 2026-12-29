@@ -19,8 +19,7 @@
 //!
 //! The reference build reports a few options this engine does not have. It
 //! prints a bytecode listing for `EXPLAIN`, it has the `carray` virtual
-//! table, it runs a bytecode virtual machine, it reads overflow pages
-//! without copying them into the page cache and it caps the allocator's
+//! table, it runs a bytecode virtual machine and it caps the allocator's
 //! memory use. Those options are deliberately absent from the list below.
 
 /// The compile options this build reports.
@@ -61,6 +60,9 @@ pub const COMPILE_OPTIONS: &[&str] = &[
     "DEFAULT_WAL_SYNCHRONOUS=2",
     // Sorting runs on the calling thread; no worker threads are started.
     "DEFAULT_WORKER_THREADS=0",
+    // Overflow pages of large payloads are read directly from the database
+    // file instead of through the page cache.
+    "DIRECT_OVERFLOW_READ",
     // Double-quoted text is never a string literal.
     "DQS=0",
     // The bytecode virtual table shows the opcodes of a prepared program.

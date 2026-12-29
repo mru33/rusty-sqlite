@@ -473,13 +473,41 @@ pub(crate) fn assemble_overflow(
         if !visited.get_or_insert_with(HashSet::new).insert(next) {
             return Err(Error::InvalidDatabase("overflow chain contains a cycle"));
         }
-        let page = pager.read_page_shared(next)?;
-        next = read_be_u32(page.as_slice(), 0)?;
         let available = usable as usize - 4;
         let take = (payload_len - payload.len()).min(available);
         let end = 4_usize
             .checked_add(take)
             .ok_or(Error::InvalidDatabase("overflow page chunk too large"))?;
+        // Like SQLite's SQLITE_DIRECT_OVERFLOW_READ, read the overflow page
+        // straight from the database file whenever the pager allows it. The
+        // first 4 bytes hold the next page number: place them in the last 4
+        // bytes of the output so the whole piece is one positioned read,
+        // then restore those bytes. When the output holds fewer than 4 bytes
+        // there is no such slot, so fall back to the cached read.
+        let before = payload.len();
+        if before >= 4 {
+            let start = before - 4;
+            let saved = [
+                payload[start],
+                payload[start + 1],
+                payload[start + 2],
+                payload[start + 3],
+            ];
+            payload.resize(before + take, 0);
+            if pager.read_page_prefix_direct(next, &mut payload[start..before + take])? {
+                next = u32::from_be_bytes([
+                    payload[start],
+                    payload[start + 1],
+                    payload[start + 2],
+                    payload[start + 3],
+                ]);
+                payload[start..before].copy_from_slice(&saved);
+                continue;
+            }
+            payload.truncate(before);
+        }
+        let page = pager.read_page_shared(next)?;
+        next = read_be_u32(page.as_slice(), 0)?;
         let chunk = page
             .as_slice()
             .get(4..end)
@@ -1341,6 +1369,76 @@ mod tests {
             assemble_overflow(&mut pager, usable, &[], page_no, usable as usize),
             Err(Error::InvalidDatabase(_))
         ));
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn direct_overflow_read_bypasses_the_page_cache() {
+        let (dir, mut pager) = temp_pager("direct-overflow");
+        let usable = pager.header().usable_size();
+        let page_size = pager.header().page_size as usize;
+        let first = pager.allocate_page().unwrap();
+        let second = pager.allocate_page().unwrap();
+        let chunk = usable as usize - 4;
+        let local = [1_u8, 2, 3, 4, 5, 6, 7, 8];
+        let payload_len = local.len() + chunk + 16;
+        let mut page = vec![0_u8; page_size];
+        page[0..4].copy_from_slice(&second.to_be_bytes());
+        for (index, byte) in page[4..].iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        pager.write_page(first, &page).unwrap();
+        let mut page2 = vec![0_u8; page_size];
+        page2[0..4].copy_from_slice(&0_u32.to_be_bytes());
+        for (index, byte) in page2[4..].iter_mut().enumerate() {
+            *byte = 255 - (index % 251) as u8;
+        }
+        pager.write_page(second, &page2).unwrap();
+        pager.commit().unwrap();
+        drop(pager);
+
+        let db = dir.join("test.db");
+        let mut reader = Pager::open(&db).unwrap();
+        let before = reader.cache_counters();
+        let payload = assemble_overflow(&mut reader, usable, &local, first, payload_len).unwrap();
+        assert_eq!(payload.len(), payload_len);
+        assert_eq!(&payload[..local.len()], &local);
+        assert_eq!(&payload[local.len()..local.len() + chunk], &page[4..4 + chunk]);
+        assert_eq!(&payload[local.len() + chunk..], &page2[4..20]);
+        // The direct path neither inserts the overflow pages into the cache
+        // nor counts a cache hit or miss.
+        assert_eq!(reader.cache_counters(), before);
+        assert_eq!(reader.cache_counters().3, 0);
+
+        drop(reader);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dirty_overflow_page_reads_from_the_cache() {
+        let (dir, mut pager) = temp_pager("dirty-overflow");
+        let usable = pager.header().usable_size();
+        let page_size = pager.header().page_size as usize;
+        let page_no = pager.allocate_page().unwrap();
+        let chunk = usable as usize - 4;
+        let local = [1_u8, 2, 3, 4];
+        let mut page = vec![0_u8; page_size];
+        page[0..4].copy_from_slice(&0_u32.to_be_bytes());
+        page[4..4 + chunk].fill(0xAB);
+        pager.write_page(page_no, &page).unwrap();
+
+        let before = pager.cache_counters();
+        let payload =
+            assemble_overflow(&mut pager, usable, &local, page_no, local.len() + chunk).unwrap();
+        assert_eq!(&payload[..local.len()], &local);
+        assert_eq!(&payload[local.len()..], &vec![0xAB; chunk][..]);
+        // The staged page is already in the cache, so the cached read serves
+        // it and the dirty database is never read directly from the file.
+        let after = pager.cache_counters();
+        assert_eq!(after.0, before.0 + 1);
+        assert_eq!(after.1, before.1);
+
         drop(pager);
         let _ = fs::remove_dir_all(dir);
     }

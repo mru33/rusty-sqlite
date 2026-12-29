@@ -63,11 +63,11 @@ behaviour-oriented status notes.
 names, module names, pragma names, collations, dot-commands, output modes, and
 exported C API symbols (mean of per-area match rates).
 
-Current measured result: **98.4% weighted (766/775 names matched, 9 missing, 2 extra)**.
+Current measured result: **98.6% weighted (767/775 names matched, 8 missing, 2 extra)**.
 
 | Area | Matched | Total | % |
 |---|---:|---:|---:|
-| compile_options | 52 | 59 | 88.1% |
+| compile_options | 53 | 59 | 89.8% |
 | function_list | 227 | 227 | 100.0% |
 | module_list | 18 | 18 | 100.0% |
 | pragma_list | 66 | 66 | 100.0% |
@@ -78,21 +78,22 @@ Current measured result: **98.4% weighted (766/775 names matched, 9 missing, 2 e
 
 ### Why not 100%
 
-The remaining 9 missing names are 7 compile-option names plus 2 C API symbol
+The remaining 8 missing names are 6 compile-option names plus 2 C API symbol
 names.
 
-The 7 compile-option gaps are intentionally not reported because they are not
-truthful for this engine/build:
+The 6 compile-option gaps are intentionally not reported because they are not
+truthful for this engine/build. `DIRECT_OVERFLOW_READ` is now implemented and
+reported:
 
-| Missing option | Why it is not reported |
-|---|---|
-| `COMPILER=gcc-13.3.0` | This build is compiled by Rust (`rustc`), not gcc; reporting gcc would be false. |
-| `DIRECT_OVERFLOW_READ` | SQLite’s overflow-page direct-read pager optimization is not implemented/claimed. |
-| `ENABLE_CARRAY` | No working carray virtual-table module is provided (only C API name stubs exist for API surface). |
-| `ENABLE_EXPLAIN_COMMENTS` | SQLite’s VDBE bytecode EXPLAIN comments are not implemented (no VDBE bytecode engine). |
-| `MALLOC_SOFT_LIMIT=1024` | No SQLite-style allocator soft-limit mechanism is implemented. |
-| `MAX_VDBE_OP=250000000` | No VDBE op-count limit/engine is implemented. |
-| `MUTEX_PTHREADS` | Synchronization uses Rust/std primitives, not pthread mutexes. |
+| Option | Verdict | Evidence / reason |
+|---|---|---|
+| `COMPILER=gcc-13.3.0` | Absent | This build is compiled by Rust (`rustc`), not gcc; `build.rs` reports `COMPILER=rustc-<version>`. |
+| `DIRECT_OVERFLOW_READ` | Reported (implemented) | `Pager::read_page_prefix_direct` in `src/storage/pager/mod.rs` reads overflow pages directly from the database file, bypassing the page cache when file-backed, clean, uncached and not in the WAL; `assemble_overflow` in `src/storage/btree.rs` uses it. |
+| `ENABLE_CARRAY` | Absent | No carray virtual table or pointer value: the engine `Value` has no pointer type, `sqlite3_bind_pointer` binds `Value::Null`, `sqlite3_carray_bind`/`_v2` return `SQLITE_ERROR`, and the vtab registry is a static Rust list. |
+| `ENABLE_EXPLAIN_COMMENTS` | Absent | No VDBE with per-opcode comments; plain `EXPLAIN` returns `Unsupported("EXPLAIN")` and `bytecode()` is a pseudo-plan. |
+| `MALLOC_SOFT_LIMIT=1024` | Absent | No SQLite-style hash-table/allocator soft limit; the FFI heap-limit values are advisory atomics only. |
+| `MAX_VDBE_OP=250000000` | Absent | No VDBE op array to count; only the `.limit` display slot exists. |
+| `MUTEX_PTHREADS` | Absent | Synchronization uses Rust/std primitives (`std::sync::Mutex`/`Condvar`), not pthread mutexes. |
 
 `STRICT_SUBTYPE` is now implemented and reported by `PRAGMA compile_options`:
 calling `sqlite3_result_subtype()` from a function not registered with

@@ -604,6 +604,65 @@ mod tests {
     }
 
     #[test]
+    fn direct_page_read_conditions_match_the_file_state() {
+        let (mut pager, path) = temp_database("direct-read");
+        let page_size = pager.header().page_size as usize;
+        let page = pager.allocate_page().unwrap();
+        let mut data = vec![0u8; page_size];
+        data[4..].fill(0x5A);
+        pager.write_page(page, &data).unwrap();
+        let mut buf = [0u8; 8];
+        // Dirty and cached: the staged page must come from the cache.
+        assert!(!pager.read_page_prefix_direct(page, &mut buf).unwrap());
+        pager.commit().unwrap();
+        // Cached clean page: served from the cache, not directly.
+        assert!(!pager.read_page_prefix_direct(page, &mut buf).unwrap());
+        drop(pager);
+
+        // Clean file-backed page with no cache entry: direct read, no cache use.
+        let mut reader = Pager::open(&path).unwrap();
+        let before = reader.cache_counters();
+        assert!(
+            reader
+                .read_page_prefix_direct(page, &mut buf)
+                .unwrap()
+        );
+        assert_eq!(buf, [0, 0, 0, 0, 0x5A, 0x5A, 0x5A, 0x5A]);
+        assert_eq!(reader.cache_counters(), before);
+        drop(reader);
+
+        // In-memory databases have no file to read directly.
+        let mut memory = Pager::open_memory().unwrap();
+        assert!(!memory.read_page_prefix_direct(2, &mut buf).unwrap());
+
+        // A page in the WAL is read from the WAL, not directly from the file.
+        let mut wal_pager = Pager::open_rw(&path).unwrap();
+        wal_pager.enter_wal_mode().unwrap();
+        let wal_page = wal_pager.allocate_page().unwrap();
+        let mut wal_data = vec![0u8; page_size];
+        wal_data.fill(0x77);
+        wal_pager.write_page(wal_page, &wal_data).unwrap();
+        wal_pager.commit().unwrap();
+        drop(wal_pager);
+        let mut wal_reader = Pager::open(&path).unwrap();
+        assert!(wal_reader.has_wal());
+        assert!(
+            !wal_reader
+                .read_page_prefix_direct(wal_page, &mut buf)
+                .unwrap()
+        );
+        assert_eq!(
+            wal_reader.read_page(wal_page).unwrap()[4],
+            0x77
+        );
+        drop(wal_reader);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
     fn savepoint_snapshot_shares_pages_and_rolls_back_exactly() {
         let (mut pager, path) = temp_database("savepoint-cow");
         let page_size = pager.header().page_size as usize;
@@ -744,6 +803,54 @@ impl Pager {
         let page = Rc::new(self.read_file_page(page_number)?);
         self.insert_cached(page_number, Rc::clone(&page));
         Ok(page)
+    }
+
+    /// Reads the first `buffer.len()` bytes of `page_number` directly from
+    /// the database file, bypassing the page cache, when SQLite's
+    /// `SQLITE_DIRECT_OVERFLOW_READ` conditions hold.
+    ///
+    /// A direct read is allowed when the database is file-backed, no dirty
+    /// pages are staged in the cache, the page is not already cached and the
+    /// page is not present in the write-ahead log. Returns `false` when those
+    /// conditions do not hold, so the caller falls back to
+    /// [`Self::read_page_shared`].
+    pub(crate) fn read_page_prefix_direct(
+        &mut self,
+        page_number: u32,
+        buffer: &mut [u8],
+    ) -> Result<bool> {
+        if page_number == 0
+            || self.path.is_none()
+            || !self.dirty.is_empty()
+            || self.cache.contains_key(&page_number)
+            || buffer.len() > self.header.page_size as usize
+        {
+            return Ok(false);
+        }
+        if self
+            .wal
+            .as_ref()
+            .is_some_and(|wal| wal.page(page_number).is_some())
+        {
+            return Ok(false);
+        }
+        self.exec_check()?;
+        let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
+        match self.read_page_at(offset, buffer) {
+            Ok(()) => Ok(true),
+            // Pages allocated inside the database but not written yet read as
+            // zeros; a page past the end is an error, like the cached read.
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                if page_number > self.db_size_pages {
+                    return Err(Error::InvalidDatabase(
+                        "page number is past the end of the database",
+                    ));
+                }
+                buffer.fill(0);
+                Ok(true)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Reads one page from the database file.

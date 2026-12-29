@@ -28,9 +28,8 @@ const TEMP_ROOT: &str = "/tmp/opencode";
 const STRICT_SUBTYPE: &str = "STRICT_SUBTYPE";
 
 /// Options the reference build reports but this engine deliberately does not.
-const ORACLE_ONLY_OPTIONS: [&str; 7] = [
+const ORACLE_ONLY_OPTIONS: [&str; 6] = [
     "COMPILER=gcc-13.3.0",
-    "DIRECT_OVERFLOW_READ",
     "ENABLE_CARRAY",
     "ENABLE_EXPLAIN_COMMENTS",
     "MALLOC_SOFT_LIMIT=1024",
@@ -269,7 +268,7 @@ fn pragma_and_compileoption_surfaces_compare_with_oracle() {
     let ours_options = compile_options(ours(), &db.path);
     let oracle_options = compile_options(ORACLE, &db.path);
 
-    // The oracle really reports STRICT_SUBTYPE and all seven options that we
+    // The oracle really reports STRICT_SUBTYPE and all six options that we
     // deliberately do not claim.
     assert!(
         oracle_options
@@ -299,7 +298,7 @@ fn pragma_and_compileoption_surfaces_compare_with_oracle() {
     }
     assert!(ours_options.iter().any(|option| option == STRICT_SUBTYPE));
 
-    // The sets differ only on the seven known oracle-only options, plus the
+    // The sets differ only on the six known oracle-only options, plus the
     // COMPILER value (ours is rustc, the oracle's is gcc). No other option
     // may be missing from our list or added by us.
     let missing_from_ours: Vec<&str> = oracle_options
@@ -309,7 +308,7 @@ fn pragma_and_compileoption_surfaces_compare_with_oracle() {
         .collect();
     assert_eq!(
         missing_from_ours, ORACLE_ONLY_OPTIONS,
-        "the only options the oracle reports and we omit must be the seven known ones"
+        "the only options the oracle reports and we omit must be the six known ones"
     );
 
     let extra_in_ours: Vec<&str> = ours_options
