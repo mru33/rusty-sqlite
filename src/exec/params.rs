@@ -119,8 +119,8 @@ fn bind_table_def(def: &mut TableDef, params: &Params) {
     for (_, expr) in &mut def.defaults {
         bind_expr(expr, params);
     }
-    for expr in &mut def.checks {
-        bind_expr(expr, params);
+    for check in &mut def.checks {
+        bind_expr(&mut check.expr, params);
     }
 }
 

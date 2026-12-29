@@ -452,7 +452,7 @@ pub(in crate::exec) fn check_constraints(
     for check in &def.checks {
         let checked = {
             let _date_context = eval::functions::date::check_constraint();
-            eval::eval(check, &context)?
+            eval::eval(&check.expr, &context)?
         };
         let failed = match checked {
             Value::Integer(value) => value == 0,
@@ -460,7 +460,10 @@ pub(in crate::exec) fn check_constraints(
             _ => false,
         };
         if failed {
-            return Err(Error::Constraint(format!("CHECK constraint failed: {check}")));
+            return Err(Error::Constraint(format!(
+                "CHECK constraint failed: {}",
+                check.message_name()
+            )));
         }
     }
     Ok(())

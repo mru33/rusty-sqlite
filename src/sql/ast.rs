@@ -1707,6 +1707,28 @@ impl ForeignKey {
     }
 }
 
+/// A `CHECK` constraint declared in `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckConstraint {
+    /// Explicit `CONSTRAINT name`, if written.
+    pub name: Option<String>,
+    /// Parsed expression evaluated for each row.
+    pub expr: Expr,
+    /// Original expression text between the outer parentheses, trimmed.
+    pub sql: String,
+}
+
+impl CheckConstraint {
+    /// The text SQLite reports after `CHECK constraint failed: `.
+    #[must_use]
+    pub fn message_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.sql)
+    }
+}
+
 /// The parts of a `CREATE TABLE` we need to interpret rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableDef {
@@ -1723,7 +1745,7 @@ pub struct TableDef {
     /// Column defaults, as (column index, expression).
     pub defaults: Vec<(usize, Expr)>,
     /// `CHECK` constraints (column-level and table-level).
-    pub checks: Vec<Expr>,
+    pub checks: Vec<CheckConstraint>,
     /// Automatic indexes from `UNIQUE` and `PRIMARY KEY`, in creation order.
     pub auto_indexes: Vec<AutoIndex>,
     /// Whether the table uses `AUTOINCREMENT` rowid allocation.

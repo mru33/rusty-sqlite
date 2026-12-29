@@ -6,7 +6,8 @@ use crate::{
     error::{Error, Result},
     sql::{
         ast::{
-            AlterTable, AlterTableAction, Assignment, Attach, AutoIndex, BinaryOp, ColumnDef,
+            AlterTable, AlterTableAction, Assignment, Attach, AutoIndex, BinaryOp,
+            CheckConstraint, ColumnDef,
             Compound, CompoundOp, ConflictAction, CreateIndex, CreateTable, CreateTableAs,
             CreateTrigger, CreateView, CreateVirtualTable, Cte, Delete, Detach, DropIndex,
             DropTable, DropTrigger, DropView, Expr, ForeignKey, ForeignKeyAction, FrameBound,
@@ -3569,10 +3570,13 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct(Punct::LParen)?;
 
-        // Split the column list on top-level commas.
-        let mut segments: Vec<Vec<TokenKind>> = vec![Vec::new()];
+        // Split the column list on top-level commas, keeping token spans so
+        // CHECK constraint source text can be recovered verbatim.
+        let mut segments: Vec<Vec<Token>> = vec![Vec::new()];
         let mut depth = 1usize;
         loop {
+            let start = self.start();
+            let end = self.tokens[self.pos].end;
             match self.advance() {
                 TokenKind::Eof => return self.syntax("incomplete input"),
                 TokenKind::Punct(Punct::LParen) => {
@@ -3580,7 +3584,11 @@ impl<'a> Parser<'a> {
                     segments
                         .last_mut()
                         .expect("segments is never empty")
-                        .push(TokenKind::Punct(Punct::LParen));
+                        .push(Token {
+                            kind: TokenKind::Punct(Punct::LParen),
+                            start,
+                            end,
+                        });
                 }
                 TokenKind::Punct(Punct::RParen) => {
                     depth -= 1;
@@ -3590,13 +3598,21 @@ impl<'a> Parser<'a> {
                     segments
                         .last_mut()
                         .expect("segments is never empty")
-                        .push(TokenKind::Punct(Punct::RParen));
+                        .push(Token {
+                            kind: TokenKind::Punct(Punct::RParen),
+                            start,
+                            end,
+                        });
                 }
                 TokenKind::Punct(Punct::Comma) if depth == 1 => segments.push(Vec::new()),
                 other => segments
                     .last_mut()
                     .expect("segments is never empty")
-                    .push(other),
+                    .push(Token {
+                        kind: other,
+                        start,
+                        end,
+                    }),
             }
         }
 
@@ -3607,19 +3623,26 @@ impl<'a> Parser<'a> {
         let mut pending_foreign_keys: Vec<PendingForeignKey> = Vec::new();
         let mut not_null: Vec<usize> = Vec::new();
         let mut defaults: Vec<(usize, Expr)> = Vec::new();
-        let mut checks: Vec<Expr> = Vec::new();
+        let mut checks: Vec<CheckConstraint> = Vec::new();
         let mut column_autoincrement: Option<usize> = None;
         let table_pk_autoincrement = false;
 
         let segment_count = segments.len();
-        for (segment_index, mut segment) in segments.into_iter().enumerate() {
+        for (segment_index, mut segment_tokens) in segments.into_iter().enumerate() {
+            let mut segment: Vec<TokenKind> = segment_tokens
+                .iter()
+                .map(|token| token.kind.clone())
+                .collect();
             // `CONSTRAINT name <constraint>`: skip only the name.
+            let mut constraint_name = None;
             if matches!(
                 segment.first(),
                 Some(TokenKind::Keyword(Keyword::Constraint))
             ) && segment.len() > 2
             {
+                constraint_name = token_identifier(&segment[1]);
                 segment.drain(..2);
+                segment_tokens.drain(..2);
             }
             let Some(first) = segment.first() else {
                 // An empty entry means `()`, a leading comma or a trailing
@@ -3697,7 +3720,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 TokenKind::Keyword(Keyword::Check) => {
-                    if let Some(check) = parse_check(&segment) {
+                    if let Some(check) =
+                        parse_check(&segment_tokens, self.input, constraint_name.take())
+                    {
                         checks.push(check);
                     }
                 }
@@ -3807,7 +3832,7 @@ impl<'a> Parser<'a> {
                     if let Some(default) = parse_default(&segment)? {
                         defaults.push((column_index, default));
                     }
-                    if let Some(check) = parse_check(&segment) {
+                    if let Some(check) = parse_check(&segment_tokens, self.input, None) {
                         checks.push(check);
                     }
                     if let Some(foreign) = parse_column_foreign_key(&segment[index..], &name) {
@@ -4121,7 +4146,7 @@ fn validate_table_def(name: &str, def: &TableDef) -> Result<()> {
     }
     for check in &def.checks {
         let mut names = Vec::new();
-        crate::sql::ast::collect_column_names(check, &mut names);
+        crate::sql::ast::collect_column_names(&check.expr, &mut names);
         for name in names {
             if !def
                 .columns
@@ -4791,35 +4816,65 @@ fn invalid_default_token(tokens: &[TokenKind]) -> Option<&TokenKind> {
 }
 
 /// Extracts the parenthesized expression of a `CHECK (...)` clause.
-fn parse_check(tokens: &[TokenKind]) -> Option<Expr> {
-    let start = tokens
+fn parse_check(
+    tokens: &[Token],
+    input: &str,
+    constraint_name: Option<String>,
+) -> Option<CheckConstraint> {
+    let check_index = tokens
         .iter()
-        .position(|token| matches!(token, TokenKind::Keyword(Keyword::Check)))?
-        + 1;
+        .position(|token| matches!(token.kind, TokenKind::Keyword(Keyword::Check)))?;
+    let name = constraint_name.or_else(|| {
+        if check_index >= 2
+            && matches!(
+                tokens[check_index - 2].kind,
+                TokenKind::Keyword(Keyword::Constraint)
+            )
+        {
+            token_identifier(&tokens[check_index - 1].kind)
+        } else {
+            None
+        }
+    });
+    let start = check_index + 1;
     let mut depth = 0i32;
     let mut collected = Vec::new();
+    let mut open_end = None;
+    let mut close_start = None;
     for token in &tokens[start..] {
-        match token {
+        match &token.kind {
             TokenKind::Punct(Punct::LParen) => {
                 depth += 1;
                 if depth > 1 {
-                    collected.push(token.clone());
+                    collected.push(token.kind.clone());
+                } else {
+                    open_end = Some(token.end);
                 }
             }
             TokenKind::Punct(Punct::RParen) => {
                 depth -= 1;
                 if depth == 0 {
+                    close_start = Some(token.start);
                     break;
                 }
-                collected.push(token.clone());
+                collected.push(token.kind.clone());
             }
-            _ => collected.push(token.clone()),
+            other => collected.push(other.clone()),
         }
     }
     if collected.is_empty() {
         return None;
     }
-    expression_from_tokens(collected)
+    let expr = expression_from_tokens(collected)?;
+    let sql = match (open_end, close_start) {
+        (Some(start), Some(end)) if start <= end => input
+            .get(start..end)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        _ => String::new(),
+    };
+    Some(CheckConstraint { name, expr, sql })
 }
 
 /// Upper-case SQL text of a token that may name a clause keyword, so

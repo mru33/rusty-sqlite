@@ -120,7 +120,7 @@ fn alter_rename_virtual_table(
         {
             let renamed = rename_shadow(&name, &old, new);
             if let Some(sql) = &stored {
-                new_sql = Some(alter::rename_table_in_table(sql, &renamed)?);
+                new_sql = Some(rename_table_in_table(sql, &renamed)?);
             }
             new_table_name.clone_from(&renamed);
             new_name = renamed;
@@ -160,6 +160,41 @@ fn alter_rename_virtual_table(
     pager.rename_virtual_table(&old, new)?;
     pager.bump_schema_cookie();
     finish(pager)
+}
+
+/// Renames the table in stored `CREATE TABLE` SQL, accepting the
+/// single-quoted table-name form SQLite uses for shadow tables.
+fn rename_table_in_table(sql: &str, new: &str) -> Result<String> {
+    let sql = quote_single_quoted_table_name(sql)?;
+    alter::rename_table_in_table(&sql, new)
+}
+
+/// Rewrites a single-quoted table name as a double-quoted identifier so the
+/// shared ALTER helpers can recognize it. The rename replaces that token
+/// anyway, so the stored SQL keeps its original text everywhere else.
+fn quote_single_quoted_table_name(sql: &str) -> Result<String> {
+    use crate::sql::lexer::{self, Punct, TokenKind};
+    let tokens = lexer::tokenize(sql)?;
+    let Some(open) = tokens
+        .iter()
+        .position(|token| matches!(token.kind, TokenKind::Punct(Punct::LParen)))
+    else {
+        return Ok(sql.to_owned());
+    };
+    let Some(position) = (0..open)
+        .rev()
+        .find(|&index| matches!(tokens[index].kind, TokenKind::String(_)))
+    else {
+        return Ok(sql.to_owned());
+    };
+    let TokenKind::String(name) = &tokens[position].kind else {
+        unreachable!("position found a string token");
+    };
+    let mut out = String::with_capacity(sql.len());
+    out.push_str(&sql[..tokens[position].start]);
+    out.push_str(&alter::quote_ident(name));
+    out.push_str(&sql[tokens[position].end..]);
+    Ok(out)
 }
 
 /// Replaces the old table-name prefix of a shadow-table name.
@@ -295,7 +330,7 @@ pub(in crate::exec) fn alter_rename_table(
             new.clone_into(&mut new_name);
             new.clone_into(&mut new_table_name);
             if let Some(sql) = &sql {
-                new_sql = Some(alter::rename_table_in_table(sql, new)?);
+                new_sql = Some(rename_table_in_table(sql, new)?);
             }
         } else if kind == "index" && table_name.eq_ignore_ascii_case(&old) {
             new.clone_into(&mut new_table_name);
@@ -540,7 +575,7 @@ pub(in crate::exec) fn alter_add_column(
         combined.checks.extend(added.checks.iter().cloned());
         for check in &added.checks {
             let mut references = Vec::new();
-            expr_column_refs(check, &mut references);
+            expr_column_refs(&check.expr, &mut references);
             for (qualifier, name) in references {
                 if let Some(qualifier) = &qualifier
                     && !qualifier.eq_ignore_ascii_case(&entry.name)
@@ -966,7 +1001,7 @@ pub(in crate::exec) fn alter_drop_column(
             if rewritten
                 .checks
                 .iter()
-                .any(|check| expr_mentions_column(check, column))
+                .any(|check| expr_mentions_column(&check.expr, column))
             {
                 return Err(Error::Message(format!(
                     "error in table {} after drop column: no such column: {column}",
