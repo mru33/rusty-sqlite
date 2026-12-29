@@ -43,12 +43,11 @@ This is an engineering estimate, not a certification. The only defensible "100%"
 
 ### A. Name-surface gaps that should *not* be "fixed" by lying
 
-Compile options were re-investigated one by one against this engine. Six remain intentionally not reported because they are not truthful for this build; `DIRECT_OVERFLOW_READ` is now implemented and reported.
+Compile options were re-investigated one by one against this engine. Six remain intentionally not reported because they are not truthful for this build. `DIRECT_OVERFLOW_READ` is implemented and reported (see the documented compile options and tests in `src/compile_options.rs`).
 
 | Option | Verdict | Evidence / reason |
 |---|---|---|
 | `COMPILER=gcc-13.3.0` | Absent (not truthful) | The engine is compiled by `rustc`; `build.rs` runs `rustc --version` and sets `COMPILER=rustc-<version>`, which `src/compile_options.rs` reports via `env!("RUSTY_SQLITE_COMPILER")`. Reporting `gcc-13.3.0` would be false. |
-| `DIRECT_OVERFLOW_READ` | Reported (implemented) | Equivalent direct overflow reads implemented: `Pager::read_page_prefix_direct` in `src/storage/pager/mod.rs` reads from the database file with `read_page_at` (positioned read) without consulting or populating the page cache when the database is file-backed, the page is uncached, there are no dirty pages, and the page is not in the WAL; it otherwise returns `false` and the cached path is used. `assemble_overflow` in `src/storage/btree.rs` reads overflow pages through it (using the 4-byte next-page slot like SQLite's `SQLITE_DIRECT_OVERFLOW_READ` path) and falls back when fewer than 4 output bytes exist. Covered by `storage::btree::tests::direct_overflow_read_bypasses_the_page_cache`, `storage::btree::tests::dirty_overflow_page_reads_from_the_cache`, `storage::pager::tests::direct_page_read_conditions_match_the_file_state`, and `tests/direct_overflow_read.rs`. |
 | `ENABLE_CARRAY` | Absent (not feasible cleanly) | SQLite's `carray` is an eponymous virtual table over C pointers (`sqlite3_value_pointer(argv[0], "carray")` / `"carray-bind"`; amalgamation `carray.c` around lines 239371+). In this engine: `Value` has only `Null/Integer/Real/Text/Blob` (`src/storage/record.rs`); `sqlite3_bind_pointer` in `crates/rusty-sqlite-ffi/src/stmt.rs` stores the pointer side-channel but binds `Value::Null` because the value model has no pointer type; `sqlite3_carray_bind`/`sqlite3_carray_bind_v2` in `crates/rusty-sqlite-ffi/src/compat.rs` return `SQLITE_ERROR`; the vtab registry is a per-thread static Rust list (`static REGISTRY: RefCell<Vec<&'static dyn Module>>` in `src/ext/mod.rs`) and `ensure_builtins` (`src/exec/vtab/mod.rs`) has no carray module. A real implementation needs a pointer-carrying value/runtime subsystem across the engine, not a clean small addition. |
 | `ENABLE_EXPLAIN_COMMENTS` | Absent (not applicable) | SQLite stores `zComment` on every `VdbeOp` and prints it in `EXPLAIN` output (`sqlite3VdbeList`; amalgamation lines ~17861 and ~90715-90841). This engine has no VDBE/opcode program: plain `EXPLAIN` returns `Err(Error::Unsupported("EXPLAIN"))` in `src/exec/dispatch.rs`, and `bytecode()` in `src/exec/vtab/bytecode.rs` is a pseudo-plan built from the AST, not VDBE comments. |
 | `MALLOC_SOFT_LIMIT=1024` | Absent (not applicable) | SQLite's `SQLITE_MALLOC_SOFT_LIMIT` caps its internal hash-table bucket allocation in `rehash()` (`new_size*sizeof(struct _ht)>SQLITE_MALLOC_SOFT_LIMIT`; amalgamation lines 15426-15431 and 40391-40395). This engine uses Rust standard collections/allocator with no SQLite hash table or allocator soft-limit hook. The FFI `sqlite3_hard_heap_limit64`/`sqlite3_soft_heap_limit64` in `crates/rusty-sqlite-ffi/src/memory.rs` only store advisory atomic values, and `PRAGMA soft_heap_limit`/`hard_heap_limit` in `src/exec/pragma.rs` are documented as no-op storage. |
@@ -61,7 +60,7 @@ C API names missing from the scan (2): `sqlite3_mprintf` and `sqlite3_vmprintf`.
 
 Extras (non-scoring): `COMPILER=rustc-...` (truthful), `toy` (extra module name).
 
-**Action:** keep truthful. `DIRECT_OVERFLOW_READ` is reported only because the direct file-read path is implemented and tested; the other six stay absent until their real underlying mechanisms exist. Accept the name-surface ceiling unless behavior is truly implemented.
+**Action:** keep truthful. The six options above stay absent until their real underlying mechanisms exist; `DIRECT_OVERFLOW_READ` is reported because the direct file-read path is implemented and tested. Accept the name-surface ceiling unless behavior is truly implemented.
 
 ### B. SQL behavior gaps (real)
 
@@ -129,7 +128,7 @@ Suggested metric to publish:
 
 ### P0 (truthful / high value)
 - Fix confirmed SQL alias-resolution gap (`names.rs`) with differential test. **(blocked by avoid-list policy unless allowed)**
-- Keep compile-options truthful; do not fake. `DIRECT_OVERFLOW_READ` is the only one of the seven whose real mechanism now exists; the other six remain absent.
+- Keep compile-options truthful; do not fake. The six options above remain absent until their real underlying mechanisms exist.
 
 ### P1 (C API semantics)
 - Add oracle differential tests for C API behavior (not just names) for: errors/reset/finalize/changes/hooks/collation/backup/blob/serialize/stmt metadata.

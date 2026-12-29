@@ -82,13 +82,11 @@ The remaining 8 missing names are 6 compile-option names plus 2 C API symbol
 names.
 
 The 6 compile-option gaps are intentionally not reported because they are not
-truthful for this engine/build. `DIRECT_OVERFLOW_READ` is now implemented and
-reported:
+truthful for this engine/build:
 
 | Option | Verdict | Evidence / reason |
 |---|---|---|
 | `COMPILER=gcc-13.3.0` | Absent | This build is compiled by Rust (`rustc`), not gcc; `build.rs` reports `COMPILER=rustc-<version>`. |
-| `DIRECT_OVERFLOW_READ` | Reported (implemented) | `Pager::read_page_prefix_direct` in `src/storage/pager/mod.rs` reads overflow pages directly from the database file, bypassing the page cache when file-backed, clean, uncached and not in the WAL; `assemble_overflow` in `src/storage/btree.rs` uses it. |
 | `ENABLE_CARRAY` | Absent | No carray virtual table or pointer value: the engine `Value` has no pointer type, `sqlite3_bind_pointer` binds `Value::Null`, `sqlite3_carray_bind`/`_v2` return `SQLITE_ERROR`, and the vtab registry is a static Rust list. |
 | `ENABLE_EXPLAIN_COMMENTS` | Absent | No VDBE with per-opcode comments; plain `EXPLAIN` returns `Unsupported("EXPLAIN")` and `bytecode()` is a pseudo-plan. |
 | `MALLOC_SOFT_LIMIT=1024` | Absent | No SQLite-style hash-table/allocator soft limit; the FFI heap-limit values are advisory atomics only. |
