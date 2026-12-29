@@ -78,7 +78,7 @@ pub(in crate::exec) fn compare_order_keys(
     for (index, (_, descending, nulls)) in terms.iter().enumerate() {
         let (left_value, collation, encoding) = &left[index];
         let right_value = &right[index].0;
-        let ordering = compare_order_values(
+        let ordering = compare_direct_order_values(
             left_value,
             right_value,
             *collation,
@@ -821,7 +821,7 @@ pub(in crate::exec) fn select_direct_order_indices(
             let key = direct[index];
             let left_key = direct_key_value(key, &source.tables, left_row);
             let right_key = direct_key_value(key, &source.tables, right_row);
-            let ordering = compare_order_values(
+            let ordering = compare_direct_order_values(
                 left_key.value(),
                 right_key.value(),
                 collations[index],

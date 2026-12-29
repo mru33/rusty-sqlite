@@ -2444,6 +2444,16 @@ fn join_rowid_probe_key(value: &Value, conversion: Option<Affinity>) -> Option<i
     }
 }
 
+/// Like [`join_rowid_probe_key`] for an INTEGER rowid key, skipping the
+/// temporary `Value` when no affinity conversion can change the result.
+#[inline]
+fn join_rowid_probe_key_int(rowid: i64, conversion: Option<Affinity>) -> Option<i64> {
+    if !matches!(conversion, Some(Affinity::Text | Affinity::Real)) {
+        return Some(rowid);
+    }
+    join_rowid_probe_key(&Value::Integer(rowid), conversion)
+}
+
 /// Projected decode state for right-hand rows fetched during a rowid probe.
 struct JoinProbeDecode {
     encoding: TextEncoding,
@@ -3296,6 +3306,12 @@ fn try_vector_join_aggregate(
             None => true,
             Some(filter) => bounds.is_some() && rowid_bounds_cover_filter(filter, &left_info),
         };
+    // When both sides are the same table and both join keys are rowids, every
+    // left row has exactly one matching right row, so a bare count never needs
+    // to probe the right b-tree.
+    let count_same_table = direct_count
+        && left_info.root == right_info.root
+        && !matches!(left_conversion, Some(Affinity::Text | Affinity::Real));
 
     if direct_left_rowid {
         let start = bounds.and_then(|bounds| bounds.0);
@@ -3360,13 +3376,15 @@ fn try_vector_join_aggregate(
                     done = true;
                 }
             }
+            if count_same_table {
+                direct_count_rows += i64::try_from(rowids.len()).unwrap_or(i64::MAX);
+                continue;
+            }
             {
                 let mut cursor: Option<crate::storage::btree::TableCursor<'_>> = None;
                 let mut pending: Option<(i64, Vec<u8>)> = None;
                 for &rowid in &rowids {
-                    let Some(wanted) =
-                        join_rowid_probe_key(&Value::Integer(rowid), left_conversion)
-                    else {
+                    let Some(wanted) = join_rowid_probe_key_int(rowid, left_conversion) else {
                         continue;
                     };
                     if last_key.is_some_and(|last| wanted <= last) {
@@ -3864,16 +3882,22 @@ fn compare_vector_order_values(
     }
 }
 
-fn compare_vector_order_keys(
+static VECTOR_NULL_VALUE: Value = Value::Null;
+
+/// Compares two full decoded rows by the ORDER BY column specs.
+#[inline]
+fn compare_vector_values(
     left: &[Value],
     right: &[Value],
     specs: &[VectorOrderSpec],
     encoding: TextEncoding,
 ) -> Ordering {
-    for (index, spec) in specs.iter().enumerate() {
+    for spec in specs {
+        let left_value = left.get(spec.column).unwrap_or(&VECTOR_NULL_VALUE);
+        let right_value = right.get(spec.column).unwrap_or(&VECTOR_NULL_VALUE);
         let ordering = compare_vector_order_values(
-            &left[index],
-            &right[index],
+            left_value,
+            right_value,
             spec.collation,
             encoding,
             spec.descending,
@@ -3886,22 +3910,21 @@ fn compare_vector_order_keys(
     Ordering::Equal
 }
 
-static VECTOR_NULL_VALUE: Value = Value::Null;
-
-fn compare_batch_row_to_keys(
+fn compare_batch_row_to_values(
     batch: &Batch,
     logical: usize,
     specs: &[VectorOrderSpec],
-    keys: &[Value],
+    values: &[Value],
     encoding: TextEncoding,
 ) -> Ordering {
-    for (index, spec) in specs.iter().enumerate() {
+    for spec in specs {
         let value = batch
             .value(spec.column, logical)
             .unwrap_or(&VECTOR_NULL_VALUE);
+        let heap_value = values.get(spec.column).unwrap_or(&VECTOR_NULL_VALUE);
         let ordering = compare_vector_order_values(
             value,
-            &keys[index],
+            heap_value,
             spec.collation,
             encoding,
             spec.descending,
@@ -3915,6 +3938,7 @@ fn compare_batch_row_to_keys(
 }
 
 /// Whether a borrowed raw field decodes to SQL NULL (including stored NaN).
+#[inline]
 fn raw_decodes_to_null(raw: &record::RawField<'_>) -> bool {
     if raw.is_null() {
         return true;
@@ -3928,6 +3952,7 @@ fn raw_decodes_to_null(raw: &record::RawField<'_>) -> bool {
 }
 
 /// Integer value of a raw field, without decoding non-integer storage classes.
+#[inline]
 fn raw_integer_value(raw: &record::RawField<'_>) -> Option<i64> {
     if !matches!(raw.serial_type, 1..=6 | 8 | 9) {
         return None;
@@ -3943,6 +3968,7 @@ fn raw_integer_value(raw: &record::RawField<'_>) -> Option<i64> {
 /// Mirrors [`compare_vector_order_values`] for the guarded BINARY/UTF-8 cases.
 /// `raw == None` is an absent trailing field, which is NULL. Returns `None`
 /// when the exact comparison needs a decoded row value.
+#[inline]
 fn compare_raw_to_order_key(
     raw: Option<record::RawField<'_>>,
     key: &Value,
@@ -3994,35 +4020,14 @@ fn compare_raw_to_order_key(
     })
 }
 
-/// Exact comparison of a decoded row against the heap's worst keys.
-fn compare_vector_values_to_keys(
-    values: &[Value],
-    keys: &[Value],
-    specs: &[VectorOrderSpec],
-    encoding: TextEncoding,
-) -> Ordering {
-    for (index, spec) in specs.iter().enumerate() {
-        let value = values.get(spec.column).unwrap_or(&VECTOR_NULL_VALUE);
-        let ordering = compare_vector_order_values(
-            value,
-            &keys[index],
-            spec.collation,
-            encoding,
-            spec.descending,
-            spec.nulls,
-        );
-        if ordering != Ordering::Equal {
-            return ordering;
-        }
-    }
-    Ordering::Equal
-}
-
 /// One row held by the bounded top-N heap.
 struct VectorTopRow {
-    keys: Vec<Value>,
     seq: usize,
     values: Vec<Value>,
+    /// Source rowid when `values` only holds the ORDER BY key and the rest of
+    /// the row is decoded from the table when it survives.
+    rowid: i64,
+    loaded: bool,
 }
 
 fn vector_top_row_cmp(
@@ -4031,7 +4036,7 @@ fn vector_top_row_cmp(
     specs: &[VectorOrderSpec],
     encoding: TextEncoding,
 ) -> Ordering {
-    match compare_vector_order_keys(&left.keys, &right.keys, specs, encoding) {
+    match compare_vector_values(&left.values, &right.values, specs, encoding) {
         Ordering::Equal => left.seq.cmp(&right.seq),
         other => other,
     }
@@ -4214,31 +4219,23 @@ fn vector_order_limit(
                 } else if heap.len() < boundary {
                     true
                 } else {
-                    compare_batch_row_to_keys(
+                    compare_batch_row_to_values(
                         &batch,
                         logical,
                         specs,
-                        &heap[0].keys,
+                        &heap[0].values,
                         encoding,
                     ) == Ordering::Less
                 };
                 if !accepted {
                     continue;
                 }
-                let keys = specs
-                    .iter()
-                    .map(|spec| {
-                        batch
-                            .value(spec.column, logical)
-                            .cloned()
-                            .unwrap_or(Value::Null)
-                    })
-                    .collect();
                 let values = crate::exec::vector::batch_row_values(&batch, logical);
                 let entry = VectorTopRow {
-                    keys,
                     seq: current_seq,
                     values,
+                    rowid: 0,
+                    loaded: true,
                 };
                 if heap.len() < boundary {
                     heap.push(entry);
@@ -4336,6 +4333,29 @@ fn vector_order_limit(
     Ok(Some(QueryResult { columns, rows }))
 }
 
+/// One single-key update for the deferred borrowed ORDER BY heap.
+enum SingleKeyUpdate<'a> {
+    Null,
+    Text(&'a str),
+    Value(Value),
+}
+
+#[inline]
+fn apply_single_key_update(slot: &mut Value, update: SingleKeyUpdate<'_>) {
+    match update {
+        SingleKeyUpdate::Null => *slot = Value::Null,
+        SingleKeyUpdate::Text(text) => {
+            if let Value::Text(existing) = slot {
+                existing.clear();
+                existing.push_str(text);
+            } else {
+                *slot = Value::Text(text.to_owned());
+            }
+        }
+        SingleKeyUpdate::Value(value) => *slot = value,
+    }
+}
+
 /// Decides whether one borrowed raw order row must be decoded and whether it
 /// still needs an exact decoded comparison against the heap root.
 ///
@@ -4365,7 +4385,7 @@ fn decide_borrowed_order_row(
             if heap_full && raw.field == key_field {
                 raw_ordering = Some(compare_raw_to_order_key(
                     Some(raw),
-                    &heap[0].keys[0],
+                    &heap[0].values[spec.column],
                     spec.collation,
                     encoding,
                     spec.descending,
@@ -4379,7 +4399,7 @@ fn decide_borrowed_order_row(
                 Some(ordering) => ordering,
                 None => compare_raw_to_order_key(
                     None,
-                    &heap[0].keys[0],
+                    &heap[0].values[spec.column],
                     spec.collation,
                     encoding,
                     spec.descending,
@@ -4410,7 +4430,7 @@ fn decide_borrowed_order_row(
                 let spec = &specs[spec_index];
                 raw_comparisons[spec_index] = Some(compare_raw_to_order_key(
                     Some(raw),
-                    &heap[0].keys[spec_index],
+                    &heap[0].values[spec.column],
                     spec.collation,
                     encoding,
                     spec.descending,
@@ -4427,7 +4447,7 @@ fn decide_borrowed_order_row(
                 Some(ordering) => ordering,
                 None => compare_raw_to_order_key(
                     None,
-                    &heap[0].keys[spec_index],
+                    &heap[0].values[spec.column],
                     spec.collation,
                     encoding,
                     spec.descending,
@@ -4518,6 +4538,19 @@ fn vector_order_limit_borrowed(
     } else {
         vec![None; specs.len()]
     };
+    // When the single ORDER BY key is the only selected column, rows that
+    // enter the heap through a raw comparison only need their key stored;
+    // the full row is decoded when it survives the top-N.
+    let deferred_single_key = if specs.len() == 1
+        && decode_targets.len() == 1
+        && decode_targets[0].out == specs[0].column
+        && single_spec.is_some_and(|(spec, key_field)| {
+            spec.column == specs[0].column && key_field == decode_targets[0].field
+        }) {
+        Some((specs[0], decode_targets[0].field))
+    } else {
+        None
+    };
     let mut seq = 0usize;
 
     {
@@ -4536,6 +4569,102 @@ fn vector_order_limit_borrowed(
             seq += 1;
             let payload = payload.as_ref();
             let heap_full = heap.len() == boundary;
+            if let Some((spec, key_field)) = deferred_single_key {
+                let raw = record::raw_field(payload, key_field)?;
+                if let Some(raw) = &raw
+                    && raw.is_text()
+                    && !raw.bytes.is_ascii()
+                    && std::str::from_utf8(raw.bytes).is_err()
+                {
+                    return Err(Error::Unsupported("non-UTF-8 text"));
+                }
+                let mut needs_value_compare = false;
+                if heap_full {
+                    let root_key = &heap[0].values[spec.column];
+                    match compare_raw_to_order_key(
+                        raw,
+                        root_key,
+                        spec.collation,
+                        encoding,
+                        spec.descending,
+                        spec.nulls,
+                    ) {
+                        Some(Ordering::Equal | Ordering::Greater) => continue,
+                        Some(Ordering::Less) => {}
+                        None => needs_value_compare = true,
+                    }
+                }
+                if needs_value_compare {
+                    record::project_fields(payload, encoding, &decode_targets, &mut values)?;
+                    if compare_vector_values(&values, &heap[0].values, specs, encoding)
+                        != Ordering::Less
+                    {
+                        for slot in &mut values {
+                            *slot = Value::Null;
+                        }
+                        continue;
+                    }
+                    if heap.len() < boundary {
+                        let row_values = std::mem::replace(
+                            &mut values,
+                            vec![Value::Null; layout.columns.len()],
+                        );
+                        heap.push(VectorTopRow {
+                            seq: current_seq,
+                            values: row_values,
+                            rowid,
+                            loaded: true,
+                        });
+                        let last = heap.len() - 1;
+                        vector_heap_sift_up(&mut heap, last, specs, encoding);
+                    } else {
+                        std::mem::swap(&mut heap[0].values, &mut values);
+                        heap[0].seq = current_seq;
+                        heap[0].rowid = rowid;
+                        heap[0].loaded = true;
+                        for slot in &mut values {
+                            *slot = Value::Null;
+                        }
+                        vector_heap_sift_down(&mut heap, 0, specs, encoding);
+                    }
+                    continue;
+                }
+                let update = match &raw {
+                    Some(raw) if !raw_decodes_to_null(raw) => {
+                        if raw.is_text() {
+                            SingleKeyUpdate::Text(
+                                std::str::from_utf8(raw.bytes)
+                                    .map_err(|_| Error::Unsupported("non-UTF-8 text"))?,
+                            )
+                        } else {
+                            SingleKeyUpdate::Value(raw.decode(encoding)?)
+                        }
+                    }
+                    _ => SingleKeyUpdate::Null,
+                };
+                if heap.len() < boundary {
+                    let mut row_values = std::mem::replace(
+                        &mut values,
+                        vec![Value::Null; layout.columns.len()],
+                    );
+                    apply_single_key_update(&mut row_values[spec.column], update);
+                    heap.push(VectorTopRow {
+                        seq: current_seq,
+                        values: row_values,
+                        rowid,
+                        loaded: false,
+                    });
+                    let last = heap.len() - 1;
+                    vector_heap_sift_up(&mut heap, last, specs, encoding);
+                } else {
+                    apply_single_key_update(&mut heap[0].values[spec.column], update);
+                    heap[0].seq = current_seq;
+                    heap[0].rowid = rowid;
+                    heap[0].loaded = false;
+                    vector_heap_sift_down(&mut heap, 0, specs, encoding);
+                }
+                continue;
+            }
             let (must_decode, needs_value_compare) = decide_borrowed_order_row(
                 payload,
                 &decode_targets,
@@ -4552,40 +4681,32 @@ fn vector_order_limit_borrowed(
             }
             record::project_fields(payload, encoding, &decode_targets, &mut values)?;
             if needs_value_compare
-                && compare_vector_values_to_keys(
-                    &values,
-                    &heap[0].keys,
-                    specs,
-                    encoding,
-                ) != Ordering::Less
+                && compare_vector_values(&values, &heap[0].values, specs, encoding)
+                    != Ordering::Less
             {
                 for slot in &mut values {
                     *slot = Value::Null;
                 }
                 continue;
             }
-            let keys: Vec<Value> = match single_spec {
-                Some((spec, _)) => vec![values[spec.column].clone()],
-                None => specs
-                    .iter()
-                    .map(|spec| values[spec.column].clone())
-                    .collect(),
-            };
-            let row_values = values.clone();
-            for slot in &mut values {
-                *slot = Value::Null;
-            }
-            let entry = VectorTopRow {
-                keys,
-                seq: current_seq,
-                values: row_values,
-            };
             if heap.len() < boundary {
-                heap.push(entry);
+                let row_values =
+                    std::mem::replace(&mut values, vec![Value::Null; layout.columns.len()]);
+                heap.push(VectorTopRow {
+                    seq: current_seq,
+                    values: row_values,
+                    rowid: 0,
+                    loaded: true,
+                });
                 let last = heap.len() - 1;
                 vector_heap_sift_up(&mut heap, last, specs, encoding);
             } else {
-                heap[0] = entry;
+                std::mem::swap(&mut heap[0].values, &mut values);
+                heap[0].seq = current_seq;
+                heap[0].loaded = true;
+                for slot in &mut values {
+                    *slot = Value::Null;
+                }
                 vector_heap_sift_down(&mut heap, 0, specs, encoding);
             }
         }
@@ -4597,12 +4718,29 @@ fn vector_order_limit_borrowed(
     heap.sort_by(|left, right| vector_top_row_cmp(left, right, specs, encoding));
     let mut rows = Vec::new();
     for entry in heap.iter().skip(offset).take(limit) {
-        rows.push(project_vector_values(
-            expressions,
-            &entry.values,
-            layout,
-            pager,
-        )?);
+        if entry.loaded {
+            rows.push(project_vector_values(
+                expressions,
+                &entry.values,
+                layout,
+                pager,
+            )?);
+        } else {
+            let mut cursor =
+                crate::storage::btree::TableCursor::seek(pager, info.root, entry.rowid)?;
+            let Some(row) = cursor.next_row_ref() else {
+                return Err(Error::InvalidDatabase("missing deferred ORDER BY row"));
+            };
+            let (found, payload) = row?;
+            if found != entry.rowid {
+                return Err(Error::InvalidDatabase("missing deferred ORDER BY row"));
+            }
+            for slot in &mut values {
+                *slot = Value::Null;
+            }
+            record::project_fields(payload.as_ref(), encoding, &decode_targets, &mut values)?;
+            rows.push(project_vector_values(expressions, &values, layout, pager)?);
+        }
     }
     Ok(QueryResult { columns, rows })
 }
@@ -5077,6 +5215,141 @@ mod tests {
                 vec![Value::Integer(10), Value::Text("A".to_owned())],
                 vec![Value::Integer(6), Value::Text("A".to_owned())],
             ]
+        );
+    }
+
+    #[test]
+    fn borrowed_order_limit_single_column_defers_row_decode() {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        let setup = "CREATE TABLE items(id INTEGER PRIMARY KEY, text TEXT);\
+            INSERT INTO items(text) VALUES\
+                ('beta'), (NULL), ('alpha'), ('alpha'), ('z'), ('é'), ('A');";
+        crate::exec::executor::execute_all(&mut pager, setup).expect("failed to seed memory db");
+        let run = |pager: &mut Pager, sql: &str| -> Vec<Vec<Value>> {
+            crate::exec::executor::execute(pager, sql)
+                .expect("query failed")
+                .rows
+        };
+
+        assert_eq!(
+            run(&mut pager, "SELECT text FROM items ORDER BY text LIMIT 3;"),
+            vec![
+                vec![Value::Null],
+                vec![Value::Text("A".to_owned())],
+                vec![Value::Text("alpha".to_owned())],
+            ]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT text FROM items ORDER BY text DESC LIMIT 3 OFFSET 1;"
+            ),
+            vec![
+                vec![Value::Text("z".to_owned())],
+                vec![Value::Text("beta".to_owned())],
+                vec![Value::Text("alpha".to_owned())],
+            ]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT text FROM items ORDER BY text LIMIT 3 OFFSET 2;"
+            ),
+            vec![
+                vec![Value::Text("alpha".to_owned())],
+                vec![Value::Text("alpha".to_owned())],
+                vec![Value::Text("beta".to_owned())],
+            ]
+        );
+    }
+
+    #[test]
+    fn borrowed_order_limit_single_column_missing_trailing_field() {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        let setup = "CREATE TABLE items(id INTEGER PRIMARY KEY, text TEXT);\
+            INSERT INTO items(text) VALUES ('beta'), ('alpha'), ('gamma');\
+            ALTER TABLE items ADD COLUMN extra TEXT;";
+        crate::exec::executor::execute_all(&mut pager, setup)
+            .expect("failed to seed memory db");
+        let run = |pager: &mut Pager, sql: &str| -> Vec<Vec<Value>> {
+            crate::exec::executor::execute(pager, sql)
+                .expect("query failed")
+                .rows
+        };
+
+        assert_eq!(
+            run(&mut pager, "SELECT extra FROM items ORDER BY extra LIMIT 2;"),
+            vec![vec![Value::Null], vec![Value::Null]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT extra FROM items ORDER BY extra DESC LIMIT 2 OFFSET 1;"
+            ),
+            vec![vec![Value::Null], vec![Value::Null]]
+        );
+
+        // A declared default disables the borrowed path; missing trailing
+        // fields still come back with their default value.
+        let with_default = "CREATE TABLE defaults(id INTEGER PRIMARY KEY, v INTEGER);\
+            INSERT INTO defaults(v) VALUES (2), (1);\
+            ALTER TABLE defaults ADD COLUMN note TEXT DEFAULT 'fallback';";
+        crate::exec::executor::execute_all(&mut pager, with_default)
+            .expect("failed to seed defaults");
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT note FROM defaults ORDER BY note LIMIT 2;"
+            ),
+            vec![
+                vec![Value::Text("fallback".to_owned())],
+                vec![Value::Text("fallback".to_owned())],
+            ]
+        );
+    }
+
+    #[test]
+    fn fused_join_aliased_self_join_count_fast_path() {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        let setup = "CREATE TABLE bench(id INTEGER PRIMARY KEY, value INTEGER, text TEXT);\
+            INSERT INTO bench VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c'),\
+                (5, 50, 'e'), (8, 80, 'h');";
+        crate::exec::executor::execute_all(&mut pager, setup)
+            .expect("failed to seed memory db");
+        let run = |pager: &mut Pager, sql: &str| -> Vec<Vec<Value>> {
+            crate::exec::executor::execute(pager, sql)
+                .expect("query failed")
+                .rows
+        };
+
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) FROM bench a JOIN bench b ON a.id = b.id;"
+            ),
+            vec![vec![Value::Integer(5)]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) FROM bench a JOIN bench b ON a.id = b.id WHERE a.id < 5;"
+            ),
+            vec![vec![Value::Integer(3)]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) FROM bench a JOIN bench b ON a.id = b.id \
+                 WHERE a.id BETWEEN 2 AND 5;"
+            ),
+            vec![vec![Value::Integer(3)]]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT count(*) FROM bench a JOIN bench b ON a.id = b.id WHERE a.id > 100;"
+            ),
+            vec![vec![Value::Integer(0)]]
         );
     }
 
