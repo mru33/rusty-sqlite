@@ -1381,7 +1381,13 @@ fn prepare_vector_select(pager: &mut Pager, select: &Select) -> Result<Option<Ve
             .as_ref()
             .and_then(|expr| compile_exact_prefilter(expr, &info, &layout))
             .is_some();
-    let decode_columns = vector_decode_columns(select, &info, !exact_filter);
+    let rowid_filter_covered = bounds.is_some()
+        && select
+            .filter
+            .as_ref()
+            .is_some_and(|filter| rowid_bounds_cover_filter(filter, &info));
+    let decode_columns =
+        vector_decode_columns(select, &info, !exact_filter && !rowid_filter_covered);
     Ok(Some(VectorSelectPlan {
         info,
         layout,
@@ -1726,6 +1732,12 @@ pub(in crate::exec) fn vector_input(
     bounds: Option<(Option<i64>, Option<i64>)>,
     decode_columns: Option<&[usize]>,
 ) -> Result<VectorInput> {
+    // When the rowid scan bounds exactly enforce the whole WHERE clause, the
+    // residual filter (and any prefilter) is redundant.
+    let filter = match filter {
+        Some(expr) if bounds.is_some() && rowid_bounds_cover_filter(expr, info) => None,
+        other => other,
+    };
     let mut spec = ScanSpec::new(info.root, info.columns.len());
     spec.name.clone_from(&info.name);
     spec.alias_indices.clone_from(&info.alias_indices);
@@ -1917,6 +1929,22 @@ fn sort_vector_aggregate_rows(
     Ok(true)
 }
 
+/// Whether `expr` is exactly `count(*)`.
+fn is_count_star_call(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+            order_by,
+        } if name.eq_ignore_ascii_case("count")
+            && order_by.is_empty()
+            && args.len() == 1
+            && matches!(&args[0], Expr::Column { table: None, name } if name == "*")
+    )
+}
+
 /// Whether `expr` is a plain aggregate call whose raw argument the fused
 /// keyless aggregate scan can fold.
 fn is_simple_raw_aggregate_call(expr: &Expr) -> bool {
@@ -2079,6 +2107,24 @@ pub(in crate::exec) fn vector_aggregate(
         bounds,
         decode_columns,
     )?;
+    let count_only = pager.header().text_encoding == TextEncoding::Utf8
+        && select.group_by.is_empty()
+        && select.having.is_none()
+        && select.order_by.is_empty()
+        && !select.distinct
+        && select.window_defs.is_empty()
+        && select.items.len() == 1
+        && matches!(&select.items[0], SelectItem::Expr { expr, .. } if is_count_star_call(expr))
+        && aggregates.len() == 1
+        && input.filter.is_none()
+        && input.scan.has_only_exact_prefilter();
+    if count_only {
+        let count = input.scan.count_rows(pager)?;
+        return Ok(Some(QueryResult {
+            columns,
+            rows: vec![vec![Value::Integer(count)]],
+        }));
+    }
     let mut aggregate = HashAggregate::new(
         group_by,
         aggregates,
@@ -2790,6 +2836,29 @@ fn step_right_rowid_probe(
     }
 }
 
+/// Whether a strict rowid comparison does not saturate its bound.
+///
+/// `rowid_bounds` uses `saturating_add(1)` for `>` and `saturating_sub(1)` for
+/// `<`, which leaves the extreme rowid inside the scan range even though the
+/// comparison rejects it. Such a predicate must stay as a residual filter.
+fn rowid_comparison_bounds_are_exact(op: BinaryOp, rowid_on_left: bool, value: i64) -> bool {
+    let exclusive_lower = matches!(
+        (rowid_on_left, op),
+        (true, BinaryOp::Gt) | (false, BinaryOp::Lt)
+    );
+    let exclusive_upper = matches!(
+        (rowid_on_left, op),
+        (true, BinaryOp::Lt) | (false, BinaryOp::Gt)
+    );
+    if exclusive_lower {
+        value < i64::MAX
+    } else if exclusive_upper {
+        value > i64::MIN
+    } else {
+        true
+    }
+}
+
 /// Whether a WHERE clause is a conjunction of integer rowid comparisons, so
 /// the rowid scan bounds already enforce it exactly.
 fn rowid_bounds_cover_filter(expr: &Expr, info: &TableInfo) -> bool {
@@ -2810,11 +2879,23 @@ fn rowid_bounds_cover_filter(expr: &Expr, info: &TableInfo) -> bool {
                 && integer_constant(high).is_some()
         }
         Expr::Binary { left, op, right } => {
-            matches!(
+            if !matches!(
                 op,
                 BinaryOp::Eq | BinaryOp::Gt | BinaryOp::GtEq | BinaryOp::Lt | BinaryOp::LtEq
-            ) && ((is_rowid_column(left, info) && integer_constant(right).is_some())
-                || (is_rowid_column(right, info) && integer_constant(left).is_some()))
+            ) {
+                return false;
+            }
+            if is_rowid_column(left, info) {
+                integer_constant(right).is_some_and(|value| {
+                    rowid_comparison_bounds_are_exact(*op, true, value)
+                })
+            } else if is_rowid_column(right, info) {
+                integer_constant(left).is_some_and(|value| {
+                    rowid_comparison_bounds_are_exact(*op, false, value)
+                })
+            } else {
+                false
+            }
         }
         _ => false,
     }
@@ -5745,6 +5826,248 @@ mod tests {
         ] {
             assert!(keyless_raw_plan_for(sql).is_none(), "{sql}");
         }
+    }
+
+    fn parsed_filter(sql: &str) -> Expr {
+        let statement = crate::sql::parser::parse_statement(sql).unwrap();
+        let crate::sql::ast::Statement::Select(select) = statement else {
+            panic!("expected a select");
+        };
+        select.filter.expect("where clause")
+    }
+
+    fn vector_plan_and_input(
+        pager: &mut Pager,
+        sql: &str,
+    ) -> (Select, VectorSelectPlan, VectorInput) {
+        let statement = crate::sql::parser::parse_statement(sql).unwrap();
+        let crate::sql::ast::Statement::Select(select) = statement else {
+            panic!("expected a select");
+        };
+        let plan = prepare_vector_select(pager, &select)
+            .unwrap()
+            .expect("vector plan");
+        let input = vector_input(
+            &plan.info,
+            &plan.layout,
+            select.filter.as_ref(),
+            plan.bounds,
+            plan.decode_columns.as_deref(),
+        )
+        .unwrap();
+        (select, plan, input)
+    }
+
+    #[test]
+    fn rowid_bounds_cover_filter_rejects_saturation_and_non_rowid_terms() {
+        let alias_info = direct_table_info(
+            vec![column_def("id"), column_def("v")],
+            vec![0],
+            Vec::new(),
+        );
+        for sql in [
+            "SELECT * FROM t WHERE id BETWEEN 1000 AND 2000;",
+            "SELECT * FROM t WHERE id BETWEEN 2000 AND 1000;",
+            "SELECT * FROM t WHERE id = 9223372036854775807;",
+            "SELECT * FROM t WHERE id = -9223372036854775808;",
+            "SELECT * FROM t WHERE id > 9223372036854775806;",
+            "SELECT * FROM t WHERE id < -9223372036854775807;",
+            "SELECT * FROM t WHERE id >= 1 AND id <= 5;",
+            "SELECT * FROM t WHERE 1 <= id AND 5 >= id;",
+            "SELECT * FROM t WHERE rowid > 0;",
+            "SELECT * FROM t WHERE oid = 3;",
+            "SELECT * FROM t WHERE _rowid_ BETWEEN 1 AND 2;",
+        ] {
+            let filter = parsed_filter(sql);
+            assert!(rowid_bounds_cover_filter(&filter, &alias_info), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM t WHERE id > 9223372036854775807;",
+            "SELECT * FROM t WHERE id < -9223372036854775808;",
+            "SELECT * FROM t WHERE 9223372036854775807 < id;",
+            "SELECT * FROM t WHERE -9223372036854775808 > id;",
+            "SELECT * FROM t WHERE id BETWEEN 1 AND 2 AND v = 1;",
+            "SELECT * FROM t WHERE v BETWEEN 1 AND 2;",
+            "SELECT * FROM t WHERE id IS NULL;",
+            "SELECT * FROM t WHERE id NOT BETWEEN 1 AND 2;",
+            "SELECT * FROM t WHERE id BETWEEN NULL AND 5;",
+            "SELECT * FROM t WHERE id = '5';",
+            "SELECT * FROM t WHERE missing = 5;",
+            "SELECT * FROM t WHERE id > ?;",
+        ] {
+            let filter = parsed_filter(sql);
+            assert!(!rowid_bounds_cover_filter(&filter, &alias_info), "{sql}");
+        }
+        // Without an INTEGER PRIMARY KEY alias, `id` is an ordinary column,
+        // while the pseudo-columns still alias the rowid.
+        let plain_info = direct_table_info(
+            vec![column_def("id"), column_def("v")],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!rowid_bounds_cover_filter(
+            &parsed_filter("SELECT * FROM t WHERE id BETWEEN 1 AND 2;"),
+            &plain_info
+        ));
+        assert!(rowid_bounds_cover_filter(
+            &parsed_filter("SELECT * FROM t WHERE rowid BETWEEN 1 AND 2;"),
+            &plain_info
+        ));
+    }
+
+    #[test]
+    fn rowid_range_filter_elision_matches_scalar_and_scan_stats() {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        crate::exec::executor::execute_all(
+            &mut pager,
+            "CREATE TABLE bench(id INTEGER PRIMARY KEY, value INTEGER, text TEXT); \
+             INSERT INTO bench VALUES (1, 10, 'row 1'), (2, 20, 'row 2'), \
+             (3, 30, 'row 3'), (4, 40, 'row 4');",
+        )
+        .expect("failed to seed memory db");
+
+        // Pure rowid range: no filter and no decoded alias column.
+        let (_, plan, input) = vector_plan_and_input(
+            &mut pager,
+            "SELECT count(*) FROM bench WHERE id BETWEEN 1000 AND 2000;",
+        );
+        assert_eq!(plan.bounds, Some((Some(1000), Some(2000))));
+        assert_eq!(plan.decode_columns, Some(Vec::new()));
+        assert!(input.filter.is_none());
+
+        // Projecting the alias still decodes it, but the residual filter is gone.
+        let (_, plan, input) = vector_plan_and_input(
+            &mut pager,
+            "SELECT id FROM bench WHERE id BETWEEN 1 AND 2;",
+        );
+        assert_eq!(plan.decode_columns, Some(vec![0]));
+        assert!(input.filter.is_none());
+
+        // Inverted BETWEEN yields an empty scan, so eliding is exact.
+        let (_, plan, input) = vector_plan_and_input(
+            &mut pager,
+            "SELECT count(*) FROM bench WHERE id BETWEEN 2000 AND 1000;",
+        );
+        assert_eq!(plan.bounds, Some((Some(2000), Some(1000))));
+        assert_eq!(plan.decode_columns, Some(Vec::new()));
+        assert!(input.filter.is_none());
+
+        // Saturating bounds widen the scan, so the filter must be kept.
+        for sql in [
+            "SELECT count(*) FROM bench WHERE id > 9223372036854775807;",
+            "SELECT count(*) FROM bench WHERE id < -9223372036854775808;",
+        ] {
+            let (_, plan, input) = vector_plan_and_input(&mut pager, sql);
+            assert_eq!(plan.decode_columns, Some(vec![0]), "{sql}");
+            assert!(input.filter.is_some(), "{sql}");
+        }
+
+        // Mixed or non-rowid predicates keep the residual filter.
+        let (_, plan, input) = vector_plan_and_input(
+            &mut pager,
+            "SELECT count(*) FROM bench WHERE id BETWEEN 1 AND 2 AND value IS NOT NULL;",
+        );
+        assert_eq!(plan.decode_columns, Some(vec![0, 1]));
+        assert!(input.filter.is_some());
+        let (_, plan, input) = vector_plan_and_input(
+            &mut pager,
+            "SELECT count(*) FROM bench WHERE value IS NOT NULL;",
+        );
+        assert_eq!(plan.decode_columns, Some(vec![1]));
+        assert!(input.filter.is_some());
+
+        for sql in [
+            "SELECT count(*) FROM bench WHERE id BETWEEN 1 AND 3;",
+            "SELECT count(*) FROM bench WHERE id BETWEEN 3 AND 1;",
+            "SELECT count(*) FROM bench WHERE id > 9223372036854775807;",
+            "SELECT count(*) FROM bench WHERE id < -9223372036854775808;",
+            "SELECT count(*) FROM bench WHERE id = 9223372036854775807;",
+            "SELECT count(*) FROM bench WHERE id = -9223372036854775808;",
+            "SELECT id FROM bench WHERE id BETWEEN 1 AND 2;",
+            "SELECT count(*) FROM bench WHERE id BETWEEN 1 AND 2 AND value IS NOT NULL;",
+        ] {
+            let (select, _, _) = vector_plan_and_input(&mut pager, sql);
+            assert_eq!(
+                crate::exec::executor::execute(&mut pager, sql).unwrap(),
+                execute_select_scalar(&mut pager, &select, None)
+                    .unwrap()
+                    .result,
+                "{sql}"
+            );
+        }
+
+        pager.reset_scan_stats();
+        let result = crate::exec::executor::execute(
+            &mut pager,
+            "SELECT count(*) FROM bench WHERE id BETWEEN 2 AND 3;",
+        )
+        .unwrap();
+        assert_eq!(result.rows, vec![vec![Value::Integer(2)]]);
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "bench")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 2);
+
+        pager.reset_scan_stats();
+        let result = crate::exec::executor::execute(
+            &mut pager,
+            "SELECT count(*) FROM bench WHERE id BETWEEN 3 AND 1;",
+        )
+        .unwrap();
+        assert_eq!(result.rows, vec![vec![Value::Integer(0)]]);
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "bench")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 0);
+    }
+
+    #[test]
+    fn count_only_fast_path_preserves_results_and_empty_tables() {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        crate::exec::executor::execute_all(
+            &mut pager,
+            "CREATE TABLE bench(id INTEGER PRIMARY KEY, value INTEGER, text TEXT);",
+        )
+        .expect("failed to create memory db");
+        assert_eq!(
+            crate::exec::executor::execute(&mut pager, "SELECT count(*) FROM bench;")
+                .unwrap()
+                .rows,
+            vec![vec![Value::Integer(0)]]
+        );
+        assert_eq!(
+            crate::exec::executor::execute(
+                &mut pager,
+                "SELECT count(*) FROM bench WHERE id BETWEEN 10 AND 1;"
+            )
+            .unwrap()
+            .rows,
+            vec![vec![Value::Integer(0)]]
+        );
+        crate::exec::executor::execute_all(
+            &mut pager,
+            "INSERT INTO bench VALUES (1, 10, 'row 1'), (2, 20, 'row 2');",
+        )
+        .unwrap();
+        let result = crate::exec::executor::execute(
+            &mut pager,
+            "SELECT count(*) AS c FROM bench WHERE id BETWEEN 1 AND 2;",
+        )
+        .unwrap();
+        assert_eq!(result.columns, vec!["c".to_owned()]);
+        assert_eq!(result.rows, vec![vec![Value::Integer(2)]]);
+        assert_eq!(
+            crate::exec::executor::execute(&mut pager, "SELECT count(*) + 1 FROM bench;")
+                .unwrap()
+                .rows,
+            vec![vec![Value::Integer(3)]]
+        );
     }
 
     #[test]

@@ -378,6 +378,99 @@ impl TableScan {
         }
         Ok(())
     }
+
+    /// Counts rows accepted by the scan's rowid bounds and exact prefilter.
+    ///
+    /// Preserves record structural validation, exact prefilter evaluation,
+    /// scan statistics and error order without building batches or values.
+    pub(crate) fn count_rows(&mut self, pager: &mut Pager) -> Result<i64> {
+        if self.done {
+            return Ok(0);
+        }
+        if let (Some(start), Some(end)) = (self.spec.start, self.spec.end)
+            && start > end
+        {
+            self.done = true;
+            if !self.spec.name.is_empty() {
+                pager.record_scan(&self.spec.name, None, 0);
+            }
+            return Ok(0);
+        }
+        let prefilter = self.spec.prefilter.as_ref();
+        if prefilter.is_some_and(|prefilter| !prefilter.is_exact()) {
+            return Err(Error::Message(
+                "count scan requires an exact prefilter".to_owned(),
+            ));
+        }
+        let mut prefilter_slots = vec![NO_PREFILTER; self.spec.columns];
+        let mut target_fields = Vec::new();
+        if let Some(prefilter) = prefilter {
+            for (slot, column) in prefilter.columns().enumerate() {
+                let Some(entry) = prefilter_slots.get_mut(column) else {
+                    return Err(Error::Message(
+                        "prefilter column out of range".to_owned(),
+                    ));
+                };
+                *entry = slot;
+                target_fields.push(column);
+            }
+        }
+        target_fields.sort_unstable();
+        target_fields.dedup();
+        let targets: Vec<FieldTarget> = target_fields
+            .into_iter()
+            .map(|field| FieldTarget {
+                field,
+                out: prefilter_slots[field],
+            })
+            .collect();
+        let prefilter_column_count = prefilter.map_or(0, |prefilter| prefilter.columns().count());
+
+        let encoding = pager.header().text_encoding;
+        let mut cursor = match self.spec.start {
+            Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
+            None => TableCursor::new(pager, self.spec.root)?,
+        };
+        let mut visited = 0usize;
+        let mut kept = 0usize;
+        loop {
+            let Some(row) = cursor.next_row_ref() else {
+                self.done = true;
+                break;
+            };
+            let (rowid, payload) = row?;
+            if let Some(end) = self.spec.end
+                && rowid > end
+            {
+                self.done = true;
+                break;
+            }
+            visited += 1;
+            let payload = payload.as_ref();
+            if let Some(prefilter) = prefilter {
+                if !validate_and_exact_prefilter(
+                    payload,
+                    &targets,
+                    prefilter,
+                    encoding,
+                    prefilter_column_count,
+                )? {
+                    continue;
+                }
+            } else {
+                record::visit_fields(payload, &[], |_, _| Ok(()))?;
+            }
+            kept += 1;
+        }
+        if !self.spec.name.is_empty() {
+            pager.record_scan(
+                &self.spec.name,
+                None,
+                i64::try_from(visited).unwrap_or(i64::MAX),
+            );
+        }
+        Ok(i64::try_from(kept).unwrap_or(i64::MAX))
+    }
 }
 
 /// Marks a decoded target that has no term in the prefilter.
@@ -1930,6 +2023,136 @@ mod tests {
         assert_eq!(
             fold(&mut pager, &spec),
             vec![vec![Value::Integer(1), Value::Null, Value::Null]]
+        );
+    }
+
+    #[test]
+    fn count_rows_matches_batch_scan_and_preserves_scan_stats() {
+        let db = temp_db("count-rows");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a INTEGER, b TEXT); \
+             INSERT INTO t VALUES (1, 'apple'), (2, 'banana'), (3, 'apricot'), \
+             (4, 'cherry'), (5, 'avocado'), (6, 'apricot');",
+        )
+        .unwrap();
+        let root = root_of(&mut pager, "t");
+        let table_layout = layout(&["a", "b"], &[Affinity::Integer, Affinity::Text]);
+        let filter = filter_for("a > 1 AND b LIKE 'a%'", &table_layout);
+        let prefilter = filter.exact_prefilter(&table_layout).unwrap();
+        let mut spec = ScanSpec::new(root, 2);
+        spec.name = "t".to_owned();
+        spec.affinities = table_layout.affinities.clone();
+        spec.decode_columns = Some(Vec::new());
+        spec.prefilter = Some(prefilter);
+        pager.reset_scan_stats();
+        assert_eq!(
+            TableScan::new(spec.clone()).count_rows(&mut pager).unwrap(),
+            3
+        );
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 6);
+
+        // No prefilter: rowid bounds alone select rows 2 through 5.
+        spec.prefilter = None;
+        spec.start = Some(2);
+        spec.end = Some(5);
+        pager.reset_scan_stats();
+        assert_eq!(
+            TableScan::new(spec.clone()).count_rows(&mut pager).unwrap(),
+            4
+        );
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 4);
+
+        // Inverted bounds count zero rows and still record a zero-visit scan.
+        spec.start = Some(5);
+        spec.end = Some(2);
+        pager.reset_scan_stats();
+        assert_eq!(
+            TableScan::new(spec.clone()).count_rows(&mut pager).unwrap(),
+            0
+        );
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 0);
+
+        // A conservative prefilter is rejected rather than silently used as
+        // an exact predicate.
+        spec.start = None;
+        spec.end = None;
+        spec.prefilter = Some(RecordPrefilter::new());
+        let error = TableScan::new(spec)
+            .count_rows(&mut pager)
+            .unwrap_err();
+        assert!(matches!(error, Error::Message(_)), "{error:?}");
+    }
+
+    #[test]
+    fn count_rows_empty_table_and_validation_errors() {
+        let db = temp_db("count-rows-empty");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a TEXT, b INTEGER);").unwrap();
+        let root = root_of(&mut pager, "t");
+        let mut spec = ScanSpec::new(root, 2);
+        spec.name = "t".to_owned();
+        pager.reset_scan_stats();
+        assert_eq!(
+            TableScan::new(spec.clone()).count_rows(&mut pager).unwrap(),
+            0
+        );
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 0);
+
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(1, &[2, 4]).unwrap();
+        }
+        let error = TableScan::new(spec.clone()).count_rows(&mut pager).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidDatabase("record body truncated")),
+            "{error:?}"
+        );
+
+        let db = temp_db("count-rows-text-error");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a TEXT, b INTEGER);").unwrap();
+        let root = root_of(&mut pager, "t");
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            // Invalid UTF-8 in the prefilter column must surface exactly as
+            // eager decoding would.
+            writer.insert_row(1, &[0x03, 15, 1, 0x80, 0x05]).unwrap();
+        }
+        let table_layout = layout(&["a", "b"], &[Affinity::Text, Affinity::Integer]);
+        let filter = filter_for("a LIKE 'x%'", &table_layout);
+        let prefilter = filter.exact_prefilter(&table_layout).unwrap();
+        let mut spec = ScanSpec::new(root, 2);
+        spec.prefilter = Some(prefilter);
+        let error = TableScan::new(spec).count_rows(&mut pager).unwrap_err();
+        assert!(
+            matches!(error, Error::Unsupported("non-UTF-8 text")),
+            "{error:?}"
         );
     }
 }
