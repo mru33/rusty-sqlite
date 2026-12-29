@@ -22,6 +22,14 @@ typedef struct sqlite3_context sqlite3_context;
 typedef struct sqlite3_backup sqlite3_backup;
 typedef struct sqlite3_blob sqlite3_blob;
 typedef struct sqlite3_mutex sqlite3_mutex;
+typedef struct sqlite3_vfs sqlite3_vfs;
+typedef struct sqlite3_file sqlite3_file;
+typedef struct sqlite3_module sqlite3_module;
+typedef struct sqlite3_vtab sqlite3_vtab;
+typedef struct sqlite3_index_info sqlite3_index_info;
+typedef struct sqlite3_snapshot sqlite3_snapshot;
+typedef struct sqlite3_rtree_geometry sqlite3_rtree_geometry;
+typedef struct sqlite3_rtree_query_info sqlite3_rtree_query_info;
 typedef void (*sqlite3_destructor_type)(void *);
 
 typedef long long sqlite3_int64;
@@ -117,6 +125,10 @@ typedef unsigned long long sqlite3_uint64;
 #define SQLITE_LIMIT_VARIABLE_NUMBER 9
 #define SQLITE_LIMIT_TRIGGER_DEPTH 10
 #define SQLITE_LIMIT_WORKER_THREADS 11
+#define SQLITE_LIMIT_PARSER_DEPTH 12
+#define SQLITE_LIMIT_SCHEMA 13
+#define SQLITE_LIMIT_TRIGGER_STEPS 14
+#define SQLITE_LIMIT_CTES 15
 
 /* sqlite3_db_config options */
 #define SQLITE_DBCONFIG_MAINDBNAME 1000
@@ -134,15 +146,22 @@ typedef unsigned long long sqlite3_uint64;
 #define SQLITE_DBCONFIG_LEGACY_ALTER_TABLE 1012
 #define SQLITE_DBCONFIG_DQS_DML 1013
 #define SQLITE_DBCONFIG_DQS_DDL 1014
-#define SQLITE_DBCONFIG_ENABLE_COMMENTS 1015
+#define SQLITE_DBCONFIG_ENABLE_VIEW 1015
+#define SQLITE_DBCONFIG_LEGACY_FILE_FORMAT 1016
 #define SQLITE_DBCONFIG_TRUSTED_SCHEMA 1017
 #define SQLITE_DBCONFIG_STMT_SCANSTATUS 1018
 #define SQLITE_DBCONFIG_REVERSE_SCANORDER 1019
+#define SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE 1020
+#define SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE 1021
+#define SQLITE_DBCONFIG_ENABLE_COMMENTS 1022
+#define SQLITE_DBCONFIG_FP_DIGITS 1023
+#define SQLITE_DBCONFIG_VDBE_TRACE 1024
 
-/* sqlite3_config thread modes */
+/* sqlite3_config thread modes and options */
 #define SQLITE_CONFIG_SINGLETHREAD 1
 #define SQLITE_CONFIG_MULTITHREAD 2
 #define SQLITE_CONFIG_SERIALIZED 3
+#define SQLITE_CONFIG_LOG 16
 
 /* sqlite3_mutex_alloc ids */
 #define SQLITE_MUTEX_FAST 0
@@ -759,6 +778,80 @@ int sqlite3changeset_apply_v3(
     int (*xConflict)(void *, int, sqlite3_changeset_iter *), void *pCtx,
     void **ppRebase, int *pnRebase, int flags);
 int sqlite3changeset_invert(int nIn, void *pIn, int *pnOut, void **ppOut);
+
+/* Extension loading and auto-extensions */
+int sqlite3_auto_extension(void (*xEntryPoint)(void));
+int sqlite3_cancel_auto_extension(void (*xEntryPoint)(void));
+void sqlite3_reset_auto_extension(void);
+int sqlite3_load_extension(sqlite3 *db, const char *zFile, const char *zProc,
+                          char **pzErrMsg);
+int sqlite3_enable_load_extension(sqlite3 *db, int onoff);
+
+/* Virtual table interface (compatibility symbols; no vtab dispatch) */
+int sqlite3_create_module(sqlite3 *db, const char *zName,
+                          const sqlite3_module *p, void *pClientData);
+int sqlite3_create_module_v2(sqlite3 *db, const char *zName,
+                             const sqlite3_module *p, void *pClientData,
+                             void (*xDestroy)(void *));
+int sqlite3_drop_modules(sqlite3 *db, const char **azKeep);
+int sqlite3_declare_vtab(sqlite3 *db, const char *zSQL);
+int sqlite3_vtab_on_conflict(sqlite3 *db);
+int sqlite3_vtab_nochange(sqlite3_context *ctx);
+int sqlite3_vtab_distinct(sqlite3_index_info *info);
+int sqlite3_vtab_in(sqlite3_index_info *info, int iCons, int bHandle);
+int sqlite3_vtab_in_first(sqlite3_value *pVal, sqlite3_value **ppOut);
+int sqlite3_vtab_in_next(sqlite3_value *pVal, sqlite3_value **ppOut);
+int sqlite3_vtab_rhs_value(sqlite3_index_info *info, int iCons,
+                          sqlite3_value **ppVal);
+int sqlite3_vtab_config(sqlite3 *db, int op, ...);
+const char *sqlite3_vtab_collation(sqlite3_index_info *info, int iCons);
+
+/* VFS registration (compatibility symbols; the engine has no VFS layer) */
+sqlite3_vfs *sqlite3_vfs_find(const char *zVfsName);
+int sqlite3_vfs_register(sqlite3_vfs *pVfs, int makeDflt);
+int sqlite3_vfs_unregister(sqlite3_vfs *pVfs);
+sqlite3_file *sqlite3_database_file_object(const char *zFile);
+
+/* Snapshot hooks (compatibility symbols; unavailable without WAL snapshots) */
+int sqlite3_snapshot_get(sqlite3 *db, const char *zSchema,
+                        sqlite3_snapshot **ppSnapshot);
+int sqlite3_snapshot_open(sqlite3 *db, const char *zSchema,
+                         sqlite3_snapshot *pSnapshot);
+void sqlite3_snapshot_free(sqlite3_snapshot *pSnapshot);
+int sqlite3_snapshot_cmp(sqlite3_snapshot *p1, sqlite3_snapshot *p2);
+int sqlite3_snapshot_recover(sqlite3 *db, const char *zDb);
+
+/* Unlock notification (compatibility symbol) */
+int sqlite3_unlock_notify(sqlite3 *pBlocked,
+                         void (*xNotify)(void **apArg, int nArg),
+                         void *pNotifyArg);
+
+/* R-tree geometry callbacks (compatibility symbols) */
+int sqlite3_rtree_geometry_callback(
+    sqlite3 *db, const char *zGeom,
+    int (*xGeom)(sqlite3_rtree_geometry *, int, double *, int *),
+    void *pContext);
+int sqlite3_rtree_query_callback(
+    sqlite3 *db, const char *zQueryFunc,
+    int (*xQueryFunc)(sqlite3_rtree_query_info *), void *pContext,
+    void (*xDestructor)(void *));
+
+/* CARRAY binding (compatibility symbols; ENABLE_CARRAY is not built) */
+#define SQLITE_CARRAY_INT32 0
+#define SQLITE_CARRAY_INT64 1
+#define SQLITE_CARRAY_DOUBLE 2
+#define SQLITE_CARRAY_TEXT 3
+#define SQLITE_CARRAY_BLOB 4
+int sqlite3_carray_bind(sqlite3_stmt *pStmt, int i, void *aData, int nData,
+                       int mFlags, void (*xDel)(void *));
+int sqlite3_carray_bind_v2(sqlite3_stmt *pStmt, int i, void *aData, int nData,
+                          int mFlags, void (*xDel)(void *), void *pDel);
+
+/* Platform-specific / proprietary compatibility symbols */
+void sqlite3_activate_cerod(const char *zPassPhrase);
+int sqlite3_win32_set_directory(unsigned long type, void *zValue);
+int sqlite3_win32_set_directory8(unsigned long type, const char *zValue);
+int sqlite3_win32_set_directory16(unsigned long type, const void *zValue);
 
 /* Deprecated interfaces, kept for source compatibility */
 int sqlite3_expired(sqlite3_stmt *stmt);

@@ -578,7 +578,9 @@ pub unsafe extern "C" fn sqlite3_value_dup(value: *const sqlite3_value) -> *mut 
     }
     // SAFETY: value is a live handle per the caller contract.
     let value = unsafe { &*value };
-    Box::into_raw(Box::new(sqlite3_value::new(value.value.clone())))
+    let mut copy = sqlite3_value::new(value.value.clone());
+    copy.from_bind = value.from_bind;
+    Box::into_raw(Box::new(copy))
 }
 
 /// Frees a copy made by [`sqlite3_value_dup`] (`sqlite3_value_free`).

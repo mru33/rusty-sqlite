@@ -135,16 +135,19 @@ fn limits_are_enforced_while_preparing() {
         assert_eq!(message(db), "too many attached databases - max 0");
         sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 10);
 
+        // SQLITE_LIMIT_LENGTH has a floor of 30 (SQLITE_MIN_LENGTH), so a
+        // request for 4 leaves the limit at 30 and binding 31 bytes fails.
         sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 4);
+        assert_eq!(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1), 30);
         let sql = c("SELECT ?1");
         let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
         assert_eq!(
             sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
             SQLITE_OK
         );
-        let too_long = c("hello");
+        let too_long = c(&"x".repeat(31));
         assert_eq!(
-            rusty_sqlite_ffi::sqlite3_bind_text(stmt, 1, too_long.as_ptr(), 5, None),
+            rusty_sqlite_ffi::sqlite3_bind_text(stmt, 1, too_long.as_ptr(), 31, None),
             SQLITE_TOOBIG
         );
         assert_eq!(rusty_sqlite_ffi::sqlite3_finalize(stmt), SQLITE_OK);

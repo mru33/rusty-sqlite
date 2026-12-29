@@ -18,8 +18,8 @@ use crate::{
     error::{cstring, errstr_bytes},
 };
 
-/// Number of `sqlite3_limit` categories (`SQLITE_LIMIT_WORKER_THREADS + 1`).
-pub const LIMIT_COUNT: usize = 12;
+/// Number of `sqlite3_limit` categories (`SQLITE_LIMIT_CTES + 1`).
+pub const LIMIT_COUNT: usize = 16;
 
 /// `sqlite3_limit` id: maximum size of a string or blob.
 pub const SQLITE_LIMIT_LENGTH: c_int = 0;
@@ -45,6 +45,14 @@ pub const SQLITE_LIMIT_VARIABLE_NUMBER: c_int = 9;
 pub const SQLITE_LIMIT_TRIGGER_DEPTH: c_int = 10;
 /// `sqlite3_limit` id: maximum worker threads.
 pub const SQLITE_LIMIT_WORKER_THREADS: c_int = 11;
+/// `sqlite3_limit` id: maximum LALR(1) parser stack depth.
+pub const SQLITE_LIMIT_PARSER_DEPTH: c_int = 12;
+/// `sqlite3_limit` id: maximum number of objects in a schema.
+pub const SQLITE_LIMIT_SCHEMA: c_int = 13;
+/// `sqlite3_limit` id: maximum steps in a trigger program.
+pub const SQLITE_LIMIT_TRIGGER_STEPS: c_int = 14;
+/// `sqlite3_limit` id: maximum number of common table expressions.
+pub const SQLITE_LIMIT_CTES: c_int = 15;
 
 /// `sqlite3_db_config` op: name of the main database (string argument).
 pub const SQLITE_DBCONFIG_MAINDBNAME: c_int = 1000;
@@ -70,10 +78,16 @@ pub const SQLITE_DBCONFIG_WRITABLE_SCHEMA: c_int = 1011;
 pub const SQLITE_DBCONFIG_LEGACY_ALTER_TABLE: c_int = 1012;
 pub const SQLITE_DBCONFIG_DQS_DML: c_int = 1013;
 pub const SQLITE_DBCONFIG_DQS_DDL: c_int = 1014;
-pub const SQLITE_DBCONFIG_ENABLE_COMMENTS: c_int = 1015;
+pub const SQLITE_DBCONFIG_ENABLE_VIEW: c_int = 1015;
+pub const SQLITE_DBCONFIG_LEGACY_FILE_FORMAT: c_int = 1016;
 pub const SQLITE_DBCONFIG_TRUSTED_SCHEMA: c_int = 1017;
 pub const SQLITE_DBCONFIG_STMT_SCANSTATUS: c_int = 1018;
 pub const SQLITE_DBCONFIG_REVERSE_SCANORDER: c_int = 1019;
+pub const SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE: c_int = 1020;
+pub const SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE: c_int = 1021;
+pub const SQLITE_DBCONFIG_ENABLE_COMMENTS: c_int = 1022;
+pub const SQLITE_DBCONFIG_FP_DIGITS: c_int = 1023;
+pub const SQLITE_DBCONFIG_VDBE_TRACE: c_int = 1024;
 
 /// Hard upper bounds for each limit, matching a normal SQLite build
 /// (`SQLITE_MAX_*`).
@@ -90,6 +104,10 @@ const HARD_LIMITS: [c_int; LIMIT_COUNT] = [
     32_766,
     1000,
     8,
+    2500,
+    10_000_000,
+    65_000,
+    50_000,
 ];
 
 /// Minimum allowed value for `SQLITE_LIMIT_LENGTH`.
@@ -110,6 +128,10 @@ pub(crate) fn default_limits() -> [c_int; LIMIT_COUNT] {
         32_766,
         1000,
         0,
+        2500,
+        10_000_000,
+        65_000,
+        50_000,
     ]
 }
 
@@ -168,39 +190,82 @@ pub(crate) fn retry_busy(db: &mut sqlite3, wait: &mut BusyWait) -> bool {
     false
 }
 
-/// Applies a boolean `sqlite3_db_config` switch, reporting the new value
-/// through `out` when it is not NULL.
+/// Default value of a boolean `sqlite3_db_config` switch, matching the
+/// flags of a default SQLite 3.55 connection (with `SQLITE_DQS=0`).
+fn boolean_default(op: c_int) -> c_int {
+    match op {
+        SQLITE_DBCONFIG_ENABLE_TRIGGER
+        | SQLITE_DBCONFIG_ENABLE_VIEW
+        | SQLITE_DBCONFIG_TRUSTED_SCHEMA
+        | SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE
+        | SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE
+        | SQLITE_DBCONFIG_ENABLE_COMMENTS => 1,
+        _ => 0,
+    }
+}
+
+/// Applies a boolean `sqlite3_db_config` switch, reporting the resulting
+/// value through `out` when it is not NULL.
 ///
-/// Returns `true` when `op` is a known boolean switch.
-fn boolean_config(db: &mut sqlite3, op: c_int, value: c_int, out: *mut c_int) -> bool {
+/// `onoff < 0` queries the current setting without changing it, `0` clears
+/// it and a positive value sets it, matching SQLite. Returns `true` when `op`
+/// is a known boolean switch.
+fn boolean_config(db: &mut sqlite3, op: c_int, onoff: c_int, out: *mut c_int) -> bool {
     let known = matches!(
         op,
         SQLITE_DBCONFIG_ENABLE_FKEY
             | SQLITE_DBCONFIG_ENABLE_TRIGGER
+            | SQLITE_DBCONFIG_ENABLE_VIEW
             | SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER
             | SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION
             | SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE
             | SQLITE_DBCONFIG_ENABLE_QPSG
             | SQLITE_DBCONFIG_TRIGGER_EQP
+            | SQLITE_DBCONFIG_RESET_DATABASE
             | SQLITE_DBCONFIG_DEFENSIVE
             | SQLITE_DBCONFIG_WRITABLE_SCHEMA
             | SQLITE_DBCONFIG_LEGACY_ALTER_TABLE
             | SQLITE_DBCONFIG_DQS_DML
             | SQLITE_DBCONFIG_DQS_DDL
+            | SQLITE_DBCONFIG_LEGACY_FILE_FORMAT
             | SQLITE_DBCONFIG_ENABLE_COMMENTS
             | SQLITE_DBCONFIG_TRUSTED_SCHEMA
             | SQLITE_DBCONFIG_STMT_SCANSTATUS
             | SQLITE_DBCONFIG_REVERSE_SCANORDER
+            | SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE
+            | SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE
     );
     if !known {
         return false;
     }
-    let value = i32::from(value != 0);
+    if onoff < 0 {
+        let current = if op == SQLITE_DBCONFIG_ENABLE_FKEY
+            && let Some(pager) = db.pager.as_ref()
+        {
+            i32::from(pager.foreign_keys())
+        } else if op == SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION {
+            i32::from(db.load_extension_enabled)
+        } else {
+            db.config
+                .get(&op)
+                .copied()
+                .unwrap_or_else(|| boolean_default(op))
+        };
+        if !out.is_null() {
+            // SAFETY: out is non-null and writable per the caller contract.
+            unsafe { *out = current };
+        }
+        return true;
+    }
+    let value = i32::from(onoff != 0);
     db.config.insert(op, value);
     if op == SQLITE_DBCONFIG_ENABLE_FKEY
         && let Some(pager) = db.pager.as_mut()
     {
         pager.set_foreign_keys(value != 0);
+    }
+    if op == SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION {
+        db.load_extension_enabled = value != 0;
     }
     if !out.is_null() {
         // SAFETY: out is non-null and writable per the caller contract.
@@ -503,8 +568,8 @@ pub unsafe extern "C" fn sqlite3_system_errno(db: *mut sqlite3) -> c_int {
 
 /// Byte offset of the most recent syntax error (`sqlite3_error_offset`).
 ///
-/// Returns the byte offset the engine reported for a syntax error, or -1
-/// when the most recent error has no offset available.
+/// Returns the SQLite-compatible byte offset of the offending token for a
+/// syntax error, or -1 when the most recent error has no offset available.
 ///
 /// # Safety
 ///

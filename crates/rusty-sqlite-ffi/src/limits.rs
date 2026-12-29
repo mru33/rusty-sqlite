@@ -198,7 +198,7 @@ impl Checker {
         for (_, default) in &create.def.defaults {
             self.expr(default, 0)?;
         }
-        self.exprs(&create.def.checks, 0)?;
+        self.exprs(create.def.checks.iter().map(|check| &check.expr), 0)?;
         for column in &create.def.columns {
             if let Some(generated) = &column.generated {
                 self.expr(&generated.expr, 0)?;

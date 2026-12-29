@@ -4,7 +4,7 @@
 use std::ptr;
 
 use rusty_sqlite_ffi::{
-    SQLITE_ERROR, SQLITE_OK, SQLITE_STATUS_MALLOC_COUNT, SQLITE_STATUS_MEMORY_USED, sqlite3_free,
+    SQLITE_MISUSE, SQLITE_OK, SQLITE_STATUS_MALLOC_COUNT, SQLITE_STATUS_MEMORY_USED, sqlite3_free,
     sqlite3_hard_heap_limit64, sqlite3_malloc, sqlite3_memory_highwater, sqlite3_memory_used,
     sqlite3_msize, sqlite3_release_memory, sqlite3_soft_heap_limit64, sqlite3_status,
     sqlite3_status64,
@@ -44,7 +44,7 @@ fn allocations_are_counted() {
 
         assert_eq!(
             sqlite3_status64(9999, &mut current, &mut high, 0),
-            SQLITE_ERROR
+            SQLITE_MISUSE
         );
         sqlite3_free(pointer);
     }

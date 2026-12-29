@@ -16,6 +16,10 @@ static MEMORY_USED: AtomicUsize = AtomicUsize::new(0);
 static MEMORY_PEAK: AtomicUsize = AtomicUsize::new(0);
 /// Number of live allocations.
 static ALLOCATION_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Peak number of live allocations.
+static ALLOCATION_PEAK: AtomicUsize = AtomicUsize::new(0);
+/// Largest single allocation requested so far.
+static MALLOC_SIZE_PEAK: AtomicUsize = AtomicUsize::new(0);
 /// Advisory hard heap limit in bytes (0 or negative means none).
 static HARD_LIMIT: AtomicI64 = AtomicI64::new(0);
 /// Advisory soft heap limit in bytes (0 or negative means none).
@@ -25,9 +29,7 @@ static SOFT_LIMIT: AtomicI64 = AtomicI64::new(0);
 /// `sqlite3_memory_used`/`sqlite3_status`.
 pub struct CountingAllocator;
 
-fn record_allocation(size: usize) {
-    let used = MEMORY_USED.fetch_add(size, Ordering::Relaxed) + size;
-    ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
+fn note_memory_used(used: usize) {
     let mut peak = MEMORY_PEAK.load(Ordering::Relaxed);
     while used > peak {
         match MEMORY_PEAK.compare_exchange_weak(peak, used, Ordering::Relaxed, Ordering::Relaxed) {
@@ -35,6 +37,14 @@ fn record_allocation(size: usize) {
             Err(current) => peak = current,
         }
     }
+}
+
+fn record_allocation(size: usize) {
+    let used = MEMORY_USED.fetch_add(size, Ordering::Relaxed) + size;
+    let count = ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    ALLOCATION_PEAK.fetch_max(count, Ordering::Relaxed);
+    MALLOC_SIZE_PEAK.fetch_max(size, Ordering::Relaxed);
+    note_memory_used(used);
 }
 
 fn record_free(size: usize) {
@@ -75,24 +85,15 @@ unsafe impl GlobalAlloc for CountingAllocator {
         // GlobalAlloc contract.
         let fresh = unsafe { System.realloc(pointer, layout, new_size) };
         if !fresh.is_null() {
-            if new_size >= layout.size() {
-                record_allocation(new_size - layout.size());
+            MALLOC_SIZE_PEAK.fetch_max(new_size, Ordering::Relaxed);
+            let used = if new_size >= layout.size() {
+                MEMORY_USED.fetch_add(new_size - layout.size(), Ordering::Relaxed)
+                    + (new_size - layout.size())
             } else {
-                MEMORY_USED.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
-            }
-            let used = MEMORY_USED.load(Ordering::Relaxed);
-            let mut peak = MEMORY_PEAK.load(Ordering::Relaxed);
-            while used > peak {
-                match MEMORY_PEAK.compare_exchange_weak(
-                    peak,
-                    used,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(current) => peak = current,
-                }
-            }
+                MEMORY_USED.fetch_sub(layout.size() - new_size, Ordering::Relaxed)
+                    - (layout.size() - new_size)
+            };
+            note_memory_used(used);
         }
         fresh
     }
@@ -300,7 +301,7 @@ pub const SQLITE_STATUS_MEMORY_USED: c_int = 0;
 pub const SQLITE_STATUS_PAGECACHE_USED: c_int = 1;
 /// `sqlite3_status` op: page cache overflow (not tracked).
 pub const SQLITE_STATUS_PAGECACHE_OVERFLOW: c_int = 2;
-/// `sqlite3_status` op: largest single allocation (not tracked).
+/// `sqlite3_status` op: largest single allocation.
 pub const SQLITE_STATUS_MALLOC_SIZE: c_int = 5;
 /// `sqlite3_status` op: parser stack depth (not tracked).
 pub const SQLITE_STATUS_PARSER_STACK: c_int = 6;
@@ -313,10 +314,11 @@ pub const SQLITE_STATUS_MALLOC_COUNT: c_int = 9;
 
 /// Heap statistics (`sqlite3_status64`).
 ///
-/// `SQLITE_STATUS_MEMORY_USED` and `SQLITE_STATUS_MALLOC_COUNT` report real
-/// counters from the crate allocator; the page-cache and scratch ops are
-/// recognised but report 0 because the engine exposes no such counters.
-/// Unknown ops return `SQLITE_ERROR`.
+/// `SQLITE_STATUS_MEMORY_USED`, `SQLITE_STATUS_MALLOC_COUNT` and
+/// `SQLITE_STATUS_MALLOC_SIZE` report real counters from the crate
+/// allocator; the page-cache and scratch ops are recognised but report 0
+/// because the engine exposes no such counters. Unknown ops return
+/// `SQLITE_MISUSE`, like SQLite.
 ///
 /// # Safety
 ///
@@ -333,20 +335,34 @@ pub unsafe extern "C" fn sqlite3_status64(
             MEMORY_USED.load(Ordering::Relaxed) as i64,
             MEMORY_PEAK.load(Ordering::Relaxed) as i64,
         ),
-        SQLITE_STATUS_MALLOC_COUNT => {
-            let count = ALLOCATION_COUNT.load(Ordering::Relaxed) as i64;
-            (count, count)
-        }
+        SQLITE_STATUS_MALLOC_COUNT => (
+            ALLOCATION_COUNT.load(Ordering::Relaxed) as i64,
+            ALLOCATION_PEAK.load(Ordering::Relaxed) as i64,
+        ),
+        SQLITE_STATUS_MALLOC_SIZE => (
+            0,
+            MALLOC_SIZE_PEAK.load(Ordering::Relaxed) as i64,
+        ),
         SQLITE_STATUS_PAGECACHE_USED
         | SQLITE_STATUS_PAGECACHE_OVERFLOW
-        | SQLITE_STATUS_MALLOC_SIZE
         | SQLITE_STATUS_PARSER_STACK
         | SQLITE_STATUS_PAGECACHE_SIZE
         | SQLITE_STATUS_SCRATCH_SIZE => (0, 0),
-        _ => return crate::error::SQLITE_ERROR,
+        _ => return crate::error::SQLITE_MISUSE,
     };
-    if reset_flag != 0 && op == SQLITE_STATUS_MEMORY_USED {
-        MEMORY_PEAK.store(MEMORY_USED.load(Ordering::Relaxed), Ordering::Relaxed);
+    if reset_flag != 0 {
+        match op {
+            SQLITE_STATUS_MEMORY_USED => {
+                MEMORY_PEAK.store(MEMORY_USED.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            SQLITE_STATUS_MALLOC_COUNT => {
+                ALLOCATION_PEAK.store(ALLOCATION_COUNT.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            SQLITE_STATUS_MALLOC_SIZE => {
+                MALLOC_SIZE_PEAK.store(0, Ordering::Relaxed);
+            }
+            _ => {}
+        }
     }
     if !current.is_null() {
         // SAFETY: current is writable per the caller contract.

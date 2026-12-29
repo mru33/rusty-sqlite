@@ -24,7 +24,8 @@ use rusty_sqlite::{
 };
 
 use crate::{
-    SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_STMTSTATUS_RUNS, SQLITE_TEXT,
+    SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_STMTSTATUS_MEMUSED,
+    SQLITE_STMTSTATUS_RUNS, SQLITE_TEXT,
     config::{
         BusyWait, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_SQL_LENGTH, SQLITE_LIMIT_VARIABLE_NUMBER,
         limit, retry_busy,
@@ -609,7 +610,27 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
     let parsed = match parser::parse_statement(statement_sql) {
         Ok(statement) => statement,
         Err(err) => {
-            return db_ref.set_engine_error(&err);
+            let code = db_ref.set_engine_error(&err);
+            // The engine reports the end of the offending token for
+            // `near "X"` syntax errors; SQLite's sqlite3_error_offset()
+            // reports its start, and -1 for incomplete input.
+            if let rusty_sqlite::Error::Syntax { message, offset } = &err {
+                if message == "incomplete input" {
+                    db_ref.last_error_offset = -1;
+                } else if message.starts_with("near \"") {
+                    if let Some(token) = tokens
+                        .iter()
+                        .rev()
+                        .find(|token| {
+                            !matches!(token.kind, TokenKind::Eof) && token.end == *offset
+                        })
+                    {
+                        db_ref.last_error_offset =
+                            c_int::try_from(token.start).unwrap_or(c_int::MAX);
+                    }
+                }
+            }
+            return code;
         }
     };
 
@@ -2338,8 +2359,11 @@ pub unsafe extern "C" fn sqlite3_stmt_explain(stmt: *mut sqlite3_stmt, mode: c_i
 
 /// Per-statement counters (`sqlite3_stmt_status`).
 ///
-/// Only `SQLITE_STMTSTATUS_RUNS` is tracked (the number of steps); the other
-/// counters return 0. `reset` clears the counter after reading it.
+/// `SQLITE_STMTSTATUS_RUNS` reports the number of steps and
+/// `SQLITE_STMTSTATUS_MEMUSED` reports the approximate heap bytes held by
+/// the statement; the remaining counters return 0 because the engine does not
+/// expose their VM-level quantities. `reset` clears the RUNS counter after
+/// reading it.
 ///
 /// # Safety
 ///
@@ -2355,6 +2379,9 @@ pub unsafe extern "C" fn sqlite3_stmt_status(
     }
     // SAFETY: stmt is live per the caller contract.
     let stmt = unsafe { &mut *stmt };
+    if op == SQLITE_STMTSTATUS_MEMUSED {
+        return c_int::try_from(stmt.memory_used()).unwrap_or(c_int::MAX);
+    }
     if op != SQLITE_STMTSTATUS_RUNS {
         return 0;
     }

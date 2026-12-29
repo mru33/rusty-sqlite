@@ -1,21 +1,24 @@
 //! Opaque filename objects and URI parameter access.
 //!
 //! SQLite represents a database filename as one allocation holding the
-//! database, journal and WAL names back to back. This crate keeps the
-//! components in a process-wide registry keyed by the address of the
-//! database name it hands out, which gives the same observable contract:
+//! database, journal and WAL names back to back, followed by the `2*N`
+//! key/value strings passed to [`sqlite3_create_filename`]. This crate keeps
+//! the same logical parts in a process-wide registry keyed by the addresses of
+//! the name strings it hands out, which gives the same observable contract:
 //! [`sqlite3_create_filename`] builds an object, the `sqlite3_filename_*`
-//! accessors read its parts, and [`sqlite3_free_filename`] destroys it.
+//! accessors read its parts, [`sqlite3_uri_parameter`] and friends read its
+//! parameters, and [`sqlite3_free_filename`] destroys it.
 //!
-//! [`sqlite3_uri_parameter`] and friends parse `key=value` parameters from a
-//! `?`-query in the filename, which is exactly how SQLite stores URI
-//! parameters in the filename string.
+//! For compatibility with callers that pass a plain `file:` URI string rather
+//! than a filename object, the `sqlite3_uri_*` functions in `util.rs` fall back
+//! to parsing that string's query component when the pointer is not in this
+//! registry.
 
 use core::ffi::{c_char, c_int};
 use std::{
     collections::HashMap,
     ffi::{CStr, CString},
-    sync::Mutex,
+    sync::{Arc, LazyLock, Mutex},
 };
 
 /// One filename object.
@@ -23,11 +26,56 @@ struct FilenameParts {
     database: CString,
     journal: CString,
     wal: CString,
+    /// URI key/value pairs in the order supplied to `sqlite3_create_filename`.
+    params: Vec<(CString, CString)>,
 }
 
-/// Filename objects by the address of their database name.
-static FILENAMES: std::sync::LazyLock<Mutex<HashMap<usize, FilenameParts>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Filename objects by the address of any of their three name strings.
+static FILENAMES: LazyLock<Mutex<HashMap<usize, Arc<FilenameParts>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn registry() -> std::sync::MutexGuard<'static, HashMap<usize, Arc<FilenameParts>>> {
+    FILENAMES.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// The filename object containing `filename`, if any.
+fn lookup(filename: *const c_char) -> Option<Arc<FilenameParts>> {
+    if filename.is_null() {
+        return None;
+    }
+    registry().get(&(filename as usize)).cloned()
+}
+
+/// Looks up a URI parameter on a filename object.
+///
+/// Returns `None` when `filename` is not a filename object, `Some(None)` when
+/// it is an object without that parameter, and `Some(Some(value))` otherwise.
+pub(crate) fn object_parameter(
+    filename: *const c_char,
+    name: &str,
+) -> Option<Option<String>> {
+    let parts = lookup(filename)?;
+    let value = parts
+        .params
+        .iter()
+        .find(|(key, _)| key.as_bytes() == name.as_bytes())
+        .map(|(_, value)| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    Some(value)
+}
+
+/// Looks up the zero-based `index`-th URI parameter name on a filename
+/// object.
+///
+/// The outer `Option` has the same meaning as in [`object_parameter`].
+pub(crate) fn object_key(filename: *const c_char, index: usize) -> Option<Option<String>> {
+    let parts = lookup(filename)?;
+    Some(
+        parts
+            .params
+            .get(index)
+            .map(|(key, _)| String::from_utf8_lossy(key.as_bytes()).into_owned()),
+    )
+}
 
 /// Copies a C string, or returns `None` for NULL.
 ///
@@ -48,16 +96,17 @@ unsafe fn optional_string(text: *const c_char) -> Option<String> {
 
 /// Builds a filename object (`sqlite3_create_filename`).
 ///
-/// The returned string is the database name; the journal and WAL names
-/// default to `<database>-journal` and `<database>-wal` when NULL. The
-/// `parameter_count` strings in `parameters` (each `key=value`) become the
-/// object's URI parameters. Free the result with
+/// `parameters` holds `2 * parameter_count` string pointers: alternating URI
+/// parameter names and values, exactly like SQLite. The returned pointer is
+/// the database name; the journal and WAL names default to `<database>-journal`
+/// and `<database>-wal` when NULL. Free the result with
 /// [`sqlite3_free_filename`]; returns NULL when `database` is NULL.
 ///
 /// # Safety
 ///
 /// Every string argument must be NULL or NUL-terminated, and `parameters`
-/// must hold `parameter_count` valid string pointers when not NULL.
+/// must hold `2 * parameter_count` valid string pointers when non-NULL and
+/// `parameter_count` is positive.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_create_filename(
     database: *const c_char,
@@ -76,35 +125,37 @@ pub unsafe extern "C" fn sqlite3_create_filename(
     // SAFETY: as above.
     let wal = unsafe { optional_string(wal) }.unwrap_or_else(|| format!("{database}-wal"));
 
-    // The parameters become the URI query of the database name, which is
-    // where the `sqlite3_uri_*` accessors look for them.
-    let mut query = String::new();
+    let mut params = Vec::new();
+    let pair_count = parameter_count.max(0) as usize;
     if !parameters.is_null() {
-        for index in 0..parameter_count.max(0) {
-            // SAFETY: parameters holds parameter_count pointers per contract.
-            let pointer = unsafe { *parameters.add(index as usize) };
+        for pair in 0..pair_count {
+            // SAFETY: parameters holds 2 * parameter_count pointers per the
+            // caller contract.
+            let key = unsafe { *parameters.add(pair * 2) };
+            // SAFETY: as above.
+            let value = unsafe { *parameters.add(pair * 2 + 1) };
             // SAFETY: each entry is NULL or NUL-terminated.
-            let Some(text) = (unsafe { optional_string(pointer) }) else {
-                continue;
-            };
-            let separator = if query.is_empty() {
-                if database.contains('?') { '&' } else { '?' }
-            } else {
-                '&'
-            };
-            query.push(separator);
-            query.push_str(&text);
+            let key = unsafe { optional_string(key) }.unwrap_or_default();
+            // SAFETY: as above.
+            let value = unsafe { optional_string(value) }.unwrap_or_default();
+            params.push((cstring(key), cstring(value)));
         }
     }
 
-    let entry = FilenameParts {
-        database: cstring(format!("{database}{query}")),
+    let parts = Arc::new(FilenameParts {
+        database: cstring(database),
         journal: cstring(journal),
         wal: cstring(wal),
-    };
-    let address = entry.database.as_ptr() as usize;
-    FILENAMES.lock().unwrap().insert(address, entry);
-    address as *mut c_char
+        params,
+    });
+    let database_pointer = parts.database.as_ptr();
+    let journal_pointer = parts.journal.as_ptr();
+    let wal_pointer = parts.wal.as_ptr();
+    let mut registry = registry();
+    registry.insert(database_pointer as usize, Arc::clone(&parts));
+    registry.insert(journal_pointer as usize, Arc::clone(&parts));
+    registry.insert(wal_pointer as usize, Arc::clone(&parts));
+    database_pointer.cast_mut()
 }
 
 /// Destroys a filename object (`sqlite3_free_filename`).
@@ -117,10 +168,11 @@ pub unsafe extern "C" fn sqlite3_create_filename(
 /// `filename` must be NULL or a live filename object.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_free_filename(filename: *const c_char) {
-    if filename.is_null() {
+    let Some(parts) = lookup(filename) else {
         return;
-    }
-    FILENAMES.lock().unwrap().remove(&(filename as usize));
+    };
+    let mut registry = registry();
+    registry.retain(|_, entry| !Arc::ptr_eq(entry, &parts));
 }
 
 /// The database file name of a filename object (`sqlite3_filename_database`).
@@ -136,8 +188,7 @@ pub unsafe extern "C" fn sqlite3_filename_database(filename: *const c_char) -> *
     if filename.is_null() {
         return core::ptr::null();
     }
-    let registry = FILENAMES.lock().unwrap();
-    match registry.get(&(filename as usize)) {
+    match lookup(filename) {
         Some(parts) => parts.database.as_ptr(),
         None => filename,
     }
@@ -154,14 +205,14 @@ pub unsafe extern "C" fn sqlite3_filename_journal(filename: *const c_char) -> *c
     if filename.is_null() {
         return core::ptr::null();
     }
-    let registry = FILENAMES.lock().unwrap();
-    match registry.get(&(filename as usize)) {
+    match lookup(filename) {
         Some(parts) => parts.journal.as_ptr(),
         None => filename,
     }
 }
 
-/// The write-ahead log name of a filename object (`sqlite3_filename_wal`).
+/// The write-ahead log name of a filename object
+/// (`sqlite3_filename_wal`).
 ///
 /// # Safety
 ///
@@ -171,8 +222,7 @@ pub unsafe extern "C" fn sqlite3_filename_wal(filename: *const c_char) -> *const
     if filename.is_null() {
         return core::ptr::null();
     }
-    let registry = FILENAMES.lock().unwrap();
-    match registry.get(&(filename as usize)) {
+    match lookup(filename) {
         Some(parts) => parts.wal.as_ptr(),
         None => filename,
     }

@@ -498,23 +498,197 @@ pub unsafe extern "C" fn sqlite3_uri_parameter(
     if filename.is_null() || name.is_null() {
         return ptr::null();
     }
-    // SAFETY: both pointers are valid C strings per the caller contract.
-    let (filename, name) = unsafe {
-        (
-            std::ffi::CStr::from_ptr(filename).to_string_lossy(),
-            std::ffi::CStr::from_ptr(name).to_string_lossy(),
-        )
-    };
+    // SAFETY: name is a valid C string per the caller contract.
+    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+    match crate::filename::object_parameter(filename, &name) {
+        Some(Some(value)) => return cache_uri_string(&value),
+        Some(None) => return ptr::null(),
+        None => {}
+    }
+    // SAFETY: filename is a valid C string per the caller contract.
+    let filename = unsafe { std::ffi::CStr::from_ptr(filename) }.to_string_lossy();
     uri_pairs(&filename)
         .find(|(key, _)| *key == name)
         .map_or(ptr::null(), |(_, value)| cache_uri_string(value))
 }
 
+/// SQLite's `sqlite3GetInt32`: parses the leading decimal or `0x` hex
+/// integer the way `sqlite3_uri_boolean` does.
+fn get_int32(text: &[u8]) -> Option<i32> {
+    let mut index = 0usize;
+    let mut negative = false;
+    if text.first() == Some(&b'-') {
+        negative = true;
+        index += 1;
+    } else if text.first() == Some(&b'+') {
+        index += 1;
+    } else if text.len() >= 3
+        && text[0] == b'0'
+        && (text[1] == b'x' || text[1] == b'X')
+        && text[2].is_ascii_hexdigit()
+    {
+        index = 2;
+        while text.get(index) == Some(&b'0') {
+            index += 1;
+        }
+        let mut value: u32 = 0;
+        let mut digits = 0usize;
+        while digits < 8 {
+            let Some(&byte) = text.get(index) else {
+                break;
+            };
+            let Some(digit) = hex_digit(byte) else {
+                break;
+            };
+            value = value * 16 + digit;
+            index += 1;
+            digits += 1;
+        }
+        let next_is_hex = text.get(index).is_some_and(|byte| byte.is_ascii_hexdigit());
+        if (value & 0x8000_0000) == 0 && !next_is_hex {
+            return Some(value as i32);
+        }
+        return None;
+    }
+    if !text.get(index).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    while text.get(index) == Some(&b'0') {
+        index += 1;
+    }
+    let mut value: i64 = 0;
+    let mut digits = 0usize;
+    while digits < 11 {
+        let Some(&byte) = text.get(index) else {
+            break;
+        };
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        value = value * 10 + i64::from(byte - b'0');
+        index += 1;
+        digits += 1;
+    }
+    if digits > 10 {
+        return None;
+    }
+    if value - i64::from(negative) > 2_147_483_647 {
+        return None;
+    }
+    if negative {
+        value = -value;
+    }
+    Some(value as i32)
+}
+
+/// SQLite's `sqlite3GetBoolean`: exact named values, or a numeric prefix.
+fn get_boolean(text: &[u8], default: c_int) -> c_int {
+    if text.first().is_some_and(u8::is_ascii_digit) {
+        return c_int::from(get_int32(text).unwrap_or(0) != 0);
+    }
+    if text.eq_ignore_ascii_case(b"on")
+        || text.eq_ignore_ascii_case(b"yes")
+        || text.eq_ignore_ascii_case(b"true")
+    {
+        return 1;
+    }
+    if text.eq_ignore_ascii_case(b"no")
+        || text.eq_ignore_ascii_case(b"off")
+        || text.eq_ignore_ascii_case(b"false")
+    {
+        return 0;
+    }
+    c_int::from(default != 0)
+}
+
+fn hex_digit(byte: u8) -> Option<u32> {
+    match byte {
+        b'0'..=b'9' => Some(u32::from(byte - b'0')),
+        b'a'..=b'f' => Some(u32::from(byte - b'a') + 10),
+        b'A'..=b'F' => Some(u32::from(byte - b'A') + 10),
+        _ => None,
+    }
+}
+
+fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+/// SQLite's `sqlite3DecOrHexToI64`: decimal (with optional surrounding
+/// whitespace and sign) or `0x` hexadecimal.
+fn decode_or_hex_to_i64(text: &[u8]) -> Option<i64> {
+    if text.len() >= 2 && text[0] == b'0' && (text[1] == b'x' || text[1] == b'X') {
+        let mut index = 2usize;
+        while text.get(index) == Some(&b'0') {
+            index += 1;
+        }
+        let start = index;
+        let mut value: u128 = 0;
+        while let Some(&byte) = text.get(index) {
+            let Some(digit) = hex_digit(byte) else {
+                break;
+            };
+            value = value.wrapping_mul(16).wrapping_add(u128::from(digit));
+            index += 1;
+        }
+        if index - start > 16 || index != text.len() {
+            return None;
+        }
+        return Some((value as u64) as i64);
+    }
+    let mut index = 0usize;
+    while text.get(index).is_some_and(|byte| is_space(*byte)) {
+        index += 1;
+    }
+    let mut negative = false;
+    if text.get(index) == Some(&b'-') {
+        negative = true;
+        index += 1;
+    } else if text.get(index) == Some(&b'+') {
+        index += 1;
+    }
+    let mut saw_digit = false;
+    while text.get(index) == Some(&b'0') {
+        saw_digit = true;
+        index += 1;
+    }
+    let mut value: u128 = 0;
+    let mut digits = 0usize;
+    while let Some(&byte) = text.get(index) {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        saw_digit = true;
+        value = value * 10 + u128::from(byte - b'0');
+        digits += 1;
+        index += 1;
+    }
+    if !saw_digit || digits > 19 {
+        return None;
+    }
+    while text.get(index).is_some_and(|byte| is_space(*byte)) {
+        index += 1;
+    }
+    if index != text.len() {
+        return None;
+    }
+    let limit: u128 = 1u128 << 63;
+    if value > limit || (value == limit && !negative) {
+        return None;
+    }
+    if negative {
+        Some((-(value as i128)) as i64)
+    } else {
+        Some(value as i64)
+    }
+}
+
 /// Boolean value of a URI query parameter (`sqlite3_uri_boolean`).
 ///
-/// `yes`/`true`/`on` (any case) and values starting with a non-zero digit are
-/// true; `no`/`false`/`off` and values starting with `0` are false; anything
-/// else (or an absent parameter) yields `default`.
+/// Matches SQLite's `sqlite3GetBoolean`: exact case-insensitive
+/// `yes`/`true`/`on` are true, `no`/`false`/`off` are false, and a value
+/// beginning with a digit is parsed as an integer (true when non-zero).
+/// Anything else, or an absent parameter, yields `default != 0`.
 ///
 /// # Safety
 ///
@@ -531,22 +705,14 @@ pub unsafe extern "C" fn sqlite3_uri_boolean(
         return c_int::from(default != 0);
     }
     // SAFETY: the cached value is NUL-terminated.
-    let value = unsafe { std::ffi::CStr::from_ptr(value) }.to_string_lossy();
-    let lower = value.to_ascii_lowercase();
-    if matches!(lower.as_str(), "yes" | "true" | "on") {
-        return 1;
-    }
-    if matches!(lower.as_str(), "no" | "false" | "off") {
-        return 0;
-    }
-    match lower.as_bytes().first() {
-        Some(byte) if byte.is_ascii_digit() => c_int::from(*byte != b'0'),
-        _ => c_int::from(default != 0),
-    }
+    let value = unsafe { std::ffi::CStr::from_ptr(value) }.to_bytes();
+    get_boolean(value, default)
 }
 
 /// 64-bit integer value of a URI query parameter (`sqlite3_uri_int64`).
 ///
+/// Parses decimal integers (with optional surrounding whitespace and sign)
+/// and `0x` hexadecimal integers, like SQLite's `sqlite3DecOrHexToI64`.
 /// Returns `default` when the parameter is absent or is not an integer.
 ///
 /// # Safety
@@ -564,11 +730,8 @@ pub unsafe extern "C" fn sqlite3_uri_int64(
         return default;
     }
     // SAFETY: the cached value is NUL-terminated.
-    unsafe { std::ffi::CStr::from_ptr(value) }
-        .to_str()
-        .ok()
-        .and_then(|text| text.parse::<i64>().ok())
-        .unwrap_or(default)
+    let bytes = unsafe { std::ffi::CStr::from_ptr(value) }.to_bytes();
+    decode_or_hex_to_i64(bytes).unwrap_or(default)
 }
 
 /// Name of the `n`-th URI query parameter (`sqlite3_uri_key`).
@@ -582,6 +745,11 @@ pub unsafe extern "C" fn sqlite3_uri_int64(
 pub unsafe extern "C" fn sqlite3_uri_key(filename: *const c_char, n: c_int) -> *const c_char {
     if filename.is_null() || n < 0 {
         return ptr::null();
+    }
+    match crate::filename::object_key(filename, n as usize) {
+        Some(Some(key)) => return cache_uri_string(&key),
+        Some(None) => return ptr::null(),
+        None => {}
     }
     // SAFETY: filename is a valid C string per the caller contract.
     let filename = unsafe { std::ffi::CStr::from_ptr(filename) }.to_string_lossy();
@@ -618,13 +786,22 @@ pub unsafe extern "C" fn sqlite3_keyword_check(text: *const c_char, n: c_int) ->
 
 /// Suspends the calling thread for `milliseconds` (`sqlite3_sleep`).
 ///
-/// Returns 0: the full requested delay was slept.
+/// A negative argument sleeps for zero milliseconds, and the request is
+/// capped at 2147483 milliseconds like SQLite's default VFS. Returns the
+/// number of milliseconds of sleep requested (0 for a non-positive delay).
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_sleep(milliseconds: c_int) -> c_int {
+    let milliseconds = if milliseconds < 0 {
+        0
+    } else if milliseconds > 2_147_483 {
+        2_147_483
+    } else {
+        milliseconds
+    };
     if milliseconds > 0 {
         std::thread::sleep(Duration::from_millis(milliseconds as u64));
     }
-    0
+    milliseconds
 }
 
 /// Pseudo-random state shared by all callers.

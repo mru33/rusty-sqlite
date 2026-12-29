@@ -140,6 +140,10 @@ pub(crate) fn message_for(err: &Error) -> String {
         Error::Constraint(message)
         | Error::PrimaryKey(message)
         | Error::Conflict { message, .. } => message.clone(),
+        Error::Callback(code) => {
+            let bytes = errstr_bytes(*code);
+            String::from_utf8_lossy(&bytes[..bytes.len().saturating_sub(1)]).into_owned()
+        }
         other => other.to_string(),
     }
 }

@@ -9,7 +9,7 @@
 use core::ffi::{c_char, c_int, c_void};
 
 use crate::db::sqlite3;
-use crate::error::{SQLITE_ERROR, SQLITE_MISUSE};
+use crate::error::{SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK};
 use crate::stmt::sqlite3_stmt;
 
 /// Opaque module object (not implemented).
@@ -37,45 +37,88 @@ pub struct sqlite3_snapshot {
 }
 
 /// Auto-extension entry point type.
-pub type AutoExtensionCallback = Option<unsafe extern "C" fn()>;
+///
+/// SQLite's C declaration types this as `void (*)(void)` for historical
+/// reasons, but the entry point is invoked with `(sqlite3*, char**,
+/// const sqlite3_api_routines*)` and returns a result code, like a loadable
+/// extension's init function.
+pub type AutoExtensionCallback = Option<
+    unsafe extern "C" fn(*mut sqlite3, *mut *mut c_char, *const c_void) -> c_int,
+>;
 
-/// Register an auto-extension (not supported).
+/// Registers an auto-extension, invoked for every new connection.
+///
+/// Registering the same entry point twice is a harmless no-op.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_auto_extension(_x_entry_point: AutoExtensionCallback) -> c_int {
-    SQLITE_ERROR
+pub unsafe extern "C" fn sqlite3_auto_extension(x_entry_point: AutoExtensionCallback) -> c_int {
+    match x_entry_point {
+        Some(entry) => crate::extension::register_auto_extension(entry),
+        None => crate::error::SQLITE_OK,
+    }
 }
 
-/// Cancel an auto-extension (not supported).
+/// Cancels a prior auto-extension registration.
+///
+/// Returns 1 when the entry point was found and removed, 0 otherwise.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_cancel_auto_extension(
-    _x_entry_point: AutoExtensionCallback,
+    x_entry_point: AutoExtensionCallback,
 ) -> c_int {
-    0
+    match x_entry_point {
+        Some(entry) => crate::extension::cancel_auto_extension(entry),
+        None => 0,
+    }
 }
 
-/// Reset auto-extensions (not supported).
+/// Removes every auto-extension registration.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_reset_auto_extension() {
+    crate::extension::reset_auto_extensions();
 }
 
-/// Load an extension (not supported; no dynamic loader).
+/// Loads a shared library extension into `db` (`sqlite3_load_extension`).
+///
+/// Extension loading must first be enabled with
+/// [`sqlite3_enable_load_extension`] or
+/// `sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, 0)`.
+/// On failure, when `pz_err_msg` is not NULL, `*pz_err_msg` receives an
+/// error string allocated with the `sqlite3_malloc` family and must be
+/// released with [`crate::sqlite3_free`].
 ///
 /// # Safety
-/// Pointers must be valid C strings when non-null.
+///
+/// `db` must be NULL or a live connection; pointers must be valid C strings
+/// when non-null, and `pz_err_msg` must be NULL or writable for one pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_load_extension(
-    _db: *mut sqlite3,
-    _z_file: *const c_char,
-    _z_proc: *const c_char,
-    _pz_err_msg: *mut *mut c_char,
+    db: *mut sqlite3,
+    z_file: *const c_char,
+    z_proc: *const c_char,
+    pz_err_msg: *mut *mut c_char,
 ) -> c_int {
-    SQLITE_ERROR
+    // SAFETY: forwarded contract from the caller.
+    unsafe { crate::extension::load_extension_into(db, z_file, z_proc, pz_err_msg) }
 }
 
-/// Enable or disable extension loading (not supported).
+/// Enables or disables both the C API and SQL function for extension
+/// loading (`sqlite3_enable_load_extension`).
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_enable_load_extension(_db: *mut sqlite3, _onoff: c_int) -> c_int {
-    SQLITE_ERROR
+pub unsafe extern "C" fn sqlite3_enable_load_extension(db: *mut sqlite3, onoff: c_int) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let db = unsafe { &mut *db };
+    let enabled = onoff != 0;
+    db.load_extension_enabled = enabled;
+    db.load_extension_sql_enabled = enabled;
+    db.config
+        .insert(crate::config::SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, c_int::from(enabled));
+    SQLITE_OK
 }
 
 /// Create a virtual-table module (not supported).
@@ -207,10 +250,7 @@ pub unsafe extern "C" fn sqlite3_vfs_unregister(_p_vfs: *mut c_void) -> c_int {
 
 /// Return the database file object for a database (not supported).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_database_file_object(
-    _db: *mut sqlite3,
-    _z_schema: *const c_char,
-) -> *mut c_void {
+pub unsafe extern "C" fn sqlite3_database_file_object(_z_filename: *const c_char) -> *mut c_void {
     core::ptr::null_mut()
 }
 
@@ -309,17 +349,14 @@ pub unsafe extern "C" fn sqlite3_carray_bind_v2(
     _n_data: c_int,
     _m_flags: c_int,
     _x_del: Option<unsafe extern "C" fn(*mut c_void)>,
+    _p_del: *mut c_void,
 ) -> c_int {
     SQLITE_ERROR
 }
 
 /// Activate cerod extension (not supported).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_activate_cerod(
-    _z_pass_phrase: *const c_char,
-) -> c_int {
-    SQLITE_ERROR
-}
+pub unsafe extern "C" fn sqlite3_activate_cerod(_z_pass_phrase: *const c_char) {}
 
 /// Win32 directory setting (not supported on this platform).
 #[unsafe(no_mangle)]

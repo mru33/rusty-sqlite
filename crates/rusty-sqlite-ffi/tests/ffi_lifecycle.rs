@@ -103,7 +103,10 @@ fn db_handle_and_db_name() {
         let main = sqlite3_db_name(db, 0);
         assert!(!main.is_null());
         assert_eq!(std::ffi::CStr::from_ptr(main).to_str().unwrap(), "main");
-        assert!(sqlite3_db_name(db, 1).is_null());
+        let temp = sqlite3_db_name(db, 1);
+        assert!(!temp.is_null());
+        assert_eq!(std::ffi::CStr::from_ptr(temp).to_str().unwrap(), "temp");
+        assert!(sqlite3_db_name(db, 2).is_null());
         assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }

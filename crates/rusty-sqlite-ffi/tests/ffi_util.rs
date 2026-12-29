@@ -34,9 +34,16 @@ fn filename_objects_expose_their_parts() {
         let database = c("file:test.db");
         let journal = c("test.db-journal");
         let wal = c("test.db-wal");
-        let mode = c("mode=ro");
-        let cache = c("cache=shared");
-        let mut parameters = [mode.as_ptr(), cache.as_ptr()];
+        let mode_key = c("mode");
+        let mode_value = c("ro");
+        let cache_key = c("cache");
+        let cache_value = c("shared");
+        let mut parameters = [
+            mode_key.as_ptr(),
+            mode_value.as_ptr(),
+            cache_key.as_ptr(),
+            cache_value.as_ptr(),
+        ];
         let filename = sqlite3_create_filename(
             database.as_ptr(),
             journal.as_ptr(),
@@ -49,7 +56,7 @@ fn filename_objects_expose_their_parts() {
             CStr::from_ptr(sqlite3_filename_database(filename))
                 .to_str()
                 .unwrap(),
-            "file:test.db?mode=ro&cache=shared"
+            "file:test.db"
         );
         assert_eq!(
             CStr::from_ptr(sqlite3_filename_journal(filename))
@@ -229,7 +236,9 @@ fn keywords() {
 #[test]
 fn version_symbol_and_misc() {
     assert_eq!(&sqlite3_version, b"3.55.0\0");
-    assert_eq!(sqlite3_sleep(1), 0);
+    assert_eq!(sqlite3_sleep(0), 0);
+    assert_eq!(sqlite3_sleep(-5), 0);
+    assert_eq!(sqlite3_sleep(1), 1);
     let mut bytes = [0u8; 32];
     // SAFETY: bytes is a writable 32-byte buffer.
     unsafe { sqlite3_randomness(32, bytes.as_mut_ptr().cast()) };

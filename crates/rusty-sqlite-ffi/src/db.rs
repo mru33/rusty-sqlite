@@ -118,6 +118,14 @@ pub struct sqlite3 {
     pub(crate) authorizer: Option<(crate::authorize::AuthorizerFn, *mut c_void)>,
     /// Live session objects attached to this connection.
     pub(crate) sessions: Vec<*mut crate::session::sqlite3_session>,
+    /// Whether `sqlite3_load_extension` (and `sqlite3_enable_load_extension`)
+    /// enabled the C API loader.
+    pub(crate) load_extension_enabled: bool,
+    /// Whether the SQL `load_extension()` function is enabled.
+    pub(crate) load_extension_sql_enabled: bool,
+    /// Handles returned by the dynamic loader for loaded extensions, closed
+    /// when the connection is destroyed.
+    pub(crate) extension_handles: Vec<*mut c_void>,
 }
 
 impl Drop for sqlite3 {
@@ -127,6 +135,11 @@ impl Drop for sqlite3 {
         for name in self.collations.keys() {
             rusty_sqlite::storage::record::unregister_collation(name);
         }
+        // Run function/collation/autovacuum destructors while the extension
+        // libraries that may have supplied them are still loaded.
+        self.functions.clear();
+        self.collations.clear();
+        self.autovacuum_pages = None;
         for (_, (pointer, destructor)) in self.clientdata.drain() {
             if let Some(destructor) = destructor
                 && !pointer.is_null()
@@ -143,6 +156,7 @@ impl Drop for sqlite3 {
             crate::memory::free_raw(self.deserialize_buffer);
             self.deserialize_buffer = std::ptr::null_mut();
         }
+        crate::extension::close_extension_handles(&mut self.extension_handles);
     }
 }
 
@@ -188,6 +202,9 @@ impl sqlite3 {
             metadata_cache: HashMap::new(),
             authorizer: None,
             sessions: Vec::new(),
+            load_extension_enabled: false,
+            load_extension_sql_enabled: false,
+            extension_handles: Vec::new(),
         }
     }
 
@@ -359,6 +376,12 @@ fn open(filename: Option<&str>, flags: c_int) -> (Box<sqlite3>, c_int) {
         Ok(pager) => {
             handle.pager = Some(pager);
             handle.refresh_after_pager_replace();
+            let db_pointer: *mut sqlite3 = &mut *handle;
+            crate::extension::install_load_extension_sql(db_pointer);
+            let auto_code = crate::extension::run_auto_extensions(db_pointer);
+            if auto_code != SQLITE_OK {
+                return (handle, auto_code);
+            }
             (handle, SQLITE_OK)
         }
         Err(err) => {

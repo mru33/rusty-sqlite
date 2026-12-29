@@ -665,7 +665,7 @@ impl Authorizer {
             self.expr(default, &[], None)?;
         }
         for check in &def.checks {
-            self.expr(check, &[], None)?;
+            self.expr(&check.expr, &[], None)?;
         }
         for column in &def.columns {
             if let Some(generated) = &column.generated {
