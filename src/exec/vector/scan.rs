@@ -90,6 +90,8 @@ pub struct TableScan {
     /// Union of decoded and prefilter columns when they can be validated and
     /// evaluated in one record walk.
     prefilter_targets: Option<Vec<FieldTarget>>,
+    /// Number of physical columns referenced by the prefilter.
+    prefilter_column_count: usize,
     /// Reusable per-row decode buffer, always reset to NULL after a row.
     values: Vec<Value>,
     active_defaults: Vec<(usize, Value)>,
@@ -173,10 +175,20 @@ impl TableScan {
             let all_targets_in_range = targets
                 .iter()
                 .all(|target| target.out < spec.columns && target.field < spec.columns);
-            let prefilter_columns_decoded = prefilter
+            let prefilter_columns_in_range = prefilter
                 .columns()
-                .all(|column| decoded.get(column).copied().unwrap_or(false));
-            if !all_targets_in_range || !prefilter_columns_decoded {
+                .all(|column| column < spec.columns);
+            // An exact prefilter may inspect filter-only columns that are not
+            // materialized into the batch; it still validates them from the
+            // raw record.
+            let prefilter_columns_decoded = prefilter.is_exact()
+                || prefilter
+                    .columns()
+                    .all(|column| decoded.get(column).copied().unwrap_or(false));
+            if !all_targets_in_range
+                || !prefilter_columns_in_range
+                || !prefilter_columns_decoded
+            {
                 return None;
             }
             let mut prefilter_slots = vec![NO_PREFILTER; spec.columns];
@@ -197,6 +209,10 @@ impl TableScan {
                     .collect(),
             )
         });
+        let prefilter_column_count = spec
+            .prefilter
+            .as_ref()
+            .map_or(0, |prefilter| prefilter.columns().count());
         Self {
             spec,
             targets,
@@ -205,6 +221,7 @@ impl TableScan {
             source_columns,
             needs_remap,
             prefilter_targets,
+            prefilter_column_count,
             values,
             active_defaults,
             active_aliases,
@@ -263,6 +280,40 @@ fn validate_and_prefilter(
     Ok(kept)
 }
 
+/// Validates decoded text and evaluates an exact prefilter in one record
+/// walk.
+///
+/// Every visited text field is validated before evaluation, even after an
+/// earlier column rejected the row, so invalid UTF-8 still reports the eager
+/// decode error in record order. A prefilter column missing from the record
+/// is NULL and never matches a WHERE conjunct, so it stays `false`.
+fn validate_and_exact_prefilter(
+    payload: &[u8],
+    targets: &[FieldTarget],
+    prefilter: &RecordPrefilter,
+    encoding: TextEncoding,
+    prefilter_column_count: usize,
+) -> Result<bool> {
+    let validate_text = encoding == TextEncoding::Utf8;
+    let mut kept = true;
+    let mut seen_columns = 0usize;
+    record::visit_fields(payload, targets, |target, raw| {
+        if validate_text && raw.is_text() {
+            validate_utf8_text(raw.bytes)?;
+        }
+        if target.out != NO_PREFILTER {
+            seen_columns += 1;
+            if kept && !prefilter.exact_match_validated_at(target.out, &raw, encoding)? {
+                kept = false;
+            }
+        }
+        Ok(())
+    })?;
+    // A prefilter column that is missing from the record is NULL and never
+    // satisfies a WHERE conjunct.
+    Ok(kept && seen_columns == prefilter_column_count)
+}
+
 impl BatchSource for TableScan {
     fn next_batch(&mut self, pager: &mut Pager) -> Result<Option<Batch>> {
         if self.done {
@@ -311,7 +362,17 @@ impl BatchSource for TableScan {
                 // invalid UTF-8 in decoded text columns the prefilter does
                 // not inspect.
                 let kept = if let Some(prefilter_targets) = &self.prefilter_targets {
-                    validate_and_prefilter(payload, prefilter_targets, prefilter, encoding)?
+                    if prefilter.is_exact() {
+                        validate_and_exact_prefilter(
+                            payload,
+                            prefilter_targets,
+                            prefilter,
+                            encoding,
+                            self.prefilter_column_count,
+                        )?
+                    } else {
+                        validate_and_prefilter(payload, prefilter_targets, prefilter, encoding)?
+                    }
                 } else {
                     if encoding == TextEncoding::Utf8 {
                         validate_decoded_text(payload, &self.targets)?;
@@ -333,12 +394,16 @@ impl BatchSource for TableScan {
             } else {
                 0
             };
-            if let Err(error) = record::decode_projected_with(
-                payload,
-                &self.targets,
-                &mut self.values,
-                encoding,
-            ) {
+            // The prefilter walk already validated the complete record, so an
+            // empty decode projection has nothing left to check.
+            if !(self.targets.is_empty() && self.spec.prefilter.is_some())
+                && let Err(error) = record::decode_projected_with(
+                    payload,
+                    &self.targets,
+                    &mut self.values,
+                    encoding,
+                )
+            {
                 for &index in &self.decoded_indices {
                     self.values[index] = Value::Null;
                 }
@@ -1259,4 +1324,123 @@ mod tests {
             "{error:?}"
         );
     }
+    #[test]
+    fn exact_prefilter_decides_undecoded_filter_columns() {
+        let db = temp_db("exact-undecoded");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a INTEGER, b TEXT);").unwrap();
+        let root = root_of(&mut pager, "t");
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer
+                .insert_row(1, &record::encode(&[Value::Integer(3)]))
+                .unwrap();
+            writer
+                .insert_row(
+                    2,
+                    &record::encode(&[
+                        Value::Integer(3),
+                        Value::Text("row 1".into()),
+                    ]),
+                )
+                .unwrap();
+            writer
+                .insert_row(
+                    3,
+                    &record::encode(&[
+                        Value::Integer(3),
+                        Value::Text("row 1\0tail".into()),
+                    ]),
+                )
+                .unwrap();
+            writer
+                .insert_row(
+                    4,
+                    &record::encode(&[
+                        Value::Integer(3),
+                        Value::Blob(b"row 1".to_vec()),
+                    ]),
+                )
+                .unwrap();
+            writer
+                .insert_row(
+                    5,
+                    &record::encode(&[Value::Integer(3), Value::Integer(123)]),
+                )
+                .unwrap();
+            writer
+                .insert_row(
+                    6,
+                    &record::encode(&[Value::Integer(3), Value::Text("other".into())]),
+                )
+                .unwrap();
+            writer
+                .insert_row(
+                    7,
+                    &record::encode(&[Value::Integer(3), Value::Text("row 2".into())]),
+                )
+                .unwrap();
+        }
+        let table_layout = layout(&["a", "b"], &[Affinity::Integer, Affinity::Text]);
+        let filter = filter_for("a = 3 AND b LIKE 'row%'", &table_layout);
+        let exact = filter.exact_prefilter(&table_layout).unwrap();
+        assert!(exact.is_exact());
+        let mut spec = ScanSpec::new(root, 2);
+        spec.name = "t".to_owned();
+        spec.affinities = table_layout.affinities.clone();
+        // Only `a` is materialized; `b` is filter-only and decided from the
+        // raw record.
+        spec.decode_columns = Some(vec![0]);
+        spec.batch_rows = 2;
+        spec.prefilter = Some(exact);
+        let rows = drain(&mut TableScan::new(spec), &mut pager).unwrap();
+        // Rows 2 ("row 1"), 3 ("row 1\0tail"), 4 (blob "row 1") and
+        // 7 ("row 2") match; missing b (row 1) is NULL and rejected.
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Integer(3), Value::Null],
+                vec![Value::Integer(3), Value::Null],
+                vec![Value::Integer(3), Value::Null],
+                vec![Value::Integer(3), Value::Null],
+            ]
+        );
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 7);
+    }
+
+    #[test]
+    fn exact_prefilter_validates_undecoded_filter_text() {
+        let db = temp_db("exact-undecoded-invalid-utf8");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a INTEGER, b TEXT);").unwrap();
+        let root = root_of(&mut pager, "t");
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            // a = 3 is rejected only after b is inspected; b is invalid UTF-8
+            // text and is not an output column.
+            writer
+                .insert_row(1, &[0x03, 1, 15, 0x03, 0x80])
+                .unwrap();
+        }
+        let table_layout = layout(&["a", "b"], &[Affinity::Integer, Affinity::Text]);
+        let filter = filter_for("a = 99 AND b LIKE 'x%'", &table_layout);
+        let exact = filter.exact_prefilter(&table_layout).unwrap();
+        let mut spec = ScanSpec::new(root, 2);
+        spec.affinities = table_layout.affinities.clone();
+        spec.decode_columns = Some(vec![0]);
+        spec.batch_rows = 1;
+        spec.prefilter = Some(exact);
+        let error = drain(&mut TableScan::new(spec), &mut pager).unwrap_err();
+        assert!(
+            matches!(error, Error::Unsupported("non-UTF-8 text")),
+            "{error:?}"
+        );
+    }
+
 }

@@ -201,6 +201,10 @@ pub struct RecordPrefilter {
     /// physical field index so [`RecordPrefilter::matches`] can pass this
     /// slice directly to `visit_fields` without allocating.
     targets: Vec<FieldTarget>,
+    /// Whether this prefilter decides every conjunct for every stored storage
+    /// class (when evaluated on the exact path), rather than only rejecting
+    /// rows that are definitely not `TRUE`.
+    exact: bool,
 }
 
 impl RecordPrefilter {
@@ -254,6 +258,27 @@ impl RecordPrefilter {
             }
         }
         Some(prefilter)
+    }
+
+    /// Whether this prefilter is authoritative for the whole predicate: a
+    /// row passes if and only if the compiled filter is `TRUE`.
+    ///
+    /// A conservative prefilter (the default) only rejects rows that are
+    /// definitely not `TRUE` and must still be followed by the full
+    /// [`Filter`](crate::exec::vector::filter::Filter).
+    #[must_use]
+    pub fn is_exact(&self) -> bool {
+        self.exact
+    }
+
+    /// Marks this prefilter as exact.
+    ///
+    /// Only valid when every term is evaluated exactly for all stored storage
+    /// classes on the exact evaluation path.
+    #[must_use]
+    pub(crate) fn into_exact(mut self) -> Self {
+        self.exact = true;
+        self
     }
 
     /// Whether no terms have been added.
@@ -429,6 +454,44 @@ impl RecordPrefilter {
         })?;
         Ok(kept)
     }
+
+    /// Evaluates the exact prefilter against a complete record payload.
+    ///
+    /// `true` means the compiled filter would produce `TRUE` for this row,
+    /// and `false` means it would not (including SQL `NULL` / UNKNOWN). The
+    /// whole record is validated and text in every inspected column is
+    /// validated in record order. Missing trailing columns are treated as
+    /// NULL.
+    pub fn matches_exact(&self, payload: &[u8], encoding: TextEncoding) -> Result<bool> {
+        let mut kept = true;
+        let mut seen_columns = 0usize;
+        visit_fields(payload, &self.targets, |target, raw| {
+            if encoding == TextEncoding::Utf8 && raw.is_text() {
+                validate_utf8_text(raw.bytes)?;
+            }
+            seen_columns += 1;
+            if kept && !eval_terms_exact(&self.columns[target.out].terms, &raw, encoding)? {
+                kept = false;
+            }
+            Ok(())
+        })?;
+        Ok(kept && seen_columns == self.columns.len())
+    }
+
+    /// Evaluates the exact terms for prefilter column `index` on an already
+    /// validated field.
+    #[inline]
+    pub(crate) fn exact_match_validated_at(
+        &self,
+        index: usize,
+        raw: &RawField<'_>,
+        encoding: TextEncoding,
+    ) -> Result<bool> {
+        let Some(entry) = self.columns.get(index) else {
+            return Ok(true);
+        };
+        eval_terms_exact(&entry.terms, raw, encoding)
+    }
 }
 
 /// Evaluates every term for one column against one raw field, stopping at the
@@ -487,6 +550,584 @@ fn eval_term<const VALIDATE: bool>(
             Ok(if *not { !inside } else { inside })
         }
     }
+}
+
+/// Evaluates every term for one column against one raw field using exact SQL
+/// three-valued logic (WHERE keeps only `TRUE`).
+#[inline]
+fn eval_terms_exact(
+    terms: &[RawTerm],
+    raw: &RawField<'_>,
+    encoding: TextEncoding,
+) -> Result<bool> {
+    // Fast path for the common stored-INTEGER case: every supported term can
+    // be decided directly from the integer without touching the general
+    // storage-class comparison helpers.
+    if let Some(value) = raw_integer(raw) {
+        for term in terms {
+            let matches = match term {
+                RawTerm::CompareInt {
+                    op,
+                    reversed,
+                    constant,
+                } => {
+                    let ordering = if *reversed {
+                        constant.cmp(&value)
+                    } else {
+                        value.cmp(constant)
+                    };
+                    compare_op(*op, ordering)
+                }
+                RawTerm::BetweenInt { low, high, not } => {
+                    let inside = value >= *low && value <= *high;
+                    if *not { !inside } else { inside }
+                }
+                RawTerm::LikePrefix(literal) => {
+                    let mut buffer = [0u8; 20];
+                    let text = format_integer(value, &mut buffer);
+                    like_bytes_match(text, literal, true)
+                }
+                RawTerm::LikeExact(literal) => {
+                    let mut buffer = [0u8; 20];
+                    let text = format_integer(value, &mut buffer);
+                    like_bytes_match(text, literal, false)
+                }
+            };
+            if !matches {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    for term in terms {
+        if !eval_term_exact(term, raw, encoding)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Evaluates one term exactly for every stored storage class.
+#[inline]
+fn eval_term_exact(
+    term: &RawTerm,
+    raw: &RawField<'_>,
+    encoding: TextEncoding,
+) -> Result<bool> {
+    match term {
+        RawTerm::LikePrefix(literal) => eval_like_exact(raw, encoding, literal, true),
+        RawTerm::LikeExact(literal) => eval_like_exact(raw, encoding, literal, false),
+        RawTerm::CompareInt {
+            op,
+            reversed,
+            constant,
+        } => {
+            let Some(ordering) = compare_raw_int(raw, *constant)? else {
+                return Ok(false);
+            };
+            let ordering = if *reversed {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+            Ok(compare_op(*op, ordering))
+        }
+        RawTerm::BetweenInt { low, high, not } => {
+            // Fast path for the common all-integer case.
+            if let Some(value) = raw_integer(raw) {
+                let inside = value >= *low && value <= *high;
+                return Ok(if *not { !inside } else { inside });
+            }
+            let low_ordering = compare_raw_int(raw, *low)?;
+            let high_ordering = compare_raw_int(raw, *high)?;
+            let result = match (low_ordering, high_ordering) {
+                (Some(low_ordering), Some(high_ordering)) => Some(
+                    low_ordering != Ordering::Less && high_ordering != Ordering::Greater,
+                ),
+                _ => None,
+            };
+            let result = if *not { result.map(|value| !value) } else { result };
+            Ok(result == Some(true))
+        }
+    }
+}
+
+/// Compares a raw field's decoded storage class against an integer constant,
+/// returning `None` for SQL NULL (including stored NaN, which decodes to NULL).
+///
+/// This mirrors what `Filter` sees after decode: NULL < numbers < TEXT < BLOB.
+/// Numeric columns compare integers and reals numerically; any TEXT or BLOB
+/// storage class is greater than every integer regardless of column affinity
+/// (SQLite applies numeric affinity to the other operand, not to stored data).
+#[inline]
+fn compare_raw_int(raw: &RawField<'_>, constant: i64) -> Result<Option<Ordering>> {
+    if let Some(value) = raw_integer(raw) {
+        return Ok(Some(value.cmp(&constant)));
+    }
+    match raw.serial_type {
+        0 | 10 | 11 => Ok(None),
+        7 => {
+            let bytes: [u8; 8] = raw
+                .bytes
+                .try_into()
+                .map_err(|_| Error::InvalidDatabase("bad real value"))?;
+            let real = f64::from_be_bytes(bytes);
+            if real.is_nan() {
+                Ok(None)
+            } else {
+                Ok(Some(compare_int_real(constant, real).reverse()))
+            }
+        }
+        _ => Ok(Some(Ordering::Greater)),
+    }
+}
+
+/// Exact integer/real comparison, like SQLite's `sqlite3IntFloatCompare`.
+#[inline]
+fn compare_int_real(integer: i64, real: f64) -> Ordering {
+    const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
+    if real >= TWO_TO_63 {
+        return Ordering::Less;
+    }
+    if real < -TWO_TO_63 {
+        return Ordering::Greater;
+    }
+    let truncated = real as i64;
+    match integer.cmp(&truncated) {
+        Ordering::Equal => (integer as f64).partial_cmp(&real).unwrap_or(Ordering::Equal),
+        other => other,
+    }
+}
+
+/// Evaluates a `LIKE` prefix/exact term exactly for every stored storage
+/// class.
+///
+/// TEXT uses borrowed bytes directly, BLOB bytes match the lossy UTF-8
+/// conversion for an ASCII pattern, and INTEGER uses a stack-formatted
+/// decimal string. Real values use the same stack formatter as SQLite's
+/// `%!0.17g` output. Non-UTF-8 TEXT is kept conservatively; the exact scan
+/// path is gated to UTF-8 databases.
+#[inline]
+fn eval_like_exact(
+    raw: &RawField<'_>,
+    encoding: TextEncoding,
+    literal: &[u8],
+    prefix: bool,
+) -> Result<bool> {
+    if raw.is_text() {
+        if encoding != TextEncoding::Utf8 {
+            return Ok(true);
+        }
+        return Ok(like_bytes_match(raw.bytes, literal, prefix));
+    }
+    match raw.serial_type {
+        0 | 10 | 11 => Ok(false),
+        1..=6 | 8 | 9 => {
+            let value = raw_integer(raw).unwrap_or(0);
+            let mut buffer = [0u8; 20];
+            let text = format_integer(value, &mut buffer);
+            Ok(like_bytes_match(text, literal, prefix))
+        }
+        7 => {
+            let bytes: [u8; 8] = raw
+                .bytes
+                .try_into()
+                .map_err(|_| Error::InvalidDatabase("bad real value"))?;
+            let real = f64::from_be_bytes(bytes);
+            if real.is_nan() {
+                return Ok(false);
+            }
+            let text = format_real_bytes(real);
+            Ok(like_bytes_match(text.as_bytes(), literal, prefix))
+        }
+        _ => Ok(like_bytes_match(raw.bytes, literal, prefix)),
+    }
+}
+
+/// ASCII case-insensitive prefix/exact match with SQLite's trailing NUL rule,
+/// matching `Filter`'s `like_match_fast` for TEXT values.
+#[inline]
+fn like_bytes_match(bytes: &[u8], literal: &[u8], prefix: bool) -> bool {
+    if prefix {
+        bytes.len() >= literal.len() && ascii_eq_ignore_case(&bytes[..literal.len()], literal)
+    } else if bytes.len() < literal.len() || !ascii_eq_ignore_case(&bytes[..literal.len()], literal)
+    {
+        false
+    } else {
+        bytes.len() == literal.len() || bytes[literal.len()] == 0
+    }
+}
+
+/// Formats an integer as decimal text into `buffer`, returning the used slice.
+#[inline]
+fn format_integer(value: i64, buffer: &mut [u8; 20]) -> &[u8] {
+    let mut index = buffer.len();
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    loop {
+        index -= 1;
+        buffer[index] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if negative {
+        index -= 1;
+        buffer[index] = b'-';
+    }
+    &buffer[index..]
+}
+
+/// Small stack buffer used by the exact raw `LIKE` evaluator.
+struct StackText {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl StackText {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        self.bytes[self.len] = byte;
+        self.len += 1;
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.push(byte);
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl std::fmt::Write for StackText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push_bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// `pow2to10(y)` from SQLite's `sqlite3FpDecode`: `floor(log10(2^y))`.
+#[inline]
+fn fp_pow2_to_10(y: i32) -> i32 {
+    (y * 78913) >> 18
+}
+
+/// `pow10to2(p)` from SQLite's `sqlite3FpDecode`: `floor(log2(10^p))`.
+#[inline]
+fn fp_pow10_to_2(p: i32) -> i32 {
+    (p * 108853) >> 15
+}
+
+/// Upper 96 bits of the 160-bit product `((a << 32) + a_lo) * b`,
+/// returning `(upper 64 bits, middle 32 bits)`.
+#[inline]
+fn fp_multiply160(a: u64, a_lo: u32, b: u64) -> (u64, u32) {
+    let mut r = u128::from(a) * u128::from(b);
+    r = r.wrapping_add((u128::from(a_lo) * u128::from(b)) >> 32);
+    ((r >> 64) as u64, ((r >> 32) & 0xffff_ffff) as u32)
+}
+
+/// Most significant 64 bits of `10^p`, matching SQLite's `powerOfTen()`.
+fn fp_power_of_ten(p: i32) -> u64 {
+    const A_BASE: [u64; 27] = [
+        0x8000_0000_0000_0000,
+        0xa000_0000_0000_0000,
+        0xc800_0000_0000_0000,
+        0xfa00_0000_0000_0000,
+        0x9c40_0000_0000_0000,
+        0xc350_0000_0000_0000,
+        0xf424_0000_0000_0000,
+        0x9896_8000_0000_0000,
+        0xbebc_2000_0000_0000,
+        0xee6b_2800_0000_0000,
+        0x9502_f900_0000_0000,
+        0xba43_b740_0000_0000,
+        0xe8d4_a510_0000_0000,
+        0x9184_e72a_0000_0000,
+        0xb5e6_20f4_8000_0000,
+        0xe35f_a931_a000_0000,
+        0x8e1b_c9bf_0400_0000,
+        0xb1a2_bc2e_c500_0000,
+        0xde0b_6b3a_7640_0000,
+        0x8ac7_2304_89e8_0000,
+        0xad78_ebc5_ac62_0000,
+        0xd8d7_26b7_177a_8000,
+        0x8786_7832_6eac_9000,
+        0xa968_163f_0a57_b400,
+        0xd3c2_1bce_cced_a100,
+        0x8459_5161_4014_84a0,
+        0xa56f_a5b9_9019_a5c8,
+    ];
+    const A_SCALE: [u64; 26] = [
+        0x8049_a4ac_0c58_11ae,
+        0xcf42_894a_5dce_35ea,
+        0xa76c_5823_38ed_2621,
+        0x873e_4f75_e222_4e68,
+        0xda7f_5bf5_9096_6848,
+        0xb080_392c_c434_9dec,
+        0x8e93_8662_882a_f53e,
+        0xe658_29b3_046b_0afa,
+        0xba12_1a46_50e4_ddeb,
+        0x964e_858c_91ba_2655,
+        0xf2d5_6790_ab41_c2a2,
+        0xc428_d05a_a475_1e4c,
+        0x9e74_d1b7_91e0_7e48,
+        0xcccc_cccc_cccc_cccc,
+        0xcecb_8f27_f420_0f3a,
+        0xa70c_3c40_a64e_6c51,
+        0x86f0_ac99_b4e8_dafd,
+        0xda01_ee64_1a70_8de9,
+        0xb01a_e745_b101_e9e4,
+        0x8e41_ade9_fbeb_c27d,
+        0xe5d3_ef28_2a24_2e81,
+        0xb9a7_4a06_37ce_2ee1,
+        0x95f8_3d0a_1fb6_9cd9,
+        0xf24a_01a7_3cf2_dccf,
+        0xc3b8_3581_09e8_4f07,
+        0x9e19_db92_b4e3_1ba9,
+    ];
+    const A_SCALE_LO: [u32; 26] = [
+        0x205b_896d,
+        0x5206_4cad,
+        0xaf2a_f2b8,
+        0x5a77_44a7,
+        0xaf39_a475,
+        0xbd8d_794e,
+        0x547e_b47b,
+        0x0cb4_a5a3,
+        0x92f3_4d62,
+        0x3a6a_07f9,
+        0xfae2_7299,
+        0xaa97_e14c,
+        0x775e_a265,
+        0xcccc_cccc,
+        0x0000_0000,
+        0x9990_90b6,
+        0x69a0_28bb,
+        0xe80e_6f48,
+        0x5ec0_5dd0,
+        0x1458_8f14,
+        0x8f16_68c9,
+        0x6d95_3e2c,
+        0x4abd_af10,
+        0xbc63_3b39,
+        0x0a86_2f81,
+        0x6c07_a2c2,
+    ];
+
+    let (g, n) = if p < 0 {
+        if p == -1 {
+            return A_SCALE[13];
+        }
+        let mut g = p / 27;
+        let mut n = p % 27;
+        if n != 0 {
+            g -= 1;
+            n += 27;
+        }
+        (g, n)
+    } else if p < 27 {
+        return A_BASE[p as usize];
+    } else {
+        (p / 27, p % 27)
+    };
+    let s = A_SCALE[(g + 13) as usize];
+    if n == 0 {
+        return s;
+    }
+    let (mut x, lo) = fp_multiply160(s, A_SCALE_LO[(g + 13) as usize], A_BASE[n as usize]);
+    if (x & (1 << 63)) == 0 {
+        x = (x << 1) | u64::from((lo >> 31) & 1);
+    }
+    x
+}
+
+/// Stack form of `fp_decode_digits`: significant digits, digit count and
+/// decimal point position for SQLite's `%!0.17g` formatting.
+fn fp_decode_digits_stack(magnitude: f64) -> ([u8; 32], usize, i32) {
+    let bits = magnitude.to_bits();
+    let mut e = ((bits >> 52) & 0x7ff) as i32;
+    let mut v = bits & 0x000f_ffff_ffff_ffff;
+    if e == 0 {
+        let shift = v.leading_zeros() as i32;
+        v <<= shift;
+        e = -1074 - shift;
+    } else {
+        v = (v << 11) | (1 << 63);
+        e -= 1086;
+    }
+
+    let p = 17 - fp_pow2_to_10(e + 63);
+    let product = u128::from(v) * u128::from(fp_power_of_ten(p));
+    let mut h = (product >> 64) as u64;
+    let shift = -(e + fp_pow10_to_2(p) + 2);
+    h >>= shift as u32;
+    let rounded = h.wrapping_add((h << 1) & 2) >> 1;
+
+    let mut digits = [0u8; 32];
+    let mut len = 0usize;
+    let mut rest = rounded;
+    while rest >= 10 {
+        digits[len] = (rest % 10) as u8;
+        len += 1;
+        rest /= 10;
+    }
+    digits[len] = rest as u8;
+    len += 1;
+    digits[..len].reverse();
+    let i_dp = len as i32 - p;
+    (digits, len, i_dp)
+}
+
+/// Formats a float into a stack buffer exactly like SQLite 3.55
+/// (`%!0.17g` with round-trip reduction), avoiding a heap allocation while
+/// evaluating `LIKE` on a stored REAL.
+#[allow(clippy::too_many_lines, clippy::float_cmp)]
+fn format_real_bytes(value: f64) -> StackText {
+    use std::fmt::Write as _;
+
+    let mut out = StackText::new();
+    if value.is_nan() {
+        out.push_bytes(b"NaN");
+        return out;
+    }
+    if value.is_infinite() {
+        out.push_bytes(if value > 0.0 { b"Inf" } else { b"-Inf" });
+        return out;
+    }
+    if value == 0.0 {
+        out.push_bytes(b"0.0");
+        return out;
+    }
+
+    let negative = value < 0.0;
+    let magnitude = value.abs();
+    let (mut digits, digits_len, mut i_dp) = fp_decode_digits_stack(magnitude);
+    let mut n = digits_len;
+
+    let round_trips = |prefix: u128, exponent: i32| -> bool {
+        let mut buffer = StackText::new();
+        write!(&mut buffer, "{prefix}e{exponent}")
+            .ok()
+            .and_then(|()| std::str::from_utf8(buffer.as_bytes()).ok())
+            .and_then(|text| text.parse::<f64>().ok())
+            .is_some_and(|parsed| parsed == magnitude)
+    };
+    let mut round = 17;
+    if digits[15] == 9 && digits[14] == 9 {
+        let mut jj = 14;
+        while jj > 0 && digits[jj - 1] == 9 {
+            jj -= 1;
+        }
+        let mut prefix: u128 = 0;
+        for &digit in &digits[..jj] {
+            prefix = prefix * 10 + u128::from(digit);
+        }
+        prefix += 1;
+        if round_trips(prefix, i_dp - jj as i32) {
+            round = jj + 1;
+        }
+    } else if i_dp >= n as i32 || (digits[15] == 0 && digits[14] == 0 && digits[13] == 0) {
+        let mut jj = 13;
+        while jj > 0 && digits[jj - 1] == 0 {
+            jj -= 1;
+        }
+        let mut prefix: u128 = 0;
+        for &digit in &digits[..jj] {
+            prefix = prefix * 10 + u128::from(digit);
+        }
+        if round_trips(prefix, i_dp - jj as i32) {
+            round = jj + 1;
+        }
+    }
+
+    n = round;
+    if n < digits_len && digits[n] >= 5 {
+        let mut j = n - 1;
+        loop {
+            digits[j] += 1;
+            if digits[j] <= 9 {
+                break;
+            }
+            digits[j] = 0;
+            if j == 0 {
+                for index in (0..digits_len).rev() {
+                    digits[index + 1] = digits[index];
+                }
+                digits[0] = 1;
+                n += 1;
+                i_dp += 1;
+                break;
+            }
+            j -= 1;
+        }
+    }
+    while n > 1 && digits[n - 1] == 0 {
+        n -= 1;
+    }
+
+    let digits = &digits[..n];
+    if negative {
+        out.push(b'-');
+    }
+
+    let exponent = i_dp - 1;
+    if !(-4..17).contains(&exponent) {
+        out.push(b'0' + digits[0]);
+        out.push(b'.');
+        if n > 1 {
+            for &digit in &digits[1..] {
+                out.push(b'0' + digit);
+            }
+        } else {
+            out.push(b'0');
+        }
+        out.push(b'e');
+        let _ = write!(
+            &mut out,
+            "{}{:02}",
+            if exponent < 0 { '-' } else { '+' },
+            exponent.abs()
+        );
+        return out;
+    }
+
+    if i_dp <= 0 {
+        out.push_bytes(b"0.");
+        for _ in 0..(-i_dp) {
+            out.push(b'0');
+        }
+        for &digit in digits {
+            out.push(b'0' + digit);
+        }
+    } else if i_dp as usize >= n {
+        for &digit in digits {
+            out.push(b'0' + digit);
+        }
+        for _ in 0..(i_dp as usize - n) {
+            out.push(b'0');
+        }
+        out.push_bytes(b".0");
+    } else {
+        for (index, &digit) in digits.iter().enumerate() {
+            if index == i_dp as usize {
+                out.push(b'.');
+            }
+            out.push(b'0' + digit);
+        }
+    }
+    out
 }
 
 /// Extracts an integer from raw serial types 1..=6, 8 and 9.
@@ -1509,4 +2150,184 @@ mod tests {
             "unexpected error: {error:?}"
         );
     }
+    fn exact_prefilter_for(sql: &str, layout: &ColumnLayout) -> RecordPrefilter {
+        let statement =
+            crate::sql::parser::parse_statement(&format!("SELECT * FROM t WHERE {sql}"))
+                .unwrap();
+        let crate::sql::ast::Statement::Select(select) = statement else {
+            panic!("expected a select");
+        };
+        let filter = crate::exec::vector::filter::Filter::compile(
+            select.filter.as_ref().unwrap(),
+            layout,
+        );
+        let prefilter = filter
+            .exact_prefilter(layout)
+            .unwrap_or_else(|| panic!("expected exact prefilter for `{sql}`"));
+        assert!(prefilter.is_exact());
+        prefilter
+    }
+
+    fn full_filter_keeps(sql: &str, layout: &ColumnLayout, row: &[Value]) -> bool {
+        let statement =
+            crate::sql::parser::parse_statement(&format!("SELECT * FROM t WHERE {sql}"))
+                .unwrap();
+        let crate::sql::ast::Statement::Select(select) = statement else {
+            panic!("expected a select");
+        };
+        let filter = crate::exec::vector::filter::Filter::compile(
+            select.filter.as_ref().unwrap(),
+            layout,
+        );
+        let batch = crate::exec::batch::Batch::from_rows(&[row.to_vec()]);
+        !filter.apply(&batch, layout).unwrap().is_empty()
+    }
+
+    #[test]
+    fn exact_like_real_formatting_matches_cli_text() {
+        for value in [
+            -5.0 / 15.0,
+            1.0 / 3.0,
+            2.0 / 3.0,
+            1.0 / 9.0,
+            1.0 / 7.0,
+            1.025_641_025_641_025_6,
+            49.47,
+            0.1,
+            0.0,
+            -0.0,
+            1.5,
+            2.0,
+            -2.25,
+            1e16,
+            1e17,
+            1e20,
+            1e-4,
+            1e-5,
+            5e-324,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let expected = Value::Real(value).to_cli_string();
+            let rendered = format_real_bytes(value);
+            assert_eq!(
+                std::str::from_utf8(rendered.as_bytes()).unwrap(),
+                expected,
+                "real={value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_prefilter_matches_full_filter_for_every_storage_class() {
+        let layout = ColumnLayout {
+            table: "t".to_owned(),
+            columns: vec!["a".to_owned(), "s".to_owned(), "b".to_owned()],
+            collations: vec![
+                crate::storage::record::Collation::Binary;
+                3
+            ],
+            affinities: vec![Affinity::Integer, Affinity::Text, Affinity::Numeric],
+            has_rowid: true,
+        };
+        let a_values = [
+            Value::Null,
+            Value::Integer(7),
+            Value::Integer(5),
+            Value::Integer(10),
+            Value::Integer(i64::MIN),
+            Value::Real(7.0),
+            Value::Real(10.5),
+            Value::Text("7".to_owned()),
+            Value::Text("abc".to_owned()),
+            Value::Blob(vec![7]),
+        ];
+        let s_values = [
+            Value::Null,
+            Value::Text("abc".to_owned()),
+            Value::Text("ABCtail".to_owned()),
+            Value::Text("ab\0tail".to_owned()),
+            Value::Text("é".to_owned()),
+            Value::Text(String::new()),
+            Value::Integer(123),
+            Value::Integer(-7),
+            Value::Real(1.5),
+            Value::Real(123.0),
+            Value::Real(1.0 / 9.0),
+            Value::Blob(b"abc".to_vec()),
+            Value::Blob(b"abc\0tail".to_vec()),
+            Value::Blob(vec![0xff]),
+        ];
+        let predicates = [
+            "a = 7",
+            "a != 7",
+            "a < 7",
+            "a <= 7",
+            "a > 7",
+            "a >= 7",
+            "7 < a",
+            "a = -9223372036854775808",
+            "a BETWEEN 3 AND 10",
+            "a NOT BETWEEN 3 AND 10",
+            "a BETWEEN 10 AND 3",
+            "a NOT BETWEEN 10 AND 3",
+            "b BETWEEN 3 AND 10",
+            "b NOT BETWEEN 3 AND 10",
+            "s LIKE 'ab%'",
+            "s LIKE 'abc'",
+            "s LIKE ''",
+            "s LIKE '123%'",
+            "a BETWEEN 3 AND 10 AND s LIKE 'ab%'",
+        ];
+        for sql in predicates {
+            let prefilter = exact_prefilter_for(sql, &layout);
+            for a in &a_values {
+                for s in &s_values {
+                    let row = vec![a.clone(), s.clone(), a.clone()];
+                    let payload = encode(&row);
+                    let expected = full_filter_keeps(sql, &layout, &row);
+                    let actual = prefilter.matches_exact(&payload, TextEncoding::Utf8).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "sql=`{sql}` a={a:?} s={s:?}"
+                    );
+                }
+            }
+            // Missing trailing columns decode as NULL.
+            for row in [
+                vec![],
+                vec![Value::Integer(7)],
+                vec![Value::Integer(7), Value::Text("abc".to_owned())],
+            ] {
+                let payload = encode(&row);
+                let expected = full_filter_keeps(sql, &layout, &row);
+                let actual = prefilter.matches_exact(&payload, TextEncoding::Utf8).unwrap();
+                assert_eq!(actual, expected, "sql=`{sql}` missing row={row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_prefilter_validates_inspected_text() {
+        let layout = ColumnLayout {
+            table: "t".to_owned(),
+            columns: vec!["a".to_owned(), "s".to_owned()],
+            collations: vec![crate::storage::record::Collation::Binary; 2],
+            affinities: vec![Affinity::Integer, Affinity::Text],
+            has_rowid: true,
+        };
+        let payload = manual_record(&[1, 15], &[7, 0x80]);
+        for sql in ["s LIKE 'a%'", "a = 7 AND s LIKE 'a%'"] {
+            let prefilter = exact_prefilter_for(sql, &layout);
+            let error = prefilter
+                .matches_exact(&payload, TextEncoding::Utf8)
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Unsupported("non-UTF-8 text")),
+                "sql=`{sql}` error={error:?}"
+            );
+        }
+    }
+
 }

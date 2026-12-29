@@ -1374,7 +1374,13 @@ fn prepare_vector_select(pager: &mut Pager, select: &Select) -> Result<Option<Ve
         return Ok(None);
     }
 
-    let decode_columns = vector_decode_columns(select, &info);
+    let exact_filter = pager.header().text_encoding == TextEncoding::Utf8
+        && select
+            .filter
+            .as_ref()
+            .and_then(|expr| compile_exact_prefilter(expr, &info, &layout))
+            .is_some();
+    let decode_columns = vector_decode_columns(select, &info, !exact_filter);
     Ok(Some(VectorSelectPlan {
         info,
         layout,
@@ -1491,7 +1497,11 @@ pub(in crate::exec) fn execute_select_streaming(
 /// unsupported expression, or a name that does not map to a declared column
 /// (such as a rowid pseudo-column). GROUP BY and ORDER BY aliases and
 /// ordinals are resolved before collecting their columns.
-fn vector_decode_columns(select: &Select, info: &TableInfo) -> Option<Vec<usize>> {
+fn vector_decode_columns(
+    select: &Select,
+    info: &TableInfo,
+    include_filter: bool,
+) -> Option<Vec<usize>> {
     #[derive(Default)]
     struct Collector {
         wildcard: bool,
@@ -1598,7 +1608,9 @@ fn vector_decode_columns(select: &Select, info: &TableInfo) -> Option<Vec<usize>
             SelectItem::Expr { expr, .. } => collector.add(expr),
         }
     }
-    if let Some(filter) = &select.filter {
+    if include_filter
+        && let Some(filter) = &select.filter
+    {
         collector.add(filter);
     }
     for expr in &select.group_by {
@@ -1637,11 +1649,10 @@ fn vector_decode_columns(select: &Select, info: &TableInfo) -> Option<Vec<usize>
 }
 
 /// Whether every column a prefilter inspects is a direct stored column of
-/// `info` that is decoded into the batch.
-fn prefilter_is_safe(
+/// `info` (not a rowid alias, default-filled or generated column).
+fn prefilter_columns_are_direct(
     info: &TableInfo,
     layout: &ColumnLayout,
-    decode_columns: Option<&[usize]>,
     prefilter: &RecordPrefilter,
 ) -> bool {
     if prefilter.is_empty() || info.without_rowid || info.vtab.is_some() {
@@ -1666,8 +1677,45 @@ fn prefilter_is_safe(
         column < info.columns.len()
             && !info.alias_indices.contains(&column)
             && !info.defaults.iter().any(|(target, _)| *target == column)
-            && decode_columns.is_none_or(|columns| columns.contains(&column))
     })
+}
+
+/// Whether every column a prefilter inspects is a direct stored column of
+/// `info` that is decoded into the batch.
+fn prefilter_is_safe(
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    decode_columns: Option<&[usize]>,
+    prefilter: &RecordPrefilter,
+) -> bool {
+    prefilter_columns_are_direct(info, layout, prefilter)
+        && prefilter.columns().all(|column| {
+            decode_columns.is_none_or(|columns| columns.contains(&column))
+        })
+}
+
+/// Whether an exact prefilter inspects only direct stored columns of `info`.
+///
+/// Exact prefilters evaluate filter-only columns straight from the raw record,
+/// so those columns do not need to be in `decode_columns`.
+fn prefilter_is_safe_exact(
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    prefilter: &RecordPrefilter,
+) -> bool {
+    prefilter.is_exact() && prefilter_columns_are_direct(info, layout, prefilter)
+}
+
+/// Compiles `expr` into an exact prefilter when it is safe to use against
+/// `info`.
+fn compile_exact_prefilter(
+    expr: &Expr,
+    info: &TableInfo,
+    layout: &ColumnLayout,
+) -> Option<RecordPrefilter> {
+    let filter = Filter::compile(expr, layout);
+    let prefilter = filter.exact_prefilter(layout)?;
+    prefilter_is_safe_exact(info, layout, &prefilter).then_some(prefilter)
 }
 
 pub(in crate::exec) fn vector_input(
@@ -1693,15 +1741,27 @@ pub(in crate::exec) fn vector_input(
     spec.batch_rows = DEFAULT_BATCH_ROWS;
     spec.decode_columns = decode_columns.map(<[usize]>::to_vec);
     let compiled_filter = filter.map(|expr| Filter::compile(expr, layout));
-    if let Some(filter) = compiled_filter.as_ref()
-        && let Some(prefilter) = filter.prefilter(layout)
-        && prefilter_is_safe(info, layout, decode_columns, &prefilter)
-    {
-        spec.prefilter = Some(prefilter);
+    let mut exact_authoritative = false;
+    if let Some(filter) = compiled_filter.as_ref() {
+        if crate::storage::record::current_text_encoding() == TextEncoding::Utf8
+            && let Some(prefilter) = filter.exact_prefilter(layout)
+            && prefilter_is_safe_exact(info, layout, &prefilter)
+        {
+            spec.prefilter = Some(prefilter);
+            exact_authoritative = true;
+        } else if let Some(prefilter) = filter.prefilter(layout)
+            && prefilter_is_safe(info, layout, decode_columns, &prefilter)
+        {
+            spec.prefilter = Some(prefilter);
+        }
     }
     Ok(VectorInput {
         scan: TableScan::new(spec),
-        filter: compiled_filter,
+        filter: if exact_authoritative {
+            None
+        } else {
+            compiled_filter
+        },
         layout: layout.clone(),
     })
 }
@@ -4170,6 +4230,7 @@ fn vector_order_limit(
     let borrowed_order_keys = boundary > 0
         && boundary <= MAX_HEAP_WINDOW
         && input.filter.is_none()
+        && select.filter.is_none()
         && encoding == TextEncoding::Utf8
         && specs.iter().all(|spec| spec.collation == Collation::Binary)
         && expressions
@@ -5071,6 +5132,102 @@ mod tests {
             direct_table_info(vec![column_def("a"), column_def("b")], Vec::new(), Vec::new());
         no_def.def = None;
         assert!(!prefilter_is_safe(&no_def, &plain_layout, None, &on_a));
+    }
+
+    #[test]
+    fn exact_filter_only_columns_are_pruned_from_decode() {
+        let info =
+            direct_table_info(vec![column_def("a"), column_def("b")], Vec::new(), Vec::new());
+        let layout = layout_for(&info);
+        let statement = crate::sql::parser::parse_statement(
+            "SELECT a FROM t WHERE b LIKE 'x%';",
+        )
+        .unwrap();
+        let crate::sql::ast::Statement::Select(select) = statement else {
+            panic!("expected a select");
+        };
+        let filter_expr = select.filter.as_ref().expect("where clause");
+        let exact = compile_exact_prefilter(filter_expr, &info, &layout)
+            .expect("exact prefilter for direct columns");
+        assert!(exact.is_exact());
+        assert!(prefilter_is_safe_exact(&info, &layout, &exact));
+        assert_eq!(
+            vector_decode_columns(&select, &info, !exact.is_exact()).unwrap(),
+            vec![0]
+        );
+        // The conservative decode set still materializes the WHERE column.
+        assert_eq!(
+            vector_decode_columns(&select, &info, true).unwrap(),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn exact_prefilter_prunes_bench_query_columns() {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        crate::exec::executor::execute_all(
+            &mut pager,
+            "CREATE TABLE bench(id INTEGER PRIMARY KEY, value INTEGER, text TEXT);\
+             INSERT INTO bench VALUES (1, 7, 'row 1'), (2, 10050, 'row 10'), (3, 20001, 'row 2');",
+        )
+        .expect("failed to seed memory db");
+        let parse = |sql: &str| {
+            let statement = crate::sql::parser::parse_statement(sql).unwrap();
+            let crate::sql::ast::Statement::Select(select) = statement else {
+                panic!("expected a select");
+            };
+            select
+        };
+
+        let count = parse("SELECT count(*) FROM bench WHERE value BETWEEN 10000 AND 20000;");
+        let plan = prepare_vector_select(&mut pager, &count)
+            .unwrap()
+            .expect("vector plan");
+        assert_eq!(plan.decode_columns, Some(Vec::new()));
+        let input = vector_input(
+            &plan.info,
+            &plan.layout,
+            count.filter.as_ref(),
+            plan.bounds,
+            plan.decode_columns.as_deref(),
+        )
+        .unwrap();
+        assert!(input.filter.is_none());
+
+        let wide = parse(
+            "SELECT count(*), sum(value) FROM bench \
+             WHERE text LIKE 'row 1%' AND value > 500;",
+        );
+        let plan = prepare_vector_select(&mut pager, &wide)
+            .unwrap()
+            .expect("vector plan");
+        assert_eq!(plan.decode_columns, Some(vec![1]));
+        let input = vector_input(
+            &plan.info,
+            &plan.layout,
+            wide.filter.as_ref(),
+            plan.bounds,
+            plan.decode_columns.as_deref(),
+        )
+        .unwrap();
+        assert!(input.filter.is_none());
+
+        let result = crate::exec::executor::execute(
+            &mut pager,
+            "SELECT count(*) FROM bench WHERE value BETWEEN 10000 AND 20000;",
+        )
+        .unwrap();
+        assert_eq!(result.rows, vec![vec![Value::Integer(1)]]);
+        let result = crate::exec::executor::execute(
+            &mut pager,
+            "SELECT count(*), sum(value) FROM bench \
+             WHERE text LIKE 'row 1%' AND value > 500;",
+        )
+        .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Value::Integer(1), Value::Integer(10050)]]
+        );
     }
 
     #[test]

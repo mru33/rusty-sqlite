@@ -254,6 +254,33 @@ impl Filter {
         RecordPrefilter::compile(&predicates)
     }
 
+    /// Compiles this filter into an exact raw-record prefilter.
+    ///
+    /// Like [`Filter::prefilter`], returns `Some` only when the entire
+    /// top-level `AND` conjunction consists of simple integer comparisons,
+    /// integer `BETWEEN`/`NOT BETWEEN` and ASCII `LIKE` prefix/exact matchers
+    /// on direct stored columns with compatible affinities. The returned
+    /// prefilter is marked exact: on the exact evaluation path it decides
+    /// every stored storage class (including NULL, missing trailing fields,
+    /// REAL, TEXT, BLOB and numeric-looking values) with SQLite's
+    /// three-valued logic, so a row passes if and only if the compiled filter
+    /// is `TRUE`.
+    ///
+    /// The same caller preconditions as [`Filter::prefilter`] apply, except
+    /// that an exact prefilter's columns do not need to be decoded into the
+    /// batch: the scan inspects them from the raw record payload. They still
+    /// must be direct stored columns (not rowid aliases, default-filled or
+    /// generated/computed columns), and the database text encoding must be
+    /// UTF-8 for `LIKE` exactness.
+    #[must_use]
+    pub fn exact_prefilter(&self, layout: &ColumnLayout) -> Option<RecordPrefilter> {
+        let mut predicates = Vec::new();
+        if !collect_prefilter(&self.predicate, layout, &mut predicates) {
+            return None;
+        }
+        RecordPrefilter::compile(&predicates).map(RecordPrefilter::into_exact)
+    }
+
     /// Evaluates the predicate for every row, keeping only TRUE.
     pub fn apply(&self, batch: &Batch, layout: &ColumnLayout) -> Result<Batch> {
         FILTER_SCRATCH.with(|cell| match cell.try_borrow_mut() {
