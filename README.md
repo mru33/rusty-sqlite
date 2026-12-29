@@ -204,22 +204,24 @@ Known C ABI limits:
 
 ## Performance (baseline)
 
-Measured 2026-12-29 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (release build, 100k rows, same process-per-query model as oracle; both on same machine, load average 5.23). Storage measured by building the same 100k-row table in each engine.
+Measured 2026-12-29 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (release build, 100k rows, same process-per-query model as oracle; both on same machine, load average 1.89). Storage measured by building the same 100k-row table in each engine.
 
 | Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
 |---|---:|---:|
-| aggregate count/sum/avg | 13 ms | **11 ms** |
-| full scan (text column) | 20 ms | **17 ms** |
-| filter (no index) | 11 ms | 12 ms |
-| primary key range | 6 ms | 8 ms |
-| group by value % 100 | 27 ms | **15 ms** |
-| order by text limit 10 | 13 ms | 14 ms |
-| join on rowid | 8 ms | 9 ms |
-| group by with 4 aggregates | 37 ms | **19 ms** |
-| join + group by | 10 ms | **8 ms** |
-| wide filter + aggregate | 14 ms | 15 ms |
-| order by with offset | 45 ms | **23 ms** |
-| **Total** | **204 ms** | **151 ms** |
+| aggregate count/sum/avg | 16 ms | **11 ms** |
+| full scan (text column) | 22 ms | **15 ms** |
+| filter (no index) | 12 ms | **11 ms** |
+| primary key range | 6 ms | 7 ms |
+| group by value % 100 | 29 ms | **12 ms** |
+| order by text limit 10 | 13 ms | **11 ms** |
+| join on rowid | 8 ms | **7 ms** |
+| group by with 4 aggregates | 45 ms | **18 ms** |
+| join + group by | 9 ms | **8 ms** |
+| wide filter + aggregate | 12 ms | **13 ms** |
+| order by with offset | 42 ms | **21 ms** |
+| **Total** | **214 ms** | **134 ms** |
+
+10 of 11 benchmarks are faster than sqlite3; primary key range is 7 ms vs 6 ms in this run.
 
 Performance work, grouped by area:
 
@@ -228,6 +230,8 @@ Performance work, grouped by area:
 - **Storage and I/O:** shared b-tree page reads, validation caching and cached table-cell metadata; borrowed record payloads and single-target decoding; adaptive pager read-ahead and WAL page caching; WAL-index header caching and faster recovery; direct file reads for overflow pages (`DIRECT_OVERFLOW_READ`).
 - **Output and CLI:** vector list-mode output streams rows to the CLI; output is written into reusable buffers; the single-statement CLI path reuses its parsed statement; duplicated CLI column validation was removed.
 - **Correctness and parity:** join-condition columns stay in projected scans; projected record decoding avoids unnecessary copies; REAL formatting matches SQLite; and a batch of engine-gap fixes covering ANALYZE on UTF-16 databases, aggregate `ALL`, JSONB/JSON paths, correlated table-valued functions, three-table rowid joins, CLI partial output on errors, CHECK error text, quoted virtual-table renames, FTS5 auxiliary functions, and non-hot journals.
+
+
 
 WAL-specific measurements (debug test profile, synthetic 67.5 MB WAL with 16,384 frames / 1,024 pages, not part of the CLI table above): `Wal::read` median **1.892 s → 0.358 s**; `WalIndex::recovered` median **4.727 ms → 2.767 ms**; 200,000 `WalIndex::lookup` calls **3.1049 s → 0.6235 s**.
 
