@@ -63,7 +63,7 @@ behaviour-oriented status notes.
 names, module names, pragma names, collations, dot-commands, output modes, and
 exported C API symbols (mean of per-area match rates).
 
-Current measured result: **98.6% weighted (767/775 names matched, 8 missing, 2 extra)**.
+Current measured result: **98.7% weighted (769/775 names matched, 6 missing, 2 extra)**.
 
 | Area | Matched | Total | % |
 |---|---:|---:|---:|
@@ -74,12 +74,11 @@ Current measured result: **98.6% weighted (767/775 names matched, 8 missing, 2 e
 | collation_list | 5 | 5 | 100.0% |
 | dot_commands | 67 | 67 | 100.0% |
 | output_modes | 25 | 25 | 100.0% |
-| c_api | 306 | 308 | 99.4% |
+| c_api | 308 | 308 | 100.0% |
 
 ### Why not 100%
 
-The remaining 8 missing names are 6 compile-option names plus 2 C API symbol
-names.
+The remaining 6 missing names are compile-option names.
 
 The 6 compile-option gaps are intentionally not reported because they are not
 truthful for this engine/build:
@@ -97,11 +96,6 @@ truthful for this engine/build:
 calling `sqlite3_result_subtype()` from a function not registered with
 `SQLITE_RESULT_SUBTYPE` raises an error.
 
-The 2 C API names missing from the parity scan are `sqlite3_mprintf` and
-`sqlite3_vmprintf`. Both are exported from `crates/rusty-sqlite-ffi/src/str.rs`
-through the `mprintf_shim!` macro, which the script’s `fn sqlite3_...` source
-grep does not match; this is a name-scan limitation, not an absent export.
-
 There are also 2 non-scoring extras: `COMPILER=rustc-...` (truthful compiler
 identity) and `toy` (an extra module name).
 
@@ -109,11 +103,9 @@ identity) and `toy` (an extra module name).
 
 - **High compatibility, not a proof of exact equivalence.** The parity score is a
   name-surface dashboard, not a formal proof that every SQLite behavior matches.
-- **C API name parity is near-complete, but not every C API entry point has
-  full SQLite behavior.** The script reports 306/308 because it does not
-  detect the two macro-generated exports `sqlite3_mprintf` and
-  `sqlite3_vmprintf`. Some recently added symbols are compatibility stubs that
-  return documented errors for unsupported subsystems (e.g. loadable
+- **C API name parity is complete (308/308), but not every C API entry point has
+  full SQLite behavior.** Some recently added symbols are compatibility stubs
+  that return documented errors for unsupported subsystems (e.g. loadable
   extensions/VFS registration/snapshot/rtree geometry callback surfaces).
 - **SQL behavior is validated by differential tests where covered.** The project
   uses the reference SQLite build as oracle; features are accepted when

@@ -177,8 +177,13 @@ probe_output_modes() {
 
 # The C ABI is measured from its source, independently of --ours.
 exported_c_api() {
-  grep -rhoE 'fn[[:space:]]+sqlite3_[a-zA-Z0-9_]+' "$FFI_SRC" 2>/dev/null |
-    sed -E 's/.*fn[[:space:]]+//' | LC_ALL=C sort -u
+  {
+    grep -rhoE 'fn[[:space:]]+sqlite3_[a-zA-Z0-9_]+' "$FFI_SRC" 2>/dev/null |
+      sed -E 's/.*fn[[:space:]]+//'
+    # Macro-generated exports such as mprintf_shim!(sqlite3_mprintf).
+    grep -rhoE 'mprintf_shim!\([[:space:]]*sqlite3_[a-zA-Z0-9_]+' "$FFI_SRC" 2>/dev/null |
+      sed -E 's/.*\([[:space:]]*//'
+  } | LC_ALL=C sort -u
 }
 
 printf 'oracle: %s\n' "$(sed -n 's/^version=//p' "$CAPS/oracle.txt" 2>/dev/null || true)"

@@ -8,7 +8,7 @@ Scope: practical estimate of behavioral parity and a work plan to close gaps, re
 
 | Signal | What it measures | Current result | Notes |
 |---|---|---:|---|
-| `scripts/parity.sh` | **Name-surface parity** (compile options, function names, modules, pragmas, collations, dot-commands, output modes, C API symbol names). Mean of per-area match rates. | **98.6% weighted (767/775 matched, 8 missing, 2 extra)** | Good for surface area; **not** behavioral correctness. |
+| `scripts/parity.sh` | **Name-surface parity** (compile options, function names, modules, pragmas, collations, dot-commands, output modes, C API symbol names). Mean of per-area match rates. | **98.7% weighted (769/775 matched, 6 missing, 2 extra)** | Good for surface area; **not** behavioral correctness. |
 | `COMPAT.md` | Coarse feature checklist (done/partial/open) backed by tests named in matrix. | **53 done / 0 partial / 0 open** | Coarse; a "done" row can still have edge-case gaps. |
 | Differential tests (`cargo test ...`) | Behavior compared to oracle/reference expectations for covered cases. | Many pass (targeted runs only in this session) | No single aggregated behavioral pass-rate reported. |
 | `scripts/gate.sh` | Full parity gate (intended for 100% parity claim). | **Not run** | Project rule: run only when 100% parity is reached; also expensive. |
@@ -24,14 +24,14 @@ Scope: practical estimate of behavioral parity and a work plan to close gaps, re
 | collation_list | 5 | 5 | 0 | 0 | 100.0% |
 | dot_commands | 67 | 67 | 0 | 0 | 100.0% |
 | output_modes | 25 | 25 | 0 | 0 | 100.0% |
-| c_api | 306 | 308 | 2 | 0 | 99.4% |
-| **TOTAL** | **767** | **775** | **8** | **2** | **98.6%** |
+| c_api | 308 | 308 | 0 | 0 | 100.0% |
+| **TOTAL** | **769** | **775** | **6** | **2** | **98.7%** |
 
 ## 2) Honest behavioral estimate
 
 There is **no proven single behavioral parity percentage** yet. Based on evidence:
 
-- **Surface/name parity:** 98.6% (measured).
+- **Surface/name parity:** 98.7% (measured).
 - **Coarse feature coverage:** 53/53 matrix rows marked done (coarse).
 - **Behavioral parity (estimate, not a gate result):**
   - **Core SQL semantics (covered areas): ~90-95%** confidence for common paths (SELECT/DML/DDL/transactions/indexes/triggers/views/CTEs/window basics/functions), because these have differential tests and active fixes.
@@ -56,8 +56,6 @@ Compile options were re-investigated one by one against this engine. Six remain 
 
 `STRICT_SUBTYPE` is implemented and reported by `PRAGMA compile_options`: calling `sqlite3_result_subtype()` from a function not registered with `SQLITE_RESULT_SUBTYPE` raises an error.
 
-C API names missing from the scan (2): `sqlite3_mprintf` and `sqlite3_vmprintf`. Both are exported via the `mprintf_shim!` macro in `crates/rusty-sqlite-ffi/src/str.rs`, which `scripts/parity.sh`'s `fn sqlite3_...` source grep does not match; this is a name-scan limitation, not an absent export.
-
 Extras (non-scoring): `COMPILER=rustc-...` (truthful), `toy` (extra module name).
 
 **Action:** keep truthful. The six options above stay absent until their real underlying mechanisms exist; `DIRECT_OVERFLOW_READ` is reported because the direct file-read path is implemented and tested. Accept the name-surface ceiling unless behavior is truly implemented.
@@ -75,7 +73,7 @@ Known example (confirmed earlier): alias resolution in WHERE/subquery contexts.
 
 ### C. C API: names complete, behavior partial
 
-`scripts/parity.sh` reports the C API area as 306/308 (99.4%) by symbol name. The two missing names (`sqlite3_mprintf`, `sqlite3_vmprintf`) are exported via the `mprintf_shim!` macro, which the script's source grep does not match. Beyond the name scan, some symbols are compatibility stubs.
+`scripts/parity.sh` reports the C API area as 308/308 (100.0%) by symbol name, including the `mprintf_shim!`-generated `sqlite3_mprintf` and `sqlite3_vmprintf`. Beyond the name scan, some symbols are compatibility stubs.
 
 Stub/limited surfaces (by design/current state): loadable extensions (`sqlite3_load_extension`, auto-extension), VFS registration/find, snapshot APIs, unlock notify, rtree geometry/query callbacks, carray bind, win32 directory setters, virtual-table helper APIs, `mprintf/vmprintf` limited behavior, etc.
 
@@ -119,7 +117,7 @@ CARGO_BUILD_JOBS=2 cargo test --test <targeted>   # targeted differential/behavi
 4. **Known-gap ledger**: maintain a list of confirmed behavioral mismatches with repro SQL/C API calls, expected oracle result, actual result, file owner.
 
 Suggested metric to publish:
-- `Name-surface parity`: 98.6% (measured)
+- `Name-surface parity`: 98.7% (measured)
 - `Feature-matrix rows`: 53/53 done (coarse)
 - `Behavioral differential suites`: X/Y passing (needs aggregation)
 - `Known confirmed behavioral gaps`: N (tracked list)
