@@ -174,7 +174,7 @@ cookie-keyed cache; `load_uncached` scans page 1 directly.
    the thread-local `SUBQUERY_CACHE`, keyed by the query's structure and
    `first_row_only`; `query_references_scope` decides cacheability.
    `EXISTS` gets an injected `LIMIT 1` (`inject_first_row_limit`). DML
-   subqueries are still eager (see `COMPAT.md`).
+   subqueries are still eager (see `docs/functional-parity-report.md`).
 6. **Plan.** The executor chooses access paths from statistics and provable
    properties: `rowid_bounds` pushes rowid ranges into `TableCursor::seek`,
    `best_index_range` picks an index from equality and range terms (using
@@ -301,8 +301,8 @@ Tests are the Rust ABI suites (`ffi_smoke`, `ffi_api`, `ffi_config`,
 `ffi_encoding`, `ffi_lifecycle`, `ffi_memory`, `ffi_s55`, `ffi_str`,
 `ffi_util`) and a C smoke test (`tests/smoke.c`).
 
-The surface covers 244 of the 308 `sqlite3_*` functions declared by the
-oracle's `sqlite3.h` (see the parity dashboard in `COMPAT.md`): connections, exec,
+The surface covers all 308 `sqlite3_*` function names declared by the
+oracle's `sqlite3.h` (see `docs/functional-parity-report.md`): connections, exec,
 prepare/step, bind/column access, the value/result callback surface, backup,
 blob I/O, `sqlite3_serialize`/`deserialize`, `sqlite3_db_config`, limits,
 interrupt, hooks, thread modes and UTF-16 accessors. Remaining limits: there
@@ -344,6 +344,5 @@ engine.
 
 ## Roadmap
 
-What is done and what is missing lives in [COMPAT.md](COMPAT.md) and
-[ROADMAP.md](ROADMAP.md); measured speed and storage work is in
-[PERFORMANCE.md](PERFORMANCE.md).
+What is done and what is missing is summarized in [README.md](README.md) and
+[docs/functional-parity-report.md](docs/functional-parity-report.md).

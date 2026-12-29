@@ -9,7 +9,6 @@ Scope: practical estimate of behavioral parity and a work plan to close gaps, re
 | Signal | What it measures | Current result | Notes |
 |---|---|---:|---|
 | `scripts/parity.sh` | **Name-surface parity** (compile options, function names, modules, pragmas, collations, dot-commands, output modes, C API symbol names). Mean of per-area match rates. | **98.7% weighted (769/775 matched, 6 missing, 2 extra)** | Good for surface area; **not** behavioral correctness. |
-| `COMPAT.md` | Coarse feature checklist (done/partial/open) backed by tests named in matrix. | **53 done / 0 partial / 0 open** | Coarse; a "done" row can still have edge-case gaps. |
 | Differential tests (`cargo test ...`) | Behavior compared to oracle/reference expectations for covered cases. | Many pass (targeted runs only in this session) | No single aggregated behavioral pass-rate reported. |
 | `scripts/gate.sh` | Full parity gate (intended for 100% parity claim). | **Not run** | Project rule: run only when 100% parity is reached; also expensive. |
 

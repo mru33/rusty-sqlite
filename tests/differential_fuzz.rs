@@ -7,7 +7,7 @@
 //! database state is compared by having the oracle dump every table, the
 //! `sqlite_schema` rows and `PRAGMA integrity_check`.
 //!
-//! The generator covers the SQL surface documented as done in `COMPAT.md`:
+//! The generator covers the SQL surface documented as done in `docs/functional-parity-report.md`:
 //! joins (comma/INNER/LEFT/RIGHT/FULL/NATURAL/USING/CROSS), CTEs (including
 //! recursive ones), windows, upserts, triggers, views, savepoints, pragmas,
 //! `WITHOUT ROWID` tables, collations and bound parameters. It also covers
@@ -1551,7 +1551,7 @@ fn field_equal(left: &str, right: &str) -> bool {
     if left == right {
         return true;
     }
-    // COMPAT.md documents that real-to-text output can differ in the last
+    // Real-to-text output can differ in the last
     // digit; compare numbers with a tolerance instead of as strings.
     match (left.parse::<f64>(), right.parse::<f64>()) {
         (Ok(a), Ok(b)) => (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0),

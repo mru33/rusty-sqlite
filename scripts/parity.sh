@@ -253,21 +253,6 @@ printf '%-16s %7s %7s %8s %6s\n' TOTAL "$total_matched" "$total_oracle" "$total_
 echo
 weighted=$(awk -v s="$rate_sum" -v n="$rate_count" 'BEGIN { printf "%.1f%%", n ? 100 * s / n : 0 }')
 echo "weighted parity: $weighted (mean of per-area match rates; each area weighs the same)"
-# The behaviour matrix is prose, not a name list: report its status counts for
-# context without folding them into the weighted score above.
-if [[ -f COMPAT.md ]]; then
-  awk -F'|' '
-    /^\|/ {
-      status = $3
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", status)
-      if (status == "Status" || status == "Matched" || status ~ /^-[-:]*$/ || status ~ /^[0-9]/) next
-      if (status ~ /^done/) done++
-      else if (status ~ /^partial/) partial++
-      else if (status != "") open++
-    }
-    END { printf "compat matrix (COMPAT.md): %d done, %d partial, %d open\n", done, partial, open }
-  ' COMPAT.md
-fi
 echo "gap lists written to $OUT/ (missing-<area>.txt, extra-<area>.txt)"
 
 if ((STRICT && dirty)); then

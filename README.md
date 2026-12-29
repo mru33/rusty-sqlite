@@ -53,8 +53,8 @@ specification: a feature is accepted only when a differential test passes.
 
 The FTS, R-Tree/Geopoly, `sqlite_stmt`/`bytecode` and `zipfile` extension
 modules are implemented; byte-range locking interoperable with a live `sqlite3`
-process is not. [COMPAT.md](COMPAT.md) has the exact matrix and the
-behaviour-oriented status notes.
+process is not. See [docs/functional-parity-report.md](docs/functional-parity-report.md)
+for the current parity picture and gap notes.
 
 ## Parity status
 
@@ -252,7 +252,5 @@ no rust/       reference SQLite (oracle): sqlite3, sqldiff, sqlite3_rsync
 
 ## Documentation
 
-- [COMPAT.md](COMPAT.md): feature matrix, test coverage, known gaps.
-- [ROADMAP.md](ROADMAP.md): remaining work.
-- [PERFORMANCE.md](PERFORMANCE.md): benchmark results and planned speed/storage work.
+- [docs/functional-parity-report.md](docs/functional-parity-report.md): measured name-surface parity, behavioral estimate and remaining gaps.
 - [ARCHITECTURE.md](ARCHITECTURE.md): module layering, file format, SQL pipeline.
