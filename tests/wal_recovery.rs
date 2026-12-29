@@ -1,5 +1,5 @@
 //! WAL recovery corners: torn tails, salt and page-number stops, checkpoints,
-//! journal-mode transitions, shared-memory refusal and savepoints.
+//! journal-mode transitions, shared-memory handling and savepoints.
 
 use std::{
     ffi::OsString,
@@ -344,20 +344,45 @@ fn journal_mode_transitions_are_reported_or_refused() {
 }
 
 #[test]
-fn open_rw_refuses_a_shared_memory_index() {
+fn open_rw_falls_back_to_read_only_for_a_shared_memory_index() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;
     }
     let dir = temp_dir("shm");
     let copy = oracle_wal_copy(&dir, "shm");
-    fs::write(shm_path(&copy), []).unwrap();
 
-    match Pager::open_rw(&copy) {
-        Err(Error::Unsupported(what)) => assert!(what.contains("shared-memory"), "got {what}"),
-        Err(err) => panic!("expected an unsupported error, got {err}"),
-        Ok(_) => panic!("open_rw must refuse a WAL database with a -shm index"),
-    }
+    // A syntactically valid foreign index that matches this WAL: even a
+    // matching index must not be taken over on open_rw.
+    let log = Wal::read(&copy, None).unwrap().unwrap();
+    WalIndex::recovered(&log).write(&copy).unwrap();
+    let shm_before = fs::read(shm_path(&copy)).unwrap();
+
+    let mut pager = Pager::open_rw(&copy)
+        .expect("open_rw should fall back to read-only for a foreign -shm");
+    assert!(
+        !pager.is_writable(),
+        "a foreign -shm must force read-only mode"
+    );
+    let observed: Vec<String> = executor::execute(&mut pager, "SELECT x FROM t ORDER BY x")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| row[0].to_cli_string())
+        .collect();
+    assert_eq!(observed, ["1", "2", "3"]);
+
+    let write = executor::execute(&mut pager, "INSERT INTO t VALUES (4)");
+    assert!(
+        matches!(&write, Err(Error::Message(message)) if message == "attempt to write a readonly database"),
+        "writing through a foreign -shm must be refused: {write:?}"
+    );
+    drop(pager);
+    assert_eq!(
+        fs::read(shm_path(&copy)).unwrap(),
+        shm_before,
+        "the foreign -shm must not be modified"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -379,13 +404,37 @@ fn a_foreign_shared_memory_index_does_not_block_readers() {
         .append(&other, &[(1, vec![1u8; 4096])], 1)
         .unwrap();
     WalIndex::recovered(&other_wal).write(&copy).unwrap();
+    let shm_before = fs::read(shm_path(&copy)).unwrap();
 
     // Readers ignore the foreign index and still see the WAL's rows.
     assert_eq!(read_column(&copy), ["1", "2", "3"]);
 
-    // Writers are refused while any index is present: without byte-range
-    // locks on the -shm file we cannot tell a live index from a stale one.
-    assert!(matches!(Pager::open_rw(&copy), Err(Error::Unsupported(_))));
+    // open_rw falls back to a read-only process-local view instead of taking
+    // over an index it does not own; the foreign -shm stays untouched.
+    let mut pager = Pager::open_rw(&copy)
+        .expect("open_rw should fall back to read-only for a foreign -shm");
+    assert!(
+        !pager.is_writable(),
+        "a foreign -shm must force read-only mode"
+    );
+    let observed: Vec<String> = executor::execute(&mut pager, "SELECT x FROM t ORDER BY x")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| row[0].to_cli_string())
+        .collect();
+    assert_eq!(observed, ["1", "2", "3"]);
+    let write = executor::execute(&mut pager, "INSERT INTO t VALUES (4)");
+    assert!(
+        matches!(&write, Err(Error::Message(message)) if message == "attempt to write a readonly database"),
+        "writing through a foreign -shm must be refused: {write:?}"
+    );
+    drop(pager);
+    assert_eq!(
+        fs::read(shm_path(&copy)).unwrap(),
+        shm_before,
+        "the foreign -shm must not be modified"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

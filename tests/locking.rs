@@ -347,8 +347,9 @@ fn hot_journal_is_safe_across_reopen() {
     let Err(err) = Pager::open(&crashed) else {
         panic!("a read-only open must refuse a hot journal");
     };
+    // The refusal matches the oracle's SQLITE_READONLY_ROLLBACK message.
     assert!(
-        matches!(err, Error::Unsupported(_)),
+        matches!(&err, Error::Message(message) if message == "attempt to write a readonly database"),
         "unexpected error: {err}"
     );
 

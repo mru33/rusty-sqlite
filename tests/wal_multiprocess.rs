@@ -381,7 +381,7 @@ fn sqlite3_reads_the_database_after_our_writers_exit() {
 }
 
 #[test]
-fn an_unowned_but_matching_index_is_refused_for_writing() {
+fn an_unowned_but_matching_index_falls_back_to_read_only() {
     let dir = temp_dir("unowned-index");
     let database = wal_database(&dir);
 
@@ -389,14 +389,40 @@ fn an_unowned_but_matching_index_is_refused_for_writing() {
     // matches the log: it could be live, so a writer must not take it over.
     let log = Wal::read(&database, None).unwrap().unwrap();
     WalIndex::recovered(&log).write(&database).unwrap();
+    let shm = wal::shm_path(&database);
+    let shm_before = fs::read(&shm).unwrap();
 
-    match Pager::open_rw(&database) {
-        Err(Error::Unsupported(what)) => {
-            assert!(what.contains("shared-memory"), "unexpected error: {what}");
-        }
-        Err(err) => panic!("expected an unsupported error, got {err}"),
-        Ok(_) => panic!("a writer must refuse an index it does not own"),
-    }
+    // open_rw falls back to a read-only process-local view instead of
+    // claiming an index it does not own.
+    let mut pager = Pager::open_rw(&database)
+        .expect("open_rw should fall back to read-only for an unowned -shm");
+    assert!(
+        !pager.is_writable(),
+        "an unowned -shm must force read-only mode"
+    );
+    let observed: Vec<i64> = executor::execute(&mut pager, "SELECT x FROM t ORDER BY x")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| match row[0] {
+            Value::Integer(value) => value,
+            ref other => panic!("unexpected value {other:?}"),
+        })
+        .collect();
+    assert_eq!(observed, [1, 2, 3]);
+
+    // Writing through the fallback is refused and leaves the index untouched.
+    let write = executor::execute(&mut pager, "INSERT INTO t VALUES (4)");
+    assert!(
+        matches!(&write, Err(Error::Message(message)) if message == "attempt to write a readonly database"),
+        "a writer must not take over an index it does not own: {write:?}"
+    );
+    drop(pager);
+    assert_eq!(
+        fs::read(&shm).unwrap(),
+        shm_before,
+        "the unowned -shm must not be modified"
+    );
 
     // A read-only connection still ignores the index and reads the WAL.
     assert_eq!(values(&database), [1, 2, 3]);

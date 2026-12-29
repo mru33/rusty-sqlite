@@ -1,8 +1,7 @@
 //! In-memory databases (`:memory:`): full read/write SQL, transactions,
-//! savepoints and VACUUM refusal without any file behind the pager.
+//! savepoints and VACUUM without any file behind the pager.
 
 use rusty_sqlite::{
-    error::Error,
     exec::executor::{self, QueryResult},
     storage::{pager::Pager, record::Value},
 };
@@ -133,16 +132,20 @@ fn savepoint_outside_a_transaction_commits_on_release() {
 }
 
 #[test]
-fn vacuum_is_refused_without_a_file() {
+fn vacuum_is_allowed_without_a_file() {
     let mut pager = memory();
     run(&mut pager, "CREATE TABLE t(a INTEGER)");
     run(&mut pager, "INSERT INTO t VALUES (1)");
 
-    let error = executor::execute(&mut pager, "VACUUM").unwrap_err();
-    assert!(matches!(error, Error::Unsupported(_)), "{error:?}");
-    assert!(error.to_string().contains("unnamed database"), "{error}");
+    // SQLite allows VACUUM on :memory:, and so does this engine.
+    run(&mut pager, "VACUUM");
+    assert_eq!(integers(&mut pager, "SELECT a FROM t ORDER BY a"), vec![1]);
     // The database is still usable afterwards.
-    assert_eq!(integers(&mut pager, "SELECT a FROM t"), vec![1]);
+    run(&mut pager, "INSERT INTO t VALUES (2)");
+    assert_eq!(
+        integers(&mut pager, "SELECT a FROM t ORDER BY a"),
+        vec![1, 2]
+    );
 }
 
 #[test]

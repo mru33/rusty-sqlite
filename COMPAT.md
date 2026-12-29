@@ -68,7 +68,7 @@ current source and checked-in tests.
 
 | Feature | Status | Covered by |
 | --- | --- | --- |
-| In-memory database (`Pager::open_memory`, CLI `:memory:`) | done: read/write SQL, transactions and savepoints with no file behind the pager; `VACUUM` refused; the CLI accepts `:memory:` and matches the reference shell | tests/memory_db.rs, tests/cli_parity.rs |
+| In-memory database (`Pager::open_memory`, CLI `:memory:`) | done: read/write SQL, transactions, savepoints and `VACUUM` with no file behind the pager; the CLI accepts `:memory:` and matches the reference shell | tests/memory_db.rs, tests/vacuum_memory.rs, tests/cli_parity.rs |
 | Fixture-backed databases | done while `fixtures/` is present: differential reads and writes against the oracle, plus an oracle `integrity_check` after read-only tests; each test skips when its fixture is missing | tests/fixture_db.rs, tests/reference_db.rs |
 
 ## Text encoding
@@ -158,9 +158,17 @@ binary understates the score.
 - File locking is a whole-file lock, not SQLite's byte-range locking
   protocol. rusty-sqlite processes coordinate with each other (shared
   readers, one WAL writer, checkpoint exclusion), but mixing them with a
-  `sqlite3` process on the same file is not safe. We refuse a `-shm` index we
-  cannot recognize as ours and matching the log; full interoperability would
-  need byte-range locks via `fcntl`/`LockFileEx` (unsafe FFI or a crate) and
+  live `sqlite3` process on the same file is not safe. When a WAL database
+  has a non-empty `-shm` index that is not rusty-sqlite's (a foreign
+  `sqlite3` index), `Pager::open_rw` and the CLI fall back to read-only:
+  reads work from a process-local index rebuilt from the WAL, writes and
+  checkpoints are refused, and the foreign `-shm` is left byte-for-byte
+  untouched. The reference `sqlite3` can read and write the same file, so
+  this read-only fallback is a deliberate divergence from oracle behavior.
+  An empty/headerless or corrupt `-shm` is treated as uninitialized and
+  recovered from the WAL (as SQLite does for a zeroed index), so an empty
+  `-shm` is not recognized as foreign. Full interoperability would need
+  byte-range locks via `fcntl`/`LockFileEx` (unsafe FFI or a crate) and
   SQLite's exact shared-memory protocol.
 - Several `PRAGMA` settings only configure other layers (the planner,
   result formatting, heap limits); they are stored and reported but not

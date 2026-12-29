@@ -742,8 +742,10 @@ fn read_only_open_refuses_a_hot_journal() {
     let Err(err) = Pager::open(&db) else {
         panic!("read-only open should refuse a hot journal");
     };
+    // Like the oracle's SQLITE_READONLY_ROLLBACK, refusing to roll back a hot
+    // journal on a read-only connection reports a write attempt.
     assert!(
-        matches!(&err, Error::Unsupported(_)),
+        matches!(&err, Error::Message(message) if message == "attempt to write a readonly database"),
         "unexpected error: {err}"
     );
 

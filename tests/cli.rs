@@ -210,6 +210,7 @@ fn cli_supports_dot_commands() {
     let (success, stdout, stderr) = run_cli(
         &db,
         "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT);\n\
+         INSERT INTO people(id, name) VALUES (1, 'ann');\n\
          .tables\n\
          .schema people\n\
          .headers on\n\
@@ -220,15 +221,15 @@ fn cli_supports_dot_commands() {
     assert!(success, "stderr: {stderr}");
     assert!(stdout.contains("people"), "stdout: {stdout}");
     assert!(stdout.contains("CREATE TABLE people"), "stdout: {stdout}");
-    assert!(stdout.contains("id|name"), "stdout: {stdout}");
+    assert!(stdout.contains("id|name\n1|ann"), "stdout: {stdout}");
 
     let count = Command::new("no rust/sqlite3")
         .arg(&db)
         .arg("SELECT count(*) FROM people;")
         .output()
         .expect("failed to run the reference sqlite3");
-    // .quit stopped before the INSERT.
-    assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "0");
+    // .quit stopped before the final INSERT.
+    assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "1");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
