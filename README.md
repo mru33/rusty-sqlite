@@ -174,30 +174,30 @@ the page size and reserved space. The CLI uses it for `:memory:`.
 
 ## Performance (baseline)
 
-Measured 2026-12-29 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` on commit `a2a6da4` (release build, 100k rows, same process-per-query model as oracle; both on same machine, load average 0.49). Storage measured by building the same 100k-row table in each engine.
+Measured 2026-12-29 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` on commit `2a96a16` (release build, 100k rows, same process-per-query model as oracle; both on same machine, load average 5.23). Storage measured by building the same 100k-row table in each engine.
 
 | Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
 |---|---:|---:|
-| aggregate count/sum/avg | 10 ms | 12 ms |
-| full scan (text column) | 16 ms | **15 ms** |
-| filter (no index) | 8 ms | 12 ms |
-| primary key range | 4 ms | 5 ms |
-| group by value % 100 | 22 ms | **12 ms** |
-| order by text limit 10 | 11 ms | **11 ms** |
-| join on rowid | 8 ms | **5 ms** |
-| group by with 4 aggregates | 33 ms | **16 ms** |
-| join + group by | 10 ms | **7 ms** |
-| wide filter + aggregate | 10 ms | 12 ms |
-| order by with offset | 39 ms | **22 ms** |
-| **Total** | **171 ms** | **129 ms** |
+| aggregate count/sum/avg | 13 ms | **11 ms** |
+| full scan (text column) | 20 ms | **17 ms** |
+| filter (no index) | 11 ms | 12 ms |
+| primary key range | 6 ms | 8 ms |
+| group by value % 100 | 27 ms | **15 ms** |
+| order by text limit 10 | 13 ms | 14 ms |
+| join on rowid | 8 ms | 9 ms |
+| group by with 4 aggregates | 37 ms | **19 ms** |
+| join + group by | 10 ms | **8 ms** |
+| wide filter + aggregate | 14 ms | 15 ms |
+| order by with offset | 45 ms | **23 ms** |
+| **Total** | **204 ms** | **151 ms** |
 
-Recent behavior-neutral wins: bounded ORDER BY+LIMIT top-N (`bd7ec17`), streamed/projected table scans (`1a558bd`), vectorized grouped-aggregate ORDER BY path (`select.rs`), join-condition projection fix (`42aa0f5`), single-key group-by fast path (`e1f30c7`), shared btree page reads (`3391588`), lazy ORDER BY+LIMIT projection (`5f77750`), WAL index header caching/recovery (`5d251aa`), CLI output/statement-splitting reductions (`7823883`), ORDER BY window selection (`d44cb60`), GROUP BY direct hash keys/scope reuse (`4ba8553`), rowid join direct probe with projected decode (`b8d01c7`), btree validation bitmap/payload fast path (`8a4c8d6`), direct vector scan columns/projected column sharing (`c000bad`), expression/LIKE fast paths (`8793ad7`), pager read-ahead/WAL page cache (`4199e92`), compiled vector aggregate keys/arguments (`5c1fec9`), projected record decode without field clones (`1f849e9`), vector ORDER BY LIMIT (`76ace4c`), consuming vector projections (`464ebb3`), fused rowid joins into vector aggregates (`022f749`), hash joins (`933160b`, `0f7044c`), streaming vector list output (`0314745`), single-target record decode fast paths (`aebfe97`), shared grouping/SumState helpers (`cdb51f6`, `7551970`), borrowed ORDER BY/join specialization (`3b5fda8`), CLI open-error parity (`af9b2f1`), btree cell validation/record decode tuning (`0cdb66c`), shared modulo/group hash helpers (`9be849f`), fused scan prefilter validation (`53a4379`), bulk single-column RowSink handoff (`8015490`), DIRECT_OVERFLOW_READ (`19b6264`), missing-trailing-column prefilter regression coverage (`094282d`), and behavioral parity fixes for ANALYZE UTF-16, aggregate ALL, JSONB/JSON paths, correlated TVFs, three-table rowid joins, and CLI partial output (`a2a6da4`).
+Performance work, grouped by area:
 
-
-
-
-
-
+- **Query execution:** bounded ORDER BY+LIMIT top-N (`bd7ec17`), vectorized ORDER BY+LIMIT and borrowed key comparisons (`76ace4c`, `3e5febd`), direct GROUP BY keys and dense modulo keys (`4ba8553`, `535fc12`), compiled vector aggregate keys/arguments (`5c1fec9`, `3d43f6e`), fused rowid joins into vector aggregates (`022f749`, `4a09863`), and fused keyless aggregate folding (`2a96a16`).
+- **Scanning and filtering:** streamed/projected table scans (`1a558bd`, `0dcf1f5`), direct vector scan columns (`c000bad`), exact raw-record prefilters for scalar/vector scans (`b017b09`, `8075b9e`, `11fec95`), hash joins (`933160b`, `0f7044c`), and expression/LIKE fast paths (`8793ad7`, `24221f3`).
+- **Storage and I/O:** shared btree page reads and validation caches (`3391588`, `8a4c8d6`, `7d251c9`), borrowed record payloads and single-target decode (`aebfe97`, `0cdb66c`), pager read-ahead and WAL page cache (`4199e92`, `e202152`), WAL index header caching/recovery (`5d251aa`), and truthful `DIRECT_OVERFLOW_READ` (`19b6264`).
+- **Output and CLI:** streaming vector list output (`0314745`), direct output buffers and statement reuse (`7823883`, `53dab5a`, `8015490`, `f317451`), and removal of duplicated CLI validation (`48acc2b`).
+- **Correctness/parity fixes that also changed hot paths:** join-condition projection (`42aa0f5`), projected record decode (`1f849e9`), SQLite REAL formatting (`41321cb`), and the engine-gap parity batch (`a2a6da4`, `44e7c30`, `ae7ba12`).
 
 WAL-specific measurements (debug test profile, synthetic 67.5 MB WAL with 16,384 frames / 1,024 pages, not part of the CLI table above): `Wal::read` median **1.892 s → 0.358 s**; `WalIndex::recovered` median **4.727 ms → 2.767 ms**; 200,000 `WalIndex::lookup` calls **3.1049 s → 0.6235 s**.
 
