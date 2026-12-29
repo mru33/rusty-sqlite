@@ -7,7 +7,7 @@
 //! database state is compared by having the oracle dump every table, the
 //! `sqlite_schema` rows and `PRAGMA integrity_check`.
 //!
-//! The generator covers the SQL surface documented as done in `docs/functional-parity-report.md`:
+//! The generator covers the SQL surface documented as done in `README.md`:
 //! joins (comma/INNER/LEFT/RIGHT/FULL/NATURAL/USING/CROSS), CTEs (including
 //! recursive ones), windows, upserts, triggers, views, savepoints, pragmas,
 //! `WITHOUT ROWID` tables, collations and bound parameters. It also covers

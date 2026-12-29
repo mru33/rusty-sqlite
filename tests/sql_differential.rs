@@ -913,7 +913,7 @@ fn resolved_gaps_match_reference_sqlite() {
 
 /// Cases we know we do not match yet. Kept ignored instead of asserting the
 /// wrong output, so enabling one is a deliberate act after fixing the gap.
-/// See the known-gap notes in `docs/functional-parity-report.md`.
+/// See the known-gap notes in `README.md`.
 #[test]
 #[ignore = "known gap: blob-to-text CAST of invalid UTF-8 keeps replacement characters instead of the raw byte string"]
 fn known_gaps_differ_from_reference_sqlite() {

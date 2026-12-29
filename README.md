@@ -53,8 +53,7 @@ specification: a feature is accepted only when a differential test passes.
 
 The FTS, R-Tree/Geopoly, `sqlite_stmt`/`bytecode` and `zipfile` extension
 modules are implemented; byte-range locking interoperable with a live `sqlite3`
-process is not. See [docs/functional-parity-report.md](docs/functional-parity-report.md)
-for the current parity picture and gap notes.
+process is not. See [Behavioral parity](#behavioral-parity) below for the current parity picture and gap notes.
 
 ## Parity status
 
@@ -113,25 +112,42 @@ identity) and `toy` (an extra module name).
   covered cases.
 - **Known limitation examples:** WAL byte-range locking interoperable with a
   live `sqlite3` process is not implemented; some C ABI surfaces are partial by
-  design (see `crates/rusty-sqlite-ffi/README.md`).
+  design (see the C ABI crate below).
 
 So: rusty-sqlite is intended to be functionally close to SQLite on supported
 surfaces, but it should **not** be assumed to behave exactly like SQLite in
 every edge case until parity/gate coverage proves it.
+
+### Behavioral parity
+
+Name-surface parity is only the API ceiling; behavioral parity is validated separately by differential tests against `./no rust/sqlite3` (SQLite 3.55.0).
+
+- **There is no proven 100% behavioral parity percentage yet.** An engineering estimate (not a gate result) is ~90-95% for covered common SQL semantics and ~80-90% when including the long tail of edge cases, C ABI semantics and storage interop.
+- **`scripts/gate.sh` has deliberately not been run as a 100% claim.** It is reserved for when parity is actually complete.
+- **Coverage exists for every area:** >2,000 integration tests plus 400+ unit tests, differential fuzzing, oracle-backed write tests, and the SQLLogicTest harness.
+- **Known remaining gaps:**
+  - `CAST(blob AS TEXT)` and `BLOB || TEXT` cannot represent invalid UTF-8 text losslessly because `Value::Text` is a Rust `String` (tracked by one ignored differential test).
+  - Live-process WAL byte-range lock interoperability with a `sqlite3` process is not implemented. Foreign `-shm` files are left untouched and opened read-only; see Locking and WAL interop below.
+  - Some C ABI symbols are compatibility stubs or partial surfaces (e.g. VFS registration, loadable extensions, snapshot hooks, rtree geometry callbacks, nonzero subtype propagation).
+  - Long-tail SQLite edge cases may still differ; differential tests are the acceptance mechanism.
+- **SQLLogicTest corpus:** the official corpus is optional (`scripts/fetch-slt.sh`; run with `SLT_CORPUS=1`). See Testing below.
 
 ## Build and test
 
 Requires Rust 1.89 or newer (edition 2024).
 
 ```sh
-cargo build
+cargo build --release
 cargo test
 ```
 
-Differential and oracle-backed tests use `no rust/sqlite3` and skip cleanly when it is absent.
+Differential and oracle-backed tests use `no rust/sqlite3` and skip cleanly when it is absent. There is no CI workflow by project rule; the same checks run locally with `cargo test` or the compose wrappers below.
 
-There is no CI workflow by project rule; the same checks run locally with
-`cargo test` or through the compose wrappers below.
+```sh
+CARGO_BUILD_JOBS=2 bash scripts/check-no-deps.sh   # enforce zero dependencies
+CARGO_BUILD_JOBS=2 bash scripts/parity.sh          # name-surface parity report
+CARGO_BUILD_JOBS=2 bash scripts/bench.sh           # performance benchmark
+```
 
 ## Usage
 
@@ -171,6 +187,20 @@ Each statement outside an explicit transaction commits on success; `execute_with
 `Pager::open_memory()` opens a private in-memory database with no file,
 journal or WAL; `Pager::open_memory_with(page_size, reserved_space)` chooses
 the page size and reserved space. The CLI uses it for `:memory:`.
+
+## C ABI crate
+
+`crates/rusty-sqlite-ffi` exposes the engine as a SQLite-compatible C ABI (rlib, cdylib, staticlib; header: `crates/rusty-sqlite-ffi/include/rusty_sqlite3.h`). It is the only crate in the repository allowed to use `unsafe`; the engine crate sets `unsafe_code = "forbid"`.
+
+It exports all **308/308** `sqlite3_*` function names from SQLite 3.55.0's `sqlite3.h`, covering connections, prepare/step, bindings, values/results, backup, blob I/O, serialization, db_config/limits, interrupt/hooks, mutexes, printf helpers and UTF-16 accessors.
+
+Known C ABI limits:
+- Column metadata is available after the first `sqlite3_step`; declared types and per-column origin are not tracked.
+- Dynamic user-defined aggregates/window functions are registered but not driven by the executor; built-in aggregates are used.
+- Pointer values do not cross into the engine (`sqlite3_bind_pointer` stores a side-channel, `sqlite3_value_pointer` returns NULL).
+- There is no VFS registration surface; some exported symbols are documented compatibility stubs.
+- The heap-limit APIs are advisory atomics only (no SQLite memsys).
+- Session/backup/blob features cover documented subsets; see source doc comments in the crate.
 
 ## Performance (baseline)
 
@@ -249,8 +279,92 @@ no rust/       reference SQLite (oracle): sqlite3, sqldiff, sqlite3_rsync
 ```
 
 `no rust/` is the pinned reference SQLite (the compatibility and benchmark judge), never linked into the build; `scripts/fetch-sqlite.sh` fetches it.
+## Architecture
 
-## Documentation
+### Layering
 
-- [docs/functional-parity-report.md](docs/functional-parity-report.md): measured name-surface parity, behavioral estimate and remaining gaps.
-- [ARCHITECTURE.md](ARCHITECTURE.md): module layering, file format, SQL pipeline.
+```
+src/main.rs            CLI: argument handling, REPL, dot-commands, output modes
+src/exec/              query executor
+  executor.rs           core types and module wiring
+  dispatch.rs           execute/execute_all entry points, statement framing
+  query/                 SELECT: from, join, group, window, order, compound,
+                          limits, subquery, names, collation, expr
+  dml/                    INSERT/UPDATE/DELETE, conflict/UPSERT, FK actions
+  ddl/                    CREATE/DROP table, index, view, trigger; ALTER
+  eval.rs                 expression evaluation (SubqueryHooks, RowContext)
+  eval/functions/       scalar functions: string, math, json, geopoly, rtree, date, misc
+  vtab/                   virtual tables: json_each/json_tree, generate_series,
+                          dbstat, tables_used, rtree/rtree_i32, geopoly
+  vector/                 batch operators: scan, filter, project, aggregate
+  batch.rs                Batch: columnar rows + selection vector
+  accumulator.rs        incremental aggregate state
+  trigger.rs params.rs pragma.rs vacuum.rs alter.rs sequence.rs datetime.rs values.rs
+src/sql/               SQL front end
+  lexer.rs               tokenize() -> tokens with byte offsets
+  parser.rs              statement/table/index/view/trigger parsers
+  ast.rs                  Statement, Query, Select, Expr, TableDef, ...
+src/storage/           file format
+  pager/                  Pager core + header, cache, journal, wal_index,
+                          locks, attach, vacuum, memory, ptrmap
+  vfs/                    whole-file locking and std file backend
+  wal.rs                  write-ahead log reader/appender
+  btree.rs btree_write.rs  b-tree read cursors and mutation
+  record.rs varint.rs keyinfo.rs  record encoding, varints, key comparison
+  table.rs schema.rs free.rs  table scans, sqlite_schema, page freeing
+```
+
+Dependency direction: `main -> exec -> sql/storage`, `exec -> storage`, and `storage` depends only on `error` and std. `crates/rusty-sqlite-ffi` sits above the engine and is the only crate allowed to use `unsafe`.
+
+### File format and storage
+
+- **Pages/header:** fixed-size pages 512..65536 (power of two); page 1 starts with SQLite's 100-byte header (`pager::Header::parse`). UTF-8 and UTF-16LE/BE databases are decoded on read and encoded on write; values stay UTF-8 in memory.
+- **Pager:** owns the file, header, page cache, dirty set, optional rollback journal and optional WAL. Cache entries are `Rc<Vec<u8>>` with clock eviction; dirty pages are never evicted. Writes are journaled, staged and reach the file on commit. Hot rollback journals are recovered on open.
+- **WAL:** `Wal::read` snapshots committed frames (checksum chain, salts, database-size field); `Wal::append` writes frames and auto-checkpoints. The WAL-index (`-shm`) is coordinated between rusty-sqlite processes with whole-file locks and an ownership marker. A foreign/non-owned valid `-shm` is left untouched: opens fall back to read-only, and writes/checkpoints are refused.
+- **B-tree:** `Cursor`/`TableCursor`/`IndexCursor` read table and index pages, assembling local and overflow payloads with cycle detection and borrowing cached page slices for local cells. `BtreeWriter` performs inserts/deletes, splits and merges.
+- **Records/schema:** `Value` is NULL/INTEGER/REAL/TEXT/BLOB; `record.rs` implements SQLite serial-type encoding, affinities, collations, projected decoding and raw-field access. `schema.rs` reads `sqlite_schema` through a cookie-keyed cache.
+- **Transactions:** statement isolation uses implicit transactions or the hidden `__rusty_statement__` savepoint; explicit `BEGIN`/`COMMIT`/`ROLLBACK` and savepoints snapshot the cache, dirty set, header and pending FK checks.
+- **Attach/TEMP/memory:** up to 10 attached databases with multi-database transactions; a TEMP schema that shadows main/attached; `Pager::open_memory` databases with no file, journal or WAL.
+
+### SQL pipeline
+
+1. **Lex and parse:** `lexer::tokenize` produces tokens with byte offsets; `parser::parse_statement(s)` builds the AST.
+2. **Bind parameters:** `params::Params` and `bind_parameters` substitute literals for `?`, `?NNN`, `:name`, `@name`, `$name`.
+3. **Statement framing:** transaction control runs directly; other statements get an implicit transaction or the hidden statement savepoint.
+4. **Normalize:** expand views, resolve CTEs, and resolve select-list aliases for GROUP BY/HAVING/ORDER BY.
+5. **Subqueries:** `eval::SubqueryHooks` plus `RowContext` outer scopes; uncorrelated subqueries are memoized in `SUBQUERY_CACHE`.
+6. **Plan:** `rowid_bounds` pushes rowid ranges into `TableCursor::seek`; `best_index_range`, `equality_probe`, `order_index` and join probe planning choose access paths (using `ANALYZE` statistics when present); `EXPLAIN QUERY PLAN` reports the same choices.
+7. **Execute (scalar):** load/filter/join/group/window/sort/limit, including compound selects.
+8. **Vectorized fast path:** `try_vector_select` accepts safe single-table plans and builds `TableScan -> optional exact/conservative prefilter and Filter -> Project or HashAggregate` pipelines (`src/exec/vector/`). `RUSTY_VECTOR=off` disables it; both paths must produce identical results. Fused rowid-join aggregate and streaming list output use strict guards with scalar fallback.
+9. **Writes:** DML paths apply affinity, generated columns, STRICT checks, constraints, indexes, b-tree maintenance, conflict/UPSERT/RETURNING, triggers and foreign keys. DDL handles CREATE/DROP/ALTER, schemas, indexes, views, triggers and virtual-table shadows.
+
+### Invariants
+
+- **SQLite file compatibility:** files we write must pass the reference `PRAGMA integrity_check` and remain readable by `sqlite3`.
+- **Oracle-validated behavior:** the reference `sqlite3` in `no rust/` is the judge; differential tests skip cleanly if it is missing.
+- **No dependencies, no engine `unsafe`:** enforced by `Cargo.toml` lints and `scripts/check-no-deps.sh`; the FFI crate is the only `unsafe` boundary.
+- **Robustness:** arbitrary input must return an error, never panic or corrupt a file.
+
+### Locking and WAL interoperability
+
+Rust std exposes whole-file advisory locks (`File::lock`/`lock_shared`), not SQLite's fcntl byte-range locks.
+Rusty-sqlite coordinates its own processes with whole-file locks on the database, WAL and `-shm` files.
+Mixing with a live `sqlite3` process is therefore still not supported for writes/checkpoints.
+A valid foreign `-shm` is never claimed or modified: read access is allowed (in-memory WAL index rebuild), writes/checkpoints are refused.
+Full live-interop would need an audited unsafe VFS implementing SQLite's byte-range and shared-memory locking protocol.
+
+### Extending and testing
+
+- **New statement:** add an `ast::Statement` variant, parse it in `parser::parse_statement`, dispatch in `executor::execute_statement`, and update `may_write`/`is_transaction_control` (+ `params::bind_statement` if parameterized).
+- **New scalar function:** add to `eval::scalar_function` and `executor::is_scalar_function`.
+- **New aggregate:** update `eval::is_aggregate`, `parser::is_aggregate_function`, `accumulator::Accumulator`, and route through `executor::aggregate`/`aggregate_values`; vector paths reuse canonical aggregate state.
+- **New window function:** add a `WindowKind`, register in `WINDOW_ONLY_FUNCTIONS`, validate in `window_kind`, compute in `WindowRun::compute_partition`.
+
+Tests:
+- **Unit tests:** `#[cfg(test)]` modules in storage, SQL and exec files.
+- **Differential/oracle tests:** `tests/sql_differential.rs`, `tests/reference_db.rs`, `tests/differential_fuzz.rs`, `tests/write_path.rs`.
+- **Topic suites:** `tests/*.rs` (joins, window, triggers, foreign keys, WITHOUT ROWID, STRICT, generated columns, ALTER, vacuum, WAL/journal, pragmas, encoding, CLI, planner, vector, aggregate, JSON, rtree, geopoly, etc.).
+- **Fuzz:** `tests/fuzz.rs` (seeded random SQL + parser token soup, checking no panics, integrity, in-memory model); `FUZZ_SEED`/`FUZZ_ROUNDS` control scope.
+- **SQLLogicTest:** bundled `tests/slt/*.test` run with `cargo test --test sqllogictest`; the official corpus (`scripts/fetch-slt.sh`, `tests/slt/corpus/`) is run with `SLT_CORPUS=1` (lenient) or `SLT_CORPUS_STRICT=1` (strict). `SLT_CORPUS_FILTER=<path>` restricts files; `SLT_CORPUS_DONE=<file>` resumes a long run. The harness renders `I` integer conversion, `R` three-decimal real, `T` text, and `NULL`, and supports `rowsort`, `valuesort`, `nosort`, labels, `hash-threshold` and MD5 lines.
+- **C ABI tests:** Rust ABI suites under `crates/rusty-sqlite-ffi/tests/` plus `tests/smoke.c`; run with `cargo test --manifest-path crates/rusty-sqlite-ffi/Cargo.toml`.
+
