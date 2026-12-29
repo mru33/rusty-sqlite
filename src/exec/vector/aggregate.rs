@@ -320,9 +320,7 @@ fn fold_extreme(
 #[inline]
 fn fold_sum_rows(state: &mut SumState, reader: &ColumnReader<'_>, rows: usize) {
     if reader.identity {
-        for value in reader.column.iter().take(rows) {
-            state.step_fast(value);
-        }
+        state.fold_values(&reader.column[..rows.min(reader.column.len())]);
     } else {
         for &physical in reader.selection.iter().take(rows) {
             let value = reader
@@ -1137,10 +1135,62 @@ impl HashAggregate {
         let key_width = self.key_ops.len();
         let encoding = self.encoding;
         let selection = batch.selection();
-        let identity = selection
-            .iter()
-            .enumerate()
-            .all(|(index, &physical)| physical as usize == index);
+        // The selection is strictly increasing, so it is the identity
+        // exactly when it covers every physical row.
+        let identity = selection.len() == batch.physical_len();
+
+        if key_width == 0 {
+            if self.groups.is_empty() {
+                push_group(
+                    &mut self.groups,
+                    &mut self.accumulators,
+                    &self.aggregates,
+                    Vec::new(),
+                    None,
+                )?;
+            }
+            let agg_ops = &self.agg_ops;
+            let accumulators = &mut self.accumulators;
+            for (op, column) in agg_ops.iter().zip(accumulators.iter_mut()) {
+                match op {
+                    ValueExpr::Star => match column {
+                        AccumulatorColumn::Count(counts) => counts[0] += rows as i64,
+                        column => {
+                            for _ in 0..rows {
+                                column.step(0, &Value::Integer(1), encoding);
+                            }
+                        }
+                    },
+                    ValueExpr::Column(column_index) => {
+                        let reader = ColumnReader::new(batch, *column_index, selection, identity);
+                        fold_column_rows(column, &reader, rows, encoding);
+                    }
+                    ValueExpr::ModConst(column_index, divisor) => {
+                        let reader = ColumnReader::new(batch, *column_index, selection, identity);
+                        if reader.identity {
+                            for raw in reader.column.iter().take(rows) {
+                                let value = eval_mod(raw, *divisor);
+                                column.step(0, &value, encoding);
+                            }
+                        } else {
+                            for &physical in reader.selection.iter().take(rows) {
+                                let raw = reader
+                                    .column
+                                    .get(physical as usize)
+                                    .unwrap_or(&NULL_VALUE);
+                                let value = eval_mod(raw, *divisor);
+                                column.step(0, &value, encoding);
+                            }
+                        }
+                    }
+                    ValueExpr::General(_) => {
+                        unreachable!("fast path has no general aggregate expressions");
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         let key_readers: Vec<Option<ColumnReader<'_>>> = self
             .key_ops
             .iter()
@@ -1161,62 +1211,6 @@ impl HashAggregate {
                 _ => None,
             })
             .collect();
-
-        if key_width == 0 {
-            if self.groups.is_empty() {
-                push_group(
-                    &mut self.groups,
-                    &mut self.accumulators,
-                    &self.aggregates,
-                    Vec::new(),
-                    None,
-                )?;
-            }
-            let agg_ops = &self.agg_ops;
-            let accumulators = &mut self.accumulators;
-            for (agg_index, (op, column)) in agg_ops.iter().zip(accumulators.iter_mut()).enumerate()
-            {
-                let reader = agg_readers[agg_index].as_ref();
-                match op {
-                    ValueExpr::Star => match column {
-                        AccumulatorColumn::Count(counts) => counts[0] += rows as i64,
-                        column => {
-                            for _ in 0..rows {
-                                column.step(0, &Value::Integer(1), encoding);
-                            }
-                        }
-                    },
-                    ValueExpr::Column(_) => {
-                        if let Some(reader) = reader {
-                            fold_column_rows(column, reader, rows, encoding);
-                        }
-                    }
-                    ValueExpr::ModConst(_, divisor) => {
-                        if let Some(reader) = reader {
-                            if reader.identity {
-                                for raw in reader.column.iter().take(rows) {
-                                    let value = eval_mod(raw, *divisor);
-                                    column.step(0, &value, encoding);
-                                }
-                            } else {
-                                for &physical in reader.selection.iter().take(rows) {
-                                    let raw = reader
-                                        .column
-                                        .get(physical as usize)
-                                        .unwrap_or(&NULL_VALUE);
-                                    let value = eval_mod(raw, *divisor);
-                                    column.step(0, &value, encoding);
-                                }
-                            }
-                        }
-                    }
-                    ValueExpr::General(_) => {
-                        unreachable!("fast path has no general aggregate expressions");
-                    }
-                }
-            }
-            return Ok(());
-        }
 
         let mut group_indices = std::mem::take(&mut self.group_indices);
         group_indices.clear();

@@ -259,6 +259,30 @@ impl SumState {
         }
     }
 
+    /// Folds a dense slice of values, keeping the integer fast path in
+    /// locals while the input stays integral.
+    #[inline]
+    pub(crate) fn fold_values(&mut self, values: &[Value]) {
+        let mut start = 0;
+        if !self.approx {
+            let mut integer_sum = self.integer_sum;
+            let mut count = self.count;
+            while let Some(Value::Integer(integer)) = values.get(start) {
+                let Some(sum) = integer_sum.checked_add(*integer) else {
+                    break;
+                };
+                integer_sum = sum;
+                count += 1;
+                start += 1;
+            }
+            self.integer_sum = integer_sum;
+            self.count = count;
+        }
+        for value in &values[start..] {
+            self.step_fast(value);
+        }
+    }
+
     #[inline]
     pub(crate) fn step(&mut self, value: &Value) {
         match value {
