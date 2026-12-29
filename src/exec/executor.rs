@@ -38,6 +38,8 @@ use crate::{
 
 use super::accumulator::Accumulator;
 
+use super::batch::Batch;
+
 use super::eval::{self, RowContext, SubqueryHooks, TableRow};
 
 use super::params::{Params, bind_parameters};
@@ -70,6 +72,9 @@ mod dispatch;
 mod dml;
 #[path = "plan.rs"]
 mod plan;
+// The batch-level streaming entry points in `query::select` are kept for
+// internal callers, while executor uses the partial-row wrapper in this module.
+#[allow(dead_code)]
 #[path = "query/mod.rs"]
 mod query;
 #[path = "vtab/mod.rs"]
@@ -293,7 +298,7 @@ fn stream_or_buffer(
     let result = if never_streams {
         execute_select(pager, select).map(StreamingOutcome::Buffered)
     } else {
-        match execute_select_streaming(pager, select, sink) {
+        match execute_select_streaming_rows(pager, select, sink) {
             Ok(Some(())) => Ok(StreamingOutcome::Streamed),
             Ok(None) => execute_select(pager, select).map(StreamingOutcome::Buffered),
             Err(err) => Err(err),
@@ -305,6 +310,398 @@ fn stream_or_buffer(
     };
     pager.leave_statement();
     result
+}
+
+/// The validated inputs for streaming a single-table SELECT into a sink.
+struct RowStreamPlan {
+    info: TableInfo,
+    layout: ColumnLayout,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+    decode_columns: Option<Vec<usize>>,
+    aggregate_query: bool,
+    has_limit: bool,
+}
+
+/// Runs a SELECT through the streaming vectorized path, delivering rows to
+/// `sink` before any runtime error that a later row raises.
+///
+/// Returns `None` before calling `sink` whenever the query is outside the
+/// streaming fast path, so the caller can execute the ordinary path once.
+/// This mirrors `execute_select_streaming`; the difference is that a batch
+/// whose projection or filter fails is retried row by row so rows evaluated
+/// before the failing row still reach the sink.
+fn execute_select_streaming_rows(
+    pager: &mut Pager,
+    select: &Select,
+    sink: &mut dyn RowSink,
+) -> Result<Option<()>> {
+    check_join_tables(&select.from)?;
+    if !vector_enabled() {
+        return Ok(None);
+    }
+    let Some(plan) = prepare_row_stream(pager, select)? else {
+        return Ok(None);
+    };
+    if plan.aggregate_query || plan.has_limit {
+        return Ok(None);
+    }
+    let Some(expressions) = vector_item_expressions(select, &plan.info, false) else {
+        return Ok(None);
+    };
+    let columns = output_columns(&vector_source(&plan.info), select)?;
+    let project = Project::new(expressions);
+    let mut input = vector_input(
+        &plan.info,
+        &plan.layout,
+        select.filter.as_ref(),
+        plan.bounds,
+        plan.decode_columns.as_deref(),
+    )?;
+
+    sink.columns(&columns)?;
+    while let Some(scanned) = input.scan.next_batch(pager)? {
+        let batch = match &input.filter {
+            Some(filter) => match filter.apply(&scanned, &input.layout) {
+                Ok(filtered) => {
+                    drop(scanned);
+                    filtered
+                }
+                Err(first_err) => {
+                    for logical in 0..scanned.len() {
+                        let single = scanned.take(&[logical as u32]);
+                        let filtered = match filter.apply(&single, &input.layout) {
+                            Ok(filtered) => filtered,
+                            Err(err) => return Err(err),
+                        };
+                        if !filtered.is_empty() {
+                            project_batch_with_partial_rows(&project, &input.layout, &filtered, sink)?;
+                        }
+                    }
+                    return Err(first_err);
+                }
+            },
+            None => scanned,
+        };
+        project_batch_with_partial_rows(&project, &input.layout, &batch, sink)?;
+    }
+    Ok(Some(()))
+}
+
+/// Projects one batch, falling back to row-at-a-time projection when the
+/// batch projection raises a runtime error, so earlier rows are delivered.
+fn project_batch_with_partial_rows(
+    project: &Project,
+    layout: &ColumnLayout,
+    batch: &Batch,
+    sink: &mut dyn RowSink,
+) -> Result<()> {
+    match project.apply(batch, layout) {
+        Ok(projected) => deliver_projected(projected, sink),
+        Err(first_err) => {
+            for logical in 0..batch.len() {
+                let single = batch.take(&[logical as u32]);
+                let projected = match project.apply(&single, layout) {
+                    Ok(projected) => projected,
+                    Err(err) => return Err(err),
+                };
+                deliver_projected(projected, sink)?;
+            }
+            Err(first_err)
+        }
+    }
+}
+
+/// Delivers one projected batch to the sink using the bulk path when the
+/// single-column batch has an identity selection.
+fn deliver_projected(projected: Batch, sink: &mut dyn RowSink) -> Result<()> {
+    if projected.width() == 1 && projected.len() == projected.physical_len() {
+        sink.column(projected.physical_column(0).unwrap_or(&[]))
+    } else {
+        projected.for_each_row(|row| sink.row(row))
+    }
+}
+
+/// Runs the vectorized single-table SELECT shape checks once.
+///
+/// Returns `None` whenever anything is outside the fast path, so the caller
+/// can fall back to buffered execution.
+#[allow(clippy::too_many_lines)]
+fn prepare_row_stream(pager: &mut Pager, select: &Select) -> Result<Option<RowStreamPlan>> {
+    if select.with.is_some()
+        || select.distinct
+        || !select.window_defs.is_empty()
+        || select.from.len() != 1
+    {
+        return Ok(None);
+    }
+    let aggregate_query = is_aggregate_query(select);
+    let has_limit = select.limit.is_some() || select.offset.is_some();
+    if has_limit && aggregate_query {
+        return Ok(None);
+    }
+    if !select.order_by.is_empty() && !aggregate_query && !has_limit {
+        return Ok(None);
+    }
+    if has_limit && select.order_by.is_empty() {
+        return Ok(None);
+    }
+    let table_ref = &select.from[0];
+    if table_ref
+        .schema
+        .as_deref()
+        .is_some_and(|schema| !schema.eq_ignore_ascii_case("main"))
+    {
+        return Ok(None);
+    }
+    if !matches!(table_ref.source, TableSource::Table(_))
+        || table_ref.join != JoinKind::Plain
+        || !matches!(table_ref.constraint, JoinConstraint::None)
+        || !table_ref.column_aliases.is_empty()
+        || table_ref.indexed_by.is_some()
+    {
+        return Ok(None);
+    }
+    if table_ref.schema.is_none() {
+        let name = table_ref.table_name().unwrap_or_default();
+        if name.eq_ignore_ascii_case("sqlite_temp_schema")
+            || name.eq_ignore_ascii_case("sqlite_temp_master")
+            || temp_has_object(pager, name)?
+        {
+            return Ok(None);
+        }
+        for index in 0..pager.attached_databases().len() {
+            if let Some(sub) = pager.attached_mut(index)
+                && schema_has_object(sub, name)?
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let Ok(info) = table_info(pager, table_ref) else {
+        return Ok(None);
+    };
+    if info.without_rowid || info.vtab.is_some() {
+        return Ok(None);
+    }
+    if info
+        .def
+        .as_ref()
+        .is_some_and(|def| def.columns.iter().any(|column| column.generated.is_some()))
+    {
+        return Ok(None);
+    }
+
+    if !select.items.iter().all(|item| match item {
+        SelectItem::Wildcard(qualifier) => qualifier
+            .as_deref()
+            .is_none_or(|qualifier| qualifier.eq_ignore_ascii_case(&info.name)),
+        SelectItem::Expr { expr, .. } => vector_expr_supported(expr, &info),
+    }) || select
+        .filter
+        .as_ref()
+        .is_some_and(|expr| !vector_expr_supported(expr, &info))
+        || select.group_by.iter().any(|expr| {
+            resolve_order_expr(expr, select)
+                .map(|resolved| !vector_expr_supported(&resolved, &info))
+                .unwrap_or(true)
+        })
+        || select
+            .having
+            .as_ref()
+            .is_some_and(|expr| !vector_expr_supported(expr, &info))
+    {
+        return Ok(None);
+    }
+
+    let layout = ColumnLayout {
+        table: info.name.clone(),
+        columns: info.columns.clone(),
+        collations: info.collations.clone(),
+        affinities: info.affinities.clone(),
+        has_rowid: !info.without_rowid,
+    };
+    if select
+        .filter
+        .as_ref()
+        .is_some_and(|filter| or_probes(filter, &info, None).is_some())
+    {
+        return Ok(None);
+    }
+    let bounds = select
+        .filter
+        .as_ref()
+        .and_then(|filter| rowid_bounds(filter, &info));
+    if bounds.is_none()
+        && select
+            .filter
+            .as_ref()
+            .is_some_and(|filter| best_index_range(filter, &info, None, None).is_some())
+    {
+        return Ok(None);
+    }
+    let needed = NeededColumns::collect(select);
+    if preferred_covering_index(&info, &needed, select.filter.as_ref()).is_some() {
+        return Ok(None);
+    }
+
+    let decode_columns = row_stream_decode_columns(select, &info);
+    Ok(Some(RowStreamPlan {
+        info,
+        layout,
+        bounds,
+        decode_columns,
+        aggregate_query,
+        has_limit,
+    }))
+}
+
+/// Physical columns referenced by a streamed single-table SELECT.
+///
+/// Returns `None` when every column has to be decoded: a wildcard, an
+/// unsupported expression, or a name that does not map to a declared column
+/// (such as a rowid pseudo-column).
+fn row_stream_decode_columns(select: &Select, info: &TableInfo) -> Option<Vec<usize>> {
+    #[derive(Default)]
+    struct Collector {
+        wildcard: bool,
+        unsupported: bool,
+        names: std::collections::BTreeSet<String>,
+    }
+
+    impl Collector {
+        fn add(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Column { name, .. } => {
+                    if name == "*" {
+                        self.wildcard = true;
+                    } else {
+                        self.names.insert(name.clone());
+                    }
+                }
+                Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => {}
+                Expr::Unary { expr, .. }
+                | Expr::Parenthesized(expr)
+                | Expr::Collate { expr, .. }
+                | Expr::Cast { expr, .. } => self.add(expr),
+                Expr::Binary { left, right, .. } => {
+                    self.add(left);
+                    self.add(right);
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    self.add(expr);
+                    self.add(low);
+                    self.add(high);
+                }
+                Expr::InList { expr, list, .. } => {
+                    self.add(expr);
+                    for item in list {
+                        self.add(item);
+                    }
+                }
+                Expr::Function { args, order_by, .. } => {
+                    for arg in args {
+                        if let Expr::Column { name, .. } = arg
+                            && name == "*"
+                        {
+                            continue;
+                        }
+                        self.add(arg);
+                    }
+                    for term in order_by {
+                        self.add(&term.expr);
+                    }
+                }
+                Expr::Like {
+                    expr,
+                    pattern,
+                    escape,
+                } => {
+                    self.add(expr);
+                    self.add(pattern);
+                    if let Some(escape) = escape {
+                        self.add(escape);
+                    }
+                }
+                Expr::Case {
+                    base,
+                    whens,
+                    else_expr,
+                } => {
+                    if let Some(base) = base {
+                        self.add(base);
+                    }
+                    for (when, then) in whens {
+                        self.add(when);
+                        self.add(then);
+                    }
+                    if let Some(else_expr) = else_expr {
+                        self.add(else_expr);
+                    }
+                }
+                Expr::Raise { message, .. } => {
+                    if let Some(message) = message {
+                        self.add(message);
+                    }
+                }
+                Expr::Filter { function, filter } => {
+                    self.add(function);
+                    self.add(filter);
+                }
+                Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::InSubquery { .. }
+                | Expr::InTable { .. }
+                | Expr::Row(_)
+                | Expr::Window { .. } => self.unsupported = true,
+            }
+        }
+    }
+
+    let mut collector = Collector::default();
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard(_) => collector.wildcard = true,
+            SelectItem::Expr { expr, .. } => collector.add(expr),
+        }
+    }
+    if let Some(filter) = &select.filter {
+        collector.add(filter);
+    }
+    for expr in &select.group_by {
+        match resolve_order_expr(expr, select) {
+            Ok(resolved) => collector.add(&resolved),
+            Err(_) => return None,
+        }
+    }
+    if let Some(having) = &select.having {
+        collector.add(having);
+    }
+    for term in &select.order_by {
+        match resolve_order_expr(&term.expr, select) {
+            Ok(resolved) => collector.add(&resolved),
+            Err(_) => return None,
+        }
+    }
+    if !select.window_defs.is_empty() {
+        collector.unsupported = true;
+    }
+    if collector.wildcard || collector.unsupported {
+        return None;
+    }
+
+    let mut columns = Vec::with_capacity(collector.names.len());
+    for name in &collector.names {
+        let index = info
+            .columns
+            .iter()
+            .position(|column| column.eq_ignore_ascii_case(name))?;
+        columns.push(index);
+    }
+    columns.sort_unstable();
+    columns.dedup();
+    Some(columns)
 }
 
 fn execute_select_streaming_guarded(

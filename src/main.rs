@@ -546,6 +546,7 @@ fn run_statement_inner(
                 ) {
                     Ok(outcome) => outcome,
                     Err(err) => {
+                        sink.finish();
                         settings.error_context_sql = Some(statement.to_owned());
                         return Err(err);
                     }
@@ -554,6 +555,7 @@ fn run_statement_inner(
                 match executor::execute_streaming_with_params(pager, statement, &params, &mut sink) {
                     Ok(outcome) => outcome,
                     Err(err) => {
+                        sink.finish();
                         settings.error_context_sql = Some(statement.to_owned());
                         return Err(err);
                     }
@@ -1458,6 +1460,8 @@ fn run_input<R: BufRead>(
         // A dot-command is only recognised at the start of an untrimmed
         // line: an indented ".tables" is SQL, like the reference shell.
         if buffer.trim().is_empty() && line.starts_with('.') {
+            // Dot-command scripts use the buffered output fallback.
+            settings.stream_list_output = false;
             read_check_heredoc(&line, input, settings)?;
             echo_input(settings, &line);
             match dot_command(&line, pager, settings) {
@@ -1903,6 +1907,7 @@ fn repl(pager: &mut Pager, path: &str) -> rusty_sqlite::Result<i32> {
     let mut settings = Settings {
         db_filename: path.to_owned(),
         interactive,
+        stream_list_output: true,
         ..Settings::default()
     };
     let (result, errors) = run_input(&mut input, pager, &mut settings, interactive, 0)?;

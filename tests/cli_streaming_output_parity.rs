@@ -581,36 +581,19 @@ fn runtime_error_after_rows_matches_oracle() {
     let dir = TempDir::new("runtime-error-after-rows");
     let db = make_fixture(dir.path(), "data.db");
 
-    // Known intentional output divergence: this query emits rows 1 and 2 and
-    // then raises `integer overflow` on row 3. The reference shell writes the
-    // rows it already produced (`1\n2\n`) before reporting the error, while
-    // ours writes nothing on stdout. `run_statement_inner` renders streaming
-    // rows into `ListRowRenderer`'s buffer and only calls `finish()` after
-    // `execute_streaming_with_params` succeeds (src/cli/modes.rs,
-    // `ListRowRenderer::finish`; src/main.rs, `run_statement_inner`), so a
-    // statement that fails mid-result intentionally produces no partial
-    // output. Both shells exit with code 1 and print the same stderr
-    // diagnostic for the given invocation form (argv uses "Error in 2nd
-    // command line argument: integer overflow", stdin uses "Error near line 1:
-    // integer overflow").
+    // This query emits rows 1 and 2 and then raises `integer overflow` on
+    // row 3. Like the reference shell, rows produced before the runtime error
+    // are written to stdout (`1\n2\n`), the error is reported on stderr and
+    // the process exits with code 1.
     let sql = "SELECT CASE WHEN id > 2 THEN abs(-9223372036854775808) ELSE id END FROM items;";
     let ours_argv = run_argv(cli(), &db, &[sql], None);
     let reference_argv = run_argv(REFERENCE_SHELL, &db, &[sql], None);
-    assert_eq!(
-        ours_argv.code,
-        reference_argv.code,
-        "argv runtime error after rows: exit code differs"
-    );
+    assert_same_outcome("argv runtime error after rows", &ours_argv, &reference_argv);
     assert_eq!(ours_argv.code, Some(1));
-    assert_eq!(
-        ours_argv.stderr, reference_argv.stderr,
-        "argv runtime error after rows: stderr differs"
-    );
     assert!(!ours_argv.stderr.is_empty());
-    assert!(
-        ours_argv.stdout.is_empty(),
-        "argv runtime error after rows: expected no partial stdout, got {:?}",
-        String::from_utf8_lossy(&ours_argv.stdout)
+    assert_eq!(
+        ours_argv.stdout, b"1\n2\n",
+        "rows produced before the runtime error must be printed"
     );
     assert_eq!(
         reference_argv.stdout, b"1\n2\n",
@@ -620,34 +603,23 @@ fn runtime_error_after_rows_matches_oracle() {
     let script = format!("{sql}\n");
     let ours_stdin = run_stdin(cli(), &db, script.as_bytes(), None);
     let reference_stdin = run_stdin(REFERENCE_SHELL, &db, script.as_bytes(), None);
-    assert_eq!(
-        ours_stdin.code,
-        reference_stdin.code,
-        "stdin runtime error after rows: exit code differs"
-    );
+    assert_same_outcome("stdin runtime error after rows", &ours_stdin, &reference_stdin);
     assert_eq!(ours_stdin.code, Some(1));
-    assert_eq!(
-        ours_stdin.stderr, reference_stdin.stderr,
-        "stdin runtime error after rows: stderr differs"
-    );
     assert!(!ours_stdin.stderr.is_empty());
-    assert!(
-        ours_stdin.stdout.is_empty(),
-        "stdin runtime error after rows: expected no partial stdout, got {:?}",
-        String::from_utf8_lossy(&ours_stdin.stdout)
+    assert_eq!(
+        ours_stdin.stdout, b"1\n2\n",
+        "rows produced before the runtime error must be printed"
     );
     assert_eq!(
         reference_stdin.stdout, b"1\n2\n",
         "reference shell is expected to print rows produced before the error"
     );
 
-    // The streaming argv path and the buffered stdin path must agree with
-    // each other (both produce no partial output; the stderr prefix differs
-    // only because sqlite3 reports the input source).
+    // The streaming argv path and the stdin path must agree with each other
+    // on exit code and stdout (the stderr prefix differs only because sqlite3
+    // reports the input source).
     assert_eq!(ours_argv.code, ours_stdin.code);
     assert_eq!(ours_argv.stdout, ours_stdin.stdout);
-    assert!(ours_argv.stdout.is_empty());
-    assert!(ours_stdin.stdout.is_empty());
 }
 
 #[test]
@@ -659,52 +631,44 @@ fn runtime_error_after_rows_on_large_result_matches_oracle() {
     let dir = TempDir::new("runtime-error-large");
     let db = make_big_fixture(dir.path(), "big.db");
 
-    // Same intentional divergence as `runtime_error_after_rows_matches_oracle`:
-    // the reference shell prints the first 10 rows (`1\n` .. `10\n`) before the
-    // runtime error, while our streaming renderer buffers rendered rows and
-    // writes them only after statement success, so stdout is empty. Exit code
-    // and stderr still match the reference exactly.
+    // Like the reference shell, the first 10 rows (`1\n` .. `10\n`) are
+    // printed before the runtime error; exit code and stderr also match.
     let sql =
         "SELECT CASE WHEN id > 10 THEN abs(-9223372036854775808) ELSE id END FROM big;";
     let ours_argv = run_argv(cli(), &db, &[sql], None);
     let reference_argv = run_argv(REFERENCE_SHELL, &db, &[sql], None);
-    assert_eq!(
-        ours_argv.code, reference_argv.code,
-        "argv runtime error after 10 rows: exit code differs"
+    assert_same_outcome(
+        "argv runtime error after 10 rows",
+        &ours_argv,
+        &reference_argv,
     );
     assert_eq!(ours_argv.code, Some(1));
-    assert_eq!(
-        ours_argv.stderr, reference_argv.stderr,
-        "argv runtime error after 10 rows: stderr differs"
-    );
     assert!(!ours_argv.stderr.is_empty());
-    assert!(
-        ours_argv.stdout.is_empty(),
-        "argv runtime error after 10 rows: expected no partial stdout, got {:?}",
-        String::from_utf8_lossy(&ours_argv.stdout)
+    assert_eq!(
+        ours_argv.stdout,
+        b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
+        "rows produced before the runtime error must be printed"
     );
     assert_eq!(
-        reference_argv.stdout, b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
+        reference_argv.stdout,
+        b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
         "reference shell is expected to print rows produced before the error"
     );
 
     let script = format!("{sql}\n");
     let ours_stdin = run_stdin(cli(), &db, script.as_bytes(), None);
     let reference_stdin = run_stdin(REFERENCE_SHELL, &db, script.as_bytes(), None);
-    assert_eq!(
-        ours_stdin.code, reference_stdin.code,
-        "stdin runtime error after 10 rows: exit code differs"
+    assert_same_outcome(
+        "stdin runtime error after 10 rows",
+        &ours_stdin,
+        &reference_stdin,
     );
     assert_eq!(ours_stdin.code, Some(1));
-    assert_eq!(
-        ours_stdin.stderr, reference_stdin.stderr,
-        "stdin runtime error after 10 rows: stderr differs"
-    );
     assert!(!ours_stdin.stderr.is_empty());
-    assert!(
-        ours_stdin.stdout.is_empty(),
-        "stdin runtime error after 10 rows: expected no partial stdout, got {:?}",
-        String::from_utf8_lossy(&ours_stdin.stdout)
+    assert_eq!(
+        ours_stdin.stdout,
+        b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
+        "rows produced before the runtime error must be printed"
     );
     assert_eq!(
         reference_stdin.stdout,
@@ -712,11 +676,9 @@ fn runtime_error_after_rows_on_large_result_matches_oracle() {
         "reference shell is expected to print rows produced before the error"
     );
 
-    // Streaming argv and buffered stdin paths agree on exit code and stdout.
+    // The streaming argv path and the stdin path agree on exit code and stdout.
     assert_eq!(ours_argv.code, ours_stdin.code);
     assert_eq!(ours_argv.stdout, ours_stdin.stdout);
-    assert!(ours_argv.stdout.is_empty());
-    assert!(ours_stdin.stdout.is_empty());
 }
 
 #[test]

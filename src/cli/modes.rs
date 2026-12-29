@@ -2775,8 +2775,9 @@ fn print_list_like(
 
 /// Renders list-mode rows incrementally for a streaming statement.
 ///
-/// Rows are buffered as rendered bytes and written by [`Self::finish`], so
-/// execution errors still produce no partial output. Headers and row counts
+/// Rows are buffered as rendered bytes and written by [`Self::finish`].
+/// Callers invoke `finish` on both success and error so rows produced before a
+/// runtime error still reach stdout, matching sqlite3. Headers and row counts
 /// are not rendered; callers only use this for headerless, row-count-free
 /// list output.
 pub struct ListRowRenderer<'a> {
