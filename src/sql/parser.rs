@@ -3248,11 +3248,14 @@ impl<'a> Parser<'a> {
             return self.syntax("near \"(\": syntax error");
         }
         let distinct = self.eat_keyword(Keyword::Distinct);
+        // `ALL` is the default aggregate mode. It is accepted anywhere
+        // `DISTINCT` could appear, but not after it, and `*` cannot follow it.
+        let all = !distinct && self.eat_keyword(Keyword::All);
         let mut args = Vec::new();
         let mut order_by = Vec::new();
         if !self.eat_punct(Punct::RParen) {
             if self.eat_punct(Punct::Star) {
-                if distinct {
+                if distinct || all {
                     return self.syntax("near \"*\": syntax error");
                 }
                 args.push(Expr::Column {
