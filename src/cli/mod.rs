@@ -280,29 +280,26 @@ fn validate_select_columns(
     select: &Select,
     scans: &[ValidationScan<'_>],
 ) -> rusty_sqlite::Result<()> {
-    let aliases: Vec<&str> = select
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            SelectItem::Expr {
-                alias: Some(alias), ..
-            } => Some(alias.as_str()),
-            _ => None,
-        })
-        .collect();
     let check = |expr: &Expr| -> rusty_sqlite::Result<()> {
         let mut found_error: Option<rusty_sqlite::Error> = None;
         visit_columns(expr, &mut |table, name| {
             if found_error.is_some() || name == "*" {
                 return;
             }
-            if table.is_none() && aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name)) {
+            if table.is_none()
+                && select.items.iter().any(|item| match item {
+                    SelectItem::Expr {
+                        alias: Some(alias), ..
+                    } => alias.eq_ignore_ascii_case(name),
+                    _ => false,
+                })
+            {
                 return;
             }
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                "rowid" | "_rowid_" | "oid"
-            ) && !scans.is_empty()
+            if (name.eq_ignore_ascii_case("rowid")
+                || name.eq_ignore_ascii_case("_rowid_")
+                || name.eq_ignore_ascii_case("oid"))
+                && !scans.is_empty()
             {
                 let known_qualifier = table.as_deref().is_none_or(|qualifier| {
                     scans.iter().any(|scan| {

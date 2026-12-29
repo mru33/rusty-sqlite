@@ -12,6 +12,7 @@
 //!   but cannot decompress zlib-compressed members or implement `-n`.
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     fmt::Write as _,
     fs::File,
@@ -426,7 +427,7 @@ fn run_commands(
         db_filename: path.to_owned(),
         ..Settings::default()
     };
-    settings.stream_list_output = commands.len() == 1 && !commands[0].starts_with('.');
+    settings.stream_list_output = true;
     let mut errors = 0usize;
     for (index, command) in commands.iter().enumerate() {
         settings.error_prefix = Some(index + 2);
@@ -560,34 +561,44 @@ fn connection_change_counts(pager: &mut Pager) -> Option<(i64, i64)> {
 
 /// Streams default list-mode rows into the CLI output buffer.
 struct CliStreamSink<'a> {
-    renderer: cli::modes::ListRowRenderer<'a>,
+    state: &'a ModeState,
+    renderer: Option<cli::modes::ListRowRenderer<'a>>,
 }
 
 impl<'a> CliStreamSink<'a> {
     fn new(state: &'a ModeState) -> Self {
         Self {
-            renderer: cli::modes::ListRowRenderer::new(state),
+            state,
+            renderer: None,
         }
     }
 
+    fn renderer(&mut self) -> &mut cli::modes::ListRowRenderer<'a> {
+        let state = self.state;
+        self.renderer
+            .get_or_insert_with(|| cli::modes::ListRowRenderer::new(state))
+    }
+
     fn finish(self) {
-        self.renderer.finish();
+        if let Some(renderer) = self.renderer {
+            renderer.finish();
+        }
     }
 }
 
 impl executor::RowSink for CliStreamSink<'_> {
     fn columns(&mut self, columns: &[String]) -> rusty_sqlite::Result<()> {
-        self.renderer.begin(columns);
+        self.renderer().begin(columns);
         Ok(())
     }
 
     fn row(&mut self, values: &[Value]) -> rusty_sqlite::Result<()> {
-        self.renderer.push_row(values);
+        self.renderer().push_row(values);
         Ok(())
     }
 
     fn column(&mut self, values: &[Value]) -> rusty_sqlite::Result<()> {
-        self.renderer.push_column(values);
+        self.renderer().push_column(values);
         Ok(())
     }
 }
@@ -637,13 +648,45 @@ fn run_statement_inner(
     let stream_list = stream_list_enabled(settings, explain);
     for &statement in statements {
         let statement = statement.trim_start();
-        let mut parsed = match validate_statement_columns(pager, statement) {
+        let use_rowid_count_fast_path = settings.first_statement;
+        settings.first_statement = false;
+        if use_rowid_count_fast_path {
+            match executor::try_execute_rowid_count_sql(pager, statement) {
+                Ok(Some(result)) => {
+                    printed_any = true;
+                    if settings.www_active {
+                        write_stdout(
+                            b"</PRE>\n<TABLE border='1' cellspacing='0' cellpadding='2'>\n",
+                        );
+                    }
+                    cli::modes::print_result(&result, &settings.mode, settings.titles_override);
+                    if settings.www_active {
+                        write_stdout(b"</TABLE>\n<PRE>");
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    settings.error_context_sql = Some(statement.to_owned());
+                    return Err(err);
+                }
+            }
+        }
+        let mut parsed = match parse_cli_statements(statement) {
             Ok(parsed) => parsed,
             Err(err) => {
                 settings.error_context_sql = Some(statement.to_owned());
                 return Err(err);
             }
         };
+        for item in &parsed {
+            if let Statement::Select(select) = item
+                && let Err(err) = cli::validate_select(pager, select)
+            {
+                settings.error_context_sql = Some(statement.to_owned());
+                return Err(err);
+            }
+        }
         ensure_cli_vtabs(pager, statement);
         if stream_list {
             let mut sink = CliStreamSink::new(&settings.mode);
@@ -789,20 +832,24 @@ fn is_simple_single_statement(sql: &str) -> bool {
     true
 }
 
-/// Pre-validates column and function references of simple SELECT statements,
-/// since the executor resolves them lazily per row and an empty table would
-/// otherwise hide prepare errors the reference shell reports.
-fn validate_statement_columns(
-    pager: &mut Pager,
-    sql: &str,
-) -> rusty_sqlite::Result<Vec<Statement>> {
-    let statements = parser::parse_statements(sql)?;
-    for statement in &statements {
-        if let Statement::Select(select) = statement {
-            cli::validate_select(pager, select)?;
+/// Parses the CLI's SQL chunk.
+///
+/// A simple single statement that is not a CREATE (whose stored SQL the
+/// splitter rewrites) goes through the single-statement parser directly;
+/// comments, empty chunks and errors still use the full splitter so their
+/// behavior and error text stay identical.
+fn parse_cli_statements(sql: &str) -> rusty_sqlite::Result<Vec<Statement>> {
+    if is_simple_single_statement(sql)
+        && !matches!(
+            sql.as_bytes().first(),
+            Some(b'c' | b'C' | b'-' | b'/')
+        )
+    {
+        if let Ok(statement) = parser::parse_statement(sql) {
+            return Ok(vec![statement]);
         }
     }
-    Ok(statements)
+    parser::parse_statements(sql)
 }
 
 /// On/off shell switches set by `.bail`, `.echo` and `.changes`.
@@ -838,9 +885,12 @@ struct TestcaseState {
 struct Settings {
     /// Output mode and its options.
     mode: ModeState,
-    /// Whether the current invocation has a single SQL argument, allowing
-    /// list output to stream rows instead of materializing the result.
+    /// Whether default list output may stream rows instead of materializing
+    /// the result.
     stream_list_output: bool,
+    /// Whether this process has not run any SQL yet. The rowid-range count
+    /// fast path is only a win before the pager's schema cache is populated.
+    first_statement: bool,
     /// Named modes saved with `.mode --tag`.
     saved_modes: Vec<(String, ModeState)>,
     /// Output mode saved by `.mode --once`.
@@ -864,8 +914,8 @@ struct Settings {
     /// `.limit` values, display order matching the reference shell.
     limits: Vec<(String, i64)>,
     /// `.prompt` strings for the interactive REPL.
-    prompt_main: String,
-    prompt_continue: String,
+    prompt_main: Cow<'static, str>,
+    prompt_continue: Cow<'static, str>,
     /// `.dbconfig` connection settings and their current values.
     dbconfig: Vec<(String, bool)>,
     /// The pager's data version: starts at 1 and grows with each committed
@@ -878,7 +928,7 @@ struct Settings {
     /// Whether standard input is a terminal.
     interactive: bool,
     /// Current input name for error locations ("<stdin>" or a file).
-    input_name: String,
+    input_name: Cow<'static, str>,
     /// Command-line argument number for the `argv[N]:` error location prefix.
     error_prefix: Option<usize>,
     /// A `.excel` or `.www` capture waiting for the next command to finish.
@@ -935,6 +985,7 @@ impl Default for Settings {
         Self {
             mode: ModeState::default(),
             stream_list_output: false,
+            first_statement: true,
             saved_modes: Vec::new(),
             mode_once: None,
             explain: ExplainMode::Auto,
@@ -945,14 +996,14 @@ impl Default for Settings {
             parameters: Vec::new(),
             trace: None,
             limits: Vec::new(),
-            prompt_main: "rusty> ".to_owned(),
-            prompt_continue: "   ...> ".to_owned(),
+            prompt_main: Cow::Borrowed("rusty> "),
+            prompt_continue: Cow::Borrowed("   ...> "),
             dbconfig: Vec::new(),
             data_version: 1,
             safe: false,
             line_number: 0,
             interactive: false,
-            input_name: "<stdin>".to_owned(),
+            input_name: Cow::Borrowed("<stdin>"),
             error_prefix: None,
             pending_launch: None,
             saved_mode: None,
@@ -1554,9 +1605,9 @@ fn run_input<R: BufRead>(
     loop {
         if interactive {
             let prompt = if buffer.trim().is_empty() {
-                settings.prompt_main.as_str()
+                settings.prompt_main.as_ref()
             } else {
-                settings.prompt_continue.as_str()
+                settings.prompt_continue.as_ref()
             };
             write_stdout(prompt.as_bytes());
             flush_stdout();
@@ -1571,8 +1622,6 @@ fn run_input<R: BufRead>(
         // A dot-command is only recognised at the start of an untrimmed
         // line: an indented ".tables" is SQL, like the reference shell.
         if buffer.trim().is_empty() && line.starts_with('.') {
-            // Dot-command scripts use the buffered output fallback.
-            settings.stream_list_output = false;
             read_check_heredoc(&line, input, settings)?;
             echo_input(settings, &line);
             match dot_command(&line, pager, settings) {
@@ -1722,7 +1771,7 @@ fn read_file(
         return Ok((DotResult::Continue, 1));
     }
     let mut reader = BufReader::new(file);
-    let saved_name = std::mem::replace(&mut settings.input_name, path.to_owned());
+    let saved_name = std::mem::replace(&mut settings.input_name, Cow::Owned(path.to_owned()));
     let saved_line = std::mem::take(&mut settings.line_number);
     let outcome = run_input(&mut reader, pager, settings, false, depth);
     settings.input_name = saved_name;
@@ -2044,7 +2093,7 @@ fn repl(pager: &mut Pager, path: &str) -> rusty_sqlite::Result<i32> {
 fn error_location(settings: &Settings) -> String {
     if let Some(index) = settings.error_prefix {
         format!("argv[{index}]:")
-    } else if settings.input_name == "<stdin>" {
+    } else if settings.input_name.as_ref() == "<stdin>" {
         format!("line {}:", settings.line_number)
     } else {
         format!("{}:{}:", settings.input_name, settings.line_number)
@@ -2072,7 +2121,7 @@ fn format_sql_error(
         format!("{kind} in {} command line argument:", ordinal(number))
     } else if settings.interactive {
         format!("{kind}:")
-    } else if settings.input_name == "<stdin>" {
+    } else if settings.input_name.as_ref() == "<stdin>" {
         format!("{kind} near line {start_line}:")
     } else {
         format!("{kind} near line {start_line} of {}:", settings.input_name)
@@ -2448,10 +2497,10 @@ fn dot_prompt(line: &str, settings: &mut Settings) -> DotResult {
         return DotResult::Error;
     }
     if let Some(main) = args.get(1) {
-        settings.prompt_main.clone_from(main);
+        settings.prompt_main = Cow::Owned(main.clone());
     }
     if let Some(cont) = args.get(2) {
-        settings.prompt_continue.clone_from(cont);
+        settings.prompt_continue = Cow::Owned(cont.clone());
     }
     DotResult::Continue
 }
@@ -4584,7 +4633,7 @@ fn report_check_failure(settings: &Settings, options: &CheckOptions, output: &st
 fn dot_check(settings: &mut Settings, args: &[String]) -> DotResult {
     if settings.testcase.is_none() {
         let line = args.join(" ");
-        let location = if settings.input_name == "<stdin>" {
+        let location = if settings.input_name.as_ref() == "<stdin>" {
             format!("line {}", settings.line_number)
         } else {
             format!("{}:{}", settings.input_name, settings.line_number)
@@ -4648,7 +4697,7 @@ fn print_test_summary(settings: &Settings) {
 /// Reports a bad argument to a dot-command in the reference shell's
 /// two-line form, with a caret under the argument.
 fn dot_arg_error(settings: &Settings, args: &[String], index: usize, message: &str) {
-    let location = if settings.input_name == "<stdin>" {
+    let location = if settings.input_name.as_ref() == "<stdin>" {
         format!("line {}", settings.line_number)
     } else {
         format!("{}:{}", settings.input_name, settings.line_number)

@@ -22,6 +22,7 @@ use crate::{
             RecursiveCte, Select, SelectItem, Statement, TableDef, TableRef, TableSource,
             TriggerTiming, Update, Upsert, UpsertAction, UpsertTarget, WindowDef, WindowSpec, With,
         },
+        lexer::{self, Keyword, Punct, TokenKind},
         parser,
     },
     storage::{
@@ -171,6 +172,17 @@ pub fn execute_streaming_with_params(
     execute_streaming_parsed_with_params(pager, sql, &mut statement, params, sink)
 }
 
+/// Whether binding parameters can change a parsed statement.
+///
+/// Parameters start with `?`, `:` or `@` (or `$` for TCL-style names), and
+/// row-valued expressions need a comma between their elements, which
+/// [`bind_parameters`] also expands. Without any of those bytes binding is a
+/// no-op, so the whole AST walk can be skipped.
+fn sql_needs_bind(sql: &str) -> bool {
+    sql.bytes()
+        .any(|byte| matches!(byte, b'?' | b':' | b'@' | b'$' | b','))
+}
+
 /// Executes already-parsed statements in order with bound parameters.
 ///
 /// Behaves like [`execute_all_with_params`], but skips reparsing when the
@@ -182,8 +194,11 @@ pub fn execute_all_parsed_with_params(
     params: &Params,
 ) -> Result<Vec<QueryResult>> {
     let mut results = Vec::with_capacity(statements.len());
+    let needs_bind = sql_needs_bind(sql);
     for statement in statements {
-        bind_parameters(statement, params);
+        if needs_bind {
+            bind_parameters(statement, params);
+        }
         let _active = enter_statement(ActiveStatement {
             sql: sql.to_owned(),
             ncol: streaming_statement_width(pager, statement),
@@ -204,7 +219,9 @@ pub fn execute_streaming_parsed_with_params(
     params: &Params,
     sink: &mut dyn RowSink,
 ) -> Result<StreamingOutcome> {
-    bind_parameters(statement, params);
+    if sql_needs_bind(sql) {
+        bind_parameters(statement, params);
+    }
     let _active = enter_statement(ActiveStatement {
         sql: sql.to_owned(),
         ncol: streaming_statement_width(pager, statement),
@@ -387,6 +404,433 @@ fn try_execute_literal_select(
         columns,
         rows: vec![row],
     }))
+}
+
+/// A simple `SELECT count(*) FROM t WHERE <rowid-alias> BETWEEN a AND b`.
+struct RowidCountPlan {
+    table: String,
+    column: String,
+    low: i64,
+    high: i64,
+    output: String,
+}
+
+/// Matches the token shapes handled by [`try_execute_rowid_count_sql`].
+///
+/// Only the canonical `count(*)` spelling is matched so the output column
+/// name stays exactly what the parser produces for it; anything with extra
+/// whitespace, aliases or different clauses falls back to the parser and the
+/// general executor.
+fn rowid_count_plan(sql: &str) -> Option<RowidCountPlan> {
+    fn take<'a>(tokens: &'a [lexer::Token], index: &mut usize) -> Option<&'a lexer::Token> {
+        let token = tokens.get(*index)?;
+        *index += 1;
+        Some(token)
+    }
+    let tokens = lexer::tokenize(sql).ok()?;
+    let mut index = 0usize;
+    if !matches!(
+        &take(&tokens, &mut index)?.kind,
+        TokenKind::Keyword(Keyword::Select)
+    ) {
+        return None;
+    }
+    let count = take(&tokens, &mut index)?;
+    let TokenKind::Ident(count_text) = &count.kind else {
+        return None;
+    };
+    if !count_text.eq_ignore_ascii_case("count") {
+        return None;
+    }
+    let lparen = take(&tokens, &mut index)?;
+    let star = take(&tokens, &mut index)?;
+    let rparen = take(&tokens, &mut index)?;
+    if lparen.kind != TokenKind::Punct(Punct::LParen)
+        || star.kind != TokenKind::Punct(Punct::Star)
+        || rparen.kind != TokenKind::Punct(Punct::RParen)
+        || count.end != lparen.start
+        || lparen.end != star.start
+        || star.end != rparen.start
+    {
+        return None;
+    }
+    let output = format!("{count_text}(*)");
+    if !matches!(
+        &take(&tokens, &mut index)?.kind,
+        TokenKind::Keyword(Keyword::From)
+    ) {
+        return None;
+    }
+    let table = match &take(&tokens, &mut index)?.kind {
+        TokenKind::Ident(name) => name.clone(),
+        _ => return None,
+    };
+    if !matches!(
+        &take(&tokens, &mut index)?.kind,
+        TokenKind::Keyword(Keyword::Where)
+    ) {
+        return None;
+    }
+    let column = match &take(&tokens, &mut index)?.kind {
+        TokenKind::Ident(name) => name.clone(),
+        _ => return None,
+    };
+    if !matches!(
+        &take(&tokens, &mut index)?.kind,
+        TokenKind::Keyword(Keyword::Between)
+    ) {
+        return None;
+    }
+    let low = match &take(&tokens, &mut index)?.kind {
+        TokenKind::Integer(value) => *value,
+        _ => return None,
+    };
+    if !matches!(
+        &take(&tokens, &mut index)?.kind,
+        TokenKind::Keyword(Keyword::And)
+    ) {
+        return None;
+    }
+    let high = match &take(&tokens, &mut index)?.kind {
+        TokenKind::Integer(value) => *value,
+        _ => return None,
+    };
+    // Optional trailing semicolon, then end of input.
+    if matches!(
+        tokens.get(index).map(|token| &token.kind),
+        Some(TokenKind::Punct(Punct::Semicolon))
+    ) {
+        index += 1;
+    }
+    if !matches!(
+        tokens.get(index).map(|token| &token.kind),
+        Some(TokenKind::Eof)
+    ) {
+        return None;
+    }
+    if low < 1 || high < low {
+        return None;
+    }
+    if table.eq_ignore_ascii_case("sqlite_schema")
+        || table.eq_ignore_ascii_case("sqlite_master")
+        || table.eq_ignore_ascii_case("sqlite_temp_schema")
+        || table.eq_ignore_ascii_case("sqlite_temp_master")
+    {
+        return None;
+    }
+    Some(RowidCountPlan {
+        table,
+        column,
+        low,
+        high,
+        output,
+    })
+}
+
+/// The rowid alias found in a simple `CREATE TABLE` schema statement.
+enum SimpleTableSchema {
+    RowidAlias(String),
+    NoRowidAlias,
+}
+
+/// Parses the common `CREATE TABLE t(c TYPE [PRIMARY KEY], ...)` schema
+/// statement without invoking the full SQL parser.
+///
+/// Returns `None` for any other schema syntax, so the caller falls back to
+/// the full parser and keeps its validation and error behavior unchanged.
+fn simple_table_schema(sql: &str) -> Option<SimpleTableSchema> {
+    fn skip_space(bytes: &[u8], pos: &mut usize) {
+        while bytes
+            .get(*pos)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            *pos += 1;
+        }
+    }
+    fn eat_keyword(bytes: &[u8], pos: &mut usize, keyword: &[u8]) -> bool {
+        let mut probe = *pos;
+        skip_space(bytes, &mut probe);
+        let end = probe + keyword.len();
+        if end > bytes.len()
+            || !bytes[probe..end].eq_ignore_ascii_case(keyword)
+            || bytes
+                .get(end)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        {
+            return false;
+        }
+        *pos = end;
+        true
+    }
+    fn parse_ident<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+        skip_space(bytes, pos);
+        let start = *pos;
+        let first = *bytes.get(start)?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        let mut end = start + 1;
+        while bytes
+            .get(end)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        {
+            end += 1;
+        }
+        *pos = end;
+        std::str::from_utf8(&bytes[start..end]).ok()
+    }
+    fn expect_char(bytes: &[u8], pos: &mut usize, expected: u8) -> bool {
+        skip_space(bytes, pos);
+        if bytes.get(*pos) == Some(&expected) {
+            *pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    let bytes = sql.as_bytes();
+    let mut pos = 0usize;
+    if !eat_keyword(bytes, &mut pos, b"CREATE") || !eat_keyword(bytes, &mut pos, b"TABLE") {
+        return None;
+    }
+    parse_ident(bytes, &mut pos)?;
+    if !expect_char(bytes, &mut pos, b'(') {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    let mut rowid_alias: Option<String> = None;
+    loop {
+        let name = parse_ident(bytes, &mut pos)?;
+        if names.iter().any(|other| other.eq_ignore_ascii_case(name)) {
+            return None;
+        }
+        names.push(name);
+        let type_name = parse_ident(bytes, &mut pos)?;
+        let mut primary = false;
+        if eat_keyword(bytes, &mut pos, b"PRIMARY") {
+            if !eat_keyword(bytes, &mut pos, b"KEY") {
+                return None;
+            }
+            primary = true;
+        }
+        if primary {
+            if rowid_alias.is_some() || !type_name.eq_ignore_ascii_case("integer") {
+                return None;
+            }
+            rowid_alias = Some(name.to_owned());
+        }
+        skip_space(bytes, &mut pos);
+        match bytes.get(pos) {
+            Some(b',') => {
+                pos += 1;
+            }
+            Some(b')') => {
+                pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    skip_space(bytes, &mut pos);
+    if bytes.get(pos) == Some(&b';') {
+        pos += 1;
+        skip_space(bytes, &mut pos);
+    }
+    if pos != bytes.len() {
+        return None;
+    }
+    Some(match rowid_alias {
+        Some(name) => SimpleTableSchema::RowidAlias(name),
+        None => SimpleTableSchema::NoRowidAlias,
+    })
+}
+
+/// Resolves the only object in the main schema to a table root when it is the
+/// queried table and its column is a rowid alias. Restricting this fast path to
+/// a single-object schema keeps schema validation behavior identical: the one
+/// schema statement is still parsed and checked as a CREATE TABLE.
+fn rowid_count_root(pager: &mut Pager, plan: &RowidCountPlan) -> Result<Option<u32>> {
+    if pager.temp_pager_mut().is_some() || !pager.attached_databases().is_empty() {
+        return Ok(None);
+    }
+    pager.revalidate_external_changes()?;
+    let rows = table::scan(pager, 1)?;
+    let [(_rowid, values)] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let [
+        Value::Text(kind),
+        Value::Text(name),
+        Value::Text(table_name),
+        Value::Integer(root),
+        Value::Text(sql),
+    ] = values.as_slice()
+    else {
+        return Ok(None);
+    };
+    if !kind.eq_ignore_ascii_case("table")
+        || table_name.is_empty()
+        || !name.eq_ignore_ascii_case(&plan.table)
+    {
+        return Ok(None);
+    }
+    let Ok(root) = u32::try_from(*root) else {
+        return Ok(None);
+    };
+    if root < 2 || root > pager.db_size_pages() || schema::is_create_virtual_table(sql) {
+        return Ok(None);
+    }
+    let is_rowid_alias = match simple_table_schema(sql) {
+        Some(SimpleTableSchema::RowidAlias(alias)) => {
+            alias.eq_ignore_ascii_case(&plan.column)
+        }
+        Some(SimpleTableSchema::NoRowidAlias) => false,
+        None => {
+            let parsed = match parser::parse_statements(sql) {
+                Ok(parsed) => parsed,
+                Err(_) => return Ok(None),
+            };
+            let [Statement::CreateTable(create)] = parsed.as_slice() else {
+                return Ok(None);
+            };
+            if create.def.without_rowid {
+                false
+            } else {
+                create
+                    .def
+                    .columns
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(&plan.column))
+                    .is_some_and(|column| column.rowid_alias)
+            }
+        }
+    };
+    if !is_rowid_alias {
+        return Ok(None);
+    }
+    Ok(Some(root))
+}
+
+/// Counts the rows whose rowid is within the plan's inclusive range.
+///
+/// Structural record validation and scan statistics match the generic
+/// count-only scan.
+fn run_rowid_count(
+    pager: &mut Pager,
+    root: u32,
+    plan: &RowidCountPlan,
+) -> Result<i64> {
+    let mut cursor = btree::TableCursor::seek(pager, root, plan.low)?;
+    let mut visited = 0usize;
+    while let Some(row) = cursor.next_row_ref() {
+        let (rowid, payload) = row?;
+        if rowid > plan.high {
+            break;
+        }
+        visited += 1;
+        record::visit_fields(payload.as_ref(), &[], |_, _| Ok(()))?;
+    }
+    drop(cursor);
+    if !plan.table.is_empty() {
+        pager.record_scan(
+            &plan.table,
+            None,
+            i64::try_from(visited).unwrap_or(i64::MAX),
+        );
+    }
+    Ok(i64::try_from(visited).unwrap_or(i64::MAX))
+}
+
+fn run_rowid_count_statement(
+    pager: &mut Pager,
+    root: u32,
+    plan: &RowidCountPlan,
+) -> Result<QueryResult> {
+    vtab::fts5_clear_state();
+    pager.exec_check()?;
+    pager.enter_statement();
+    let result = (|| {
+        let count = run_rowid_count(pager, root, plan)?;
+        sequence::finish_statement(pager)?;
+        Ok(QueryResult {
+            columns: vec![plan.output.clone()],
+            rows: vec![vec![Value::Integer(count)]],
+        })
+    })();
+    pager.leave_statement();
+    result
+}
+
+fn run_rowid_count_guarded(
+    pager: &mut Pager,
+    root: u32,
+    plan: &RowidCountPlan,
+) -> Result<QueryResult> {
+    let _now = eval::functions::date::StatementNowGuard::enter();
+    let _shell_state = eval::functions::shell::StatementStateGuard::enter();
+    let _encoding = record::enter_text_encoding(pager.header().text_encoding);
+    if !pager.is_writable() {
+        return run_rowid_count_statement(pager, root, plan);
+    }
+    if !pager.in_transaction() {
+        pager.begin()?;
+        return match run_rowid_count_statement(pager, root, plan) {
+            Ok(result) => {
+                if let Err(err) = finish_statement_foreign_keys(pager)
+                    .and_then(|()| check_commit_foreign_keys_for_commit(pager))
+                {
+                    let _ = pager.rollback();
+                    return Err(err);
+                }
+                pager.commit_transaction()?;
+                Ok(result)
+            }
+            Err(err) => {
+                match raise_action(&err) {
+                    Some(RaiseAction::Fail) => pager.commit_transaction()?,
+                    Some(RaiseAction::Rollback) => {
+                        let _ = pager.rollback();
+                    }
+                    _ => {
+                        if matches!(conflict_action(&err), Some(ConflictAction::Fail)) {
+                            pager.commit_transaction()?;
+                        } else {
+                            let _ = pager.rollback();
+                        }
+                    }
+                }
+                Err(err)
+            }
+        };
+    }
+    run_rowid_count_statement(pager, root, plan)
+}
+
+/// Runs a simple `SELECT count(*) FROM t WHERE rowid-alias BETWEEN a AND b`
+/// directly over a rowid range when the main schema has a single table.
+///
+/// Returns `None` when the query does not match this shape or needs the
+/// general path.
+pub fn try_execute_rowid_count_sql(
+    pager: &mut Pager,
+    sql: &str,
+) -> Result<Option<QueryResult>> {
+    let Some(plan) = rowid_count_plan(sql) else {
+        return Ok(None);
+    };
+    let Some(root) = rowid_count_root(pager, &plan)? else {
+        return Ok(None);
+    };
+    let _active = enter_statement(ActiveStatement {
+        sql: sql.to_owned(),
+        ncol: 1,
+        readonly: true,
+    });
+    pager.begin_exec();
+    let result = run_rowid_count_guarded(pager, root, &plan);
+    pager.end_exec();
+    result.map(Some)
 }
 
 /// The validated inputs for streaming a single-table SELECT into a sink.

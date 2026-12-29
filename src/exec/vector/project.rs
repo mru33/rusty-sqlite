@@ -33,6 +33,13 @@ impl Project {
     /// Projects a batch.
     #[allow(clippy::too_many_lines)]
     pub fn apply(&self, batch: &Batch, layout: &ColumnLayout) -> Result<Batch> {
+        if let [expression] = self.expressions.as_slice() {
+            if let Some(index) = direct_column_index(expression, layout)
+                && index < batch.width()
+            {
+                return Ok(batch.project_columns(&[index]));
+            }
+        }
         if !self.expressions.is_empty() {
             let mut indices = Vec::with_capacity(self.expressions.len());
             let mut all_direct = true;
@@ -248,6 +255,13 @@ impl Project {
     /// A subsequent [`Batch::into_rows`] or [`Batch::into_rows_into`] can then
     /// move cell values out instead of cloning them.
     pub fn apply_owned(&self, batch: Batch, layout: &ColumnLayout) -> Result<Batch> {
+        if let [expression] = self.expressions.as_slice() {
+            if let Some(index) = direct_column_index(expression, layout)
+                && index < batch.width()
+            {
+                return Ok(batch.into_project_columns(&[index]));
+            }
+        }
         if !self.expressions.is_empty() {
             let mut indices = Vec::with_capacity(self.expressions.len());
             let mut all_direct = true;
