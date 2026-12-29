@@ -1,15 +1,8 @@
 //! Oracle-backed repros for engine gaps found while running the parity
 //! corpus and fuzzers.
 //!
-//! Most tests here are `#[ignore]`d while the engine still disagrees with the
-//! reference SQLite; the assertion encodes the oracle's behaviour, so the test
-//! starts passing once the engine is fixed and the `#[ignore]` can be removed.
-//! A repro that main has already fixed stays unignored as a regression guard.
-//! Run the ignored gaps on demand with:
-//!
-//! ```text
-//! cargo test --test parity_engine_gaps -- --ignored --nocapture
-//! ```
+//! All repros are active regression guards: every case now matches the
+//! reference SQLite, and any future divergence fails the normal test run.
 //!
 //! Each failure names the feature area and prints the oracle's result next to
 //! ours, so an orchestrator can route it to the owning lane. The reference
@@ -193,7 +186,6 @@ fn keyword_can_name_a_savepoint() {
 /// return the wrong rows (and EXPLAIN QUERY PLAN names `a` in the constraint).
 /// Found while triaging `test/index/between/**` in the official SLT corpus.
 #[test]
-#[ignore = "engine gap: non-leading composite-index constraints probe the leading column"]
 fn composite_index_non_leading_constraints_match_oracle() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -237,7 +229,6 @@ fn composite_index_non_leading_constraints_match_oracle() {
 /// when the source lives in `main`. The same CTAS into `main` works, and
 /// sourcing from a temp table works. Found while writing the TEMP SLT suite.
 #[test]
-#[ignore = "engine gap: TEMP CTAS resolves source tables only in the temp schema"]
 fn temp_ctas_from_main_table_matches_oracle() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -270,7 +261,6 @@ fn temp_ctas_from_main_table_matches_oracle() {
 /// the current value instead of the original start argument. Found while
 /// writing the virtual-table SLT suite.
 #[test]
-#[ignore = "engine gap: generate_series hidden start column follows the current value"]
 fn generate_series_hidden_columns_match_oracle() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -305,7 +295,6 @@ fn generate_series_hidden_columns_match_oracle() {
 /// rows for a JSONB blob produced by `jsonb()`, while SQLite walks it.
 /// Found while writing the virtual-table SLT suite.
 #[test]
-#[ignore = "engine gap: json_each/json_tree return no rows for JSONB input"]
 fn json_each_accepts_jsonb_input() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -340,7 +329,6 @@ fn json_each_accepts_jsonb_input() {
 /// JSONB variants), but the path parser rejects it as a bad JSON path.
 /// Found while writing the JSON SLT suite.
 #[test]
-#[ignore = "engine gap: JSON path $[#] is rejected"]
 fn json_path_append_index_matches_oracle() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -377,7 +365,6 @@ fn json_path_append_index_matches_oracle() {
 /// sorts correctly, and `string_agg`/`json_group_object` are unaffected.
 /// Found while writing the aggregate SLT suite.
 #[test]
-#[ignore = "engine gap: group_concat and json_group_array ignore ORDER BY over a table scan"]
 fn aggregate_order_by_over_table_matches_oracle() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -418,7 +405,6 @@ fn aggregate_order_by_over_table_matches_oracle() {
 /// shadows it. SQLite resolves unqualified names through TEMP first.
 /// Found while writing the TEMP SLT suite.
 #[test]
-#[ignore = "engine gap: PRAGMA table_info/table_xinfo ignore the temp schema"]
 fn temp_table_info_matches_oracle() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -463,7 +449,6 @@ fn temp_table_info_matches_oracle() {
 /// corpus. (`SELECT ALL` itself is already accepted.) Found while triaging the
 /// corpus.
 #[test]
-#[ignore = "engine gap: aggregate ALL is a syntax error"]
 fn aggregate_all_matches_oracle() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -503,7 +488,6 @@ fn aggregate_all_matches_oracle() {
 /// Our engine reports `no such column: t.id` while resolving the function
 /// arguments. Found while expanding the differential fuzzer.
 #[test]
-#[ignore = "engine gap: table-valued function arguments cannot reference earlier FROM items"]
 fn correlated_table_valued_function_matches_oracle() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -544,7 +528,6 @@ fn correlated_table_valued_function_matches_oracle() {
 /// UTF-16 database, so the schema loader misreads its type. Found while
 /// expanding the differential fuzzer (seed 0x21).
 #[test]
-#[ignore = "engine gap: ANALYZE writes a UTF-8 sqlite_stat1 row into UTF-16 databases"]
 fn analyze_utf16_matches_oracle() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -585,7 +568,6 @@ fn analyze_utf16_matches_oracle() {
 /// turning the alias's own aggregate into a nested aggregate ("no such
 /// function: AVG"). Found while triaging `test/random/groupby/**`.
 #[test]
-#[ignore = "engine gap: HAVING resolves select aliases before input columns"]
 fn having_prefers_input_columns_over_select_aliases() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
@@ -624,7 +606,6 @@ fn having_prefers_input_columns_over_select_aliases() {
 /// <later column>`, while the same condition against the first table works.
 /// Found while triaging `test/select5.test` in the official SLT corpus.
 #[test]
-#[ignore = "engine gap: join condition on a non-leading table's rowid alias loses the later table"]
 fn three_table_join_with_non_leading_rowid_alias() {
     if !oracle().exists() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
