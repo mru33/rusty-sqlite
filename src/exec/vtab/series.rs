@@ -13,6 +13,14 @@ use super::{Error, Result};
 /// unbounded series would never finish. A stopped series is never capped.
 const MAX_ROWS: i64 = 1_000_000;
 
+/// The error SQLite reports when no `start` argument is supplied.
+fn missing_start_argument() -> Error {
+    Error::Syntax {
+        message: "first argument to \"generate_series()\" missing or unusable".to_owned(),
+        offset: usize::MAX,
+    }
+}
+
 /// The `generate_series` module.
 pub struct GenerateSeries;
 
@@ -72,13 +80,32 @@ impl Table for SeriesTable {
             estimated_cost: 1000.0,
             ..IndexInfo::default()
         };
-        for (position, constraint) in constraints.iter().enumerate() {
-            if constraint.usable
-                && (1..=3).contains(&constraint.column)
-                && constraint.op == ConstraintOp::Eq
+        // The cursor expects positional arguments in hidden-column order
+        // `[start, stop, step]`. A WHERE equality and the function-call
+        // argument can both target the same column; prefer the synthetic
+        // function argument (pushed after WHERE constraints by
+        // `build_constraints`) and leave the WHERE constraint as a
+        // post-filter, like SQLite.
+        let mut has_start = false;
+        for column in 1..=3usize {
+            if let Some((position, _)) = constraints
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, constraint)| {
+                    constraint.usable
+                        && constraint.column == column
+                        && constraint.op == ConstraintOp::Eq
+                })
             {
+                if column == 1 {
+                    has_start = true;
+                }
                 info.used.push(position);
             }
+        }
+        if !has_start {
+            return Err(missing_start_argument());
         }
         info.idx_num = info.used.len() as i64;
         Ok(info)
@@ -101,9 +128,7 @@ impl Table for SeriesTable {
 impl Cursor for SeriesCursor {
     fn filter(&mut self, _idx_num: i64, _idx_str: Option<&str>, args: &[Value]) -> Result<()> {
         if args.is_empty() {
-            return Err(Error::Message(
-                "first argument to \"generate_series()\" missing or unusable".to_owned(),
-            ));
+            return Err(missing_start_argument());
         }
         // Any NULL argument makes the result empty, matching SQLite.
         if args.iter().any(|v| matches!(v, Value::Null)) {

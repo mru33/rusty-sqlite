@@ -3720,11 +3720,11 @@ impl<'a> Parser<'a> {
                     }
                 }
                 TokenKind::Keyword(Keyword::Check) => {
-                    if let Some(check) =
-                        parse_check(&segment_tokens, self.input, constraint_name.take())
-                    {
-                        checks.push(check);
-                    }
+                    checks.extend(parse_checks(
+                        &segment_tokens,
+                        self.input,
+                        constraint_name.take(),
+                    ));
                 }
                 other => {
                     let Some(name) = token_identifier(other) else {
@@ -3748,7 +3748,8 @@ impl<'a> Parser<'a> {
                                 | Keyword::Generated
                                 | Keyword::Constraint
                                 | Keyword::As
-                                | Keyword::Autoincrement,
+                                | Keyword::Autoincrement
+                                | Keyword::On,
                             ) => break,
                             token => {
                                 type_tokens.push(token.clone());
@@ -3760,6 +3761,7 @@ impl<'a> Parser<'a> {
                     // is exactly INTEGER.
                     // SQLite compares the declared type text, so a quoted
                     // "INTEGER" counts too.
+                    validate_column_conflict_clauses(&segment_tokens[index..])?;
                     let integer_type = type_tokens.len() == 1
                         && type_tokens
                             .first()
@@ -3832,9 +3834,7 @@ impl<'a> Parser<'a> {
                     if let Some(default) = parse_default(&segment)? {
                         defaults.push((column_index, default));
                     }
-                    if let Some(check) = parse_check(&segment_tokens, self.input, None) {
-                        checks.push(check);
-                    }
+                    checks.extend(parse_checks(&segment_tokens, self.input, None));
                     if let Some(foreign) = parse_column_foreign_key(&segment[index..], &name) {
                         pending_foreign_keys.push(foreign);
                     }
@@ -4815,17 +4815,150 @@ fn invalid_default_token(tokens: &[TokenKind]) -> Option<&TokenKind> {
     }
 }
 
-/// Extracts the parenthesized expression of a `CHECK (...)` clause.
-fn parse_check(
+/// Index just past a balanced parenthesized group starting at `index`.
+fn skip_parenthesized(tokens: &[Token], index: usize) -> usize {
+    if !matches!(
+        tokens.get(index).map(|token| &token.kind),
+        Some(TokenKind::Punct(Punct::LParen))
+    ) {
+        return index;
+    }
+    let mut depth = 0i32;
+    let mut cursor = index;
+    while cursor < tokens.len() {
+        match &tokens[cursor].kind {
+            TokenKind::Punct(Punct::LParen) => depth += 1,
+            TokenKind::Punct(Punct::RParen) => {
+                depth -= 1;
+                if depth == 0 {
+                    return cursor + 1;
+                }
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    tokens.len()
+}
+
+/// Rejects `ON CONFLICT` unless it follows a column constraint that accepts a
+/// conflict clause (`PRIMARY KEY`, `NOT NULL` or `UNIQUE`).
+fn validate_column_conflict_clauses(tokens: &[Token]) -> Result<()> {
+    let is_conflict = |index: usize| {
+        matches!(
+            tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Ident(name)) if name.eq_ignore_ascii_case("conflict")
+        )
+    };
+    let mut allowed_conflict = false;
+    let mut index = 0usize;
+    while index < tokens.len() {
+        match &tokens[index].kind {
+            TokenKind::Keyword(Keyword::Constraint) => {
+                allowed_conflict = false;
+                index += 2;
+                continue;
+            }
+            TokenKind::Keyword(Keyword::Primary) => {
+                if matches!(
+                    tokens.get(index + 1).map(|token| &token.kind),
+                    Some(TokenKind::Keyword(Keyword::Key))
+                ) {
+                    allowed_conflict = true;
+                    index += 2;
+                    if matches!(
+                        tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::Keyword(Keyword::Asc | Keyword::Desc))
+                    ) {
+                        index += 1;
+                    }
+                    continue;
+                }
+                allowed_conflict = false;
+            }
+            TokenKind::Keyword(Keyword::Not) => {
+                if matches!(
+                    tokens.get(index + 1).map(|token| &token.kind),
+                    Some(TokenKind::Keyword(Keyword::Null))
+                ) {
+                    allowed_conflict = true;
+                    index += 2;
+                    continue;
+                }
+                allowed_conflict = false;
+            }
+            TokenKind::Keyword(Keyword::Unique) => {
+                allowed_conflict = true;
+                index += 1;
+                continue;
+            }
+            TokenKind::Keyword(Keyword::Check) => {
+                allowed_conflict = false;
+                index = skip_parenthesized(tokens, index + 1);
+                continue;
+            }
+            TokenKind::Keyword(Keyword::Default) => {
+                allowed_conflict = false;
+                let after = skip_parenthesized(tokens, index + 1);
+                if after != index + 1 {
+                    index = after;
+                    continue;
+                }
+            }
+            TokenKind::Keyword(Keyword::Generated) => {
+                allowed_conflict = false;
+            }
+            TokenKind::Keyword(Keyword::As) => {
+                allowed_conflict = false;
+                index = skip_parenthesized(tokens, index + 1);
+                continue;
+            }
+            TokenKind::Keyword(Keyword::Collate | Keyword::References) => {
+                allowed_conflict = false;
+            }
+            TokenKind::Keyword(Keyword::On) if is_conflict(index + 1) => {
+                if !allowed_conflict {
+                    return Err(Error::Syntax {
+                        message: "near \"ON\": syntax error".to_owned(),
+                        offset: tokens[index].end,
+                    });
+                }
+                allowed_conflict = false;
+                index += 2;
+                if matches!(
+                    tokens.get(index).map(|token| &token.kind),
+                    Some(TokenKind::Ident(_))
+                ) {
+                    index += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Extracts every parenthesized expression of the `CHECK (...)` clauses in a
+/// segment, associating each with its optional preceding `CONSTRAINT name`.
+fn parse_checks(
     tokens: &[Token],
     input: &str,
     constraint_name: Option<String>,
-) -> Option<CheckConstraint> {
-    let check_index = tokens
-        .iter()
-        .position(|token| matches!(token.kind, TokenKind::Keyword(Keyword::Check)))?;
-    let name = constraint_name.or_else(|| {
-        if check_index >= 2
+) -> Vec<CheckConstraint> {
+    let mut result = Vec::new();
+    let mut constraint_name = constraint_name;
+    let mut search = 0usize;
+    while search < tokens.len() {
+        let Some(relative) = tokens[search..]
+            .iter()
+            .position(|token| matches!(token.kind, TokenKind::Keyword(Keyword::Check)))
+        else {
+            break;
+        };
+        let check_index = search + relative;
+        let local_name = if check_index >= 2
             && matches!(
                 tokens[check_index - 2].kind,
                 TokenKind::Keyword(Keyword::Constraint)
@@ -4834,47 +4967,54 @@ fn parse_check(
             token_identifier(&tokens[check_index - 1].kind)
         } else {
             None
-        }
-    });
-    let start = check_index + 1;
-    let mut depth = 0i32;
-    let mut collected = Vec::new();
-    let mut open_end = None;
-    let mut close_start = None;
-    for token in &tokens[start..] {
-        match &token.kind {
-            TokenKind::Punct(Punct::LParen) => {
-                depth += 1;
-                if depth > 1 {
+        };
+        let name = local_name.or_else(|| constraint_name.take());
+        let start = check_index + 1;
+        let mut depth = 0i32;
+        let mut collected = Vec::new();
+        let mut open_end = None;
+        let mut close_start = None;
+        let mut end = tokens.len();
+        for (offset, token) in tokens[start..].iter().enumerate() {
+            match &token.kind {
+                TokenKind::Punct(Punct::LParen) => {
+                    depth += 1;
+                    if depth > 1 {
+                        collected.push(token.kind.clone());
+                    } else {
+                        open_end = Some(token.end);
+                    }
+                }
+                TokenKind::Punct(Punct::RParen) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_start = Some(token.start);
+                        end = start + offset + 1;
+                        break;
+                    }
                     collected.push(token.kind.clone());
-                } else {
-                    open_end = Some(token.end);
                 }
+                other => collected.push(other.clone()),
             }
-            TokenKind::Punct(Punct::RParen) => {
-                depth -= 1;
-                if depth == 0 {
-                    close_start = Some(token.start);
-                    break;
-                }
-                collected.push(token.kind.clone());
-            }
-            other => collected.push(other.clone()),
         }
+        search = end.max(check_index + 1);
+        if collected.is_empty() {
+            continue;
+        }
+        let Some(expr) = expression_from_tokens(collected) else {
+            continue;
+        };
+        let sql = match (open_end, close_start) {
+            (Some(start), Some(end)) if start <= end => input
+                .get(start..end)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            _ => String::new(),
+        };
+        result.push(CheckConstraint { name, expr, sql });
     }
-    if collected.is_empty() {
-        return None;
-    }
-    let expr = expression_from_tokens(collected)?;
-    let sql = match (open_end, close_start) {
-        (Some(start), Some(end)) if start <= end => input
-            .get(start..end)
-            .unwrap_or("")
-            .trim()
-            .to_owned(),
-        _ => String::new(),
-    };
-    Some(CheckConstraint { name, expr, sql })
+    result
 }
 
 /// Upper-case SQL text of a token that may name a clause keyword, so

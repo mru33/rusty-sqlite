@@ -436,6 +436,7 @@ fn key_matches(key: &BVal, wanted: &str) -> bool {
     text_sql(key).is_some_and(|text| text == wanted)
 }
 
+#[cfg(test)]
 fn select<'a>(value: &'a BVal, steps: &[Step]) -> Option<&'a BVal> {
     let mut current = value;
     for step in steps {
@@ -453,10 +454,61 @@ fn select<'a>(value: &'a BVal, steps: &[Step]) -> Option<&'a BVal> {
     Some(current)
 }
 
-fn empty_for(step: &Step) -> BVal {
-    match step {
-        Step::Key(_) => BVal::Object(Vec::new()),
-        Step::Index(_) | Step::FromEnd(_) => BVal::Array(Vec::new()),
+fn select_chars<'a>(
+    value: &'a BVal,
+    path: &[char],
+    original: &str,
+) -> Result<Option<&'a BVal>> {
+    if path.is_empty() {
+        return Ok(Some(value));
+    }
+    match path[0] {
+        '.' => {
+            let (step, consumed) =
+                json::parse_path_step(path).ok_or_else(|| json::bad_path(original))?;
+            let Step::Key(key) = step else {
+                return Ok(None);
+            };
+            let BVal::Object(members) = value else {
+                return Ok(None);
+            };
+            let Some((_, child)) = members
+                .iter()
+                .find(|(name, _)| key_matches(name, &key))
+            else {
+                return Ok(None);
+            };
+            select_chars(child, &path[consumed..], original)
+        }
+        '[' => {
+            let BVal::Array(items) = value else {
+                return Ok(None);
+            };
+            let (step, consumed) =
+                json::parse_path_step(path).ok_or_else(|| json::bad_path(original))?;
+            let next = &path[consumed..];
+            let child = match step {
+                Step::Index(index) => items.get(index),
+                Step::FromEnd(distance) => items
+                    .len()
+                    .checked_sub(distance)
+                    .and_then(|index| items.get(index)),
+                Step::Key(_) => None,
+            };
+            let Some(child) = child else {
+                return Ok(None);
+            };
+            select_chars(child, next, original)
+        }
+        _ => Err(json::bad_path(original)),
+    }
+}
+
+fn empty_for_char(first: char) -> BVal {
+    if first == '.' {
+        BVal::Object(Vec::new())
+    } else {
+        BVal::Array(Vec::new())
     }
 }
 
@@ -471,176 +523,248 @@ enum EditMode {
     Replace,
 }
 
-fn edit(document: &mut BVal, steps: &[Step], value: BVal, mode: EditMode) {
-    let Some((step, rest)) = steps.split_first() else {
-        return;
-    };
-    match step {
-        Step::Key(key) => {
-            let BVal::Object(members) = document else {
-                return;
+fn edit_chars(
+    document: &mut BVal,
+    path: &[char],
+    original: &str,
+    value: BVal,
+    mode: EditMode,
+) -> Result<bool> {
+    match path[0] {
+        '.' => {
+            let (step, consumed) =
+                json::parse_path_step(path).ok_or_else(|| json::bad_path(original))?;
+            let Step::Key(key) = step else {
+                return Ok(false);
             };
-            if let Some(index) = members.iter().position(|(name, _)| key_matches(name, key)) {
+            let rest = &path[consumed..];
+            let BVal::Object(members) = document else {
+                return Ok(false);
+            };
+            if let Some(index) = members
+                .iter()
+                .position(|(name, _)| key_matches(name, &key))
+            {
                 if rest.is_empty() {
                     if mode != EditMode::Insert {
                         members[index].1 = value;
+                        return Ok(true);
                     }
-                } else {
-                    edit(&mut members[index].1, rest, value, mode);
+                    return Ok(false);
                 }
-            } else if rest.is_empty() {
+                return edit_chars(&mut members[index].1, rest, original, value, mode);
+            }
+            if rest.is_empty() {
                 if mode != EditMode::Replace {
-                    members.push((path_key(key), value));
+                    members.push((path_key(&key), value));
+                    return Ok(true);
                 }
-            } else if mode != EditMode::Replace {
-                let mut child = empty_for(&rest[0]);
-                edit(&mut child, rest, value, mode);
-                members.push((path_key(key), child));
+                return Ok(false);
             }
+            if mode != EditMode::Replace {
+                let mut child = empty_for_char(rest[0]);
+                if edit_chars(&mut child, rest, original, value, mode)? {
+                    members.push((path_key(&key), child));
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
-        Step::Index(index) => {
+        '[' => {
             let BVal::Array(items) = document else {
-                return;
+                return Ok(false);
             };
-            if let Some(item) = items.get_mut(*index) {
-                if rest.is_empty() {
-                    if mode != EditMode::Insert {
-                        *item = value;
+            let (step, consumed) =
+                json::parse_path_step(path).ok_or_else(|| json::bad_path(original))?;
+            let rest = &path[consumed..];
+            match step {
+                Step::Index(index) => {
+                    if index < items.len() {
+                        if rest.is_empty() {
+                            if mode != EditMode::Insert {
+                                items[index] = value;
+                                return Ok(true);
+                            }
+                            return Ok(false);
+                        }
+                        return edit_chars(&mut items[index], rest, original, value, mode);
                     }
-                } else {
-                    edit(item, rest, value, mode);
+                    if index == items.len() && mode != EditMode::Replace {
+                        if rest.is_empty() {
+                            items.push(value);
+                            return Ok(true);
+                        }
+                        let mut child = empty_for_char(rest[0]);
+                        if edit_chars(&mut child, rest, original, value, mode)? {
+                            items.push(child);
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
                 }
-            } else if *index == items.len() && mode != EditMode::Replace {
-                if rest.is_empty() {
-                    items.push(value);
-                } else {
-                    let mut child = empty_for(&rest[0]);
-                    edit(&mut child, rest, value, mode);
-                    items.push(child);
+                Step::FromEnd(distance) => {
+                    let Some(index) = items.len().checked_sub(distance) else {
+                        return Ok(false);
+                    };
+                    if index < items.len() {
+                        if rest.is_empty() {
+                            if mode != EditMode::Insert {
+                                items[index] = value;
+                                return Ok(true);
+                            }
+                            return Ok(false);
+                        }
+                        return edit_chars(&mut items[index], rest, original, value, mode);
+                    }
+                    if index == items.len() && mode != EditMode::Replace {
+                        if rest.is_empty() {
+                            items.push(value);
+                            return Ok(true);
+                        }
+                        let mut child = empty_for_char(rest[0]);
+                        if edit_chars(&mut child, rest, original, value, mode)? {
+                            items.push(child);
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
                 }
+                Step::Key(_) => Ok(false),
             }
         }
-        Step::FromEnd(distance) => {
-            let BVal::Array(items) = document else {
-                return;
-            };
-            let Some(index) = items.len().checked_sub(*distance) else {
-                return;
-            };
-            if let Some(item) = items.get_mut(index) {
-                if rest.is_empty() {
-                    if mode != EditMode::Insert {
-                        *item = value;
-                    }
-                } else {
-                    edit(item, rest, value, mode);
-                }
-            } else if index == items.len() && mode != EditMode::Replace {
-                if rest.is_empty() {
-                    items.push(value);
-                } else {
-                    let mut child = empty_for(&rest[0]);
-                    edit(&mut child, rest, value, mode);
-                    items.push(child);
-                }
-            }
-        }
+        _ => Err(json::bad_path(original)),
     }
 }
 
-fn remove(document: &mut BVal, steps: &[Step]) {
-    match steps {
-        [Step::Key(key)] => {
-            if let BVal::Object(members) = document {
-                members.retain(|(name, _)| !key_matches(name, key));
-            }
-        }
-        [Step::Key(key), rest @ ..] => {
-            if let BVal::Object(members) = document
-                && let Some((_, member)) =
-                    members.iter_mut().find(|(name, _)| key_matches(name, key))
-            {
-                remove(member, rest);
-            }
-        }
-        [Step::Index(index)] => {
-            if let BVal::Array(items) = document
-                && *index < items.len()
-            {
-                items.remove(*index);
-            }
-        }
-        [Step::Index(index), rest @ ..] => {
-            if let BVal::Array(items) = document
-                && let Some(item) = items.get_mut(*index)
-            {
-                remove(item, rest);
-            }
-        }
-        [Step::FromEnd(distance)] => {
-            if let BVal::Array(items) = document
-                && let Some(index) = items.len().checked_sub(*distance)
-                && index < items.len()
-            {
-                items.remove(index);
-            }
-        }
-        [Step::FromEnd(distance), rest @ ..] => {
-            if let BVal::Array(items) = document
-                && let Some(index) = items.len().checked_sub(*distance)
-                && let Some(item) = items.get_mut(index)
-            {
-                remove(item, rest);
-            }
-        }
-        [] => {}
-    }
-}
-
-fn array_insert(document: &mut BVal, parent: &[Step], last: &Step, value: BVal) {
-    let Some((step, rest)) = parent.split_first() else {
-        insert_element(document, last, value);
-        return;
-    };
-    match step {
-        Step::Key(key) => {
+fn remove_chars(document: &mut BVal, path: &[char], original: &str) -> Result<bool> {
+    match path[0] {
+        '.' => {
+            let (step, consumed) =
+                json::parse_path_step(path).ok_or_else(|| json::bad_path(original))?;
+            let Step::Key(key) = step else {
+                return Ok(false);
+            };
+            let rest = &path[consumed..];
             let BVal::Object(members) = document else {
-                return;
+                return Ok(false);
             };
-            if let Some(index) = members.iter().position(|(name, _)| key_matches(name, key)) {
-                array_insert(&mut members[index].1, rest, last, value);
+            let Some(index) = members
+                .iter()
+                .position(|(name, _)| key_matches(name, &key))
+            else {
+                return Ok(false);
+            };
+            if rest.is_empty() {
+                members.remove(index);
+                Ok(true)
             } else {
-                let mut child = empty_for(rest.first().unwrap_or(last));
-                array_insert(&mut child, rest, last, value);
-                members.push((path_key(key), child));
+                remove_chars(&mut members[index].1, rest, original)
             }
         }
-        Step::Index(index) => {
+        '[' => {
             let BVal::Array(items) = document else {
-                return;
+                return Ok(false);
             };
-            if let Some(item) = items.get_mut(*index) {
-                array_insert(item, rest, last, value);
-            } else if *index == items.len() {
-                let mut child = empty_for(rest.first().unwrap_or(last));
-                array_insert(&mut child, rest, last, value);
-                items.push(child);
+            let (step, consumed) =
+                json::parse_path_step(path).ok_or_else(|| json::bad_path(original))?;
+            let rest = &path[consumed..];
+            let index = match step {
+                Step::Index(index) => Some(index),
+                Step::FromEnd(distance) => items.len().checked_sub(distance),
+                Step::Key(_) => None,
+            };
+            let Some(index) = index else {
+                return Ok(false);
+            };
+            if index >= items.len() {
+                return Ok(false);
+            }
+            if rest.is_empty() {
+                items.remove(index);
+                Ok(true)
+            } else {
+                remove_chars(&mut items[index], rest, original)
             }
         }
-        Step::FromEnd(_) => {}
+        _ => Err(json::bad_path(original)),
     }
 }
 
-fn insert_element(document: &mut BVal, last: &Step, value: BVal) {
-    let BVal::Array(items) = document else {
-        return;
-    };
-    match last {
-        Step::Index(index) if *index <= items.len() => items.insert(*index, value),
-        Step::FromEnd(distance) if *distance <= items.len() => {
-            items.insert(items.len() - *distance, value);
+fn array_insert_chars(
+    document: &mut BVal,
+    path: &[char],
+    original: &str,
+    value: BVal,
+) -> Result<bool> {
+    match path[0] {
+        '.' => {
+            let (step, consumed) =
+                json::parse_path_step(path).ok_or_else(|| json::bad_path(original))?;
+            let Step::Key(key) = step else {
+                return Ok(false);
+            };
+            let rest = &path[consumed..];
+            let BVal::Object(members) = document else {
+                return Ok(false);
+            };
+            if let Some(index) = members
+                .iter()
+                .position(|(name, _)| key_matches(name, &key))
+            {
+                if rest.is_empty() {
+                    return Err(Error::Message(format!(
+                        "not an array element: '{original}'"
+                    )));
+                }
+                return array_insert_chars(&mut members[index].1, rest, original, value);
+            }
+            if rest.is_empty() || rest.last() != Some(&']') {
+                return Err(Error::Message(format!(
+                    "not an array element: '{original}'"
+                )));
+            }
+            let mut child = empty_for_char(rest[0]);
+            if array_insert_chars(&mut child, rest, original, value)? {
+                members.push((path_key(&key), child));
+                return Ok(true);
+            }
+            Ok(false)
         }
-        _ => {}
+        '[' => {
+            let BVal::Array(items) = document else {
+                return Ok(false);
+            };
+            let (step, consumed) =
+                json::parse_path_step(path).ok_or_else(|| json::bad_path(original))?;
+            let rest = &path[consumed..];
+            let index = match step {
+                Step::Index(index) => Some(index),
+                Step::FromEnd(distance) => items.len().checked_sub(distance),
+                Step::Key(_) => None,
+            };
+            let Some(index) = index else {
+                return Ok(false);
+            };
+            if rest.is_empty() {
+                if index <= items.len() {
+                    items.insert(index, value);
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            if index < items.len() {
+                return array_insert_chars(&mut items[index], rest, original, value);
+            }
+            if index == items.len() {
+                let mut child = empty_for_char(rest[0]);
+                if array_insert_chars(&mut child, rest, original, value)? {
+                    items.push(child);
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Err(json::bad_path(original)),
     }
 }
 
@@ -731,17 +855,28 @@ pub(super) fn jsonb_extract(name: &str, args: &[Value]) -> Result<Value> {
     if paths.is_empty() {
         return Ok(Value::Null);
     }
-    let mut steps = Vec::with_capacity(paths.len());
+    if let [path] = paths {
+        let text = path.to_cli_string();
+        let chars: Vec<char> = text.chars().collect();
+        if chars.first() != Some(&'$') {
+            return Err(json::bad_path(&text));
+        }
+        return Ok(select_chars(&document, &chars[1..], &text)?
+            .map_or(Value::Null, to_sql));
+    }
+    let mut selected = Vec::with_capacity(paths.len());
     for path in paths {
-        steps.push(json::parse_path(&path.to_cli_string())?);
+        let text = path.to_cli_string();
+        let chars: Vec<char> = text.chars().collect();
+        if chars.first() != Some(&'$') {
+            return Err(json::bad_path(&text));
+        }
+        selected.push(
+            select_chars(&document, &chars[1..], &text)?
+                .cloned()
+                .unwrap_or(BVal::Null),
+        );
     }
-    if let [only] = steps.as_slice() {
-        return Ok(select(&document, only).map_or(Value::Null, to_sql));
-    }
-    let selected: Vec<BVal> = steps
-        .iter()
-        .map(|steps| select(&document, steps).cloned().unwrap_or(BVal::Null))
-        .collect();
     Ok(Value::Blob(encode(&BVal::Array(selected))))
 }
 
@@ -766,9 +901,14 @@ pub(super) fn jsonb_edit(name: &str, args: &[Value]) -> Result<Value> {
     let mut document = parse_input(value)?;
     let (pairs, _) = rest.as_chunks::<2>();
     for pair in pairs {
-        let steps = json::parse_path(&pair[0].to_cli_string())?;
+        let path = pair[0].to_cli_string();
+        let chars: Vec<char> = path.chars().collect();
+        if chars.first() != Some(&'$') {
+            return Err(json::bad_path(&path));
+        }
         let new_value = from_sql(&pair[1])?;
-        if steps.is_empty() {
+        let rest = &chars[1..];
+        if rest.is_empty() {
             // A bare `$` path targets the document root: set/replace swap
             // the document for the new value, insert leaves it alone.
             if mode != EditMode::Insert {
@@ -776,7 +916,7 @@ pub(super) fn jsonb_edit(name: &str, args: &[Value]) -> Result<Value> {
             }
             continue;
         }
-        edit(&mut document, &steps, new_value, mode);
+        edit_chars(&mut document, rest, &path, new_value, mode)?;
     }
     Ok(Value::Blob(encode(&document)))
 }
@@ -791,13 +931,18 @@ pub(super) fn jsonb_remove(name: &str, args: &[Value]) -> Result<Value> {
     }
     let mut document = parse_input(value)?;
     for path in paths {
-        let steps = json::parse_path(&path.to_cli_string())?;
-        if steps.is_empty() {
+        let text = path.to_cli_string();
+        let chars: Vec<char> = text.chars().collect();
+        if chars.first() != Some(&'$') {
+            return Err(json::bad_path(&text));
+        }
+        let rest = &chars[1..];
+        if rest.is_empty() {
             // A bare `$` path targets the document root: removing it
             // yields NULL, and later paths are not processed.
             return Ok(Value::Null);
         }
-        remove(&mut document, &steps);
+        remove_chars(&mut document, rest, &text)?;
     }
     Ok(Value::Blob(encode(&document)))
 }
@@ -829,15 +974,16 @@ pub(super) fn jsonb_array_insert(name: &str, args: &[Value]) -> Result<Value> {
             }
             let path = path.to_cli_string();
             let mut document = parse_input(value)?;
-            let steps = json::parse_path(&path)?;
-            let Some((last, parent)) = steps.split_last() else {
-                return Err(Error::Message(format!("not an array element: '{path}'")));
-            };
-            if !matches!(last, Step::Index(_) | Step::FromEnd(_)) {
+            let chars: Vec<char> = path.chars().collect();
+            if chars.first() != Some(&'$') {
+                return Err(json::bad_path(&path));
+            }
+            let rest = &chars[1..];
+            let new_value = from_sql(new_value)?;
+            if rest.is_empty() {
                 return Err(Error::Message(format!("not an array element: '{path}'")));
             }
-            let new_value = from_sql(new_value)?;
-            array_insert(&mut document, parent, last, new_value);
+            array_insert_chars(&mut document, rest, &path, new_value)?;
             Ok(Value::Blob(encode(&document)))
         }
         _ => Err(Error::Function(name.to_owned())),

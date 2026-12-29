@@ -3854,7 +3854,11 @@ pub(in crate::exec) fn load_source(
                     rowids: Vec::new(),
                 }],
             };
-            for table in tables {
+            let has_right_or_full = tables
+                .iter()
+                .any(|table| matches!(table.join, JoinKind::Right | JoinKind::Full));
+            let mut deferred_on: Vec<Expr> = Vec::new();
+            for (position, table) in tables.iter().enumerate() {
                 if function_call(table).is_some_and(|(_, args, _)| {
                     function_args_reference_tables(args, &source.tables)
                 }) {
@@ -3881,8 +3885,20 @@ pub(in crate::exec) fn load_source(
                     None
                 };
                 let table = qualified_ref.as_ref().unwrap_or(table);
+                let deferred_ref = defer_forward_on(
+                    pager,
+                    tables,
+                    position,
+                    table,
+                    &source.tables,
+                    &right.tables,
+                    has_right_or_full,
+                    &mut deferred_on,
+                )?;
+                let table = deferred_ref.as_ref().unwrap_or(table);
                 source = join(source, right, table, outer, pager)?;
             }
+            apply_deferred_on(&mut source, &deferred_on, outer, pager)?;
             Ok(source)
         }
     }
@@ -4587,6 +4603,14 @@ pub(in crate::exec) fn join_order(
     let mut conditions: Vec<Expr> = Vec::new();
     for table_ref in &from[..reorder_len] {
         if let Some(on) = join_on(table_ref) {
+            // An inner-join ON that references a table outside the reordered
+            // inner run must wait until that table is joined; leave the FROM
+            // order alone so the loader can defer it.
+            if let Some(tables) = expr_table_indices(on, &infos)
+                && tables.iter().any(|&table| table >= reorder_len)
+            {
+                return None;
+            }
             conditions.push(on.clone());
         }
     }
@@ -4941,6 +4965,159 @@ fn join_probe_filter(filter: Option<&Expr>, later: &[SourceTable]) -> Option<Exp
     conjoin_expressions(kept)
 }
 
+fn table_matches_qualifier(table: &SourceTable, qualifier: &str) -> bool {
+    table.name.eq_ignore_ascii_case(qualifier)
+        || qualifier
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.eq_ignore_ascii_case(&table.name))
+}
+
+fn table_has_visible_column(table: &SourceTable, name: &str) -> bool {
+    table.columns.iter().enumerate().any(|(index, column)| {
+        !table.hidden.get(index).copied().unwrap_or(false) && column.eq_ignore_ascii_case(name)
+    })
+}
+
+/// Whether an ON expression references a table joined after `position`.
+fn on_references_later_tables(
+    pager: &mut Pager,
+    tables_ref: &[TableRef],
+    position: usize,
+    on: &Expr,
+    joined: &[SourceTable],
+    right: &[SourceTable],
+) -> bool {
+    let mut qualified = Vec::new();
+    let mut unqualified = Vec::new();
+    visit_expr(on, &mut |table, name| match table {
+        Some(table) => qualified.push(table.to_owned()),
+        None => unqualified.push(name.to_owned()),
+    });
+    if qualified.is_empty() && unqualified.is_empty() {
+        return false;
+    }
+    let later_names: Vec<String> = tables_ref
+        .iter()
+        .skip(position + 1)
+        .map(|table| table.display_name().to_owned())
+        .filter(|name| !name.is_empty())
+        .collect();
+    for qualifier in &qualified {
+        let (skip, qualifier) = eval::outer_column_table(qualifier);
+        if skip != 0 {
+            continue;
+        }
+        if joined
+            .iter()
+            .chain(right)
+            .any(|table| table_matches_qualifier(table, qualifier))
+        {
+            continue;
+        }
+        if later_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(qualifier))
+        {
+            return true;
+        }
+    }
+    let mut later_tables: Option<Vec<SourceTable>> = None;
+    for name in &unqualified {
+        if eval::is_rowid_name(name)
+            && joined.iter().chain(right).any(|table| table.has_rowid)
+        {
+            continue;
+        }
+        if joined
+            .iter()
+            .chain(right)
+            .any(|table| table_has_visible_column(table, name))
+        {
+            continue;
+        }
+        let later = later_tables.get_or_insert_with(|| {
+            later_source_tables(pager, tables_ref, position).unwrap_or_default()
+        });
+        if eval::is_rowid_name(name) && later.iter().any(|table| table.has_rowid) {
+            return true;
+        }
+        if later
+            .iter()
+            .any(|table| table_has_visible_column(table, name))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Defers an inner-join ON that references later tables; rejects forward
+/// references on outer joins or joins accompanied by RIGHT/FULL joins.
+fn defer_forward_on(
+    pager: &mut Pager,
+    tables_ref: &[TableRef],
+    position: usize,
+    table_ref: &TableRef,
+    joined: &[SourceTable],
+    right: &[SourceTable],
+    has_right_or_full: bool,
+    deferred: &mut Vec<Expr>,
+) -> Result<Option<TableRef>> {
+    let Some(on) = join_on(table_ref) else {
+        return Ok(None);
+    };
+    if !on_references_later_tables(pager, tables_ref, position, on, joined, right) {
+        return Ok(None);
+    }
+    if matches!(
+        table_ref.join,
+        JoinKind::Left | JoinKind::Right | JoinKind::Full
+    ) || has_right_or_full
+    {
+        return Err(Error::Syntax {
+            message: "ON clause references tables to its right".to_owned(),
+            offset: usize::MAX,
+        });
+    }
+    deferred.push(on.clone());
+    let mut modified = table_ref.clone();
+    modified.constraint = JoinConstraint::None;
+    modified.on = None;
+    Ok(Some(modified))
+}
+
+/// Applies deferred inner-join ON conditions after all involved tables exist.
+fn apply_deferred_on(
+    source: &mut Source,
+    deferred: &[Expr],
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<()> {
+    if deferred.is_empty() {
+        return Ok(());
+    }
+    let rows = std::mem::take(&mut source.rows);
+    let mut kept = Vec::with_capacity(rows.len());
+    for row in rows {
+        let scope = row_scope(&source.tables, &row);
+        let context = RowContext::nested(&scope, outer);
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        let mut keep = true;
+        for expr in deferred {
+            if !eval::is_truthy(&eval::eval_with(expr, &context, &mut hooks)?) {
+                keep = false;
+                break;
+            }
+        }
+        if keep {
+            kept.push(row);
+        }
+    }
+    source.rows = kept;
+    Ok(())
+}
+
 /// Loads the FROM clause, joining tables left to right.
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn load_from(
@@ -5059,6 +5236,7 @@ pub(in crate::exec) fn load_from_hinted(
             rowids: Vec::new(),
         }],
     };
+    let mut deferred_on: Vec<Expr> = Vec::new();
     for (position, table_ref) in tables_ref.iter().enumerate() {
         let original_index = order_indices[position];
         if position == 0 {
@@ -5107,6 +5285,17 @@ pub(in crate::exec) fn load_from_hinted(
                 None
             };
             let table_ref = qualified_ref.as_ref().unwrap_or(table_ref);
+            let deferred_ref = defer_forward_on(
+                pager,
+                &tables_ref,
+                position,
+                table_ref,
+                &source.tables,
+                std::slice::from_ref(&right_meta),
+                has_right_or_full,
+                &mut deferred_on,
+            )?;
+            let table_ref = deferred_ref.as_ref().unwrap_or(table_ref);
             let pairs = using_pairs(table_ref, &source.tables, &right_meta, left_width)?;
             let probe = if probe_safe {
                 let probe_filter = if filter.is_some() && position + 1 < tables_ref.len() {
@@ -5190,9 +5379,21 @@ pub(in crate::exec) fn load_from_hinted(
                 None
             };
             let table_ref = qualified_ref.as_ref().unwrap_or(table_ref);
+            let deferred_ref = defer_forward_on(
+                pager,
+                &tables_ref,
+                position,
+                table_ref,
+                &source.tables,
+                &right.tables,
+                has_right_or_full,
+                &mut deferred_on,
+            )?;
+            let table_ref = deferred_ref.as_ref().unwrap_or(table_ref);
             source = join(source, right, table_ref, outer, pager)?;
         }
     }
+    apply_deferred_on(&mut source, &deferred_on, outer, pager)?;
     if planned.is_some() {
         restore_source_order(&mut source, &order_indices);
     }
