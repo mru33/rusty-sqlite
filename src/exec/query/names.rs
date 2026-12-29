@@ -1,7 +1,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Rejects qualified column references that match more than one source.
 pub(in crate::exec) fn validate_qualified_ambiguity(
@@ -506,9 +506,12 @@ pub(in crate::exec) fn visit_expr(expr: &Expr, visit: &mut impl FnMut(Option<&st
                 visit_expr(item, visit);
             }
         }
-        Expr::Function { args, .. } => {
+        Expr::Function { args, order_by, .. } => {
             for arg in args {
                 visit_expr(arg, visit);
+            }
+            for term in order_by {
+                visit_expr(&term.expr, visit);
             }
         }
         Expr::Like {
@@ -596,11 +599,12 @@ pub(in crate::exec) fn resolve_aliases(
     // alias is substituted into a subquery, `t.a` keeps resolving outwards
     // even if the subquery has its own `a`.
     let outer_scope = select_scope_columns(pager, select);
-    let aliases = select_aliases(select)
-        .into_iter()
+    let aliases = select_aliases(select);
+    let qualified_aliases = aliases
+        .iter()
         .map(|(name, expr)| {
-            let qualified = qualify_alias(&expr, &outer_scope).unwrap_or(expr);
-            (name, qualified)
+            let qualified = qualify_alias(expr, &outer_scope).unwrap_or_else(|| expr.clone());
+            (name.clone(), qualified)
         })
         .collect::<Vec<_>>();
     // FROM-column names take priority over select-list aliases in HAVING,
@@ -608,17 +612,24 @@ pub(in crate::exec) fn resolve_aliases(
     // both the original shadow and the FROM column names so that bare column
     // references matching a FROM table column are left unchanged.
     let from_columns = select_from_names(pager, select).unwrap_or_default();
-    let mut shadow = HashSet::new();
-    shadow.extend(from_columns);
-    resolve_aliases_scoped(pager, expr, &aliases, &shadow)
+    let capture = HashSet::new();
+    resolve_aliases_scoped_with(
+        pager,
+        expr,
+        &aliases,
+        &qualified_aliases,
+        &from_columns,
+        &capture,
+    )
 }
 
 /// The tables of a select's FROM with their column names, when every one is
 /// known statically.
 fn select_scope_columns(pager: &mut Pager, select: &Select) -> Vec<(String, Vec<String>)> {
+    let ctes = select_cte_columns(pager, select);
     let mut scope = Vec::with_capacity(select.from.len());
     for table in &select.from {
-        let Some(columns) = table_ref_column_names(pager, table) else {
+        let Some(columns) = table_ref_column_names_in(pager, table, &ctes) else {
             return Vec::new();
         };
         let name = table.display_name();
@@ -693,7 +704,16 @@ fn qualify_alias(expr: &Expr, outer_scope: &[(String, Vec<String>)]) -> Option<E
             name: name.clone(),
             args: args.iter().map(recurse).collect::<Option<Vec<_>>>()?,
             distinct: *distinct,
-            order_by: order_by.clone(),
+            order_by: order_by
+                .iter()
+                .map(|term| {
+                    Some(crate::sql::ast::OrderTerm {
+                        expr: recurse(&term.expr)?,
+                        descending: term.descending,
+                        nulls: term.nulls,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
         }),
         Expr::Like {
             expr,
@@ -803,7 +823,14 @@ fn mark_outer_expr(expr: &Expr) -> Expr {
             name: name.clone(),
             args: args.iter().map(recurse).collect(),
             distinct: *distinct,
-            order_by: order_by.clone(),
+            order_by: order_by
+                .iter()
+                .map(|term| crate::sql::ast::OrderTerm {
+                    expr: recurse(&term.expr),
+                    descending: term.descending,
+                    nulls: term.nulls,
+                })
+                .collect(),
         },
         Expr::Like {
             expr,
@@ -877,7 +904,9 @@ fn aliases_have_marker(aliases: &[(String, Expr)]) -> bool {
                 expr, low, high, ..
             } => has(expr) || has(low) || has(high),
             Expr::InList { expr, list, .. } => has(expr) || list.iter().any(has),
-            Expr::Function { args, .. } => args.iter().any(has),
+            Expr::Function { args, order_by, .. } => {
+                args.iter().any(has) || order_by.iter().any(|term| has(&term.expr))
+            }
             Expr::Like {
                 expr,
                 pattern,
@@ -934,16 +963,32 @@ fn select_aliases(select: &Select) -> Vec<(String, Expr)> {
 }
 
 /// Resolves aliases, avoiding names that `shadow` (a set of lowercase names
-/// visible in a nested scope).
-#[allow(clippy::too_many_lines)]
+/// visible in a nested scope). `capture` holds the names defined by nested
+/// scopes below the alias's own query; it is empty at the alias's own scope,
+/// where its expression already resolves correctly, and grows as resolution
+/// descends into a subquery.
 fn resolve_aliases_scoped(
     pager: &mut Pager,
     expr: &Expr,
     aliases: &[(String, Expr)],
     shadow: &HashSet<String>,
+    capture: &HashSet<String>,
 ) -> Result<Expr> {
-    let recurse =
-        |pager: &mut Pager, expr: &Expr| resolve_aliases_scoped(pager, expr, aliases, shadow);
+    resolve_aliases_scoped_with(pager, expr, aliases, aliases, shadow, capture)
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_aliases_scoped_with(
+    pager: &mut Pager,
+    expr: &Expr,
+    aliases: &[(String, Expr)],
+    nested_aliases: &[(String, Expr)],
+    shadow: &HashSet<String>,
+    capture: &HashSet<String>,
+) -> Result<Expr> {
+    let recurse = |pager: &mut Pager, expr: &Expr| {
+        resolve_aliases_scoped_with(pager, expr, aliases, nested_aliases, shadow, capture)
+    };
     Ok(match expr {
         Expr::Column { table: None, name } => {
             if shadow.contains(&name.to_ascii_lowercase()) {
@@ -956,7 +1001,7 @@ fn resolve_aliases_scoped(
                     // Substituting an expression whose own names resolve in a
                     // nested scope would change its meaning (name capture), so
                     // leave the alias reference alone there.
-                    Some((_, alias_expr)) if !alias_captured(alias_expr, shadow) => {
+                    Some((_, alias_expr)) if !alias_captured(alias_expr, capture) => {
                         alias_expr.clone()
                     }
                     _ => expr.clone(),
@@ -1007,7 +1052,16 @@ fn resolve_aliases_scoped(
                 .map(|arg| recurse(pager, arg))
                 .collect::<Result<_>>()?,
             distinct: *distinct,
-            order_by: order_by.clone(),
+            order_by: order_by
+                .iter()
+                .map(|term| {
+                    Ok(crate::sql::ast::OrderTerm {
+                        expr: recurse(pager, &term.expr)?,
+                        descending: term.descending,
+                        nulls: term.nulls,
+                    })
+                })
+                .collect::<Result<_>>()?,
         },
         Expr::Like {
             expr,
@@ -1071,7 +1125,14 @@ fn resolve_aliases_scoped(
                 .as_ref()
                 .map(|filter| recurse(pager, filter).map(Box::new))
                 .transpose()?,
-            window: resolve_window_aliases(pager, window, aliases, shadow)?,
+            window: resolve_window_aliases(
+                pager,
+                window,
+                aliases,
+                nested_aliases,
+                shadow,
+                capture,
+            )?,
         },
         // `(SELECT x)` with no FROM is just `x`, so it can be inlined and its
         // column references resolved against the outer select. Keep the
@@ -1080,16 +1141,18 @@ fn resolve_aliases_scoped(
             if let Some(inner) = trivial_scalar_query(query) {
                 Expr::Parenthesized(Box::new(recurse(pager, inner)?))
             } else {
-                let nested = mark_aliases(aliases);
+                let nested = mark_aliases(nested_aliases);
                 Expr::Subquery(Box::new(resolve_query_aliases(
-                    pager, query, &nested, shadow,
+                    pager, query, &nested, shadow, capture,
                 )?))
             }
         }
         Expr::Exists { subquery, not } => {
-            let nested = mark_aliases(aliases);
+            let nested = mark_aliases(nested_aliases);
             Expr::Exists {
-                subquery: Box::new(resolve_query_aliases(pager, subquery, &nested, shadow)?),
+                subquery: Box::new(resolve_query_aliases(
+                    pager, subquery, &nested, shadow, capture,
+                )?),
                 not: *not,
             }
         }
@@ -1098,10 +1161,12 @@ fn resolve_aliases_scoped(
             subquery,
             not,
         } => {
-            let nested = mark_aliases(aliases);
+            let nested = mark_aliases(nested_aliases);
             Expr::InSubquery {
                 expr: Box::new(recurse(pager, expr)?),
-                subquery: Box::new(resolve_query_aliases(pager, subquery, &nested, shadow)?),
+                subquery: Box::new(resolve_query_aliases(
+                    pager, subquery, &nested, shadow, capture,
+                )?),
                 not: *not,
             }
         }
@@ -1134,19 +1199,42 @@ fn resolve_window_aliases(
     pager: &mut Pager,
     window: &WindowSpec,
     aliases: &[(String, Expr)],
+    nested_aliases: &[(String, Expr)],
     shadow: &HashSet<String>,
+    capture: &HashSet<String>,
 ) -> Result<WindowSpec> {
     let mut window = window.clone();
     for expr in &mut window.partition_by {
-        *expr = resolve_aliases_scoped(pager, expr, aliases, shadow)?;
+        *expr = resolve_aliases_scoped_with(
+            pager,
+            expr,
+            aliases,
+            nested_aliases,
+            shadow,
+            capture,
+        )?;
     }
     for term in &mut window.order_by {
-        term.expr = resolve_aliases_scoped(pager, &term.expr, aliases, shadow)?;
+        term.expr = resolve_aliases_scoped_with(
+            pager,
+            &term.expr,
+            aliases,
+            nested_aliases,
+            shadow,
+            capture,
+        )?;
     }
     if let Some(frame) = &mut window.frame {
         for bound in [&mut frame.start, &mut frame.end] {
             if let FrameBound::Preceding(expr) | FrameBound::Following(expr) = bound {
-                **expr = resolve_aliases_scoped(pager, expr, aliases, shadow)?;
+                **expr = resolve_aliases_scoped_with(
+                    pager,
+                    expr,
+                    aliases,
+                    nested_aliases,
+                    shadow,
+                    capture,
+                )?;
             }
         }
     }
@@ -1161,32 +1249,44 @@ fn resolve_query_aliases(
     query: &Query,
     aliases: &[(String, Expr)],
     shadow: &HashSet<String>,
+    capture: &HashSet<String>,
 ) -> Result<Query> {
     Ok(match query {
         Query::Select(select) => {
-            Query::Select(resolve_select_aliases(pager, select, aliases, shadow)?)
+            Query::Select(resolve_select_aliases(pager, select, aliases, shadow, capture)?)
         }
         Query::Compound(compound) => {
             let mut compound = compound.clone();
             let mut inner = shadow.clone();
-            if let Some(columns) = compound
-                .parts
-                .first()
-                .and_then(|part| select_column_names(pager, part))
-            {
-                inner.extend(columns.into_iter().map(|name| name.to_ascii_lowercase()));
+            let mut inner_capture = capture.clone();
+            if let Some(columns) = query_column_names_in(pager, query, &HashMap::new()) {
+                let lowered = columns.into_iter().map(|name| name.to_ascii_lowercase());
+                inner.extend(lowered.clone());
+                inner_capture.extend(lowered);
             }
             if let Some(with) = &mut compound.with {
                 let cte_aliases = from_subquery_aliases(aliases);
                 for cte in &mut with.ctes {
-                    *cte.body = resolve_query_aliases(pager, &cte.body, &cte_aliases, &inner)?;
+                    *cte.body = resolve_query_aliases(
+                        pager,
+                        &cte.body,
+                        &cte_aliases,
+                        &inner,
+                        &inner_capture,
+                    )?;
                 }
             }
             for part in &mut compound.parts {
-                *part = resolve_select_aliases(pager, part, aliases, &inner)?;
+                *part = resolve_select_aliases(pager, part, aliases, shadow, capture)?;
             }
             for term in &mut compound.order_by {
-                term.expr = resolve_aliases_scoped(pager, &term.expr, aliases, &inner)?;
+                term.expr = resolve_aliases_scoped(
+                    pager,
+                    &term.expr,
+                    aliases,
+                    &inner,
+                    &inner_capture,
+                )?;
             }
             Query::Compound(compound)
         }
@@ -1198,6 +1298,7 @@ fn resolve_select_aliases(
     select: &Select,
     aliases: &[(String, Expr)],
     shadow: &HashSet<String>,
+    capture: &HashSet<String>,
 ) -> Result<Select> {
     let mut select = select.clone();
     let Some(names) = select_from_names(pager, &select) else {
@@ -1208,83 +1309,149 @@ fn resolve_select_aliases(
     // Select-list aliases are visible in WHERE / GROUP BY / HAVING / ORDER BY
     // of their own query, but not in its select list or FROM clause.
     let mut from_scope = shadow.clone();
-    from_scope.extend(names);
+    from_scope.extend(names.clone());
     let mut clause_scope = from_scope.clone();
+    let mut from_capture = capture.clone();
+    from_capture.extend(names);
+    // Table names only matter for capture: an alias expression qualified by a
+    // table name must not be substituted under a nested table of that name.
+    // They are not bare column names, so they do not shadow the alias target.
+    from_capture.extend(select_table_names(&select));
+    let mut clause_capture = from_capture.clone();
     for item in &select.items {
         if let SelectItem::Expr {
             alias: Some(alias), ..
         } = item
         {
-            clause_scope.insert(alias.to_ascii_lowercase());
+            let alias = alias.to_ascii_lowercase();
+            clause_scope.insert(alias.clone());
+            clause_capture.insert(alias);
         }
     }
     if let Some(with) = &mut select.with {
         let cte_aliases = from_subquery_aliases(aliases);
         for cte in &mut with.ctes {
-            *cte.body = resolve_query_aliases(pager, &cte.body, &cte_aliases, shadow)?;
+            *cte.body = resolve_query_aliases(
+                pager,
+                &cte.body,
+                &cte_aliases,
+                shadow,
+                capture,
+            )?;
         }
     }
     for table in &mut select.from {
         if let Some(on) = &mut table.on {
-            *on = resolve_aliases_scoped(pager, on, aliases, &from_scope)?;
+            *on = resolve_aliases_scoped(pager, on, aliases, &from_scope, &from_capture)?;
         }
         match &mut table.source {
             // A FROM subquery cannot see its siblings (no LATERAL), only the
             // enclosing scopes. A view body is resolved on its own.
             TableSource::Subquery(query) => {
                 if table.is_view {
-                    **query = resolve_query_aliases(pager, query, &[], &HashSet::new())?;
+                    let empty = HashSet::new();
+                    **query =
+                        resolve_query_aliases(pager, query, &[], &empty, &empty)?;
                 } else {
                     let nested = from_subquery_aliases(aliases);
-                    **query = resolve_query_aliases(pager, query, &nested, shadow)?;
+                    **query =
+                        resolve_query_aliases(pager, query, &nested, shadow, capture)?;
                 }
             }
             TableSource::RecursiveCte(cte) => {
                 let nested = from_subquery_aliases(aliases);
-                *cte.initial = resolve_query_aliases(pager, &cte.initial, &nested, shadow)?;
+                *cte.initial =
+                    resolve_query_aliases(pager, &cte.initial, &nested, shadow, capture)?;
                 let mut recursive = shadow.clone();
+                let mut recursive_capture = capture.clone();
                 if let Some(columns) = query_column_names(pager, &cte.initial) {
-                    recursive.extend(columns.into_iter().map(|name| name.to_ascii_lowercase()));
+                    let lowered = columns
+                        .into_iter()
+                        .map(|name| name.to_ascii_lowercase())
+                        .collect::<Vec<_>>();
+                    recursive.extend(lowered.iter().cloned());
+                    recursive_capture.extend(lowered);
                 }
-                *cte.term = resolve_query_aliases(pager, &cte.term, &nested, &recursive)?;
+                *cte.term = resolve_query_aliases(
+                    pager,
+                    &cte.term,
+                    &nested,
+                    &recursive,
+                    &recursive_capture,
+                )?;
                 for term in &mut cte.order_by {
-                    term.expr = resolve_aliases_scoped(pager, &term.expr, aliases, &recursive)?;
+                    term.expr = resolve_aliases_scoped(
+                        pager,
+                        &term.expr,
+                        aliases,
+                        &recursive,
+                        &recursive_capture,
+                    )?;
                 }
             }
             TableSource::Table(_) | TableSource::CteRef(_) => {}
             TableSource::Function { args, .. } | TableSource::TableValuedFunction { args, .. } => {
                 for arg in args {
-                    *arg = resolve_aliases_scoped(pager, arg, aliases, shadow)?;
+                    *arg = resolve_aliases_scoped(pager, arg, aliases, shadow, capture)?;
                 }
             }
             TableSource::Join(tables) => {
                 for table in tables {
                     if let Some(on) = &mut table.on {
-                        *on = resolve_aliases_scoped(pager, on, aliases, &from_scope)?;
+                        *on = resolve_aliases_scoped(
+                            pager,
+                            on,
+                            aliases,
+                            &from_scope,
+                            &from_capture,
+                        )?;
                     }
                 }
             }
         }
     }
     for item in &mut select.items {
-        if let SelectItem::Expr { expr, .. } = item {
-            *expr = resolve_aliases_scoped(pager, expr, aliases, &from_scope)?;
+        if let SelectItem::Expr { expr, alias } = item {
+            let original_name = match expr {
+                Expr::Column { table: None, name } => Some(name.clone()),
+                _ => None,
+            };
+            let resolved =
+                resolve_aliases_scoped(pager, expr, aliases, &from_scope, &from_capture)?;
+            if alias.is_none() && original_name.is_some() && resolved != *expr {
+                *alias = original_name;
+            }
+            *expr = resolved;
         }
     }
     if let Some(filter) = &mut select.filter {
-        *filter = resolve_aliases_scoped(pager, filter, aliases, &clause_scope)?;
+        *filter = resolve_aliases_scoped(pager, filter, aliases, &clause_scope, &clause_capture)?;
     }
     for group in &mut select.group_by {
-        *group = resolve_aliases_scoped(pager, group, aliases, &clause_scope)?;
+        *group = resolve_aliases_scoped(pager, group, aliases, &clause_scope, &clause_capture)?;
     }
     if let Some(having) = &mut select.having {
-        *having = resolve_aliases_scoped(pager, having, aliases, &clause_scope)?;
+        *having =
+            resolve_aliases_scoped(pager, having, aliases, &clause_scope, &clause_capture)?;
     }
     for def in &mut select.window_defs {
-        def.spec = resolve_window_aliases(pager, &def.spec, aliases, &clause_scope)?;
+        def.spec = resolve_window_aliases(
+            pager,
+            &def.spec,
+            aliases,
+            aliases,
+            &clause_scope,
+            &clause_capture,
+        )?;
     }
     for term in &mut select.order_by {
-        term.expr = resolve_aliases_scoped(pager, &term.expr, aliases, &clause_scope)?;
+        term.expr = resolve_aliases_scoped(
+            pager,
+            &term.expr,
+            aliases,
+            &clause_scope,
+            &clause_capture,
+        )?;
     }
     Ok(select)
 }
@@ -1313,7 +1480,9 @@ fn alias_captured(expr: &Expr, shadow: &HashSet<String>) -> bool {
             expr, low, high, ..
         } => recurse(expr) || recurse(low) || recurse(high),
         Expr::InList { expr, list, .. } => recurse(expr) || list.iter().any(&recurse),
-        Expr::Function { args, .. } => args.iter().any(&recurse),
+        Expr::Function { args, order_by, .. } => {
+            args.iter().any(&recurse) || order_by.iter().any(|term| recurse(&term.expr))
+        }
         Expr::Like {
             expr,
             pattern,
@@ -1371,10 +1540,11 @@ fn alias_captured(expr: &Expr, shadow: &HashSet<String>) -> bool {
 /// Lowercase FROM column names (and rowid names) that shadow an enclosing
 /// alias inside `select`.
 fn select_from_names(pager: &mut Pager, select: &Select) -> Option<HashSet<String>> {
+    let ctes = select_cte_columns(pager, select);
     let mut names = HashSet::new();
     for table in &select.from {
         names.extend(
-            table_ref_column_names(pager, table)?
+            table_ref_column_names_in(pager, table, &ctes)?
                 .into_iter()
                 .map(|name| name.to_ascii_lowercase()),
         );
@@ -1384,20 +1554,46 @@ fn select_from_names(pager: &mut Pager, select: &Select) -> Option<HashSet<Strin
             names.insert(rowid.to_owned());
         }
     }
-    // Table names share the set: a qualified reference into the alias
-    // expression must not be captured by a nested table of the same name.
+    Some(names)
+}
+
+/// Lowercase table qualifiers visible in `select`'s FROM clause.
+fn select_table_names(select: &Select) -> HashSet<String> {
+    let mut names = HashSet::new();
     for table in &select.from {
         let name = table.display_name();
         if !name.is_empty() {
             names.insert(name.to_ascii_lowercase());
         }
     }
-    Some(names)
+    names
+}
+
+/// Column names of local CTEs in a SELECT's WITH clause, in declaration order.
+fn select_cte_columns(pager: &mut Pager, select: &Select) -> HashMap<String, Vec<String>> {
+    let mut columns = HashMap::new();
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            let names = if cte.columns.is_empty() {
+                query_column_names_in(pager, &cte.body, &columns)
+            } else {
+                Some(cte.columns.clone())
+            };
+            if let Some(names) = names {
+                columns.insert(cte.name.to_ascii_lowercase(), names);
+            }
+        }
+    }
+    columns
 }
 
 /// The column names a FROM item exposes, or `None` when they cannot be known
 /// without executing it.
-fn table_ref_column_names(pager: &mut Pager, table_ref: &TableRef) -> Option<Vec<String>> {
+fn table_ref_column_names_in(
+    pager: &mut Pager,
+    table_ref: &TableRef,
+    ctes: &HashMap<String, Vec<String>>,
+) -> Option<Vec<String>> {
     let mut columns = match &table_ref.source {
         TableSource::Table(name) => {
             if name.eq_ignore_ascii_case("sqlite_schema")
@@ -1427,16 +1623,14 @@ fn table_ref_column_names(pager: &mut Pager, table_ref: &TableRef) -> Option<Vec
         TableSource::Join(tables) => {
             let mut names = Vec::new();
             for table in tables {
-                names.extend(table_ref_column_names(pager, table)?);
+                names.extend(table_ref_column_names_in(pager, table, ctes)?);
             }
             names
         }
         TableSource::Function { name, .. } | TableSource::TableValuedFunction { name, .. } => {
-            pragma_function_columns(name)?
+            table_function_columns(name)?
         }
-        TableSource::CteRef(_) => {
-            return None;
-        }
+        TableSource::CteRef(name) => ctes.get(&name.to_ascii_lowercase())?.clone(),
     };
     for (index, alias) in table_ref.column_aliases.iter().enumerate() {
         if index < columns.len() {
@@ -1448,28 +1642,37 @@ fn table_ref_column_names(pager: &mut Pager, table_ref: &TableRef) -> Option<Vec
     Some(columns)
 }
 
-fn pragma_function_columns(name: &str) -> Option<Vec<String>> {
+fn table_function_columns(name: &str) -> Option<Vec<String>> {
     let lower = name.to_ascii_lowercase();
-    let base = lower.strip_prefix("pragma_")?;
-    let cols: &[&str] = match base {
-        "table_info" => &["cid", "name", "type", "notnull", "dflt_value", "pk"],
-        "table_xinfo" => &["cid", "name", "type", "notnull", "dflt_value", "pk", "hidden"],
-        "index_list" => &["seq", "name", "unique", "origin", "partial"],
-        "index_info" => &["seqno", "cid", "name"],
-        "index_xinfo" => &["seqno", "cid", "name", "desc", "coll", "key"],
-        "foreign_key_list" | "foreign_key_check" => {
-            &["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"]
-        }
-        "database_list" => &["seq", "name", "file"],
-        "collation_list" => &["seq", "name"],
-        "function_list" => &["name", "builtin", "type", "enc", "narg", "flags"],
-        "module_list" => &["name"],
-        "pragma_list" => &["name"],
-        "compile_options" => &["compile_options"],
-        "integrity_check" => &["integrity_check"],
-        "quick_check" => &["quick_check"],
-        "wal_checkpoint" => &["busy", "log", "checkpointed"],
-        "table_list" => &["schema", "name", "type", "ncol", "wr", "strict"],
+    if let Some(base) = lower.strip_prefix("pragma_") {
+        let cols: &[&str] = match base {
+            "table_info" => &["cid", "name", "type", "notnull", "dflt_value", "pk"],
+            "table_xinfo" => &["cid", "name", "type", "notnull", "dflt_value", "pk", "hidden"],
+            "index_list" => &["seq", "name", "unique", "origin", "partial"],
+            "index_info" => &["seqno", "cid", "name"],
+            "index_xinfo" => &["seqno", "cid", "name", "desc", "coll", "key"],
+            "foreign_key_list" | "foreign_key_check" => {
+                &["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"]
+            }
+            "database_list" => &["seq", "name", "file"],
+            "collation_list" => &["seq", "name"],
+            "function_list" => &["name", "builtin", "type", "enc", "narg", "flags"],
+            "module_list" => &["name"],
+            "pragma_list" => &["name"],
+            "compile_options" => &["compile_options"],
+            "integrity_check" => &["integrity_check"],
+            "quick_check" => &["quick_check"],
+            "wal_checkpoint" => &["busy", "log", "checkpointed"],
+            "table_list" => &["schema", "name", "type", "ncol", "wr", "strict"],
+            _ => return None,
+        };
+        return Some(cols.iter().map(|c| (*c).to_owned()).collect());
+    }
+    let cols: &[&str] = match lower.as_str() {
+        "json_each" | "json_tree" => &[
+            "key", "value", "type", "atom", "id", "parent", "fullkey", "path", "json", "root",
+        ],
+        "generate_series" => &["value", "start", "stop", "step"],
         _ => return None,
     };
     Some(cols.iter().map(|c| (*c).to_owned()).collect())
@@ -1477,22 +1680,50 @@ fn pragma_function_columns(name: &str) -> Option<Vec<String>> {
 
 /// Output column names of a query, when they can be known statically.
 fn query_column_names(pager: &mut Pager, query: &Query) -> Option<Vec<String>> {
+    let empty = HashMap::new();
+    query_column_names_in(pager, query, &empty)
+}
+
+fn query_column_names_in(
+    pager: &mut Pager,
+    query: &Query,
+    outer_ctes: &HashMap<String, Vec<String>>,
+) -> Option<Vec<String>> {
     match query {
-        Query::Select(select) => select_column_names(pager, select),
+        Query::Select(select) => select_column_names_in(pager, select, outer_ctes),
         Query::Compound(compound) => {
+            let mut ctes = outer_ctes.clone();
+            if let Some(with) = &compound.with {
+                for cte in &with.ctes {
+                    let names = if cte.columns.is_empty() {
+                        query_column_names_in(pager, &cte.body, &ctes)
+                    } else {
+                        Some(cte.columns.clone())
+                    };
+                    if let Some(names) = names {
+                        ctes.insert(cte.name.to_ascii_lowercase(), names);
+                    }
+                }
+            }
             let first = compound.parts.first()?;
-            select_column_names(pager, first)
+            select_column_names_in(pager, first, &ctes)
         }
     }
 }
 
-fn select_column_names(pager: &mut Pager, select: &Select) -> Option<Vec<String>> {
+fn select_column_names_in(
+    pager: &mut Pager,
+    select: &Select,
+    outer_ctes: &HashMap<String, Vec<String>>,
+) -> Option<Vec<String>> {
+    let mut ctes = outer_ctes.clone();
+    ctes.extend(select_cte_columns(pager, select));
     let mut columns = Vec::new();
     for item in &select.items {
         match item {
             SelectItem::Wildcard(_) => {
                 for table in &select.from {
-                    columns.extend(table_ref_column_names(pager, table)?);
+                    columns.extend(table_ref_column_names_in(pager, table, &ctes)?);
                 }
             }
             SelectItem::Expr { expr, alias } => {
