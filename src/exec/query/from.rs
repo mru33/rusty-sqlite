@@ -1143,6 +1143,18 @@ impl NeededColumns {
                 }
                 JoinConstraint::None => {}
             }
+            // Table-valued function arguments are evaluated against the
+            // earlier FROM rows, so the columns they read must survive scan
+            // projection too.
+            match &table_ref.source {
+                TableSource::Function { args, .. }
+                | TableSource::TableValuedFunction { args, .. } => {
+                    for arg in args {
+                        needed.add(arg);
+                    }
+                }
+                _ => {}
+            }
         }
         for item in &select.items {
             match item {
@@ -3843,6 +3855,12 @@ pub(in crate::exec) fn load_source(
                 }],
             };
             for table in tables {
+                if function_call(table).is_some_and(|(_, args, _)| {
+                    function_args_reference_tables(args, &source.tables)
+                }) {
+                    source = join_correlated_function(pager, source, table, outer)?;
+                    continue;
+                }
                 let right = load_source(
                     pager,
                     table,
@@ -3892,9 +3910,24 @@ fn load_function_source(
             None => eval_constant_query(pager, arg)?,
         });
     }
+    load_function_source_values(pager, name, &values, schema, alias, filter, outer)
+}
+
+/// Loads a table-valued function whose argument values are already evaluated.
+#[allow(clippy::too_many_arguments)]
+fn load_function_source_values(
+    pager: &mut Pager,
+    name: &str,
+    values: &[Value],
+    schema: Option<&str>,
+    alias: Option<&str>,
+    filter: Option<&Expr>,
+    outer: Option<&RowContext<'_>>,
+) -> Result<Source> {
     if name.len() > "pragma_".len() && name[.."pragma_".len()].eq_ignore_ascii_case("pragma_") {
         // A schema qualifier on the function name is the pragma's schema when
         // no second argument names one.
+        let mut values = values.to_vec();
         if let Some(schema) = schema
             && values.len() == 1
         {
@@ -3909,11 +3942,237 @@ fn load_function_source(
         pager,
         name,
         &[],
-        &values,
+        values,
         alias.unwrap_or(name),
         filter,
         outer,
     )
+}
+
+/// The name, arguments and optional schema of a table-valued function FROM
+/// item.
+fn function_call(table_ref: &TableRef) -> Option<(&str, &[Expr], Option<&str>)> {
+    match &table_ref.source {
+        TableSource::Function { schema, name, args } => Some((name, args, schema.as_deref())),
+        TableSource::TableValuedFunction { name, args } => Some((name, args, None)),
+        _ => None,
+    }
+}
+
+/// Whether an expression references a column of one of `tables`.
+fn expr_references_tables(expr: &Expr, tables: &[SourceTable]) -> bool {
+    match expr {
+        Expr::Column { table, name } => {
+            if let Some(qualifier) = table {
+                let (skip, qualifier) = eval::outer_column_table(qualifier);
+                if skip != 0 {
+                    return false;
+                }
+                return tables.iter().any(|source| {
+                    source.name.eq_ignore_ascii_case(qualifier)
+                        || qualifier
+                            .rsplit('.')
+                            .next()
+                            .is_some_and(|last| last.eq_ignore_ascii_case(&source.name))
+                });
+            }
+            if eval::is_rowid_name(name) && tables.iter().any(|source| source.has_rowid) {
+                return true;
+            }
+            tables.iter().any(|source| {
+                source.columns.iter().enumerate().any(|(index, column)| {
+                    !source.hidden.get(index).copied().unwrap_or(false)
+                        && column.eq_ignore_ascii_case(name)
+                })
+            })
+        }
+        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => false,
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => expr_references_tables(expr, tables),
+        Expr::Binary { left, right, .. } => {
+            expr_references_tables(left, tables) || expr_references_tables(right, tables)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_tables(expr, tables)
+                || expr_references_tables(low, tables)
+                || expr_references_tables(high, tables)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_references_tables(expr, tables)
+                || list
+                    .iter()
+                    .any(|item| expr_references_tables(item, tables))
+        }
+        Expr::Function { args, order_by, .. } => {
+            args.iter()
+                .any(|arg| expr_references_tables(arg, tables))
+                || order_by
+                    .iter()
+                    .any(|term| expr_references_tables(&term.expr, tables))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            expr_references_tables(expr, tables)
+                || expr_references_tables(pattern, tables)
+                || escape
+                    .as_deref()
+                    .is_some_and(|escape| expr_references_tables(escape, tables))
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref()
+                .is_some_and(|base| expr_references_tables(base, tables))
+                || whens.iter().any(|(when, then)| {
+                    expr_references_tables(when, tables)
+                        || expr_references_tables(then, tables)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|expr| expr_references_tables(expr, tables))
+        }
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(|message| expr_references_tables(message, tables)),
+        Expr::Filter { function, filter } => {
+            expr_references_tables(function, tables) || expr_references_tables(filter, tables)
+        }
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            expr_references_tables(expr, tables)
+                || function_args
+                    .iter()
+                    .flatten()
+                    .any(|arg| expr_references_tables(arg, tables))
+        }
+        Expr::Row(items) => items
+            .iter()
+            .any(|item| expr_references_tables(item, tables)),
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Window { .. } => true,
+    }
+}
+
+/// Whether a table-valued function's arguments read columns from the FROM
+/// items already joined.
+fn function_args_reference_tables(args: &[Expr], tables: &[SourceTable]) -> bool {
+    !tables.is_empty()
+        && args
+            .iter()
+            .any(|arg| expr_references_tables(arg, tables))
+}
+
+/// Evaluates table-valued function arguments against one left row plus the
+/// enclosing query scope.
+fn eval_function_args_in_scope(
+    pager: &mut Pager,
+    args: &[Expr],
+    tables: &[SourceTable],
+    row: &SourceRow,
+    outer: Option<&RowContext<'_>>,
+) -> Result<Vec<Value>> {
+    let scope = row_scope(tables, row);
+    let context = RowContext::nested(&scope, outer);
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        let mut hooks = ExecutorHooks { pager: &mut *pager };
+        values.push(eval::eval_with(arg, &context, &mut hooks)?);
+    }
+    Ok(values)
+}
+
+/// Clones one source table's metadata for a per-row join.
+fn clone_source_table(table: &SourceTable) -> SourceTable {
+    SourceTable {
+        name: table.name.clone(),
+        columns: table.columns.clone(),
+        collations: table.collations.clone(),
+        affinities: table.affinities.clone(),
+        types: table.types.clone(),
+        hidden: table.hidden.clone(),
+        wildcard_hidden: table.wildcard_hidden.clone(),
+        merged: table.merged.clone(),
+        has_rowid: table.has_rowid,
+        aux: table.aux.clone(),
+    }
+}
+
+/// Evaluates a correlated table-valued function once per left row and joins
+/// each materialized result to that row.
+fn join_correlated_function(
+    pager: &mut Pager,
+    source: Source,
+    table_ref: &TableRef,
+    outer: Option<&RowContext<'_>>,
+) -> Result<Source> {
+    let Some((name, args, schema)) = function_call(table_ref) else {
+        return Err(Error::InvalidDatabase(
+            "correlated function without a function",
+        ));
+    };
+    let alias = table_ref.alias.as_deref();
+    let Source {
+        tables: left_tables,
+        rows: left_rows,
+    } = source;
+
+    if left_rows.is_empty() {
+        // Evaluate the arguments once against NULLs so unknown columns still
+        // error and the right-hand table metadata is known even when the left
+        // side is empty.
+        let width = column_count(&left_tables);
+        let dummy = SourceRow {
+            values: vec![Value::Null; width],
+            rowids: vec![None; left_tables.len()],
+        };
+        let values = eval_function_args_in_scope(pager, args, &left_tables, &dummy, outer)?;
+        let right =
+            load_function_source_values(pager, name, &values, schema, alias, None, outer)?;
+        let left = Source {
+            tables: left_tables,
+            rows: Vec::new(),
+        };
+        let joined = join(left, right, table_ref, outer, pager)?;
+        return Ok(Source {
+            tables: joined.tables,
+            rows: Vec::new(),
+        });
+    }
+
+    let mut combined_tables = None;
+    let mut combined_rows = Vec::new();
+    for left_row in left_rows {
+        let values = eval_function_args_in_scope(pager, args, &left_tables, &left_row, outer)?;
+        let right =
+            load_function_source_values(pager, name, &values, schema, alias, None, outer)?;
+        let left = Source {
+            tables: left_tables.iter().map(clone_source_table).collect(),
+            rows: vec![left_row],
+        };
+        let joined = join(left, right, table_ref, outer, pager)?;
+        if combined_tables.is_none() {
+            combined_tables = Some(joined.tables);
+        }
+        combined_rows.extend(joined.rows);
+    }
+    Ok(Source {
+        tables: combined_tables.unwrap_or(left_tables),
+        rows: combined_rows,
+    })
 }
 
 /// The current one-row binding of a recursive table as a FROM source.
@@ -4643,6 +4902,45 @@ fn restore_source_order(source: &mut Source, order: &[usize]) {
     }
 }
 
+/// Metadata for the FROM items after `position`, used to keep join probes
+/// from evaluating columns of tables that have not been joined yet.
+fn later_source_tables(
+    pager: &mut Pager,
+    tables_ref: &[TableRef],
+    position: usize,
+) -> Option<Vec<SourceTable>> {
+    let mut later = Vec::new();
+    for table_ref in tables_ref.iter().skip(position + 1) {
+        let name = table_ref.table_name()?;
+        let target = resolve_table_database(pager, table_ref.schema.as_deref(), name).ok()?;
+        let info = with_database(pager, target, |sub| table_info(sub, table_ref)).ok()?;
+        later.push(
+            SourceTable::new(
+                info.name.clone(),
+                info.columns.clone(),
+                info.collations.clone(),
+                info.affinities.clone(),
+            )
+            .with_rowid(!info.without_rowid),
+        );
+    }
+    Some(later)
+}
+
+/// Drops WHERE conjuncts that reference tables joined after the current one.
+fn join_probe_filter(filter: Option<&Expr>, later: &[SourceTable]) -> Option<Expr> {
+    let filter = filter?;
+    if later.is_empty() {
+        return Some(filter.clone());
+    }
+    let kept: Vec<Expr> = split_conjuncts(filter)
+        .into_iter()
+        .filter(|conjunct| !expr_references_tables(conjunct, later))
+        .cloned()
+        .collect();
+    conjoin_expressions(kept)
+}
+
 /// Loads the FROM clause, joining tables left to right.
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn load_from(
@@ -4811,8 +5109,23 @@ pub(in crate::exec) fn load_from_hinted(
             let table_ref = qualified_ref.as_ref().unwrap_or(table_ref);
             let pairs = using_pairs(table_ref, &source.tables, &right_meta, left_width)?;
             let probe = if probe_safe {
-                probe_for_join(table_ref, &info, &source.tables, &pairs, left_width, filter)
-                    .filter(|(left_exprs, _)| probe_covers_on(table_ref, &info, left_exprs))
+                let probe_filter = if filter.is_some() && position + 1 < tables_ref.len() {
+                    match later_source_tables(pager, &tables_ref, position) {
+                        Some(later) => join_probe_filter(filter, &later),
+                        None => None,
+                    }
+                } else {
+                    filter.cloned()
+                };
+                probe_for_join(
+                    table_ref,
+                    &info,
+                    &source.tables,
+                    &pairs,
+                    left_width,
+                    probe_filter.as_ref(),
+                )
+                .filter(|(left_exprs, _)| probe_covers_on(table_ref, &info, left_exprs))
             } else {
                 None
             };
@@ -4853,6 +5166,12 @@ pub(in crate::exec) fn load_from_hinted(
             })?;
             source = join(source, right, table_ref, outer, pager)?;
         } else {
+            if function_call(table_ref).is_some_and(|(_, args, _)| {
+                function_args_reference_tables(args, &source.tables)
+            }) {
+                source = join_correlated_function(pager, source, table_ref, outer)?;
+                continue;
+            }
             let right = load_source(
                 pager,
                 table_ref,
