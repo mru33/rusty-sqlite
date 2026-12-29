@@ -259,13 +259,16 @@ fn ensure_stat_table(pager: &mut Pager, name: &str, sql: &str) -> Result<u32> {
         .unwrap_or(0)
         .checked_add(1)
         .ok_or(Error::Full)?;
-    let payload = record::encode(&[
-        Value::Text("table".to_owned()),
-        Value::Text(name.to_owned()),
-        Value::Text(name.to_owned()),
-        Value::Integer(i64::from(root)),
-        Value::Text(sql.to_owned()),
-    ]);
+    let payload = record::encode_with(
+        &[
+            Value::Text("table".to_owned()),
+            Value::Text(name.to_owned()),
+            Value::Text(name.to_owned()),
+            Value::Integer(i64::from(root)),
+            Value::Text(sql.to_owned()),
+        ],
+        pager.header().text_encoding,
+    );
     BtreeWriter::table(pager, 1).insert_row(rowid, &payload)?;
     pager.bump_schema_cookie();
     Ok(root)
@@ -329,11 +332,15 @@ fn insert_stat_row(
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(" ");
-    let payload = record::encode(&[
-        Value::Text(table.to_owned()),
-        index.map_or(Value::Null, |name| Value::Text(name.to_owned())),
-        Value::Text(stat),
-    ]);
+    let encoding = pager.header().text_encoding;
+    let payload = record::encode_with(
+        &[
+            Value::Text(table.to_owned()),
+            index.map_or(Value::Null, |name| Value::Text(name.to_owned())),
+            Value::Text(stat),
+        ],
+        encoding,
+    );
     BtreeWriter::table(pager, stat_root).insert_row(*next_rowid, &payload)?;
     *next_rowid = next_rowid.checked_add(1).ok_or(Error::Full)?;
     Ok(())
