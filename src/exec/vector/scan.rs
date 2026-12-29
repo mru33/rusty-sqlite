@@ -11,9 +11,13 @@ use crate::{
         },
     },
     storage::{
-        btree::TableCursor,
+        btree::{
+            PageHeader, TableCursor, PAGE_INTERIOR_TABLE, PAGE_LEAF_TABLE, read_be_u16,
+            read_be_u32,
+        },
         pager::{Pager, TextEncoding},
         record::{self, Affinity, FieldTarget, RawField, Value},
+        varint,
     },
 };
 
@@ -270,6 +274,90 @@ impl TableScan {
             ));
         }
         let aggregate_column = plan.column();
+        if let Some(prefilter) = prefilter
+            && prefilter
+                .columns()
+                .any(|column| column >= self.spec.columns)
+        {
+            return Err(Error::Message(
+                "prefilter column out of range".to_owned(),
+            ));
+        }
+        if let Some(column) = aggregate_column
+            && column >= self.spec.columns
+        {
+            return Err(Error::Message("aggregate column out of range".to_owned()));
+        }
+        let encoding = pager.header().text_encoding;
+        if let Some(simple) = prefilter.and_then(RecordPrefilter::simple_exact) {
+            if self.spec.start.is_none() && self.spec.end.is_none() {
+                let mut direct_visited = 0usize;
+                let mut direct_fold = KeylessRawFold::new(plan);
+                let direct = direct_scan_table(pager, self.spec.root, |_rowid, payload| {
+                    direct_visited += 1;
+                    if let Some(column) = aggregate_column {
+                        let (kept, raw) =
+                            simple.match_record_with_column(payload, column, encoding)?;
+                        if kept {
+                            direct_fold.fold(raw.as_ref(), encoding)?;
+                        }
+                    } else if simple.matches_record(payload, encoding)? {
+                        direct_fold.fold(None, encoding)?;
+                    }
+                    Ok(())
+                });
+                if let Ok(Some(())) = direct {
+                    direct_fold.apply(aggregate)?;
+                    if !self.spec.name.is_empty() {
+                        pager.record_scan(
+                            &self.spec.name,
+                            None,
+                            i64::try_from(direct_visited).unwrap_or(i64::MAX),
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+            let mut cursor = match self.spec.start {
+                Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
+                None => TableCursor::new(pager, self.spec.root)?,
+            };
+            let mut visited = 0usize;
+            let mut fold = KeylessRawFold::new(plan);
+            loop {
+                let Some(row) = cursor.next_row_ref() else {
+                    self.done = true;
+                    break;
+                };
+                let (rowid, payload) = row?;
+                if let Some(end) = self.spec.end
+                    && rowid > end
+                {
+                    self.done = true;
+                    break;
+                }
+                visited += 1;
+                let payload = payload.as_ref();
+                if let Some(column) = aggregate_column {
+                    let (kept, raw) =
+                        simple.match_record_with_column(payload, column, encoding)?;
+                    if kept {
+                        fold.fold(raw.as_ref(), encoding)?;
+                    }
+                } else if simple.matches_record(payload, encoding)? {
+                    fold.fold(None, encoding)?;
+                }
+            }
+            fold.apply(aggregate)?;
+            if !self.spec.name.is_empty() {
+                pager.record_scan(
+                    &self.spec.name,
+                    None,
+                    i64::try_from(visited).unwrap_or(i64::MAX),
+                );
+            }
+            return Ok(());
+        }
         let mut prefilter_slots = vec![NO_PREFILTER; self.spec.columns];
         let mut target_fields = Vec::new();
         if let Some(prefilter) = prefilter {
@@ -402,6 +490,70 @@ impl TableScan {
                 "count scan requires an exact prefilter".to_owned(),
             ));
         }
+        let encoding = pager.header().text_encoding;
+        if let Some(simple) = prefilter.and_then(RecordPrefilter::simple_exact) {
+            if prefilter.is_some_and(|prefilter| {
+                prefilter
+                    .columns()
+                    .any(|column| column >= self.spec.columns)
+            }) {
+                return Err(Error::Message(
+                    "prefilter column out of range".to_owned(),
+                ));
+            }
+            if self.spec.start.is_none() && self.spec.end.is_none() {
+                let mut direct_visited = 0usize;
+                let mut direct_kept = 0usize;
+                let direct = direct_scan_table(pager, self.spec.root, |_rowid, payload| {
+                    direct_visited += 1;
+                    if simple.matches_record(payload, encoding)? {
+                        direct_kept += 1;
+                    }
+                    Ok(())
+                });
+                if let Ok(Some(())) = direct {
+                    if !self.spec.name.is_empty() {
+                        pager.record_scan(
+                            &self.spec.name,
+                            None,
+                            i64::try_from(direct_visited).unwrap_or(i64::MAX),
+                        );
+                    }
+                    return Ok(i64::try_from(direct_kept).unwrap_or(i64::MAX));
+                }
+            }
+            let mut cursor = match self.spec.start {
+                Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
+                None => TableCursor::new(pager, self.spec.root)?,
+            };
+            let mut visited = 0usize;
+            let mut kept = 0usize;
+            loop {
+                let Some(row) = cursor.next_row_ref() else {
+                    self.done = true;
+                    break;
+                };
+                let (rowid, payload) = row?;
+                if let Some(end) = self.spec.end
+                    && rowid > end
+                {
+                    self.done = true;
+                    break;
+                }
+                visited += 1;
+                if simple.matches_record(payload.as_ref(), encoding)? {
+                    kept += 1;
+                }
+            }
+            if !self.spec.name.is_empty() {
+                pager.record_scan(
+                    &self.spec.name,
+                    None,
+                    i64::try_from(visited).unwrap_or(i64::MAX),
+                );
+            }
+            return Ok(i64::try_from(kept).unwrap_or(i64::MAX));
+        }
         let mut prefilter_slots = vec![NO_PREFILTER; self.spec.columns];
         let mut target_fields = Vec::new();
         if let Some(prefilter) = prefilter {
@@ -426,7 +578,6 @@ impl TableScan {
             .collect();
         let prefilter_column_count = prefilter.map_or(0, |prefilter| prefilter.columns().count());
 
-        let encoding = pager.header().text_encoding;
         let mut cursor = match self.spec.start {
             Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
             None => TableCursor::new(pager, self.spec.root)?,
@@ -475,6 +626,226 @@ impl TableScan {
 
 /// Marks a decoded target that has no term in the prefilter.
 const NO_PREFILTER: usize = usize::MAX;
+
+/// Reads a cell varint, inlining the common one-, two- and three-byte cases
+/// while preserving [`varint::read`]'s error behavior for longer input.
+#[inline(always)]
+fn read_cell_varint_fast(buf: &[u8]) -> Result<(u64, usize)> {
+    let Some(&first) = buf.first() else {
+        return varint::read(buf);
+    };
+    if first < 0x80 {
+        return Ok((u64::from(first), 1));
+    }
+    let Some(&second) = buf.get(1) else {
+        return varint::read(buf);
+    };
+    if second < 0x80 {
+        return Ok(((u64::from(first & 0x7f) << 7) | u64::from(second), 2));
+    }
+    let Some(&third) = buf.get(2) else {
+        return varint::read(buf);
+    };
+    if third < 0x80 {
+        return Ok((
+            (u64::from(first & 0x7f) << 14)
+                | (u64::from(second & 0x7f) << 7)
+                | u64::from(third),
+            3,
+        ));
+    }
+    varint::read(buf)
+}
+
+/// One interior frame of the direct table scan.
+struct DirectInterior {
+    page: std::rc::Rc<Vec<u8>>,
+    header: PageHeader,
+    /// Next child index to visit (`0..=n_cells`).
+    next: usize,
+}
+
+/// Marks the bytes in `start..end` as occupied, returning whether any of them
+/// were already marked.
+#[inline]
+fn mark_occupied_fast(occupied: &mut [u64], start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let mut word = start >> 6;
+    let start_bit = start & 63;
+    let last_word = (end - 1) >> 6;
+    let end_bit = ((end - 1) & 63) + 1;
+    if word == last_word {
+        let mask = (u64::MAX >> (64 - (end_bit - start_bit))) << start_bit;
+        let overlap = occupied[word] & mask != 0;
+        occupied[word] |= mask;
+        return overlap;
+    }
+    let first_mask = u64::MAX << start_bit;
+    let mut overlap = occupied[word] & first_mask != 0;
+    occupied[word] |= first_mask;
+    word += 1;
+    while word < last_word {
+        overlap |= occupied[word] == u64::MAX;
+        occupied[word] = u64::MAX;
+        word += 1;
+    }
+    let last_mask = u64::MAX >> (64 - end_bit);
+    overlap |= occupied[word] & last_mask != 0;
+    occupied[word] |= last_mask;
+    overlap
+}
+
+/// Streams every row of a table directly from cached pages, validating leaf
+/// pages and extracting local payloads in one pass.
+///
+/// Returns `Ok(Some(()))` when the whole table was scanned. Any page or cell
+/// shape the fast path does not handle (overflow payloads, malformed pages,
+/// duplicate pages, mismatched leaf depth) returns `Ok(None)` or `Err` so the
+/// caller can fall back to [`TableCursor`] for canonical validation and error
+/// behavior.
+#[inline]
+fn direct_scan_table<F>(pager: &mut Pager, root: u32, mut visit: F) -> Result<Option<()>>
+where
+    F: FnMut(i64, &[u8]) -> Result<()>,
+{
+    let usable = pager.header().usable_size();
+    let usable_len = usize::try_from(usable)
+        .map_err(|_| Error::InvalidDatabase("usable size does not fit in memory"))?;
+    let max_local = usable.saturating_sub(35) as usize;
+    let mut visited_pages = std::collections::HashSet::new();
+    let mut leaf_depth: Option<usize> = None;
+    let mut stack: Vec<DirectInterior> = Vec::new();
+    let mut pending: Option<u32> = Some(root);
+    loop {
+        if let Some(pgno) = pending.take() {
+            if !visited_pages.insert(pgno) {
+                return Ok(None);
+            }
+            let page = pager.read_page_shared(pgno)?;
+            let header = PageHeader::parse(page.as_slice(), pgno)?;
+            match header.kind {
+                PAGE_LEAF_TABLE => {
+                    let depth = stack.len() + 1;
+                    match leaf_depth {
+                        Some(expected) if expected != depth => return Ok(None),
+                        Some(_) => {}
+                        None => leaf_depth = Some(depth),
+                    }
+                    let page_bytes = page.as_slice();
+                    if usable_len > page_bytes.len() || usable_len < 4 {
+                        return Ok(None);
+                    }
+                    let header_offset = header.header_offset;
+                    let first_freeblock =
+                        usize::from(read_be_u16(page_bytes, header_offset + 1)?);
+                    let content_start = match read_be_u16(page_bytes, header_offset + 5)? {
+                        0 => 65536,
+                        offset => usize::from(offset),
+                    };
+                    let cell_pointers = header_offset + 8;
+                    let cell_first = cell_pointers + header.n_cells * 2;
+                    let mut freeblock = first_freeblock;
+                    while freeblock != 0 {
+                        if freeblock < cell_first || freeblock + 4 > usable_len {
+                            return Ok(None);
+                        }
+                        let next = usize::from(read_be_u16(page_bytes, freeblock)?);
+                        let size = usize::from(read_be_u16(page_bytes, freeblock + 2)?);
+                        if size < 4 || freeblock + size > usable_len {
+                            return Ok(None);
+                        }
+                        if next != 0 && (next <= freeblock || next + 4 > usable_len) {
+                            return Ok(None);
+                        }
+                        freeblock = next;
+                    }
+                    let words = usable_len.div_ceil(64);
+                    let mut stack_bitmap = [0u64; 64];
+                    let mut heap_bitmap = Vec::new();
+                    let occupied: &mut [u64] = if words <= stack_bitmap.len() {
+                        &mut stack_bitmap[..words]
+                    } else {
+                        heap_bitmap.resize(words, 0);
+                        &mut heap_bitmap
+                    };
+                    for index in 0..header.n_cells {
+                        let offset = cell_pointers + index * 2;
+                        let pointer = usize::from(read_be_u16(page_bytes, offset)?);
+                        if pointer < cell_first
+                            || pointer >= page_bytes.len()
+                            || pointer < content_start
+                        {
+                            return Ok(None);
+                        }
+                        let cell = &page_bytes[pointer..];
+                        let (payload_len, payload_len_size) = read_cell_varint_fast(cell)?;
+                        let rest = cell
+                            .get(payload_len_size..)
+                            .ok_or(Error::InvalidDatabase("truncated table cell"))?;
+                        let (rowid, rowid_size) = read_cell_varint_fast(rest)?;
+                        let payload_len = usize::try_from(payload_len)
+                            .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+                        if payload_len > max_local {
+                            return Ok(None);
+                        }
+                        let start = payload_len_size + rowid_size;
+                        let Some(payload_end) = start.checked_add(payload_len) else {
+                            return Ok(None);
+                        };
+                        let Some(end_abs) = pointer.checked_add(payload_end) else {
+                            return Ok(None);
+                        };
+                        if end_abs > usable_len {
+                            return Ok(None);
+                        }
+                        if mark_occupied_fast(occupied, pointer, end_abs) {
+                            return Ok(None);
+                        }
+                        let data_start = pointer + start;
+                        let payload = &page_bytes[data_start..data_start + payload_len];
+                        if visit(rowid.cast_signed(), payload).is_err() {
+                            return Ok(None);
+                        }
+                    }
+                }
+                PAGE_INTERIOR_TABLE => {
+                    header.validate(page.as_slice(), usable)?;
+                    stack.push(DirectInterior {
+                        page,
+                        header,
+                        next: 0,
+                    });
+                }
+                _ => return Ok(None),
+            }
+            continue;
+        }
+        match stack.last_mut() {
+            None => break,
+            Some(frame) => {
+                if frame.next > frame.header.n_cells {
+                    stack.pop();
+                    continue;
+                }
+                let index = frame.next;
+                frame.next += 1;
+                let child = if index < frame.header.n_cells {
+                    let pointer = frame.header.cell_pointer(frame.page.as_slice(), index)?;
+                    read_be_u32(frame.page.as_slice(), pointer)?
+                } else {
+                    read_be_u32(
+                        frame.page.as_slice(),
+                        frame.header.header_offset + 8,
+                    )?
+                };
+                pending = Some(child);
+            }
+        }
+    }
+    Ok(Some(()))
+}
 
 /// Validates text in every decoded target exactly as eager decode would.
 ///

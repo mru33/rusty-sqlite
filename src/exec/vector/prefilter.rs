@@ -32,6 +32,7 @@ use crate::{
     storage::{
         pager::TextEncoding,
         record::{visit_fields, Affinity, FieldTarget, RawField},
+        varint,
     },
 };
 
@@ -62,6 +63,396 @@ pub enum RawTerm {
         /// Whether this is `NOT BETWEEN`.
         not: bool,
     },
+}
+
+/// A specialized exact-prefilter shape that can be evaluated directly on a
+/// record payload without closure or target-list dispatch.
+#[derive(Debug, Clone)]
+pub(crate) enum SimpleExactPrefilter {
+    /// One column with one term.
+    Single {
+        /// Physical field index.
+        column: usize,
+        /// The term to evaluate.
+        term: RawTerm,
+    },
+    /// Two columns, each with one term, sorted by physical field index.
+    Pair {
+        /// First (lower-index) physical field.
+        first_column: usize,
+        /// First term.
+        first_term: RawTerm,
+        /// Second (higher-index) physical field.
+        second_column: usize,
+        /// Second term.
+        second_term: RawTerm,
+    },
+}
+
+/// Reads and validates a record header size exactly like the record decoder.
+#[inline(always)]
+fn read_header_size_fast(payload: &[u8]) -> Result<(usize, usize)> {
+    if let Some(&first) = payload.first()
+        && first < 0x80
+    {
+        let header_size = usize::from(first);
+        if header_size == 0 || header_size > payload.len() {
+            return Err(Error::InvalidDatabase("record header size out of range"));
+        }
+        return Ok((header_size, 1));
+    }
+    let (header_size, varint_len) = varint::read(payload)?;
+    let header_size = usize::try_from(header_size)
+        .map_err(|_| Error::InvalidDatabase("record header too large"))?;
+    if header_size < varint_len || header_size > payload.len() {
+        return Err(Error::InvalidDatabase("record header size out of range"));
+    }
+    Ok((header_size, varint_len))
+}
+
+/// Reads one serial type from a record header exactly like the record decoder.
+#[inline(always)]
+fn read_serial_type_fast(payload: &[u8], header: usize, header_size: usize) -> Result<(u64, usize)> {
+    let first = payload[header];
+    if first < 0x80 {
+        Ok((u64::from(first), 1))
+    } else {
+        varint::read(&payload[header..header_size])
+    }
+}
+
+/// Body length of a serial type, matching the record decoder.
+#[inline(always)]
+fn serial_size_fast(serial_type: u64) -> usize {
+    match serial_type {
+        0 | 8 | 9 | 10 | 11 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 6,
+        6 | 7 => 8,
+        n => usize::try_from((n - 12) / 2).unwrap_or(usize::MAX),
+    }
+}
+
+/// Evaluates one prefilter term on a field without re-validating text.
+///
+/// Text in prefilter columns is validated by the record walk before this is
+/// called, preserving the decoder's record-order UTF-8 error behavior.
+#[inline(always)]
+fn eval_term_exact_raw(
+    term: &RawTerm,
+    field: usize,
+    serial_type: u64,
+    bytes: &[u8],
+    encoding: TextEncoding,
+) -> Result<bool> {
+    match term {
+        RawTerm::CompareInt {
+            op,
+            reversed,
+            constant,
+        } => {
+            if let Some(value) = raw_integer_parts(serial_type, bytes) {
+                let ordering = if *reversed {
+                    constant.cmp(&value)
+                } else {
+                    value.cmp(constant)
+                };
+                Ok(compare_op(*op, ordering))
+            } else {
+                let raw = RawField {
+                    field,
+                    serial_type,
+                    bytes,
+                };
+                eval_term_exact(term, &raw, encoding)
+            }
+        }
+        RawTerm::BetweenInt { low, high, not } => {
+            if let Some(value) = raw_integer_parts(serial_type, bytes) {
+                let inside = value >= *low && value <= *high;
+                Ok(if *not { !inside } else { inside })
+            } else {
+                let raw = RawField {
+                    field,
+                    serial_type,
+                    bytes,
+                };
+                eval_term_exact(term, &raw, encoding)
+            }
+        }
+        RawTerm::LikePrefix(literal) => {
+            let raw = RawField {
+                field,
+                serial_type,
+                bytes,
+            };
+            eval_like_exact(&raw, encoding, literal, true)
+        }
+        RawTerm::LikeExact(literal) => {
+            let raw = RawField {
+                field,
+                serial_type,
+                bytes,
+            };
+            eval_like_exact(&raw, encoding, literal, false)
+        }
+    }
+}
+
+/// Whether a serial type is TEXT, matching [`RawField::is_text`].
+#[inline(always)]
+fn is_text_serial_type(serial_type: u64) -> bool {
+    serial_type >= 13 && serial_type % 2 == 1
+}
+
+impl SimpleExactPrefilter {
+    /// Evaluates this prefilter on a complete record payload, validating text
+    /// in the inspected columns in record order.
+    #[inline(always)]
+    pub(crate) fn matches_record(
+        &self,
+        payload: &[u8],
+        encoding: TextEncoding,
+    ) -> Result<bool> {
+        let validate_text = encoding == TextEncoding::Utf8;
+        let (header_size, varint_len) = read_header_size_fast(payload)?;
+        let payload_len = payload.len();
+        let mut header = varint_len;
+        let mut body = header_size;
+        let mut field = 0usize;
+        let mut kept = true;
+        match self {
+            Self::Single { column, term } => {
+                let mut seen = false;
+                while header < header_size {
+                    let (serial_type, len) =
+                        read_serial_type_fast(payload, header, header_size)?;
+                    header += len;
+                    let Some(end) = body.checked_add(serial_size_fast(serial_type)) else {
+                        return Err(Error::InvalidDatabase("record body size overflow"));
+                    };
+                    if end > payload_len {
+                        return Err(Error::InvalidDatabase("record body truncated"));
+                    }
+                    if field == *column {
+                        seen = true;
+                        let bytes = &payload[body..end];
+                        if validate_text && is_text_serial_type(serial_type) {
+                            validate_utf8_text(bytes)?;
+                        }
+                        if kept
+                            && !eval_term_exact_raw(
+                                term,
+                                field,
+                                serial_type,
+                                bytes,
+                                encoding,
+                            )?
+                        {
+                            kept = false;
+                        }
+                    }
+                    body = end;
+                    field += 1;
+                }
+                Ok(kept && seen)
+            }
+            Self::Pair {
+                first_column,
+                first_term,
+                second_column,
+                second_term,
+            } => {
+                let mut seen = 0u8;
+                while header < header_size {
+                    let (serial_type, len) =
+                        read_serial_type_fast(payload, header, header_size)?;
+                    header += len;
+                    let Some(end) = body.checked_add(serial_size_fast(serial_type)) else {
+                        return Err(Error::InvalidDatabase("record body size overflow"));
+                    };
+                    if end > payload_len {
+                        return Err(Error::InvalidDatabase("record body truncated"));
+                    }
+                    let first = field == *first_column;
+                    let second = field == *second_column;
+                    if first || second {
+                        let bytes = &payload[body..end];
+                        if validate_text && is_text_serial_type(serial_type) {
+                            validate_utf8_text(bytes)?;
+                        }
+                        if first {
+                            seen |= 1;
+                            if kept
+                                && !eval_term_exact_raw(
+                                    first_term,
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                    encoding,
+                                )?
+                            {
+                                kept = false;
+                            }
+                        } else {
+                            seen |= 2;
+                            if kept
+                                && !eval_term_exact_raw(
+                                    second_term,
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                    encoding,
+                                )?
+                            {
+                                kept = false;
+                            }
+                        }
+                    }
+                    body = end;
+                    field += 1;
+                }
+                Ok(kept && seen == 3)
+            }
+        }
+    }
+
+    /// Like [`Self::matches_record`], also returning the raw field of
+    /// `aggregate_column` when present. Text in both the prefilter columns and
+    /// the aggregate column is validated in record order, even after an earlier
+    /// term rejected the row.
+    #[inline(always)]
+    pub(crate) fn match_record_with_column<'a>(
+        &self,
+        payload: &'a [u8],
+        aggregate_column: usize,
+        encoding: TextEncoding,
+    ) -> Result<(bool, Option<RawField<'a>>)> {
+        let validate_text = encoding == TextEncoding::Utf8;
+        let (header_size, varint_len) = read_header_size_fast(payload)?;
+        let payload_len = payload.len();
+        let mut header = varint_len;
+        let mut body = header_size;
+        let mut field = 0usize;
+        let mut kept = true;
+        let mut aggregate = None;
+        match self {
+            Self::Single { column, term } => {
+                let mut seen = false;
+                while header < header_size {
+                    let (serial_type, len) =
+                        read_serial_type_fast(payload, header, header_size)?;
+                    header += len;
+                    let Some(end) = body.checked_add(serial_size_fast(serial_type)) else {
+                        return Err(Error::InvalidDatabase("record body size overflow"));
+                    };
+                    if end > payload_len {
+                        return Err(Error::InvalidDatabase("record body truncated"));
+                    }
+                    let first = field == *column;
+                    let is_aggregate = field == aggregate_column;
+                    if first || is_aggregate {
+                        let bytes = &payload[body..end];
+                        if is_aggregate {
+                            aggregate = Some(RawField {
+                                field,
+                                serial_type,
+                                bytes,
+                            });
+                        }
+                        if validate_text && is_text_serial_type(serial_type) {
+                            validate_utf8_text(bytes)?;
+                        }
+                        if first {
+                            seen = true;
+                            if kept
+                                && !eval_term_exact_raw(
+                                    term,
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                    encoding,
+                                )?
+                            {
+                                kept = false;
+                            }
+                        }
+                    }
+                    body = end;
+                    field += 1;
+                }
+                Ok((kept && seen, aggregate))
+            }
+            Self::Pair {
+                first_column,
+                first_term,
+                second_column,
+                second_term,
+            } => {
+                let mut seen = 0u8;
+                while header < header_size {
+                    let (serial_type, len) =
+                        read_serial_type_fast(payload, header, header_size)?;
+                    header += len;
+                    let Some(end) = body.checked_add(serial_size_fast(serial_type)) else {
+                        return Err(Error::InvalidDatabase("record body size overflow"));
+                    };
+                    if end > payload_len {
+                        return Err(Error::InvalidDatabase("record body truncated"));
+                    }
+                    let first = field == *first_column;
+                    let second = field == *second_column;
+                    let is_aggregate = field == aggregate_column;
+                    if first || second || is_aggregate {
+                        let bytes = &payload[body..end];
+                        if is_aggregate {
+                            aggregate = Some(RawField {
+                                field,
+                                serial_type,
+                                bytes,
+                            });
+                        }
+                        if validate_text && is_text_serial_type(serial_type) {
+                            validate_utf8_text(bytes)?;
+                        }
+                        if first {
+                            seen |= 1;
+                            if kept
+                                && !eval_term_exact_raw(
+                                    first_term,
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                    encoding,
+                                )?
+                            {
+                                kept = false;
+                            }
+                        } else if second {
+                            seen |= 2;
+                            if kept
+                                && !eval_term_exact_raw(
+                                    second_term,
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                    encoding,
+                                )?
+                            {
+                                kept = false;
+                            }
+                        }
+                    }
+                    body = end;
+                    field += 1;
+                }
+                Ok((kept && seen == 3, aggregate))
+            }
+        }
+    }
 }
 
 /// A predicate that can be offered to [`RecordPrefilter::compile`].
@@ -269,6 +660,29 @@ impl RecordPrefilter {
     #[must_use]
     pub fn is_exact(&self) -> bool {
         self.exact
+    }
+
+    /// Extracts a specialized single- or two-column exact prefilter shape.
+    #[must_use]
+    pub(crate) fn simple_exact(&self) -> Option<SimpleExactPrefilter> {
+        if !self.exact {
+            return None;
+        }
+        match self.columns.as_slice() {
+            [entry] if entry.terms.len() == 1 => Some(SimpleExactPrefilter::Single {
+                column: entry.column,
+                term: entry.terms[0].clone(),
+            }),
+            [first, second] if first.terms.len() == 1 && second.terms.len() == 1 => {
+                Some(SimpleExactPrefilter::Pair {
+                    first_column: first.column,
+                    first_term: first.terms[0].clone(),
+                    second_column: second.column,
+                    second_term: second.terms[0].clone(),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Marks this prefilter as exact.
@@ -1136,8 +1550,15 @@ fn format_real_bytes(value: f64) -> StackText {
 /// REAL, TEXT, BLOB, NULL and reserved serial types return `None`.
 #[inline]
 fn raw_integer(raw: &RawField<'_>) -> Option<i64> {
-    match raw.serial_type {
-        1..=6 => Some(read_signed_be(raw.bytes)),
+    raw_integer_parts(raw.serial_type, raw.bytes)
+}
+
+/// Extracts an integer from a serial type and borrowed body bytes, matching
+/// [`raw_integer`] without constructing a [`RawField`].
+#[inline(always)]
+fn raw_integer_parts(serial_type: u64, bytes: &[u8]) -> Option<i64> {
+    match serial_type {
+        1..=6 => Some(read_signed_be(bytes)),
         8 => Some(0),
         9 => Some(1),
         _ => None,
@@ -2330,4 +2751,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn simple_exact_matches_record_paths_agree_with_exact_prefilter() {
+        let layout = ColumnLayout {
+            table: "t".to_owned(),
+            columns: vec!["a".to_owned(), "s".to_owned()],
+            collations: vec![crate::storage::record::Collation::Binary; 2],
+            affinities: vec![Affinity::Integer, Affinity::Text],
+            has_rowid: true,
+        };
+        let payloads = [
+            encode(&[Value::Integer(15), Value::Text("row 10".to_owned())]),
+            encode(&[Value::Integer(15), Value::Text("row 2".to_owned())]),
+            encode(&[Value::Integer(9), Value::Text("row 10".to_owned())]),
+            encode(&[Value::Null, Value::Real(15.0)]),
+            encode(&[
+                Value::Text("15".to_owned()),
+                Value::Blob(b"row 10".to_vec()),
+            ]),
+            encode(&[Value::Integer(15)]),
+            encode(&[]),
+            manual_record(&[3, 15], &[0, 0, 15, b'r']),
+        ];
+        for sql in [
+            "a BETWEEN 10 AND 20",
+            "a > 10",
+            "s LIKE 'row 1%'",
+            "s LIKE 'row 10'",
+            "a BETWEEN 10 AND 20 AND s LIKE 'row 1%'",
+        ] {
+            let prefilter = exact_prefilter_for(sql, &layout);
+            let simple = prefilter.simple_exact().expect("simple shape");
+            for payload in &payloads {
+                let expected =
+                    format!("{:?}", prefilter.matches_exact(payload, TextEncoding::Utf8));
+                let actual =
+                    format!("{:?}", simple.matches_record(payload, TextEncoding::Utf8));
+                assert_eq!(actual, expected, "sql=`{sql}` payload={payload:?}");
+                let expected_kept = prefilter
+                    .matches_exact(payload, TextEncoding::Utf8)
+                    .unwrap();
+                for column in [0usize, 1, 2, 5] {
+                    let (kept, raw) = simple
+                        .match_record_with_column(payload, column, TextEncoding::Utf8)
+                        .unwrap();
+                    assert_eq!(kept, expected_kept, "sql=`{sql}` column={column}");
+                    let expected_raw = crate::storage::record::raw_field(payload, column)
+                        .unwrap()
+                        .map(|raw| (raw.field, raw.serial_type, raw.bytes.to_vec()));
+                    let actual_raw = raw.map(|raw| {
+                        (raw.field, raw.serial_type, raw.bytes.to_vec())
+                    });
+                    assert_eq!(
+                        actual_raw, expected_raw,
+                        "sql=`{sql}` column={column} payload={payload:?}"
+                    );
+                }
+            }
+            // Non-UTF-8 text bytes are kept without error under UTF-16.
+            let invalid = manual_record(&[1, 15], &[7, 0x80]);
+            let expected = format!(
+                "{:?}",
+                prefilter.matches_exact(&invalid, TextEncoding::Utf16Le)
+            );
+            let actual = format!(
+                "{:?}",
+                simple.matches_record(&invalid, TextEncoding::Utf16Le)
+            );
+            assert_eq!(actual, expected, "utf16 sql=`{sql}`");
+        }
+    }
 }
