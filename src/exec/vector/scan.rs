@@ -665,38 +665,6 @@ struct DirectInterior {
     next: usize,
 }
 
-/// Marks the bytes in `start..end` as occupied, returning whether any of them
-/// were already marked.
-#[inline]
-fn mark_occupied_fast(occupied: &mut [u64], start: usize, end: usize) -> bool {
-    if start >= end {
-        return false;
-    }
-    let mut word = start >> 6;
-    let start_bit = start & 63;
-    let last_word = (end - 1) >> 6;
-    let end_bit = ((end - 1) & 63) + 1;
-    if word == last_word {
-        let mask = (u64::MAX >> (64 - (end_bit - start_bit))) << start_bit;
-        let overlap = occupied[word] & mask != 0;
-        occupied[word] |= mask;
-        return overlap;
-    }
-    let first_mask = u64::MAX << start_bit;
-    let mut overlap = occupied[word] & first_mask != 0;
-    occupied[word] |= first_mask;
-    word += 1;
-    while word < last_word {
-        overlap |= occupied[word] == u64::MAX;
-        occupied[word] = u64::MAX;
-        word += 1;
-    }
-    let last_mask = u64::MAX >> (64 - end_bit);
-    overlap |= occupied[word] & last_mask != 0;
-    occupied[word] |= last_mask;
-    overlap
-}
-
 /// Streams every row of a table directly from cached pages, validating leaf
 /// pages and extracting local payloads in one pass.
 ///
@@ -761,15 +729,17 @@ where
                         }
                         freeblock = next;
                     }
-                    let words = usable_len.div_ceil(64);
-                    let mut stack_bitmap = [0u64; 64];
-                    let mut heap_bitmap = Vec::new();
-                    let occupied: &mut [u64] = if words <= stack_bitmap.len() {
-                        &mut stack_bitmap[..words]
-                    } else {
-                        heap_bitmap.resize(words, 0);
-                        &mut heap_bitmap
-                    };
+                    // Overlap detection: ordinary SQLite leaf pages lay cells
+                    // out monotonically (usually descending), so interval
+                    // checks alone prove cells are disjoint. Any non-monotonic
+                    // or overlapping page falls back to TableCursor, which
+                    // runs full validation.
+                    let mut ordered = false;
+                    // 0 until two cells are seen, then 1 for ascending address
+                    // order and -1 for descending.
+                    let mut direction = 0i8;
+                    let mut prev_start = 0usize;
+                    let mut prev_end = 0usize;
                     for index in 0..header.n_cells {
                         let offset = cell_pointers + index * 2;
                         let pointer = usize::from(read_be_u16(page_bytes, offset)?);
@@ -800,7 +770,31 @@ where
                         if end_abs > usable_len {
                             return Ok(None);
                         }
-                        if mark_occupied_fast(occupied, pointer, end_abs) {
+                        if !ordered {
+                            ordered = true;
+                            prev_start = pointer;
+                            prev_end = end_abs;
+                        } else if direction == 0 {
+                            if end_abs <= prev_start {
+                                direction = -1;
+                            } else if pointer >= prev_end {
+                                direction = 1;
+                            } else {
+                                return Ok(None);
+                            }
+                            prev_start = pointer;
+                            prev_end = end_abs;
+                        } else if direction < 0 {
+                            if end_abs <= prev_start {
+                                prev_start = pointer;
+                                prev_end = end_abs;
+                            } else {
+                                return Ok(None);
+                            }
+                        } else if pointer >= prev_end {
+                            prev_start = pointer;
+                            prev_end = end_abs;
+                        } else {
                             return Ok(None);
                         }
                         let data_start = pointer + start;

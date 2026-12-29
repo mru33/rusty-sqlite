@@ -1811,6 +1811,13 @@ impl KeylessRawFold {
         if raw.is_null() {
             return Ok(());
         }
+        if let Some(integer) = raw.integer() {
+            self.non_null += 1;
+            if self.plan.needs_value {
+                self.sum.step_integer_fast(integer);
+            }
+            return Ok(());
+        }
         let needs_decode = self.plan.needs_value || raw.serial_type == 7;
         if !needs_decode {
             self.non_null += 1;

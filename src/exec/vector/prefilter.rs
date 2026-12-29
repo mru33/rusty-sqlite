@@ -69,14 +69,60 @@ pub enum RawTerm {
 /// record payload without closure or target-list dispatch.
 #[derive(Debug, Clone)]
 pub(crate) enum SimpleExactPrefilter {
-    /// One column with one term.
-    Single {
+    /// One column with an integer comparison.
+    IntCompare {
         /// Physical field index.
         column: usize,
-        /// The term to evaluate.
-        term: RawTerm,
+        /// Comparison operator.
+        op: BinaryOp,
+        /// Whether the constant originally appeared on the left.
+        reversed: bool,
+        /// Integer literal.
+        constant: i64,
     },
-    /// Two columns, each with one term, sorted by physical field index.
+    /// One column with an integer `BETWEEN`/`NOT BETWEEN`.
+    IntBetween {
+        /// Physical field index.
+        column: usize,
+        /// Inclusive lower bound.
+        low: i64,
+        /// Inclusive upper bound.
+        high: i64,
+        /// Whether this is `NOT BETWEEN`.
+        not: bool,
+    },
+    /// One column with an ASCII `LIKE 'prefix%'`.
+    LikePrefix {
+        /// Physical field index.
+        column: usize,
+        /// ASCII literal prefix.
+        prefix: Vec<u8>,
+    },
+    /// One column with an ASCII `LIKE 'literal'`.
+    LikeExact {
+        /// Physical field index.
+        column: usize,
+        /// ASCII literal.
+        literal: Vec<u8>,
+    },
+    /// An ASCII `LIKE 'prefix%'` column combined with an integer comparison
+    /// on another column.
+    LikePrefixIntCompare {
+        /// Physical field index of the `LIKE` column.
+        prefix_column: usize,
+        /// ASCII literal prefix.
+        prefix: Vec<u8>,
+        /// Physical field index of the integer comparison column.
+        int_column: usize,
+        /// Comparison operator.
+        op: BinaryOp,
+        /// Whether the constant originally appeared on the left.
+        reversed: bool,
+        /// Integer literal.
+        constant: i64,
+    },
+    /// Two columns, each with one arbitrary term, sorted by physical field
+    /// index.
     Pair {
         /// First (lower-index) physical field.
         first_column: usize,
@@ -202,10 +248,138 @@ fn eval_term_exact_raw(
     }
 }
 
+/// Evaluates an integer comparison exactly on borrowed field parts.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_int_compare_exact(
+    field: usize,
+    serial_type: u64,
+    bytes: &[u8],
+    op: BinaryOp,
+    reversed: bool,
+    constant: i64,
+    encoding: TextEncoding,
+) -> Result<bool> {
+    if let Some(value) = raw_integer_parts(serial_type, bytes) {
+        let ordering = if reversed {
+            constant.cmp(&value)
+        } else {
+            value.cmp(&constant)
+        };
+        Ok(compare_op(op, ordering))
+    } else {
+        let term = RawTerm::CompareInt {
+            op,
+            reversed,
+            constant,
+        };
+        let raw = RawField {
+            field,
+            serial_type,
+            bytes,
+        };
+        eval_term_exact(&term, &raw, encoding)
+    }
+}
+
+/// Evaluates an integer `BETWEEN`/`NOT BETWEEN` exactly on borrowed field
+/// parts.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_int_between_exact(
+    field: usize,
+    serial_type: u64,
+    bytes: &[u8],
+    low: i64,
+    high: i64,
+    not: bool,
+    encoding: TextEncoding,
+) -> Result<bool> {
+    if let Some(value) = raw_integer_parts(serial_type, bytes) {
+        let inside = value >= low && value <= high;
+        Ok(if not { !inside } else { inside })
+    } else {
+        let term = RawTerm::BetweenInt { low, high, not };
+        let raw = RawField {
+            field,
+            serial_type,
+            bytes,
+        };
+        eval_term_exact(&term, &raw, encoding)
+    }
+}
+
+/// Evaluates an ASCII `LIKE` prefix/exact term on borrowed field parts.
+#[inline(always)]
+fn eval_like_exact_parts(
+    field: usize,
+    serial_type: u64,
+    bytes: &[u8],
+    literal: &[u8],
+    prefix: bool,
+    encoding: TextEncoding,
+) -> Result<bool> {
+    if is_text_serial_type(serial_type) {
+        if encoding != TextEncoding::Utf8 {
+            return Ok(true);
+        }
+        return Ok(like_bytes_match(bytes, literal, prefix));
+    }
+    let raw = RawField {
+        field,
+        serial_type,
+        bytes,
+    };
+    eval_like_exact(&raw, encoding, literal, prefix)
+}
+
 /// Whether a serial type is TEXT, matching [`RawField::is_text`].
 #[inline(always)]
 fn is_text_serial_type(serial_type: u64) -> bool {
     serial_type >= 13 && serial_type % 2 == 1
+}
+
+/// Parses the three one-byte serial types and body ranges of a compact
+/// three-field record, or returns `None` when the record has another shape.
+#[inline(always)]
+fn dense_three_fields<'a>(
+    payload: &'a [u8],
+) -> Result<Option<[(u64, &'a [u8]); 3]>> {
+    if payload.len() < 4
+        || payload[0] != 4
+        || payload[1] >= 0x80
+        || payload[2] >= 0x80
+        || payload[3] >= 0x80
+    {
+        return Ok(None);
+    }
+    let payload_len = payload.len();
+    let serial0 = u64::from(payload[1]);
+    let serial1 = u64::from(payload[2]);
+    let serial2 = u64::from(payload[3]);
+    let Some(end0) = 4usize.checked_add(serial_size_fast(serial0)) else {
+        return Err(Error::InvalidDatabase("record body size overflow"));
+    };
+    if end0 > payload_len {
+        return Err(Error::InvalidDatabase("record body truncated"));
+    }
+    let Some(end1) = end0.checked_add(serial_size_fast(serial1)) else {
+        return Err(Error::InvalidDatabase("record body size overflow"));
+    };
+    if end1 > payload_len {
+        return Err(Error::InvalidDatabase("record body truncated"));
+    }
+    let Some(end2) = end1.checked_add(serial_size_fast(serial2)) else {
+        return Err(Error::InvalidDatabase("record body size overflow"));
+    };
+    if end2 > payload_len {
+        return Err(Error::InvalidDatabase("record body truncated"));
+    }
+    Ok(Some([
+        (serial0, &payload[4..end0]),
+        (serial1, &payload[end0..end1]),
+        (serial2, &payload[end1..end2]),
+    ]))
 }
 
 impl SimpleExactPrefilter {
@@ -217,107 +391,7 @@ impl SimpleExactPrefilter {
         payload: &[u8],
         encoding: TextEncoding,
     ) -> Result<bool> {
-        let validate_text = encoding == TextEncoding::Utf8;
-        let (header_size, varint_len) = read_header_size_fast(payload)?;
-        let payload_len = payload.len();
-        let mut header = varint_len;
-        let mut body = header_size;
-        let mut field = 0usize;
-        let mut kept = true;
-        match self {
-            Self::Single { column, term } => {
-                let mut seen = false;
-                while header < header_size {
-                    let (serial_type, len) =
-                        read_serial_type_fast(payload, header, header_size)?;
-                    header += len;
-                    let Some(end) = body.checked_add(serial_size_fast(serial_type)) else {
-                        return Err(Error::InvalidDatabase("record body size overflow"));
-                    };
-                    if end > payload_len {
-                        return Err(Error::InvalidDatabase("record body truncated"));
-                    }
-                    if field == *column {
-                        seen = true;
-                        let bytes = &payload[body..end];
-                        if validate_text && is_text_serial_type(serial_type) {
-                            validate_utf8_text(bytes)?;
-                        }
-                        if kept
-                            && !eval_term_exact_raw(
-                                term,
-                                field,
-                                serial_type,
-                                bytes,
-                                encoding,
-                            )?
-                        {
-                            kept = false;
-                        }
-                    }
-                    body = end;
-                    field += 1;
-                }
-                Ok(kept && seen)
-            }
-            Self::Pair {
-                first_column,
-                first_term,
-                second_column,
-                second_term,
-            } => {
-                let mut seen = 0u8;
-                while header < header_size {
-                    let (serial_type, len) =
-                        read_serial_type_fast(payload, header, header_size)?;
-                    header += len;
-                    let Some(end) = body.checked_add(serial_size_fast(serial_type)) else {
-                        return Err(Error::InvalidDatabase("record body size overflow"));
-                    };
-                    if end > payload_len {
-                        return Err(Error::InvalidDatabase("record body truncated"));
-                    }
-                    let first = field == *first_column;
-                    let second = field == *second_column;
-                    if first || second {
-                        let bytes = &payload[body..end];
-                        if validate_text && is_text_serial_type(serial_type) {
-                            validate_utf8_text(bytes)?;
-                        }
-                        if first {
-                            seen |= 1;
-                            if kept
-                                && !eval_term_exact_raw(
-                                    first_term,
-                                    field,
-                                    serial_type,
-                                    bytes,
-                                    encoding,
-                                )?
-                            {
-                                kept = false;
-                            }
-                        } else {
-                            seen |= 2;
-                            if kept
-                                && !eval_term_exact_raw(
-                                    second_term,
-                                    field,
-                                    serial_type,
-                                    bytes,
-                                    encoding,
-                                )?
-                            {
-                                kept = false;
-                            }
-                        }
-                    }
-                    body = end;
-                    field += 1;
-                }
-                Ok(kept && seen == 3)
-            }
-        }
+        Ok(self.match_record_inner::<false>(payload, 0, encoding)?.0)
     }
 
     /// Like [`Self::matches_record`], also returning the raw field of
@@ -326,6 +400,17 @@ impl SimpleExactPrefilter {
     /// term rejected the row.
     #[inline(always)]
     pub(crate) fn match_record_with_column<'a>(
+        &self,
+        payload: &'a [u8],
+        aggregate_column: usize,
+        encoding: TextEncoding,
+    ) -> Result<(bool, Option<RawField<'a>>)> {
+        self.match_record_inner::<true>(payload, aggregate_column, encoding)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[inline(always)]
+    fn match_record_inner<'a, const COLLECT: bool>(
         &self,
         payload: &'a [u8],
         aggregate_column: usize,
@@ -340,7 +425,12 @@ impl SimpleExactPrefilter {
         let mut kept = true;
         let mut aggregate = None;
         match self {
-            Self::Single { column, term } => {
+            Self::IntCompare {
+                column,
+                op,
+                reversed,
+                constant,
+            } => {
                 let mut seen = false;
                 while header < header_size {
                     let (serial_type, len) =
@@ -352,9 +442,9 @@ impl SimpleExactPrefilter {
                     if end > payload_len {
                         return Err(Error::InvalidDatabase("record body truncated"));
                     }
-                    let first = field == *column;
-                    let is_aggregate = field == aggregate_column;
-                    if first || is_aggregate {
+                    let is_target = field == *column;
+                    let is_aggregate = COLLECT && field == aggregate_column;
+                    if is_target || is_aggregate {
                         let bytes = &payload[body..end];
                         if is_aggregate {
                             aggregate = Some(RawField {
@@ -366,14 +456,16 @@ impl SimpleExactPrefilter {
                         if validate_text && is_text_serial_type(serial_type) {
                             validate_utf8_text(bytes)?;
                         }
-                        if first {
+                        if is_target {
                             seen = true;
                             if kept
-                                && !eval_term_exact_raw(
-                                    term,
+                                && !eval_int_compare_exact(
                                     field,
                                     serial_type,
                                     bytes,
+                                    *op,
+                                    *reversed,
+                                    *constant,
                                     encoding,
                                 )?
                             {
@@ -385,6 +477,335 @@ impl SimpleExactPrefilter {
                     field += 1;
                 }
                 Ok((kept && seen, aggregate))
+            }
+            Self::IntBetween {
+                column,
+                low,
+                high,
+                not,
+            } => {
+                if let Some(fields) = dense_three_fields(payload)? {
+                    if !COLLECT {
+                        if *column >= fields.len() {
+                            return Ok((false, None));
+                        }
+                        let (serial_type, bytes) = fields[*column];
+                        if validate_text && is_text_serial_type(serial_type) {
+                            validate_utf8_text(bytes)?;
+                        }
+                        return Ok((
+                            eval_int_between_exact(
+                                *column,
+                                serial_type,
+                                bytes,
+                                *low,
+                                *high,
+                                *not,
+                                encoding,
+                            )?,
+                            None,
+                        ));
+                    }
+                    let mut kept = true;
+                    let mut seen = false;
+                    let mut aggregate = None;
+                    for (field, &(serial_type, bytes)) in fields.iter().enumerate() {
+                        let is_target = field == *column;
+                        let is_aggregate = field == aggregate_column;
+                        if is_target || is_aggregate {
+                            if is_aggregate {
+                                aggregate = Some(RawField {
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                });
+                            }
+                            if validate_text && is_text_serial_type(serial_type) {
+                                validate_utf8_text(bytes)?;
+                            }
+                            if is_target {
+                                seen = true;
+                                if kept
+                                    && !eval_int_between_exact(
+                                        field,
+                                        serial_type,
+                                        bytes,
+                                        *low,
+                                        *high,
+                                        *not,
+                                        encoding,
+                                    )?
+                                {
+                                    kept = false;
+                                }
+                            }
+                        }
+                    }
+                    return Ok((kept && seen, aggregate));
+                }
+                let mut seen = false;
+                while header < header_size {
+                    let (serial_type, len) =
+                        read_serial_type_fast(payload, header, header_size)?;
+                    header += len;
+                    let Some(end) = body.checked_add(serial_size_fast(serial_type)) else {
+                        return Err(Error::InvalidDatabase("record body size overflow"));
+                    };
+                    if end > payload_len {
+                        return Err(Error::InvalidDatabase("record body truncated"));
+                    }
+                    let is_target = field == *column;
+                    let is_aggregate = COLLECT && field == aggregate_column;
+                    if is_target || is_aggregate {
+                        let bytes = &payload[body..end];
+                        if is_aggregate {
+                            aggregate = Some(RawField {
+                                field,
+                                serial_type,
+                                bytes,
+                            });
+                        }
+                        if validate_text && is_text_serial_type(serial_type) {
+                            validate_utf8_text(bytes)?;
+                        }
+                        if is_target {
+                            seen = true;
+                            if kept
+                                && !eval_int_between_exact(
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                    *low,
+                                    *high,
+                                    *not,
+                                    encoding,
+                                )?
+                            {
+                                kept = false;
+                            }
+                        }
+                    }
+                    body = end;
+                    field += 1;
+                }
+                Ok((kept && seen, aggregate))
+            }
+            Self::LikePrefix { column, prefix } => {
+                let mut seen = false;
+                while header < header_size {
+                    let (serial_type, len) =
+                        read_serial_type_fast(payload, header, header_size)?;
+                    header += len;
+                    let Some(end) = body.checked_add(serial_size_fast(serial_type)) else {
+                        return Err(Error::InvalidDatabase("record body size overflow"));
+                    };
+                    if end > payload_len {
+                        return Err(Error::InvalidDatabase("record body truncated"));
+                    }
+                    let is_target = field == *column;
+                    let is_aggregate = COLLECT && field == aggregate_column;
+                    if is_target || is_aggregate {
+                        let bytes = &payload[body..end];
+                        if is_aggregate {
+                            aggregate = Some(RawField {
+                                field,
+                                serial_type,
+                                bytes,
+                            });
+                        }
+                        if validate_text && is_text_serial_type(serial_type) {
+                            validate_utf8_text(bytes)?;
+                        }
+                        if is_target {
+                            seen = true;
+                            if kept
+                                && !eval_like_exact_parts(
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                    prefix,
+                                    true,
+                                    encoding,
+                                )?
+                            {
+                                kept = false;
+                            }
+                        }
+                    }
+                    body = end;
+                    field += 1;
+                }
+                Ok((kept && seen, aggregate))
+            }
+            Self::LikeExact { column, literal } => {
+                let mut seen = false;
+                while header < header_size {
+                    let (serial_type, len) =
+                        read_serial_type_fast(payload, header, header_size)?;
+                    header += len;
+                    let Some(end) = body.checked_add(serial_size_fast(serial_type)) else {
+                        return Err(Error::InvalidDatabase("record body size overflow"));
+                    };
+                    if end > payload_len {
+                        return Err(Error::InvalidDatabase("record body truncated"));
+                    }
+                    let is_target = field == *column;
+                    let is_aggregate = COLLECT && field == aggregate_column;
+                    if is_target || is_aggregate {
+                        let bytes = &payload[body..end];
+                        if is_aggregate {
+                            aggregate = Some(RawField {
+                                field,
+                                serial_type,
+                                bytes,
+                            });
+                        }
+                        if validate_text && is_text_serial_type(serial_type) {
+                            validate_utf8_text(bytes)?;
+                        }
+                        if is_target {
+                            seen = true;
+                            if kept
+                                && !eval_like_exact_parts(
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                    literal,
+                                    false,
+                                    encoding,
+                                )?
+                            {
+                                kept = false;
+                            }
+                        }
+                    }
+                    body = end;
+                    field += 1;
+                }
+                Ok((kept && seen, aggregate))
+            }
+            Self::LikePrefixIntCompare {
+                prefix_column,
+                prefix,
+                int_column,
+                op,
+                reversed,
+                constant,
+            } => {
+                if let Some(fields) = dense_three_fields(payload)? {
+                    let mut kept = true;
+                    let mut seen = 0u8;
+                    let mut aggregate = None;
+                    for (field, &(serial_type, bytes)) in fields.iter().enumerate() {
+                        let is_prefix = field == *prefix_column;
+                        let is_int = field == *int_column;
+                        let is_aggregate = COLLECT && field == aggregate_column;
+                        if is_prefix || is_int || is_aggregate {
+                            if is_aggregate {
+                                aggregate = Some(RawField {
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                });
+                            }
+                            if validate_text && is_text_serial_type(serial_type) {
+                                validate_utf8_text(bytes)?;
+                            }
+                            if is_prefix {
+                                seen |= 1;
+                                if kept
+                                    && !eval_like_exact_parts(
+                                        field,
+                                        serial_type,
+                                        bytes,
+                                        prefix,
+                                        true,
+                                        encoding,
+                                    )?
+                                {
+                                    kept = false;
+                                }
+                            } else if is_int {
+                                seen |= 2;
+                                if kept
+                                    && !eval_int_compare_exact(
+                                        field,
+                                        serial_type,
+                                        bytes,
+                                        *op,
+                                        *reversed,
+                                        *constant,
+                                        encoding,
+                                    )?
+                                {
+                                    kept = false;
+                                }
+                            }
+                        }
+                    }
+                    return Ok((kept && seen == 3, aggregate));
+                }
+                let mut seen = 0u8;
+                while header < header_size {
+                    let (serial_type, len) =
+                        read_serial_type_fast(payload, header, header_size)?;
+                    header += len;
+                    let Some(end) = body.checked_add(serial_size_fast(serial_type)) else {
+                        return Err(Error::InvalidDatabase("record body size overflow"));
+                    };
+                    if end > payload_len {
+                        return Err(Error::InvalidDatabase("record body truncated"));
+                    }
+                    let is_prefix = field == *prefix_column;
+                    let is_int = field == *int_column;
+                    let is_aggregate = COLLECT && field == aggregate_column;
+                    if is_prefix || is_int || is_aggregate {
+                        let bytes = &payload[body..end];
+                        if is_aggregate {
+                            aggregate = Some(RawField {
+                                field,
+                                serial_type,
+                                bytes,
+                            });
+                        }
+                        if validate_text && is_text_serial_type(serial_type) {
+                            validate_utf8_text(bytes)?;
+                        }
+                        if is_prefix {
+                            seen |= 1;
+                            if kept
+                                && !eval_like_exact_parts(
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                    prefix,
+                                    true,
+                                    encoding,
+                                )?
+                            {
+                                kept = false;
+                            }
+                        } else if is_int {
+                            seen |= 2;
+                            if kept
+                                && !eval_int_compare_exact(
+                                    field,
+                                    serial_type,
+                                    bytes,
+                                    *op,
+                                    *reversed,
+                                    *constant,
+                                    encoding,
+                                )?
+                            {
+                                kept = false;
+                            }
+                        }
+                    }
+                    body = end;
+                    field += 1;
+                }
+                Ok((kept && seen == 3, aggregate))
             }
             Self::Pair {
                 first_column,
@@ -405,7 +826,7 @@ impl SimpleExactPrefilter {
                     }
                     let first = field == *first_column;
                     let second = field == *second_column;
-                    let is_aggregate = field == aggregate_column;
+                    let is_aggregate = COLLECT && field == aggregate_column;
                     if first || second || is_aggregate {
                         let bytes = &payload[body..end];
                         if is_aggregate {
@@ -669,17 +1090,77 @@ impl RecordPrefilter {
             return None;
         }
         match self.columns.as_slice() {
-            [entry] if entry.terms.len() == 1 => Some(SimpleExactPrefilter::Single {
-                column: entry.column,
-                term: entry.terms[0].clone(),
-            }),
+            [entry] if entry.terms.len() == 1 => match &entry.terms[0] {
+                RawTerm::CompareInt {
+                    op,
+                    reversed,
+                    constant,
+                } => Some(SimpleExactPrefilter::IntCompare {
+                    column: entry.column,
+                    op: *op,
+                    reversed: *reversed,
+                    constant: *constant,
+                }),
+                RawTerm::BetweenInt { low, high, not } => {
+                    Some(SimpleExactPrefilter::IntBetween {
+                        column: entry.column,
+                        low: *low,
+                        high: *high,
+                        not: *not,
+                    })
+                }
+                RawTerm::LikePrefix(prefix) => Some(SimpleExactPrefilter::LikePrefix {
+                    column: entry.column,
+                    prefix: prefix.clone(),
+                }),
+                RawTerm::LikeExact(literal) => Some(SimpleExactPrefilter::LikeExact {
+                    column: entry.column,
+                    literal: literal.clone(),
+                }),
+            },
             [first, second] if first.terms.len() == 1 && second.terms.len() == 1 => {
-                Some(SimpleExactPrefilter::Pair {
-                    first_column: first.column,
-                    first_term: first.terms[0].clone(),
-                    second_column: second.column,
-                    second_term: second.terms[0].clone(),
-                })
+                let first_column = first.column;
+                let second_column = second.column;
+                let first_term = &first.terms[0];
+                let second_term = &second.terms[0];
+                match (first_term, second_term) {
+                    (
+                        RawTerm::LikePrefix(prefix),
+                        RawTerm::CompareInt {
+                            op,
+                            reversed,
+                            constant,
+                        },
+                    ) => Some(SimpleExactPrefilter::LikePrefixIntCompare {
+                        prefix_column: first_column,
+                        prefix: prefix.clone(),
+                        int_column: second_column,
+                        op: *op,
+                        reversed: *reversed,
+                        constant: *constant,
+                    }),
+                    (
+                        RawTerm::CompareInt {
+                            op,
+                            reversed,
+                            constant,
+                        },
+                        RawTerm::LikePrefix(prefix),
+                    ) => Some(SimpleExactPrefilter::LikePrefixIntCompare {
+                        prefix_column: second_column,
+                        prefix: prefix.clone(),
+                        int_column: first_column,
+                        op: *op,
+                        reversed: *reversed,
+                        constant: *constant,
+                    }),
+                    _ => Some(SimpleExactPrefilter::Pair {
+                        first_column,
+                        first_term: first_term.clone(),
+                        second_column,
+                        second_term: second_term.clone(),
+                    }),
+                }
             }
             _ => None,
         }
@@ -1602,7 +2083,7 @@ fn read_signed_be(bytes: &[u8]) -> i64 {
 /// Validates UTF-8 text bytes, fast-pathing the common all-ASCII case.
 ///
 /// Returns the same error as `record::decode_text` for invalid UTF-8.
-#[inline]
+#[inline(always)]
 pub(crate) fn validate_utf8_text(bytes: &[u8]) -> Result<()> {
     if bytes.is_ascii() {
         return Ok(());

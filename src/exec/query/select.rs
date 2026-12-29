@@ -1236,6 +1236,7 @@ struct VectorSelectPlan {
     decode_columns: Option<Vec<usize>>,
     aggregate_query: bool,
     has_limit: bool,
+    exact_prefilter: Option<RecordPrefilter>,
 }
 
 /// Runs the vectorized single-table SELECT shape checks once.
@@ -1377,12 +1378,15 @@ fn prepare_vector_select(pager: &mut Pager, select: &Select) -> Result<Option<Ve
         return Ok(None);
     }
 
-    let exact_filter = pager.header().text_encoding == TextEncoding::Utf8
-        && select
+    let exact_prefilter = if pager.header().text_encoding == TextEncoding::Utf8 {
+        select
             .filter
             .as_ref()
             .and_then(|expr| compile_exact_prefilter(expr, &info, &layout))
-            .is_some();
+    } else {
+        None
+    };
+    let exact_filter = exact_prefilter.is_some();
     let rowid_filter_covered = bounds.is_some()
         && select
             .filter
@@ -1397,6 +1401,7 @@ fn prepare_vector_select(pager: &mut Pager, select: &Select) -> Result<Option<Ve
         decode_columns,
         aggregate_query,
         has_limit,
+        exact_prefilter,
     }))
 }
 
@@ -1418,6 +1423,7 @@ pub(in crate::exec) fn try_vector_select(
         decode_columns,
         aggregate_query,
         has_limit,
+        exact_prefilter,
     } = plan;
     if aggregate_query {
         return vector_aggregate(
@@ -1427,6 +1433,7 @@ pub(in crate::exec) fn try_vector_select(
             &layout,
             bounds,
             decode_columns.as_deref(),
+            exact_prefilter.as_ref(),
         );
     }
     if has_limit {
@@ -1735,6 +1742,19 @@ pub(in crate::exec) fn vector_input(
     bounds: Option<(Option<i64>, Option<i64>)>,
     decode_columns: Option<&[usize]>,
 ) -> Result<VectorInput> {
+    vector_input_with_exact(info, layout, filter, bounds, decode_columns, None)
+}
+
+/// Builds a vector input, reusing an already compiled exact prefilter when
+/// the caller has one for the same filter and layout.
+pub(in crate::exec) fn vector_input_with_exact(
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    filter: Option<&Expr>,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+    decode_columns: Option<&[usize]>,
+    exact_prefilter: Option<&RecordPrefilter>,
+) -> Result<VectorInput> {
     // When the rowid scan bounds exactly enforce the whole WHERE clause, the
     // residual filter (and any prefilter) is redundant.
     let filter = match filter {
@@ -1756,9 +1776,16 @@ pub(in crate::exec) fn vector_input(
     spec.end = bounds.and_then(|bounds| bounds.1);
     spec.batch_rows = DEFAULT_BATCH_ROWS;
     spec.decode_columns = decode_columns.map(<[usize]>::to_vec);
-    let compiled_filter = filter.map(|expr| Filter::compile(expr, layout));
+    let mut compiled_filter = None;
     let mut exact_authoritative = false;
-    if let Some(filter) = compiled_filter.as_ref() {
+    if let Some(prefilter) = exact_prefilter
+        && filter.is_some()
+        && crate::storage::record::current_text_encoding() == TextEncoding::Utf8
+    {
+        spec.prefilter = Some(prefilter.clone());
+        exact_authoritative = true;
+    } else if let Some(expr) = filter {
+        let filter = Filter::compile(expr, layout);
         if crate::storage::record::current_text_encoding() == TextEncoding::Utf8
             && let Some(prefilter) = filter.exact_prefilter(layout)
             && prefilter_is_safe_exact(info, layout, &prefilter)
@@ -1770,6 +1797,7 @@ pub(in crate::exec) fn vector_input(
         {
             spec.prefilter = Some(prefilter);
         }
+        compiled_filter = Some(filter);
     }
     Ok(VectorInput {
         scan: TableScan::new(spec),
@@ -2025,6 +2053,7 @@ pub(in crate::exec) fn vector_aggregate(
     layout: &ColumnLayout,
     bounds: Option<(Option<i64>, Option<i64>)>,
     decode_columns: Option<&[usize]>,
+    exact_prefilter: Option<&RecordPrefilter>,
 ) -> Result<Option<QueryResult>> {
     if select.filter.as_ref().is_some_and(contains_aggregate) {
         return Ok(None);
@@ -2046,6 +2075,34 @@ pub(in crate::exec) fn vector_aggregate(
         return Ok(None);
     };
     let columns = output_columns(&vector_source(info), select)?;
+
+    // A keyless `SELECT count(*)` needs no aggregate machinery beyond the
+    // direct count scan, so answer it before building accumulator layouts.
+    let mut input = vector_input_with_exact(
+        info,
+        layout,
+        select.filter.as_ref(),
+        bounds,
+        decode_columns,
+        exact_prefilter,
+    )?;
+    if pager.header().text_encoding == TextEncoding::Utf8
+        && select.group_by.is_empty()
+        && having.is_none()
+        && select.order_by.is_empty()
+        && !select.distinct
+        && select.window_defs.is_empty()
+        && select.items.len() == 1
+        && matches!(&select.items[0], SelectItem::Expr { expr, .. } if is_count_star_call(expr))
+        && input.filter.is_none()
+        && input.scan.has_only_exact_prefilter()
+    {
+        let count = input.scan.count_rows(pager)?;
+        return Ok(Some(QueryResult {
+            columns,
+            rows: vec![vec![Value::Integer(count)]],
+        }));
+    }
 
     let mut aggregates: Vec<AggregateSpec> = Vec::new();
     for expression in &item_expressions {
@@ -2103,31 +2160,6 @@ pub(in crate::exec) fn vector_aggregate(
         None => None,
     };
 
-    let mut input = vector_input(
-        info,
-        layout,
-        select.filter.as_ref(),
-        bounds,
-        decode_columns,
-    )?;
-    let count_only = pager.header().text_encoding == TextEncoding::Utf8
-        && select.group_by.is_empty()
-        && select.having.is_none()
-        && select.order_by.is_empty()
-        && !select.distinct
-        && select.window_defs.is_empty()
-        && select.items.len() == 1
-        && matches!(&select.items[0], SelectItem::Expr { expr, .. } if is_count_star_call(expr))
-        && aggregates.len() == 1
-        && input.filter.is_none()
-        && input.scan.has_only_exact_prefilter();
-    if count_only {
-        let count = input.scan.count_rows(pager)?;
-        return Ok(Some(QueryResult {
-            columns,
-            rows: vec![vec![Value::Integer(count)]],
-        }));
-    }
     let mut aggregate = HashAggregate::new(
         group_by,
         aggregates,

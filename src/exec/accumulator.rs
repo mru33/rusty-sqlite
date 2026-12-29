@@ -259,6 +259,22 @@ impl SumState {
         }
     }
 
+    /// Fast step for an integer read directly from a raw record field.
+    ///
+    /// Equivalent to `step_fast(&Value::Integer(integer))` without building
+    /// the intermediate value.
+    #[inline(always)]
+    pub(crate) fn step_integer_fast(&mut self, integer: i64) {
+        if !self.approx
+            && let Some(sum) = self.integer_sum.checked_add(integer)
+        {
+            self.count += 1;
+            self.integer_sum = sum;
+            return;
+        }
+        self.step_integer(integer);
+    }
+
     /// Folds a dense slice of values, keeping the integer fast path in
     /// locals while the input stays integral.
     #[inline]
