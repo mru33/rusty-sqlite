@@ -1,18 +1,19 @@
 //! Table scans that stream decoded rows in batches.
 
 use crate::{
-    error::Result,
+    error::{Error, Result},
     exec::{
         batch::Batch,
         vector::{
             BatchSource, DEFAULT_BATCH_ROWS,
+            aggregate::{HashAggregate, KeylessRawFold, KeylessRawPlan},
             prefilter::{RecordPrefilter, validate_utf8_text},
         },
     },
     storage::{
         btree::TableCursor,
         pager::{Pager, TextEncoding},
-        record::{self, Affinity, FieldTarget, Value},
+        record::{self, Affinity, FieldTarget, RawField, Value},
     },
 };
 
@@ -229,6 +230,153 @@ impl TableScan {
             next_rowid: None,
             done: false,
         }
+    }
+
+    /// Whether this scan has no row filter beyond an exact raw prefilter.
+    pub(crate) fn has_only_exact_prefilter(&self) -> bool {
+        self.spec
+            .prefilter
+            .as_ref()
+            .is_none_or(RecordPrefilter::is_exact)
+    }
+
+    /// Folds a keyless aggregate directly from raw record payloads.
+    ///
+    /// Preserves the scan's rowid bounds, exact prefilter, UTF-8/structural
+    /// validation order and scan statistics without building batches or
+    /// per-row values.
+    pub(crate) fn fold_keyless_raw(
+        &mut self,
+        pager: &mut Pager,
+        aggregate: &mut HashAggregate,
+        plan: KeylessRawPlan,
+    ) -> Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        if let (Some(start), Some(end)) = (self.spec.start, self.spec.end)
+            && start > end
+        {
+            self.done = true;
+            if !self.spec.name.is_empty() {
+                pager.record_scan(&self.spec.name, None, 0);
+            }
+            return Ok(());
+        }
+        let prefilter = self.spec.prefilter.as_ref();
+        if prefilter.is_some_and(|prefilter| !prefilter.is_exact()) {
+            return Err(Error::Message(
+                "keyless raw fold requires an exact prefilter".to_owned(),
+            ));
+        }
+        let aggregate_column = plan.column();
+        let mut prefilter_slots = vec![NO_PREFILTER; self.spec.columns];
+        let mut target_fields = Vec::new();
+        if let Some(prefilter) = prefilter {
+            for (slot, column) in prefilter.columns().enumerate() {
+                let Some(entry) = prefilter_slots.get_mut(column) else {
+                    return Err(Error::Message(
+                        "prefilter column out of range".to_owned(),
+                    ));
+                };
+                *entry = slot;
+                target_fields.push(column);
+            }
+        }
+        if let Some(column) = aggregate_column {
+            if column >= self.spec.columns {
+                return Err(Error::Message("aggregate column out of range".to_owned()));
+            }
+            target_fields.push(column);
+        }
+        target_fields.sort_unstable();
+        target_fields.dedup();
+        let targets: Vec<FieldTarget> = target_fields
+            .into_iter()
+            .map(|field| FieldTarget {
+                field,
+                out: prefilter_slots[field],
+            })
+            .collect();
+        let prefilter_column_count = prefilter.map_or(0, |prefilter| prefilter.columns().count());
+
+        let encoding = pager.header().text_encoding;
+        let mut cursor = match self.spec.start {
+            Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
+            None => TableCursor::new(pager, self.spec.root)?,
+        };
+        let mut visited = 0usize;
+        let validate_text = encoding == TextEncoding::Utf8;
+        let mut fold = KeylessRawFold::new(plan);
+        loop {
+            let Some(row) = cursor.next_row_ref() else {
+                self.done = true;
+                break;
+            };
+            let (rowid, payload) = row?;
+            if let Some(end) = self.spec.end
+                && rowid > end
+            {
+                self.done = true;
+                break;
+            }
+            visited += 1;
+            let payload = payload.as_ref();
+            if aggregate_column.is_none() {
+                if let Some(prefilter) = prefilter {
+                    if !validate_and_exact_prefilter(
+                        payload,
+                        &targets,
+                        prefilter,
+                        encoding,
+                        prefilter_column_count,
+                    )? {
+                        continue;
+                    }
+                } else {
+                    record::visit_fields(payload, &[], |_, _| Ok(()))?;
+                }
+                fold.fold(None, encoding)?;
+                continue;
+            }
+            let mut kept = true;
+            let mut seen_prefilter = 0usize;
+            let mut raw: Option<RawField<'_>> = None;
+            record::visit_fields(payload, &targets, |target, field| {
+                if validate_text && field.is_text() {
+                    validate_utf8_text(field.bytes)?;
+                }
+                if target.out != NO_PREFILTER {
+                    seen_prefilter += 1;
+                    if kept
+                        && !prefilter
+                            .expect("prefilter slot requires a prefilter")
+                            .exact_match_validated_at(target.out, &field, encoding)?
+                    {
+                        kept = false;
+                    }
+                }
+                if Some(field.field) == aggregate_column {
+                    raw = Some(field);
+                }
+                Ok(())
+            })?;
+            if prefilter.is_some() && seen_prefilter != prefilter_column_count {
+                kept = false;
+            }
+            if kept {
+                fold.fold(raw.as_ref(), encoding)?;
+            }
+        }
+        fold.apply(aggregate)?;
+        if !self.spec.name.is_empty() {
+            pager.record_scan(
+                &self.spec.name,
+                None,
+                i64::try_from(visited).unwrap_or(i64::MAX),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -475,10 +623,14 @@ mod tests {
         error::Error,
         exec::{
             executor,
-            vector::{ColumnLayout, drain, filter::Filter},
+            vector::{
+                ColumnLayout, drain,
+                aggregate::{AggregateSpec, HashAggregate},
+                filter::Filter,
+            },
         },
         sql::{
-            ast::{BinaryOp, Statement},
+            ast::{BinaryOp, Expr, Statement},
             parser,
         },
         storage::{btree_write::BtreeWriter, record::Collation, table},
@@ -1443,4 +1595,341 @@ mod tests {
         );
     }
 
+    fn raw_spec(name: &str, arg: Expr) -> AggregateSpec {
+        AggregateSpec {
+            name: name.to_owned(),
+            arg,
+            separator: None,
+        }
+    }
+
+    fn star_arg() -> Expr {
+        Expr::Column {
+            table: None,
+            name: "*".to_owned(),
+        }
+    }
+
+    fn column_arg(name: &str) -> Expr {
+        Expr::Column {
+            table: None,
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn fold_keyless_raw_count_only_with_exact_prefilter_matches_batches() {
+        let db = temp_db("fold-count-prefilter");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a INTEGER, b TEXT); \
+             INSERT INTO t VALUES (1, 'apple'), (2, 'banana'), (3, 'apricot'), \
+             (4, 'cherry'), (5, 'avocado'), (6, 'apricot');",
+        )
+        .unwrap();
+        let root = root_of(&mut pager, "t");
+        let table_layout = layout(&["a", "b"], &[Affinity::Integer, Affinity::Text]);
+        let filter = filter_for("a > 1 AND b LIKE 'a%'", &table_layout);
+        let prefilter = filter.exact_prefilter(&table_layout).unwrap();
+        let mut spec = ScanSpec::new(root, 2);
+        spec.name = "t".to_owned();
+        spec.affinities = table_layout.affinities.clone();
+        spec.decode_columns = Some(Vec::new());
+        spec.prefilter = Some(prefilter);
+        let aggregates = || vec![raw_spec("count", star_arg())];
+
+        let mut batch_aggregate = HashAggregate::new(
+            Vec::new(),
+            aggregates(),
+            table_layout.clone(),
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        let mut scan = TableScan::new(spec.clone());
+        while let Some(batch) = scan.next_batch(&mut pager).unwrap() {
+            batch_aggregate.push(&batch).unwrap();
+        }
+        let expected = batch_aggregate.finish().unwrap().rows();
+        assert_eq!(expected, vec![vec![Value::Integer(3)]]);
+
+        pager.reset_scan_stats();
+        let mut aggregate = HashAggregate::new(
+            Vec::new(),
+            aggregates(),
+            table_layout.clone(),
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        let plan = aggregate.keyless_raw_plan().unwrap();
+        TableScan::new(spec)
+            .fold_keyless_raw(&mut pager, &mut aggregate, plan)
+            .unwrap();
+        assert_eq!(aggregate.finish().unwrap().rows(), expected);
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 6);
+    }
+
+    #[test]
+    fn fold_keyless_raw_sum_avg_matches_batch_scan() {
+        let db = temp_db("fold-sum-avg");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a INTEGER, b TEXT); \
+             INSERT INTO t VALUES (1, '1'), (2, 'x'), (NULL, NULL), \
+             (4, '4.5'), (-3, '-3');",
+        )
+        .unwrap();
+        let root = root_of(&mut pager, "t");
+        let table_layout = layout(&["a", "b"], &[Affinity::Integer, Affinity::Text]);
+        let mut spec = ScanSpec::new(root, 2);
+        spec.name = "t".to_owned();
+        spec.affinities = table_layout.affinities.clone();
+        spec.decode_columns = Some(vec![0]);
+        let aggregates = || {
+            vec![
+                raw_spec("count", star_arg()),
+                raw_spec("count", column_arg("a")),
+                raw_spec("sum", column_arg("a")),
+                raw_spec("avg", column_arg("a")),
+                raw_spec("total", column_arg("a")),
+            ]
+        };
+
+        let mut batch_aggregate = HashAggregate::new(
+            Vec::new(),
+            aggregates(),
+            table_layout.clone(),
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        let mut scan = TableScan::new(spec.clone());
+        while let Some(batch) = scan.next_batch(&mut pager).unwrap() {
+            batch_aggregate.push(&batch).unwrap();
+        }
+        let expected = batch_aggregate.finish().unwrap().rows();
+        assert_eq!(
+            expected,
+            vec![vec![
+                Value::Integer(5),
+                Value::Integer(4),
+                Value::Integer(4),
+                Value::Real(1.0),
+                Value::Real(4.0),
+            ]]
+        );
+
+        pager.reset_scan_stats();
+        let mut aggregate = HashAggregate::new(
+            Vec::new(),
+            aggregates(),
+            table_layout,
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        let plan = aggregate.keyless_raw_plan().unwrap();
+        TableScan::new(spec)
+            .fold_keyless_raw(&mut pager, &mut aggregate, plan)
+            .unwrap();
+        assert_eq!(aggregate.finish().unwrap().rows(), expected);
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 5);
+    }
+
+    #[test]
+    fn fold_keyless_raw_preserves_prefilter_validation_errors() {
+        let db = temp_db("fold-prefilter-error");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a TEXT, b INTEGER);").unwrap();
+        let root = root_of(&mut pager, "t");
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            // Field 0 is invalid UTF-8 text; field 1 makes the exact prefilter
+            // reject the row, but eager decoding still reports field 0 first.
+            writer
+                .insert_row(1, &[0x03, 15, 1, 0x80, 0x05])
+                .unwrap();
+        }
+        let table_layout = layout(&["a", "b"], &[Affinity::Text, Affinity::Integer]);
+        let filter = filter_for("b = 1", &table_layout);
+        let prefilter = filter.exact_prefilter(&table_layout).unwrap();
+        let mut spec = ScanSpec::new(root, 2);
+        spec.name = "t".to_owned();
+        spec.affinities = table_layout.affinities.clone();
+        spec.decode_columns = Some(vec![0]);
+        spec.prefilter = Some(prefilter);
+        let aggregates = || vec![raw_spec("sum", column_arg("a"))];
+
+        let mut batch_aggregate = HashAggregate::new(
+            Vec::new(),
+            aggregates(),
+            table_layout.clone(),
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        let mut scan = TableScan::new(spec.clone());
+        let batch_error = loop {
+            match scan.next_batch(&mut pager) {
+                Ok(Some(batch)) => batch_aggregate.push(&batch).unwrap(),
+                Ok(None) => panic!("expected invalid UTF-8 error"),
+                Err(error) => break error,
+            }
+        };
+        let mut aggregate = HashAggregate::new(
+            Vec::new(),
+            aggregates(),
+            table_layout,
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        let plan = aggregate.keyless_raw_plan().unwrap();
+        let fold_error = TableScan::new(spec)
+            .fold_keyless_raw(&mut pager, &mut aggregate, plan)
+            .unwrap_err();
+        assert!(
+            matches!(fold_error, Error::Unsupported("non-UTF-8 text")),
+            "{fold_error:?}"
+        );
+        assert_eq!(format!("{fold_error}"), format!("{batch_error}"));
+
+        // Structural errors in later fields are never hidden either.
+        let db = temp_db("fold-structural-error");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a INTEGER, b INTEGER);").unwrap();
+        let root = root_of(&mut pager, "t");
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(1, &[0x03, 1, 4, 0x05]).unwrap();
+        }
+        let table_layout = layout(&["a", "b"], &[Affinity::Integer, Affinity::Integer]);
+        let mut spec = ScanSpec::new(root, 2);
+        spec.affinities = table_layout.affinities.clone();
+        spec.decode_columns = Some(vec![0]);
+        let mut aggregate = HashAggregate::new(
+            Vec::new(),
+            vec![raw_spec("sum", column_arg("a"))],
+            table_layout,
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        let plan = aggregate.keyless_raw_plan().unwrap();
+        let error = TableScan::new(spec)
+            .fold_keyless_raw(&mut pager, &mut aggregate, plan)
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidDatabase("record body truncated")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn fold_keyless_raw_handles_empty_inverted_bounds_and_stored_nan() {
+        let db = temp_db("fold-empty-bounds-nan");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(&mut pager, "CREATE TABLE t(a INTEGER, b TEXT);").unwrap();
+        let root = root_of(&mut pager, "t");
+        let table_layout = layout(&["a", "b"], &[Affinity::Integer, Affinity::Text]);
+        let mut spec = ScanSpec::new(root, 2);
+        spec.name = "t".to_owned();
+        spec.affinities = table_layout.affinities.clone();
+        spec.decode_columns = Some(vec![0]);
+        let aggregates = || {
+            vec![
+                raw_spec("count", star_arg()),
+                raw_spec("sum", column_arg("a")),
+                raw_spec("avg", column_arg("a")),
+            ]
+        };
+        let fold = |pager: &mut Pager, spec: &ScanSpec| {
+            let mut aggregate = HashAggregate::new(
+                Vec::new(),
+                aggregates(),
+                table_layout.clone(),
+                Vec::new(),
+                TextEncoding::Utf8,
+            );
+            let plan = aggregate.keyless_raw_plan().unwrap();
+            TableScan::new(spec.clone())
+                .fold_keyless_raw(pager, &mut aggregate, plan)
+                .unwrap();
+            aggregate.finish().unwrap().rows()
+        };
+
+        // Empty table: one aggregate row with count 0 and NULL sum/avg.
+        assert_eq!(
+            fold(&mut pager, &spec),
+            vec![vec![Value::Integer(0), Value::Null, Value::Null]]
+        );
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 0);
+
+        executor::execute_all(
+            &mut pager,
+            "INSERT INTO t VALUES (1, '1'), (2, '2'), (3, '3'), (4, '4'), (5, '5');",
+        )
+        .unwrap();
+        pager.reset_scan_stats();
+        spec.start = Some(5);
+        spec.end = Some(1);
+        assert_eq!(
+            fold(&mut pager, &spec),
+            vec![vec![Value::Integer(0), Value::Null, Value::Null]]
+        );
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 0);
+
+        pager.reset_scan_stats();
+        spec.start = Some(2);
+        spec.end = Some(4);
+        assert_eq!(
+            fold(&mut pager, &spec),
+            vec![vec![
+                Value::Integer(3),
+                Value::Integer(9),
+                Value::Real(3.0),
+            ]]
+        );
+        let stats: Vec<_> = pager
+            .scan_stats()
+            .iter()
+            .filter(|stat| stat.name == "t")
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].n_visit, 3);
+
+        // A stored REAL NaN decodes to NULL and is neither counted nor summed.
+        {
+            let mut payload = vec![0x02, 7];
+            payload.extend_from_slice(&f64::NAN.to_be_bytes());
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(6, &payload).unwrap();
+        }
+        spec.start = Some(6);
+        spec.end = Some(6);
+        assert_eq!(
+            fold(&mut pager, &spec),
+            vec![vec![Value::Integer(1), Value::Null, Value::Null]]
+        );
+    }
 }

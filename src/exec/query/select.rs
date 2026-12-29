@@ -3,6 +3,7 @@ use super::*;
 
 use crate::exec::batch::Batch;
 use crate::exec::values::eval_mod;
+use crate::exec::vector::aggregate::KeylessRawPlan;
 use crate::exec::vector::prefilter::RecordPrefilter;
 use crate::sql::ast::NullsOrder;
 use std::borrow::Cow;
@@ -1916,6 +1917,75 @@ fn sort_vector_aggregate_rows(
     Ok(true)
 }
 
+/// Whether `expr` is a plain aggregate call whose raw argument the fused
+/// keyless aggregate scan can fold.
+fn is_simple_raw_aggregate_call(expr: &Expr) -> bool {
+    let Expr::Function {
+        name,
+        args,
+        distinct,
+        order_by,
+    } = expr
+    else {
+        return false;
+    };
+    if *distinct || !order_by.is_empty() || args.len() != 1 {
+        return false;
+    }
+    let is_count = name.eq_ignore_ascii_case("count");
+    if !is_count
+        && !name.eq_ignore_ascii_case("sum")
+        && !name.eq_ignore_ascii_case("avg")
+        && !name.eq_ignore_ascii_case("total")
+    {
+        return false;
+    }
+    match &args[0] {
+        Expr::Column { table, name } if name == "*" => is_count && table.is_none(),
+        Expr::Column { .. } => true,
+        _ => false,
+    }
+}
+
+/// Builds the fused keyless raw aggregate plan when the whole query shape is
+/// supported: no GROUP BY/HAVING/ORDER BY/DISTINCT/window, a SELECT list of
+/// plain count/sum/avg/total calls, and either no WHERE or an exact prefilter
+/// over direct stored columns.
+fn keyless_raw_aggregate_plan(
+    select: &Select,
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    input: &VectorInput,
+    aggregate: &HashAggregate,
+) -> Option<KeylessRawPlan> {
+    if !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+        || select.distinct
+        || !select.window_defs.is_empty()
+        || input.filter.is_some()
+        || !input.scan.has_only_exact_prefilter()
+    {
+        return None;
+    }
+    if !select.items.iter().all(|item| match item {
+        SelectItem::Expr { expr, .. } => is_simple_raw_aggregate_call(expr),
+        SelectItem::Wildcard(_) => false,
+    }) {
+        return None;
+    }
+    let plan = aggregate.keyless_raw_plan()?;
+    if let Some(column) = plan.column()
+        && (column >= info.columns.len()
+            || info.alias_indices.contains(&column)
+            || info.defaults.iter().any(|(index, _)| *index == column)
+            || layout.affinities.get(column) == Some(&Affinity::Real))
+    {
+        return None;
+    }
+    Some(plan)
+}
+
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn vector_aggregate(
     pager: &mut Pager,
@@ -2016,12 +2086,21 @@ pub(in crate::exec) fn vector_aggregate(
         group_collations,
         pager.header().text_encoding,
     );
-    while let Some(batch) = input.scan.next_batch(pager)? {
-        let batch = match &input.filter {
-            Some(filter) => filter.apply(&batch, &input.layout)?,
-            None => batch,
-        };
-        aggregate.push(&batch)?;
+    let raw_plan = if pager.header().text_encoding == TextEncoding::Utf8 {
+        keyless_raw_aggregate_plan(select, info, layout, &input, &aggregate)
+    } else {
+        None
+    };
+    if let Some(plan) = raw_plan {
+        input.scan.fold_keyless_raw(pager, &mut aggregate, plan)?;
+    } else {
+        while let Some(batch) = input.scan.next_batch(pager)? {
+            let batch = match &input.filter {
+                Some(filter) => filter.apply(&batch, &input.layout)?,
+                None => batch,
+            };
+            aggregate.push(&batch)?;
+        }
     }
     let grouped = aggregate.finish()?;
     let grouped = match &having {
@@ -5591,5 +5670,111 @@ mod tests {
             ),
             vec![vec![Value::Integer(0), Value::Integer(5)]]
         );
+    }
+
+    fn keyless_raw_plan_for(sql: &str) -> Option<KeylessRawPlan> {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        crate::exec::executor::execute_all(
+            &mut pager,
+            "CREATE TABLE bench(id INTEGER PRIMARY KEY, value INTEGER, text TEXT, \
+             real_col REAL, defaulted INTEGER DEFAULT 3);",
+        )
+        .expect("failed to seed memory db");
+        let statement = crate::sql::parser::parse_statement(sql).unwrap();
+        let crate::sql::ast::Statement::Select(select) = statement else {
+            panic!("expected a select");
+        };
+        let plan = prepare_vector_select(&mut pager, &select).unwrap()?;
+        let input = vector_input(
+            &plan.info,
+            &plan.layout,
+            select.filter.as_ref(),
+            plan.bounds,
+            plan.decode_columns.as_deref(),
+        )
+        .ok()?;
+        let item_expressions = vector_item_expressions(&select, &plan.info, true)?;
+        let mut aggregates = Vec::new();
+        for expression in &item_expressions {
+            collect_aggregates(expression, &mut aggregates).ok()?;
+        }
+        let aggregate = HashAggregate::new(
+            Vec::new(),
+            aggregates,
+            plan.layout.clone(),
+            Vec::new(),
+            pager.header().text_encoding,
+        );
+        keyless_raw_aggregate_plan(&select, &plan.info, &plan.layout, &input, &aggregate)
+    }
+
+    #[test]
+    fn keyless_raw_aggregate_plan_covers_target_queries_and_rejects_fallbacks() {
+        assert!(
+            keyless_raw_plan_for("SELECT count(*), sum(value), avg(value) FROM bench;").is_some()
+        );
+        assert!(
+            keyless_raw_plan_for(
+                "SELECT count(*) FROM bench WHERE value BETWEEN 10000 AND 20000;"
+            )
+            .is_some()
+        );
+        assert!(
+            keyless_raw_plan_for(
+                "SELECT count(*), sum(value) FROM bench \
+                 WHERE text LIKE 'row 1%' AND value > 500;"
+            )
+            .is_some()
+        );
+        assert!(keyless_raw_plan_for("SELECT count(value), total(value) FROM bench;").is_some());
+        assert!(
+            keyless_raw_plan_for("SELECT count(*) FROM bench WHERE id BETWEEN 1000 AND 2000;")
+                .is_none()
+        );
+        for sql in [
+            "SELECT count(*) FROM bench GROUP BY value;",
+            "SELECT count(*) FROM bench HAVING count(*) > 0;",
+            "SELECT count(*) FROM bench ORDER BY count(*);",
+            "SELECT count(*) FROM bench WHERE value > 500 OR value < 0;",
+            "SELECT count(*) + 1 FROM bench;",
+            "SELECT min(value) FROM bench;",
+            "SELECT sum(value), sum(text) FROM bench;",
+            "SELECT sum(real_col) FROM bench;",
+            "SELECT sum(defaulted) FROM bench;",
+            "SELECT count(*) FROM bench WHERE value IS NOT NULL;",
+        ] {
+            assert!(keyless_raw_plan_for(sql).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn keyless_raw_aggregate_scan_matches_scalar_results() {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        crate::exec::executor::execute_all(
+            &mut pager,
+            "CREATE TABLE bench(id INTEGER PRIMARY KEY, value INTEGER, text TEXT); \
+             INSERT INTO bench VALUES (1, 5, '5'), (2, NULL, NULL), \
+             (3, -2, '2.5'), (4, 10, 'x');",
+        )
+        .expect("failed to seed memory db");
+        for sql in [
+            "SELECT count(*), count(value), sum(value), avg(value), total(value) FROM bench;",
+            "SELECT count(*), sum(value) FROM bench WHERE value > 0 AND text LIKE '5%';",
+            "SELECT count(*) FROM bench WHERE value BETWEEN 0 AND 10;",
+            "SELECT count(*), sum(value) FROM bench WHERE value > 100;",
+            "SELECT sum(value) FROM bench WHERE value IS NOT NULL;",
+            "SELECT count(*) FROM bench WHERE id BETWEEN 1 AND 2;",
+        ] {
+            let crate::sql::ast::Statement::Select(select) =
+                crate::sql::parser::parse_statement(sql).unwrap()
+            else {
+                panic!("expected a select");
+            };
+            let vector = crate::exec::executor::execute(&mut pager, sql).unwrap();
+            let scalar = execute_select_scalar(&mut pager, &select, None)
+                .unwrap()
+                .result;
+            assert_eq!(vector, scalar, "{sql}");
+        }
     }
 }

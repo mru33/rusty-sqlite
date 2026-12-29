@@ -19,9 +19,26 @@ use crate::{
     sql::ast::{BinaryOp, Expr, Literal},
     storage::{
         pager::TextEncoding,
-        record::{Collation, Value},
+        record::{Collation, RawField, Value},
     },
 };
+
+/// Plan for folding keyless aggregates directly from raw record fields.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeylessRawPlan {
+    /// The single direct column read by the aggregates, if any.
+    column: Option<usize>,
+    /// Whether any aggregate needs the decoded value rather than only NULL-ness.
+    needs_value: bool,
+}
+
+impl KeylessRawPlan {
+    /// The direct column index read by the aggregates, if any.
+    #[must_use]
+    pub(crate) fn column(self) -> Option<usize> {
+        self.column
+    }
+}
 
 /// One aggregate call to compute.
 #[derive(Debug, Clone, PartialEq)]
@@ -1115,6 +1132,85 @@ impl HashAggregate {
         self.key_ops.len() + self.aggregates.len()
     }
 
+    /// Builds the raw keyless fold plan when every aggregate is a simple
+    /// `count(*)`, `count(col)`, `sum(col)`, `avg(col)` or `total(col)` over
+    /// one direct stored column.
+    pub(crate) fn keyless_raw_plan(&self) -> Option<KeylessRawPlan> {
+        if !self.key_ops.is_empty() || self.aggregates.is_empty() {
+            return None;
+        }
+        let mut column = None;
+        let mut needs_value = false;
+        for ((spec, op), accumulator) in self
+            .aggregates
+            .iter()
+            .zip(&self.agg_ops)
+            .zip(&self.accumulators)
+        {
+            if spec.separator.is_some() {
+                return None;
+            }
+            let column_index = match op {
+                ValueExpr::Star => None,
+                ValueExpr::Column(index) if *index < self.layout.columns.len() => Some(*index),
+                _ => return None,
+            };
+            let is_count = spec.name.eq_ignore_ascii_case("count");
+            let supported = if is_count {
+                matches!(accumulator, AccumulatorColumn::Count(_))
+            } else if spec.name.eq_ignore_ascii_case("sum") {
+                matches!(accumulator, AccumulatorColumn::Sum(_))
+            } else if spec.name.eq_ignore_ascii_case("avg") {
+                matches!(accumulator, AccumulatorColumn::Avg(_))
+            } else if spec.name.eq_ignore_ascii_case("total") {
+                matches!(accumulator, AccumulatorColumn::Total(_))
+            } else {
+                false
+            };
+            if !supported {
+                return None;
+            }
+            match column_index {
+                None => {
+                    if !is_count {
+                        return None;
+                    }
+                }
+                Some(index) => {
+                    if let Some(existing) = column {
+                        if existing != index {
+                            return None;
+                        }
+                    } else {
+                        column = Some(index);
+                    }
+                    if !is_count {
+                        needs_value = true;
+                    }
+                }
+            }
+        }
+        Some(KeylessRawPlan {
+            column,
+            needs_value,
+        })
+    }
+
+    /// Appends the single empty group for a keyless aggregate, if absent.
+    pub(crate) fn ensure_keyless_group(&mut self) -> Result<()> {
+        if self.groups.is_empty() {
+            push_group(
+                &mut self.groups,
+                &mut self.accumulators,
+                &self.aggregates,
+                Vec::new(),
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+
     /// Folds one batch into the groups.
     pub fn push(&mut self, batch: &Batch) -> Result<()> {
         if self.needs_row_values {
@@ -1604,6 +1700,92 @@ impl HashAggregate {
     }
 }
 
+/// Compact per-scan state for folding keyless aggregates from raw records.
+///
+/// Every `count(*)` receives the same row count, every `count(col)` receives
+/// the same non-NULL count, and every `sum`/`avg`/`total` over the single
+/// supported column receives the exact same value sequence, so one state of
+/// each kind is folded per scan and copied into the aggregate's accumulators at
+/// the end.
+pub(crate) struct KeylessRawFold {
+    plan: KeylessRawPlan,
+    rows: i64,
+    non_null: i64,
+    sum: SumState,
+}
+
+impl KeylessRawFold {
+    /// Creates the empty fold state for `plan`.
+    #[must_use]
+    pub(crate) fn new(plan: KeylessRawPlan) -> Self {
+        Self {
+            plan,
+            rows: 0,
+            non_null: 0,
+            sum: SumState::default(),
+        }
+    }
+
+    /// Folds one accepted row's raw aggregate field, if any.
+    #[inline(always)]
+    pub(crate) fn fold(
+        &mut self,
+        raw: Option<&RawField<'_>>,
+        encoding: TextEncoding,
+    ) -> Result<()> {
+        self.rows += 1;
+        if self.plan.column.is_none() {
+            return Ok(());
+        }
+        let Some(raw) = raw else {
+            return Ok(());
+        };
+        if raw.is_null() {
+            return Ok(());
+        }
+        let needs_decode = self.plan.needs_value || raw.serial_type == 7;
+        if !needs_decode {
+            self.non_null += 1;
+            return Ok(());
+        }
+        let value = raw.decode(encoding)?;
+        if value.is_null() {
+            return Ok(());
+        }
+        self.non_null += 1;
+        if self.plan.needs_value {
+            self.sum.step_fast(&value);
+        }
+        Ok(())
+    }
+
+    /// Writes the folded state into the aggregate's single keyless group.
+    pub(crate) fn apply(self, aggregate: &mut HashAggregate) -> Result<()> {
+        aggregate.ensure_keyless_group()?;
+        let ops = &aggregate.agg_ops;
+        let accumulators = &mut aggregate.accumulators;
+        for (agg_index, op) in ops.iter().enumerate() {
+            match op {
+                ValueExpr::Star => match &mut accumulators[agg_index] {
+                    AccumulatorColumn::Count(counts) => counts[0] = self.rows,
+                    _ => unreachable!("keyless raw plan only has count(*) stars"),
+                },
+                ValueExpr::Column(_) => match &mut accumulators[agg_index] {
+                    AccumulatorColumn::Count(counts) => counts[0] = self.non_null,
+                    AccumulatorColumn::Sum(states)
+                    | AccumulatorColumn::Avg(states)
+                    | AccumulatorColumn::Total(states) => {
+                        states[0] = self.sum.clone();
+                    }
+                    _ => unreachable!("keyless raw plan only has count/sum/avg/total"),
+                },
+                _ => unreachable!("keyless raw plan only has star or direct column ops"),
+            }
+        }
+        Ok(())
+    }
+}
+
 impl AggregateSpec {
     /// Validates the arity of the aggregate call.
     pub fn check_arity(&self) -> Result<()> {
@@ -2035,6 +2217,193 @@ mod tests {
         assert_eq!(value("total", &text_real), Value::Real(3.5));
         let text_prefix = [row(Value::Text("123abc".into()))];
         assert_eq!(value("sum", &text_prefix), Value::Real(123.0));
+    }
+
+    fn star() -> Expr {
+        Expr::Column {
+            table: None,
+            name: "*".to_owned(),
+        }
+    }
+
+    fn keyless_layout() -> ColumnLayout {
+        layout(&["v", "w"], &[Collation::Binary, Collation::Binary])
+    }
+
+    fn fold_raw_values(
+        aggregates: Vec<AggregateSpec>,
+        layout: ColumnLayout,
+        rows: &[Vec<Value>],
+    ) -> Result<Vec<Vec<Value>>> {
+        let mut aggregate = HashAggregate::new(
+            Vec::new(),
+            aggregates,
+            layout,
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        let plan = aggregate.keyless_raw_plan().expect("keyless raw plan");
+        let column = plan.column();
+        let mut fold = KeylessRawFold::new(plan);
+        for row in rows {
+            let payload = crate::storage::record::encode(row);
+            let mut raw = None;
+            if let Some(column) = column {
+                crate::storage::record::visit_fields(
+                    &payload,
+                    &[crate::storage::record::FieldTarget {
+                        field: column,
+                        out: 0,
+                    }],
+                    |_, field| {
+                        raw = Some(field);
+                        Ok(())
+                    },
+                )?;
+            }
+            fold.fold(raw.as_ref(), TextEncoding::Utf8)?;
+        }
+        fold.apply(&mut aggregate)?;
+        Ok(aggregate.finish()?.rows())
+    }
+
+    fn raw_aggregates() -> Vec<AggregateSpec> {
+        vec![
+            spec("count", star()),
+            spec("count", column("v")),
+            spec("sum", column("v")),
+            spec("avg", column("v")),
+            spec("total", column("v")),
+        ]
+    }
+
+    #[test]
+    fn keyless_raw_plan_covers_simple_aggregates_and_rejects_other_shapes() {
+        let layout = keyless_layout();
+        let aggregate = HashAggregate::new(
+            Vec::new(),
+            raw_aggregates(),
+            layout.clone(),
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        let plan = aggregate.keyless_raw_plan().expect("supported plan");
+        assert_eq!(plan.column(), Some(0));
+
+        let count_only = HashAggregate::new(
+            Vec::new(),
+            vec![spec("count", star())],
+            layout.clone(),
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        let plan = count_only.keyless_raw_plan().expect("count(*) plan");
+        assert_eq!(plan.column(), None);
+
+        let grouped = HashAggregate::new(
+            vec![column("w")],
+            raw_aggregates(),
+            layout.clone(),
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        assert!(grouped.keyless_raw_plan().is_none());
+
+        for unsupported in [
+            vec![spec("min", column("v"))],
+            vec![spec("sum", star())],
+            vec![spec("sum", column("v")), spec("sum", column("w"))],
+            vec![spec("count", Expr::Binary {
+                left: Box::new(column("v")),
+                op: BinaryOp::Add,
+                right: Box::new(Expr::Literal(Literal::Integer(1))),
+            })],
+        ] {
+            let aggregate = HashAggregate::new(
+                Vec::new(),
+                unsupported,
+                layout.clone(),
+                Vec::new(),
+                TextEncoding::Utf8,
+            );
+            assert!(aggregate.keyless_raw_plan().is_none());
+        }
+    }
+
+    #[test]
+    fn keyless_raw_fold_matches_batch_aggregate_semantics() {
+        let batches = [
+            Vec::new(),
+            vec![vec![Value::Null], vec![Value::Null]],
+            vec![
+                vec![Value::Integer(1)],
+                vec![Value::Integer(2)],
+                vec![Value::Integer(3)],
+            ],
+            vec![
+                vec![Value::Integer(1)],
+                vec![Value::Real(2.5)],
+                vec![Value::Null],
+                vec![Value::Text("4".into())],
+                vec![Value::Text("5.5".into())],
+                vec![Value::Text("6abc".into())],
+                vec![Value::Blob(b"7".to_vec())],
+            ],
+        ];
+        for rows in batches {
+            let expected = run(
+                Vec::new(),
+                raw_aggregates(),
+                keyless_layout(),
+                Vec::new(),
+                std::slice::from_ref(&rows),
+            );
+            let actual = fold_raw_values(raw_aggregates(), keyless_layout(), &rows).unwrap();
+            assert_eq!(actual, expected, "rows: {rows:?}");
+        }
+
+        let overflow = [
+            vec![Value::Integer(i64::MAX)],
+            vec![Value::Integer(1)],
+        ];
+        let batch_error = run_single_result("sum", overflow.to_vec()).unwrap_err();
+        let raw_error = fold_raw_values(
+            vec![spec("sum", column("v"))],
+            keyless_layout(),
+            &overflow,
+        )
+        .unwrap_err();
+        assert_eq!(format!("{raw_error}"), format!("{batch_error}"));
+
+        // A stored REAL NaN decodes to NULL: it is not counted and does not
+        // change sum/avg/total.
+        let mut aggregate = HashAggregate::new(
+            Vec::new(),
+            raw_aggregates(),
+            keyless_layout(),
+            Vec::new(),
+            TextEncoding::Utf8,
+        );
+        let plan = aggregate.keyless_raw_plan().unwrap();
+        let mut fold = KeylessRawFold::new(plan);
+        let nan_bytes = f64::NAN.to_be_bytes();
+        let raw = RawField {
+            field: 0,
+            serial_type: 7,
+            bytes: &nan_bytes,
+        };
+        fold.fold(Some(&raw), TextEncoding::Utf8).unwrap();
+        fold.apply(&mut aggregate).unwrap();
+        assert_eq!(
+            aggregate.finish().unwrap().rows(),
+            vec![vec![
+                Value::Integer(1),
+                Value::Integer(0),
+                Value::Null,
+                Value::Null,
+                Value::Real(0.0),
+            ]]
+        );
     }
 
     #[test]
