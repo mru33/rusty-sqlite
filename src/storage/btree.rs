@@ -1117,6 +1117,48 @@ impl<'p> Cursor<'p> {
         Ok(cursor)
     }
 
+    /// Counts table rows with rowid at most `end`, starting at the cursor's
+    /// current position, without reading any cell payload.
+    fn count_table_range(&mut self, end: i64) -> Result<i64> {
+        let mut count = 0i64;
+        loop {
+            if let Some(cells) = self.table_cells.as_deref() {
+                let remaining = &cells[self.table_index..];
+                let matched = remaining.partition_point(|cell| cell.rowid <= end);
+                count = count.saturating_add(matched as i64);
+                self.table_index += matched;
+                if self.table_index < cells.len() {
+                    return Ok(count);
+                }
+                self.table_page = None;
+                self.table_cells = None;
+                self.table_index = 0;
+                self.stack.pop();
+                continue;
+            }
+            let child = match self.stack.last_mut() {
+                None => return Ok(count),
+                Some(Frame::Interior { page, header, next }) => {
+                    if *next <= header.n_cells {
+                        let child = child_at(page.as_slice(), *header, *next)?;
+                        *next += 1;
+                        Some(child)
+                    } else {
+                        self.stack.pop();
+                        None
+                    }
+                }
+                Some(Frame::Leaf { .. }) => {
+                    self.stack.pop();
+                    None
+                }
+            };
+            if let Some(child) = child {
+                self.descend(child)?;
+            }
+        }
+    }
+
     /// Returns the next table cell's rowid and record payload.
     ///
     /// The payload borrows directly from the cached page when it fits
@@ -1419,16 +1461,22 @@ impl<'p> Cursor<'p> {
                     Some(_) => {}
                     None => self.leaf_depth = Some(depth),
                 }
-                let cell = find_cell(
-                    &mut *self.pager,
-                    usable,
-                    self.kind,
-                    probe,
-                    page.as_slice(),
-                    header,
-                    false,
-                    key_info,
-                )?;
+                let cell = if let (Some(cells), Probe::Rowid(rowid)) =
+                    (table_cells.as_deref(), probe)
+                {
+                    cells.partition_point(|cell| cell.rowid < *rowid)
+                } else {
+                    find_cell(
+                        &mut *self.pager,
+                        usable,
+                        self.kind,
+                        probe,
+                        page.as_slice(),
+                        header,
+                        false,
+                        key_info,
+                    )?
+                };
                 if let Some(cells) = table_cells {
                     self.table_page = Some(Rc::clone(&page));
                     self.table_cells = Some(cells);
@@ -1621,6 +1669,20 @@ impl<'p> TableCursor<'p> {
     #[inline]
     pub fn next_row_ref(&mut self) -> Option<Result<(i64, Cow<'_, [u8]>)>> {
         self.inner.next_table_cell_ref()
+    }
+
+    /// Counts rows whose rowid is in the inclusive range `start..=end`.
+    ///
+    /// The tree is still validated along the path to `start` even when the
+    /// range is empty or inverted; cell payloads are never read.
+    pub fn count_rows_in_range(
+        pager: &'p mut Pager,
+        root: u32,
+        start: i64,
+        end: i64,
+    ) -> Result<i64> {
+        let mut cursor = Self::seek(pager, root, start)?;
+        cursor.inner.count_table_range(end)
     }
 }
 
@@ -2266,6 +2328,156 @@ mod tests {
         .unwrap();
         assert_eq!(result.rows.len(), 10);
         assert_eq!(result.rows[0], vec![Value::Text("row 1".to_owned())]);
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn count_rows_in_range_handles_empty_single_full_inverted_and_multi_page_ranges() {
+        let (dir, mut pager) = temp_pager("count-range");
+        let empty = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        for (start, end) in [
+            (i64::MIN, i64::MAX),
+            (5, 10),
+            (10, 5),
+            (0, 0),
+        ] {
+            assert_eq!(
+                TableCursor::count_rows_in_range(&mut pager, empty, start, end).unwrap(),
+                0,
+                "empty range {start}..={end}"
+            );
+        }
+
+        let small = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        let mut model = Vec::new();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, small);
+            for rowid in [-7_i64, 42] {
+                let payload =
+                    record::encode(&[Value::Integer(rowid), Value::Text(format!("row {rowid}"))]);
+                writer.insert_row(rowid, &payload).unwrap();
+                model.push(rowid);
+            }
+        }
+        for (start, end) in [
+            (42, 42),
+            (41, 42),
+            (43, 100),
+            (-7, -7),
+            (i64::MIN, i64::MAX),
+            (10, 1),
+        ] {
+            let expected = model
+                .iter()
+                .filter(|rowid| **rowid >= start && **rowid <= end)
+                .count() as i64;
+            assert_eq!(
+                TableCursor::count_rows_in_range(&mut pager, small, start, end).unwrap(),
+                expected,
+                "small range {start}..={end}"
+            );
+        }
+
+        let big = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, big);
+            for rowid in 1..=1000_i64 {
+                let payload =
+                    record::encode(&[Value::Integer(rowid), Value::Text(format!("row {rowid}"))]);
+                writer.insert_row(rowid, &payload).unwrap();
+            }
+        }
+        let root_page = pager.read_page_shared(big).unwrap();
+        assert_eq!(
+            PageHeader::parse(root_page.as_slice(), big).unwrap().kind,
+            PAGE_INTERIOR_TABLE
+        );
+        drop(root_page);
+        for (start, end) in [
+            (1, 1),
+            (317, 317),
+            (250, 750),
+            (990, i64::MAX),
+            (i64::MIN, i64::MAX),
+            (1001, i64::MAX),
+            (750, 250),
+            (-5, 10),
+        ] {
+            let expected = (1..=1000_i64)
+                .filter(|rowid| *rowid >= start && *rowid <= end)
+                .count() as i64;
+            assert_eq!(
+                TableCursor::count_rows_in_range(&mut pager, big, start, end).unwrap(),
+                expected,
+                "multi-page range {start}..={end}"
+            );
+        }
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn count_rows_in_range_rejects_corrupt_pages() {
+        let (dir, mut pager) = temp_pager("count-corrupt");
+        let root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(1, b"a").unwrap();
+            writer.insert_row(2, b"b").unwrap();
+        }
+        let original = pager.read_page(root).unwrap();
+        let header = PageHeader::parse(&original, root).unwrap();
+        let first = header.cell_pointer(&original, 0).unwrap();
+
+        let mut overlapping = original.clone();
+        let second_offset = header.cell_pointers + 2;
+        overlapping[second_offset..second_offset + 2]
+            .copy_from_slice(&u16::try_from(first).unwrap().to_be_bytes());
+        pager.write_page(root, &overlapping).unwrap();
+        assert!(matches!(
+            TableCursor::count_rows_in_range(&mut pager, root, 1, 2),
+            Err(Error::InvalidDatabase("b-tree cells overlap"))
+        ));
+
+        let mut wrong_kind = original.clone();
+        wrong_kind[header.header_offset] = PAGE_INTERIOR_INDEX;
+        pager.write_page(root, &wrong_kind).unwrap();
+        assert!(matches!(
+            TableCursor::count_rows_in_range(&mut pager, root, 1, 2),
+            Err(Error::InvalidDatabase(_))
+        ));
+
+        pager.write_page(root, &original).unwrap();
+        assert_eq!(
+            TableCursor::count_rows_in_range(&mut pager, root, 1, 2).unwrap(),
+            2
+        );
+
+        // Corruption in a later leaf of a multi-page tree is still reported.
+        let large = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, large);
+            for rowid in 1..=400_i64 {
+                writer.insert_row(rowid, &[0_u8; 40]).unwrap();
+            }
+        }
+        let large_root = pager.read_page(large).unwrap();
+        let large_header = PageHeader::parse(&large_root, large).unwrap();
+        assert_eq!(large_header.kind, PAGE_INTERIOR_TABLE);
+        let leaf_pgno = child_at(large_root.as_slice(), large_header, 0).unwrap();
+        let leaf = pager.read_page(leaf_pgno).unwrap();
+        let leaf_header = PageHeader::parse(&leaf, leaf_pgno).unwrap();
+        let first = leaf_header.cell_pointer(&leaf, 0).unwrap();
+        let mut corrupt_leaf = leaf.clone();
+        let second_offset = leaf_header.cell_pointers + 2;
+        corrupt_leaf[second_offset..second_offset + 2]
+            .copy_from_slice(&u16::try_from(first).unwrap().to_be_bytes());
+        pager.write_page(leaf_pgno, &corrupt_leaf).unwrap();
+        assert!(matches!(
+            TableCursor::count_rows_in_range(&mut pager, large, 1, 400),
+            Err(Error::InvalidDatabase(_))
+        ));
         drop(pager);
         let _ = fs::remove_dir_all(dir);
     }

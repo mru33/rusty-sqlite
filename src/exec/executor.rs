@@ -406,13 +406,108 @@ fn try_execute_literal_select(
     }))
 }
 
-/// A simple `SELECT count(*) FROM t WHERE <rowid-alias> BETWEEN a AND b`.
+/// A simple `SELECT count(*) FROM t WHERE <rowid predicates>`.
 struct RowidCountPlan {
     table: String,
-    column: String,
+    /// Every column reference used by the predicates; each must resolve to the
+    /// table's rowid for the plan to stay exact.
+    columns: Vec<String>,
     low: i64,
     high: i64,
+    /// Rowids excluded by `!=`/`<>` predicates.
+    excluded: Vec<i64>,
     output: String,
+}
+
+#[derive(Clone, Copy)]
+enum RowidComparison {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
+impl RowidComparison {
+    fn flipped(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::NotEq => Self::NotEq,
+            Self::Lt => Self::Gt,
+            Self::LtEq => Self::GtEq,
+            Self::Gt => Self::Lt,
+            Self::GtEq => Self::LtEq,
+        }
+    }
+}
+
+struct RowidRangeBuilder {
+    low: Option<i64>,
+    high: Option<i64>,
+    excluded: Vec<i64>,
+    empty: bool,
+}
+
+impl RowidRangeBuilder {
+    fn new() -> Self {
+        Self {
+            low: None,
+            high: None,
+            excluded: Vec::new(),
+            empty: false,
+        }
+    }
+
+    fn lower(&mut self, value: i64) {
+        self.low = Some(self.low.map_or(value, |existing| existing.max(value)));
+    }
+
+    fn upper(&mut self, value: i64) {
+        self.high = Some(self.high.map_or(value, |existing| existing.min(value)));
+    }
+
+    fn compare(&mut self, op: RowidComparison, rowid_on_left: bool, value: i64) {
+        let op = if rowid_on_left { op } else { op.flipped() };
+        match op {
+            RowidComparison::Eq => {
+                self.lower(value);
+                self.upper(value);
+            }
+            RowidComparison::NotEq => {
+                if !self.excluded.contains(&value) {
+                    self.excluded.push(value);
+                }
+            }
+            RowidComparison::Lt => match value.checked_sub(1) {
+                Some(bound) => self.upper(bound),
+                None => self.empty = true,
+            },
+            RowidComparison::LtEq => self.upper(value),
+            RowidComparison::Gt => match value.checked_add(1) {
+                Some(bound) => self.lower(bound),
+                None => self.empty = true,
+            },
+            RowidComparison::GtEq => self.lower(value),
+        }
+    }
+
+    fn between(&mut self, low: i64, high: i64) {
+        self.lower(low);
+        self.upper(high);
+    }
+
+    fn finish(self) -> (i64, i64, Vec<i64>) {
+        if self.empty {
+            (i64::MAX, i64::MIN, self.excluded)
+        } else {
+            (
+                self.low.unwrap_or(i64::MIN),
+                self.high.unwrap_or(i64::MAX),
+                self.excluded,
+            )
+        }
+    }
 }
 
 /// Matches the token shapes handled by [`try_execute_rowid_count_sql`].
@@ -422,29 +517,88 @@ struct RowidCountPlan {
 /// whitespace, aliases or different clauses falls back to the parser and the
 /// general executor.
 fn rowid_count_plan(sql: &str) -> Option<RowidCountPlan> {
-    fn take<'a>(tokens: &'a [lexer::Token], index: &mut usize) -> Option<&'a lexer::Token> {
-        let token = tokens.get(*index)?;
-        *index += 1;
-        Some(token)
+    fn parse_integer(tokens: &[lexer::Token], index: &mut usize) -> Option<i64> {
+        let negative = match tokens.get(*index).map(|token| &token.kind) {
+            Some(TokenKind::Punct(Punct::Minus)) => {
+                *index += 1;
+                true
+            }
+            Some(TokenKind::Punct(Punct::Plus)) => {
+                *index += 1;
+                false
+            }
+            _ => false,
+        };
+        match tokens.get(*index).map(|token| &token.kind) {
+            Some(TokenKind::Integer(value)) => {
+                *index += 1;
+                if negative {
+                    value.checked_neg()
+                } else {
+                    Some(*value)
+                }
+            }
+            Some(TokenKind::IntegerText { text, hex }) if negative && !hex => {
+                // The only oversized decimal integer literal SQLite accepts
+                // as an integer is `-9223372036854775808`.
+                let digits: String = text.chars().filter(|c| *c != '_').collect();
+                if digits.trim_start_matches('0') == "9223372036854775808" {
+                    *index += 1;
+                    Some(i64::MIN)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
+
+    fn parse_comparison(tokens: &[lexer::Token], index: &mut usize) -> Option<RowidComparison> {
+        let TokenKind::Punct(punct) = &tokens.get(*index)?.kind else {
+            return None;
+        };
+        let op = match punct {
+            Punct::Eq => RowidComparison::Eq,
+            Punct::NotEq => RowidComparison::NotEq,
+            Punct::Lt => RowidComparison::Lt,
+            Punct::LtEq => RowidComparison::LtEq,
+            Punct::Gt => RowidComparison::Gt,
+            Punct::GtEq => RowidComparison::GtEq,
+            _ => return None,
+        };
+        *index += 1;
+        Some(op)
+    }
+
+    fn add_column(columns: &mut Vec<String>, name: &str) {
+        if !columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(name))
+        {
+            columns.push(name.to_owned());
+        }
+    }
+
     let tokens = lexer::tokenize(sql).ok()?;
     let mut index = 0usize;
     if !matches!(
-        &take(&tokens, &mut index)?.kind,
-        TokenKind::Keyword(Keyword::Select)
+        tokens.get(index).map(|token| &token.kind),
+        Some(TokenKind::Keyword(Keyword::Select))
     ) {
         return None;
     }
-    let count = take(&tokens, &mut index)?;
+    index += 1;
+    let count = tokens.get(index)?;
+    index += 1;
     let TokenKind::Ident(count_text) = &count.kind else {
         return None;
     };
     if !count_text.eq_ignore_ascii_case("count") {
         return None;
     }
-    let lparen = take(&tokens, &mut index)?;
-    let star = take(&tokens, &mut index)?;
-    let rparen = take(&tokens, &mut index)?;
+    let lparen = tokens.get(index)?;
+    let star = tokens.get(index + 1)?;
+    let rparen = tokens.get(index + 2)?;
     if lparen.kind != TokenKind::Punct(Punct::LParen)
         || star.kind != TokenKind::Punct(Punct::Star)
         || rparen.kind != TokenKind::Punct(Punct::RParen)
@@ -455,46 +609,84 @@ fn rowid_count_plan(sql: &str) -> Option<RowidCountPlan> {
         return None;
     }
     let output = format!("{count_text}(*)");
+    index += 3;
     if !matches!(
-        &take(&tokens, &mut index)?.kind,
-        TokenKind::Keyword(Keyword::From)
+        tokens.get(index).map(|token| &token.kind),
+        Some(TokenKind::Keyword(Keyword::From))
     ) {
         return None;
     }
-    let table = match &take(&tokens, &mut index)?.kind {
-        TokenKind::Ident(name) => name.clone(),
-        _ => return None,
+    index += 1;
+    let TokenKind::Ident(table) = &tokens.get(index)?.kind else {
+        return None;
     };
+    let table = table.clone();
+    index += 1;
     if !matches!(
-        &take(&tokens, &mut index)?.kind,
-        TokenKind::Keyword(Keyword::Where)
+        tokens.get(index).map(|token| &token.kind),
+        Some(TokenKind::Keyword(Keyword::Where))
     ) {
         return None;
     }
-    let column = match &take(&tokens, &mut index)?.kind {
-        TokenKind::Ident(name) => name.clone(),
-        _ => return None,
-    };
-    if !matches!(
-        &take(&tokens, &mut index)?.kind,
-        TokenKind::Keyword(Keyword::Between)
-    ) {
-        return None;
+    index += 1;
+
+    let mut columns = Vec::new();
+    let mut range = RowidRangeBuilder::new();
+    loop {
+        match tokens.get(index).map(|token| &token.kind) {
+            Some(TokenKind::Ident(name)) => {
+                let name = name.clone();
+                index += 1;
+                if matches!(
+                    tokens.get(index).map(|token| &token.kind),
+                    Some(TokenKind::Keyword(Keyword::Between))
+                ) {
+                    index += 1;
+                    let low = parse_integer(&tokens, &mut index)?;
+                    if !matches!(
+                        tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::Keyword(Keyword::And))
+                    ) {
+                        return None;
+                    }
+                    index += 1;
+                    let high = parse_integer(&tokens, &mut index)?;
+                    add_column(&mut columns, &name);
+                    range.between(low, high);
+                } else {
+                    let op = parse_comparison(&tokens, &mut index)?;
+                    let value = parse_integer(&tokens, &mut index)?;
+                    add_column(&mut columns, &name);
+                    range.compare(op, true, value);
+                }
+            }
+            Some(
+                TokenKind::Integer(_)
+                | TokenKind::IntegerText { .. }
+                | TokenKind::Punct(Punct::Plus | Punct::Minus),
+            ) => {
+                let value = parse_integer(&tokens, &mut index)?;
+                let op = parse_comparison(&tokens, &mut index)?;
+                let TokenKind::Ident(name) = &tokens.get(index)?.kind else {
+                    return None;
+                };
+                let name = name.clone();
+                index += 1;
+                add_column(&mut columns, &name);
+                range.compare(op, false, value);
+            }
+            _ => return None,
+        }
+        if matches!(
+            tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Keyword(Keyword::And))
+        ) {
+            index += 1;
+            continue;
+        }
+        break;
     }
-    let low = match &take(&tokens, &mut index)?.kind {
-        TokenKind::Integer(value) => *value,
-        _ => return None,
-    };
-    if !matches!(
-        &take(&tokens, &mut index)?.kind,
-        TokenKind::Keyword(Keyword::And)
-    ) {
-        return None;
-    }
-    let high = match &take(&tokens, &mut index)?.kind {
-        TokenKind::Integer(value) => *value,
-        _ => return None,
-    };
+
     // Optional trailing semicolon, then end of input.
     if matches!(
         tokens.get(index).map(|token| &token.kind),
@@ -508,9 +700,6 @@ fn rowid_count_plan(sql: &str) -> Option<RowidCountPlan> {
     ) {
         return None;
     }
-    if low < 1 || high < low {
-        return None;
-    }
     if table.eq_ignore_ascii_case("sqlite_schema")
         || table.eq_ignore_ascii_case("sqlite_master")
         || table.eq_ignore_ascii_case("sqlite_temp_schema")
@@ -518,19 +707,22 @@ fn rowid_count_plan(sql: &str) -> Option<RowidCountPlan> {
     {
         return None;
     }
+    let (low, high, excluded) = range.finish();
     Some(RowidCountPlan {
         table,
-        column,
+        columns,
         low,
         high,
+        excluded,
         output,
     })
 }
 
-/// The rowid alias found in a simple `CREATE TABLE` schema statement.
-enum SimpleTableSchema {
-    RowidAlias(String),
-    NoRowidAlias,
+/// The rowid-relevant shape of a `CREATE TABLE` schema statement.
+struct TableSchemaInfo {
+    columns: Vec<String>,
+    rowid_alias: Option<String>,
+    without_rowid: bool,
 }
 
 /// Parses the common `CREATE TABLE t(c TYPE [PRIMARY KEY], ...)` schema
@@ -538,7 +730,7 @@ enum SimpleTableSchema {
 ///
 /// Returns `None` for any other schema syntax, so the caller falls back to
 /// the full parser and keeps its validation and error behavior unchanged.
-fn simple_table_schema(sql: &str) -> Option<SimpleTableSchema> {
+fn simple_table_schema(sql: &str) -> Option<TableSchemaInfo> {
     fn skip_space(bytes: &[u8], pos: &mut usize) {
         while bytes
             .get(*pos)
@@ -598,14 +790,14 @@ fn simple_table_schema(sql: &str) -> Option<SimpleTableSchema> {
     if !expect_char(bytes, &mut pos, b'(') {
         return None;
     }
-    let mut names: Vec<&str> = Vec::new();
+    let mut columns: Vec<String> = Vec::new();
     let mut rowid_alias: Option<String> = None;
     loop {
         let name = parse_ident(bytes, &mut pos)?;
-        if names.iter().any(|other| other.eq_ignore_ascii_case(name)) {
+        if columns.iter().any(|other| other.eq_ignore_ascii_case(name)) {
             return None;
         }
-        names.push(name);
+        columns.push(name.to_owned());
         let type_name = parse_ident(bytes, &mut pos)?;
         let mut primary = false;
         if eat_keyword(bytes, &mut pos, b"PRIMARY") {
@@ -640,16 +832,19 @@ fn simple_table_schema(sql: &str) -> Option<SimpleTableSchema> {
     if pos != bytes.len() {
         return None;
     }
-    Some(match rowid_alias {
-        Some(name) => SimpleTableSchema::RowidAlias(name),
-        None => SimpleTableSchema::NoRowidAlias,
+    Some(TableSchemaInfo {
+        columns,
+        rowid_alias,
+        without_rowid: false,
     })
 }
 
 /// Resolves the only object in the main schema to a table root when it is the
-/// queried table and its column is a rowid alias. Restricting this fast path to
-/// a single-object schema keeps schema validation behavior identical: the one
-/// schema statement is still parsed and checked as a CREATE TABLE.
+/// queried table and every predicate column resolves to its rowid.
+///
+/// Restricting this fast path to a single-object schema keeps schema validation
+/// behavior identical: the one schema statement is still parsed and checked as
+/// a CREATE TABLE.
 fn rowid_count_root(pager: &mut Pager, plan: &RowidCountPlan) -> Result<Option<u32>> {
     if pager.temp_pager_mut().is_some() || !pager.attached_databases().is_empty() {
         return Ok(None);
@@ -681,11 +876,8 @@ fn rowid_count_root(pager: &mut Pager, plan: &RowidCountPlan) -> Result<Option<u
     if root < 2 || root > pager.db_size_pages() || schema::is_create_virtual_table(sql) {
         return Ok(None);
     }
-    let is_rowid_alias = match simple_table_schema(sql) {
-        Some(SimpleTableSchema::RowidAlias(alias)) => {
-            alias.eq_ignore_ascii_case(&plan.column)
-        }
-        Some(SimpleTableSchema::NoRowidAlias) => false,
+    let info = match simple_table_schema(sql) {
+        Some(info) => info,
         None => {
             let parsed = match parser::parse_statements(sql) {
                 Ok(parsed) => parsed,
@@ -694,52 +886,74 @@ fn rowid_count_root(pager: &mut Pager, plan: &RowidCountPlan) -> Result<Option<u
             let [Statement::CreateTable(create)] = parsed.as_slice() else {
                 return Ok(None);
             };
-            if create.def.without_rowid {
-                false
-            } else {
-                create
+            TableSchemaInfo {
+                columns: create
                     .def
                     .columns
                     .iter()
-                    .find(|column| column.name.eq_ignore_ascii_case(&plan.column))
-                    .is_some_and(|column| column.rowid_alias)
+                    .map(|column| column.name.clone())
+                    .collect(),
+                rowid_alias: create
+                    .def
+                    .columns
+                    .iter()
+                    .find(|column| column.rowid_alias)
+                    .map(|column| column.name.clone()),
+                without_rowid: create.def.without_rowid,
             }
         }
     };
-    if !is_rowid_alias {
+    if !plan
+        .columns
+        .iter()
+        .all(|column| schema_column_is_rowid(&info, column))
+    {
         return Ok(None);
     }
     Ok(Some(root))
 }
 
-/// Counts the rows whose rowid is within the plan's inclusive range.
-///
-/// Structural record validation and scan statistics match the generic
-/// count-only scan.
+/// Whether `column` refers to the rowid of a table with the given schema.
+fn schema_column_is_rowid(info: &TableSchemaInfo, column: &str) -> bool {
+    if info.without_rowid {
+        return false;
+    }
+    if info
+        .rowid_alias
+        .as_ref()
+        .is_some_and(|alias| alias.eq_ignore_ascii_case(column))
+    {
+        return true;
+    }
+    eval::is_rowid_name(column)
+        && !info
+            .columns
+            .iter()
+            .any(|declared| declared.eq_ignore_ascii_case(column))
+}
+
+/// Counts the rows whose rowid is within the plan's inclusive range using the
+/// validated table-leaf cell metadata, without reading row payloads.
 fn run_rowid_count(
     pager: &mut Pager,
     root: u32,
     plan: &RowidCountPlan,
 ) -> Result<i64> {
-    let mut cursor = btree::TableCursor::seek(pager, root, plan.low)?;
-    let mut visited = 0usize;
-    while let Some(row) = cursor.next_row_ref() {
-        let (rowid, payload) = row?;
-        if rowid > plan.high {
+    let visited = btree::TableCursor::count_rows_in_range(pager, root, plan.low, plan.high)?;
+    let mut count = visited;
+    for &excluded in &plan.excluded {
+        if count == 0 {
             break;
         }
-        visited += 1;
-        record::visit_fields(payload.as_ref(), &[], |_, _| Ok(()))?;
+        if excluded >= plan.low && excluded <= plan.high {
+            let found = btree::TableCursor::count_rows_in_range(pager, root, excluded, excluded)?;
+            count = count.saturating_sub(found);
+        }
     }
-    drop(cursor);
     if !plan.table.is_empty() {
-        pager.record_scan(
-            &plan.table,
-            None,
-            i64::try_from(visited).unwrap_or(i64::MAX),
-        );
+        pager.record_scan(&plan.table, None, visited);
     }
-    Ok(i64::try_from(visited).unwrap_or(i64::MAX))
+    Ok(count)
 }
 
 fn run_rowid_count_statement(
@@ -807,11 +1021,13 @@ fn run_rowid_count_guarded(
     run_rowid_count_statement(pager, root, plan)
 }
 
-/// Runs a simple `SELECT count(*) FROM t WHERE rowid-alias BETWEEN a AND b`
-/// directly over a rowid range when the main schema has a single table.
+/// Runs a simple `SELECT count(*) FROM t WHERE <rowid predicates>` directly
+/// over a rowid range when the main schema has a single table.
 ///
-/// Returns `None` when the query does not match this shape or needs the
-/// general path.
+/// The WHERE clause must be a conjunction of integer comparisons or
+/// `BETWEEN` predicates over the rowid (an `INTEGER PRIMARY KEY` alias or an
+/// unshadowed `rowid`/`_rowid_`/`oid`). Returns `None` when the query does
+/// not match this shape or needs the general path.
 pub fn try_execute_rowid_count_sql(
     pager: &mut Pager,
     sql: &str,
@@ -3308,5 +3524,289 @@ mod tests {
         }
         assert!(sink.columns.is_empty());
         assert!(sink.rows.is_empty());
+    }
+
+    #[test]
+    fn rowid_count_fast_path_matches_generic_execution_and_records_scan_stats() {
+        let mut pager = Pager::open_memory().unwrap();
+        execute_all(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+             INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (5, 'e');",
+        )
+        .unwrap();
+        let cases = [
+            (
+                "SELECT count(*) FROM t WHERE id BETWEEN 2 AND 3;",
+                Some(2_i64),
+                2_i64,
+            ),
+            (
+                "SELECT count(*) FROM t WHERE id BETWEEN 4 AND 4;",
+                Some(0_i64),
+                0_i64,
+            ),
+            (
+                "SELECT count(*) FROM t WHERE id BETWEEN 1 AND 5;",
+                Some(4_i64),
+                4_i64,
+            ),
+            (
+                "SELECT count(*) FROM t WHERE id BETWEEN 5 AND 5;",
+                Some(1_i64),
+                1_i64,
+            ),
+            (
+                "SELECT count(*) FROM t WHERE id BETWEEN 2 AND 9223372036854775807;",
+                Some(3_i64),
+                3_i64,
+            ),
+            (
+                "SELECT count(*) FROM t WHERE id BETWEEN 3 AND 2;",
+                Some(0_i64),
+                0,
+            ),
+            (
+                "SELECT count(*) FROM t WHERE id BETWEEN 0 AND 2;",
+                Some(2_i64),
+                2,
+            ),
+        ];
+        for (sql, expected, generic_count) in cases {
+            pager.reset_scan_stats();
+            let fast = try_execute_rowid_count_sql(&mut pager, sql).unwrap();
+            let stats = pager.scan_stats().to_vec();
+            let generic = execute(&mut pager, sql).unwrap();
+            assert_eq!(
+                generic.rows,
+                vec![vec![Value::Integer(generic_count)]],
+                "{sql}"
+            );
+            match expected {
+                Some(count) => {
+                    let fast = fast.expect(sql);
+                    assert_eq!(fast.columns, vec!["count(*)".to_owned()], "{sql}");
+                    assert_eq!(fast.rows, vec![vec![Value::Integer(count)]], "{sql}");
+                    assert_eq!(fast, generic, "{sql}");
+                    assert_eq!(stats.len(), 1, "{sql}");
+                    assert_eq!(stats[0].name, "t", "{sql}");
+                    assert_eq!(stats[0].n_visit, count, "{sql}");
+                }
+                None => {
+                    assert!(fast.is_none(), "{sql}");
+                }
+            }
+        }
+
+        let mut plain = Pager::open_memory().unwrap();
+        execute_all(
+            &mut plain,
+            "CREATE TABLE t(k INTEGER, v TEXT);
+             INSERT INTO t VALUES (1, 'a'), (2, 'b');",
+        )
+        .unwrap();
+        assert!(
+            try_execute_rowid_count_sql(
+                &mut plain,
+                "SELECT count(*) FROM t WHERE k BETWEEN 1 AND 2;"
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            try_execute_rowid_count_sql(
+                &mut plain,
+                "SELECT count(*) FROM missing WHERE k BETWEEN 1 AND 2;"
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn rowid_count_fast_path_supports_generalized_rowid_predicates() {
+        let mut pager = Pager::open_memory().unwrap();
+        execute_all(
+            &mut pager,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+             INSERT INTO t VALUES
+                 (-7, 'minus seven'), (-1, 'minus one'), (0, 'zero'),
+                 (2, 'two'), (3, 'three'), (5, 'five');",
+        )
+        .unwrap();
+        let cases = [
+            ("SELECT count(*) FROM t WHERE id BETWEEN 2 AND 3;", 2, 2),
+            ("SELECT count(*) FROM t WHERE id >= 2 AND id <= 3;", 2, 2),
+            ("SELECT count(*) FROM t WHERE id > 1 AND id < 4;", 2, 2),
+            ("SELECT count(*) FROM t WHERE 2 <= id AND 3 >= id;", 2, 2),
+            ("SELECT count(*) FROM t WHERE 3 >= id AND 2 <= id;", 2, 2),
+            ("SELECT count(*) FROM t WHERE id = 2;", 1, 1),
+            ("SELECT count(*) FROM t WHERE 2 = id;", 1, 1),
+            ("SELECT count(*) FROM t WHERE id < 0;", 2, 2),
+            ("SELECT count(*) FROM t WHERE 0 > id;", 2, 2),
+            ("SELECT count(*) FROM t WHERE id <= 0;", 3, 3),
+            ("SELECT count(*) FROM t WHERE id > 0;", 3, 3),
+            ("SELECT count(*) FROM t WHERE id >= 5;", 1, 1),
+            ("SELECT count(*) FROM t WHERE id BETWEEN -7 AND -1;", 2, 2),
+            ("SELECT count(*) FROM t WHERE id = -7;", 1, 1),
+            ("SELECT count(*) FROM t WHERE - 7 = id;", 1, 1),
+            ("SELECT count(*) FROM t WHERE +2 = id;", 1, 1),
+            ("SELECT count(*) FROM t WHERE id = +2;", 1, 1),
+            (
+                "SELECT count(*) FROM t WHERE id >= -9223372036854775808 AND id <= 9223372036854775807;",
+                6,
+                6,
+            ),
+            (
+                "SELECT count(*) FROM t WHERE id >= 2 AND id <= 5 AND id != 3;",
+                2,
+                3,
+            ),
+            ("SELECT count(*) FROM t WHERE id != 100;", 6, 6),
+            ("SELECT count(*) FROM t WHERE id = 3 AND id != 3;", 0, 1),
+            ("SELECT count(*) FROM t WHERE id BETWEEN 3 AND 2;", 0, 0),
+            (
+                "SELECT count(*) FROM t WHERE id > 9223372036854775807;",
+                0,
+                0,
+            ),
+            (
+                "SELECT count(*) FROM t WHERE id < -9223372036854775808;",
+                0,
+                0,
+            ),
+            ("SELECT count(*) FROM t WHERE rowid = 2;", 1, 1),
+            ("SELECT count(*) FROM t WHERE _rowid_ = 2;", 1, 1),
+            ("SELECT count(*) FROM t WHERE oid >= 3;", 2, 2),
+            ("SELECT count(*) FROM t WHERE \"id\" BETWEEN 2 AND 3;", 2, 2),
+            ("SELECT COUNT(*) FROM t WHERE id = 2;", 1, 1),
+        ];
+        for (sql, expected, visits) in cases {
+            pager.reset_scan_stats();
+            let fast = try_execute_rowid_count_sql(&mut pager, sql)
+                .unwrap()
+                .unwrap_or_else(|| panic!("query did not take the fast path: {sql}"));
+            let stats = pager.scan_stats().to_vec();
+            let generic = execute(&mut pager, sql).unwrap();
+            assert_eq!(fast, generic, "{sql}");
+            assert_eq!(fast.rows, vec![vec![Value::Integer(expected)]], "{sql}");
+            let expected_column = if sql.starts_with("SELECT COUNT") {
+                "COUNT(*)"
+            } else {
+                "count(*)"
+            };
+            assert_eq!(fast.columns, vec![expected_column.to_owned()], "{sql}");
+            assert_eq!(stats.len(), 1, "{sql}");
+            assert_eq!(stats[0].name, "t", "{sql}");
+            assert_eq!(stats[0].n_visit, visits, "{sql}");
+        }
+
+        let fallback_cases = [
+            ("SELECT count(*) FROM t WHERE id = NULL;", 0),
+            (
+                "SELECT count(*) FROM t WHERE id BETWEEN NULL AND 2;",
+                0,
+            ),
+            ("SELECT count(*) FROM t WHERE id = 2.0;", 1),
+            ("SELECT count(*) FROM t WHERE id = '2';", 1),
+            ("SELECT count(*) FROM t WHERE id = ?;", 0),
+            ("SELECT count(*) FROM t WHERE id > 1 OR id = 5;", 3),
+            ("SELECT count(*) FROM t WHERE NOT (id = 2);", 5),
+            ("SELECT count(*) FROM t WHERE id + 1 = 3;", 1),
+            ("SELECT count(*) FROM t WHERE abs(id) = 2;", 1),
+            ("SELECT count(*) FROM t WHERE id IN (2, 3);", 2),
+            ("SELECT count(*) FROM t WHERE id IS NULL;", 0),
+            ("SELECT count(*) FROM t WHERE id NOT BETWEEN 2 AND 3;", 4),
+            ("SELECT count(*) FROM t WHERE v = 'two';", 1),
+            ("SELECT count(*) FROM t WHERE id >= 2 AND v = 'two';", 1),
+            (
+                "SELECT count(*) FROM t WHERE id = 9223372036854775808;",
+                0,
+            ),
+        ];
+        for (sql, expected) in fallback_cases {
+            assert!(
+                try_execute_rowid_count_sql(&mut pager, sql)
+                    .unwrap()
+                    .is_none(),
+                "query unexpectedly took the fast path: {sql}"
+            );
+            let result = execute(&mut pager, sql).unwrap();
+            assert_eq!(result.rows, vec![vec![Value::Integer(expected)]], "{sql}");
+        }
+    }
+
+    #[test]
+    fn rowid_count_fast_path_respects_identifiers_shadowing_and_without_rowid() {
+        let mut quoted = Pager::open_memory().unwrap();
+        execute_all(
+            &mut quoted,
+            "CREATE TABLE \"my table\"(\"my id\" INTEGER PRIMARY KEY, v TEXT);
+             INSERT INTO \"my table\" VALUES (10, 'a'), (20, 'b');",
+        )
+        .unwrap();
+        let result = try_execute_rowid_count_sql(
+            &mut quoted,
+            "SELECT count(*) FROM \"my table\" WHERE \"my id\" BETWEEN 10 AND 20;",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.rows, vec![vec![Value::Integer(2)]]);
+
+        let mut shadowed = Pager::open_memory().unwrap();
+        execute_all(
+            &mut shadowed,
+            "CREATE TABLE s(rowid INTEGER, v TEXT);
+             INSERT INTO s(rowid, v) VALUES (100, 'a'), (200, 'b');",
+        )
+        .unwrap();
+        assert!(
+            try_execute_rowid_count_sql(&mut shadowed, "SELECT count(*) FROM s WHERE rowid = 100;")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            execute(&mut shadowed, "SELECT count(*) FROM s WHERE rowid = 100;")
+                .unwrap()
+                .rows,
+            vec![vec![Value::Integer(1)]]
+        );
+
+        let mut alias_named_rowid = Pager::open_memory().unwrap();
+        execute_all(
+            &mut alias_named_rowid,
+            "CREATE TABLE a(rowid INTEGER PRIMARY KEY, v TEXT);
+             INSERT INTO a VALUES (1, 'x'), (2, 'y');",
+        )
+        .unwrap();
+        let result = try_execute_rowid_count_sql(
+            &mut alias_named_rowid,
+            "SELECT count(*) FROM a WHERE rowid = 2;",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.rows, vec![vec![Value::Integer(1)]]);
+
+        let mut without_rowid = Pager::open_memory().unwrap();
+        execute_all(
+            &mut without_rowid,
+            "CREATE TABLE w(k INTEGER PRIMARY KEY, v TEXT) WITHOUT ROWID;
+             INSERT INTO w VALUES (1, 'a'), (2, 'b');",
+        )
+        .unwrap();
+        assert!(
+            try_execute_rowid_count_sql(
+                &mut without_rowid,
+                "SELECT count(*) FROM w WHERE k BETWEEN 1 AND 2;"
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            execute(&mut without_rowid, "SELECT count(*) FROM w WHERE k BETWEEN 1 AND 2;")
+                .unwrap()
+                .rows,
+            vec![vec![Value::Integer(2)]]
+        );
     }
 }
