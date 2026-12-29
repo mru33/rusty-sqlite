@@ -217,11 +217,11 @@ Measured 2026-12-29 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (release bui
 | join on rowid | 8 ms | **7 ms** |
 | group by with 4 aggregates | 45 ms | **18 ms** |
 | join + group by | 9 ms | **8 ms** |
-| wide filter + aggregate | 12 ms | **13 ms** |
+| wide filter + aggregate | 12 ms | 13 ms |
 | order by with offset | 42 ms | **21 ms** |
 | **Total** | **214 ms** | **134 ms** |
 
-10 of 11 benchmarks are faster than sqlite3; primary key range is 7 ms vs 6 ms in this run.
+9 of 11 benchmarks are faster than sqlite3; primary key range (7 ms vs 6 ms) and wide filter + aggregate (13 ms vs 12 ms) remain slightly behind in this run.
 
 Performance work, grouped by area:
 
