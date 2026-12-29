@@ -33,19 +33,27 @@ impl Project {
     /// Projects a batch.
     #[allow(clippy::too_many_lines)]
     pub fn apply(&self, batch: &Batch, layout: &ColumnLayout) -> Result<Batch> {
+        if !self.expressions.is_empty() {
+            let mut indices = Vec::with_capacity(self.expressions.len());
+            let mut all_direct = true;
+            for expression in &self.expressions {
+                match direct_column_index(expression, layout) {
+                    Some(index) if index < batch.width() => indices.push(index),
+                    _ => {
+                        all_direct = false;
+                        break;
+                    }
+                }
+            }
+            if all_direct {
+                return Ok(batch.project_columns(&indices));
+            }
+        }
         let direct: Vec<Option<usize>> = self
             .expressions
             .iter()
             .map(|expression| direct_column_index(expression, layout))
             .collect();
-        if !self.expressions.is_empty()
-            && direct
-                .iter()
-                .all(|index| index.is_some_and(|index| index < batch.width()))
-        {
-            let indices: Vec<usize> = direct.iter().flatten().copied().collect();
-            return Ok(batch.project_columns(&indices));
-        }
 
         let mut needed = Vec::new();
         let mut all_columns = false;

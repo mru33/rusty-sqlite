@@ -216,7 +216,6 @@ macro_rules! outln {
 }
 
 fn main() -> ExitCode {
-    cli::vtab::register();
     let mut arg_iter = std::env::args();
     let program = arg_iter
         .next()
@@ -306,7 +305,110 @@ fn open_database(path: &str) -> rusty_sqlite::Result<Pager> {
     if path == ":memory:" || path.is_empty() {
         return Pager::open_memory();
     }
+    // An existing non-empty database file (the common case) needs no
+    // create/initialize probe: open_rw is what open_or_create ends up calling.
+    if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0) {
+        return Pager::open_rw(path).or_else(|_| Pager::open(path));
+    }
     Pager::open_or_create(path).or_else(|_| Pager::open(path))
+}
+
+/// The shell-only virtual-table modules registered for this process.
+const CLI_VTAB_MODULES: [&str; 3] = ["fsdir", "zipfile", "completion"];
+
+/// SQL keywords that mean a statement may look up objects in the schema.
+const SCHEMA_ACCESS_HINTS: [&str; 18] = [
+    "from",
+    "join",
+    "into",
+    "insert",
+    "replace",
+    "update",
+    "delete",
+    "create",
+    "drop",
+    "alter",
+    "table",
+    "view",
+    "trigger",
+    "index",
+    "pragma",
+    "attach",
+    "analyze",
+    "vacuum",
+];
+
+static CLI_VTAB_REGISTRATION: std::sync::Once = std::sync::Once::new();
+
+/// Registers the shell-only virtual-table modules once, on first need.
+fn register_cli_vtabs() {
+    CLI_VTAB_REGISTRATION.call_once(cli::vtab::register);
+}
+
+/// Whether ASCII `needle` occurs in `text`, ignoring ASCII case.
+fn contains_ascii_ignore_case(text: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && text.len() >= needle.len()
+        && text
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Whether any schema object mentions one of the shell-only modules.
+fn schema_mentions_cli_vtabs(pager: &mut Pager) -> bool {
+    fn mentions(entries: &[rusty_sqlite::storage::schema::SchemaEntry]) -> bool {
+        entries.iter().any(|entry| {
+            entry.sql.as_deref().is_some_and(|sql| {
+                CLI_VTAB_MODULES
+                    .iter()
+                    .any(|name| contains_ascii_ignore_case(sql, name))
+            })
+        })
+    }
+    if let Ok(entries) = pager.schema_entries()
+        && mentions(&entries)
+    {
+        return true;
+    }
+    if let Ok(Some(entries)) = pager.temp_schema_entries()
+        && mentions(&entries)
+    {
+        return true;
+    }
+    for index in 0..pager.attached_databases().len() {
+        if let Some(attached) = pager.attached_mut(index)
+            && let Ok(entries) = attached.schema_entries()
+            && mentions(&entries)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Registers the shell-only modules only when the statement may use them.
+fn ensure_cli_vtabs(pager: &mut Pager, sql: &str) {
+    if CLI_VTAB_MODULES
+        .iter()
+        .any(|name| contains_ascii_ignore_case(sql, name))
+        || contains_ascii_ignore_case(sql, "module_list")
+    {
+        register_cli_vtabs();
+        return;
+    }
+    // Constant statements cannot reach schema objects, so avoid loading the
+    // schema just to check whether it mentions one of the modules.
+    if !SCHEMA_ACCESS_HINTS
+        .iter()
+        .any(|hint| contains_ascii_ignore_case(sql, hint))
+    {
+        return;
+    }
+    if schema_mentions_cli_vtabs(pager) {
+        register_cli_vtabs();
+    }
 }
 
 /// Runs command-line arguments in order: each is a dot-command or a chunk
@@ -403,6 +505,7 @@ fn run_statement(
 ) -> rusty_sqlite::Result<()> {
     settings.error_context_sql = None;
     if let Some(options) = settings.pending_expert.take() {
+        register_cli_vtabs();
         let report = cli::expert::analyze(pager, sql, &options)?;
         write_stdout(report.as_bytes());
         return Ok(());
@@ -530,13 +633,14 @@ fn run_statement_inner(
     let stream_list = stream_list_enabled(settings, explain);
     for &statement in statements {
         let statement = statement.trim_start();
-        let parsed = match validate_statement_columns(pager, statement) {
+        let mut parsed = match validate_statement_columns(pager, statement) {
             Ok(parsed) => parsed,
             Err(err) => {
                 settings.error_context_sql = Some(statement.to_owned());
                 return Err(err);
             }
         };
+        ensure_cli_vtabs(pager, statement);
         if stream_list {
             let mut sink = CliStreamSink::new(&settings.mode);
             let mut single = parsed.into_iter();
@@ -574,7 +678,9 @@ fn run_statement_inner(
             }
             continue;
         }
-        let results = match executor::execute_all_with_params(pager, statement, &params) {
+        let results = match executor::execute_all_parsed_with_params(
+            pager, statement, &mut parsed, &params,
+        ) {
             Ok(results) => results,
             Err(err) => {
                 settings.error_context_sql = Some(statement.to_owned());
@@ -2358,6 +2464,7 @@ fn dot_command(
     pager: &mut Pager,
     settings: &mut Settings,
 ) -> rusty_sqlite::Result<DotResult> {
+    register_cli_vtabs();
     let args = parse_dot_args(line);
     let Some(command) = args.first() else {
         return Ok(DotResult::Continue);

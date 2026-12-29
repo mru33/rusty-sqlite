@@ -171,6 +171,29 @@ pub fn execute_streaming_with_params(
     execute_streaming_parsed_with_params(pager, sql, &mut statement, params, sink)
 }
 
+/// Executes already-parsed statements in order with bound parameters.
+///
+/// Behaves like [`execute_all_with_params`], but skips reparsing when the
+/// caller has already parsed and validated the SQL.
+pub fn execute_all_parsed_with_params(
+    pager: &mut Pager,
+    sql: &str,
+    statements: &mut [Statement],
+    params: &Params,
+) -> Result<Vec<QueryResult>> {
+    let mut results = Vec::with_capacity(statements.len());
+    for statement in statements {
+        bind_parameters(statement, params);
+        let _active = enter_statement(ActiveStatement {
+            sql: sql.to_owned(),
+            ncol: streaming_statement_width(pager, statement),
+            readonly: streaming_statement_readonly(statement),
+        });
+        results.push(execute_parsed(pager, statement)?);
+    }
+    Ok(results)
+}
+
 /// Executes an already-parsed statement with the same semantics as
 /// [`execute_streaming_with_params`], avoiding a second parse when the caller
 /// has already parsed and validated the SQL.

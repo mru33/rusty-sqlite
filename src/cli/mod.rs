@@ -116,9 +116,11 @@ pub fn validate_select(pager: &mut Pager, select: &Select) -> rusty_sqlite::Resu
             hidden: Vec::new(),
         });
     }
-    let hidden = merged_hidden_columns(&scans, select);
-    for (scan, hidden) in scans.iter_mut().zip(hidden) {
-        scan.hidden = hidden;
+    if scans.len() > 1 {
+        let hidden = merged_hidden_columns(&scans, select);
+        for (scan, hidden) in scans.iter_mut().zip(hidden) {
+            scan.hidden = hidden;
+        }
     }
     validate_select_columns(select, &scans)
 }
