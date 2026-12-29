@@ -677,12 +677,6 @@ enum AccumulatorColumn {
     General(Vec<Accumulator>),
 }
 
-/// State needed to append one group to an [`AccumulatorColumn`].
-enum InitialState {
-    Unit,
-    General(Accumulator),
-}
-
 /// Builds the empty accumulator columns for the aggregate specs.
 fn new_accumulator_columns(
     aggregates: &[AggregateSpec],
@@ -719,12 +713,15 @@ fn new_accumulator_columns(
 }
 
 impl AccumulatorColumn {
-    /// Validates and builds the initial state of a new group for this column.
+    /// Validates and builds the initial accumulator for a general column.
+    ///
+    /// Returns `None` for columns with a dedicated in-place state, so simple
+    /// aggregates never allocate an initial-state value per group.
     fn prepare_initial(
         &self,
         spec: &AggregateSpec,
         context: Option<&RowContext<'_>>,
-    ) -> Result<InitialState> {
+    ) -> Result<Option<Accumulator>> {
         let separator = match &spec.separator {
             Some(expr) => {
                 let Some(context) = context else {
@@ -737,28 +734,29 @@ impl AccumulatorColumn {
             None => None,
         };
         match self {
-            Self::General(_) => Ok(InitialState::General(Accumulator::new(
-                &spec.name, separator,
-            )?)),
-            _ => Ok(InitialState::Unit),
+            Self::General(_) => Ok(Some(Accumulator::new(&spec.name, separator)?)),
+            _ => Ok(None),
         }
     }
 
-    /// Appends one new group's initial state.
-    fn push_initial(&mut self, initial: InitialState) {
+    /// Appends one new group's default initial state for a dedicated column.
+    fn push_initial(&mut self) {
         match self {
             Self::Count(counts) => counts.push(0),
             Self::Sum(states) | Self::Avg(states) | Self::Total(states) => {
                 states.push(SumState::default());
             }
             Self::Min { best, .. } | Self::Max { best, .. } => best.push(None),
-            Self::General(states) => {
-                let InitialState::General(accumulator) = initial else {
-                    unreachable!("general accumulator column requires an accumulator");
-                };
-                states.push(accumulator);
-            }
+            Self::General(_) => {}
         }
+    }
+
+    /// Appends one new group's initial accumulator state.
+    fn push_general(&mut self, accumulator: Accumulator) {
+        let Self::General(states) = self else {
+            unreachable!("general accumulator column requires an accumulator");
+        };
+        states.push(accumulator);
     }
 
     /// Steps one group's state.
@@ -855,26 +853,73 @@ fn push_group(
     groups: &mut Vec<Group>,
     accumulator_columns: &mut [AccumulatorColumn],
     aggregates: &[AggregateSpec],
-    key: Vec<Value>,
+    key: GroupKey,
     context: Option<&RowContext<'_>>,
 ) -> Result<usize> {
-    let mut initials = Vec::with_capacity(accumulator_columns.len());
+    // Prepare and validate general initial states before mutating the group
+    // table so an error leaves no partial group behind. Simple aggregates have
+    // no initial state to allocate.
+    let mut general_initials = Vec::new();
     for (column, spec) in accumulator_columns.iter().zip(aggregates) {
-        initials.push(column.prepare_initial(spec, context)?);
+        if let Some(accumulator) = column.prepare_initial(spec, context)? {
+            general_initials.push(accumulator);
+        }
     }
     let group = groups.len();
     groups.push(Group {
         key,
         next_same_hash: None,
     });
-    for (column, initial) in accumulator_columns.iter_mut().zip(initials) {
-        column.push_initial(initial);
+    if general_initials.is_empty() {
+        for column in accumulator_columns.iter_mut() {
+            column.push_initial();
+        }
+    } else {
+        let mut general_initials = general_initials.into_iter();
+        for column in accumulator_columns.iter_mut() {
+            if matches!(column, AccumulatorColumn::General(_)) {
+                let accumulator = general_initials
+                    .next()
+                    .expect("general accumulator column requires an accumulator");
+                column.push_general(accumulator);
+            } else {
+                column.push_initial();
+            }
+        }
     }
     Ok(group)
 }
 
+/// Stored group key.
+///
+/// Single-column groups keep their only value inline so no key vector is
+/// allocated per group; multi-column and keyless groups keep a vector.
+enum GroupKey {
+    Single(Value),
+    Multi(Vec<Value>),
+}
+
+impl GroupKey {
+    /// The key values in GROUP BY order.
+    #[inline]
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Single(value) => std::slice::from_ref(value),
+            Self::Multi(values) => values.as_slice(),
+        }
+    }
+}
+
+/// Builds a stored key from evaluated key values.
+fn group_key(values: &[Value]) -> GroupKey {
+    match values {
+        [value] => GroupKey::Single(value.clone()),
+        _ => GroupKey::Multi(values.to_vec()),
+    }
+}
+
 struct Group {
-    key: Vec<Value>,
+    key: GroupKey,
     /// Next group sharing the same hash bucket, if any.
     next_same_hash: Option<usize>,
 }
@@ -1025,10 +1070,19 @@ impl HashAggregate {
                 ),
                 _ => unreachable!("fast path has no general key expressions"),
             };
-            self.groups[group].key[0] = value;
+            match &mut self.groups[group].key {
+                GroupKey::Single(current) => *current = value,
+                GroupKey::Multi(values) => {
+                    values.clear();
+                    values.push(value);
+                }
+            }
             return;
         }
-        let key = &mut self.groups[group].key;
+        let key = match &mut self.groups[group].key {
+            GroupKey::Multi(key) => key,
+            GroupKey::Single(_) => unreachable!("multi-column key"),
+        };
         key.clear();
         for (key_index, op) in self.key_ops.iter().enumerate() {
             let value = match op {
@@ -1100,7 +1154,7 @@ impl HashAggregate {
         let mut candidate = self.buckets.get(&hash).copied();
         let mut existing = None;
         while let Some(group) = candidate {
-            if key_part_equal(&self.groups[group].key[0], key, collation, encoding) {
+            if key_part_equal(&self.groups[group].key.as_slice()[0], key, collation, encoding) {
                 existing = Some(group);
                 break;
             }
@@ -1113,7 +1167,7 @@ impl HashAggregate {
                 &mut self.groups,
                 &mut self.accumulators,
                 &self.aggregates,
-                vec![key.clone()],
+                GroupKey::Single(key.clone()),
                 None,
             )?;
             let previous = self.buckets.insert(hash, group);
@@ -1203,7 +1257,7 @@ impl HashAggregate {
                 &mut self.groups,
                 &mut self.accumulators,
                 &self.aggregates,
-                Vec::new(),
+                GroupKey::Multi(Vec::new()),
                 None,
             )?;
         }
@@ -1241,7 +1295,7 @@ impl HashAggregate {
                     &mut self.groups,
                     &mut self.accumulators,
                     &self.aggregates,
-                    Vec::new(),
+                    GroupKey::Multi(Vec::new()),
                     None,
                 )?;
             }
@@ -1410,7 +1464,7 @@ impl HashAggregate {
                 let mut existing = None;
                 while let Some(group) = candidate {
                     if keys_equal(
-                        &self.groups[group].key,
+                        self.groups[group].key.as_slice(),
                         &key_scratch,
                         &self.key_collations,
                         encoding,
@@ -1427,7 +1481,7 @@ impl HashAggregate {
                         &mut self.groups,
                         &mut self.accumulators,
                         &self.aggregates,
-                        key_scratch.clone(),
+                        GroupKey::Multi(key_scratch.clone()),
                         None,
                     )?;
                     let previous = self.buckets.insert(hash, group);
@@ -1586,7 +1640,7 @@ impl HashAggregate {
                         &mut self.groups,
                         &mut self.accumulators,
                         &self.aggregates,
-                        Vec::new(),
+                        GroupKey::Multi(Vec::new()),
                         Some(&context),
                     )?;
                 }
@@ -1600,7 +1654,7 @@ impl HashAggregate {
                 let mut existing = None;
                 while let Some(group) = candidate {
                     if keys_equal(
-                        &self.groups[group].key,
+                        self.groups[group].key.as_slice(),
                         &key_scratch,
                         &self.key_collations,
                         self.encoding,
@@ -1617,7 +1671,7 @@ impl HashAggregate {
                         &mut self.groups,
                         &mut self.accumulators,
                         &self.aggregates,
-                        key_scratch.clone(),
+                        group_key(&key_scratch),
                         Some(&context),
                     )?;
                     let previous = self.buckets.insert(hash, group);
@@ -1645,7 +1699,7 @@ impl HashAggregate {
                 }
             }
             if extremum_row && key_width > 0 {
-                self.groups[index].key = key_scratch.clone();
+                self.groups[index].key = group_key(&key_scratch);
             }
         }
         Ok(())
@@ -1666,7 +1720,7 @@ impl HashAggregate {
                 &mut self.groups,
                 &mut self.accumulators,
                 &self.aggregates,
-                Vec::new(),
+                GroupKey::Multi(Vec::new()),
                 Some(&context),
             )?;
         }
@@ -1679,18 +1733,32 @@ impl HashAggregate {
         let mut order: Vec<usize> = (0..group_count).collect();
         order.sort_by(|&left, &right| {
             compare_values_with(
-                &self.groups[left].key,
-                &self.groups[right].key,
+                self.groups[left].key.as_slice(),
+                self.groups[right].key.as_slice(),
                 collations,
                 self.encoding,
             )
         });
-        let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(group_count); width];
+        let mut columns: Vec<Vec<Value>> = (0..width)
+            .map(|_| Vec::with_capacity(group_count))
+            .collect();
         let mut accumulators = self.accumulators;
         for group_index in order {
-            let key = std::mem::take(&mut self.groups[group_index].key);
-            for (slot, value) in columns.iter_mut().take(group_width).zip(key) {
-                slot.push(value);
+            let key = std::mem::replace(
+                &mut self.groups[group_index].key,
+                GroupKey::Multi(Vec::new()),
+            );
+            match key {
+                GroupKey::Single(value) => {
+                    if group_width > 0 {
+                        columns[0].push(value);
+                    }
+                }
+                GroupKey::Multi(values) => {
+                    for (slot, value) in columns.iter_mut().take(group_width).zip(values) {
+                        slot.push(value);
+                    }
+                }
             }
             for (agg_index, accumulator_column) in accumulators.iter_mut().enumerate() {
                 columns[group_width + agg_index].push(accumulator_column.take_finish(group_index)?);

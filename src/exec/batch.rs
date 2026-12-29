@@ -33,7 +33,9 @@ impl Batch {
     #[must_use]
     pub fn from_rows(rows: &[Vec<Value>]) -> Self {
         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
-        let mut columns = vec![Vec::with_capacity(rows.len()); width];
+        let mut columns: Vec<Vec<Value>> = (0..width)
+            .map(|_| Vec::with_capacity(rows.len()))
+            .collect();
         for row in rows {
             for (index, column) in columns.iter_mut().enumerate() {
                 column.push(row.get(index).cloned().unwrap_or(Value::Null));
@@ -458,7 +460,9 @@ impl Batch {
         if is_identity && self.selection.len() == self.physical_rows {
             return self.clone();
         }
-        let mut columns = vec![Vec::with_capacity(self.selection.len()); self.columns.len()];
+        let mut columns: Vec<Vec<Value>> = (0..self.columns.len())
+            .map(|_| Vec::with_capacity(self.selection.len()))
+            .collect();
         for &physical in &self.selection {
             let physical = physical as usize;
             for (column, values) in columns.iter_mut().zip(self.columns.iter()) {

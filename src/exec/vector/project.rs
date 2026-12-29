@@ -93,8 +93,9 @@ impl Project {
                 }
             })
             .collect();
-        let mut columns: Vec<Vec<Value>> =
-            vec![Vec::with_capacity(batch.len()); self.expressions.len()];
+        let mut columns: Vec<Vec<Value>> = (0..self.expressions.len())
+            .map(|_| Vec::with_capacity(batch.len()))
+            .collect();
         let encoding = current_text_encoding();
 
         if all_columns {
