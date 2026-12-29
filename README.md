@@ -146,7 +146,8 @@ Some names are compatibility stubs or partial surfaces:
 - Column metadata is available after the first `sqlite3_step`; declared types and per-column origin are not tracked.
 - Dynamic user-defined aggregates/window functions are registered but not driven by the executor; built-in aggregates are used.
 - Pointer values do not cross into the engine (`sqlite3_bind_pointer` stores a side-channel, `sqlite3_value_pointer` returns NULL).
-- There is no VFS registration surface; snapshot hooks, rtree geometry callbacks and loadable extensions are limited/stubbed.
+- There is no VFS registration surface; snapshot hooks and rtree geometry callbacks remain limited/stubbed.
+Loadable extensions, auto-extensions, and the 279-slot `sqlite3_api_routines` thunk are implemented.
 - Heap-limit APIs are advisory atomics only (no SQLite memsys).
 - Session/backup/blob features cover documented subsets; see source doc comments in the crate.
 - Built-in subtype functions are limited (`sqlite3_value_subtype()` returns 0); `STRICT_SUBTYPE` gating for functions without `SQLITE_RESULT_SUBTYPE` is enforced.
