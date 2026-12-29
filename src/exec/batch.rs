@@ -291,21 +291,39 @@ impl Batch {
         mut visit: impl FnMut(&[Value]) -> crate::error::Result<()>,
     ) -> crate::error::Result<()> {
         let Batch {
-            columns, selection, ..
+            columns,
+            selection,
+            physical_rows,
         } = self;
+        // The selection is strictly increasing with entries in
+        // `0..physical_rows`, so a selection as long as the physical batch is
+        // the identity permutation. In that common case rows can be visited
+        // by index without touching the selection vector at all.
+        let identity = selection.len() == physical_rows;
         if columns.len() == 1 {
             // A one-column row is already contiguous in the column, so borrow
             // it directly instead of building and tearing down a scratch row
             // (and avoid cloning shared column cells altogether).
             let column = columns.into_iter().next().expect("one column");
-            for physical in selection {
-                visit(std::slice::from_ref(&column[physical as usize]))?;
+            if identity {
+                for value in column.iter() {
+                    visit(std::slice::from_ref(value))?;
+                }
+            } else {
+                for physical in selection {
+                    visit(std::slice::from_ref(&column[physical as usize]))?;
+                }
             }
             return Ok(());
         }
         let width = columns.len();
         if width == 0 {
-            for _ in selection {
+            let rows = if identity {
+                physical_rows
+            } else {
+                selection.len()
+            };
+            for _ in 0..rows {
                 visit(&[])?;
             }
             return Ok(());
@@ -315,32 +333,50 @@ impl Batch {
         // selected cell, preserving the sharing for the other holders.
         let unwrapped: Vec<Result<Vec<Value>, Rc<Vec<Value>>>> =
             columns.into_iter().map(Rc::try_unwrap).collect();
-        let mut row = Vec::with_capacity(width);
+        let mut row = vec![Value::Null; width];
         if unwrapped.iter().all(Result::is_ok) {
             let mut columns: Vec<Vec<Value>> =
                 unwrapped.into_iter().map(Result::unwrap).collect();
-            for physical in selection {
-                let physical = physical as usize;
-                row.clear();
-                for column in &mut columns {
-                    row.push(std::mem::replace(&mut column[physical], Value::Null));
+            if identity {
+                for physical in 0..physical_rows {
+                    for (slot, column) in row.iter_mut().zip(&mut columns) {
+                        *slot = std::mem::replace(&mut column[physical], Value::Null);
+                    }
+                    visit(&row)?;
                 }
-                visit(&row)?;
+            } else {
+                for physical in selection {
+                    let physical = physical as usize;
+                    for (slot, column) in row.iter_mut().zip(&mut columns) {
+                        *slot = std::mem::replace(&mut column[physical], Value::Null);
+                    }
+                    visit(&row)?;
+                }
             }
             return Ok(());
         }
         let mut columns = unwrapped;
-        for physical in selection {
-            let physical = physical as usize;
-            row.clear();
-            for column in &mut columns {
-                let value = match column {
-                    Ok(values) => std::mem::replace(&mut values[physical], Value::Null),
-                    Err(values) => values[physical].clone(),
-                };
-                row.push(value);
+        if identity {
+            for physical in 0..physical_rows {
+                for (slot, column) in row.iter_mut().zip(&mut columns) {
+                    *slot = match column {
+                        Ok(values) => std::mem::replace(&mut values[physical], Value::Null),
+                        Err(values) => values[physical].clone(),
+                    };
+                }
+                visit(&row)?;
             }
-            visit(&row)?;
+        } else {
+            for physical in selection {
+                let physical = physical as usize;
+                for (slot, column) in row.iter_mut().zip(&mut columns) {
+                    *slot = match column {
+                        Ok(values) => std::mem::replace(&mut values[physical], Value::Null),
+                        Err(values) => values[physical].clone(),
+                    };
+                }
+                visit(&row)?;
+            }
         }
         Ok(())
     }

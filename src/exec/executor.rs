@@ -274,10 +274,19 @@ fn stream_or_buffer(
     vtab::fts5_clear_state();
     pager.exec_check()?;
     pager.enter_statement();
-    let result = match execute_select_streaming(pager, select, sink) {
-        Ok(Some(())) => Ok(StreamingOutcome::Streamed),
-        Ok(None) => execute_select(pager, select).map(StreamingOutcome::Buffered),
-        Err(err) => Err(err),
+    // Aggregate and LIMIT/OFFSET queries are never streamable; skip the
+    // streaming planner pass (it prepares the select only to reject it) and
+    // execute the buffered path directly.
+    let never_streams =
+        is_aggregate_query(select) || select.limit.is_some() || select.offset.is_some();
+    let result = if never_streams {
+        execute_select(pager, select).map(StreamingOutcome::Buffered)
+    } else {
+        match execute_select_streaming(pager, select, sink) {
+            Ok(Some(())) => Ok(StreamingOutcome::Streamed),
+            Ok(None) => execute_select(pager, select).map(StreamingOutcome::Buffered),
+            Err(err) => Err(err),
+        }
     };
     let result = match result {
         Ok(outcome) => sequence::finish_statement(pager).map(|()| outcome),

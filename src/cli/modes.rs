@@ -2011,6 +2011,7 @@ impl<'a> Encoder<'a> {
         }
     }
 
+    #[inline]
     fn append_value(&self, out: &mut Vec<u8>, value: &Value, char_limit: i32) {
         let start = if char_limit > 0 { out.len() } else { 0 };
         match value {
@@ -2079,6 +2080,32 @@ fn push_i64(out: &mut Vec<u8>, number: i64) {
     }
 }
 
+/// Finds the first byte below 0x20, checking eight bytes at a time.
+///
+/// A byte below 0x20 borrows when 0x20 is subtracted from its lane; masking
+/// with the original bytes' high bits ignores bytes at or above 0x80, which
+/// can never be control bytes.
+#[inline]
+fn first_control_byte(bytes: &[u8]) -> Option<usize> {
+    let mut chunks = bytes.chunks_exact(8);
+    let mut offset = 0usize;
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().expect("eight-byte chunk"));
+        if (word.wrapping_sub(0x2020_2020_2020_2020) & !word & 0x8080_8080_8080_8080) != 0 {
+            return chunk
+                .iter()
+                .position(|&byte| byte <= 0x1f)
+                .map(|position| offset + position);
+        }
+        offset += 8;
+    }
+    chunks
+        .remainder()
+        .iter()
+        .position(|&byte| byte <= 0x1f)
+        .map(|position| offset + position)
+}
+
 /// Appends text for the plain text encoding: truncates at the first NUL and
 /// escapes control bytes in a single pass over the bytes.
 #[inline]
@@ -2090,10 +2117,22 @@ fn append_plain_text(out: &mut Vec<u8>, bytes: &[u8], escape: Escape) {
     }
     // Most text has no control bytes: find the first one once, then copy the
     // whole slice in one go.
-    let Some(first_control) = bytes.iter().position(|&byte| byte <= 0x1f) else {
+    let Some(first_control) = first_control_byte(bytes) else {
         out.extend_from_slice(bytes);
         return;
     };
+    append_plain_text_escaped(out, bytes, first_control, escape);
+}
+
+/// The uncommon control-byte path of [`append_plain_text`].
+#[cold]
+#[inline(never)]
+fn append_plain_text_escaped(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    first_control: usize,
+    escape: Escape,
+) {
     if first_control > 0 {
         out.extend_from_slice(&bytes[..first_control]);
     }
@@ -2660,44 +2699,28 @@ fn header_visible(titles: Titles, rows: usize) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_list_row(
     out: &mut Vec<u8>,
     encoder: &Encoder<'_>,
     char_limit: i32,
     plain_text: bool,
-    single_column_plain: bool,
     col_separator: &[u8],
     row_separator: &[u8],
     row: &[Value],
 ) {
-    if single_column_plain {
-        match row {
-            [Value::Text(text)] => {
-                append_plain_text(out, text.as_bytes(), encoder.escape);
-            }
-            [value] => encoder.append_value(out, value, char_limit),
-            _ => {
-                for (index, value) in row.iter().enumerate() {
-                    if index > 0 {
-                        out.extend_from_slice(col_separator);
-                    }
-                    encoder.append_value(out, value, char_limit);
-                }
-            }
+    for (index, value) in row.iter().enumerate() {
+        if index > 0 {
+            out.extend_from_slice(col_separator);
         }
-    } else {
-        for (index, value) in row.iter().enumerate() {
-            if index > 0 {
-                out.extend_from_slice(col_separator);
-            }
-            if plain_text
-                && let Value::Text(text) = value
-            {
-                append_plain_text(out, text.as_bytes(), encoder.escape);
-            } else {
-                encoder.append_value(out, value, char_limit);
-            }
+        if !plain_text {
+            encoder.append_value(out, value, char_limit);
+            continue;
+        }
+        match value {
+            Value::Text(text) => append_plain_text(out, text.as_bytes(), encoder.escape),
+            Value::Null => out.extend_from_slice(encoder.null.as_bytes()),
+            Value::Integer(number) if encoder.ifmt.is_none() => push_i64(out, *number),
+            _ => encoder.append_value(out, value, char_limit),
         }
     }
     out.extend_from_slice(row_separator);
@@ -2714,7 +2737,8 @@ fn print_list_like(
     }
     let col_separator = state.effective_col_separator().as_bytes();
     let row_separator = state.effective_row_separator().as_bytes();
-    let mut out = Vec::with_capacity(result.rows.len().saturating_mul(16));
+    let estimated_row = result.columns.len().saturating_mul(16).max(16);
+    let mut out = Vec::with_capacity(result.rows.len().saturating_mul(estimated_row));
     let title_encoding = state.effective_title(state.info().style);
     let show_header = header_visible(titles, result.rows.len());
     if show_header {
@@ -2727,14 +2751,12 @@ fn print_list_like(
         out.extend_from_slice(row_separator);
     }
     let plain_text = encoder.text == TextEncoding::Plain && state.char_limit <= 0;
-    let single_column_plain = plain_text && result.columns.len() == 1;
     for row in &result.rows {
         append_list_row(
             &mut out,
             encoder,
             state.char_limit,
             plain_text,
-            single_column_plain,
             col_separator,
             row_separator,
             row,
@@ -2797,12 +2819,23 @@ impl<'a> ListRowRenderer<'a> {
         if !self.has_columns {
             return;
         }
-        // Common case: one plain-text column, which needs no column separator
-        // and no scratch formatting.
-        if self.single_column_plain
-            && let [Value::Text(text)] = row
-        {
-            append_plain_text(&mut self.out, text.as_bytes(), self.encoder.escape);
+        // Common case: one plain column, which needs no column separator and
+        // no scratch formatting.
+        if self.single_column_plain && let [value] = row {
+            match value {
+                Value::Text(text) => {
+                    append_plain_text(&mut self.out, text.as_bytes(), self.encoder.escape);
+                }
+                Value::Null => {
+                    self.out.extend_from_slice(self.encoder.null.as_bytes());
+                }
+                Value::Integer(number) if self.encoder.ifmt.is_none() => {
+                    push_i64(&mut self.out, *number);
+                }
+                _ => self
+                    .encoder
+                    .append_value(&mut self.out, value, self.char_limit),
+            }
             self.out.extend_from_slice(self.row_separator);
             return;
         }
@@ -2811,7 +2844,6 @@ impl<'a> ListRowRenderer<'a> {
             &self.encoder,
             self.char_limit,
             self.plain_text,
-            self.single_column_plain,
             self.col_separator,
             self.row_separator,
             row,
