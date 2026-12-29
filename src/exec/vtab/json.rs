@@ -633,7 +633,7 @@ pub struct JsonEachCursor {
     nodes: Vec<OwnedNode>,
     position: usize,
     active: bool,
-    input: String,
+    input: Value,
 }
 
 /// A node detached from the document, so the cursor owns its strings.
@@ -738,7 +738,7 @@ impl Table for JsonEachTable {
             nodes: Vec::new(),
             position: 0,
             active: false,
-            input: String::new(),
+            input: Value::Null,
         }))
     }
 }
@@ -751,11 +751,19 @@ impl Cursor for JsonEachCursor {
         if idx_num == 0 {
             return Ok(());
         }
-        let Some(Value::Text(text)) = args.first() else {
+        let Some(input) = args.first() else {
             return Ok(());
         };
-        let document = parse_json(text)?;
-        self.input.clone_from(text);
+        let document = match input {
+            Value::Text(text) => parse_json(text)?,
+            Value::Blob(bytes) => {
+                let text = crate::exec::eval::functions::jsonb::decode_to_json_text(bytes)
+                    .ok_or_else(|| Error::Message("malformed JSON".to_owned()))?;
+                parse_json(&text)?
+            }
+            _ => return Ok(()),
+        };
+        self.input = input.clone();
         let mut root_path = "$".to_owned();
         if idx_num == 3
             && let Some(Value::Text(root)) = args.get(1)
@@ -863,7 +871,7 @@ impl Cursor for JsonEachCursor {
             5 => Value::Null,
             6 => Value::Text(node.fullkey.clone()),
             7 => Value::Text(node.path.clone()),
-            8 => Value::Text(self.input.clone()),
+            8 => self.input.clone(),
             _ => Value::Text(self.root_path.clone()),
         })
     }

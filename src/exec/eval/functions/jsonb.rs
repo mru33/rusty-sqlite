@@ -210,6 +210,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<BVal> {
     (end == bytes.len()).then_some(value)
 }
 
+/// Decodes a JSONB blob and renders it as compact JSON text.
+pub(crate) fn decode_to_json_text(bytes: &[u8]) -> Option<String> {
+    decode(bytes).map(|value| json::render(&to_json(&value)))
+}
+
 // ---------------------------------------------------------------------------
 // Conversions
 // ---------------------------------------------------------------------------
@@ -487,7 +492,7 @@ fn edit(document: &mut BVal, steps: &[Step], value: BVal, mode: EditMode) {
                 if mode != EditMode::Replace {
                     members.push((path_key(key), value));
                 }
-            } else if mode == EditMode::Set {
+            } else if mode != EditMode::Replace {
                 let mut child = empty_for(&rest[0]);
                 edit(&mut child, rest, value, mode);
                 members.push((path_key(key), child));
@@ -505,11 +510,41 @@ fn edit(document: &mut BVal, steps: &[Step], value: BVal, mode: EditMode) {
                 } else {
                     edit(item, rest, value, mode);
                 }
-            } else if *index == items.len() && rest.is_empty() && mode != EditMode::Replace {
-                items.push(value);
+            } else if *index == items.len() && mode != EditMode::Replace {
+                if rest.is_empty() {
+                    items.push(value);
+                } else {
+                    let mut child = empty_for(&rest[0]);
+                    edit(&mut child, rest, value, mode);
+                    items.push(child);
+                }
             }
         }
-        Step::FromEnd(_) => {}
+        Step::FromEnd(distance) => {
+            let BVal::Array(items) = document else {
+                return;
+            };
+            let Some(index) = items.len().checked_sub(*distance) else {
+                return;
+            };
+            if let Some(item) = items.get_mut(index) {
+                if rest.is_empty() {
+                    if mode != EditMode::Insert {
+                        *item = value;
+                    }
+                } else {
+                    edit(item, rest, value, mode);
+                }
+            } else if index == items.len() && mode != EditMode::Replace {
+                if rest.is_empty() {
+                    items.push(value);
+                } else {
+                    let mut child = empty_for(&rest[0]);
+                    edit(&mut child, rest, value, mode);
+                    items.push(child);
+                }
+            }
+        }
     }
 }
 
@@ -542,7 +577,23 @@ fn remove(document: &mut BVal, steps: &[Step]) {
                 remove(item, rest);
             }
         }
-        [Step::FromEnd(_), ..] | [] => {}
+        [Step::FromEnd(distance)] => {
+            if let BVal::Array(items) = document
+                && let Some(index) = items.len().checked_sub(*distance)
+                && index < items.len()
+            {
+                items.remove(index);
+            }
+        }
+        [Step::FromEnd(distance), rest @ ..] => {
+            if let BVal::Array(items) = document
+                && let Some(index) = items.len().checked_sub(*distance)
+                && let Some(item) = items.get_mut(index)
+            {
+                remove(item, rest);
+            }
+        }
+        [] => {}
     }
 }
 

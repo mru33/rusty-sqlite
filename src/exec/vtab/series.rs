@@ -24,6 +24,7 @@ pub struct SeriesTable {
 /// A cursor over a generated series.
 pub struct SeriesCursor {
     value: i64,
+    start: i64,
     stop: i64,
     step: i64,
     started: bool,
@@ -86,6 +87,7 @@ impl Table for SeriesTable {
     fn open(&mut self) -> Result<Box<dyn Cursor>> {
         Ok(Box::new(SeriesCursor {
             value: 0,
+            start: 0,
             stop: i64::MAX,
             step: 1,
             started: false,
@@ -106,6 +108,7 @@ impl Cursor for SeriesCursor {
         // Any NULL argument makes the result empty, matching SQLite.
         if args.iter().any(|v| matches!(v, Value::Null)) {
             self.value = 0;
+            self.start = 0;
             self.stop = 0;
             self.step = 1;
             self.started = true;
@@ -136,6 +139,7 @@ impl Cursor for SeriesCursor {
             increment = 1;
         }
         self.value = start;
+        self.start = start;
         self.stop = stop;
         self.step = increment;
         self.started = true;
@@ -170,7 +174,8 @@ impl Cursor for SeriesCursor {
 
     fn column(&mut self, column: usize) -> Result<Value> {
         Ok(match column {
-            0 | 1 => Value::Integer(self.value),
+            0 => Value::Integer(self.value),
+            1 => Value::Integer(self.start),
             2 => Value::Integer(self.stop),
             _ => Value::Integer(self.step),
         })

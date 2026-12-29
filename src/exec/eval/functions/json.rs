@@ -251,7 +251,7 @@ impl JsonParser {
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn render(value: &Json) -> String {
+pub(crate) fn render(value: &Json) -> String {
     let mut out = String::new();
     render_compact(value, &mut out);
     out
@@ -418,30 +418,48 @@ pub(crate) fn parse_path(path: &str) -> Result<Vec<Step>> {
             }
             '[' => {
                 index += 1;
-                let from_end = chars.get(index) == Some(&'#');
-                if from_end {
+                if chars.get(index) == Some(&'#') {
                     index += 1;
-                }
-                let start = index;
-                if chars.get(index) == Some(&'-') {
+                    if chars.get(index) == Some(&']') {
+                        index += 1;
+                        steps.push(Step::FromEnd(0));
+                        continue;
+                    }
+                    if chars.get(index) != Some(&'-') {
+                        return Err(bad_path(path));
+                    }
                     index += 1;
-                }
-                while chars.get(index).is_some_and(char::is_ascii_digit) {
+                    let start = index;
+                    while chars.get(index).is_some_and(char::is_ascii_digit) {
+                        index += 1;
+                    }
+                    if start == index || chars.get(index) != Some(&']') {
+                        return Err(bad_path(path));
+                    }
+                    let distance: usize = chars[start..index]
+                        .iter()
+                        .collect::<String>()
+                        .parse()
+                        .map_err(|_| bad_path(path))?;
                     index += 1;
-                }
-                if start == index || chars.get(index) != Some(&']') {
-                    return Err(bad_path(path));
-                }
-                let number: i64 = chars[start..index]
-                    .iter()
-                    .collect::<String>()
-                    .parse()
-                    .map_err(|_| bad_path(path))?;
-                index += 1;
-                if from_end {
-                    let distance = usize::try_from(number.unsigned_abs()).unwrap_or(usize::MAX);
                     steps.push(Step::FromEnd(distance));
                 } else {
+                    let start = index;
+                    if chars.get(index) == Some(&'-') {
+                        index += 1;
+                    }
+                    while chars.get(index).is_some_and(char::is_ascii_digit) {
+                        index += 1;
+                    }
+                    if start == index || chars.get(index) != Some(&']') {
+                        return Err(bad_path(path));
+                    }
+                    let number: i64 = chars[start..index]
+                        .iter()
+                        .collect::<String>()
+                        .parse()
+                        .map_err(|_| bad_path(path))?;
+                    index += 1;
                     steps.push(Step::Index(
                         usize::try_from(number).map_err(|_| bad_path(path))?,
                     ));
@@ -1058,7 +1076,23 @@ fn remove(document: &mut Json, steps: &[Step]) {
                 remove(item, rest);
             }
         }
-        [Step::FromEnd(_), ..] | [] => {}
+        [Step::FromEnd(distance)] => {
+            if let Json::Array(items) = document
+                && let Some(index) = items.len().checked_sub(*distance)
+                && index < items.len()
+            {
+                items.remove(index);
+            }
+        }
+        [Step::FromEnd(distance), rest @ ..] => {
+            if let Json::Array(items) = document
+                && let Some(index) = items.len().checked_sub(*distance)
+                && let Some(item) = items.get_mut(index)
+            {
+                remove(item, rest);
+            }
+        }
+        [] => {}
     }
 }
 
@@ -1212,7 +1246,7 @@ fn edit(document: &mut Json, steps: &[Step], value: Json, mode: EditMode) {
                 if mode != EditMode::Replace {
                     members.push((key.clone(), value));
                 }
-            } else if mode == EditMode::Set {
+            } else if mode != EditMode::Replace {
                 let mut child = empty_for(&rest[0]);
                 edit(&mut child, rest, value, mode);
                 members.push((key.clone(), child));
@@ -1230,10 +1264,40 @@ fn edit(document: &mut Json, steps: &[Step], value: Json, mode: EditMode) {
                 } else {
                     edit(item, rest, value, mode);
                 }
-            } else if *index == items.len() && rest.is_empty() && mode != EditMode::Replace {
-                items.push(value);
+            } else if *index == items.len() && mode != EditMode::Replace {
+                if rest.is_empty() {
+                    items.push(value);
+                } else {
+                    let mut child = empty_for(&rest[0]);
+                    edit(&mut child, rest, value, mode);
+                    items.push(child);
+                }
             }
         }
-        Step::FromEnd(_) => {}
+        Step::FromEnd(distance) => {
+            let Json::Array(items) = document else {
+                return;
+            };
+            let Some(index) = items.len().checked_sub(*distance) else {
+                return;
+            };
+            if let Some(item) = items.get_mut(index) {
+                if rest.is_empty() {
+                    if mode != EditMode::Insert {
+                        *item = value;
+                    }
+                } else {
+                    edit(item, rest, value, mode);
+                }
+            } else if index == items.len() && mode != EditMode::Replace {
+                if rest.is_empty() {
+                    items.push(value);
+                } else {
+                    let mut child = empty_for(&rest[0]);
+                    edit(&mut child, rest, value, mode);
+                    items.push(child);
+                }
+            }
+        }
     }
 }
