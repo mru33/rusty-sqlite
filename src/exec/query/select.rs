@@ -146,7 +146,9 @@ fn preflight_eval(
 ) -> Result<()> {
     let mut hooks = ExecutorHooks { pager };
     match eval::eval_with(expr, context, &mut hooks) {
-        Ok(_) | Err(Error::Message(_)) => Ok(()),
+        // Runtime errors from branches SQLite never executes on an empty
+        // result, including RAISE in a trigger body, are not failures here.
+        Ok(_) | Err(Error::Message(_)) | Err(Error::Raise { .. }) => Ok(()),
         Err(err) => Err(err),
     }
 }
@@ -1428,7 +1430,7 @@ pub(in crate::exec) fn try_vector_select(
         );
     }
     if has_limit {
-        let Some(specs) = resolve_vector_order_specs(select, &info, pager) else {
+        let Some((specs, reverse_ties)) = resolve_vector_order_specs(select, &info, pager) else {
             return Ok(None);
         };
         let (limit, offset) = match row_limits(pager, select) {
@@ -1453,6 +1455,7 @@ pub(in crate::exec) fn try_vector_select(
             bounds,
             decode_columns.as_deref(),
             &specs,
+            reverse_ties,
             limit,
             offset,
         );
@@ -4011,9 +4014,10 @@ fn resolve_vector_order_specs(
     select: &Select,
     info: &TableInfo,
     pager: &mut Pager,
-) -> Option<Vec<VectorOrderSpec>> {
+) -> Option<(Vec<VectorOrderSpec>, bool)> {
     let source = vector_source(info);
     let mut specs = Vec::with_capacity(select.order_by.len());
+    let mut order: Vec<(Expr, bool)> = Vec::with_capacity(select.order_by.len());
     for term in &select.order_by {
         let resolved = resolve_order_term(&term.expr, select, &source).ok()?;
         if validate_explicit_order_collation(&resolved, pager).is_err() {
@@ -4021,6 +4025,7 @@ fn resolve_vector_order_specs(
         }
         let column = vector_order_physical_column(&resolved, info)?;
         let collation = scope_collation(&resolved, &source.tables, None);
+        order.push((resolved, term.descending));
         specs.push(VectorOrderSpec {
             column,
             collation,
@@ -4028,7 +4033,91 @@ fn resolve_vector_order_specs(
             nulls: term.nulls,
         });
     }
-    Some(specs)
+    let (tie_specs, reverse_ties) = vector_order_tie_break(select, info, &order, &specs);
+    specs.extend(tie_specs);
+    Some((specs, reverse_ties))
+}
+
+/// Extra ORDER BY keys that reproduce SQLite's scan order for ties.
+///
+/// An index that supplies the ORDER BY order is walked forwards or backwards,
+/// so equal keys come out in that index's order: remaining index columns in
+/// the scan direction, then rowid in the same direction as the index walk.
+/// Table scans keep rowid order. The returned flag says whether ties should
+/// be reversed relative to the table scan.
+fn vector_order_tie_break(
+    select: &Select,
+    info: &TableInfo,
+    order: &[(Expr, bool)],
+    user_specs: &[VectorOrderSpec],
+) -> (Vec<VectorOrderSpec>, bool) {
+    if info.indexes.is_empty() {
+        return (Vec::new(), false);
+    }
+    let needed = NeededColumns::collect(select);
+    let filter = select.filter.as_ref();
+    let range = filter.and_then(|filter| best_index_range(filter, info, Some(&needed), Some(order)));
+    let ordered = order_index(
+        order,
+        info,
+        range.as_ref().map(|(index, plan)| (*index, plan)),
+        filter,
+        Some(&needed),
+    );
+    let covering_lookup = if let Some((index, _)) = &range {
+        let reverse = ordered
+            .is_some_and(|(ordered, reverse)| reverse && ordered.root == index.root);
+        Some((*index, reverse))
+    } else if let Some((index, reverse)) = ordered {
+        Some((index, reverse))
+    } else {
+        preferred_covering_index(info, &needed, filter).map(|index| (index, false))
+    };
+    if let Some((index, reverse)) = covering_lookup
+        && needed.covered_by(info, index)
+    {
+        return (index_tie_specs(index, reverse, user_specs), reverse);
+    }
+    // A rowid-bounded scan walks the table in rowid order: ties keep scan order.
+    if filter
+        .and_then(|filter| rowid_bounds(filter, info))
+        .is_some()
+    {
+        return (Vec::new(), false);
+    }
+    if let Some((index, _)) = &range {
+        let index = *index;
+        let reverse = ordered
+            .is_some_and(|(ordered, reverse)| reverse && ordered.root == index.root);
+        return (index_tie_specs(index, reverse, user_specs), reverse);
+    }
+    if let Some((index, reverse)) = ordered {
+        return (index_tie_specs(index, reverse, user_specs), reverse);
+    }
+    (Vec::new(), false)
+}
+
+/// The remaining columns of an index in scan order, skipping keys already
+/// present in the query's ORDER BY.
+fn index_tie_specs(
+    index: &IndexInfo,
+    reverse: bool,
+    user_specs: &[VectorOrderSpec],
+) -> Vec<VectorOrderSpec> {
+    let mut specs = Vec::new();
+    for (position, &column) in index.column_indices.iter().enumerate() {
+        if user_specs.iter().any(|spec| spec.column == column) {
+            continue;
+        }
+        let field = index.key_info.field(position);
+        specs.push(VectorOrderSpec {
+            column,
+            collation: field.collation,
+            descending: field.descending != reverse,
+            nulls: None,
+        });
+    }
+    specs
 }
 
 /// The physical column read by an ORDER BY expression that is a plain column
@@ -4254,14 +4343,36 @@ struct VectorTopRow {
     loaded: bool,
 }
 
+#[inline]
+fn vector_tie_seq_cmp(left: usize, right: usize, reverse_ties: bool) -> Ordering {
+    if reverse_ties {
+        right.cmp(&left)
+    } else {
+        left.cmp(&right)
+    }
+}
+
+#[inline]
+fn vector_order_accepts(
+    ordering: Ordering,
+    current_seq: usize,
+    root_seq: usize,
+    reverse_ties: bool,
+) -> bool {
+    ordering == Ordering::Less
+        || (ordering == Ordering::Equal
+            && vector_tie_seq_cmp(current_seq, root_seq, reverse_ties) == Ordering::Less)
+}
+
 fn vector_top_row_cmp(
     left: &VectorTopRow,
     right: &VectorTopRow,
     specs: &[VectorOrderSpec],
     encoding: TextEncoding,
+    reverse_ties: bool,
 ) -> Ordering {
     match compare_vector_values(&left.values, &right.values, specs, encoding) {
-        Ordering::Equal => left.seq.cmp(&right.seq),
+        Ordering::Equal => vector_tie_seq_cmp(left.seq, right.seq, reverse_ties),
         other => other,
     }
 }
@@ -4271,10 +4382,11 @@ fn vector_heap_sift_up(
     mut index: usize,
     specs: &[VectorOrderSpec],
     encoding: TextEncoding,
+    reverse_ties: bool,
 ) {
     while index > 0 {
         let parent = (index - 1) / 2;
-        if vector_top_row_cmp(&heap[index], &heap[parent], specs, encoding)
+        if vector_top_row_cmp(&heap[index], &heap[parent], specs, encoding, reverse_ties)
             == Ordering::Greater
         {
             heap.swap(index, parent);
@@ -4290,6 +4402,7 @@ fn vector_heap_sift_down(
     mut index: usize,
     specs: &[VectorOrderSpec],
     encoding: TextEncoding,
+    reverse_ties: bool,
 ) {
     loop {
         let left = index * 2 + 1;
@@ -4299,12 +4412,12 @@ fn vector_heap_sift_down(
         let mut largest = left;
         let right = left + 1;
         if right < heap.len()
-            && vector_top_row_cmp(&heap[right], &heap[left], specs, encoding)
+            && vector_top_row_cmp(&heap[right], &heap[left], specs, encoding, reverse_ties)
                 == Ordering::Greater
         {
             largest = right;
         }
-        if vector_top_row_cmp(&heap[largest], &heap[index], specs, encoding)
+        if vector_top_row_cmp(&heap[largest], &heap[index], specs, encoding, reverse_ties)
             == Ordering::Greater
         {
             heap.swap(index, largest);
@@ -4370,6 +4483,7 @@ fn vector_order_limit(
     bounds: Option<(Option<i64>, Option<i64>)>,
     decode_columns: Option<&[usize]>,
     specs: &[VectorOrderSpec],
+    reverse_ties: bool,
     limit: usize,
     offset: usize,
 ) -> Result<Option<QueryResult>> {
@@ -4421,6 +4535,7 @@ fn vector_order_limit(
             &expressions,
             decode_columns,
             specs,
+            reverse_ties,
             limit,
             offset,
             boundary,
@@ -4444,13 +4559,18 @@ fn vector_order_limit(
                 } else if heap.len() < boundary {
                     true
                 } else {
-                    compare_batch_row_to_values(
-                        &batch,
-                        logical,
-                        specs,
-                        &heap[0].values,
-                        encoding,
-                    ) == Ordering::Less
+                    vector_order_accepts(
+                        compare_batch_row_to_values(
+                            &batch,
+                            logical,
+                            specs,
+                            &heap[0].values,
+                            encoding,
+                        ),
+                        current_seq,
+                        heap[0].seq,
+                        reverse_ties,
+                    )
                 };
                 if !accepted {
                     continue;
@@ -4465,14 +4585,16 @@ fn vector_order_limit(
                 if heap.len() < boundary {
                     heap.push(entry);
                     let last = heap.len() - 1;
-                    vector_heap_sift_up(&mut heap, last, specs, encoding);
+                    vector_heap_sift_up(&mut heap, last, specs, encoding, reverse_ties);
                 } else {
                     heap[0] = entry;
-                    vector_heap_sift_down(&mut heap, 0, specs, encoding);
+                    vector_heap_sift_down(&mut heap, 0, specs, encoding, reverse_ties);
                 }
             }
         }
-        heap.sort_by(|left, right| vector_top_row_cmp(left, right, specs, encoding));
+        heap.sort_by(|left, right| {
+            vector_top_row_cmp(left, right, specs, encoding, reverse_ties)
+        });
         let mut rows = Vec::new();
         for entry in heap.iter().skip(offset).take(limit) {
             rows.push(project_vector_values(
@@ -4539,7 +4661,7 @@ fn vector_order_limit(
                 return ordering;
             }
         }
-        left.cmp(&right)
+        vector_tie_seq_cmp(left, right, reverse_ties)
     };
     let selected = select_vector_positions(row_count, offset, limit, &mut compare);
     let mut rows = Vec::with_capacity(selected.len());
@@ -4597,6 +4719,7 @@ fn decide_borrowed_order_row(
     specs_for_column: &[Vec<usize>],
     raw_comparisons: &mut [Option<Option<Ordering>>],
     encoding: TextEncoding,
+    reverse_ties: bool,
 ) -> Result<(bool, bool)> {
     let mut must_decode = !heap_full;
     let mut needs_value_compare = false;
@@ -4632,8 +4755,13 @@ fn decide_borrowed_order_row(
                 ),
             };
             match ordering {
-                Some(Ordering::Equal | Ordering::Greater) => {}
+                Some(Ordering::Greater) => {}
                 Some(Ordering::Less) => must_decode = true,
+                Some(Ordering::Equal) => {
+                    if reverse_ties {
+                        must_decode = true;
+                    }
+                }
                 None => {
                     must_decode = true;
                     needs_value_compare = true;
@@ -4666,6 +4794,7 @@ fn decide_borrowed_order_row(
         Ok(())
     })?;
     if heap_full {
+        let mut all_equal = true;
         for spec_index in 0..specs.len() {
             let spec = &specs[spec_index];
             let ordering = match raw_comparisons[spec_index] {
@@ -4682,16 +4811,24 @@ fn decide_borrowed_order_row(
             match ordering {
                 Some(Ordering::Equal) => {}
                 Some(Ordering::Less) => {
+                    all_equal = false;
                     must_decode = true;
                     break;
                 }
-                Some(Ordering::Greater) => break,
+                Some(Ordering::Greater) => {
+                    all_equal = false;
+                    break;
+                }
                 None => {
+                    all_equal = false;
                     must_decode = true;
                     needs_value_compare = true;
                     break;
                 }
             }
+        }
+        if all_equal && reverse_ties {
+            must_decode = true;
         }
     }
     Ok((must_decode, needs_value_compare))
@@ -4712,6 +4849,7 @@ fn vector_order_limit_borrowed(
     expressions: &[Expr],
     decode_columns: Option<&[usize]>,
     specs: &[VectorOrderSpec],
+    reverse_ties: bool,
     limit: usize,
     offset: usize,
     boundary: usize,
@@ -4814,16 +4952,21 @@ fn vector_order_limit_borrowed(
                         spec.descending,
                         spec.nulls,
                     ) {
-                        Some(Ordering::Equal | Ordering::Greater) => continue,
-                        Some(Ordering::Less) => {}
+                        Some(Ordering::Greater) => continue,
+                        Some(Ordering::Equal) if !reverse_ties => continue,
+                        Some(Ordering::Less | Ordering::Equal) => {}
                         None => needs_value_compare = true,
                     }
                 }
                 if needs_value_compare {
                     record::project_fields(payload, encoding, &decode_targets, &mut values)?;
-                    if compare_vector_values(&values, &heap[0].values, specs, encoding)
-                        != Ordering::Less
-                    {
+                    let ordering = compare_vector_values(&values, &heap[0].values, specs, encoding);
+                    if !vector_order_accepts(
+                        ordering,
+                        current_seq,
+                        heap[0].seq,
+                        reverse_ties,
+                    ) {
                         for slot in &mut values {
                             *slot = Value::Null;
                         }
@@ -4841,7 +4984,7 @@ fn vector_order_limit_borrowed(
                             loaded: true,
                         });
                         let last = heap.len() - 1;
-                        vector_heap_sift_up(&mut heap, last, specs, encoding);
+                        vector_heap_sift_up(&mut heap, last, specs, encoding, reverse_ties);
                     } else {
                         std::mem::swap(&mut heap[0].values, &mut values);
                         heap[0].seq = current_seq;
@@ -4850,7 +4993,7 @@ fn vector_order_limit_borrowed(
                         for slot in &mut values {
                             *slot = Value::Null;
                         }
-                        vector_heap_sift_down(&mut heap, 0, specs, encoding);
+                        vector_heap_sift_down(&mut heap, 0, specs, encoding, reverse_ties);
                     }
                     continue;
                 }
@@ -4880,13 +5023,13 @@ fn vector_order_limit_borrowed(
                         loaded: false,
                     });
                     let last = heap.len() - 1;
-                    vector_heap_sift_up(&mut heap, last, specs, encoding);
+                    vector_heap_sift_up(&mut heap, last, specs, encoding, reverse_ties);
                 } else {
                     apply_single_key_update(&mut heap[0].values[spec.column], update);
                     heap[0].seq = current_seq;
                     heap[0].rowid = rowid;
                     heap[0].loaded = false;
-                    vector_heap_sift_down(&mut heap, 0, specs, encoding);
+                    vector_heap_sift_down(&mut heap, 0, specs, encoding, reverse_ties);
                 }
                 continue;
             }
@@ -4900,19 +5043,20 @@ fn vector_order_limit_borrowed(
                 &specs_for_column,
                 &mut raw_comparisons,
                 encoding,
+                reverse_ties,
             )?;
             if !must_decode {
                 continue;
             }
             record::project_fields(payload, encoding, &decode_targets, &mut values)?;
-            if needs_value_compare
-                && compare_vector_values(&values, &heap[0].values, specs, encoding)
-                    != Ordering::Less
-            {
-                for slot in &mut values {
-                    *slot = Value::Null;
+            if needs_value_compare {
+                let ordering = compare_vector_values(&values, &heap[0].values, specs, encoding);
+                if !vector_order_accepts(ordering, current_seq, heap[0].seq, reverse_ties) {
+                    for slot in &mut values {
+                        *slot = Value::Null;
+                    }
+                    continue;
                 }
-                continue;
             }
             if heap.len() < boundary {
                 let row_values =
@@ -4924,7 +5068,7 @@ fn vector_order_limit_borrowed(
                     loaded: true,
                 });
                 let last = heap.len() - 1;
-                vector_heap_sift_up(&mut heap, last, specs, encoding);
+                vector_heap_sift_up(&mut heap, last, specs, encoding, reverse_ties);
             } else {
                 std::mem::swap(&mut heap[0].values, &mut values);
                 heap[0].seq = current_seq;
@@ -4932,7 +5076,7 @@ fn vector_order_limit_borrowed(
                 for slot in &mut values {
                     *slot = Value::Null;
                 }
-                vector_heap_sift_down(&mut heap, 0, specs, encoding);
+                vector_heap_sift_down(&mut heap, 0, specs, encoding, reverse_ties);
             }
         }
     }
@@ -4940,7 +5084,9 @@ fn vector_order_limit_borrowed(
     if seq > 0 && !info.name.is_empty() {
         pager.record_scan(&info.name, None, i64::try_from(seq).unwrap_or(i64::MAX));
     }
-    heap.sort_by(|left, right| vector_top_row_cmp(left, right, specs, encoding));
+    heap.sort_by(|left, right| {
+        vector_top_row_cmp(left, right, specs, encoding, reverse_ties)
+    });
     let mut rows = Vec::new();
     for entry in heap.iter().skip(offset).take(limit) {
         if entry.loaded {
@@ -6067,6 +6213,77 @@ mod tests {
                 .unwrap()
                 .rows,
             vec![vec![Value::Integer(3)]]
+        );
+    }
+
+    #[test]
+    fn vector_order_limit_ties_follow_index_scan_direction() {
+        let mut pager = Pager::open_memory().expect("failed to open memory db");
+        crate::exec::executor::execute_all(
+            &mut pager,
+            "CREATE TABLE indexed(a TEXT, b INTEGER);\
+             CREATE INDEX ia ON indexed(a);\
+             INSERT INTO indexed VALUES ('x',1),('x',2),('y',3),('x',4),('y',5),('x',6);\
+             CREATE TABLE composite(a TEXT, b INTEGER);\
+             CREATE INDEX iab ON composite(a, b);\
+             INSERT INTO composite VALUES ('x',50),('x',10),('y',40),('x',30),('y',5),('x',20);\
+             CREATE TABLE plain(a TEXT, b INTEGER);\
+             INSERT INTO plain VALUES ('x',1),('x',2),('y',3),('x',4),('y',5),('x',6);",
+        )
+        .expect("failed to seed memory db");
+        let run = |pager: &mut Pager, sql: &str| -> Vec<String> {
+            crate::exec::executor::execute(pager, sql)
+                .expect("query failed")
+                .rows
+                .into_iter()
+                .map(|row| {
+                    row.iter()
+                        .map(Value::to_cli_string)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect()
+        };
+
+        // Forward index scan: ties follow rowid ascending.
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT a, b FROM indexed ORDER BY a ASC LIMIT 6;"
+            ),
+            ["x|1", "x|2", "x|4", "x|6", "y|3", "y|5"]
+        );
+        // Backward index scan: ties follow rowid descending, including the
+        // offset window.
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT a, b FROM indexed ORDER BY a DESC LIMIT 3 OFFSET 1;"
+            ),
+            ["y|3", "x|6", "x|4"]
+        );
+        // Composite indexes order ties by their remaining key columns.
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT a, b FROM composite ORDER BY a ASC LIMIT 6;"
+            ),
+            ["x|10", "x|20", "x|30", "x|50", "y|5", "y|40"]
+        );
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT a, b FROM composite ORDER BY a DESC LIMIT 6;"
+            ),
+            ["y|40", "y|5", "x|50", "x|30", "x|20", "x|10"]
+        );
+        // A table scan keeps rowid order for ties in both directions.
+        assert_eq!(
+            run(
+                &mut pager,
+                "SELECT a, b FROM plain ORDER BY a DESC LIMIT 6;"
+            ),
+            ["y|3", "y|5", "x|1", "x|2", "x|4", "x|6"]
         );
     }
 
