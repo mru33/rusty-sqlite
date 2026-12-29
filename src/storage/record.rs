@@ -1283,6 +1283,7 @@ pub fn decode_projected(payload: &[u8], targets: &[FieldTarget], out: &mut [Valu
 }
 
 /// Like [`decode_projected`], decoding TEXT fields from `encoding`.
+#[inline]
 pub fn decode_projected_with(
     payload: &[u8],
     targets: &[FieldTarget],
@@ -1408,6 +1409,7 @@ pub fn project_fields(
 /// skipped without slicing their body or decoding them. Every field in the
 /// record is still bounds-checked, so malformed or truncated records fail
 /// even when the requested field is absent or `targets` is empty.
+#[inline]
 pub fn visit_fields<'a, F>(
     payload: &'a [u8],
     targets: &[FieldTarget],
@@ -1450,6 +1452,61 @@ where
             field += 1;
         }
         return Ok(());
+    }
+
+    // Two sorted targets (the common filter/aggregate shape) need no target
+    // cursor bookkeeping: compare each field against both directly.
+    if let [first, second] = targets {
+        let first = *first;
+        let second = *second;
+        if first.field <= second.field {
+            let mut header = varint_len;
+            let mut body = header_size;
+            let mut field = 0usize;
+            while header < header_size {
+                let (serial_type, len) = read_serial_type(payload, header, header_size)?;
+                header += len;
+                let Some(end) = body.checked_add(serial_size(serial_type)) else {
+                    return Err(Error::InvalidDatabase("record body size overflow"));
+                };
+                if end > payload_len {
+                    return Err(Error::InvalidDatabase("record body truncated"));
+                }
+                let bytes = &payload[body..end];
+                if field == first.field {
+                    visit(
+                        first,
+                        RawField {
+                            field,
+                            serial_type,
+                            bytes,
+                        },
+                    )?;
+                    if second.field == first.field {
+                        visit(
+                            second,
+                            RawField {
+                                field,
+                                serial_type,
+                                bytes,
+                            },
+                        )?;
+                    }
+                } else if field == second.field {
+                    visit(
+                        second,
+                        RawField {
+                            field,
+                            serial_type,
+                            bytes,
+                        },
+                    )?;
+                }
+                body = end;
+                field += 1;
+            }
+            return Ok(());
+        }
     }
 
     let sorted = targets
@@ -1743,7 +1800,7 @@ pub fn compare_records(left: &[u8], right: &[u8]) -> Ordering {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn serial_size(serial_type: u64) -> usize {
     match serial_type {
         0 | 8 | 9 | 10 | 11 => 0, // empty, integer 0/1, reserved
@@ -1757,7 +1814,7 @@ fn serial_size(serial_type: u64) -> usize {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn decode(serial_type: u64, body: &[u8], encoding: TextEncoding) -> Result<Value> {
     Ok(match serial_type {
         0 | 10 | 11 => Value::Null,

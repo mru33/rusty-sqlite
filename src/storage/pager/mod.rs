@@ -63,11 +63,11 @@ pub struct Pager {
     file: File,
     path: Option<PathBuf>,
     header: Header,
-    cache: HashMap<u32, Rc<Vec<u8>>>,
+    cache: cache::PageMap<Rc<Vec<u8>>>,
     /// Clock ring of cached page numbers, used for eviction.
     cache_ring: VecDeque<u32>,
     /// Reference bits for the clock eviction algorithm.
-    cache_ref: HashMap<u32, bool>,
+    cache_ref: cache::PageMap<bool>,
     /// Change counter and schema cookie the caches were built from, so a
     /// read-only connection notices an external writer.
     cache_stamp: Option<(u32, u32)>,
@@ -360,7 +360,7 @@ struct Savepoint {
     started_transaction: bool,
     /// The page cache at savepoint time. Pages are shared through `Rc`, so
     /// taking a snapshot only copies pointers.
-    cache: HashMap<u32, Rc<Vec<u8>>>,
+    cache: cache::PageMap<Rc<Vec<u8>>>,
     dirty: BTreeSet<u32>,
     db_size_pages: u32,
     header: Header,

@@ -279,6 +279,7 @@ impl PageHeader {
                     if COLLECT {
                         cells.push(TableCell {
                             header_len: len_len + rowid_len,
+                            data_offset: pointer + len_len + rowid_len,
                             payload_len,
                             rowid: rowid.cast_signed(),
                         });
@@ -325,6 +326,8 @@ const VALIDATED_PAGE_CACHE_LEN: usize = 16;
 #[derive(Debug, Clone, Copy)]
 struct TableCell {
     header_len: usize,
+    /// Offset of the local payload bytes within the page.
+    data_offset: usize,
     payload_len: usize,
     rowid: i64,
 }
@@ -783,19 +786,68 @@ enum Step {
 /// What the top frame has for the cursor next.
 enum Top {
     Descend(u32),
-    Leaf { pointer: usize, index: usize },
+    Leaf { pointer: usize },
+}
+
+/// Pages already entered by a cursor.
+///
+/// A seek or short scan visits only a handful of pages, so the first pages
+/// live in an inline array and no hash table is allocated. Longer scans spill
+/// into a `HashSet` once the inline array is full, keeping lookups constant
+/// time for large trees.
+struct VisitedPages {
+    inline: [u32; 8],
+    len: u8,
+    overflow: Option<HashSet<u32>>,
+}
+
+impl VisitedPages {
+    fn new() -> Self {
+        Self {
+            inline: [0; 8],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, page: u32) -> bool {
+        if let Some(overflow) = &mut self.overflow {
+            return overflow.insert(page);
+        }
+        let len = usize::from(self.len);
+        if self.inline[..len].contains(&page) {
+            return false;
+        }
+        if len < self.inline.len() {
+            self.inline[len] = page;
+            self.len += 1;
+            return true;
+        }
+        let mut overflow = HashSet::with_capacity(32);
+        overflow.extend(self.inline);
+        let inserted = overflow.insert(page);
+        self.overflow = Some(overflow);
+        inserted
+    }
 }
 
 struct Cursor<'p> {
     pager: &'p mut Pager,
     usable: u32,
+    /// Largest payload that fits in a table leaf cell without spilling to
+    /// overflow pages.
+    max_local: usize,
     stack: Vec<Frame>,
     kind: CursorKind,
-    /// Parsed cells of the current table leaf, shared with the validation
-    /// cache so they are only decoded once per page.
+    /// Page and parsed cells of the current table leaf, shared with the
+    /// validation cache so they are only decoded once per page.
+    table_page: Option<Rc<Vec<u8>>>,
     table_cells: Option<Rc<Vec<TableCell>>>,
+    /// Next cell index in the current table leaf.
+    table_index: usize,
     /// Pages already entered, so a corrupt tree cannot loop forever.
-    visited: HashSet<u32>,
+    visited: VisitedPages,
     /// Depth of the first leaf seen; every other leaf must match it.
     leaf_depth: Option<usize>,
 }
@@ -806,10 +858,13 @@ impl<'p> Cursor<'p> {
         let mut cursor = Self {
             pager,
             usable,
+            max_local: usable.saturating_sub(35) as usize,
             stack: Vec::new(),
             kind,
+            table_page: None,
             table_cells: None,
-            visited: HashSet::new(),
+            table_index: 0,
+            visited: VisitedPages::new(),
             leaf_depth: None,
         };
         cursor.descend(root)?;
@@ -827,10 +882,13 @@ impl<'p> Cursor<'p> {
         let mut cursor = Self {
             pager,
             usable,
+            max_local: usable.saturating_sub(35) as usize,
             stack: Vec::new(),
             kind,
+            table_page: None,
             table_cells: None,
-            visited: HashSet::new(),
+            table_index: 0,
+            visited: VisitedPages::new(),
             leaf_depth: None,
         };
         cursor.descend_seek(root, probe, key_info)?;
@@ -842,8 +900,48 @@ impl<'p> Cursor<'p> {
     /// The payload borrows directly from the cached page when it fits
     /// entirely in the cell, so callers that only decode it avoid a per-row
     /// `Vec` allocation and copy.
+    #[inline]
     fn next_table_cell_ref(&mut self) -> Option<Result<(i64, Cow<'_, [u8]>)>> {
         loop {
+            // Fast path for the current validated table leaf: the cell
+            // metadata and its payload offset were computed once when the
+            // page was validated.
+            if self.table_cells.is_some() {
+                let index = self.table_index;
+                let cell_count = self.table_cells.as_ref().map_or(0, |cells| cells.len());
+                if index >= cell_count {
+                    self.table_page = None;
+                    self.table_cells = None;
+                    self.table_index = 0;
+                    self.stack.pop();
+                    continue;
+                }
+                self.table_index = index + 1;
+                let cell_info = self.table_cells.as_ref().expect("checked above")[index];
+                let page_bytes = self
+                    .table_page
+                    .as_ref()
+                    .expect("table leaf cells require a page")
+                    .as_slice();
+                if cell_info.payload_len <= self.max_local {
+                    let end = cell_info.data_offset + cell_info.payload_len;
+                    if let Some(payload) = page_bytes.get(cell_info.data_offset..end) {
+                        return Some(Ok((cell_info.rowid, Cow::Borrowed(payload))));
+                    }
+                }
+                let start = cell_info.data_offset - cell_info.header_len;
+                let Some(cell_bytes) = page_bytes.get(start..) else {
+                    return Some(Err(Error::InvalidDatabase(
+                        "cell pointer out of range",
+                    )));
+                };
+                return Some(read_table_leaf_cell_ref(
+                    self.pager,
+                    self.usable,
+                    cell_bytes,
+                ));
+            }
+
             let top = match self.stack.last_mut() {
                 None => return None,
                 Some(Frame::Interior { page, header, next }) => {
@@ -862,53 +960,33 @@ impl<'p> Cursor<'p> {
                 Some(Frame::Leaf { page, header, cell }) => {
                     if *cell >= header.n_cells {
                         self.stack.pop();
-                        self.table_cells = None;
                         continue;
                     }
                     let index = *cell;
                     *cell += 1;
-                    // The page was fully validated when it was entered, so the
-                    // cell pointer array is in bounds and every pointer is a
-                    // legal offset into the page. Avoid repeating the header
-                    // and bounds checks on every row.
                     let page_bytes = page.as_slice();
                     let offset = header.cell_pointers + index * 2;
                     let pointer = usize::from(u16::from_be_bytes([
                         page_bytes[offset],
                         page_bytes[offset + 1],
                     ]));
-                    Top::Leaf { pointer, index }
+                    Top::Leaf { pointer }
                 }
             };
             match top {
-                Top::Leaf { pointer, index } => {
-                    let cell_bytes = match self.stack.last() {
-                        Some(Frame::Leaf { page, .. }) => {
-                            let bytes = page.as_slice();
-                            match bytes.get(pointer..) {
-                                Some(cell) => cell,
-                                None => {
-                                    return Some(Err(Error::InvalidDatabase(
-                                        "cell pointer out of range",
-                                    )));
-                                }
-                            }
-                        }
+                Top::Leaf { pointer, .. } => {
+                    let page_bytes = match self.stack.last() {
+                        Some(Frame::Leaf { page, .. }) => page.as_slice(),
                         _ => unreachable!("table leaf pointer always has a leaf frame"),
                     };
-                    if let Some(cells) = self.table_cells.as_deref()
-                        && let Some(cell_info) = cells.get(index)
-                    {
-                        let max_local = self.usable.saturating_sub(35) as usize;
-                        if cell_info.payload_len <= max_local
-                            && let Some(payload) = cell_bytes.get(
-                                cell_info.header_len
-                                    ..cell_info.header_len + cell_info.payload_len,
-                            )
-                        {
-                            return Some(Ok((cell_info.rowid, Cow::Borrowed(payload))));
+                    let cell_bytes = match page_bytes.get(pointer..) {
+                        Some(bytes) => bytes,
+                        None => {
+                            return Some(Err(Error::InvalidDatabase(
+                                "cell pointer out of range",
+                            )));
                         }
-                    }
+                    };
                     return Some(read_table_leaf_cell_ref(
                         self.pager,
                         self.usable,
@@ -1010,7 +1088,7 @@ impl<'p> Cursor<'p> {
                     let index = *cell;
                     *cell += 1;
                     match header.cell_pointer(page.as_slice(), index) {
-                        Ok(pointer) => Top::Leaf { pointer, index },
+                        Ok(pointer) => Top::Leaf { pointer },
                         Err(err) => return Some(Err(err)),
                     }
                 }
@@ -1049,7 +1127,9 @@ impl<'p> Cursor<'p> {
         };
         let frame = if header.kind == self.kind.leaf() {
             if let Some(cells) = table_cells {
+                self.table_page = Some(Rc::clone(&page));
                 self.table_cells = Some(cells);
+                self.table_index = 0;
             }
             Frame::Leaf {
                 page,
@@ -1103,9 +1183,6 @@ impl<'p> Cursor<'p> {
                 None
             };
             if header.kind == self.kind.leaf() {
-                if let Some(cells) = table_cells {
-                    self.table_cells = Some(cells);
-                }
                 let depth = self.stack.len() + 1;
                 match self.leaf_depth {
                     Some(expected) if expected != depth => {
@@ -1126,6 +1203,13 @@ impl<'p> Cursor<'p> {
                     false,
                     key_info,
                 )?;
+                if let Some(cells) = table_cells {
+                    self.table_page = Some(Rc::clone(&page));
+                    self.table_cells = Some(cells);
+                    // The fast table-leaf path starts at the first cell whose
+                    // key is not less than the probe, not at cell zero.
+                    self.table_index = cell;
+                }
                 self.stack.push(Frame::Leaf { page, header, cell });
                 return Ok(());
             }
@@ -1207,8 +1291,12 @@ fn compare_probe(
 ) -> Result<Ordering> {
     match (kind, probe) {
         (CursorKind::Table, Probe::Rowid(rowid)) => {
-            let offset = if interior { 4 } else { varint::read(cell)?.1 };
-            let (key, _) = varint::read(
+            let offset = if interior {
+                4
+            } else {
+                read_cell_varint(cell)?.1
+            };
+            let (key, _) = read_cell_varint(
                 cell.get(offset..)
                     .ok_or(Error::InvalidDatabase("truncated table cell"))?,
             )?;
@@ -1304,6 +1392,7 @@ impl<'p> TableCursor<'p> {
 
     /// Returns the next row as `(rowid, record payload)`, borrowing from the
     /// cached page whenever the payload is stored locally.
+    #[inline]
     pub fn next_row_ref(&mut self) -> Option<Result<(i64, Cow<'_, [u8]>)>> {
         self.inner.next_table_cell_ref()
     }
@@ -1824,6 +1913,81 @@ mod tests {
         ));
         pager.write_page(root, &original).unwrap();
         assert!(TableCursor::new(&mut pager, root).is_ok());
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn seek_starts_at_the_matching_cell() {
+        use crate::{
+            exec::executor,
+            storage::record::Value,
+        };
+
+        // Direct table cursor and range scan over a multi-page b-tree.
+        let (dir, mut pager) = temp_pager("seek-leaf");
+        let root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            for rowid in 1..=1000_i64 {
+                let payload = record::encode(&[
+                    Value::Integer(rowid),
+                    Value::Text(format!("row {rowid}")),
+                ]);
+                writer.insert_row(rowid, &payload).unwrap();
+            }
+        }
+        let mut cursor = TableCursor::seek(&mut pager, root, 317).unwrap();
+        let (rowid, _) = cursor.next_row_ref().unwrap().unwrap();
+        assert_eq!(rowid, 317);
+        let mut cursor = TableCursor::seek(&mut pager, root, 1).unwrap();
+        let mut rowids = Vec::new();
+        while let Some(row) = cursor.next_row_ref() {
+            let (rowid, _) = row.unwrap();
+            rowids.push(rowid);
+        }
+        assert_eq!(rowids, (1..=1000).collect::<Vec<_>>());
+        let range =
+            crate::storage::table::scan_range(&mut pager, root, Some(300), Some(302)).unwrap();
+        assert_eq!(
+            range.iter().map(|(rowid, _)| *rowid).collect::<Vec<_>>(),
+            vec![300, 301, 302]
+        );
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
+
+        // SQL rowid-range, full scan, join count and ORDER BY deferred rows.
+        let (dir, mut pager) = temp_pager("seek-sql");
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE bench(id INTEGER PRIMARY KEY, value INTEGER, text TEXT);
+             WITH RECURSIVE n(i) AS (
+                 SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000
+             )
+             INSERT INTO bench(value, text) SELECT i, 'row ' || i FROM n;",
+        )
+        .unwrap();
+        let result = executor::execute(
+            &mut pager,
+            "SELECT count(*) FROM bench WHERE id BETWEEN 250 AND 750;",
+        )
+        .unwrap();
+        assert_eq!(result.rows, vec![vec![Value::Integer(501)]]);
+        let result = executor::execute(&mut pager, "SELECT count(*) FROM bench;").unwrap();
+        assert_eq!(result.rows, vec![vec![Value::Integer(1000)]]);
+        let result = executor::execute(
+            &mut pager,
+            "SELECT count(*) FROM bench a JOIN bench b ON a.id = b.id WHERE a.id < 500;",
+        )
+        .unwrap();
+        assert_eq!(result.rows, vec![vec![Value::Integer(499)]]);
+        let result = executor::execute(
+            &mut pager,
+            "SELECT text FROM bench ORDER BY text LIMIT 10;",
+        )
+        .unwrap();
+        assert_eq!(result.rows.len(), 10);
+        assert_eq!(result.rows[0], vec![Value::Text("row 1".to_owned())]);
         drop(pager);
         let _ = fs::remove_dir_all(dir);
     }

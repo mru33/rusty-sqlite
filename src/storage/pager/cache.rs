@@ -1,9 +1,58 @@
 //! The page cache: a clock-evicting map of page number to shared bytes,
 //! bounded by `PRAGMA cache_size`.
 
-use std::{collections::hash_map::Entry, rc::Rc};
+use std::{
+    collections::hash_map::Entry,
+    hash::{BuildHasherDefault, Hasher},
+    rc::Rc,
+};
 
 use super::Pager;
+
+/// A small, fast hasher for page numbers.
+///
+/// Page numbers are dense sequential integers, so a multiplicative mix is
+/// enough to spread them across hash buckets. Keeping the cache maps on this
+/// hasher avoids the cost of the default SipHash on every page lookup.
+#[derive(Default)]
+pub(super) struct PageHasher(u64);
+
+impl Hasher for PageHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.0 = u64::from(value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value
+            .wrapping_add(0x9e37_79b9_7f4a_7c15)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
+/// Page number keyed map using [`PageHasher`].
+pub(super) type PageMap<V> = std::collections::HashMap<u32, V, BuildHasherDefault<PageHasher>>;
 
 /// The number of pages the cache makes room for when it is created.
 ///

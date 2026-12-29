@@ -124,9 +124,9 @@ impl Pager {
             file: null_file()?,
             path: None,
             header,
-            cache: HashMap::from([(1u32, Rc::new(page))]),
+            cache: super::cache::PageMap::from_iter([(1u32, Rc::new(page))]),
             cache_ring: VecDeque::from([1u32]),
-            cache_ref: HashMap::from([(1u32, true)]),
+            cache_ref: super::cache::PageMap::from_iter([(1u32, true)]),
             cache_stamp: None,
             // Every in-memory page stays dirty so the clock eviction never
             // drops a page: the cache is the only copy of the database.
