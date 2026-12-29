@@ -4,8 +4,10 @@
 //! See <https://sqlite.org/fileformat2.html#record_format>.
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     cmp::Ordering,
+    collections::BTreeMap,
     rc::Rc,
 };
 
@@ -52,17 +54,32 @@ type CollationCallback = Rc<dyn Fn(&[u8], &[u8]) -> Ordering>;
 
 /// A collation registered by the host at run time.
 struct CustomCollation {
-    /// Name, leaked so [`Collation::name`] can return a `&'static str`.
-    name: &'static str,
+    /// Uppercase name as SQLite reports it, owned by the registry entry.
+    name: Box<str>,
     compare: CollationCallback,
 }
 
+/// The host collation registry.
+struct CollationRegistry {
+    /// Next id to hand out. Ids are never reused, so an unregistered
+    /// [`Collation::Custom`] handle can never alias a later registration.
+    next_id: u32,
+    /// Active collations keyed by their stable id. Iterating the map visits
+    /// entries in registration order because ids increase monotonically.
+    entries: BTreeMap<u32, CustomCollation>,
+}
+
 thread_local! {
-    /// Registered custom collations by id. An entry is `None` after
-    /// unregistration, so live [`Collation::Custom`] values fall back to
-    /// BINARY instead of calling a dangling callback.
-    static CUSTOM_COLLATIONS: RefCell<Vec<Option<CustomCollation>>> =
-        const { RefCell::new(Vec::new()) };
+    /// Registered custom collations by id. Removing an entry on
+    /// unregistration drops its name and callback, and live
+    /// [`Collation::Custom`] values then fall back to BINARY instead of
+    /// calling a dangling callback.
+    static CUSTOM_COLLATIONS: RefCell<CollationRegistry> = const {
+        RefCell::new(CollationRegistry {
+            next_id: 0,
+            entries: BTreeMap::new(),
+        })
+    };
 }
 
 /// Registers a host collation under `name` and returns its handle.
@@ -72,59 +89,74 @@ thread_local! {
 pub fn register_collation(name: &str, compare: CollationCallback) -> Collation {
     CUSTOM_COLLATIONS.with(|registry| {
         let mut registry = registry.borrow_mut();
-        let existing = registry.iter().position(|entry| {
-            entry
-                .as_ref()
-                .is_some_and(|entry| entry.name.eq_ignore_ascii_case(name))
-        });
-        if let Some(index) = existing {
-            if let Some(entry) = registry[index].as_mut() {
+        if let Some(id) = registry
+            .entries
+            .iter()
+            .find_map(|(&id, entry)| entry.name.eq_ignore_ascii_case(name).then_some(id))
+        {
+            if let Some(entry) = registry.entries.get_mut(&id) {
                 entry.compare = compare;
             }
-            return Collation::Custom(u32::try_from(index).unwrap_or(u32::MAX));
+            return Collation::Custom(id);
         }
-        registry.push(Some(CustomCollation {
-            name: Box::leak(name.to_ascii_uppercase().into_boxed_str()),
-            compare,
-        }));
-        Collation::Custom(u32::try_from(registry.len() - 1).unwrap_or(u32::MAX))
+        let id = registry.next_id;
+        registry.next_id = registry.next_id.wrapping_add(1);
+        registry.entries.insert(
+            id,
+            CustomCollation {
+                name: name.to_ascii_uppercase().into_boxed_str(),
+                compare,
+            },
+        );
+        Collation::Custom(id)
     })
 }
 
 /// Removes every host collation registered under `name`.
 pub fn unregister_collation(name: &str) {
     CUSTOM_COLLATIONS.with(|registry| {
-        for entry in registry.borrow_mut().iter_mut() {
-            if entry
-                .as_ref()
-                .is_some_and(|entry| entry.name.eq_ignore_ascii_case(name))
-            {
-                *entry = None;
-            }
-        }
+        registry
+            .borrow_mut()
+            .entries
+            .retain(|_, entry| !entry.name.eq_ignore_ascii_case(name));
     });
 }
 
 /// Names of the host collations currently registered, in registration order.
 #[must_use]
-pub fn custom_collation_names() -> Vec<&'static str> {
+pub fn custom_collation_names() -> Vec<String> {
     CUSTOM_COLLATIONS.with(|registry| {
         registry
             .borrow()
-            .iter()
-            .filter_map(|entry| entry.as_ref().map(|entry| entry.name))
+            .entries
+            .values()
+            .map(|entry| entry.name.to_string())
             .collect()
     })
 }
 
-/// The name and callback of a registered collation, if it is still live.
-fn custom_collation(id: u32) -> Option<(&'static str, CollationCallback)> {
+/// The callback of a registered collation, if it is still live.
+///
+/// Only clones the `Rc` callback: the name is never touched or copied on the
+/// comparison hot path.
+fn custom_collation_callback(id: u32) -> Option<CollationCallback> {
     CUSTOM_COLLATIONS.with(|registry| {
-        let registry = registry.borrow();
         registry
-            .get(id as usize)
-            .and_then(Option::as_ref)
-            .map(|entry| (entry.name, Rc::clone(&entry.compare)))
+            .borrow()
+            .entries
+            .get(&id)
+            .map(|entry| Rc::clone(&entry.compare))
+    })
+}
+
+/// The name of a registered collation, if it is still live.
+fn custom_collation_name(id: u32) -> Option<String> {
+    CUSTOM_COLLATIONS.with(|registry| {
+        registry
+            .borrow()
+            .entries
+            .get(&id)
+            .map(|entry| entry.name.to_string())
     })
 }
 
@@ -133,13 +165,11 @@ fn custom_collation_by_name(name: &str) -> Option<Collation> {
     CUSTOM_COLLATIONS.with(|registry| {
         registry
             .borrow()
+            .entries
             .iter()
-            .position(|entry| {
-                entry
-                    .as_ref()
-                    .is_some_and(|entry| entry.name.eq_ignore_ascii_case(name))
+            .find_map(|(&id, entry)| {
+                entry.name.eq_ignore_ascii_case(name).then_some(Collation::Custom(id))
             })
-            .map(|index| Collation::Custom(u32::try_from(index).unwrap_or(u32::MAX)))
     })
 }
 
@@ -203,14 +233,15 @@ impl Collation {
 
     /// The name SQLite reports for this collation.
     #[must_use]
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> Cow<'static, str> {
         match self {
-            Self::Binary => "BINARY",
-            Self::NoCase => "NOCASE",
-            Self::RTrim => "RTRIM",
-            Self::Decimal => "decimal",
-            Self::Uint => "uint",
-            Self::Custom(id) => custom_collation(id).map_or("BINARY", |(name, _)| name),
+            Self::Binary => Cow::Borrowed("BINARY"),
+            Self::NoCase => Cow::Borrowed("NOCASE"),
+            Self::RTrim => Cow::Borrowed("RTRIM"),
+            Self::Decimal => Cow::Borrowed("decimal"),
+            Self::Uint => Cow::Borrowed("uint"),
+            Self::Custom(id) => custom_collation_name(id)
+                .map_or(Cow::Borrowed("BINARY"), Cow::Owned),
         }
     }
 
@@ -223,8 +254,8 @@ impl Collation {
             Self::NoCase => nocase_compare(left, right),
             Self::Decimal => decimal_compare(left, right),
             Self::Uint => uint_compare(left, right),
-            Self::Custom(id) => match custom_collation(id) {
-                Some((_, compare)) => compare(left, right),
+            Self::Custom(id) => match custom_collation_callback(id) {
+                Some(compare) => compare(left, right),
                 // The collation was unregistered: fall back to BINARY.
                 None => left.cmp(right),
             },
@@ -251,8 +282,8 @@ impl Collation {
             (Self::Decimal, _) => decimal_compare(left.as_bytes(), right.as_bytes()),
             (Self::Uint, _) => uint_compare(left.as_bytes(), right.as_bytes()),
             // Host collations receive the UTF-8 text.
-            (Self::Custom(id), _) => match custom_collation(id) {
-                Some((_, compare)) => compare(left.as_bytes(), right.as_bytes()),
+            (Self::Custom(id), _) => match custom_collation_callback(id) {
+                Some(compare) => compare(left.as_bytes(), right.as_bytes()),
                 None => left.as_bytes().cmp(right.as_bytes()),
             },
         }
@@ -2950,5 +2981,156 @@ mod tests {
         ));
         // The raw access itself does not decode the text.
         assert_eq!(field_len(&payload, 0).unwrap(), Some(1));
+    }
+
+    fn active_collations() -> usize {
+        CUSTOM_COLLATIONS.with(|registry| registry.borrow().entries.len())
+    }
+
+    #[test]
+    fn custom_collation_registry_does_not_grow_across_register_unregister_cycles() {
+        unregister_collation("ffi7_cycle");
+        assert_eq!(active_collations(), 0);
+
+        let first = register_collation("ffi7_cycle", Rc::new(|_, _| Ordering::Equal));
+        assert_eq!(first.name().as_ref(), "FFI7_CYCLE");
+        assert_eq!(active_collations(), 1);
+        unregister_collation("FFI7_CYCLE");
+        assert_eq!(active_collations(), 0);
+        assert!(custom_collation_names().is_empty());
+
+        // Repeated cycles with distinct names keep exactly one active entry and
+        // release each name on unregistration.
+        for cycle in 0..2_000u32 {
+            let name = format!("ffi7_cycle_{cycle}");
+            let handle = register_collation(&name, Rc::new(|left, right| left.cmp(right)));
+            assert_eq!(handle.name().as_ref(), name.to_ascii_uppercase());
+            assert_eq!(active_collations(), 1);
+            assert_eq!(custom_collation_names(), vec![name.to_ascii_uppercase()]);
+            unregister_collation(&name);
+            assert_eq!(active_collations(), 0);
+            assert!(custom_collation_names().is_empty());
+        }
+    }
+
+    #[test]
+    fn re_registering_custom_collation_updates_live_handles() {
+        unregister_collation("ffi7_update");
+        let handle = register_collation("ffi7_update", Rc::new(|left, right| left.cmp(right)));
+        assert_eq!(handle.compare(b"a", b"b"), Ordering::Less);
+        assert_eq!(
+            handle.compare_text("a", "b", TextEncoding::Utf8),
+            Ordering::Less
+        );
+        assert_eq!(active_collations(), 1);
+
+        let replacement = register_collation("FFI7_UPDATE", Rc::new(|left, right| right.cmp(left)));
+        assert_eq!(replacement, handle);
+        assert_eq!(handle.compare(b"a", b"b"), Ordering::Greater);
+        assert_eq!(
+            handle.compare_text("a", "b", TextEncoding::Utf8),
+            Ordering::Greater
+        );
+        assert_eq!(Collation::from_name("FfI7_Update"), Some(handle));
+        assert_eq!(custom_collation_names(), vec!["FFI7_UPDATE".to_owned()]);
+        assert_eq!(active_collations(), 1);
+
+        unregister_collation("FFI7_UPDATE");
+        assert_eq!(active_collations(), 0);
+    }
+
+    #[test]
+    fn unregistered_custom_collation_falls_back_to_binary() {
+        unregister_collation("ffi7_gone");
+        let handle = register_collation("ffi7_gone", Rc::new(|_, _| Ordering::Equal));
+        assert_eq!(handle.compare(b"a", b"b"), Ordering::Equal);
+        assert_eq!(
+            handle.compare_text("a", "b", TextEncoding::Utf8),
+            Ordering::Equal
+        );
+        assert_eq!(handle.name().as_ref(), "FFI7_GONE");
+        assert_eq!(Collation::from_name("ffi7_gone"), Some(handle));
+
+        unregister_collation("FFI7_GONE");
+        assert_eq!(handle.compare(b"a", b"b"), Ordering::Less);
+        assert_eq!(
+            handle.compare_text("b", "a", TextEncoding::Utf8),
+            Ordering::Greater
+        );
+        assert_eq!(handle.name().as_ref(), "BINARY");
+        assert_eq!(Collation::from_name("ffi7_gone"), None);
+        assert!(custom_collation_names().is_empty());
+        assert_eq!(active_collations(), 0);
+    }
+
+    #[test]
+    fn pragma_collation_list_includes_custom_collations_in_registration_order() {
+        unregister_collation("ffi7_first");
+        unregister_collation("ffi7_second");
+        let first = register_collation("ffi7_first", Rc::new(|left, right| left.cmp(right)));
+        let second = register_collation("ffi7_second", Rc::new(|_, _| Ordering::Equal));
+
+        // Re-registering updates the callback and keeps the existing id and
+        // registration position.
+        let updated = register_collation("FFI7_FIRST", Rc::new(|left, right| right.cmp(left)));
+        assert_eq!(updated, first);
+        assert_eq!(first.compare(b"a", b"b"), Ordering::Greater);
+        assert_eq!(second.compare(b"a", b"b"), Ordering::Equal);
+
+        let mut pager = crate::storage::pager::Pager::open_memory().unwrap();
+        let list = |pager: &mut crate::storage::pager::Pager| -> Vec<String> {
+            crate::exec::executor::execute(pager, "PRAGMA collation_list;")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(Value::to_cli_string)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect()
+        };
+        assert_eq!(
+            list(&mut pager),
+            vec![
+                "0|decimal",
+                "1|BINARY",
+                "2|NOCASE",
+                "3|RTRIM",
+                "4|uint",
+                "5|FFI7_FIRST",
+                "6|FFI7_SECOND",
+            ]
+        );
+
+        unregister_collation("FFI7_FIRST");
+        assert_eq!(
+            list(&mut pager),
+            vec![
+                "0|decimal",
+                "1|BINARY",
+                "2|NOCASE",
+                "3|RTRIM",
+                "4|uint",
+                "5|FFI7_SECOND",
+            ]
+        );
+        assert_eq!(first.compare(b"a", b"b"), Ordering::Less);
+        assert_eq!(second.compare(b"a", b"b"), Ordering::Equal);
+
+        unregister_collation("ffi7_second");
+        assert_eq!(
+            list(&mut pager),
+            vec![
+                "0|decimal",
+                "1|BINARY",
+                "2|NOCASE",
+                "3|RTRIM",
+                "4|uint",
+            ]
+        );
+        assert_eq!(second.compare(b"a", b"b"), Ordering::Less);
+        assert_eq!(active_collations(), 0);
     }
 }

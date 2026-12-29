@@ -338,8 +338,8 @@ fn random_cell(state: &mut u64) -> Cell {
 
 const COLUMNS: [&str; 3] = ["a", "b", "c"];
 
-fn collation_sql(collation: Collation) -> &'static str {
-    collation.name()
+fn collation_sql(collation: Collation) -> String {
+    collation.name().into_owned()
 }
 
 fn random_spec(state: &mut u64) -> Vec<(Collation, bool)> {

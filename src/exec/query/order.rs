@@ -230,7 +230,7 @@ pub(in crate::exec) fn order_column_expr(
                         } else {
                             Expr::Collate {
                                 expr: Box::new(expr),
-                                collation: collation.name().to_owned(),
+                                collation: collation.name().into_owned(),
                             }
                         })
                     }

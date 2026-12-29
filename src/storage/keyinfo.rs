@@ -397,7 +397,7 @@ mod tests {
     #[test]
     fn collation_names_round_trip() {
         for collation in super::super::record::BUILTIN_COLLATIONS {
-            assert_eq!(Collation::from_name(collation.name()), Some(collation));
+            assert_eq!(Collation::from_name(collation.name().as_ref()), Some(collation));
         }
         assert_eq!(Collation::from_name("decimal"), Some(Collation::Decimal));
         assert_eq!(Collation::from_name("UiNt"), Some(Collation::Uint));

@@ -143,7 +143,7 @@ fn empty() -> QueryResult {
     }
 }
 
-fn collation_name(collation: Collation) -> &'static str {
+fn collation_name(collation: Collation) -> std::borrow::Cow<'static, str> {
     collation.name()
 }
 
@@ -1343,7 +1343,7 @@ fn collation_list() -> QueryResult {
         .map(|(seq, collation)| {
             vec![
                 Value::Integer(seq as i64),
-                Value::Text(collation_name(*collation).to_owned()),
+                Value::Text(collation_name(*collation).into_owned()),
             ]
         })
         .collect();
@@ -1351,7 +1351,7 @@ fn collation_list() -> QueryResult {
     for name in crate::storage::record::custom_collation_names() {
         rows.push(vec![
             Value::Integer(rows.len() as i64),
-            Value::Text(name.to_owned()),
+            Value::Text(name),
         ]);
     }
     result(&["seq", "name"], rows)
@@ -2103,7 +2103,7 @@ fn index_info_in(pager: &mut Pager, index_name: &str, extended: bool) -> Result<
         ];
         if extended {
             row.push(Value::Integer(i64::from(key.descending)));
-            row.push(Value::Text(collation_name(key.collation).to_owned()));
+            row.push(Value::Text(collation_name(key.collation).into_owned()));
             row.push(Value::Integer(1));
         }
         rows.push(row);
@@ -2135,7 +2135,7 @@ fn index_info_in(pager: &mut Pager, index_name: &str, extended: bool) -> Result<
                         .get(pk.column)
                         .map_or(Value::Null, |column| Value::Text(column.name.clone())),
                     Value::Integer(i64::from(pk.descending)),
-                    Value::Text(collation_name(collation).to_owned()),
+                    Value::Text(collation_name(collation).into_owned()),
                     Value::Integer(0),
                 ]);
             }
@@ -2159,7 +2159,7 @@ fn index_info_in(pager: &mut Pager, index_name: &str, extended: bool) -> Result<
                                     .and_then(Collation::from_name)
                                     .unwrap_or_default(),
                             )
-                            .to_owned(),
+                            .into_owned(),
                         ),
                         Value::Integer(0),
                     ]);

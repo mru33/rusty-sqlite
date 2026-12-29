@@ -824,7 +824,7 @@ fn is_rowid_name(name: &str) -> bool {
         .any(|alias| name.eq_ignore_ascii_case(alias))
 }
 
-fn collation_name(collation: Collation) -> &'static str {
+fn collation_name(collation: Collation) -> std::borrow::Cow<'static, str> {
     collation.name()
 }
 
@@ -838,7 +838,7 @@ fn pseudo_value(value: Value, collation: Collation, affinity: Option<&str>) -> E
         Expr::TriggerValue {
             literal,
             collation: (collation != Collation::Binary)
-                .then(|| collation_name(collation).to_owned()),
+                .then(|| collation_name(collation).into_owned()),
             affinity: affinity.map(str::to_owned),
         }
     }

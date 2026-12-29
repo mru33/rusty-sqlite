@@ -14,8 +14,8 @@ pub(in crate::exec) fn affinity_name(affinity: Affinity) -> &'static str {
     }
 }
 
-pub(in crate::exec) fn collation_name(collation: Collation) -> &'static str {
-    collation.name()
+pub(in crate::exec) fn collation_name(collation: Collation) -> String {
+    collation.name().into_owned()
 }
 
 /// Compares two value rows field by field, using each column's collation.
