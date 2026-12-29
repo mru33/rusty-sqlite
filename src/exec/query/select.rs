@@ -1764,7 +1764,11 @@ pub(in crate::exec) fn vector_project_stream(
             None => scanned,
         };
         let projected = project.apply_owned(batch, &input.layout)?;
-        projected.for_each_row(|row| sink.row(row))?;
+        if projected.width() == 1 && projected.len() == projected.physical_len() {
+            sink.column(projected.physical_column(0).unwrap_or(&[]))?;
+        } else {
+            projected.for_each_row(|row| sink.row(row))?;
+        }
     }
     Ok(Some(()))
 }

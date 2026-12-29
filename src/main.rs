@@ -478,6 +478,11 @@ impl executor::RowSink for CliStreamSink<'_> {
         self.renderer.push_row(values);
         Ok(())
     }
+
+    fn column(&mut self, values: &[Value]) -> rusty_sqlite::Result<()> {
+        self.renderer.push_column(values);
+        Ok(())
+    }
 }
 
 /// Whether this statement can use the streaming default list renderer.

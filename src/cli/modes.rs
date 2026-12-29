@@ -2850,6 +2850,45 @@ impl<'a> ListRowRenderer<'a> {
         );
     }
 
+    /// Renders a whole single-column batch into the pending output buffer.
+    #[inline]
+    pub fn push_column(&mut self, values: &[Value]) {
+        if !self.has_columns {
+            return;
+        }
+        // Common case: one plain column, with the per-row flags hoisted out
+        // of the loop.
+        if self.single_column_plain {
+            let escape = self.encoder.escape;
+            let null = self.encoder.null;
+            let row_separator = self.row_separator;
+            let char_limit = self.char_limit;
+            let ifmt_none = self.encoder.ifmt.is_none();
+            self.out.reserve(values.len());
+            for value in values {
+                match value {
+                    Value::Text(text) => {
+                        append_plain_text(&mut self.out, text.as_bytes(), escape);
+                    }
+                    Value::Null => {
+                        self.out.extend_from_slice(null.as_bytes());
+                    }
+                    Value::Integer(number) if ifmt_none => {
+                        push_i64(&mut self.out, *number);
+                    }
+                    _ => self
+                        .encoder
+                        .append_value(&mut self.out, value, char_limit),
+                }
+                self.out.extend_from_slice(row_separator);
+            }
+            return;
+        }
+        for value in values {
+            self.push_row(std::slice::from_ref(value));
+        }
+    }
+
     /// Writes all rendered rows to the current output stream.
     pub fn finish(self) {
         write_stdout(&self.out);

@@ -116,6 +116,17 @@ pub trait RowSink {
     fn columns(&mut self, columns: &[String]) -> Result<()>;
     /// Receives one row; the slice is only valid during this call.
     fn row(&mut self, values: &[Value]) -> Result<()>;
+    /// Receives a whole single-column batch in order.
+    ///
+    /// The default implementation forwards each value to [`Self::row`], so
+    /// existing sinks keep working unchanged. Sinks that can render a single
+    /// column in bulk may override it.
+    fn column(&mut self, values: &[Value]) -> Result<()> {
+        for value in values {
+            self.row(std::slice::from_ref(value))?;
+        }
+        Ok(())
+    }
 }
 
 /// Outcome of [`execute_streaming_with_params`].
