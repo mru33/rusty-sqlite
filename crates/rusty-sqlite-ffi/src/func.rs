@@ -238,6 +238,11 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
     x_destroy: XDestroy,
 ) -> c_int {
     if db.is_null() {
+        if let Some(destroy) = x_destroy {
+            // SAFETY: the destructor is invoked even when registration fails,
+            // with the application data pointer passed by the caller.
+            unsafe { destroy(app_data) };
+        }
         return SQLITE_MISUSE;
     }
     // SAFETY: db is a live handle per the caller contract.
@@ -245,10 +250,18 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
     // SAFETY: name is NULL or a valid C string per the caller contract.
     let Some(name) = (unsafe { required_name(name) }) else {
         db.set_error(SQLITE_MISUSE, "function name is NULL");
+        if let Some(destroy) = x_destroy {
+            // SAFETY: as above; the registration failed.
+            unsafe { destroy(app_data) };
+        }
         return SQLITE_MISUSE;
     };
     if n_arg < -1 {
         db.set_error(SQLITE_MISUSE, "invalid function argument count");
+        if let Some(destroy) = x_destroy {
+            // SAFETY: as above; the registration failed.
+            unsafe { destroy(app_data) };
+        }
         return SQLITE_MISUSE;
     }
     if x_func.is_some() && (x_step.is_some() || x_final.is_some()) {
@@ -256,10 +269,18 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
             SQLITE_MISUSE,
             "scalar function also has aggregate callbacks",
         );
+        if let Some(destroy) = x_destroy {
+            // SAFETY: as above; the registration failed.
+            unsafe { destroy(app_data) };
+        }
         return SQLITE_MISUSE;
     }
     if x_func.is_none() && x_step.is_some() != x_final.is_some() {
         db.set_error(SQLITE_MISUSE, "aggregate needs both xStep and xFinal");
+        if let Some(destroy) = x_destroy {
+            // SAFETY: as above; the registration failed.
+            unsafe { destroy(app_data) };
+        }
         return SQLITE_MISUSE;
     }
 
@@ -269,6 +290,11 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
         // Removing an entry drops it, which runs its xDestroy.
         db.functions.remove(&key);
         refresh_dynamic_functions(db);
+        if let Some(destroy) = x_destroy {
+            // SAFETY: the new registration was not stored, so its destructor
+            // must still run.
+            unsafe { destroy(app_data) };
+        }
         return SQLITE_OK;
     }
     db.functions.insert(
@@ -697,7 +723,11 @@ pub unsafe extern "C" fn sqlite3_overload_function(
     {
         return SQLITE_OK;
     }
-    let name_copy = crate::memory::alloc_bytes(name.as_bytes());
+    // `invalid_function` reads this copy through CStr::from_ptr, so it must
+    // be NUL-terminated.
+    let mut name_bytes = name.as_bytes().to_vec();
+    name_bytes.push(0);
+    let name_copy = crate::memory::alloc_bytes(&name_bytes);
     if name_copy.is_null() {
         return crate::SQLITE_NOMEM;
     }

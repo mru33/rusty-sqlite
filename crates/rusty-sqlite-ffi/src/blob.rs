@@ -197,8 +197,12 @@ pub unsafe extern "C" fn sqlite3_blob_open(
     if code != SQLITE_OK {
         return code;
     }
+    // SAFETY: the handle came from Box::into_raw and is registered on the
+    // connection until sqlite3_blob_close.
+    let raw = Box::into_raw(handle);
+    db_ref.blobs.push(raw);
     // SAFETY: pp_blob is non-null and writable per the caller contract.
-    unsafe { *pp_blob = Box::into_raw(handle) };
+    unsafe { *pp_blob = raw };
     SQLITE_OK
 }
 
@@ -360,7 +364,18 @@ pub unsafe extern "C" fn sqlite3_blob_close(blob: *mut sqlite3_blob) -> c_int {
         return SQLITE_OK;
     }
     // SAFETY: blob came from Box::into_raw and is closed once.
-    drop(unsafe { Box::from_raw(blob) });
+    let handle = unsafe { Box::from_raw(blob) };
+    let db = handle.db;
+    drop(handle);
+    if !db.is_null() {
+        // SAFETY: the connection outlives the blob per the C API contract.
+        let db_ref = unsafe { &mut *db };
+        db_ref.blobs.retain(|entry| *entry != blob);
+        // A connection closed with sqlite3_close_v2 is freed when its last
+        // blob handle goes away.
+        // SAFETY: db is still live (zombie) or an ordinary open connection.
+        unsafe { crate::db::finish_zombie(db) };
+    }
     SQLITE_OK
 }
 

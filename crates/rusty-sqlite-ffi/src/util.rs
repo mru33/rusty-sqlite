@@ -451,20 +451,48 @@ pub unsafe extern "C" fn sqlite3_keyword_name(
     SQLITE_OK
 }
 
-/// Cached NUL-terminated strings handed out by the `sqlite3_uri_*` family.
-///
-/// Entries are never removed, so returned pointers stay valid for the life of
-/// the process (longer than SQLite's "as long as the filename" contract).
-static URI_STRINGS: std::sync::Mutex<Vec<std::ffi::CString>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    /// Per-thread scratch buffer for strings returned by `sqlite3_uri_parameter`
+    /// and `sqlite3_uri_key` when the filename is a plain `file:` URI rather
+    /// than a `sqlite3_create_filename`/`sqlite3_db_filename` object.
+    ///
+    /// Reusing one buffer bounds memory: a returned pointer stays valid until
+    /// the next such call on this thread. For filename objects created by
+    /// `sqlite3_create_filename`/`sqlite3_db_filename` the returned pointers
+    /// instead live inside the filename object until `sqlite3_free_filename`.
+    static URI_SCRATCH: std::cell::RefCell<std::ffi::CString> =
+        std::cell::RefCell::new(std::ffi::CString::default());
+}
 
-/// Copies `value` into the URI cache and returns a stable pointer to it.
-fn cache_uri_string(value: &str) -> *const c_char {
+/// Copies `value` into the thread's URI scratch buffer and returns a pointer
+/// to it.
+fn scratch_uri_string(value: &str) -> *const c_char {
     let owned = std::ffi::CString::new(value).unwrap_or_default();
-    let mut cache = URI_STRINGS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    cache.push(owned);
-    cache.last().map_or(ptr::null(), |text| text.as_ptr())
+    URI_SCRATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        *slot = owned;
+        slot.as_ptr()
+    })
+}
+
+/// Looks up a URI query parameter and returns an owned copy.
+///
+/// Used by the numeric URI accessors and as the fallback for plain `file:`
+/// URI strings, so no pointers are retained for them.
+///
+/// # Safety
+///
+/// `filename` must be NULL or a valid NUL-terminated C string.
+unsafe fn lookup_uri_parameter(filename: *const c_char, name: &str) -> Option<String> {
+    match crate::filename::object_parameter(filename, name) {
+        Some(value) => return value,
+        None => {}
+    }
+    // SAFETY: filename is NULL or a valid C string per the caller contract.
+    let filename = unsafe { std::ffi::CStr::from_ptr(filename) }.to_string_lossy();
+    uri_pairs(&filename)
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.to_owned())
 }
 
 /// The query string of a `file:` URI.
@@ -500,8 +528,8 @@ pub unsafe extern "C" fn sqlite3_uri_parameter(
     }
     // SAFETY: name is a valid C string per the caller contract.
     let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
-    match crate::filename::object_parameter(filename, &name) {
-        Some(Some(value)) => return cache_uri_string(&value),
+    match crate::filename::object_parameter_ptr(filename, &name) {
+        Some(Some(value)) => return value,
         Some(None) => return ptr::null(),
         None => {}
     }
@@ -509,7 +537,7 @@ pub unsafe extern "C" fn sqlite3_uri_parameter(
     let filename = unsafe { std::ffi::CStr::from_ptr(filename) }.to_string_lossy();
     uri_pairs(&filename)
         .find(|(key, _)| *key == name)
-        .map_or(ptr::null(), |(_, value)| cache_uri_string(value))
+        .map_or(ptr::null(), |(_, value)| scratch_uri_string(value))
 }
 
 /// SQLite's `sqlite3GetInt32`: parses the leading decimal or `0x` hex
@@ -699,14 +727,16 @@ pub unsafe extern "C" fn sqlite3_uri_boolean(
     name: *const c_char,
     default: c_int,
 ) -> c_int {
-    // SAFETY: forwarded contract from the caller.
-    let value = unsafe { sqlite3_uri_parameter(filename, name) };
-    if value.is_null() {
+    if filename.is_null() || name.is_null() {
         return c_int::from(default != 0);
     }
-    // SAFETY: the cached value is NUL-terminated.
-    let value = unsafe { std::ffi::CStr::from_ptr(value) }.to_bytes();
-    get_boolean(value, default)
+    // SAFETY: name is a valid C string per the caller contract.
+    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+    // SAFETY: filename is non-NULL and valid per the caller contract.
+    let Some(value) = (unsafe { lookup_uri_parameter(filename, &name) }) else {
+        return c_int::from(default != 0);
+    };
+    get_boolean(value.as_bytes(), default)
 }
 
 /// 64-bit integer value of a URI query parameter (`sqlite3_uri_int64`).
@@ -724,14 +754,16 @@ pub unsafe extern "C" fn sqlite3_uri_int64(
     name: *const c_char,
     default: i64,
 ) -> i64 {
-    // SAFETY: forwarded contract from the caller.
-    let value = unsafe { sqlite3_uri_parameter(filename, name) };
-    if value.is_null() {
+    if filename.is_null() || name.is_null() {
         return default;
     }
-    // SAFETY: the cached value is NUL-terminated.
-    let bytes = unsafe { std::ffi::CStr::from_ptr(value) }.to_bytes();
-    decode_or_hex_to_i64(bytes).unwrap_or(default)
+    // SAFETY: name is a valid C string per the caller contract.
+    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+    // SAFETY: filename is non-NULL and valid per the caller contract.
+    let Some(value) = (unsafe { lookup_uri_parameter(filename, &name) }) else {
+        return default;
+    };
+    decode_or_hex_to_i64(value.as_bytes()).unwrap_or(default)
 }
 
 /// Name of the `n`-th URI query parameter (`sqlite3_uri_key`).
@@ -746,8 +778,8 @@ pub unsafe extern "C" fn sqlite3_uri_key(filename: *const c_char, n: c_int) -> *
     if filename.is_null() || n < 0 {
         return ptr::null();
     }
-    match crate::filename::object_key(filename, n as usize) {
-        Some(Some(key)) => return cache_uri_string(&key),
+    match crate::filename::object_key_ptr(filename, n as usize) {
+        Some(Some(key)) => return key,
         Some(None) => return ptr::null(),
         None => {}
     }
@@ -755,7 +787,7 @@ pub unsafe extern "C" fn sqlite3_uri_key(filename: *const c_char, n: c_int) -> *
     let filename = unsafe { std::ffi::CStr::from_ptr(filename) }.to_string_lossy();
     uri_pairs(&filename)
         .nth(n as usize)
-        .map_or(ptr::null(), |(key, _)| cache_uri_string(key))
+        .map_or(ptr::null(), |(key, _)| scratch_uri_string(key))
 }
 
 /// Whether the `n` bytes at `text` are a SQL keyword

@@ -87,8 +87,9 @@ pub use config::{
     SQLITE_DBSTATUS_LOOKASIDE_USED, SQLITE_DBSTATUS_MAX, SQLITE_DBSTATUS_SCHEMA_USED,
     SQLITE_DBSTATUS_STMT_USED, SQLITE_DBSTATUS_TEMPBUF_SPILL, SQLITE_FCNTL_FILE_POINTER,
     SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_MMAP_SIZE,
-    SQLITE_FCNTL_PERSIST_WAL, SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_SYNC, SQLITE_FCNTL_SYNC_OMITTED,
-    SQLITE_FCNTL_TEMPNAME, SQLITE_FCNTL_VFSNAME, SQLITE_FCNTL_WAL_BLOCK_SIZE,
+    SQLITE_FCNTL_OVERWRITE, SQLITE_FCNTL_PERSIST_WAL, SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_SYNC,
+    SQLITE_FCNTL_SYNC_OMITTED, SQLITE_FCNTL_TEMPFILENAME, SQLITE_FCNTL_TEMPNAME,
+    SQLITE_FCNTL_VFSNAME, SQLITE_FCNTL_WAL_BLOCK, SQLITE_FCNTL_WAL_BLOCK_SIZE,
     SQLITE_LOCK_EXCLUSIVE, SQLITE_LOCK_NONE, SQLITE_LOCK_PENDING, SQLITE_LOCK_RESERVED,
     SQLITE_LOCK_SHARED, sqlite3_autovacuum_pages, sqlite3_db_cacheflush, sqlite3_db_status,
     sqlite3_db_status64, sqlite3_file_control, sqlite3_setlk_timeout,
@@ -242,10 +243,37 @@ pub use compat::{
 
 /// The destructor argument of `sqlite3_bind_text`/`sqlite3_bind_blob`.
 ///
-/// This implementation always copies the bytes, so the destructor is
-/// accepted and ignored. `SQLITE_STATIC` and `SQLITE_TRANSIENT` therefore
-/// both behave like `SQLITE_TRANSIENT`.
+/// This implementation copies the bytes during the call, then invokes a
+/// custom destructor immediately afterwards (as SQLite does once it is done
+/// with the buffer). `SQLITE_STATIC` (NULL) and `SQLITE_TRANSIENT` (`-1`) are
+/// both accepted and never invoked.
 pub type sqlite3_destructor_type = Option<unsafe extern "C" fn(*mut core::ffi::c_void)>;
+
+/// Invokes a caller-provided destructor once, following SQLite's rules:
+/// NULL and the `SQLITE_TRANSIENT` sentinel (`(sqlite3_destructor_type)-1`)
+/// are not callable destructors, and a NULL pointer is not destroyed.
+///
+/// # Safety
+///
+/// `pointer` must be valid for `destructor` when it is a real callback, and
+/// the caller must not use `pointer` after this returns.
+pub(crate) unsafe fn invoke_destructor(
+    pointer: *mut core::ffi::c_void,
+    destructor: sqlite3_destructor_type,
+) {
+    if pointer.is_null() {
+        return;
+    }
+    let Some(destructor) = destructor else {
+        return;
+    };
+    if destructor as usize == usize::MAX {
+        return;
+    }
+    // SAFETY: the pointer is valid for the callback per the caller contract,
+    // and the sentinel was excluded above.
+    unsafe { destructor(pointer) };
+}
 
 /// Column storage class: 64-bit signed integer.
 pub const SQLITE_INTEGER: core::ffi::c_int = 1;

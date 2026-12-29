@@ -145,6 +145,34 @@ pub unsafe extern "C" fn sqlite3_deserialize(
     sz_buf: i64,
     m_flags: u32,
 ) -> c_int {
+    // SAFETY: forwarded contract from the caller.
+    let result = unsafe { deserialize_impl(db, z_schema, p_data, sz_db, sz_buf, m_flags) };
+    if result != SQLITE_OK
+        && (m_flags & SQLITE_DESERIALIZE_FREEONCLOSE) != 0
+        && !p_data.is_null()
+    {
+        // SQLite's contract: if deserialization fails for any reason and
+        // FREEONCLOSE was requested, sqlite3_free() is invoked on p_data
+        // before returning.
+        crate::memory::free_raw(p_data.cast());
+    }
+    result
+}
+
+/// Inner implementation of [`sqlite3_deserialize`]; ownership of `p_data` is
+/// only retained here after a successful call.
+///
+/// # Safety
+///
+/// Same contract as [`sqlite3_deserialize`].
+unsafe fn deserialize_impl(
+    db: *mut sqlite3,
+    z_schema: *const c_char,
+    p_data: *mut u8,
+    sz_db: i64,
+    sz_buf: i64,
+    m_flags: u32,
+) -> c_int {
     if db.is_null() {
         return SQLITE_MISUSE;
     }

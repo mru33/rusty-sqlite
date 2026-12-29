@@ -166,20 +166,14 @@ pub struct sqlite3_context {
 
 impl Drop for sqlite3_context {
     fn drop(&mut self) {
-        if let Some((pointer, Some(destructor))) = self.pointer
-            && !pointer.is_null()
-        {
+        if let Some((pointer, destructor)) = self.pointer {
             // SAFETY: the destructor was registered with this pointer and is
             // called exactly once when the result is replaced or dropped.
-            unsafe { destructor(pointer) };
+            unsafe { crate::invoke_destructor(pointer, destructor) };
         }
         for (_, (pointer, destructor)) in self.auxdata.drain() {
-            if let Some(destructor) = destructor
-                && !pointer.is_null()
-            {
-                // SAFETY: the destructor was registered with this pointer.
-                unsafe { destructor(pointer) };
-            }
+            // SAFETY: the destructor was registered with this pointer.
+            unsafe { crate::invoke_destructor(pointer, destructor) };
         }
     }
 }
@@ -647,8 +641,10 @@ pub unsafe extern "C" fn sqlite3_result_double(context: *mut sqlite3_context, va
 
 /// Sets a text result (`sqlite3_result_text`).
 ///
-/// The bytes are copied, so `destructor` is accepted and ignored. Non-UTF-8
-/// input is stored lossily because the engine's text is a Rust `String`.
+/// The bytes are copied, then a custom `destructor` is invoked because SQLite
+/// is done with the buffer. `SQLITE_STATIC` and `SQLITE_TRANSIENT` are never
+/// invoked. Non-UTF-8 input is stored lossily because the engine's text is a
+/// Rust `String`.
 ///
 /// # Safety
 ///
@@ -659,9 +655,12 @@ pub unsafe extern "C" fn sqlite3_result_text(
     context: *mut sqlite3_context,
     text: *const c_char,
     n: c_int,
-    _destructor: sqlite3_destructor_type,
+    destructor: sqlite3_destructor_type,
 ) {
     let Some(context) = (unsafe { context_mut(context) }) else {
+        // SAFETY: SQLite's contract requires the destructor to run even on
+        // failure; the sentinel and NULL pointer are excluded by the helper.
+        unsafe { crate::invoke_destructor(text.cast_mut().cast(), destructor) };
         return;
     };
     if text.is_null() {
@@ -677,6 +676,9 @@ pub unsafe extern "C" fn sqlite3_result_text(
         }
     };
     context.result = Value::Text(String::from_utf8_lossy(bytes).into_owned());
+    // SAFETY: the bytes were copied; the destructor runs once now that SQLite
+    // is done with the original buffer.
+    unsafe { crate::invoke_destructor(text.cast_mut().cast(), destructor) };
 }
 
 /// Reads a UTF-16 argument: `n` bytes, or up to the first NUL unit when
@@ -714,8 +716,11 @@ unsafe fn result_text16(
     text: *const c_void,
     n: c_int,
     big_endian: bool,
+    destructor: sqlite3_destructor_type,
 ) {
     let Some(context) = (unsafe { context_mut(context) }) else {
+        // SAFETY: the destructor must still run on failure.
+        unsafe { crate::invoke_destructor(text.cast_mut(), destructor) };
         return;
     };
     if text.is_null() {
@@ -728,6 +733,8 @@ unsafe fn result_text16(
         Some(text) => context.result = Value::Text(text),
         None => context.error = Some("result text is not valid UTF-16".to_owned()),
     }
+    // SAFETY: the UTF-16 bytes were consumed; SQLite is done with the buffer.
+    unsafe { crate::invoke_destructor(text.cast_mut(), destructor) };
 }
 
 /// Sets a UTF-16 text result in the platform byte order
@@ -742,10 +749,10 @@ pub unsafe extern "C" fn sqlite3_result_text16(
     context: *mut sqlite3_context,
     text: *const c_void,
     n: c_int,
-    _destructor: sqlite3_destructor_type,
+    destructor: sqlite3_destructor_type,
 ) {
     // SAFETY: forwarded contract from the caller.
-    unsafe { result_text16(context, text, n, native_big_endian()) };
+    unsafe { result_text16(context, text, n, native_big_endian(), destructor) };
 }
 
 /// Sets a UTF-16LE text result (`sqlite3_result_text16le`).
@@ -758,10 +765,10 @@ pub unsafe extern "C" fn sqlite3_result_text16le(
     context: *mut sqlite3_context,
     text: *const c_void,
     n: c_int,
-    _destructor: sqlite3_destructor_type,
+    destructor: sqlite3_destructor_type,
 ) {
     // SAFETY: forwarded contract from the caller.
-    unsafe { result_text16(context, text, n, false) };
+    unsafe { result_text16(context, text, n, false, destructor) };
 }
 
 /// Sets a UTF-16BE text result (`sqlite3_result_text16be`).
@@ -774,15 +781,16 @@ pub unsafe extern "C" fn sqlite3_result_text16be(
     context: *mut sqlite3_context,
     text: *const c_void,
     n: c_int,
-    _destructor: sqlite3_destructor_type,
+    destructor: sqlite3_destructor_type,
 ) {
     // SAFETY: forwarded contract from the caller.
-    unsafe { result_text16(context, text, n, true) };
+    unsafe { result_text16(context, text, n, true, destructor) };
 }
 
 /// Sets a blob result (`sqlite3_result_blob`).
 ///
-/// The bytes are copied, so `destructor` is accepted and ignored.
+/// The bytes are copied, then a custom `destructor` is invoked. `SQLITE_STATIC`
+/// and `SQLITE_TRANSIENT` are never invoked.
 ///
 /// # Safety
 ///
@@ -793,9 +801,11 @@ pub unsafe extern "C" fn sqlite3_result_blob(
     context: *mut sqlite3_context,
     blob: *const c_void,
     n: c_int,
-    _destructor: sqlite3_destructor_type,
+    destructor: sqlite3_destructor_type,
 ) {
     let Some(context) = (unsafe { context_mut(context) }) else {
+        // SAFETY: the destructor must still run on failure.
+        unsafe { crate::invoke_destructor(blob.cast_mut(), destructor) };
         return;
     };
     if blob.is_null() {
@@ -805,6 +815,8 @@ pub unsafe extern "C" fn sqlite3_result_blob(
     // SAFETY: blob points to readable bytes per the caller contract.
     let bytes = unsafe { slice::from_raw_parts(blob.cast::<u8>(), n.max(0) as usize) };
     context.result = Value::Blob(bytes.to_vec());
+    // SAFETY: the bytes were copied; SQLite is done with the original buffer.
+    unsafe { crate::invoke_destructor(blob.cast_mut(), destructor) };
 }
 
 /// Sets a text result with an explicit encoding (`sqlite3_result_text64`).
@@ -827,6 +839,8 @@ pub unsafe extern "C" fn sqlite3_result_text64(
         let Ok(n) = c_int::try_from(n) else {
             // SAFETY: context is NULL or live.
             unsafe { sqlite3_result_error_toobig(context) };
+            // SAFETY: the oversized buffer was not copied; run its destructor.
+            unsafe { crate::invoke_destructor(text.cast_mut().cast(), destructor) };
             return;
         };
         // SAFETY: forwarded contract from the caller.
@@ -836,6 +850,8 @@ pub unsafe extern "C" fn sqlite3_result_text64(
     let Ok(n) = c_int::try_from(n) else {
         // SAFETY: context is NULL or live.
         unsafe { sqlite3_result_error_toobig(context) };
+        // SAFETY: the oversized buffer was not copied; run its destructor.
+        unsafe { crate::invoke_destructor(text.cast_mut().cast(), destructor) };
         return;
     };
     match encoding as c_int {
@@ -856,6 +872,9 @@ pub unsafe extern "C" fn sqlite3_result_text64(
             unsafe {
                 sqlite3_result_error(context, c"unsupported text encoding".as_ptr(), -1);
             }
+            // SAFETY: the input was not consumed by a result setter; run its
+            // destructor.
+            unsafe { crate::invoke_destructor(text.cast_mut().cast(), destructor) };
         }
     }
 }
@@ -875,6 +894,8 @@ pub unsafe extern "C" fn sqlite3_result_blob64(
     let Ok(n) = c_int::try_from(n) else {
         // SAFETY: context is NULL or live.
         unsafe { sqlite3_result_error_toobig(context) };
+        // SAFETY: the oversized buffer was not copied; run its destructor.
+        unsafe { crate::invoke_destructor(blob.cast_mut(), destructor) };
         return;
     };
     // SAFETY: forwarded contract from the caller.
@@ -1007,6 +1028,11 @@ pub unsafe extern "C" fn sqlite3_result_str(
     flags: c_int,
 ) {
     let Some(context) = (unsafe { context_mut(context) }) else {
+        if !string.is_null() && flags == 2 {
+            // SAFETY: the handle came from Box::into_raw and SQLITE_FINISH
+            // transfers ownership here even when the context is NULL.
+            drop(unsafe { Box::from_raw(string) });
+        }
         return;
     };
     if string.is_null() {
@@ -1113,11 +1139,9 @@ pub unsafe extern "C" fn sqlite3_result_pointer(
     let Some(context) = (unsafe { context_mut(context) }) else {
         return;
     };
-    if let Some((old, Some(old_destructor))) = context.pointer.take()
-        && !old.is_null()
-    {
+    if let Some((old, old_destructor)) = context.pointer.take() {
         // SAFETY: the old pointer was paired with this destructor.
-        unsafe { old_destructor(old) };
+        unsafe { crate::invoke_destructor(old, old_destructor) };
     }
     context.pointer = Some((pointer, destructor));
     context.result = Value::Null;

@@ -10,7 +10,7 @@
 //! the pager through [`Pager::set_exec_control`].
 
 use core::ffi::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::{
     SQLITE_ERROR, SQLITE_MISUSE, SQLITE_OK,
@@ -773,18 +773,17 @@ pub unsafe extern "C" fn sqlite3_set_errmsg(
 /// Error-log callback signature (`SQLITE_CONFIG_LOG`).
 pub type LogCallback = Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_char)>;
 
-/// Registered error-log callback, stored as a function pointer.
-static LOG_CALLBACK: AtomicUsize = AtomicUsize::new(0);
-/// Argument passed to the error-log callback.
-static LOG_ARG: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+/// Registered error-log callback and its argument, updated as one pair so
+/// concurrent `sqlite3_config(SQLITE_CONFIG_LOG)` calls can never mismatch a
+/// callback with another registration's argument.
+static LOG_STATE: Mutex<(LogCallback, usize)> = Mutex::new((None, 0));
 
 /// Installs or removes the global error-log callback.
 pub(crate) fn set_log(callback: LogCallback, arg: *mut c_void) {
-    LOG_CALLBACK.store(
-        callback.map_or(0, |callback| callback as usize),
-        Ordering::Release,
-    );
-    LOG_ARG.store(arg, Ordering::Release);
+    let mut state = LOG_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *state = (callback, arg as usize);
 }
 
 /// Writes a message to the error log (`sqlite3_log`).
@@ -810,23 +809,24 @@ pub unsafe extern "C" fn sqlite3_log(
     a7: usize,
     a8: usize,
 ) {
-    let address = LOG_CALLBACK.load(Ordering::Acquire);
-    if address == 0 || fmt.is_null() {
+    let (callback, arg) = {
+        let state = LOG_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (state.0, state.1 as *mut c_void)
+    };
+    let Some(callback) = callback else {
+        return;
+    };
+    if fmt.is_null() {
         return;
     }
-    // SAFETY: the callback was stored from a valid function pointer.
-    let callback: unsafe extern "C" fn(*mut c_void, c_int, *const c_char) = unsafe {
-        core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void, c_int, *const c_char)>(
-            address,
-        )
-    };
     // SAFETY: fmt is a valid C string per the caller contract.
     let fmt = unsafe { core::ffi::CStr::from_ptr(fmt) }.to_bytes();
     let message = crate::str::format(fmt, &[a1, a2, a3, a4, a5, a6, a7, a8]);
     let Ok(message) = std::ffi::CString::new(message) else {
         return;
     };
-    let arg = LOG_ARG.load(Ordering::Acquire);
     // SAFETY: the callback and argument were registered together and the
     // message is NUL-terminated.
     unsafe { callback(arg, error_code, message.as_ptr()) };
@@ -838,22 +838,28 @@ pub const SQLITE_FCNTL_LOCKSTATE: c_int = 1;
 pub const SQLITE_FCNTL_LAST_ERRNO: c_int = 4;
 /// `sqlite3_file_control` op: hint the file size.
 pub const SQLITE_FCNTL_SIZE_HINT: c_int = 5;
-/// `sqlite3_file_control` op: report the OS file handle.
+/// `sqlite3_file_control` op: report the `sqlite3_file*` of the database.
 pub const SQLITE_FCNTL_FILE_POINTER: c_int = 7;
-/// `sqlite3_file_control` op: flush file contents.
-pub const SQLITE_FCNTL_SYNC: c_int = 8;
 /// `sqlite3_file_control` op: the sync was omitted.
-pub const SQLITE_FCNTL_SYNC_OMITTED: c_int = 9;
+pub const SQLITE_FCNTL_SYNC_OMITTED: c_int = 8;
+/// `sqlite3_file_control` op: report whether the WAL is kept after close.
+pub const SQLITE_FCNTL_PERSIST_WAL: c_int = 10;
+/// `sqlite3_file_control` op: overwrite the database file.
+pub const SQLITE_FCNTL_OVERWRITE: c_int = 11;
+/// `sqlite3_file_control` op: report the VFS name.
+pub const SQLITE_FCNTL_VFSNAME: c_int = 12;
 /// `sqlite3_file_control` op: report the temporary file name.
-pub const SQLITE_FCNTL_TEMPNAME: c_int = 11;
+pub const SQLITE_FCNTL_TEMPFILENAME: c_int = 16;
+/// Legacy alias of [`SQLITE_FCNTL_TEMPFILENAME`].
+pub const SQLITE_FCNTL_TEMPNAME: c_int = SQLITE_FCNTL_TEMPFILENAME;
 /// `sqlite3_file_control` op: report the memory-mapped size.
 pub const SQLITE_FCNTL_MMAP_SIZE: c_int = 18;
-/// `sqlite3_file_control` op: report whether the WAL is kept after close.
-pub const SQLITE_FCNTL_PERSIST_WAL: c_int = 17;
-/// `sqlite3_file_control` op: report the VFS name.
-pub const SQLITE_FCNTL_VFSNAME: c_int = 20;
+/// `sqlite3_file_control` op: flush file contents.
+pub const SQLITE_FCNTL_SYNC: c_int = 21;
 /// `sqlite3_file_control` op: report the WAL block size.
-pub const SQLITE_FCNTL_WAL_BLOCK_SIZE: c_int = 16;
+pub const SQLITE_FCNTL_WAL_BLOCK: c_int = 24;
+/// Legacy alias of [`SQLITE_FCNTL_WAL_BLOCK`].
+pub const SQLITE_FCNTL_WAL_BLOCK_SIZE: c_int = SQLITE_FCNTL_WAL_BLOCK;
 
 /// Lock level: no lock held.
 pub const SQLITE_LOCK_NONE: c_int = 0;
@@ -932,12 +938,13 @@ pub unsafe extern "C" fn sqlite3_setlk_timeout(
 ///
 /// Handles the operations this storage layer can answer
 /// ([`SQLITE_FCNTL_LOCKSTATE`], [`SQLITE_FCNTL_SIZE_HINT`],
-/// [`SQLITE_FCNTL_SYNC`], [`SQLITE_FCNTL_FILE_POINTER`],
-/// [`SQLITE_FCNTL_MMAP_SIZE`], [`SQLITE_FCNTL_PERSIST_WAL`],
-/// [`SQLITE_FCNTL_VFSNAME`], [`SQLITE_FCNTL_TEMPNAME`],
-/// [`SQLITE_FCNTL_WAL_BLOCK_SIZE`] and [`SQLITE_FCNTL_LAST_ERRNO`]); every
-/// other op returns `SQLITE_NOTFOUND`, as SQLite documents for a VFS that
-/// does not recognise it.
+/// [`SQLITE_FCNTL_SYNC`], [`SQLITE_FCNTL_MMAP_SIZE`],
+/// [`SQLITE_FCNTL_PERSIST_WAL`], [`SQLITE_FCNTL_VFSNAME`],
+/// [`SQLITE_FCNTL_TEMPFILENAME`], [`SQLITE_FCNTL_WAL_BLOCK`] and
+/// [`SQLITE_FCNTL_LAST_ERRNO`]); every other op (including
+/// [`SQLITE_FCNTL_FILE_POINTER`], since this storage layer has no
+/// `sqlite3_file` object) returns `SQLITE_NOTFOUND`, as SQLite documents for a
+/// VFS that does not recognise it.
 ///
 /// # Safety
 ///
@@ -1001,12 +1008,10 @@ pub unsafe extern "C" fn sqlite3_file_control(
             Err(err) => crate::error::code_for(&err),
         },
         SQLITE_FCNTL_FILE_POINTER => {
-            if arg.is_null() {
-                return SQLITE_MISUSE;
-            }
-            // SAFETY: arg points to an int per the op contract.
-            unsafe { *arg.cast::<c_int>() = pager.file_descriptor() };
-            SQLITE_OK
+            // SQLite expects a `sqlite3_file*` in a pointer-sized slot; this
+            // storage layer has no sqlite3_file object, so report the op as
+            // unsupported instead of writing a 32-bit descriptor into it.
+            SQLITE_NOTFOUND
         }
         SQLITE_FCNTL_MMAP_SIZE => {
             if !arg.is_null() {
@@ -1022,7 +1027,7 @@ pub unsafe extern "C" fn sqlite3_file_control(
             }
             SQLITE_OK
         }
-        SQLITE_FCNTL_WAL_BLOCK_SIZE => {
+        SQLITE_FCNTL_WAL_BLOCK => {
             if !arg.is_null() {
                 // SAFETY: arg points to an int per the op contract.
                 unsafe { *arg.cast::<c_int>() = 0 };
@@ -1043,7 +1048,7 @@ pub unsafe extern "C" fn sqlite3_file_control(
                 SQLITE_OK
             }
         }
-        SQLITE_FCNTL_TEMPNAME => {
+        SQLITE_FCNTL_TEMPFILENAME => {
             if arg.is_null() {
                 return SQLITE_MISUSE;
             }
@@ -1322,7 +1327,7 @@ mod tests {
     use crate::db::sqlite3_busy_timeout;
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     };
 
     struct HandlerState {

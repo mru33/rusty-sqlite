@@ -738,6 +738,12 @@ pub unsafe extern "C" fn sqlite3session_delete(session: *mut sqlite3_session) {
     }
     // SAFETY: session came from Box::into_raw and is deleted once.
     drop(unsafe { Box::from_raw(session) });
+    if !db.is_null() {
+        // A connection closed with sqlite3_close_v2 is freed when its last
+        // session handle goes away.
+        // SAFETY: db is still live (zombie) or an ordinary open connection.
+        unsafe { crate::db::finish_zombie(db) };
+    }
 }
 
 /// Configures a session object (`sqlite3session_object_config`).

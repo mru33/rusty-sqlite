@@ -172,7 +172,7 @@ pub unsafe extern "C" fn sqlite3_backup_init(
         None
     };
 
-    Box::into_raw(Box::new(sqlite3_backup {
+    let raw = Box::into_raw(Box::new(sqlite3_backup {
         dest,
         source,
         dest_path,
@@ -183,7 +183,10 @@ pub unsafe extern "C" fn sqlite3_backup_init(
         next_page: 1,
         rc: SQLITE_OK,
         done: false,
-    }))
+    }));
+    dest_ref.backups.push(raw);
+    source_ref.backups.push(raw);
+    raw
 }
 
 impl sqlite3_backup {
@@ -357,11 +360,28 @@ pub unsafe extern "C" fn sqlite3_backup_finish(backup: *mut sqlite3_backup) -> c
     if backup.is_null() {
         return SQLITE_OK;
     }
+    let raw = backup;
     // SAFETY: backup came from Box::into_raw and is finished once.
-    let backup = unsafe { Box::from_raw(backup) };
-    if backup.rc == SQLITE_DONE {
+    let backup = unsafe { Box::from_raw(raw) };
+    let dest = backup.dest;
+    let source = backup.source;
+    let code = if backup.rc == SQLITE_DONE {
         SQLITE_OK
     } else {
         backup.rc
+    };
+    drop(backup);
+    for db in [dest, source] {
+        if db.is_null() {
+            continue;
+        }
+        // SAFETY: the connection outlives the backup per the C API contract.
+        let handle = unsafe { &mut *db };
+        handle.backups.retain(|entry| *entry != raw);
+        // A connection closed with sqlite3_close_v2 is freed when its last
+        // backup handle goes away.
+        // SAFETY: db is still live (zombie) or an ordinary open connection.
+        unsafe { crate::db::finish_zombie(db) };
     }
+    code
 }

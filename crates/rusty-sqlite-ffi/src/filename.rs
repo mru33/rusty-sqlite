@@ -63,17 +63,38 @@ pub(crate) fn object_parameter(
     Some(value)
 }
 
-/// Looks up the zero-based `index`-th URI parameter name on a filename
+/// Returns a pointer to the value of `name` inside a filename object.
+///
+/// The pointer stays valid until the filename object is destroyed with
+/// [`sqlite3_free_filename`], matching SQLite's ownership contract.
+pub(crate) fn object_parameter_ptr(
+    filename: *const c_char,
+    name: &str,
+) -> Option<Option<*const c_char>> {
+    let parts = lookup(filename)?;
+    let value = parts
+        .params
+        .iter()
+        .find(|(key, _)| key.as_bytes() == name.as_bytes())
+        .map(|(_, value)| value.as_ptr());
+    Some(value)
+}
+
+/// Returns a pointer to the `index`-th parameter name inside a filename
 /// object.
 ///
-/// The outer `Option` has the same meaning as in [`object_parameter`].
-pub(crate) fn object_key(filename: *const c_char, index: usize) -> Option<Option<String>> {
+/// The pointer stays valid until the filename object is destroyed with
+/// [`sqlite3_free_filename`], matching SQLite's ownership contract.
+pub(crate) fn object_key_ptr(
+    filename: *const c_char,
+    index: usize,
+) -> Option<Option<*const c_char>> {
     let parts = lookup(filename)?;
     Some(
         parts
             .params
             .get(index)
-            .map(|(key, _)| String::from_utf8_lossy(key.as_bytes()).into_owned()),
+            .map(|(key, _)| key.as_ptr()),
     )
 }
 

@@ -105,13 +105,11 @@ pub struct sqlite3_stmt {
 impl Drop for sqlite3_stmt {
     fn drop(&mut self) {
         for slot in &mut self.pointers {
-            if let Some((pointer, Some(destructor))) = slot.take()
-                && !pointer.is_null()
-            {
+            if let Some((pointer, destructor)) = slot.take() {
                 // SAFETY: the destructor was registered with this pointer and
                 // runs once, when the binding is replaced or the statement is
                 // finalized.
-                unsafe { destructor(pointer) };
+                unsafe { crate::invoke_destructor(pointer, destructor) };
             }
         }
     }
@@ -183,11 +181,9 @@ impl sqlite3_stmt {
         else {
             return;
         };
-        if let Some((pointer, Some(destructor))) = slot.take()
-            && !pointer.is_null()
-        {
+        if let Some((pointer, destructor)) = slot.take() {
             // SAFETY: see `Drop for sqlite3_stmt`.
-            unsafe { destructor(pointer) };
+            unsafe { crate::invoke_destructor(pointer, destructor) };
         }
     }
 
@@ -1757,9 +1753,13 @@ pub unsafe extern "C" fn sqlite3_bind_pointer(
 ) -> c_int {
     // SAFETY: stmt is NULL or valid per the caller contract.
     let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
+        // SAFETY: SQLite invokes the destructor even when the bind fails.
+        unsafe { crate::invoke_destructor(pointer, destructor) };
         return SQLITE_MISUSE;
     };
     if index < 1 || index > stmt.param_count {
+        // SAFETY: SQLite invokes the destructor even when the bind fails.
+        unsafe { crate::invoke_destructor(pointer, destructor) };
         return SQLITE_RANGE;
     }
     stmt.clear_pointer(index);
@@ -1840,9 +1840,10 @@ pub unsafe extern "C" fn sqlite3_bind_double(
 /// Binds UTF-8 text (`sqlite3_bind_text`).
 ///
 /// `n` is the byte count, or negative to use the NUL terminator. The bytes
-/// are always copied; `destructor` is ignored. A NULL pointer binds NULL.
-/// Non-UTF-8 text is refused with `SQLITE_ERROR` because the engine stores
-/// text as Rust `String`.
+/// are always copied, then a custom `destructor` is invoked (even when the
+/// bind fails), matching SQLite. `SQLITE_STATIC` and `SQLITE_TRANSIENT` are
+/// never invoked and a NULL pointer binds NULL. Non-UTF-8 text is refused
+/// with `SQLITE_ERROR` because the engine stores text as Rust `String`.
 ///
 /// # Safety
 ///
@@ -1855,27 +1856,34 @@ pub unsafe extern "C" fn sqlite3_bind_text(
     index: c_int,
     text: *const c_char,
     n: c_int,
-    _destructor: sqlite3_destructor_type,
+    destructor: sqlite3_destructor_type,
 ) -> c_int {
-    // SAFETY: stmt is NULL or valid per the caller contract.
-    let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
-        return SQLITE_MISUSE;
-    };
-    if text.is_null() {
-        return bind_value(stmt, index, Value::Null);
-    }
-    // SAFETY: text points to readable bytes per the caller contract.
-    let bytes = unsafe {
-        if n < 0 {
-            CStr::from_ptr(text).to_bytes()
-        } else {
-            slice::from_raw_parts(text.cast::<u8>(), n as usize)
+    let result = (|| -> c_int {
+        // SAFETY: stmt is NULL or valid per the caller contract.
+        let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
+            return SQLITE_MISUSE;
+        };
+        if text.is_null() {
+            return bind_value(stmt, index, Value::Null);
         }
-    };
-    match str::from_utf8(bytes) {
-        Ok(text) => bind_value(stmt, index, Value::Text(text.to_owned())),
-        Err(_) => set_error(stmt, SQLITE_ERROR, "bound text is not valid UTF-8"),
-    }
+        // SAFETY: text points to readable bytes per the caller contract.
+        let bytes = unsafe {
+            if n < 0 {
+                CStr::from_ptr(text).to_bytes()
+            } else {
+                slice::from_raw_parts(text.cast::<u8>(), n as usize)
+            }
+        };
+        match str::from_utf8(bytes) {
+            Ok(text) => bind_value(stmt, index, Value::Text(text.to_owned())),
+            Err(_) => set_error(stmt, SQLITE_ERROR, "bound text is not valid UTF-8"),
+        }
+    })();
+    // SAFETY: the bytes were copied (or the bind failed); SQLite's contract
+    // requires the destructor to run even on failure. NULL and SQLITE_TRANSIENT
+    // are excluded by the helper.
+    unsafe { crate::invoke_destructor(text.cast_mut().cast(), destructor) };
+    result
 }
 
 /// Binds UTF-16 text in the platform byte order (`sqlite3_bind_text16`).
@@ -1883,7 +1891,8 @@ pub unsafe extern "C" fn sqlite3_bind_text(
 /// `n` is the byte count, or negative to stop at the first NUL code unit.
 /// The text is converted to UTF-8 and stored through the engine's UTF-8 text
 /// type; invalid surrogate pairs are refused with `SQLITE_ERROR`. The bytes
-/// are copied and `destructor` is ignored, like [`sqlite3_bind_text`].
+/// are copied, then a custom `destructor` is invoked, like
+/// [`sqlite3_bind_text`].
 ///
 /// # Safety
 ///
@@ -1898,43 +1907,48 @@ pub unsafe extern "C" fn sqlite3_bind_text16(
     n: c_int,
     destructor: sqlite3_destructor_type,
 ) -> c_int {
-    // SAFETY: stmt is NULL or valid per the caller contract.
-    let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
-        return SQLITE_MISUSE;
-    };
-    if text.is_null() {
-        return bind_value(stmt, index, Value::Null);
-    }
-    // SAFETY: text points to readable bytes per the caller contract.
-    let bytes = unsafe {
-        if n < 0 {
-            let mut length = 0usize;
-            loop {
-                let unit = slice::from_raw_parts(text.cast::<u8>().add(length), 2);
-                if unit[0] == 0 && unit[1] == 0 {
-                    break;
+    let result = (|| -> c_int {
+        // SAFETY: stmt is NULL or valid per the caller contract.
+        let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
+            return SQLITE_MISUSE;
+        };
+        if text.is_null() {
+            return bind_value(stmt, index, Value::Null);
+        }
+        // SAFETY: text points to readable bytes per the caller contract.
+        let bytes = unsafe {
+            if n < 0 {
+                let mut length = 0usize;
+                loop {
+                    let unit = slice::from_raw_parts(text.cast::<u8>().add(length), 2);
+                    if unit[0] == 0 && unit[1] == 0 {
+                        break;
+                    }
+                    length += 2;
                 }
-                length += 2;
+                slice::from_raw_parts(text.cast::<u8>(), length)
+            } else {
+                slice::from_raw_parts(text.cast::<u8>(), n as usize)
             }
-            slice::from_raw_parts(text.cast::<u8>(), length)
-        } else {
-            slice::from_raw_parts(text.cast::<u8>(), n as usize)
+        };
+        let big_endian = cfg!(target_endian = "big");
+        match utf16_to_utf8(bytes, big_endian) {
+            Some(text) => bind_value(stmt, index, Value::Text(text)),
+            None => set_error(stmt, SQLITE_ERROR, "bound text is not valid UTF-16"),
         }
-    };
-    let big_endian = cfg!(target_endian = "big");
-    match utf16_to_utf8(bytes, big_endian) {
-        Some(text) => {
-            let _ = destructor;
-            bind_value(stmt, index, Value::Text(text))
-        }
-        None => set_error(stmt, SQLITE_ERROR, "bound text is not valid UTF-16"),
-    }
+    })();
+    // SAFETY: the bytes were copied (or the bind failed); run the destructor
+    // per SQLite's bind contract.
+    unsafe { crate::invoke_destructor(text.cast_mut(), destructor) };
+    result
 }
 
 /// Binds a blob (`sqlite3_bind_blob`).
 ///
 /// `n` is the byte count, or negative to use the NUL terminator. The bytes
-/// are always copied; `destructor` is ignored. A NULL pointer binds NULL.
+/// are always copied, then a custom `destructor` is invoked (even when the
+/// bind fails), matching SQLite. `SQLITE_STATIC` and `SQLITE_TRANSIENT` are
+/// never invoked and a NULL pointer binds NULL.
 ///
 /// # Safety
 ///
@@ -1946,24 +1960,30 @@ pub unsafe extern "C" fn sqlite3_bind_blob(
     index: c_int,
     blob: *const c_void,
     n: c_int,
-    _destructor: sqlite3_destructor_type,
+    destructor: sqlite3_destructor_type,
 ) -> c_int {
-    // SAFETY: stmt is NULL or valid per the caller contract.
-    let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
-        return SQLITE_MISUSE;
-    };
-    if blob.is_null() {
-        return bind_value(stmt, index, Value::Null);
-    }
-    // SAFETY: blob points to readable bytes per the caller contract.
-    let bytes = unsafe {
-        if n < 0 {
-            CStr::from_ptr(blob.cast::<c_char>()).to_bytes()
-        } else {
-            slice::from_raw_parts(blob.cast::<u8>(), n as usize)
+    let result = (|| -> c_int {
+        // SAFETY: stmt is NULL or valid per the caller contract.
+        let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
+            return SQLITE_MISUSE;
+        };
+        if blob.is_null() {
+            return bind_value(stmt, index, Value::Null);
         }
-    };
-    bind_value(stmt, index, Value::Blob(bytes.to_vec()))
+        // SAFETY: blob points to readable bytes per the caller contract.
+        let bytes = unsafe {
+            if n < 0 {
+                CStr::from_ptr(blob.cast::<c_char>()).to_bytes()
+            } else {
+                slice::from_raw_parts(blob.cast::<u8>(), n as usize)
+            }
+        };
+        bind_value(stmt, index, Value::Blob(bytes.to_vec()))
+    })();
+    // SAFETY: the bytes were copied (or the bind failed); run the destructor
+    // per SQLite's bind contract.
+    unsafe { crate::invoke_destructor(blob.cast_mut(), destructor) };
+    result
 }
 
 /// Binds a copy of another value (`sqlite3_bind_value`).
@@ -2067,33 +2087,42 @@ pub unsafe extern "C" fn sqlite3_bind_text64(
 ) -> c_int {
     if encoding == crate::SQLITE_UTF8 as u8 {
         let Ok(n) = c_int::try_from(n) else {
+            // SAFETY: the oversized bind fails; SQLite still runs the
+            // destructor.
+            unsafe { crate::invoke_destructor(text.cast_mut().cast(), destructor) };
             return crate::SQLITE_TOOBIG;
         };
         // SAFETY: forwarded contract from the caller.
         return unsafe { sqlite3_bind_text(stmt, index, text, n, destructor) };
     }
-    // SAFETY: stmt is NULL or valid.
-    let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
-        return SQLITE_MISUSE;
-    };
-    if text.is_null() {
-        return bind_value(stmt, index, Value::Null);
-    }
-    let Ok(n) = usize::try_from(n) else {
-        return crate::SQLITE_TOOBIG;
-    };
-    let big_endian = match encoding as c_int {
-        crate::SQLITE_UTF16LE => false,
-        crate::SQLITE_UTF16BE => true,
-        crate::SQLITE_UTF16 => cfg!(target_endian = "big"),
-        _ => return set_error(stmt, SQLITE_ERROR, "unsupported text encoding"),
-    };
-    // SAFETY: text points to n readable bytes per the caller contract.
-    let bytes = unsafe { slice::from_raw_parts(text.cast::<u8>(), n) };
-    match utf16_to_utf8(bytes, big_endian) {
-        Some(text) => bind_value(stmt, index, Value::Text(text)),
-        None => set_error(stmt, SQLITE_ERROR, "bound text is not valid UTF-16"),
-    }
+    let result = (|| -> c_int {
+        // SAFETY: stmt is NULL or valid.
+        let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
+            return SQLITE_MISUSE;
+        };
+        if text.is_null() {
+            return bind_value(stmt, index, Value::Null);
+        }
+        let Ok(n) = usize::try_from(n) else {
+            return crate::SQLITE_TOOBIG;
+        };
+        let big_endian = match encoding as c_int {
+            crate::SQLITE_UTF16LE => false,
+            crate::SQLITE_UTF16BE => true,
+            crate::SQLITE_UTF16 => cfg!(target_endian = "big"),
+            _ => return set_error(stmt, SQLITE_ERROR, "unsupported text encoding"),
+        };
+        // SAFETY: text points to n readable bytes per the caller contract.
+        let bytes = unsafe { slice::from_raw_parts(text.cast::<u8>(), n) };
+        match utf16_to_utf8(bytes, big_endian) {
+            Some(text) => bind_value(stmt, index, Value::Text(text)),
+            None => set_error(stmt, SQLITE_ERROR, "bound text is not valid UTF-16"),
+        }
+    })();
+    // SAFETY: the bytes were copied (or the bind failed); run the destructor
+    // per SQLite's bind contract.
+    unsafe { crate::invoke_destructor(text.cast_mut().cast(), destructor) };
+    result
 }
 
 /// Binds a blob with a 64-bit length (`sqlite3_bind_blob64`).
@@ -2110,6 +2139,8 @@ pub unsafe extern "C" fn sqlite3_bind_blob64(
     destructor: sqlite3_destructor_type,
 ) -> c_int {
     let Ok(n) = c_int::try_from(n) else {
+        // SAFETY: the oversized bind fails; SQLite still runs the destructor.
+        unsafe { crate::invoke_destructor(blob.cast_mut(), destructor) };
         return crate::SQLITE_TOOBIG;
     };
     // SAFETY: forwarded contract from the caller.

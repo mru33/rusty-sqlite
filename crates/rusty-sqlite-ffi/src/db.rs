@@ -118,6 +118,11 @@ pub struct sqlite3 {
     pub(crate) authorizer: Option<(crate::authorize::AuthorizerFn, *mut c_void)>,
     /// Live session objects attached to this connection.
     pub(crate) sessions: Vec<*mut crate::session::sqlite3_session>,
+    /// Live blob handles referring to this connection.
+    pub(crate) blobs: Vec<*mut crate::blob::sqlite3_blob>,
+    /// Live backup handles referring to this connection (as source or
+    /// destination).
+    pub(crate) backups: Vec<*mut crate::backup::sqlite3_backup>,
     /// Whether `sqlite3_load_extension` (and `sqlite3_enable_load_extension`)
     /// enabled the C API loader.
     pub(crate) load_extension_enabled: bool,
@@ -202,10 +207,21 @@ impl sqlite3 {
             metadata_cache: HashMap::new(),
             authorizer: None,
             sessions: Vec::new(),
+            blobs: Vec::new(),
+            backups: Vec::new(),
             load_extension_enabled: false,
             load_extension_sql_enabled: false,
             extension_handles: Vec::new(),
         }
+    }
+
+    /// Whether any live handle (statement, blob, backup or session) still
+    /// refers to this connection.
+    pub(crate) fn has_live_handles(&self) -> bool {
+        !self.stmts.is_null()
+            || !self.sessions.is_empty()
+            || !self.blobs.is_empty()
+            || !self.backups.is_empty()
     }
 
     /// Frees the cached filename object, if any.
@@ -538,7 +554,8 @@ pub unsafe extern "C" fn sqlite3_open16(
 }
 
 /// Frees a connection that was marked as a zombie by
-/// [`sqlite3_close_v2`], once its last statement is gone.
+/// [`sqlite3_close_v2`], once its last statement, blob, backup and session
+/// handle is gone.
 ///
 /// # Safety
 ///
@@ -549,7 +566,7 @@ pub(crate) unsafe fn finish_zombie(db: *mut sqlite3) {
     }
     // SAFETY: db is a live handle per the caller contract.
     let handle = unsafe { &mut *db };
-    if !handle.zombie || !handle.stmts.is_null() {
+    if !handle.zombie || handle.has_live_handles() {
         return;
     }
     handle.trace(
@@ -558,15 +575,15 @@ pub(crate) unsafe fn finish_zombie(db: *mut sqlite3) {
         std::ptr::null_mut(),
     );
     // SAFETY: the connection is unreachable from C after close_v2 and has no
-    // statements left, so this is the single owning Box.
+    // live handles left, so this is the single owning Box.
     drop(unsafe { Box::from_raw(db) });
 }
 
 /// Closes a connection and frees it (`sqlite3_close`).
 ///
 /// Returns `SQLITE_BUSY` and leaves the connection open when there are
-/// unfinalized statements, like SQLite. Returns `SQLITE_OK` for a NULL
-/// handle.
+/// unfinalized statements, open blob handles, unfinished backups or live
+/// sessions, like SQLite. Returns `SQLITE_OK` for a NULL handle.
 ///
 /// # Safety
 ///
@@ -579,7 +596,7 @@ pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
     }
     // SAFETY: db is a live handle per the caller contract.
     let handle = unsafe { &mut *db };
-    if !handle.stmts.is_null() {
+    if handle.has_live_handles() {
         handle.set_error(
             SQLITE_BUSY,
             "unable to close due to unfinalized statements or unfinished backups",
@@ -591,14 +608,14 @@ pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
         db.cast(),
         std::ptr::null_mut(),
     );
-    // SAFETY: db came from Box::into_raw, has no live statements, and is
+    // SAFETY: db came from Box::into_raw, has no live handles, and is
     // closed once per contract.
     drop(unsafe { Box::from_raw(db) });
     SQLITE_OK
 }
 
-/// Closes a connection, deferring the actual free until all statements are
-/// finalized (`sqlite3_close_v2`).
+/// Closes a connection, deferring the actual free until all statements,
+/// blobs, backups and sessions are gone (`sqlite3_close_v2`).
 ///
 /// # Safety
 ///
@@ -611,7 +628,7 @@ pub unsafe extern "C" fn sqlite3_close_v2(db: *mut sqlite3) -> c_int {
     }
     // SAFETY: db is a live handle per the caller contract.
     let handle = unsafe { &mut *db };
-    if !handle.stmts.is_null() {
+    if handle.has_live_handles() {
         handle.zombie = true;
         return SQLITE_OK;
     }

@@ -7,11 +7,15 @@ use std::ptr;
 
 use rusty_sqlite_ffi::{
     SQLITE_DBSTATUS_CACHE_MISS, SQLITE_DBSTATUS_CACHE_USED, SQLITE_DBSTATUS_STMT_USED,
-    SQLITE_ERROR, SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_VFSNAME,
-    SQLITE_LOCK_EXCLUSIVE, SQLITE_LOCK_NONE, SQLITE_NOTFOUND, SQLITE_OK, SQLITE_ROW, sqlite3,
-    sqlite3_autovacuum_pages, sqlite3_close, sqlite3_column_int64, sqlite3_db_cacheflush,
-    sqlite3_db_status, sqlite3_exec, sqlite3_file_control, sqlite3_finalize, sqlite3_free,
-    sqlite3_open, sqlite3_prepare_v2, sqlite3_setlk_timeout, sqlite3_step, sqlite3_stmt,
+    SQLITE_ERROR, SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_LAST_ERRNO, SQLITE_FCNTL_LOCKSTATE,
+    SQLITE_FCNTL_MMAP_SIZE, SQLITE_FCNTL_OVERWRITE, SQLITE_FCNTL_PERSIST_WAL,
+    SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_SYNC, SQLITE_FCNTL_SYNC_OMITTED,
+    SQLITE_FCNTL_TEMPFILENAME, SQLITE_FCNTL_TEMPNAME, SQLITE_FCNTL_VFSNAME,
+    SQLITE_FCNTL_WAL_BLOCK, SQLITE_FCNTL_WAL_BLOCK_SIZE, SQLITE_LOCK_EXCLUSIVE, SQLITE_LOCK_NONE,
+    SQLITE_NOTFOUND, SQLITE_OK, SQLITE_ROW, sqlite3, sqlite3_autovacuum_pages, sqlite3_close,
+    sqlite3_column_int64, sqlite3_db_cacheflush, sqlite3_db_status, sqlite3_exec,
+    sqlite3_file_control, sqlite3_finalize, sqlite3_free, sqlite3_open, sqlite3_prepare_v2,
+    sqlite3_setlk_timeout, sqlite3_step, sqlite3_stmt,
 };
 
 fn c(text: &str) -> CString {
@@ -235,6 +239,21 @@ fn db_status_reports_cache_and_statement_memory() {
 
 #[test]
 fn file_controls_and_cache_flush() {
+    // Constants match SQLite 3.55's sqlite3.h.
+    assert_eq!(SQLITE_FCNTL_LOCKSTATE, 1);
+    assert_eq!(SQLITE_FCNTL_LAST_ERRNO, 4);
+    assert_eq!(SQLITE_FCNTL_SIZE_HINT, 5);
+    assert_eq!(SQLITE_FCNTL_FILE_POINTER, 7);
+    assert_eq!(SQLITE_FCNTL_SYNC_OMITTED, 8);
+    assert_eq!(SQLITE_FCNTL_PERSIST_WAL, 10);
+    assert_eq!(SQLITE_FCNTL_OVERWRITE, 11);
+    assert_eq!(SQLITE_FCNTL_VFSNAME, 12);
+    assert_eq!(SQLITE_FCNTL_TEMPFILENAME, 16);
+    assert_eq!(SQLITE_FCNTL_TEMPNAME, 16);
+    assert_eq!(SQLITE_FCNTL_MMAP_SIZE, 18);
+    assert_eq!(SQLITE_FCNTL_SYNC, 21);
+    assert_eq!(SQLITE_FCNTL_WAL_BLOCK, 24);
+    assert_eq!(SQLITE_FCNTL_WAL_BLOCK_SIZE, 24);
     let path = temp_db_path("file");
     let name = c(path.to_str().unwrap());
     // SAFETY: handles come from the API and pointers are to live locals.
@@ -259,17 +278,20 @@ fn file_controls_and_cache_flush() {
         );
         assert!((SQLITE_LOCK_NONE..=SQLITE_LOCK_EXCLUSIVE).contains(&lock_state));
 
-        let mut descriptor: c_int = -1;
+        // FILE_POINTER expects a `sqlite3_file*` slot; since no sqlite3_file
+        // exists here the op is reported unsupported and the slot is untouched.
+        let sentinel = ptr::dangling_mut::<c_char>();
+        let mut file_pointer: *mut c_char = sentinel;
         assert_eq!(
             sqlite3_file_control(
                 db,
                 c("main").as_ptr(),
                 SQLITE_FCNTL_FILE_POINTER,
-                (&raw mut descriptor).cast::<c_void>(),
+                (&raw mut file_pointer).cast::<c_void>(),
             ),
-            SQLITE_OK
+            SQLITE_NOTFOUND
         );
-        assert!(descriptor >= 0);
+        assert_eq!(file_pointer, sentinel);
 
         // VFSNAME returns a string the caller frees.
         let mut vfsname: *mut c_char = ptr::null_mut();
