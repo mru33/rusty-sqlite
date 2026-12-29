@@ -131,7 +131,7 @@ Six SQLite compile options remain intentionally absent because their real subsys
   - `CAST(blob AS TEXT)` and `BLOB || TEXT` cannot represent invalid UTF-8 text losslessly because `Value::Text` is a Rust `String` (tracked by one ignored differential test).
   - Live-process WAL byte-range lock interoperability with a `sqlite3` process is not implemented.
 Foreign `-shm` files are left untouched and opened read-only; see [Locking and WAL interoperability](#locking-and-wal-interoperability).
-  - Some C ABI symbols are compatibility stubs or partial surfaces (e.g. VFS registration, loadable extensions, snapshot hooks, rtree geometry callbacks, nonzero subtype propagation).
+  - Some C ABI symbols remain compatibility stubs or partial surfaces (e.g. VFS registration, snapshot hooks, rtree geometry callbacks, pointer values, nonzero subtype propagation, dynamic user-defined aggregates/windows).
 - Long-tail SQLite edge cases may still differ; differential tests are the acceptance mechanism.
 - **SQLLogicTest corpus:** the official corpus is optional (`scripts/fetch-slt.sh`; run with `SLT_CORPUS=1`).
 See [Testing](#testing).
