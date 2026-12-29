@@ -1269,6 +1269,20 @@ impl RawField<'_> {
     pub fn decode(&self, encoding: TextEncoding) -> Result<Value> {
         decode(self.serial_type, self.bytes, encoding)
     }
+
+    /// Returns the integer value of an INTEGER field without building a
+    /// [`Value`].
+    ///
+    /// Returns `None` for NULL, REAL, TEXT and BLOB fields.
+    #[inline]
+    pub fn integer(&self) -> Option<i64> {
+        match self.serial_type {
+            1..=6 => Some(read_signed_be(self.bytes)),
+            8 => Some(0),
+            9 => Some(1),
+            _ => None,
+        }
+    }
 }
 
 /// Decodes only the requested fields of a record payload, assuming UTF-8
@@ -1568,11 +1582,31 @@ where
 ///
 /// The whole record is validated, including fields after `field`.
 pub fn raw_field<'a>(payload: &'a [u8], field: usize) -> Result<Option<RawField<'a>>> {
+    let (header_size, varint_len) = read_header_size(payload)?;
+    let payload_len = payload.len();
+    let mut header = varint_len;
+    let mut body = header_size;
+    let mut index = 0usize;
     let mut found = None;
-    visit_fields(payload, &[FieldTarget { field, out: 0 }], |_, raw| {
-        found = Some(raw);
-        Ok(())
-    })?;
+    while header < header_size {
+        let (serial_type, len) = read_serial_type(payload, header, header_size)?;
+        header += len;
+        let Some(end) = body.checked_add(serial_size(serial_type)) else {
+            return Err(Error::InvalidDatabase("record body size overflow"));
+        };
+        if end > payload_len {
+            return Err(Error::InvalidDatabase("record body truncated"));
+        }
+        if index == field {
+            found = Some(RawField {
+                field: index,
+                serial_type,
+                bytes: &payload[body..end],
+            });
+        }
+        body = end;
+        index += 1;
+    }
     Ok(found)
 }
 
@@ -2656,6 +2690,11 @@ mod tests {
                     "{encoding:?} field {field}"
                 );
                 assert_eq!(raw.decode(encoding).unwrap(), *expected);
+                let expected_integer = match expected {
+                    Value::Integer(integer) => Some(*integer),
+                    _ => None,
+                };
+                assert_eq!(raw.integer(), expected_integer);
                 assert_eq!(raw.is_null(), matches!(expected, Value::Null));
                 assert_eq!(raw.is_blob(), matches!(expected, Value::Blob(_)));
                 assert_eq!(raw.is_text(), matches!(expected, Value::Text(_)));

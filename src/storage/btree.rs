@@ -171,28 +171,180 @@ impl PageHeader {
     /// Every check is bounded, so a corrupt page always yields an error
     /// rather than a panic or an unbounded walk.
     pub(crate) fn validate(self, page: &[u8], usable: u32) -> Result<()> {
-        let mut ignored = Vec::new();
-        self.validate_impl::<false>(page, usable, &mut ignored)
+        self.validate_impl(page, usable)
     }
 
     /// Like [`PageHeader::validate`], also returning the parsed cells of a
     /// table leaf page so the cursor can read them without parsing twice.
+    ///
+    /// This is the table leaf specialization of [`Self::validate_impl`]: it
+    /// performs the same checks in the same order, with the page constants
+    /// hoisted out of the per-cell loop and the cell metadata built directly.
     fn validate_table_leaf_cells(
         self,
         page: &[u8],
         usable: u32,
     ) -> Result<Vec<TableCell>> {
-        let mut cells = Vec::with_capacity(self.n_cells);
-        self.validate_impl::<true>(page, usable, &mut cells)?;
+        let usable_len = usize::try_from(usable)
+            .map_err(|_| Error::InvalidDatabase("usable size does not fit in memory"))?;
+        if usable_len > page.len() || usable_len < 4 {
+            return Err(Error::InvalidDatabase("usable size out of range"));
+        }
+        let mut freeblock = self.first_freeblock;
+        while freeblock != 0 {
+            if freeblock < self.cell_first || freeblock + 4 > usable_len {
+                return Err(Error::InvalidDatabase("freeblock out of range"));
+            }
+            let next = usize::from(read_be_u16(page, freeblock)?);
+            let size = usize::from(read_be_u16(page, freeblock + 2)?);
+            if size < 4 || freeblock + size > usable_len {
+                return Err(Error::InvalidDatabase("freeblock size out of range"));
+            }
+            if next != 0 && (next <= freeblock || next + 4 > usable_len) {
+                return Err(Error::InvalidDatabase("freeblock chain is not ordered"));
+            }
+            freeblock = next;
+        }
+        if self.n_cells == 0 {
+            return Ok(Vec::new());
+        }
+        let mut cells = take_cell_buffer(self.n_cells);
+        let max_local = usable.saturating_sub(35) as usize;
+        let page_len = page.len();
+        let cell_first = self.cell_first;
+        let content_start = self.content_start;
+        // `PageHeader::parse` checked that the whole pointer array fits.
+        let pointer_start = self.cell_pointers;
+        let pointer_array = &page[pointer_start..pointer_start + self.n_cells * 2];
+        // Overlap detection tracks whether cells are laid out in monotonic
+        // address order as they are walked. Ordinary pages are strictly
+        // descending (SQLite appends cells from the end of the page), which
+        // needs no bitmap at all; only pages whose cells are not monotonic
+        // fall back to marking the occupied bytes.
+        let mut monotonic = true;
+        let mut ordered = false;
+        // 0 until two cells have been seen, then 1 for ascending address
+        // order and -1 for descending.
+        let mut direction = 0i8;
+        let mut prev_start = 0usize;
+        let mut prev_end = 0usize;
+        for slot in pointer_array.chunks_exact(2) {
+            let pointer = usize::from(u16::from_be_bytes([slot[0], slot[1]]));
+            if pointer < cell_first {
+                return Err(Error::InvalidDatabase(
+                    "cell pointer overlaps the page header",
+                ));
+            }
+            if pointer >= page_len {
+                return Err(Error::InvalidDatabase("cell pointer out of range"));
+            }
+            if pointer < content_start {
+                return Err(Error::InvalidDatabase(
+                    "cell starts before the content area",
+                ));
+            }
+            let cell = &page[pointer..];
+            let (payload_len, len_len) = read_cell_varint(cell)?;
+            let (rowid, rowid_len) = read_cell_varint(&cell[len_len..])?;
+            let payload_len = usize::try_from(payload_len)
+                .map_err(|_| Error::InvalidDatabase("payload length does not fit in memory"))?;
+            let local = if payload_len <= max_local {
+                payload_len
+            } else {
+                local_payload_size(usable, payload_len)
+            };
+            let overflow = if local < payload_len { 4 } else { 0 };
+            let header_len = len_len + rowid_len;
+            let len = len_len
+                .checked_add(rowid_len)
+                .and_then(|total| total.checked_add(local))
+                .and_then(|total| total.checked_add(overflow))
+                .ok_or(Error::InvalidDatabase("cell too large"))?;
+            let data_offset = pointer + header_len;
+            debug_assert!(data_offset <= CELL_DATA_MASK as usize);
+            debug_assert!(header_len <= 0x1f);
+            cells.push(TableCell {
+                rowid: rowid.cast_signed(),
+                packed: (data_offset as u32) | ((header_len as u32) << CELL_DATA_BITS),
+                payload_len: u32::try_from(payload_len).unwrap_or(u32::MAX),
+            });
+            let end = pointer
+                .checked_add(len)
+                .ok_or(Error::InvalidDatabase("cell too large"))?;
+            if end > usable_len {
+                return Err(Error::InvalidDatabase("cell extends past the usable page"));
+            }
+            if monotonic {
+                if !ordered {
+                    ordered = true;
+                    prev_start = pointer;
+                    prev_end = end;
+                } else if direction == 0 {
+                    if end <= prev_start {
+                        direction = -1;
+                    } else if pointer >= prev_end {
+                        direction = 1;
+                    } else {
+                        monotonic = false;
+                    }
+                    prev_start = pointer;
+                    prev_end = end;
+                } else if direction < 0 {
+                    if end <= prev_start {
+                        prev_start = pointer;
+                        prev_end = end;
+                    } else {
+                        monotonic = false;
+                    }
+                } else if pointer >= prev_end {
+                    prev_start = pointer;
+                    prev_end = end;
+                } else {
+                    monotonic = false;
+                }
+            }
+        }
+        if !monotonic {
+            let words = usable_len.div_ceil(64);
+            let mut stack_bitmap = [0_u64; 64];
+            let mut heap_bitmap = Vec::new();
+            let occupied: &mut [u64] = if words <= stack_bitmap.len() {
+                &mut stack_bitmap[..words]
+            } else {
+                heap_bitmap.resize(words, 0);
+                &mut heap_bitmap
+            };
+            let mut overlap = false;
+            for cell in &cells {
+                let start = cell.data_offset() - cell.header_len();
+                let payload_len = if cell.payload_len == u32::MAX {
+                    let bytes = &page[start..];
+                    let (length, length_len) = read_cell_varint(bytes)?;
+                    let _ = read_cell_varint(&bytes[length_len..])?;
+                    usize::try_from(length)
+                        .map_err(|_| Error::InvalidDatabase("payload length does not fit in memory"))?
+                } else {
+                    cell.payload_len as usize
+                };
+                let local = if payload_len <= max_local {
+                    payload_len
+                } else {
+                    local_payload_size(usable, payload_len)
+                };
+                let overflow = if local < payload_len { 4 } else { 0 };
+                let end = cell.data_offset() + local + overflow;
+                if mark_occupied(occupied, start, end) {
+                    overlap = true;
+                }
+            }
+            if overlap {
+                return Err(Error::InvalidDatabase("b-tree cells overlap"));
+            }
+        }
         Ok(cells)
     }
 
-    fn validate_impl<const COLLECT: bool>(
-        self,
-        page: &[u8],
-        usable: u32,
-        cells: &mut Vec<TableCell>,
-    ) -> Result<()> {
+    fn validate_impl(self, page: &[u8], usable: u32) -> Result<()> {
         let usable_len = usize::try_from(usable)
             .map_err(|_| Error::InvalidDatabase("usable size does not fit in memory"))?;
         if usable_len > page.len() || usable_len < 4 {
@@ -261,7 +413,7 @@ impl PageHeader {
                 PAGE_LEAF_TABLE => {
                     let (payload_len, len_len) = read_cell_varint(cell)?;
                     let rest = &cell[len_len..];
-                    let (rowid, rowid_len) = read_cell_varint(rest)?;
+                    let (_, rowid_len) = read_cell_varint(rest)?;
                     let payload_len = usize::try_from(payload_len).map_err(|_| {
                         Error::InvalidDatabase("payload length does not fit in memory")
                     })?;
@@ -276,14 +428,6 @@ impl PageHeader {
                         .and_then(|total| total.checked_add(local))
                         .and_then(|total| total.checked_add(overflow))
                         .ok_or(Error::InvalidDatabase("cell too large"))?;
-                    if COLLECT {
-                        cells.push(TableCell {
-                            header_len: len_len + rowid_len,
-                            data_offset: pointer + len_len + rowid_len,
-                            payload_len,
-                            rowid: rowid.cast_signed(),
-                        });
-                    }
                     len
                 }
                 PAGE_INTERIOR_TABLE => {
@@ -321,15 +465,44 @@ impl PageHeader {
 /// `Rc`, can never hit a stale validation result.
 const VALIDATED_PAGE_CACHE_LEN: usize = 16;
 
+/// Number of low bits in [`TableCell::packed`] reserved for the payload
+/// offset. SQLite pages are at most 64 KiB, so 27 bits hold any offset while
+/// the remaining 5 bits hold the cell header length (two varints, at most 18
+/// bytes).
+const CELL_DATA_BITS: u32 = 27;
+const CELL_DATA_MASK: u32 = (1 << CELL_DATA_BITS) - 1;
+
 /// Parsed location and value of one table leaf cell, produced while the page
 /// is validated so the cursor does not parse the cell header twice.
+///
+/// Kept to 16 bytes so a full page of cells stays compact in the validation
+/// cache and is cheap to build.
 #[derive(Debug, Clone, Copy)]
 struct TableCell {
-    header_len: usize,
-    /// Offset of the local payload bytes within the page.
-    data_offset: usize,
-    payload_len: usize,
     rowid: i64,
+    /// Low bits: offset of the local payload bytes within the page.
+    /// High bits: length of the cell header preceding those bytes.
+    packed: u32,
+    /// Payload length, saturated to `u32::MAX` when it does not fit; the
+    /// overflow slow path re-reads it from the cell header.
+    payload_len: u32,
+}
+
+impl TableCell {
+    #[inline]
+    fn data_offset(self) -> usize {
+        (self.packed & CELL_DATA_MASK) as usize
+    }
+
+    #[inline]
+    fn header_len(self) -> usize {
+        (self.packed >> CELL_DATA_BITS) as usize
+    }
+
+    #[inline]
+    fn payload_len(self) -> usize {
+        self.payload_len as usize
+    }
 }
 
 struct ValidatedPage {
@@ -341,6 +514,41 @@ struct ValidatedPage {
 
 thread_local! {
     static VALIDATED_PAGES: RefCell<Vec<ValidatedPage>> = const { RefCell::new(Vec::new()) };
+    static CELL_BUFFERS: RefCell<Vec<Vec<TableCell>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Number of recycled cell metadata buffers kept per thread.
+const CELL_BUFFER_POOL_LEN: usize = 4;
+
+fn take_cell_buffer(capacity: usize) -> Vec<TableCell> {
+    let mut buffer = CELL_BUFFERS
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_default();
+    buffer.clear();
+    if buffer.capacity() < capacity {
+        buffer.reserve(capacity);
+    }
+    buffer
+}
+
+fn recycle_cell_buffer(mut buffer: Vec<TableCell>) {
+    buffer.clear();
+    CELL_BUFFERS.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < CELL_BUFFER_POOL_LEN {
+            pool.push(buffer);
+        }
+    });
+}
+
+/// Returns an evicted cache entry's cell buffer to the pool when this entry
+/// still owns it.
+fn recycle_validated_entry(entry: ValidatedPage) {
+    if let Some(cells) = entry.cells
+        && let Ok(buffer) = Rc::try_unwrap(cells)
+    {
+        recycle_cell_buffer(buffer);
+    }
 }
 
 fn validate_page(page: &Rc<Vec<u8>>, pgno: u32, header: PageHeader, usable: u32) -> Result<()> {
@@ -363,7 +571,8 @@ fn validate_page(page: &Rc<Vec<u8>>, pgno: u32, header: PageHeader, usable: u32)
     VALIDATED_PAGES.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() >= VALIDATED_PAGE_CACHE_LEN {
-            cache.remove(0);
+            let evicted = cache.remove(0);
+            recycle_validated_entry(evicted);
         }
         cache.push(ValidatedPage {
             page: Rc::clone(page),
@@ -409,7 +618,8 @@ fn validate_table_leaf_page(
             return;
         }
         if cache.len() >= VALIDATED_PAGE_CACHE_LEN {
-            cache.remove(0);
+            let evicted = cache.remove(0);
+            recycle_validated_entry(evicted);
         }
         cache.push(ValidatedPage {
             page: Rc::clone(page),
@@ -425,19 +635,31 @@ fn validate_table_leaf_page(
 /// them were already marked.
 #[inline]
 fn mark_occupied(occupied: &mut [u64], start: usize, end: usize) -> bool {
-    let mut pos = start;
-    let mut overlap = false;
-    while pos < end {
-        let word = pos / 64;
-        let bit = pos % 64;
-        let take = (64 - bit).min(end - pos);
-        let mask = (u64::MAX >> (64 - take)) << bit;
-        if occupied[word] & mask != 0 {
-            overlap = true;
-        }
-        occupied[word] |= mask;
-        pos += take;
+    if start >= end {
+        return false;
     }
+    let mut word = start >> 6;
+    let start_bit = start & 63;
+    let last_word = (end - 1) >> 6;
+    let end_bit = ((end - 1) & 63) + 1;
+    if word == last_word {
+        let mask = (u64::MAX >> (64 - (end_bit - start_bit))) << start_bit;
+        let overlap = occupied[word] & mask != 0;
+        occupied[word] |= mask;
+        return overlap;
+    }
+    let first_mask = u64::MAX << start_bit;
+    let mut overlap = occupied[word] & first_mask != 0;
+    occupied[word] |= first_mask;
+    word += 1;
+    while word < last_word {
+        overlap |= occupied[word] == u64::MAX;
+        occupied[word] = u64::MAX;
+        word += 1;
+    }
+    let last_mask = u64::MAX >> (64 - end_bit);
+    overlap |= occupied[word] & last_mask != 0;
+    occupied[word] |= last_mask;
     overlap
 }
 
@@ -906,30 +1128,27 @@ impl<'p> Cursor<'p> {
             // Fast path for the current validated table leaf: the cell
             // metadata and its payload offset were computed once when the
             // page was validated.
-            if self.table_cells.is_some() {
-                let index = self.table_index;
-                let cell_count = self.table_cells.as_ref().map_or(0, |cells| cells.len());
-                if index >= cell_count {
-                    self.table_page = None;
-                    self.table_cells = None;
-                    self.table_index = 0;
-                    self.stack.pop();
-                    continue;
-                }
-                self.table_index = index + 1;
-                let cell_info = self.table_cells.as_ref().expect("checked above")[index];
+            if let Some(cell_info) = self
+                .table_cells
+                .as_deref()
+                .and_then(|cells| cells.get(self.table_index))
+                .copied()
+            {
+                self.table_index += 1;
                 let page_bytes = self
                     .table_page
                     .as_ref()
                     .expect("table leaf cells require a page")
                     .as_slice();
-                if cell_info.payload_len <= self.max_local {
-                    let end = cell_info.data_offset + cell_info.payload_len;
-                    if let Some(payload) = page_bytes.get(cell_info.data_offset..end) {
+                let data_offset = cell_info.data_offset();
+                let payload_len = cell_info.payload_len();
+                if payload_len <= self.max_local {
+                    let end = data_offset + payload_len;
+                    if let Some(payload) = page_bytes.get(data_offset..end) {
                         return Some(Ok((cell_info.rowid, Cow::Borrowed(payload))));
                     }
                 }
-                let start = cell_info.data_offset - cell_info.header_len;
+                let start = data_offset - cell_info.header_len();
                 let Some(cell_bytes) = page_bytes.get(start..) else {
                     return Some(Err(Error::InvalidDatabase(
                         "cell pointer out of range",
@@ -940,6 +1159,13 @@ impl<'p> Cursor<'p> {
                     self.usable,
                     cell_bytes,
                 ));
+            }
+            if self.table_cells.is_some() {
+                self.table_page = None;
+                self.table_cells = None;
+                self.table_index = 0;
+                self.stack.pop();
+                continue;
             }
 
             let top = match self.stack.last_mut() {
@@ -1552,6 +1778,58 @@ mod tests {
         }
         let header = PageHeader::parse(&page, 2).unwrap();
         assert!(header.validate(&page, 512).is_ok());
+    }
+
+    fn leaf_page_with_cells(pointers: &[u16]) -> Vec<u8> {
+        let mut page = vec![0_u8; 512];
+        page[0] = PAGE_LEAF_TABLE;
+        page[3..5].copy_from_slice(&u16::try_from(pointers.len()).unwrap().to_be_bytes());
+        page[5..7].copy_from_slice(&400_u16.to_be_bytes());
+        for (slot, &pointer) in pointers.iter().enumerate() {
+            page[8 + slot * 2..10 + slot * 2].copy_from_slice(&pointer.to_be_bytes());
+            let start = usize::from(pointer);
+            // Three-byte cell: payload length 1, rowid slot+1, one body byte.
+            page[start] = 1;
+            page[start + 1] = u8::try_from(slot + 1).unwrap();
+            page[start + 2] = b'A';
+        }
+        page
+    }
+
+    #[test]
+    fn table_leaf_cell_validation_matches_generic_validation() {
+        // Descending addresses are SQLite's normal layout, ascending and
+        // non-monotonic pages must be accepted too, and overlaps must be
+        // rejected with the same message from both validation paths.
+        let cases: &[(&[u16], bool)] = &[
+            (&[410, 404, 400], true),
+            (&[400, 404, 410], true),
+            (&[404, 400, 410], true),
+            (&[406, 403, 400], true),
+            (&[400, 402, 406], false),
+            (&[404, 402], false),
+            (&[406, 400, 402], false),
+        ];
+        for &(pointers, expected_ok) in cases {
+            let page = leaf_page_with_cells(pointers);
+            let header = PageHeader::parse(&page, 2).unwrap();
+            let generic = header.validate(&page, 512).map_err(|err| err.to_string());
+            let cells = header
+                .validate_table_leaf_cells(&page, 512)
+                .map(|cells| cells.len())
+                .map_err(|err| err.to_string());
+            match generic {
+                Ok(()) => {
+                    assert!(expected_ok, "generic validation unexpectedly accepted {pointers:?}");
+                    assert_eq!(cells, Ok(pointers.len()));
+                }
+                Err(message) => {
+                    assert!(!expected_ok, "generic validation rejected {pointers:?}: {message}");
+                    assert_eq!(message, "invalid database: b-tree cells overlap");
+                    assert_eq!(cells, Err(message));
+                }
+            }
+        }
     }
 
     #[test]
