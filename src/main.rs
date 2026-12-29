@@ -650,7 +650,7 @@ fn run_statement_inner(
         let statement = statement.trim_start();
         let use_rowid_count_fast_path = settings.first_statement;
         settings.first_statement = false;
-        if use_rowid_count_fast_path {
+        if use_rowid_count_fast_path && may_be_rowid_count(statement) {
             match executor::try_execute_rowid_count_sql(pager, statement) {
                 Ok(Some(result)) => {
                     printed_any = true;
@@ -659,7 +659,7 @@ fn run_statement_inner(
                             b"</PRE>\n<TABLE border='1' cellspacing='0' cellpadding='2'>\n",
                         );
                     }
-                    cli::modes::print_result(&result, &settings.mode, settings.titles_override);
+                    print_result_fast(&result, settings);
                     if settings.www_active {
                         write_stdout(b"</TABLE>\n<PRE>");
                     }
@@ -720,7 +720,7 @@ fn run_statement_inner(
                 executor::StreamingOutcome::Buffered(result) => {
                     printed_any = true;
                     // `stream_list` excludes .www and EXPLAIN output.
-                    cli::modes::print_result(&result, &settings.mode, settings.titles_override);
+                    print_result_fast(&result, settings);
                 }
             }
             continue;
@@ -742,7 +742,7 @@ fn run_statement_inner(
             if explain && !result.columns.is_empty() {
                 print_explain(&result);
             } else {
-                cli::modes::print_result(&result, &settings.mode, settings.titles_override);
+                print_result_fast(&result, settings);
             }
             if settings.www_active {
                 write_stdout(b"</TABLE>\n<PRE>");
@@ -764,6 +764,64 @@ fn starts_with_ascii_ignore_case(text: &str, prefix: &[u8]) -> bool {
             .iter()
             .zip(prefix)
             .all(|(left, right)| left.eq_ignore_ascii_case(right))
+}
+
+/// Cheap pre-check for the rowid-range count fast path: it only matches a
+/// SELECT whose text mentions `count`. Skipping the tokenizer for every other
+/// first statement avoids building a token vector just to discard it.
+fn may_be_rowid_count(sql: &str) -> bool {
+    starts_with_ascii_ignore_case(sql, b"select")
+        && contains_ascii_ignore_case(sql, "count")
+}
+
+/// Whether default list output renders an integer result as just the number
+/// and a newline, matching `cli::modes::print_result` byte for byte.
+fn plain_list_integer_output(settings: &Settings) -> bool {
+    settings.titles_override.is_none()
+        && settings.mode.mode == Mode::List
+        && settings.mode.text == cli::modes::TextEncoding::Plain
+        && settings.mode.titles == Titles::No
+        && settings.mode.char_limit <= 0
+        && !settings.mode.row_count
+        && settings.mode.ifmt.is_none()
+        && (settings.mode.row_separator_null || settings.mode.row_separator == "\n")
+}
+
+/// Formats one integer and a trailing newline into `buffer` without
+/// allocating.
+fn integer_line(value: i64, buffer: &mut [u8; 24]) -> &[u8] {
+    let mut index = buffer.len() - 1;
+    buffer[index] = b'\n';
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    loop {
+        index -= 1;
+        buffer[index] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if negative {
+        index -= 1;
+        buffer[index] = b'-';
+    }
+    &buffer[index..]
+}
+
+/// Renders one result, shortcutting the common single-integer default list
+/// case to avoid the generic encoder and row buffers.
+fn print_result_fast(result: &executor::QueryResult, settings: &Settings) {
+    if plain_list_integer_output(settings)
+        && result.columns.len() == 1
+        && let [row] = result.rows.as_slice()
+        && let [Value::Integer(value)] = row.as_slice()
+    {
+        let mut buffer = [0u8; 24];
+        write_stdout(integer_line(*value, &mut buffer));
+        return;
+    }
+    cli::modes::print_result(result, &settings.mode, settings.titles_override);
 }
 
 /// Whether `sql` is trivially a single statement, allowing the statement
@@ -7155,5 +7213,44 @@ mod tests {
         settings.mode.text = cli::modes::TextEncoding::Plain;
         settings.mode.mode = Mode::Csv;
         assert!(!stream_list_enabled(&settings, false));
+    }
+
+    #[test]
+    fn plain_list_integer_output_only_for_default_list_settings() {
+        let mut settings = Settings::default();
+        assert!(plain_list_integer_output(&settings));
+        settings.mode.titles = Titles::Yes;
+        assert!(!plain_list_integer_output(&settings));
+        settings.mode.titles = Titles::No;
+        settings.mode.row_count = true;
+        assert!(!plain_list_integer_output(&settings));
+        settings.mode.row_count = false;
+        settings.mode.char_limit = 1;
+        assert!(!plain_list_integer_output(&settings));
+        settings.mode.char_limit = 0;
+        settings.mode.row_separator = "|".to_owned();
+        assert!(!plain_list_integer_output(&settings));
+        settings.mode.row_separator = "\n".to_owned();
+        settings.mode.row_separator_null = true;
+        assert!(plain_list_integer_output(&settings));
+        settings.mode.row_separator_null = false;
+        settings.titles_override = Some(Titles::No);
+        assert!(!plain_list_integer_output(&settings));
+    }
+
+    #[test]
+    fn integer_line_formats_extremes_without_allocation() {
+        let mut buffer = [0u8; 24];
+        assert_eq!(integer_line(0, &mut buffer), b"0\n");
+        assert_eq!(integer_line(1001, &mut buffer), b"1001\n");
+        assert_eq!(integer_line(-42, &mut buffer), b"-42\n");
+        assert_eq!(
+            integer_line(i64::MIN, &mut buffer),
+            b"-9223372036854775808\n"
+        );
+        assert_eq!(
+            integer_line(i64::MAX, &mut buffer),
+            b"9223372036854775807\n"
+        );
     }
 }
