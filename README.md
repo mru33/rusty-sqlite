@@ -204,7 +204,7 @@ Known C ABI limits:
 
 ## Performance (baseline)
 
-Measured 2026-12-29 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` on commit `2a96a16` (release build, 100k rows, same process-per-query model as oracle; both on same machine, load average 5.23). Storage measured by building the same 100k-row table in each engine.
+Measured 2026-12-29 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (release build, 100k rows, same process-per-query model as oracle; both on same machine, load average 5.23). Storage measured by building the same 100k-row table in each engine.
 
 | Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
 |---|---:|---:|
@@ -223,11 +223,11 @@ Measured 2026-12-29 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` on commit `2
 
 Performance work, grouped by area:
 
-- **Query execution:** bounded ORDER BY+LIMIT top-N (`bd7ec17`), vectorized ORDER BY+LIMIT and borrowed key comparisons (`76ace4c`, `3e5febd`), direct GROUP BY keys and dense modulo keys (`4ba8553`, `535fc12`), compiled vector aggregate keys/arguments (`5c1fec9`, `3d43f6e`), fused rowid joins into vector aggregates (`022f749`, `4a09863`), and fused keyless aggregate folding (`2a96a16`).
-- **Scanning and filtering:** streamed/projected table scans (`1a558bd`, `0dcf1f5`), direct vector scan columns (`c000bad`), exact raw-record prefilters for scalar/vector scans (`b017b09`, `8075b9e`, `11fec95`), hash joins (`933160b`, `0f7044c`), and expression/LIKE fast paths (`8793ad7`, `24221f3`).
-- **Storage and I/O:** shared btree page reads and validation caches (`3391588`, `8a4c8d6`, `7d251c9`), borrowed record payloads and single-target decode (`aebfe97`, `0cdb66c`), pager read-ahead and WAL page cache (`4199e92`, `e202152`), WAL index header caching/recovery (`5d251aa`), and truthful `DIRECT_OVERFLOW_READ` (`19b6264`).
-- **Output and CLI:** streaming vector list output (`0314745`), direct output buffers and statement reuse (`7823883`, `53dab5a`, `8015490`, `f317451`), and removal of duplicated CLI validation (`48acc2b`).
-- **Correctness/parity fixes that also changed hot paths:** join-condition projection (`42aa0f5`), projected record decode (`1f849e9`), SQLite REAL formatting (`41321cb`), and the engine-gap parity batch (`a2a6da4`, `44e7c30`, `ae7ba12`).
+- **Query execution:** ORDER BY with LIMIT keeps only the best rows instead of sorting everything; ORDER BY keys are compared directly from stored values; GROUP BY uses direct hash keys and dense buckets for `value % n`; vectorized aggregates compile keys and aggregate arguments; rowid joins feed matches into the vector aggregate; keyless aggregates (`count`, `sum`, `avg`, `total`) fold directly from the raw scan without building intermediate rows.
+- **Scanning and filtering:** table scans stream rows and decode only referenced columns; vector scans build output columns directly; exact raw-record prefilters skip non-matching rows and filter-only columns before decoding; non-indexed equality joins use a hash join; expression and LIKE evaluation use allocation-light fast paths.
+- **Storage and I/O:** shared b-tree page reads, validation caching and cached table-cell metadata; borrowed record payloads and single-target decoding; adaptive pager read-ahead and WAL page caching; WAL-index header caching and faster recovery; direct file reads for overflow pages (`DIRECT_OVERFLOW_READ`).
+- **Output and CLI:** vector list-mode output streams rows to the CLI; output is written into reusable buffers; the single-statement CLI path reuses its parsed statement; duplicated CLI column validation was removed.
+- **Correctness and parity:** join-condition columns stay in projected scans; projected record decoding avoids unnecessary copies; REAL formatting matches SQLite; and a batch of engine-gap fixes covering ANALYZE on UTF-16 databases, aggregate `ALL`, JSONB/JSON paths, correlated table-valued functions, three-table rowid joins, CLI partial output on errors, CHECK error text, quoted virtual-table renames, FTS5 auxiliary functions, and non-hot journals.
 
 WAL-specific measurements (debug test profile, synthetic 67.5 MB WAL with 16,384 frames / 1,024 pages, not part of the CLI table above): `Wal::read` median **1.892 s → 0.358 s**; `WalIndex::recovered` median **4.727 ms → 2.767 ms**; 200,000 `WalIndex::lookup` calls **3.1049 s → 0.6235 s**.
 
