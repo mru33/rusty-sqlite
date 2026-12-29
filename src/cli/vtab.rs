@@ -59,7 +59,7 @@ fn fsdir_schema() -> TableSchema {
         Column::new("mode", ""),
         Column::new("mtime", ""),
         Column::new("data", ""),
-        Column::new("level", "BLOB"),
+        Column::new("level", ""),
         Column::hidden("path", ""),
         Column::hidden("dir", ""),
     ])

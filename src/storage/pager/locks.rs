@@ -19,7 +19,7 @@ use crate::{
 use super::{
     MAGIC, Pager,
     header::{Header, clamp_database_size, initialize_database, read_header},
-    journal::{journal_path, recover_hot_journal},
+    journal::{journal_is_hot, journal_path, recover_hot_journal},
     wal_index::prepare_wal_index,
 };
 
@@ -98,7 +98,7 @@ impl Pager {
         };
         acquire_file_lock(vfs, &file, level, config)?;
         let journal = journal_path(&path);
-        if std::fs::metadata(&journal).is_ok_and(|metadata| metadata.len() > 0) {
+        if journal_is_hot(&journal) {
             return Err(Error::Message(
                 "attempt to write a readonly database".to_owned(),
             ));

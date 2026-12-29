@@ -42,6 +42,28 @@ pub(super) fn journal_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Whether a rollback journal is hot and must be rolled back before the
+/// database may be read.
+///
+/// Like SQLite's `hasHotJournal()`, a journal is only hot when its first byte
+/// exists and is non-zero. An all-zero (or empty) header means the writer
+/// crashed before the journal header was synced, so the database was never
+/// modified and the journal can be ignored.
+pub(super) fn journal_is_hot(path: &Path) -> bool {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        // If the journal cannot be opened, assume it is hot, as SQLite does.
+        Err(_) => return true,
+    };
+    let mut first = [0u8; 1];
+    match file.read(&mut first) {
+        Ok(0) => false,
+        Ok(_) => first[0] != 0,
+        Err(_) => true,
+    }
+}
+
 /// Makes directory entry changes (journal create/delete) durable.
 pub(super) fn sync_parent_directory(path: &Path) {
     #[cfg(unix)]

@@ -2289,7 +2289,8 @@ fn rebuild(pager: &mut Pager, table: &str, config: &Config) -> Result<()> {
     sync_real_index(pager, table, config)
 }
 
-/// Runs an FTS5 auxiliary function when a MATCH context is active.
+/// Runs an FTS5 auxiliary function, either in an active MATCH context or,
+/// when the first argument names an FTS5 table, outside MATCH.
 pub(in crate::exec) fn auxiliary<H: SubqueryHooks>(
     name: &str,
     args: &[Expr],
@@ -2301,9 +2302,9 @@ pub(in crate::exec) fn auxiliary<H: SubqueryHooks>(
         return None;
     }
     let count_ok = match lower.as_str() {
-        "highlight" => args.len() == 4,
-        "snippet" => args.len() == 6,
-        _ => !args.is_empty(),
+        "highlight" => args.is_empty() || args.len() == 4,
+        "snippet" => args.is_empty() || args.len() == 6,
+        _ => true,
     };
     if !count_ok {
         return Some(Err(Error::Message(format!(
@@ -2315,29 +2316,20 @@ pub(in crate::exec) fn auxiliary<H: SubqueryHooks>(
         _ => String::new(),
     };
     let context = context_for(&reference);
-    let Some(context) = context else {
+    // Outside a MATCH, SQLite still evaluates auxiliary functions whose first
+    // argument names an FTS5 table: bm25() returns 0.0, highlight() returns
+    // the column text unchanged and snippet() fails with an out-of-memory
+    // error. Calls whose first argument is not an FTS5 table are rejected.
+    if context.is_none() && (reference.is_empty() || table_info_for(&reference).is_none()) {
         return Some(Err(Error::Message(format!(
             "unable to use function {lower} in the requested context"
         ))));
-    };
+    }
+    let context = context.as_deref();
     Some(match lower.as_str() {
-        "bm25" => bm25_aux(Some(&context), args, row_context, hooks),
-        "highlight" => highlight_aux(
-            Some(&context),
-            &reference,
-            args,
-            row_context,
-            hooks,
-            false,
-        ),
-        _ => highlight_aux(
-            Some(&context),
-            &reference,
-            args,
-            row_context,
-            hooks,
-            true,
-        ),
+        "bm25" => bm25_aux(context, args, row_context, hooks),
+        "highlight" => highlight_aux(context, &reference, args, row_context, hooks, false),
+        _ => highlight_aux(context, &reference, args, row_context, hooks, true),
     })
 }
 
