@@ -91,10 +91,6 @@ truthful for this engine/build:
 | `MAX_VDBE_OP=250000000` | Absent | No VDBE op array to count; only the `.limit` display slot exists. |
 | `MUTEX_PTHREADS` | Absent | Synchronization uses Rust/std primitives (`std::sync::Mutex`/`Condvar`), not pthread mutexes. |
 
-`STRICT_SUBTYPE` is now implemented and reported by `PRAGMA compile_options`:
-calling `sqlite3_result_subtype()` from a function not registered with
-`SQLITE_RESULT_SUBTYPE` raises an error.
-
 There are also 2 non-scoring extras: `COMPILER=rustc-...` (truthful compiler
 identity) and `toy` (an extra module name).
 
