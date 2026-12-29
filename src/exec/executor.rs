@@ -316,9 +316,16 @@ fn stream_or_buffer(
     // Aggregate and LIMIT/OFFSET queries are never streamable; skip the
     // streaming planner pass (it prepares the select only to reject it) and
     // execute the buffered path directly.
-    let never_streams =
-        is_aggregate_query(select) || select.limit.is_some() || select.offset.is_some();
-    let result = if never_streams {
+    let result = if let Some(result) = try_execute_literal_select(pager, select)? {
+        Ok(StreamingOutcome::Buffered(result))
+    } else if is_aggregate_query(select)
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || select.from.is_empty()
+        || select.with.is_some()
+        || select.distinct
+        || !select.window_defs.is_empty()
+    {
         execute_select(pager, select).map(StreamingOutcome::Buffered)
     } else {
         match execute_select_streaming_rows(pager, select, sink) {
@@ -333,6 +340,53 @@ fn stream_or_buffer(
     };
     pager.leave_statement();
     result
+}
+
+/// Evaluates a FROM-less SELECT whose select list is only literal values.
+///
+/// Such a query can skip the general SELECT pipeline. The schema is still
+/// loaded so a malformed database reports the same prepare error as the
+/// general path, and so the statement sees the database's encoding.
+fn try_execute_literal_select(
+    pager: &mut Pager,
+    select: &Select,
+) -> Result<Option<QueryResult>> {
+    if select.with.is_some()
+        || select.distinct
+        || select.values.is_some()
+        || !select.from.is_empty()
+        || select.filter.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || !select.window_defs.is_empty()
+    {
+        return Ok(None);
+    }
+    pager.schema_entries()?;
+    let _ = pager.temp_schema_entries()?;
+    let context = RowContext::with_encoding(&[], pager.header().text_encoding);
+    let mut columns = Vec::with_capacity(select.items.len());
+    let mut row = Vec::with_capacity(select.items.len());
+    for item in &select.items {
+        let SelectItem::Expr { expr, alias } = item else {
+            return Ok(None);
+        };
+        let Expr::Literal(literal) = expr else {
+            return Ok(None);
+        };
+        if matches!(literal, Literal::SubqueryValue { .. }) {
+            return Ok(None);
+        }
+        columns.push(alias.clone().unwrap_or_else(|| output_name(expr)));
+        row.push(eval::eval(expr, &context)?);
+    }
+    Ok(Some(QueryResult {
+        columns,
+        rows: vec![row],
+    }))
 }
 
 /// The validated inputs for streaming a single-table SELECT into a sink.

@@ -307,8 +307,12 @@ fn open_database(path: &str) -> rusty_sqlite::Result<Pager> {
     }
     // An existing non-empty database file (the common case) needs no
     // create/initialize probe: open_rw is what open_or_create ends up calling.
+    // Try it first so the common path avoids an extra stat syscall.
+    if let Ok(pager) = Pager::open_rw(path) {
+        return Ok(pager);
+    }
     if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0) {
-        return Pager::open_rw(path).or_else(|_| Pager::open(path));
+        return Pager::open(path);
     }
     Pager::open_or_create(path).or_else(|_| Pager::open(path))
 }
@@ -425,7 +429,7 @@ fn run_commands(
     settings.stream_list_output = commands.len() == 1 && !commands[0].starts_with('.');
     let mut errors = 0usize;
     for (index, command) in commands.iter().enumerate() {
-        settings.error_prefix = Some(format!("argv[{}]:", index + 2));
+        settings.error_prefix = Some(index + 2);
         echo_input(&settings, command);
         if command.starts_with('.') {
             match dot_command(command, pager, &mut settings) {
@@ -875,8 +879,8 @@ struct Settings {
     interactive: bool,
     /// Current input name for error locations ("<stdin>" or a file).
     input_name: String,
-    /// Overrides the location prefix on the command line (`argv[N]:`).
-    error_prefix: Option<String>,
+    /// Command-line argument number for the `argv[N]:` error location prefix.
+    error_prefix: Option<usize>,
     /// A `.excel` or `.www` capture waiting for the next command to finish.
     pending_launch: Option<PendingLaunch>,
     /// Output settings saved while a capture is active.
@@ -889,6 +893,7 @@ struct Settings {
     titles_override: Option<Titles>,
     /// Opened auxiliary connections (`.connection`), indexed by number;
     /// the active connection's pager is the one passed around instead.
+    /// Allocated by `.connection` so the common path does none of that work.
     connections: Vec<Option<Pager>>,
     /// Display names for the connection slots.
     connection_names: Vec<Option<String>>,
@@ -954,8 +959,8 @@ impl Default for Settings {
             www_plain: false,
             www_active: false,
             titles_override: None,
-            connections: (0..5).map(|_| None).collect(),
-            connection_names: (0..5).map(|_| None).collect(),
+            connections: Vec::new(),
+            connection_names: Vec::new(),
             active_connection: 0,
             filectrl_reserve_bytes: 0,
             filectrl_psow: true,
@@ -2037,8 +2042,8 @@ fn repl(pager: &mut Pager, path: &str) -> rusty_sqlite::Result<i32> {
 /// The location prefix the shell puts before errors, like
 /// `<stdin>:3:`, `file.sql:10:` or `argv[2]:`.
 fn error_location(settings: &Settings) -> String {
-    if let Some(prefix) = &settings.error_prefix {
-        prefix.clone()
+    if let Some(index) = settings.error_prefix {
+        format!("argv[{index}]:")
     } else if settings.input_name == "<stdin>" {
         format!("line {}:", settings.line_number)
     } else {
@@ -2063,16 +2068,8 @@ fn format_sql_error(
         "Error"
     };
     let message = error_message(err);
-    let prefix = if let Some(prefix) = &settings.error_prefix {
-        let location = prefix.trim_end_matches(':');
-        let number = location
-            .strip_prefix("argv[")
-            .and_then(|rest| rest.strip_suffix(']'))
-            .and_then(|digits| digits.parse::<usize>().ok());
-        match number {
-            Some(number) => format!("{kind} in {} command line argument:", ordinal(number)),
-            None => format!("{kind}:"),
-        }
+    let prefix = if let Some(number) = settings.error_prefix {
+        format!("{kind} in {} command line argument:", ordinal(number))
     } else if settings.interactive {
         format!("{kind}:")
     } else if settings.input_name == "<stdin>" {
@@ -3872,6 +3869,12 @@ fn like_match(name: &str, pattern: &str, escape: Option<u8>) -> bool {
 /// `.connection [close] [#]`: list, switch to, or close auxiliary
 /// connections. Auxiliary connections are separate in-memory databases.
 fn dot_connection(pager: &mut Pager, settings: &mut Settings, args: &[String]) -> DotResult {
+    // Auxiliary connections are shell-only state: allocate the fixed slots on
+    // first use instead of for every invocation.
+    if settings.connections.len() < 5 {
+        settings.connections.resize_with(5, || None);
+        settings.connection_names.resize_with(5, || None);
+    }
     let number = |arg: &str| -> Option<usize> {
         let bytes = arg.as_bytes();
         if bytes.len() == 1 && bytes[0].is_ascii_digit() {

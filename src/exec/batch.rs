@@ -108,6 +108,18 @@ impl Batch {
             selection,
             physical_rows,
         } = self;
+        if indices.len() == columns.len()
+            && indices
+                .iter()
+                .enumerate()
+                .all(|(position, &index)| position == index)
+        {
+            return Self {
+                columns,
+                selection,
+                physical_rows,
+            };
+        }
         if indices.is_empty() {
             return Self {
                 columns: Vec::new(),

@@ -19,9 +19,9 @@ use rusty_sqlite::{
 };
 
 /// A FROM table with the columns visible to prepare-time validation.
-struct ValidationScan {
-    table: String,
-    alias: String,
+struct ValidationScan<'a> {
+    table: &'a str,
+    alias: &'a str,
     /// Full table definition, including generated STORED/VIRTUAL columns.
     def: Rc<TableDef>,
     /// Columns hidden from unqualified lookup by `USING`/`NATURAL` joins.
@@ -37,13 +37,13 @@ pub(crate) trait ScanColumns {
     fn is_hidden(&self, index: usize) -> bool;
 }
 
-impl ScanColumns for ValidationScan {
+impl ScanColumns for ValidationScan<'_> {
     fn table_name(&self) -> &str {
-        &self.table
+        self.table
     }
 
     fn alias_name(&self) -> &str {
-        &self.alias
+        self.alias
     }
 
     fn column_count(&self) -> usize {
@@ -110,8 +110,8 @@ pub fn validate_select(pager: &mut Pager, select: &Select) -> rusty_sqlite::Resu
             return Ok(());
         };
         scans.push(ValidationScan {
-            table: table_name.to_owned(),
-            alias: table_ref.display_name().to_owned(),
+            table: table_name,
+            alias: table_ref.display_name(),
             def,
             hidden: Vec::new(),
         });
@@ -278,7 +278,7 @@ pub(crate) fn merged_hidden_columns<T: ScanColumns>(
 /// scans, in source order.
 fn validate_select_columns(
     select: &Select,
-    scans: &[ValidationScan],
+    scans: &[ValidationScan<'_>],
 ) -> rusty_sqlite::Result<()> {
     let aliases: Vec<&str> = select
         .items
@@ -351,7 +351,7 @@ fn validate_select_columns(
 }
 
 /// Number of scans a possibly qualified column name could refer to.
-fn column_matches(table: Option<&str>, name: &str, scans: &[ValidationScan]) -> usize {
+fn column_matches(table: Option<&str>, name: &str, scans: &[ValidationScan<'_>]) -> usize {
     scans
         .iter()
         .filter(|scan| scan_column_match(table, name, *scan).is_some())
