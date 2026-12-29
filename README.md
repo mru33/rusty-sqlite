@@ -184,24 +184,26 @@ the page size and reserved space. The CLI uses it for `:memory:`.
 
 ## Performance (baseline)
 
-Measured 2026-12-29 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` on commit `094282d` (release build, 100k rows, same process-per-query model as oracle; both on same machine, load average 4.23). Storage measured by building the same 100k-row table in each engine.
+Measured 2026-12-29 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` on commit `a2a6da4` (release build, 100k rows, same process-per-query model as oracle; both on same machine, load average 0.49). Storage measured by building the same 100k-row table in each engine.
 
 | Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
 |---|---:|---:|
-| aggregate count/sum/avg | 12 ms | **12 ms** |
-| full scan (text column) | 20 ms | **17 ms** |
-| filter (no index) | 11 ms | 12 ms |
-| primary key range | 9 ms | **7 ms** |
-| group by value % 100 | 27 ms | **13 ms** |
-| order by text limit 10 | 12 ms | **11 ms** |
-| join on rowid | 5 ms | **5 ms** |
-| group by with 4 aggregates | 34 ms | **16 ms** |
-| join + group by | 9 ms | **9 ms** |
-| wide filter + aggregate | 11 ms | 13 ms |
-| order by with offset | 40 ms | **23 ms** |
-| **Total** | **190 ms** | **138 ms** |
+| aggregate count/sum/avg | 10 ms | 12 ms |
+| full scan (text column) | 16 ms | **15 ms** |
+| filter (no index) | 8 ms | 12 ms |
+| primary key range | 4 ms | 5 ms |
+| group by value % 100 | 22 ms | **12 ms** |
+| order by text limit 10 | 11 ms | **11 ms** |
+| join on rowid | 8 ms | **5 ms** |
+| group by with 4 aggregates | 33 ms | **16 ms** |
+| join + group by | 10 ms | **7 ms** |
+| wide filter + aggregate | 10 ms | 12 ms |
+| order by with offset | 39 ms | **22 ms** |
+| **Total** | **171 ms** | **129 ms** |
 
-Recent behavior-neutral wins: bounded ORDER BY+LIMIT top-N (`bd7ec17`), streamed/projected table scans (`1a558bd`), vectorized grouped-aggregate ORDER BY path (`select.rs`), join-condition projection fix (`42aa0f5`), single-key group-by fast path (`e1f30c7`), shared btree page reads (`3391588`), lazy ORDER BY+LIMIT projection (`5f77750`), WAL index header caching/recovery (`5d251aa`), CLI output/statement-splitting reductions (`7823883`), ORDER BY window selection (`d44cb60`), GROUP BY direct hash keys/scope reuse (`4ba8553`), rowid join direct probe with projected decode (`b8d01c7`), btree validation bitmap/payload fast path (`8a4c8d6`), direct vector scan columns/projected column sharing (`c000bad`), expression/LIKE fast paths (`8793ad7`), pager read-ahead/WAL page cache (`4199e92`), compiled vector aggregate keys/arguments (`5c1fec9`), projected record decode without field clones (`1f849e9`), vector ORDER BY LIMIT (`76ace4c`), consuming vector projections (`464ebb3`), fused rowid joins into vector aggregates (`022f749`), hash joins (`933160b`, `0f7044c`), streaming vector list output (`0314745`), single-target record decode fast paths (`aebfe97`), shared grouping/SumState helpers (`cdb51f6`, `7551970`), borrowed ORDER BY/join specialization (`3b5fda8`), CLI open-error parity (`af9b2f1`), btree cell validation/record decode tuning (`0cdb66c`), shared modulo/group hash helpers (`9be849f`), fused scan prefilter validation (`53a4379`), bulk single-column RowSink handoff (`8015490`), DIRECT_OVERFLOW_READ (`19b6264`), and missing-trailing-column prefilter regression coverage (`094282d`).
+Recent behavior-neutral wins: bounded ORDER BY+LIMIT top-N (`bd7ec17`), streamed/projected table scans (`1a558bd`), vectorized grouped-aggregate ORDER BY path (`select.rs`), join-condition projection fix (`42aa0f5`), single-key group-by fast path (`e1f30c7`), shared btree page reads (`3391588`), lazy ORDER BY+LIMIT projection (`5f77750`), WAL index header caching/recovery (`5d251aa`), CLI output/statement-splitting reductions (`7823883`), ORDER BY window selection (`d44cb60`), GROUP BY direct hash keys/scope reuse (`4ba8553`), rowid join direct probe with projected decode (`b8d01c7`), btree validation bitmap/payload fast path (`8a4c8d6`), direct vector scan columns/projected column sharing (`c000bad`), expression/LIKE fast paths (`8793ad7`), pager read-ahead/WAL page cache (`4199e92`), compiled vector aggregate keys/arguments (`5c1fec9`), projected record decode without field clones (`1f849e9`), vector ORDER BY LIMIT (`76ace4c`), consuming vector projections (`464ebb3`), fused rowid joins into vector aggregates (`022f749`), hash joins (`933160b`, `0f7044c`), streaming vector list output (`0314745`), single-target record decode fast paths (`aebfe97`), shared grouping/SumState helpers (`cdb51f6`, `7551970`), borrowed ORDER BY/join specialization (`3b5fda8`), CLI open-error parity (`af9b2f1`), btree cell validation/record decode tuning (`0cdb66c`), shared modulo/group hash helpers (`9be849f`), fused scan prefilter validation (`53a4379`), bulk single-column RowSink handoff (`8015490`), DIRECT_OVERFLOW_READ (`19b6264`), missing-trailing-column prefilter regression coverage (`094282d`), and behavioral parity fixes for ANALYZE UTF-16, aggregate ALL, JSONB/JSON paths, correlated TVFs, three-table rowid joins, and CLI partial output (`a2a6da4`).
+
+
 
 
 
