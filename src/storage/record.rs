@@ -1672,9 +1672,9 @@ fn encoded_text_len(text: &str, encoding: TextEncoding) -> usize {
 #[inline]
 pub fn decode_text(bytes: &[u8], encoding: TextEncoding) -> Result<String> {
     match encoding {
-        TextEncoding::Utf8 => {
-            String::from_utf8(bytes.to_vec()).map_err(|_| Error::Unsupported("non-UTF-8 text"))
-        }
+        TextEncoding::Utf8 => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| Error::Unsupported("non-UTF-8 text")),
         TextEncoding::Utf16Le => Ok(decode_utf16(bytes, u16::from_le_bytes)),
         TextEncoding::Utf16Be => Ok(decode_utf16(bytes, u16::from_be_bytes)),
     }

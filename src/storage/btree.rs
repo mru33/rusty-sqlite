@@ -39,14 +39,38 @@ pub(crate) fn read_be_u32(bytes: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// Reads a cell varint, inlining the common single-byte case while keeping
-/// the exact error behavior of [`varint::read`] for longer or truncated input.
+/// Reads a cell varint, inlining the common one-, two- and three-byte cases
+/// while keeping the exact error behavior of [`varint::read`] for longer or
+/// truncated input.
 #[inline]
 fn read_cell_varint(buf: &[u8]) -> Result<(u64, usize)> {
-    match buf.first() {
-        Some(&first) if first < 0x80 => Ok((u64::from(first), 1)),
-        _ => varint::read(buf),
+    let Some(&first) = buf.first() else {
+        return varint::read(buf);
+    };
+    if first < 0x80 {
+        return Ok((u64::from(first), 1));
     }
+    let Some(&second) = buf.get(1) else {
+        return varint::read(buf);
+    };
+    if second < 0x80 {
+        return Ok((
+            (u64::from(first & 0x7f) << 7) | u64::from(second),
+            2,
+        ));
+    }
+    let Some(&third) = buf.get(2) else {
+        return varint::read(buf);
+    };
+    if third < 0x80 {
+        return Ok((
+            (u64::from(first & 0x7f) << 14)
+                | (u64::from(second & 0x7f) << 7)
+                | u64::from(third),
+            3,
+        ));
+    }
+    varint::read(buf)
 }
 
 /// The 8- or 12-byte header at the start of a b-tree page.
@@ -147,6 +171,28 @@ impl PageHeader {
     /// Every check is bounded, so a corrupt page always yields an error
     /// rather than a panic or an unbounded walk.
     pub(crate) fn validate(self, page: &[u8], usable: u32) -> Result<()> {
+        let mut ignored = Vec::new();
+        self.validate_impl::<false>(page, usable, &mut ignored)
+    }
+
+    /// Like [`PageHeader::validate`], also returning the parsed cells of a
+    /// table leaf page so the cursor can read them without parsing twice.
+    fn validate_table_leaf_cells(
+        self,
+        page: &[u8],
+        usable: u32,
+    ) -> Result<Vec<TableCell>> {
+        let mut cells = Vec::with_capacity(self.n_cells);
+        self.validate_impl::<true>(page, usable, &mut cells)?;
+        Ok(cells)
+    }
+
+    fn validate_impl<const COLLECT: bool>(
+        self,
+        page: &[u8],
+        usable: u32,
+        cells: &mut Vec<TableCell>,
+    ) -> Result<()> {
         let usable_len = usize::try_from(usable)
             .map_err(|_| Error::InvalidDatabase("usable size does not fit in memory"))?;
         if usable_len > page.len() || usable_len < 4 {
@@ -215,7 +261,7 @@ impl PageHeader {
                 PAGE_LEAF_TABLE => {
                     let (payload_len, len_len) = read_cell_varint(cell)?;
                     let rest = &cell[len_len..];
-                    let (_, rowid_len) = read_cell_varint(rest)?;
+                    let (rowid, rowid_len) = read_cell_varint(rest)?;
                     let payload_len = usize::try_from(payload_len).map_err(|_| {
                         Error::InvalidDatabase("payload length does not fit in memory")
                     })?;
@@ -225,11 +271,19 @@ impl PageHeader {
                         local_payload_size(usable, payload_len)
                     };
                     let overflow = if local < payload_len { 4 } else { 0 };
-                    len_len
+                    let len = len_len
                         .checked_add(rowid_len)
                         .and_then(|total| total.checked_add(local))
                         .and_then(|total| total.checked_add(overflow))
-                        .ok_or(Error::InvalidDatabase("cell too large"))?
+                        .ok_or(Error::InvalidDatabase("cell too large"))?;
+                    if COLLECT {
+                        cells.push(TableCell {
+                            header_len: len_len + rowid_len,
+                            payload_len,
+                            rowid: rowid.cast_signed(),
+                        });
+                    }
+                    len
                 }
                 PAGE_INTERIOR_TABLE => {
                     let rest = cell
@@ -266,10 +320,20 @@ impl PageHeader {
 /// `Rc`, can never hit a stale validation result.
 const VALIDATED_PAGE_CACHE_LEN: usize = 16;
 
+/// Parsed location and value of one table leaf cell, produced while the page
+/// is validated so the cursor does not parse the cell header twice.
+#[derive(Debug, Clone, Copy)]
+struct TableCell {
+    header_len: usize,
+    payload_len: usize,
+    rowid: i64,
+}
+
 struct ValidatedPage {
     page: Rc<Vec<u8>>,
     pgno: u32,
     usable: u32,
+    cells: Option<Rc<Vec<TableCell>>>,
 }
 
 thread_local! {
@@ -302,9 +366,56 @@ fn validate_page(page: &Rc<Vec<u8>>, pgno: u32, header: PageHeader, usable: u32)
             page: Rc::clone(page),
             pgno,
             usable,
+            cells: None,
         });
     });
     Ok(())
+}
+
+/// Validates a table leaf page and returns its parsed cells, reusing the
+/// cached result when the same immutable page buffer is validated again.
+fn validate_table_leaf_page(
+    page: &Rc<Vec<u8>>,
+    pgno: u32,
+    header: PageHeader,
+    usable: u32,
+) -> Result<Rc<Vec<TableCell>>> {
+    let cached_cells = VALIDATED_PAGES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let Some(position) = cache.iter().position(|entry| {
+            entry.pgno == pgno && entry.usable == usable && Rc::ptr_eq(&entry.page, page)
+        }) else {
+            return None;
+        };
+        // Refresh on use so pages revisited by every batch stay cached.
+        let entry = cache.remove(position);
+        let cells = entry.cells.clone();
+        cache.push(entry);
+        Some(cells)
+    });
+    if let Some(Some(cells)) = cached_cells {
+        return Ok(cells);
+    }
+    let cells = Rc::new(header.validate_table_leaf_cells(page.as_slice(), usable)?);
+    VALIDATED_PAGES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.iter_mut().find(|entry| {
+            entry.pgno == pgno && entry.usable == usable && Rc::ptr_eq(&entry.page, page)
+        }) {
+            entry.cells = Some(Rc::clone(&cells));
+            return;
+        }
+        if cache.len() >= VALIDATED_PAGE_CACHE_LEN {
+            cache.remove(0);
+        }
+        cache.push(ValidatedPage {
+            page: Rc::clone(page),
+            pgno,
+            usable,
+            cells: Some(Rc::clone(&cells)),
+        });
+    });
+    Ok(cells)
 }
 
 /// Marks the bytes in `start..end` as occupied, returning whether any of
@@ -672,7 +783,7 @@ enum Step {
 /// What the top frame has for the cursor next.
 enum Top {
     Descend(u32),
-    Leaf(usize),
+    Leaf { pointer: usize, index: usize },
 }
 
 struct Cursor<'p> {
@@ -680,6 +791,9 @@ struct Cursor<'p> {
     usable: u32,
     stack: Vec<Frame>,
     kind: CursorKind,
+    /// Parsed cells of the current table leaf, shared with the validation
+    /// cache so they are only decoded once per page.
+    table_cells: Option<Rc<Vec<TableCell>>>,
     /// Pages already entered, so a corrupt tree cannot loop forever.
     visited: HashSet<u32>,
     /// Depth of the first leaf seen; every other leaf must match it.
@@ -694,6 +808,7 @@ impl<'p> Cursor<'p> {
             usable,
             stack: Vec::new(),
             kind,
+            table_cells: None,
             visited: HashSet::new(),
             leaf_depth: None,
         };
@@ -714,6 +829,7 @@ impl<'p> Cursor<'p> {
             usable,
             stack: Vec::new(),
             kind,
+            table_cells: None,
             visited: HashSet::new(),
             leaf_depth: None,
         };
@@ -746,6 +862,7 @@ impl<'p> Cursor<'p> {
                 Some(Frame::Leaf { page, header, cell }) => {
                     if *cell >= header.n_cells {
                         self.stack.pop();
+                        self.table_cells = None;
                         continue;
                     }
                     let index = *cell;
@@ -760,11 +877,11 @@ impl<'p> Cursor<'p> {
                         page_bytes[offset],
                         page_bytes[offset + 1],
                     ]));
-                    Top::Leaf(pointer)
+                    Top::Leaf { pointer, index }
                 }
             };
             match top {
-                Top::Leaf(pointer) => {
+                Top::Leaf { pointer, index } => {
                     let cell_bytes = match self.stack.last() {
                         Some(Frame::Leaf { page, .. }) => {
                             let bytes = page.as_slice();
@@ -779,6 +896,19 @@ impl<'p> Cursor<'p> {
                         }
                         _ => unreachable!("table leaf pointer always has a leaf frame"),
                     };
+                    if let Some(cells) = self.table_cells.as_deref()
+                        && let Some(cell_info) = cells.get(index)
+                    {
+                        let max_local = self.usable.saturating_sub(35) as usize;
+                        if cell_info.payload_len <= max_local
+                            && let Some(payload) = cell_bytes.get(
+                                cell_info.header_len
+                                    ..cell_info.header_len + cell_info.payload_len,
+                            )
+                        {
+                            return Some(Ok((cell_info.rowid, Cow::Borrowed(payload))));
+                        }
+                    }
                     return Some(read_table_leaf_cell_ref(
                         self.pager,
                         self.usable,
@@ -880,13 +1010,13 @@ impl<'p> Cursor<'p> {
                     let index = *cell;
                     *cell += 1;
                     match header.cell_pointer(page.as_slice(), index) {
-                        Ok(pointer) => Top::Leaf(pointer),
+                        Ok(pointer) => Top::Leaf { pointer, index },
                         Err(err) => return Some(Err(err)),
                     }
                 }
             };
             match top {
-                Top::Leaf(pointer) => {
+                Top::Leaf { pointer, .. } => {
                     let cell_bytes = match self.stack.last() {
                         Some(Frame::Leaf { page, .. }) => &page.as_slice()[pointer..],
                         _ => unreachable!("index leaf pointer always has a leaf frame"),
@@ -909,8 +1039,18 @@ impl<'p> Cursor<'p> {
     fn descend(&mut self, pgno: u32) -> Result<()> {
         let page = self.pager.read_page_shared(pgno)?;
         let header = PageHeader::parse(page.as_slice(), pgno)?;
-        validate_page(&page, pgno, header, self.usable)?;
+        let table_cells = if self.kind == CursorKind::Table && header.kind == PAGE_LEAF_TABLE {
+            Some(validate_table_leaf_page(
+                &page, pgno, header, self.usable,
+            )?)
+        } else {
+            validate_page(&page, pgno, header, self.usable)?;
+            None
+        };
         let frame = if header.kind == self.kind.leaf() {
+            if let Some(cells) = table_cells {
+                self.table_cells = Some(cells);
+            }
             Frame::Leaf {
                 page,
                 header,
@@ -956,8 +1096,16 @@ impl<'p> Cursor<'p> {
             let header = PageHeader::parse(page.as_slice(), pgno)?;
 
             let usable = self.usable;
-            validate_page(&page, pgno, header, usable)?;
+            let table_cells = if self.kind == CursorKind::Table && header.kind == PAGE_LEAF_TABLE {
+                Some(validate_table_leaf_page(&page, pgno, header, usable)?)
+            } else {
+                validate_page(&page, pgno, header, usable)?;
+                None
+            };
             if header.kind == self.kind.leaf() {
+                if let Some(cells) = table_cells {
+                    self.table_cells = Some(cells);
+                }
                 let depth = self.stack.len() + 1;
                 match self.leaf_depth {
                     Some(expected) if expected != depth => {
@@ -1300,6 +1448,46 @@ mod tests {
             header.validate(&page, 512),
             Err(Error::InvalidDatabase(_))
         ));
+    }
+
+    #[test]
+    fn validate_accepts_non_monotonic_non_overlapping_cells() {
+        let mut page = vec![0_u8; 512];
+        page[0] = PAGE_LEAF_TABLE;
+        page[3..5].copy_from_slice(&3_u16.to_be_bytes());
+        page[5..7].copy_from_slice(&400_u16.to_be_bytes());
+        // Three two-byte cells stored out of pointer order, without overlap:
+        // [404..406), [400..402) and [406..408).
+        for (slot, pointer) in [404_u16, 400, 406].into_iter().enumerate() {
+            page[8 + slot * 2..10 + slot * 2].copy_from_slice(&pointer.to_be_bytes());
+        }
+        let header = PageHeader::parse(&page, 2).unwrap();
+        assert!(header.validate(&page, 512).is_ok());
+    }
+
+    #[test]
+    fn table_cursor_rejects_overlapping_leaf_cells() {
+        let (dir, mut pager) = temp_pager("overlapping-cursor");
+        let root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            writer.insert_row(1, b"a").unwrap();
+            writer.insert_row(2, b"b").unwrap();
+        }
+        let original = pager.read_page(root).unwrap();
+        let header = PageHeader::parse(&original, root).unwrap();
+        let first = header.cell_pointer(&original, 0).unwrap();
+        let mut corrupt = original;
+        let second_offset = header.cell_pointers + 2;
+        corrupt[second_offset..second_offset + 2]
+            .copy_from_slice(&u16::try_from(first).unwrap().to_be_bytes());
+        pager.write_page(root, &corrupt).unwrap();
+        assert!(matches!(
+            TableCursor::new(&mut pager, root),
+            Err(Error::InvalidDatabase("b-tree cells overlap"))
+        ));
+        drop(pager);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
