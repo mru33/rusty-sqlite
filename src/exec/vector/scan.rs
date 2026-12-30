@@ -546,29 +546,8 @@ impl TableScan {
             }
             return Ok(i64::try_from(kept).unwrap_or(i64::MAX));
         }
-        let mut prefilter_slots = vec![NO_PREFILTER; self.spec.columns];
-        let mut target_fields = Vec::new();
-        if let Some(prefilter) = prefilter {
-            for (slot, column) in prefilter.columns().enumerate() {
-                let Some(entry) = prefilter_slots.get_mut(column) else {
-                    return Err(Error::Message(
-                        "prefilter column out of range".to_owned(),
-                    ));
-                };
-                *entry = slot;
-                target_fields.push(column);
-            }
-        }
-        target_fields.sort_unstable();
-        target_fields.dedup();
-        let targets: Vec<FieldTarget> = target_fields
-            .into_iter()
-            .map(|field| FieldTarget {
-                field,
-                out: prefilter_slots[field],
-            })
-            .collect();
-        let prefilter_column_count = prefilter.map_or(0, |prefilter| prefilter.columns().count());
+        let (targets, prefilter_column_count) =
+            build_scan_prefilter_targets(prefilter, self.spec.columns)?;
 
         let mut cursor = match self.spec.start {
             Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
@@ -2492,6 +2471,39 @@ mod tests {
     }
 }
 
+
+
+/// Builds the merged decode/prefilter field targets and the prefilter column
+/// count for a scan, validating that every prefilter column is in range.
+fn build_scan_prefilter_targets(
+    prefilter: Option<&RecordPrefilter>,
+    column_count: usize,
+) -> Result<(Vec<FieldTarget>, usize)> {
+    let mut prefilter_slots = vec![NO_PREFILTER; column_count];
+    let mut target_fields = Vec::new();
+    if let Some(prefilter) = prefilter {
+        for (slot, column) in prefilter.columns().enumerate() {
+            let Some(entry) = prefilter_slots.get_mut(column) else {
+                return Err(Error::Message(
+                    "prefilter column out of range".to_owned(),
+                ));
+            };
+            *entry = slot;
+            target_fields.push(column);
+        }
+    }
+    target_fields.sort_unstable();
+    target_fields.dedup();
+    let targets = target_fields
+        .into_iter()
+        .map(|field| FieldTarget {
+            field,
+            out: prefilter_slots[field],
+        })
+        .collect();
+    let prefilter_column_count = prefilter.map_or(0, |prefilter| prefilter.columns().count());
+    Ok((targets, prefilter_column_count))
+}
 
 /// Walks a table cursor over the requested rowid range, counting rows that
 /// pass the exact prefilter (or validating records when none is present).
