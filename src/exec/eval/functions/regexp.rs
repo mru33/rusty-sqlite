@@ -531,7 +531,6 @@ fn re_match(re: &ReCompiled<'_>, input: &[u8]) -> bool {
     let mut swap = 0usize;
     sets[next_idx].push(0);
     let mut c = RE_START;
-    let mut rc = false;
     while c != RE_EOF && !sets[next_idx].is_empty() {
         let c_prev = c;
         c = input.next_char() as i32;
@@ -548,22 +547,25 @@ fn re_match(re: &ReCompiled<'_>, input: &[u8]) -> bool {
             let x = sets[this_idx][position];
             position += 1;
             if re_step_state(re, x, c, c_prev, this_idx, next_idx, &mut sets) {
-                rc = true;
-                return rc;
+                return true;
             }
         }
     }
-    for &mut_state in &sets[next_idx] {
+    re_any_accept(re, &sets[next_idx])
+}
+
+/// Resolves GOTO chains in the terminal state set and reports ACCEPT.
+fn re_any_accept(re: &ReCompiled<'_>, states: &[usize]) -> bool {
+    for &mut_state in states {
         let mut x = mut_state;
         while re.a_op[x] == RE_OP_GOTO {
             x = (x as i32 + re.a_arg[x]) as usize;
         }
         if re.a_op[x] == RE_OP_ACCEPT {
-            rc = true;
-            break;
+            return true;
         }
     }
-    rc
+    false
 }
 
 /// `regexp(PATTERN, STRING)` and `regexpi(PATTERN, STRING)`.
