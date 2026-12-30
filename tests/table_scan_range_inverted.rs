@@ -67,7 +67,7 @@ fn inverted_range_matches_oracle_and_rejects_wrong_btree_kind() {
         .find(|e| e.kind == "table" && e.name == "t")
         .unwrap();
     let oracle_empty = sqlite3_ok(&db, "SELECT rowid, a FROM t WHERE rowid BETWEEN 200 AND 100;");
-    assert!(oracle_empty.trim().is_empty());
+    assert_eq!(oracle_empty.trim(), "");
     assert_eq!(
         table::scan_range(&mut pager, t.root_page, Some(200), Some(100)).unwrap(),
         Vec::new()

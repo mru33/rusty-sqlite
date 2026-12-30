@@ -95,7 +95,7 @@ fn drop_column_referenced_by_partial_index_where_is_rejected() {
         .iter()
         .map(|r| {
             r.iter()
-                .map(|v| v.to_cli_string())
+                .map(rusty_sqlite::storage::record::Value::to_cli_string)
                 .collect::<Vec<_>>()
                 .join("|")
         })

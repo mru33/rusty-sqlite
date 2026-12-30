@@ -202,127 +202,127 @@ fn generate_series_hidden_column_where_constraints_parity() {
     let cases: &[(&str, &str, Expect)] = &[
         (
             "baseline_args",
-            r#"SELECT * FROM generate_series(5,10,2);"#,
+            r"SELECT * FROM generate_series(5,10,2);",
             ok("5\n7\n9\n"),
         ),
         (
             "where_start_bound_is_post_filter",
-            r#"SELECT * FROM generate_series(5,10,2) WHERE start=5;"#,
+            r"SELECT * FROM generate_series(5,10,2) WHERE start=5;",
             ok("5\n7\n9\n"),
         ),
         (
             "where_start_bound_mismatch_is_post_filter",
-            r#"SELECT * FROM generate_series(5,10,2) WHERE start=6;"#,
+            r"SELECT * FROM generate_series(5,10,2) WHERE start=6;",
             ok(""),
         ),
         (
             "where_stop_bound_mismatch_is_post_filter",
-            r#"SELECT * FROM generate_series(5,10,2) WHERE stop=8;"#,
+            r"SELECT * FROM generate_series(5,10,2) WHERE stop=8;",
             ok(""),
         ),
         (
             "where_value_is_post_filter",
-            r#"SELECT * FROM generate_series(5,10,2) WHERE value=7;"#,
+            r"SELECT * FROM generate_series(5,10,2) WHERE value=7;",
             ok("7\n"),
         ),
         (
             "where_start_and_step_post_filter",
-            r#"SELECT * FROM generate_series(5,10,2) WHERE start=5 AND step=2;"#,
+            r"SELECT * FROM generate_series(5,10,2) WHERE start=5 AND step=2;",
             ok("5\n7\n9\n"),
         ),
         (
             "where_step_and_start_post_filter",
-            r#"SELECT * FROM generate_series(5,10,2) WHERE step=2 AND start=5;"#,
+            r"SELECT * FROM generate_series(5,10,2) WHERE step=2 AND start=5;",
             ok("5\n7\n9\n"),
         ),
         (
             "where_step_unbound_supplies_argument",
-            r#"SELECT * FROM generate_series(1,5) WHERE step=2;"#,
+            r"SELECT * FROM generate_series(1,5) WHERE step=2;",
             ok("1\n3\n5\n"),
         ),
         (
             "where_step_and_stop_unbound",
-            r#"SELECT * FROM generate_series(1,5) WHERE step=2 AND stop=5;"#,
+            r"SELECT * FROM generate_series(1,5) WHERE step=2 AND stop=5;",
             ok("1\n3\n5\n"),
         ),
         (
             "where_stop_bound_value",
-            r#"SELECT * FROM generate_series(1,5) WHERE stop=5 ORDER BY 1;"#,
+            r"SELECT * FROM generate_series(1,5) WHERE stop=5 ORDER BY 1;",
             ok("1\n2\n3\n4\n5\n"),
         ),
         (
             "where_start_and_stop_unbound",
-            r#"SELECT * FROM generate_series WHERE stop=3 AND start=1 ORDER BY 1;"#,
+            r"SELECT * FROM generate_series WHERE stop=3 AND start=1 ORDER BY 1;",
             ok("1\n2\n3\n"),
         ),
         (
             "where_start_and_stop_unbound_with_limit",
-            r#"SELECT * FROM generate_series WHERE stop=3 AND start=1 ORDER BY 1 LIMIT 2;"#,
+            r"SELECT * FROM generate_series WHERE stop=3 AND start=1 ORDER BY 1 LIMIT 2;",
             ok("1\n2\n"),
         ),
         (
             "where_start_then_stop_order",
-            r#"SELECT * FROM generate_series WHERE start=1 AND stop=3 ORDER BY 1;"#,
+            r"SELECT * FROM generate_series WHERE start=1 AND stop=3 ORDER BY 1;",
             ok("1\n2\n3\n"),
         ),
         (
             "where_all_bound_reversed_args",
-            r#"SELECT * FROM generate_series(5,1,-2) WHERE start=5 AND stop=1 AND step=-2 ORDER BY 1;"#,
+            r"SELECT * FROM generate_series(5,1,-2) WHERE start=5 AND stop=1 AND step=-2 ORDER BY 1;",
             ok("1\n3\n5\n"),
         ),
         (
             "where_start_and_step_bound",
-            r#"SELECT * FROM generate_series(5,10,2) WHERE step=2 AND start=5;"#,
+            r"SELECT * FROM generate_series(5,10,2) WHERE step=2 AND start=5;",
             ok("5\n7\n9\n"),
         ),
         (
             "missing_start_error_text",
-            r#"SELECT * FROM generate_series WHERE step=2;"#,
+            r"SELECT * FROM generate_series WHERE step=2;",
             fail(missing_start),
         ),
         (
             "missing_start_with_null_filter_error_text",
-            r#"SELECT * FROM generate_series WHERE start IS NULL AND stop=3 AND step=1;"#,
+            r"SELECT * FROM generate_series WHERE start IS NULL AND stop=3 AND step=1;",
             fail(missing_start),
         ),
         (
             "where_start_eq_null",
-            r#"SELECT * FROM generate_series(1,3) WHERE start=NULL;"#,
+            r"SELECT * FROM generate_series(1,3) WHERE start=NULL;",
             ok(""),
         ),
         (
             "where_start_is_null",
-            r#"SELECT * FROM generate_series(1,3) WHERE start IS NULL;"#,
+            r"SELECT * FROM generate_series(1,3) WHERE start IS NULL;",
             ok(""),
         ),
         (
             "where_step_is_null",
-            r#"SELECT * FROM generate_series(1,5,2) WHERE step IS NULL;"#,
+            r"SELECT * FROM generate_series(1,5,2) WHERE step IS NULL;",
             ok(""),
         ),
         (
             "where_stop_is_null",
-            r#"SELECT * FROM generate_series(1,5,2) WHERE stop IS NULL;"#,
+            r"SELECT * FROM generate_series(1,5,2) WHERE stop IS NULL;",
             ok(""),
         ),
         (
             "where_start_or_step_is_null",
-            r#"SELECT * FROM generate_series(1,5,2) WHERE start IS NULL OR step IS NULL;"#,
+            r"SELECT * FROM generate_series(1,5,2) WHERE start IS NULL OR step IS NULL;",
             ok(""),
         ),
         (
             "null_step_argument",
-            r#"SELECT * FROM generate_series(1,5,NULL) LIMIT 3;"#,
+            r"SELECT * FROM generate_series(1,5,NULL) LIMIT 3;",
             ok(""),
         ),
         (
             "null_start_argument",
-            r#"SELECT * FROM generate_series(NULL,5,2) LIMIT 3;"#,
+            r"SELECT * FROM generate_series(NULL,5,2) LIMIT 3;",
             ok(""),
         ),
         (
             "null_stop_argument",
-            r#"SELECT * FROM generate_series(1,NULL,2) LIMIT 3;"#,
+            r"SELECT * FROM generate_series(1,NULL,2) LIMIT 3;",
             ok(""),
         ),
     ];
@@ -353,7 +353,7 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
         ),
         (
             "json_insert_creates_missing_array",
-            r#"SELECT json_insert('{}','$.a[0]',1);"#,
+            r"SELECT json_insert('{}','$.a[0]',1);",
             ok("{\"a\":[1]}\n"),
         ),
         (
@@ -378,17 +378,17 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
         ),
         (
             "json_array_insert_missing_parent_valid",
-            r#"SELECT json_array_insert('{}','$.a[0]',1);"#,
+            r"SELECT json_array_insert('{}','$.a[0]',1);",
             ok("{\"a\":[1]}\n"),
         ),
         (
             "json_array_insert_nested_valid",
-            r#"SELECT json_array_insert('{}','$.a[0][0]',1);"#,
+            r"SELECT json_array_insert('{}','$.a[0][0]',1);",
             ok("{\"a\":[[1]]}\n"),
         ),
         (
             "json_insert_nested_valid",
-            r#"SELECT json_insert('{}','$.a[0][0]',1);"#,
+            r"SELECT json_insert('{}','$.a[0][0]',1);",
             ok("{\"a\":[[1]]}\n"),
         ),
         (
@@ -433,22 +433,22 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
         ),
         (
             "json_array_insert_array_out_of_range",
-            r#"SELECT json_array_insert('[1]','$[5]',99);"#,
+            r"SELECT json_array_insert('[1]','$[5]',99);",
             ok("[1]\n"),
         ),
         (
             "json_insert_array_out_of_range",
-            r#"SELECT json_insert('[1]','$[5]',99);"#,
+            r"SELECT json_insert('[1]','$[5]',99);",
             ok("[1]\n"),
         ),
         (
             "json_set_array_out_of_range",
-            r#"SELECT json_set('[1]','$[5]',99);"#,
+            r"SELECT json_set('[1]','$[5]',99);",
             ok("[1]\n"),
         ),
         (
             "json_replace_array_out_of_range",
-            r#"SELECT json_replace('[1]','$[5]',99);"#,
+            r"SELECT json_replace('[1]','$[5]',99);",
             ok("[1]\n"),
         ),
         (
@@ -479,12 +479,12 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
         ),
         (
             "jsonb_array_insert_missing_parent_valid",
-            r#"SELECT json(jsonb_array_insert(jsonb('{}'),'$.a[0]',1));"#,
+            r"SELECT json(jsonb_array_insert(jsonb('{}'),'$.a[0]',1));",
             ok("{\"a\":[1]}\n"),
         ),
         (
             "jsonb_set_missing_parent_valid",
-            r#"SELECT json(jsonb_set(jsonb('{}'),'$.a[0]',1));"#,
+            r"SELECT json(jsonb_set(jsonb('{}'),'$.a[0]',1));",
             ok("{\"a\":[1]}\n"),
         ),
         (
@@ -494,22 +494,22 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
         ),
         (
             "jsonb_insert_array_out_of_range",
-            r#"SELECT json(jsonb_insert(jsonb('[1]'),'$[5]',99));"#,
+            r"SELECT json(jsonb_insert(jsonb('[1]'),'$[5]',99));",
             ok("[1]\n"),
         ),
         (
             "jsonb_set_array_out_of_range",
-            r#"SELECT json(jsonb_set(jsonb('[1]'),'$[5]',99));"#,
+            r"SELECT json(jsonb_set(jsonb('[1]'),'$[5]',99));",
             ok("[1]\n"),
         ),
         (
             "jsonb_array_insert_array_out_of_range",
-            r#"SELECT json(jsonb_array_insert(jsonb('[1]'),'$[5]',99));"#,
+            r"SELECT json(jsonb_array_insert(jsonb('[1]'),'$[5]',99));",
             ok("[1]\n"),
         ),
         (
             "jsonb_array_insert_array_append_index",
-            r#"SELECT json(jsonb_array_insert(jsonb('[1]'),'$[1]',99));"#,
+            r"SELECT json(jsonb_array_insert(jsonb('[1]'),'$[1]',99));",
             ok("[1,99]\n"),
         ),
         (
@@ -545,27 +545,27 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
         ),
         (
             "jsonb_array_insert_missing_parent_valid_hex",
-            r#"SELECT hex(jsonb_array_insert(jsonb('{}'),'$.a[0]',1));"#,
+            r"SELECT hex(jsonb_array_insert(jsonb('{}'),'$.a[0]',1));",
             ok("5C1A612B1331\n"),
         ),
         (
             "jsonb_insert_array_out_of_range_hex",
-            r#"SELECT hex(jsonb_insert(jsonb('[1]'),'$[5]',99));"#,
+            r"SELECT hex(jsonb_insert(jsonb('[1]'),'$[5]',99));",
             ok("2B1331\n"),
         ),
         (
             "jsonb_set_array_out_of_range_hex",
-            r#"SELECT hex(jsonb_set(jsonb('[1]'),'$[5]',99));"#,
+            r"SELECT hex(jsonb_set(jsonb('[1]'),'$[5]',99));",
             ok("2B1331\n"),
         ),
         (
             "jsonb_array_insert_array_out_of_range_hex",
-            r#"SELECT hex(jsonb_array_insert(jsonb('[1]'),'$[5]',99));"#,
+            r"SELECT hex(jsonb_array_insert(jsonb('[1]'),'$[5]',99));",
             ok("2B1331\n"),
         ),
         (
             "jsonb_array_insert_array_append_index_hex",
-            r#"SELECT hex(jsonb_array_insert(jsonb('[1]'),'$[1]',99));"#,
+            r"SELECT hex(jsonb_array_insert(jsonb('[1]'),'$[1]',99));",
             ok("5B1331233939\n"),
         ),
         // Lazy malformed paths: ignored when a container type mismatch stops
@@ -649,7 +649,7 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
         // step on the matching container type.
         (
             "error_extract_array_bracket_hash",
-            r#"SELECT json_extract('[1,2,3]','$[#1]');"#,
+            r"SELECT json_extract('[1,2,3]','$[#1]');",
             bad_json_path("$[#1]"),
         ),
         (
@@ -664,22 +664,22 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
         ),
         (
             "error_set_array_root_bad",
-            r#"SELECT json_set('[1]','$[bad]',2);"#,
+            r"SELECT json_set('[1]','$[bad]',2);",
             bad_json_path("$[bad]"),
         ),
         (
             "error_set_array_root_unterminated",
-            r#"SELECT json_set('[1]','$[1',2);"#,
+            r"SELECT json_set('[1]','$[1',2);",
             bad_json_path("$[1"),
         ),
         (
             "error_insert_array_root_bad",
-            r#"SELECT json_insert('[1]','$[bad]',2);"#,
+            r"SELECT json_insert('[1]','$[bad]',2);",
             bad_json_path("$[bad]"),
         ),
         (
             "error_insert_array_root_unterminated",
-            r#"SELECT json_insert('[1]','$[1',2);"#,
+            r"SELECT json_insert('[1]','$[1',2);",
             bad_json_path("$[1"),
         ),
         (
@@ -709,7 +709,7 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
         ),
         (
             "error_jsonb_extract_array_bracket_hash",
-            r#"SELECT json(jsonb_extract(jsonb('[1]'),'$[#1]'));"#,
+            r"SELECT json(jsonb_extract(jsonb('[1]'),'$[#1]'));",
             bad_json_path("$[#1]"),
         ),
     ];
@@ -733,52 +733,52 @@ fn multiple_check_constraints_parity() {
     let cases: &[(&str, &str, Expect)] = &[
         (
             "unnamed_second_check_fails",
-            r#"CREATE TABLE t(a CHECK(a>0) CHECK(a<10)); INSERT INTO t VALUES(20);"#,
+            r"CREATE TABLE t(a CHECK(a>0) CHECK(a<10)); INSERT INTO t VALUES(20);",
             fail("Error in 2nd command line argument: CHECK constraint failed: a<10\n"),
         ),
         (
             "unnamed_first_check_fails",
-            r#"CREATE TABLE t(a CHECK(a>0) CHECK(a<10)); INSERT INTO t VALUES(-1);"#,
+            r"CREATE TABLE t(a CHECK(a>0) CHECK(a<10)); INSERT INTO t VALUES(-1);",
             fail("Error in 2nd command line argument: CHECK constraint failed: a>0\n"),
         ),
         (
             "unnamed_valid_value_succeeds",
-            r#"CREATE TABLE t(a CHECK(a>0) CHECK(a<10)); INSERT INTO t VALUES(5); SELECT * FROM t;"#,
+            r"CREATE TABLE t(a CHECK(a>0) CHECK(a<10)); INSERT INTO t VALUES(5); SELECT * FROM t;",
             ok("5\n"),
         ),
         (
             "named_second_check_fails",
-            r#"CREATE TABLE t(a CONSTRAINT c1 CHECK(a>0) CONSTRAINT c2 CHECK(a<10)); INSERT INTO t VALUES(20);"#,
+            r"CREATE TABLE t(a CONSTRAINT c1 CHECK(a>0) CONSTRAINT c2 CHECK(a<10)); INSERT INTO t VALUES(20);",
             fail("Error in 2nd command line argument: CHECK constraint failed: c2\n"),
         ),
         (
             "named_first_check_fails",
-            r#"CREATE TABLE t(a CONSTRAINT c1 CHECK(a>0) CONSTRAINT c2 CHECK(a<10)); INSERT INTO t VALUES(-1);"#,
+            r"CREATE TABLE t(a CONSTRAINT c1 CHECK(a>0) CONSTRAINT c2 CHECK(a<10)); INSERT INTO t VALUES(-1);",
             fail("Error in 2nd command line argument: CHECK constraint failed: c1\n"),
         ),
         (
             "named_valid_value_succeeds",
-            r#"CREATE TABLE t(a CONSTRAINT c1 CHECK(a>0) CONSTRAINT c2 CHECK(a<10)); INSERT INTO t VALUES(5); SELECT * FROM t;"#,
+            r"CREATE TABLE t(a CONSTRAINT c1 CHECK(a>0) CONSTRAINT c2 CHECK(a<10)); INSERT INTO t VALUES(5); SELECT * FROM t;",
             ok("5\n"),
         ),
         (
             "alter_add_column_second_check_fails",
-            r#"CREATE TABLE t(a); ALTER TABLE t ADD COLUMN b CHECK(b>0) CHECK(b<10); INSERT INTO t VALUES(1,20);"#,
+            r"CREATE TABLE t(a); ALTER TABLE t ADD COLUMN b CHECK(b>0) CHECK(b<10); INSERT INTO t VALUES(1,20);",
             fail("Error in 2nd command line argument: CHECK constraint failed: b<10\n"),
         ),
         (
             "alter_add_column_first_check_fails",
-            r#"CREATE TABLE t(a); ALTER TABLE t ADD COLUMN b CHECK(b>0) CHECK(b<10); INSERT INTO t VALUES(1,-1);"#,
+            r"CREATE TABLE t(a); ALTER TABLE t ADD COLUMN b CHECK(b>0) CHECK(b<10); INSERT INTO t VALUES(1,-1);",
             fail("Error in 2nd command line argument: CHECK constraint failed: b>0\n"),
         ),
         (
             "alter_add_column_valid_value_succeeds",
-            r#"CREATE TABLE t(a); ALTER TABLE t ADD COLUMN b CHECK(b>0) CHECK(b<10); INSERT INTO t VALUES(1,5); SELECT * FROM t;"#,
+            r"CREATE TABLE t(a); ALTER TABLE t ADD COLUMN b CHECK(b>0) CHECK(b<10); INSERT INTO t VALUES(1,5); SELECT * FROM t;",
             ok("1|5\n"),
         ),
         (
             "multi_row_insert_second_check_fails",
-            r#"CREATE TABLE t(a CHECK(a>0) CHECK(a<10)); INSERT INTO t VALUES(5),(20);"#,
+            r"CREATE TABLE t(a CHECK(a>0) CHECK(a<10)); INSERT INTO t VALUES(5),(20);",
             fail("Error in 2nd command line argument: CHECK constraint failed: a<10\n"),
         ),
     ];
@@ -835,28 +835,28 @@ fn join_forward_on_reference_parity() {
         dir.path(),
         "inner_join_forward_on_limited",
         setup,
-        r#"SELECT a.id,b.id,c.id FROM a JOIN b ON b.k=c.k JOIN c ON 1 ORDER BY 1,2,3 LIMIT 3;"#,
+        r"SELECT a.id,b.id,c.id FROM a JOIN b ON b.k=c.k JOIN c ON 1 ORDER BY 1,2,3 LIMIT 3;",
         &ok("1|1|6\n1|5|6\n1|6|6\n"),
     );
     check_case(
         dir.path(),
         "inner_join_forward_on_all_rows",
         setup,
-        r#"SELECT a.id,b.id,c.id FROM a JOIN b ON b.k=c.k JOIN c ON 1 ORDER BY 1,2,3;"#,
+        r"SELECT a.id,b.id,c.id FROM a JOIN b ON b.k=c.k JOIN c ON 1 ORDER BY 1,2,3;",
         &ok("1|1|6\n1|5|6\n1|6|6\n2|1|6\n2|5|6\n2|6|6\n"),
     );
     check_case(
         dir.path(),
         "inner_join_forward_on_repeated_condition",
         setup,
-        r#"SELECT a.id,b.id,c.id FROM a JOIN b ON b.k=c.k JOIN c ON c.k=b.k ORDER BY 1,2,3;"#,
+        r"SELECT a.id,b.id,c.id FROM a JOIN b ON b.k=c.k JOIN c ON c.k=b.k ORDER BY 1,2,3;",
         &ok("1|1|6\n1|5|6\n1|6|6\n2|1|6\n2|5|6\n2|6|6\n"),
     );
     check_case(
         dir.path(),
         "inner_join_forward_on_with_where",
         setup,
-        r#"SELECT a.id,b.id,c.id FROM a JOIN b ON b.k=c.k JOIN c ON 1 WHERE a.id=1 ORDER BY 1,2,3 LIMIT 2;"#,
+        r"SELECT a.id,b.id,c.id FROM a JOIN b ON b.k=c.k JOIN c ON 1 WHERE a.id=1 ORDER BY 1,2,3 LIMIT 2;",
         &ok("1|1|6\n1|5|6\n"),
     );
     let forward_on_error =
@@ -865,21 +865,21 @@ fn join_forward_on_reference_parity() {
         dir.path(),
         "left_join_forward_on_error",
         setup,
-        r#"SELECT a.id,b.id,c.id FROM a LEFT JOIN b ON b.k=c.k LEFT JOIN c ON 1;"#,
+        r"SELECT a.id,b.id,c.id FROM a LEFT JOIN b ON b.k=c.k LEFT JOIN c ON 1;",
         &fail(forward_on_error),
     );
     check_case(
         dir.path(),
         "right_join_forward_on_error",
         setup,
-        r#"SELECT a.id,b.id,c.id FROM a RIGHT JOIN b ON b.k=c.k RIGHT JOIN c ON 1;"#,
+        r"SELECT a.id,b.id,c.id FROM a RIGHT JOIN b ON b.k=c.k RIGHT JOIN c ON 1;",
         &fail(forward_on_error),
     );
     check_case(
         dir.path(),
         "full_join_forward_on_error",
         setup,
-        r#"SELECT a.id,b.id,c.id FROM a FULL JOIN b ON b.k=c.k FULL JOIN c ON 1;"#,
+        r"SELECT a.id,b.id,c.id FROM a FULL JOIN b ON b.k=c.k FULL JOIN c ON 1;",
         &fail(forward_on_error),
     );
 }
@@ -914,32 +914,32 @@ fn trailing_on_conflict_parity() {
     let cases: &[(&str, &str, Expect)] = &[
         (
             "check_then_on_conflict",
-            r#"CREATE TABLE t(a CHECK(a>0) ON CONFLICT FAIL);"#,
+            r"CREATE TABLE t(a CHECK(a>0) ON CONFLICT FAIL);",
             fail(check_on_conflict_error),
         ),
         (
             "default_then_on_conflict",
-            r#"CREATE TABLE t(a DEFAULT 1 ON CONFLICT FAIL);"#,
+            r"CREATE TABLE t(a DEFAULT 1 ON CONFLICT FAIL);",
             fail(default_on_conflict_error),
         ),
         (
             "bare_column_then_on_conflict",
-            r#"CREATE TABLE t(a ON CONFLICT FAIL);"#,
+            r"CREATE TABLE t(a ON CONFLICT FAIL);",
             fail(bare_on_conflict_error),
         ),
         (
             "primary_key_on_conflict_valid",
-            r#"CREATE TABLE t(a PRIMARY KEY ON CONFLICT FAIL); SELECT 1;"#,
+            r"CREATE TABLE t(a PRIMARY KEY ON CONFLICT FAIL); SELECT 1;",
             ok("1\n"),
         ),
         (
             "not_null_on_conflict_valid",
-            r#"CREATE TABLE t(a NOT NULL ON CONFLICT FAIL); SELECT 1;"#,
+            r"CREATE TABLE t(a NOT NULL ON CONFLICT FAIL); SELECT 1;",
             ok("1\n"),
         ),
         (
             "unique_on_conflict_valid",
-            r#"CREATE TABLE t(a UNIQUE ON CONFLICT FAIL); SELECT 1;"#,
+            r"CREATE TABLE t(a UNIQUE ON CONFLICT FAIL); SELECT 1;",
             ok("1\n"),
         ),
     ];
@@ -1006,12 +1006,12 @@ fn invalid_json_hash_index_path_parity() {
         ),
         (
             "json_extract_scalar_null",
-            r#"SELECT json_extract('1', '$[#1]');"#,
+            r"SELECT json_extract('1', '$[#1]');",
             ok("\n"),
         ),
         (
             "json_set_scalar_unchanged",
-            r#"SELECT json_set('1', '$[#1]', 2);"#,
+            r"SELECT json_set('1', '$[#1]', 2);",
             ok("1\n"),
         ),
         // Non-array JSONB documents.
@@ -1057,83 +1057,83 @@ fn invalid_json_hash_index_path_parity() {
         ),
         (
             "jsonb_set_scalar_unchanged",
-            r#"SELECT json(jsonb_set(jsonb('1'), '$[#1]', 2));"#,
+            r"SELECT json(jsonb_set(jsonb('1'), '$[#1]', 2));",
             ok("1\n"),
         ),
         // Array documents error exactly.
         (
             "json_set_array_error",
-            r#"SELECT json_set('[1,2,3]', '$[#1]', 99);"#,
+            r"SELECT json_set('[1,2,3]', '$[#1]', 99);",
             bad_path.clone(),
         ),
         (
             "json_insert_array_error",
-            r#"SELECT json_insert('[1]', '$[#1]', 2);"#,
+            r"SELECT json_insert('[1]', '$[#1]', 2);",
             bad_path.clone(),
         ),
         (
             "json_insert_empty_array_error",
-            r#"SELECT json_insert('[]', '$[#1]', 2);"#,
+            r"SELECT json_insert('[]', '$[#1]', 2);",
             bad_path.clone(),
         ),
         (
             "json_replace_array_error",
-            r#"SELECT json_replace('[1]', '$[#1]', 2);"#,
+            r"SELECT json_replace('[1]', '$[#1]', 2);",
             bad_path.clone(),
         ),
         (
             "json_array_insert_array_error",
-            r#"SELECT json_array_insert('[1]', '$[#1]', 2);"#,
+            r"SELECT json_array_insert('[1]', '$[#1]', 2);",
             bad_path.clone(),
         ),
         (
             "json_extract_array_error",
-            r#"SELECT json_extract('[1,2,3]', '$[#1]');"#,
+            r"SELECT json_extract('[1,2,3]', '$[#1]');",
             bad_path.clone(),
         ),
         (
             "jsonb_insert_array_error",
-            r#"SELECT json(jsonb_insert(jsonb('[1]'), '$[#1]', 2));"#,
+            r"SELECT json(jsonb_insert(jsonb('[1]'), '$[#1]', 2));",
             bad_path.clone(),
         ),
         (
             "jsonb_insert_array_error_hex",
-            r#"SELECT hex(jsonb_insert(jsonb('[1]'), '$[#1]', 2));"#,
+            r"SELECT hex(jsonb_insert(jsonb('[1]'), '$[#1]', 2));",
             bad_path.clone(),
         ),
         (
             "jsonb_insert_array_raw_error",
-            r#"SELECT jsonb_insert(jsonb('[1]'), '$[#1]', 2);"#,
+            r"SELECT jsonb_insert(jsonb('[1]'), '$[#1]', 2);",
             bad_path.clone(),
         ),
         (
             "jsonb_set_array_error",
-            r#"SELECT json(jsonb_set(jsonb('[1]'), '$[#1]', 99));"#,
+            r"SELECT json(jsonb_set(jsonb('[1]'), '$[#1]', 99));",
             bad_path.clone(),
         ),
         (
             "jsonb_set_array_error_hex",
-            r#"SELECT hex(jsonb_set(jsonb('[1]'), '$[#1]', 99));"#,
+            r"SELECT hex(jsonb_set(jsonb('[1]'), '$[#1]', 99));",
             bad_path.clone(),
         ),
         (
             "jsonb_replace_array_error",
-            r#"SELECT json(jsonb_replace(jsonb('[1]'), '$[#1]', 2));"#,
+            r"SELECT json(jsonb_replace(jsonb('[1]'), '$[#1]', 2));",
             bad_path.clone(),
         ),
         (
             "jsonb_array_insert_array_error",
-            r#"SELECT json(jsonb_array_insert(jsonb('[1]'), '$[#1]', 2));"#,
+            r"SELECT json(jsonb_array_insert(jsonb('[1]'), '$[#1]', 2));",
             bad_path.clone(),
         ),
         (
             "jsonb_extract_array_error",
-            r#"SELECT json(jsonb_extract(jsonb('[1]'), '$[#1]'));"#,
+            r"SELECT json(jsonb_extract(jsonb('[1]'), '$[#1]'));",
             bad_path.clone(),
         ),
         (
             "jsonb_extract_array_error_hex",
-            r#"SELECT hex(jsonb_extract(jsonb('[1]'), '$[#1]'));"#,
+            r"SELECT hex(jsonb_extract(jsonb('[1]'), '$[#1]'));",
             bad_path.clone(),
         ),
     ];

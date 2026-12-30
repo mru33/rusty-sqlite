@@ -169,14 +169,13 @@ pub fn analyze(pager: &mut Pager, sql: &str, options: &Options) -> rusty_sqlite:
             {
                 plan.push("SCAN CONSTANT ROW".to_owned());
             }
-            if plan.is_empty() {
-                if let Some(probe) = dml_plan_probe(statement, &text) {
+            if plan.is_empty()
+                && let Some(probe) = dml_plan_probe(statement, &text) {
                     let probe_plan = explain(pager, &probe)?;
                     if !probe_plan.is_empty() {
                         plan = probe_plan;
                     }
                 }
-            }
             if let Statement::Select(select) = statement
                 && !plan.is_empty()
             {

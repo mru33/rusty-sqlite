@@ -3061,11 +3061,16 @@ pub(in crate::exec) fn resolve_rowid_qualifier(
 pub(in crate::exec) fn expr_has_unqualified_rowid(expr: &Expr) -> bool {
     match expr {
         Expr::Column { table, name } => table.is_none() && eval::is_rowid_name(name),
-        Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => false,
+        Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => false,
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. } => expr_has_unqualified_rowid(expr),
+        | Expr::Cast { expr, .. }
+        | Expr::InSubquery { expr, .. } => expr_has_unqualified_rowid(expr),
         Expr::Binary { left, right, .. } => {
             expr_has_unqualified_rowid(left) || expr_has_unqualified_rowid(right)
         }
@@ -3097,8 +3102,6 @@ pub(in crate::exec) fn expr_has_unqualified_rowid(expr: &Expr) -> bool {
                     .as_deref()
                     .is_some_and(expr_has_unqualified_rowid)
         }
-        Expr::Subquery(_) | Expr::Exists { .. } => false,
-        Expr::InSubquery { expr, .. } => expr_has_unqualified_rowid(expr),
         Expr::InTable {
             expr,
             function_args,

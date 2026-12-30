@@ -1,4 +1,4 @@
-//! Differential test: sum/total must follow sqlite3_value_numeric_type()
+//! Differential test: sum/total must follow `sqlite3_value_numeric_type()`
 //! for TEXT inputs (literal form decides REAL vs INTEGER), not NUMERIC
 //! column affinity normalization.
 

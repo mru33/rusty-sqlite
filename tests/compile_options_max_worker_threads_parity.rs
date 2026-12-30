@@ -1,4 +1,4 @@
-//! Differential parity: MAX_WORKER_THREADS compile option must match oracle.
+//! Differential parity: `MAX_WORKER_THREADS` compile option must match oracle.
 
 use std::process::Command;
 

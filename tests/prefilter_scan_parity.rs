@@ -45,7 +45,7 @@ const OURS: &str = env!("CARGO_BIN_EXE_rusty-sqlite");
 const REPO_ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const TEMP_ROOT: &str = "/tmp/opencode";
 
-const FIXTURE: &str = r#"
+const FIXTURE: &str = r"
 CREATE TABLE t(
     id INTEGER PRIMARY KEY,
     i INTEGER,
@@ -148,7 +148,7 @@ INSERT INTO j2 VALUES
     (8, 3, 8, 'BETA'),
     (9, 0, 9, 'ETA'),
     (10, 7, 10, 'iota');
-"#;
+";
 
 const SAFE_PREFILTER_QUERIES: &[&str] = &[
     // Integer comparisons in both operand orders.
@@ -778,7 +778,7 @@ fn scalar_scanstats_counts_visited_rows_including_prefilter_skips() {
     pager.reset_scan_stats();
     let result = executor::execute(&mut pager, "SELECT DISTINCT id FROM t WHERE i = 1000000;")
         .expect("query failed");
-    assert!(result.rows.is_empty());
+    assert_eq!(result.rows, [] as [std::vec::Vec<rusty_sqlite::storage::record::Value>; 0]);
     let stat = pager
         .scan_stats()
         .iter()

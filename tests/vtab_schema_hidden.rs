@@ -1,7 +1,7 @@
 //! Differential test: virtual-table column HIDDEN attribute.
 //!
 //! SQLite marks columns declared with the trailing `HIDDEN` keyword as hidden
-//! in the vtab schema (see generate_series: start/stop/step are hidden).
+//! in the vtab schema (see `generate_series`: start/stop/step are hidden).
 //! `TableSchema::parse` must recognise this the same way.
 
 use std::{path::Path, process::Command};
@@ -49,7 +49,7 @@ fn hidden_keyword_in_vtab_schema_matches_oracle() {
     let ours: Vec<i64> = schema
         .columns
         .iter()
-        .map(|c| if c.hidden == Hidden::No { 0 } else { 1 })
+        .map(|c| i64::from(c.hidden != Hidden::No))
         .collect();
 
     assert_eq!(ours, oracle, "hidden flags must match oracle");

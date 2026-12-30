@@ -4905,16 +4905,15 @@ fn validate_column_conflict_clauses(tokens: &[Token]) -> Result<()> {
                     continue;
                 }
             }
-            TokenKind::Keyword(Keyword::Generated) => {
+            TokenKind::Keyword(
+                Keyword::Generated | Keyword::Collate | Keyword::References,
+            ) => {
                 allowed_conflict = false;
             }
             TokenKind::Keyword(Keyword::As) => {
                 allowed_conflict = false;
                 index = skip_parenthesized(tokens, index + 1);
                 continue;
-            }
-            TokenKind::Keyword(Keyword::Collate | Keyword::References) => {
-                allowed_conflict = false;
             }
             TokenKind::Keyword(Keyword::On) if is_conflict(index + 1) => {
                 if !allowed_conflict {

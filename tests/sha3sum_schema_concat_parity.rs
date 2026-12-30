@@ -1,5 +1,5 @@
 //! Differential test: `.sha3sum --schema` must hash multiple tables as one
-//! concatenated sha3_query() input, matching the reference shell.
+//! concatenated `sha3_query()` input, matching the reference shell.
 
 use std::{
     io::Write,

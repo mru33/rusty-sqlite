@@ -560,16 +560,16 @@ fn pre_row_error_cases_match_oracle_without_partial_output() {
     let reference = run_argv(REFERENCE_SHELL, memory, &[constraint_sql], None);
     assert_same_outcome("argv constraint error multi-statement", &ours, &reference);
     assert_eq!(ours.code, Some(1));
-    assert!(ours.stdout.is_empty());
-    assert!(!ours.stderr.is_empty());
+    assert_eq!(ours.stdout, [] as [u8; 0]);
+    assert_ne!(ours.stderr, [] as [u8; 0]);
 
     let script = format!("{constraint_sql}\n");
     let ours_stdin = run_stdin(cli(), memory, script.as_bytes(), None);
     let reference_stdin = run_stdin(REFERENCE_SHELL, memory, script.as_bytes(), None);
     assert_same_outcome("stdin constraint error multi-statement", &ours_stdin, &reference_stdin);
     assert_eq!(ours_stdin.code, Some(1));
-    assert!(ours_stdin.stdout.is_empty());
-    assert!(!ours_stdin.stderr.is_empty());
+    assert_eq!(ours_stdin.stdout, [] as [u8; 0]);
+    assert_ne!(ours_stdin.stderr, [] as [u8; 0]);
 }
 
 #[test]
@@ -590,7 +590,7 @@ fn runtime_error_after_rows_matches_oracle() {
     let reference_argv = run_argv(REFERENCE_SHELL, &db, &[sql], None);
     assert_same_outcome("argv runtime error after rows", &ours_argv, &reference_argv);
     assert_eq!(ours_argv.code, Some(1));
-    assert!(!ours_argv.stderr.is_empty());
+    assert_ne!(ours_argv.stderr, [] as [u8; 0]);
     assert_eq!(
         ours_argv.stdout, b"1\n2\n",
         "rows produced before the runtime error must be printed"
@@ -605,7 +605,7 @@ fn runtime_error_after_rows_matches_oracle() {
     let reference_stdin = run_stdin(REFERENCE_SHELL, &db, script.as_bytes(), None);
     assert_same_outcome("stdin runtime error after rows", &ours_stdin, &reference_stdin);
     assert_eq!(ours_stdin.code, Some(1));
-    assert!(!ours_stdin.stderr.is_empty());
+    assert_ne!(ours_stdin.stderr, [] as [u8; 0]);
     assert_eq!(
         ours_stdin.stdout, b"1\n2\n",
         "rows produced before the runtime error must be printed"
@@ -643,7 +643,7 @@ fn runtime_error_after_rows_on_large_result_matches_oracle() {
         &reference_argv,
     );
     assert_eq!(ours_argv.code, Some(1));
-    assert!(!ours_argv.stderr.is_empty());
+    assert_ne!(ours_argv.stderr, [] as [u8; 0]);
     assert_eq!(
         ours_argv.stdout,
         b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
@@ -664,7 +664,7 @@ fn runtime_error_after_rows_on_large_result_matches_oracle() {
         &reference_stdin,
     );
     assert_eq!(ours_stdin.code, Some(1));
-    assert!(!ours_stdin.stderr.is_empty());
+    assert_ne!(ours_stdin.stderr, [] as [u8; 0]);
     assert_eq!(
         ours_stdin.stdout,
         b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
@@ -730,8 +730,8 @@ fn missing_database_path_matches_oracle() {
     );
     assert_eq!(ours_stdin.code, Some(1));
     assert_eq!(reference_stdin.code, Some(1));
-    assert!(ours_stdin.stdout.is_empty());
-    assert!(reference_stdin.stdout.is_empty());
+    assert_eq!(ours_stdin.stdout, [] as [u8; 0]);
+    assert_eq!(reference_stdin.stdout, [] as [u8; 0]);
     assert_eq!(ours_stdin.stderr, expected.as_bytes());
     assert_eq!(ours_stdin.stderr, ours.stderr);
     assert_eq!(reference_stdin.stderr, expected.as_bytes());

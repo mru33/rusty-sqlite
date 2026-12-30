@@ -12,6 +12,7 @@
 //! reference CLI and live under `/tmp/opencode`; each test removes its
 //! directory on drop.
 
+use std::fmt::Write as _;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -802,7 +803,7 @@ fn generated_sql() -> String {
         };
         let d = rng.range(3);
         let v = rng.range(1000);
-        sql.push_str(&format!("({i},{k},{kr},{ks},{d},{v})"));
+        sql.write_fmt(format_args!("({i},{k},{kr},{ks},{d},{v})")).expect("write to String cannot fail");
     }
     sql.push(';');
     sql.push_str(
@@ -831,7 +832,7 @@ fn generated_sql() -> String {
         };
         let d = rng.range(3);
         let w = rng.range(1000);
-        sql.push_str(&format!("({i},{k},{kr},{ks},{d},{w})"));
+        sql.write_fmt(format_args!("({i},{k},{kr},{ks},{d},{w})")).expect("write to String cannot fail");
     }
     sql.push(';');
     sql.push_str(
@@ -849,7 +850,7 @@ fn generated_sql() -> String {
             (rng.range(9) as i64 - 4).to_string()
         };
         let w = rng.range(100);
-        sql.push_str(&format!("({},{k},{w})", i + 1000));
+        sql.write_fmt(format_args!("({},{k},{w})", i + 1000)).expect("write to String cannot fail");
     }
     sql.push(';');
     sql

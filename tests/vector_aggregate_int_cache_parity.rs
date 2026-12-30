@@ -170,7 +170,7 @@ impl Drop for Fixture {
 /// Shared fixture:
 ///   * `g`: 400 rows with negative, zero, duplicate and NULL integer keys,
 ///     mixed-type `mix` values, REAL, NOCASE and BINARY text columns, and
-///     NULLable integer/REAL aggregate inputs.
+///     `NULLable` integer/REAL aggregate inputs.
 ///   * `many`: 1200 rows spanning multiple vector batches, with 600 distinct
 ///     integer keys (including negatives and keys colliding modulo 256), plus
 ///     duplicates, INTEGER extremes and NULLs.
@@ -181,7 +181,7 @@ impl Drop for Fixture {
 ///   * `empty` and `allnull`: empty and all-NULL tables.
 ///   * `j1`/`j2`: rowid-keyed join fixture for the fused inner-join aggregate
 ///     path; `n1`/`n2`: USING/NATURAL fallback fixture.
-const SEED: &str = r#"
+const SEED: &str = r"
 CREATE TABLE g(
     id INTEGER PRIMARY KEY,
     k INTEGER,
@@ -355,7 +355,7 @@ INSERT INTO n1 VALUES (1, 10), (2, 20), (2, 21), (3, 30), (NULL, 40);
 
 CREATE TABLE n2(k INTEGER, w INTEGER);
 INSERT INTO n2 VALUES (2, 5), (2, 6), (3, 7), (4, 8), (NULL, 9);
-"#;
+";
 
 #[test]
 fn integer_group_keys_direct_cache_and_mod_buckets() {

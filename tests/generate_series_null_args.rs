@@ -1,7 +1,7 @@
-//! Differential test: generate_series NULL/missing-argument parity with SQLite.
+//! Differential test: `generate_series` NULL/missing-argument parity with SQLite.
 //!
 //! Oracle behavior (SQLite 3.55.0):
-//! - generate_series() with no args is an error ("missing or unusable").
+//! - `generate_series()` with no args is an error ("missing or unusable").
 //! - Any NULL argument makes the series produce no rows.
 
 use std::{

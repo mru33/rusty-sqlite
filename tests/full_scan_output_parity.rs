@@ -14,6 +14,7 @@
 //! both checked against the oracle.  Each test owns a fresh database under
 //! `/tmp/opencode` and removes that directory when it finishes.
 
+use std::fmt::Write as _;
 use std::{
     fs::{self, File},
     io::Write,
@@ -241,7 +242,7 @@ fn hex_window(bytes: &[u8], at: usize) -> String {
     let end = (at + 24).min(bytes.len());
     let mut out = String::new();
     for &byte in &bytes[start..end] {
-        out.push_str(&format!("{byte:02x} "));
+        out.write_fmt(format_args!("{byte:02x} ")).expect("write to String cannot fail");
     }
     out
 }
@@ -578,7 +579,7 @@ fn large_scan_all_cli_output_modes_match_oracle() {
         let script = format!(".headers on\n.mode {mode}\n{FULL_SCAN_QUERY}\n");
         let outcome =
             assert_script_parity(&format!("mode={mode} headers=on default nullvalue"), db, &script);
-        assert!(!outcome.stdout.is_empty());
+        assert_ne!(outcome.stdout, [] as [u8; 0]);
     }
 }
 
@@ -633,7 +634,7 @@ fn control_chars_nul_truncation_and_invalid_utf8_blob_match_oracle_in_all_modes(
                 )),
                 "quote" => assert!(contains_bytes(&outcome.stdout, b"x'fffe80'")),
                 "list" | "csv" | "column" => {
-                    assert!(contains_bytes(&outcome.stdout, &[0xff, 0xfe, 0x80]))
+                    assert!(contains_bytes(&outcome.stdout, &[0xff, 0xfe, 0x80]));
                 }
                 _ => {}
             }
@@ -659,7 +660,7 @@ fn stdout_file_redirect_and_output_dot_commands_match_oracle() {
     let oracle_file = fixture.dir().join("oracle_stdout.csv");
     let expected = run_cli_stdout_file(SQLITE3, db, &redirect_script, None, &oracle_file);
     assert_eq!(expected.code, Some(0));
-    assert!(expected.stderr.is_empty());
+    assert_eq!(expected.stderr, [] as [u8; 0]);
     assert!(expected.stdout.len() > 100_000);
 
     for (vector_mode, vector_env) in VECTOR_MODES {
@@ -683,7 +684,7 @@ fn stdout_file_redirect_and_output_dot_commands_match_oracle() {
     let expected = assert_script_parity(".output FILE", db, &oracle_script);
     let expected_file =
         fs::read(&oracle_output).expect("oracle .output file should exist");
-    assert!(!expected_file.is_empty());
+    assert_ne!(expected_file, [] as [u8; 0]);
     assert!(expected.stdout.starts_with(b"total\n5000\n"));
     for (vector_mode, vector_env) in VECTOR_MODES {
         let ours_script = format!(
@@ -713,7 +714,7 @@ fn stdout_file_redirect_and_output_dot_commands_match_oracle() {
     );
     let expected = assert_script_parity(".once FILE", db, &oracle_once_script);
     let expected_once = fs::read(&oracle_once).expect("oracle .once file should exist");
-    assert!(!expected_once.is_empty());
+    assert_ne!(expected_once, [] as [u8; 0]);
     assert!(expected.stdout.starts_with(b"[{\"total\":5000}]"));
     for (vector_mode, vector_env) in VECTOR_MODES {
         let ours_once_script = format!(

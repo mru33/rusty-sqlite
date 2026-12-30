@@ -1148,13 +1148,10 @@ fn compile_like_matcher(pattern: &Value, escape: Option<&Value>) -> LikeMatcher 
 /// The text a constant value contributes to a LIKE, truncated at the first
 /// NUL like SQLite's C-string view.
 fn constant_cli_text(value: &Value) -> String {
-    match value {
-        Value::Text(text) => eval::c_text(text).to_owned(),
-        _ => {
-            let text = value.to_cli_string();
-            let end = text.find('\0').unwrap_or(text.len());
-            text[..end].to_owned()
-        }
+    if let Value::Text(text) = value { eval::c_text(text).to_owned() } else {
+        let text = value.to_cli_string();
+        let end = text.find('\0').unwrap_or(text.len());
+        text[..end].to_owned()
     }
 }
 

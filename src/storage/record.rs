@@ -844,7 +844,7 @@ fn fp_pow2_to_10(y: i32) -> i32 {
 /// `pow10to2(p)` from SQLite's `sqlite3FpDecode`: `floor(log2(10^p))`.
 #[inline]
 fn fp_pow10_to_2(p: i32) -> i32 {
-    (p * 108853) >> 15
+    (p * 108_853) >> 15
 }
 
 /// Upper 96 bits of the 160-bit product `((a << 32) + a_lo) * b`,
@@ -857,7 +857,7 @@ fn fp_multiply160(a: u64, a_lo: u32, b: u64) -> (u64, u32) {
 }
 
 /// Most significant 64 bits of `10^p`, matching SQLite's `powerOfTen()`.
-fn fp_power_of_ten(p: i32) -> u64 {
+fn fp_power_of_ten(power: i32) -> u64 {
     const A_BASE: [u64; 27] = [
         0x8000_0000_0000_0000,
         0xa000_0000_0000_0000,
@@ -944,31 +944,32 @@ fn fp_power_of_ten(p: i32) -> u64 {
         0x6c07_a2c2,
     ];
 
-    let (g, n) = if p < 0 {
-        if p == -1 {
+    let (group, remainder) = if power < 0 {
+        if power == -1 {
             return A_SCALE[13];
         }
-        let mut g = p / 27;
-        let mut n = p % 27;
-        if n != 0 {
-            g -= 1;
-            n += 27;
+        let mut group = power / 27;
+        let mut remainder = power % 27;
+        if remainder != 0 {
+            group -= 1;
+            remainder += 27;
         }
-        (g, n)
-    } else if p < 27 {
-        return A_BASE[p as usize];
+        (group, remainder)
+    } else if power < 27 {
+        return A_BASE[power as usize];
     } else {
-        (p / 27, p % 27)
+        (power / 27, power % 27)
     };
-    let s = A_SCALE[(g + 13) as usize];
-    if n == 0 {
-        return s;
+    let scale = A_SCALE[(group + 13) as usize];
+    if remainder == 0 {
+        return scale;
     }
-    let (mut x, lo) = fp_multiply160(s, A_SCALE_LO[(g + 13) as usize], A_BASE[n as usize]);
-    if (x & (1 << 63)) == 0 {
-        x = (x << 1) | u64::from((lo >> 31) & 1);
+    let (mut result, low) =
+        fp_multiply160(scale, A_SCALE_LO[(group + 13) as usize], A_BASE[remainder as usize]);
+    if (result & (1 << 63)) == 0 {
+        result = (result << 1) | u64::from((low >> 31) & 1);
     }
-    x
+    result
 }
 
 /// Produces the significant digits and decimal point position for the
@@ -1865,7 +1866,7 @@ pub fn compare_records(left: &[u8], right: &[u8]) -> Ordering {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn serial_size(serial_type: u64) -> usize {
     match serial_type {
         0 | 8 | 9 | 10 | 11 => 0, // empty, integer 0/1, reserved
@@ -1879,7 +1880,7 @@ fn serial_size(serial_type: u64) -> usize {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn decode(serial_type: u64, body: &[u8], encoding: TextEncoding) -> Result<Value> {
     Ok(match serial_type {
         0 | 10 | 11 => Value::Null,
@@ -2997,7 +2998,7 @@ mod tests {
         assert_eq!(active_collations(), 1);
         unregister_collation("FFI7_CYCLE");
         assert_eq!(active_collations(), 0);
-assert_eq!(custom_collation_names().is_empty(), []);
+        assert_eq!(custom_collation_names(), Vec::<String>::new());
 
         // Repeated cycles with distinct names keep exactly one active entry and
         // release each name on unregistration.
@@ -3009,7 +3010,7 @@ assert_eq!(custom_collation_names().is_empty(), []);
             assert_eq!(custom_collation_names(), vec![name.to_ascii_uppercase()]);
             unregister_collation(&name);
             assert_eq!(active_collations(), 0);
-assert_eq!(custom_collation_names().is_empty(), []);
+            assert_eq!(custom_collation_names(), Vec::<String>::new());
         }
     }
 
@@ -3059,7 +3060,7 @@ assert_eq!(custom_collation_names().is_empty(), []);
         );
         assert_eq!(handle.name().as_ref(), "BINARY");
         assert_eq!(Collation::from_name("ffi7_gone"), None);
-assert_eq!(custom_collation_names().is_empty(), []);
+        assert_eq!(custom_collation_names(), Vec::<String>::new());
         assert_eq!(active_collations(), 0);
     }
 

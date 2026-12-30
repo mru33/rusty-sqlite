@@ -574,10 +574,7 @@ fn direct_key_value<'a>(
             {
                 return DirectKeyValue::Owned(merge.eval(&row.values));
             }
-            row.values.get(offset + col).map_or_else(
-                || DirectKeyValue::Owned(Value::Null),
-                DirectKeyValue::Borrowed,
-            )
+            row.values.get(offset + col).map_or(DirectKeyValue::Owned(Value::Null), DirectKeyValue::Borrowed)
         }
         DirectOrderKey::Rowid { table } => DirectKeyValue::Owned(
             row.rowids

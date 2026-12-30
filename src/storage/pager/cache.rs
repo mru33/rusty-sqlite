@@ -13,7 +13,7 @@ use super::Pager;
 ///
 /// Page numbers are dense sequential integers, so a multiplicative mix is
 /// enough to spread them across hash buckets. Keeping the cache maps on this
-/// hasher avoids the cost of the default SipHash on every page lookup.
+/// hasher avoids the cost of the default `SipHash` on every page lookup.
 #[derive(Default)]
 pub(super) struct PageHasher(u64);
 

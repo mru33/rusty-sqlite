@@ -1,4 +1,4 @@
-//! Differential test: a pending auto_vacuum mode change is cancelled when the
+//! Differential test: a pending `auto_vacuum` mode change is cancelled when the
 //! mode is set back before VACUUM (matches the SQLite reference).
 
 use std::{

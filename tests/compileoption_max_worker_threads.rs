@@ -1,5 +1,5 @@
-//! Differential test: MAX_WORKER_THREADS must be reported by
-//! sqlite_compileoption_used(), matching the oracle build.
+//! Differential test: `MAX_WORKER_THREADS` must be reported by
+//! `sqlite_compileoption_used()`, matching the oracle build.
 
 use std::{
     path::Path,

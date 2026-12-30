@@ -1,4 +1,4 @@
-//! Differential test: planner reads sqlite_stat1 even when stat is stored as
+//! Differential test: planner reads `sqlite_stat1` even when stat is stored as
 //! a BLOB (or non-TEXT) value.
 
 use std::{

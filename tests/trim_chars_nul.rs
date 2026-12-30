@@ -114,11 +114,9 @@ fn trim_removal_set_is_cstring() {
     let _ = fs::remove_file(&db);
     let _ = fs::remove_file(db.with_extension("db-journal"));
 
-    if !failures.is_empty() {
-        panic!(
-            "trim/ltrim/rtrim NUL-in-chars parity failures ({}):\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
+    assert!(failures.is_empty(), 
+        "trim/ltrim/rtrim NUL-in-chars parity failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    )
 }

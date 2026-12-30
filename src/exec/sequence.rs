@@ -109,7 +109,7 @@ fn numeric_rowid(value: &Value) -> i64 {
 /// SQLite's `sqlite3Atoi64`: optional sign and digits, saturating.
 fn integer_prefix(text: &str) -> i64 {
     // Match SQLite's sqlite3Isspace(): ASCII space and control whitespace only.
-    let trimmed = text.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r'));
+    let trimmed = text.trim_start_matches([' ', '\t', '\n', '\x0B', '\x0C', '\r']);
     let bytes = trimmed.as_bytes();
     let mut end = 0;
     if matches!(bytes.first(), Some(b'+' | b'-')) {

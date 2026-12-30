@@ -435,7 +435,7 @@ fn sqlite3_created_plain_and_wal_checkpointed_databases() {
         "checkpointed database should keep WAL header versions"
     );
     let wal_file = wal_path(wal.db());
-    let wal_len = fs::metadata(&wal_file).map(|m| m.len()).unwrap_or(0);
+    let wal_len = fs::metadata(&wal_file).map_or(0, |m| m.len());
     assert_eq!(
         wal_len, 0,
         "expected no live WAL frames after TRUNCATE checkpoint"

@@ -35,7 +35,7 @@ fn ours(db: &Path, sql: &str) -> Result<String, String> {
         .iter()
         .map(|row| {
             row.iter()
-                .map(|v| v.to_cli_string())
+                .map(rusty_sqlite::storage::record::Value::to_cli_string)
                 .collect::<Vec<_>>()
                 .join("|")
         })
@@ -59,10 +59,10 @@ fn read_varint(buf: &[u8], off: usize) -> (u64, usize) {
     for i in 0..9 {
         let b = buf[off + i];
         if i == 8 {
-            v = (v << 8) | b as u64;
+            v = (v << 8) | u64::from(b);
             return (v, i + 1);
         }
-        v = (v << 7) | (b & 0x7f) as u64;
+        v = (v << 7) | u64::from(b & 0x7f);
         if b & 0x80 == 0 {
             return (v, i + 1);
         }
@@ -145,12 +145,10 @@ fn overflow_pointer_to_header_page_is_corruption() {
 
     assert!(
         oracle_result.is_err(),
-        "oracle should reject overflow pointer to header page, got: {:?}",
-        oracle_result
+        "oracle should reject overflow pointer to header page, got: {oracle_result:?}"
     );
     assert!(
         ours_result.is_err(),
-        "engine should reject overflow pointer to header page, got: {:?}",
-        ours_result
+        "engine should reject overflow pointer to header page, got: {ours_result:?}"
     );
 }

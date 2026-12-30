@@ -168,7 +168,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
-const EXPRESSION_SCRIPT: &str = r#"
+const EXPRESSION_SCRIPT: &str = r"
 .mode list
 .headers off
 SELECT 'repeat -5.0/15.0', -5.0/15.0, typeof(-5.0/15.0), quote(-5.0/15.0);
@@ -185,7 +185,7 @@ SELECT 'overflow', 1e308*10, -1e308*10, 1e999, -1e999, 1e999*1.0, -1e999*1.0;
 SELECT 'integer-reals', 2.0, -2.0, 0.0, -0.0, 2.0/1.0, -0.0+0.0, typeof(2.0), quote(2.0);
 SELECT 'non-finite-null', 0.0/0.0, 1.0/0.0, -1.0/0.0, 1e999-1e999, 1e999+(-1e999), CAST('NaN' AS REAL), typeof(0.0/0.0), quote(0.0/0.0), NULL;
 SELECT 'cast-text', CAST(-5.0/15.0 AS TEXT), CAST(1.0/9.0 AS TEXT), CAST(2.0/3.0 AS TEXT), CAST(1.0/7.0 AS TEXT), CAST(1e16 AS TEXT), CAST(1e17 AS TEXT), CAST(5e-324 AS TEXT), CAST(1e999 AS TEXT), CAST(-1e999 AS TEXT), CAST(-0.0 AS TEXT), CAST(2.0 AS TEXT), CAST(0.0/0.0 AS TEXT);
-"#;
+";
 
 #[test]
 fn expression_real_formatting_matches_oracle() {
@@ -220,7 +220,7 @@ fn expression_real_formatting_matches_oracle() {
     );
 }
 
-const STORAGE_SETUP: &str = r#"
+const STORAGE_SETUP: &str = r"
 CREATE TABLE readings(
   id INTEGER PRIMARY KEY,
   r REAL,
@@ -248,7 +248,7 @@ INSERT INTO mixed VALUES
   (1), (1.0), ('1'), ('1.0'), (2), (2.0), ('2'),
   (0), (0.0), (-0.0), ('0'), (NULL), (1e999), ('Inf'), (-1e999), (5e-324), ('5e-324'),
   (1.0/9.0), (1.0/9.0), ('0.1111111111111111');
-"#;
+";
 
 #[test]
 fn stored_real_formatting_matches_oracle() {
@@ -279,7 +279,7 @@ fn stored_real_formatting_matches_oracle() {
     }
 }
 
-const AGGREGATE_SETUP: &str = r#"
+const AGGREGATE_SETUP: &str = r"
 CREATE TABLE samples(grp TEXT, v REAL);
 INSERT INTO samples VALUES
   ('a', -5.0/15.0), ('a', 1.0/9.0), ('a', 2.0/3.0),
@@ -292,7 +292,7 @@ CREATE TABLE mixed_agg(k);
 INSERT INTO mixed_agg VALUES
   (1), (1.0), ('1'), ('1.0'), (2), (2.0), ('2'),
   (0), (0.0), (-0.0), ('0'), (NULL), (5e-324), ('5e-324');
-"#;
+";
 
 #[test]
 fn aggregate_real_formatting_matches_oracle() {
@@ -323,14 +323,14 @@ fn aggregate_real_formatting_matches_oracle() {
     }
 }
 
-const INFINITY_AGGREGATE_SETUP: &str = r#"
+const INFINITY_AGGREGATE_SETUP: &str = r"
 CREATE TABLE infs(grp TEXT, v REAL);
 INSERT INTO infs VALUES
   ('finite', 1.0), ('finite', 2.0), ('finite', 3.0),
   ('pos', 1e999), ('pos', 1.0),
   ('neg', -1e999), ('neg', 1.0),
   ('mixed', 1e999), ('mixed', 1.0), ('mixed', -1e999);
-"#;
+";
 
 #[test]
 fn non_finite_expression_and_aggregate_formatting_matches_oracle() {
@@ -361,7 +361,7 @@ fn non_finite_expression_and_aggregate_formatting_matches_oracle() {
     }
 }
 
-const CLI_FIXTURE: &str = r#"
+const CLI_FIXTURE: &str = r"
 CREATE TABLE rows(id INTEGER, label TEXT, value REAL, note);
 INSERT INTO rows VALUES
   (1, 'repeat', -5.0/15.0, NULL),
@@ -376,7 +376,7 @@ INSERT INTO rows VALUES
   (10, 'inf', 1e999, NULL),
   (11, 'neg_inf', -1e999, NULL),
   (12, 'null', NULL, NULL);
-"#;
+";
 
 #[test]
 fn cli_output_modes_match_oracle() {

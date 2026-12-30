@@ -1,7 +1,7 @@
 //! Differential parity test for the VFS trait delete contract.
 //!
 //! SQLite's xDelete treats a missing file (ENOENT) as success. The VFS trait
-//! default must match that contract, not just the StdVfs override.
+//! default must match that contract, not just the `StdVfs` override.
 
 use std::{
     fs,

@@ -1,4 +1,4 @@
-//! Differential test: iif()/if() are variadic CASE-like functions.
+//! Differential test: `iif()/if()` are variadic CASE-like functions.
 //! They take (cond, val) pairs and an optional trailing else.
 
 use std::{

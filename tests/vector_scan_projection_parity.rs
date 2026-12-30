@@ -224,7 +224,7 @@ impl Drop for Fixture {
     }
 }
 
-const SEED: &str = r#"
+const SEED: &str = r"
 -- Wide table with 22 columns of mixed storage classes. `id` is a rowid
 -- alias, `r_*` have REAL affinity but are seeded with plain integers on some
 -- rows, several columns have defaults, and expensive TEXT/BLOB columns sit
@@ -512,7 +512,7 @@ INSERT INTO allnull_wide(id, a, b, c, d, e) VALUES
     (1, NULL, NULL, NULL, NULL, NULL),
     (2, NULL, NULL, NULL, NULL, NULL),
     (10, NULL, NULL, NULL, NULL, NULL);
-"#;
+";
 
 #[test]
 fn wide_projection_subsets_order_and_expressions() {

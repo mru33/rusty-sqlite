@@ -1,6 +1,7 @@
 //! Differential test: b-tree splits/rebalances must account for SQLite's
 //! 4-byte minimum cell footprint when cells are tiny.
 
+use std::fmt::Write as _;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -78,7 +79,7 @@ fn tiny_row_inserts_and_deletes_match_oracle() {
     // cells whose raw size is below SQLite's 4-byte minimum cell footprint.
     let mut insert = String::from("BEGIN;");
     for id in 1..=400 {
-        insert.push_str(&format!("INSERT INTO t VALUES({id}, 1);"));
+        insert.write_fmt(format_args!("INSERT INTO t VALUES({id}, 1);")).expect("write to String cannot fail");
     }
     insert.push_str("COMMIT;");
     our_exec(&db, &insert);
@@ -94,7 +95,7 @@ fn tiny_row_inserts_and_deletes_match_oracle() {
     // Deletes exercise the underfull/merge-rebalance path on tiny cells.
     let mut delete = String::from("BEGIN;");
     for id in (1..=400).step_by(2) {
-        delete.push_str(&format!("DELETE FROM t WHERE id = {id};"));
+        delete.write_fmt(format_args!("DELETE FROM t WHERE id = {id};")).expect("write to String cannot fail");
     }
     delete.push_str("COMMIT;");
     our_exec(&db, &delete);
@@ -110,7 +111,7 @@ fn tiny_row_inserts_and_deletes_match_oracle() {
     // Reinsert into the gaps to exercise splits again after rebalancing.
     let mut refill = String::from("BEGIN;");
     for id in (1..=400).step_by(2) {
-        refill.push_str(&format!("INSERT INTO t VALUES({id}, 2);"));
+        refill.write_fmt(format_args!("INSERT INTO t VALUES({id}, 2);")).expect("write to String cannot fail");
     }
     refill.push_str("COMMIT;");
     our_exec(&db, &refill);

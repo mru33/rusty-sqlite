@@ -241,7 +241,7 @@ const BIG_INT: i64 = 4_503_599_627_370_496; // 2^52
 impl SumState {
     /// Fast step for dense aggregate loops: handles NULL, INTEGER and REAL
     /// inline and leaves TEXT/BLOB to the full conversion path.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn step_fast(&mut self, value: &Value) {
         match value {
             Value::Integer(integer) if !self.approx => {
@@ -263,7 +263,7 @@ impl SumState {
     ///
     /// Equivalent to `step_fast(&Value::Integer(integer))` without building
     /// the intermediate value.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn step_integer_fast(&mut self, integer: i64) {
         if !self.approx
             && let Some(sum) = self.integer_sum.checked_add(integer)

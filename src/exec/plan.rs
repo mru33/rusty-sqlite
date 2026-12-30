@@ -467,7 +467,7 @@ fn describe_select(
             // scan/search line, suffixed with "EXISTS", instead of emitting
             // a separate subquery wrapper.
             let rowid_equality = match &query {
-                Query::Select(inner) => inner.filter.as_ref().map(|f| {
+                Query::Select(inner) => inner.filter.as_ref().is_some_and(|f| {
                     match f {
                         Expr::Binary { op: BinaryOp::Eq, .. } => {
                             // check rowid column by name heuristic: column named rowid/id? rely on is_rowid via info not available; assume if left/right is Column and other side not constant
@@ -475,12 +475,12 @@ fn describe_select(
                         }
                         _ => false,
                     }
-                }).unwrap_or(false),
-                _ => false,
+                }),
+                Query::Compound(_) => false,
             };
             // Only treat as rowid search if filter compares a rowid/primary-key column.
             let rowid_equality = rowid_equality && match &query {
-                Query::Select(inner) => inner.filter.as_ref().map(|f| {
+                Query::Select(inner) => inner.filter.as_ref().is_some_and(|f| {
                     match f {
                         Expr::Binary { left, op: BinaryOp::Eq, right } => {
                             let l = matches!(left.as_ref(), Expr::Column { name, .. } if name == "id" || name == "rowid");
@@ -489,8 +489,8 @@ fn describe_select(
                         }
                         _ => false,
                     }
-                }).unwrap_or(false),
-                _ => false,
+                }),
+                Query::Compound(_) => false,
             };
 
             let before = rows.len();
@@ -507,7 +507,7 @@ fn describe_select(
                     if rowid_equality && row.detail.starts_with("SCAN ") {
                         let name = row.detail.trim_start_matches("SCAN ").split_whitespace().next().unwrap_or("").to_owned();
                         // preserve any extra? just replace
-                        row.detail = format!("SEARCH {} EXISTS USING INTEGER PRIMARY KEY (rowid=?)", name);
+                        row.detail = format!("SEARCH {name} EXISTS USING INTEGER PRIMARY KEY (rowid=?)");
                     } else if !row.detail.ends_with("EXISTS") {
                         row.detail.push_str(" EXISTS");
                     }

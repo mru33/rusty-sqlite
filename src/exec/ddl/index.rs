@@ -250,7 +250,12 @@ pub(in crate::exec) fn index_key_exists(
 fn expr_has_parameter(expr: &Expr) -> bool {
     match expr {
         Expr::Parameter(_) => true,
-        Expr::Literal(_) | Expr::Column { .. } | Expr::TriggerValue { .. } => false,
+        Expr::Literal(_)
+        | Expr::Column { .. }
+        | Expr::TriggerValue { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. } => false,
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
         | Expr::Collate { expr, .. }
@@ -319,7 +324,6 @@ fn expr_has_parameter(expr: &Expr) -> bool {
                         || frame_bound_has_parameter(&frame.end)
                 })
         }
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => false,
         Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_parameter),
     }
 }

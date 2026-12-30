@@ -55,7 +55,7 @@ const VECTOR_MODES: [(&str, Option<&str>); 3] = [
     ("off", Some("off")),
 ];
 
-const FIXTURE: &str = r#"
+const FIXTURE: &str = r"
 CREATE TABLE t(
     id INTEGER PRIMARY KEY,
     i INTEGER,
@@ -159,7 +159,7 @@ CREATE TABLE n1(k INTEGER, a INTEGER);
 INSERT INTO n1 VALUES (1, 10), (2, 20), (2, 21), (3, 30), (NULL, 40), (4, 41);
 CREATE TABLE n2(k INTEGER, b INTEGER);
 INSERT INTO n2 VALUES (1, 100), (2, 200), (2, 201), (5, 500), (NULL, 600), (4, 401);
-"#;
+";
 
 const SAFE_PREFILTER_QUERIES: &[&str] = &[
     // INTEGER comparisons and projections (wildcard, explicit, predicate

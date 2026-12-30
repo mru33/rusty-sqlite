@@ -903,12 +903,9 @@ fn eval_complex(
                 &owned_value
             };
             let owned_pattern;
-            let pattern = match pattern.as_ref() {
-                Expr::Literal(Literal::Text(text)) => Some(Cow::Borrowed(c_text(text))),
-                _ => {
-                    owned_pattern = eval_with(pattern, context, hooks)?;
-                    cli_text(&owned_pattern)
-                }
+            let pattern = if let Expr::Literal(Literal::Text(text)) = pattern.as_ref() { Some(Cow::Borrowed(c_text(text))) } else {
+                owned_pattern = eval_with(pattern, context, hooks)?;
+                cli_text(&owned_pattern)
             };
             let escape_value = match escape {
                 Some(escape) => Some(eval_with(escape, context, hooks)?),
@@ -2033,7 +2030,7 @@ fn affinity_changes(value: &Value, affinity: Affinity) -> bool {
 }
 
 /// Applies an optional affinity without cloning when it is a no-op.
-fn apply_affinity_cow<'a>(value: &'a Value, affinity: Option<Affinity>) -> Cow<'a, Value> {
+fn apply_affinity_cow(value: &Value, affinity: Option<Affinity>) -> Cow<'_, Value> {
     match affinity {
         Some(affinity) if affinity_changes(value, affinity) => {
             Cow::Owned(value.apply_affinity(affinity))

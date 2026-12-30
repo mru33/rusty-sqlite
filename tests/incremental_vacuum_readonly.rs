@@ -1,4 +1,4 @@
-//! Differential test: PRAGMA incremental_vacuum on a read-only database must
+//! Differential test: PRAGMA `incremental_vacuum` on a read-only database must
 //! report "attempt to write a readonly database", even when the database does
 //! not use auto-vacuum.
 

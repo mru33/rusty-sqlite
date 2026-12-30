@@ -784,7 +784,7 @@ impl Pager {
             .wal
             .as_ref()
             .and_then(|wal| wal.page(page_number))
-            .map(|data| data.to_vec());
+            .map(<[u8]>::to_vec);
         if let Some(data) = wal_page {
             let page = Rc::new(data);
             self.insert_cached(page_number, Rc::clone(&page));

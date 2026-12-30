@@ -136,7 +136,7 @@ pub(crate) enum SimpleExactPrefilter {
 }
 
 /// Reads and validates a record header size exactly like the record decoder.
-#[inline(always)]
+#[inline]
 fn read_header_size_fast(payload: &[u8]) -> Result<(usize, usize)> {
     if let Some(&first) = payload.first()
         && first < 0x80
@@ -157,7 +157,7 @@ fn read_header_size_fast(payload: &[u8]) -> Result<(usize, usize)> {
 }
 
 /// Reads one serial type from a record header exactly like the record decoder.
-#[inline(always)]
+#[inline]
 fn read_serial_type_fast(payload: &[u8], header: usize, header_size: usize) -> Result<(u64, usize)> {
     let first = payload[header];
     if first < 0x80 {
@@ -168,7 +168,7 @@ fn read_serial_type_fast(payload: &[u8], header: usize, header_size: usize) -> R
 }
 
 /// Body length of a serial type, matching the record decoder.
-#[inline(always)]
+#[inline]
 fn serial_size_fast(serial_type: u64) -> usize {
     match serial_type {
         0 | 8 | 9 | 10 | 11 => 0,
@@ -186,7 +186,7 @@ fn serial_size_fast(serial_type: u64) -> usize {
 ///
 /// Text in prefilter columns is validated by the record walk before this is
 /// called, preserving the decoder's record-order UTF-8 error behavior.
-#[inline(always)]
+#[inline]
 fn eval_term_exact_raw(
     term: &RawTerm,
     field: usize,
@@ -250,7 +250,7 @@ fn eval_term_exact_raw(
 
 /// Evaluates an integer comparison exactly on borrowed field parts.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[inline]
 fn eval_int_compare_exact(
     field: usize,
     serial_type: u64,
@@ -285,7 +285,7 @@ fn eval_int_compare_exact(
 /// Evaluates an integer `BETWEEN`/`NOT BETWEEN` exactly on borrowed field
 /// parts.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[inline]
 fn eval_int_between_exact(
     field: usize,
     serial_type: u64,
@@ -310,7 +310,7 @@ fn eval_int_between_exact(
 }
 
 /// Evaluates an ASCII `LIKE` prefix/exact term on borrowed field parts.
-#[inline(always)]
+#[inline]
 fn eval_like_exact_parts(
     field: usize,
     serial_type: u64,
@@ -334,14 +334,14 @@ fn eval_like_exact_parts(
 }
 
 /// Whether a serial type is TEXT, matching [`RawField::is_text`].
-#[inline(always)]
+#[inline]
 fn is_text_serial_type(serial_type: u64) -> bool {
     serial_type >= 13 && serial_type % 2 == 1
 }
 
 /// Parses the three one-byte serial types and body ranges of a compact
 /// three-field record, or returns `None` when the record has another shape.
-#[inline(always)]
+#[inline]
 fn dense_three_fields(
     payload: &[u8],
 ) -> Result<Option<[(u64, &[u8]); 3]>> {
@@ -385,7 +385,7 @@ fn dense_three_fields(
 impl SimpleExactPrefilter {
     /// Evaluates this prefilter on a complete record payload, validating text
     /// in the inspected columns in record order.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn matches_record(
         &self,
         payload: &[u8],
@@ -398,7 +398,7 @@ impl SimpleExactPrefilter {
     /// `aggregate_column` when present. Text in both the prefilter columns and
     /// the aggregate column is validated in record order, even after an earlier
     /// term rejected the row.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn match_record_with_column<'a>(
         &self,
         payload: &'a [u8],
@@ -409,7 +409,7 @@ impl SimpleExactPrefilter {
     }
 
     #[allow(clippy::too_many_lines)]
-    #[inline(always)]
+    #[inline]
     fn match_record_inner<'a, const COLLECT: bool>(
         &self,
         payload: &'a [u8],
@@ -1209,7 +1209,9 @@ impl RecordPrefilter {
     /// misclassified term can never make the prefilter reject a matching row.
     pub fn add_term(&mut self, column: usize, term: RawTerm) -> bool {
         let valid = match &term {
-            RawTerm::LikePrefix(literal) | RawTerm::LikeExact(literal) => valid_like_literal(literal),
+            RawTerm::LikePrefix(literal) | RawTerm::LikeExact(literal) => {
+                valid_like_literal(literal)
+            }
             RawTerm::CompareInt { op, .. } => is_comparison_op(*op),
             RawTerm::BetweenInt { .. } => true,
         };
@@ -1720,7 +1722,7 @@ fn fp_pow2_to_10(y: i32) -> i32 {
 /// `pow10to2(p)` from SQLite's `sqlite3FpDecode`: `floor(log2(10^p))`.
 #[inline]
 fn fp_pow10_to_2(p: i32) -> i32 {
-    (p * 108853) >> 15
+    (p * 108_853) >> 15
 }
 
 /// Upper 96 bits of the 160-bit product `((a << 32) + a_lo) * b`,
@@ -1733,7 +1735,7 @@ fn fp_multiply160(a: u64, a_lo: u32, b: u64) -> (u64, u32) {
 }
 
 /// Most significant 64 bits of `10^p`, matching SQLite's `powerOfTen()`.
-fn fp_power_of_ten(p: i32) -> u64 {
+fn fp_power_of_ten(power: i32) -> u64 {
     const A_BASE: [u64; 27] = [
         0x8000_0000_0000_0000,
         0xa000_0000_0000_0000,
@@ -1820,31 +1822,32 @@ fn fp_power_of_ten(p: i32) -> u64 {
         0x6c07_a2c2,
     ];
 
-    let (g, n) = if p < 0 {
-        if p == -1 {
+    let (group, remainder) = if power < 0 {
+        if power == -1 {
             return A_SCALE[13];
         }
-        let mut g = p / 27;
-        let mut n = p % 27;
-        if n != 0 {
-            g -= 1;
-            n += 27;
+        let mut group = power / 27;
+        let mut remainder = power % 27;
+        if remainder != 0 {
+            group -= 1;
+            remainder += 27;
         }
-        (g, n)
-    } else if p < 27 {
-        return A_BASE[p as usize];
+        (group, remainder)
+    } else if power < 27 {
+        return A_BASE[power as usize];
     } else {
-        (p / 27, p % 27)
+        (power / 27, power % 27)
     };
-    let s = A_SCALE[(g + 13) as usize];
-    if n == 0 {
-        return s;
+    let scale = A_SCALE[(group + 13) as usize];
+    if remainder == 0 {
+        return scale;
     }
-    let (mut x, lo) = fp_multiply160(s, A_SCALE_LO[(g + 13) as usize], A_BASE[n as usize]);
-    if (x & (1 << 63)) == 0 {
-        x = (x << 1) | u64::from((lo >> 31) & 1);
+    let (mut result, low) =
+        fp_multiply160(scale, A_SCALE_LO[(group + 13) as usize], A_BASE[remainder as usize]);
+    if (result & (1 << 63)) == 0 {
+        result = (result << 1) | u64::from((low >> 31) & 1);
     }
-    x
+    result
 }
 
 /// Stack form of `fp_decode_digits`: significant digits, digit count and
@@ -2035,7 +2038,7 @@ fn raw_integer(raw: &RawField<'_>) -> Option<i64> {
 
 /// Extracts an integer from a serial type and borrowed body bytes, matching
 /// [`raw_integer`] without constructing a [`RawField`].
-#[inline(always)]
+#[inline]
 fn raw_integer_parts(serial_type: u64, bytes: &[u8]) -> Option<i64> {
     match serial_type {
         1..=6 => Some(read_signed_be(bytes)),
@@ -2082,7 +2085,7 @@ fn read_signed_be(bytes: &[u8]) -> i64 {
 /// Validates UTF-8 text bytes, fast-pathing the common all-ASCII case.
 ///
 /// Returns the same error as `record::decode_text` for invalid UTF-8.
-#[inline(always)]
+#[inline]
 pub(crate) fn validate_utf8_text(bytes: &[u8]) -> Result<()> {
     if bytes.is_ascii() {
         return Ok(());
@@ -2166,7 +2169,8 @@ pub(crate) fn layout_affinity(layout: &ColumnLayout, column: usize) -> Option<Af
 pub(crate) fn is_integer_literal(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(Literal::Integer(_)) => true,
-        Expr::Parenthesized(inner) | Expr::Unary {
+        Expr::Parenthesized(inner)
+        | Expr::Unary {
             op: UnaryOp::Plus | UnaryOp::Minus,
             expr: inner,
         } => is_integer_literal(inner),
@@ -2543,11 +2547,11 @@ mod tests {
         for bad in ["é", "a\0b", "a%", "a_b"] {
             assert!(!prefilter.add_like_prefix(0, bad), "prefix {bad:?}");
             assert!(!prefilter.add_like_exact(0, bad), "exact {bad:?}");
-assert_eq!(prefilter.is_empty(), []);
+            assert!(prefilter.is_empty());
         }
         assert!(!prefilter.add_term(0, RawTerm::LikePrefix(b"a%".to_vec())));
         assert!(!prefilter.add_term(0, RawTerm::LikeExact(b"a\0".to_vec())));
-assert_eq!(prefilter.is_empty(), []);
+        assert!(prefilter.is_empty());
     }
 
     #[test]
@@ -2567,7 +2571,7 @@ assert_eq!(prefilter.is_empty(), []);
         ] {
             assert!(!prefilter.add_compare_int(0, op, 1, false), "{op:?}");
         }
-assert_eq!(prefilter.is_empty(), []);
+        assert!(prefilter.is_empty());
         for op in [
             BinaryOp::Eq,
             BinaryOp::NotEq,
@@ -2616,7 +2620,7 @@ assert_eq!(prefilter.is_empty(), []);
         assert!(prefilter.has_column(0));
         assert!(!prefilter.has_column(4));
 
-assert_eq!(RecordPrefilter::compile(&[]).unwrap().is_empty(), []);
+        assert!(RecordPrefilter::compile(&[]).unwrap().is_empty());
         assert!(RecordPrefilter::compile(&[RawPredicate::ConstantTrue])
             .unwrap()
             .is_empty());
@@ -2799,11 +2803,11 @@ assert_eq!(RecordPrefilter::compile(&[]).unwrap().is_empty(), []);
     #[test]
     fn empty_prefilter_keeps_valid_records() {
         let prefilter = RecordPrefilter::new();
-assert_eq!(prefilter.is_empty(), []);
+        assert!(prefilter.is_empty());
         assert_eq!(prefilter.term_count(), 0);
         assert_eq!(prefilter.columns().count(), 0);
         assert!(!prefilter.has_column(0));
-assert_eq!(prefilter.targets.is_empty(), []);
+        assert_eq!(prefilter.targets, Vec::<FieldTarget>::new());
         let payload = encode(&[Value::Null, Value::Integer(1), Value::Text("x".into())]);
         assert!(prefilter.matches(&payload, TextEncoding::Utf8).unwrap());
         assert!(prefilter
@@ -2829,7 +2833,7 @@ assert_eq!(prefilter.targets.is_empty(), []);
     #[test]
     fn cached_targets_are_rebuilt_after_add_term_and_compile() {
         let mut prefilter = RecordPrefilter::new();
-assert_eq!(prefilter.targets.is_empty(), []);
+        assert_eq!(prefilter.targets, Vec::<FieldTarget>::new());
 
         assert!(prefilter.add_term(3, RawTerm::LikePrefix(b"row".to_vec())));
         assert_eq!(prefilter.targets, expected_targets(&[(3, 0)]));

@@ -1,4 +1,4 @@
-//! Differential parity: rtreecheck() on a missing table.
+//! Differential parity: `rtreecheck()` on a missing table.
 
 use std::{path::Path, process::Command};
 

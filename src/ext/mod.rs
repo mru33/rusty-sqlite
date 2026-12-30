@@ -108,9 +108,7 @@ impl TableSchema {
                     Hidden::Hidden
                 } else if decl_type.len() > 6 && decl_type.to_ascii_uppercase().ends_with("HIDDEN") {
                     let before = decl_type.as_bytes()[decl_type.len() - 7];
-                    let is_boundary = if !before.is_ascii_alphabetic() {
-                        true
-                    } else {
+                    let is_boundary = if before.is_ascii_alphabetic() {
                         // Parser may concatenate tokens (e.g. INTEGER+HIDDEN ->
                         // "INTEGERHIDDEN"). Only strip when the prefix is a known
                         // type name; a single identifier like "MYHIDDEN" must keep
@@ -133,6 +131,8 @@ impl TableSchema {
                                 | "DATE"
                                 | "DATETIME"
                         )
+                    } else {
+                        true
                     };
                     if is_boundary {
                         decl_type.truncate(decl_type.len() - 6);
@@ -144,9 +144,7 @@ impl TableSchema {
                     }
                 } else if decl_type.len() > 6 && decl_type.to_ascii_uppercase().starts_with("HIDDEN") {
                     let after = decl_type.as_bytes()[6];
-                    let is_boundary = if !after.is_ascii_alphabetic() {
-                        true
-                    } else {
+                    let is_boundary = if after.is_ascii_alphabetic() {
                         matches!(
                             decl_type[6..].to_ascii_uppercase().as_str(),
                             "INT"
@@ -165,6 +163,8 @@ impl TableSchema {
                                 | "DATE"
                                 | "DATETIME"
                         )
+                    } else {
+                        true
                     };
                     if is_boundary {
                         decl_type = decl_type[6..].trim_start().to_owned();

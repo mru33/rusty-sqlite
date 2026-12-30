@@ -263,7 +263,7 @@ pub(super) enum Outcome {
     Ignore,
 }
 
-/// Ensures sqlite_sequence counters exist for AUTOINCREMENT tables that
+/// Ensures `sqlite_sequence` counters exist for AUTOINCREMENT tables that
 /// matching triggers for `event` on `table` may insert into, even when the
 /// DML processes no rows.
 pub(super) fn ensure_autoinc_counters(
@@ -278,8 +278,8 @@ pub(super) fn ensure_autoinc_counters(
             .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(name))
             .cloned()
         else {
-            if let Some(entries) = pager.temp_schema_entries()? {
-                if let Some(entry) = entries
+            if let Some(entries) = pager.temp_schema_entries()?
+                && let Some(entry) = entries
                     .iter()
                     .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(name))
                 {
@@ -291,7 +291,6 @@ pub(super) fn ensure_autoinc_counters(
                     };
                     return Ok(def.def.autoincrement);
                 }
-            }
             return Ok(false);
         };
         let Some(sql) = entry.sql.as_deref() else {

@@ -20,7 +20,7 @@ fn sqlite3_query(sql: &str) -> Result<Vec<String>, String> {
     let stdout = String::from_utf8(output.stdout).expect("sqlite3 output is not UTF-8");
     let stderr = String::from_utf8(output.stderr).expect("sqlite3 stderr is not UTF-8");
     if output.status.success() {
-        Ok(stdout.lines().map(|line| line.to_owned()).collect())
+        Ok(stdout.lines().map(std::borrow::ToOwned::to_owned).collect())
     } else {
         Err(stderr)
     }

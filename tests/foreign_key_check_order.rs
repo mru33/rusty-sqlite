@@ -1,4 +1,4 @@
-//! Differential test: PRAGMA foreign_key_check reports violations in row
+//! Differential test: PRAGMA `foreign_key_check` reports violations in row
 //! order, and within a row by foreign key id (oracle parity).
 
 use std::{
@@ -63,14 +63,14 @@ fn foreign_key_check_reports_row_order_then_fkid() {
     let db = temp_db("order");
     let _ = fs::remove_file(&db);
 
-    let sql = r#"
+    let sql = r"
 PRAGMA foreign_keys=OFF;
 CREATE TABLE p(a UNIQUE, b UNIQUE);
 CREATE TABLE c(x, y, FOREIGN KEY(x) REFERENCES p(a), FOREIGN KEY(y) REFERENCES p(b));
 INSERT INTO c VALUES(1,2);
 INSERT INTO c VALUES(3,4);
 PRAGMA foreign_key_check;
-"#;
+";
 
     let oracle = sqlite3(&db, sql);
 

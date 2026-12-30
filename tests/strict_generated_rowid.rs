@@ -68,7 +68,7 @@ fn oracle_query(db: &Path, sql: &str) -> Result<Vec<String>, String> {
     if out.is_empty() {
         return Ok(vec![]);
     }
-    Ok(out.lines().map(|l| l.to_string()).collect())
+    Ok(out.lines().map(std::string::ToString::to_string).collect())
 }
 
 fn assert_both_ok(oracle_db: &Path, our_db: &Path, sql: &str) {

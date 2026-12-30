@@ -461,7 +461,7 @@ fn eval_fast_key(expr: &FastKeyExpr, row: &SourceRow) -> Value {
 }
 
 /// Fixed-seed FNV-1a hasher for grouping maps: keys are small values and the
-/// map is per-query, so a lightweight hasher beats SipHash.
+/// map is per-query, so a lightweight hasher beats `SipHash`.
 struct GroupHasher(u64);
 
 impl Default for GroupHasher {
@@ -798,27 +798,24 @@ pub(in crate::exec) fn eval_group(
         .or_else(|| rows.first());
     let empty_values: Vec<Value> = Vec::new();
     let empty_scope: Vec<TableRow<'_>>;
-    let scope = match chosen {
-        Some(row) => row_scope(&source.tables, row),
-        None => {
-            empty_scope = source
-                .tables
-                .iter()
-                .map(|table| TableRow {
-                    name: &table.name,
-                    columns: &table.columns,
-                    values: &empty_values,
-                    collations: &table.collations,
-                    affinities: &table.affinities,
-                    rowid: None,
-                    hidden: &table.hidden,
-                    has_rowid: false,
-                    merged: Vec::new(),
-                    aux: None,
-                })
-                .collect();
-            empty_scope
-        }
+    let scope = if let Some(row) = chosen { row_scope(&source.tables, row) } else {
+        empty_scope = source
+            .tables
+            .iter()
+            .map(|table| TableRow {
+                name: &table.name,
+                columns: &table.columns,
+                values: &empty_values,
+                collations: &table.collations,
+                affinities: &table.affinities,
+                rowid: None,
+                hidden: &table.hidden,
+                has_rowid: false,
+                merged: Vec::new(),
+                aux: None,
+            })
+            .collect();
+        empty_scope
     };
     let context = RowContext::nested(&scope, outer);
     let mut hooks = ExecutorHooks { pager };

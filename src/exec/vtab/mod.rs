@@ -359,7 +359,7 @@ pub(in crate::exec) fn execute_insert_virtual(
                     eval::record_last_insert(rid);
                 }
                 if !insert.returning.is_empty() {
-                    let actual_rowid = new_rowid.or_else(|| match &rowid {
+                    let actual_rowid = new_rowid.or(match &rowid {
                         Value::Integer(i) => Some(*i),
                         _ => None,
                     });

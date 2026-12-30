@@ -1,4 +1,4 @@
-//! Differential test: fsdir() level bounds must not treat TEXT/BLOB as numeric
+//! Differential test: `fsdir()` level bounds must not treat TEXT/BLOB as numeric
 //! level filters. Oracle consumes the constraint but applies SQL comparison
 //! semantics, so `level = '1'` must not match integer level 1.
 

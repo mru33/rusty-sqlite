@@ -148,7 +148,7 @@ fn preflight_eval(
     match eval::eval_with(expr, context, &mut hooks) {
         // Runtime errors from branches SQLite never executes on an empty
         // result, including RAISE in a trigger body, are not failures here.
-        Ok(_) | Err(Error::Message(_)) | Err(Error::Raise { .. }) => Ok(()),
+        Ok(_) | Err(Error::Message(_) | Error::Raise { .. }) => Ok(()),
         Err(err) => Err(err),
     }
 }
@@ -613,7 +613,7 @@ fn compile_fast_filter(
     compile_fast_filter_expr(filter, tables, outer.is_some(), &context)
 }
 
-fn filter_target_value<'a>(target: FilterTarget, row: &'a SourceRow) -> Cow<'a, Value> {
+fn filter_target_value(target: FilterTarget, row: &SourceRow) -> Cow<'_, Value> {
     match target {
         FilterTarget::Column(index) => {
             Cow::Borrowed(row.values.get(index).unwrap_or(&NULL_FILTER_VALUE))
@@ -1009,7 +1009,7 @@ pub(in crate::exec) fn execute_select_scalar(
         .collect::<Result<Vec<_>>>()?;
 
     let no_windows =
-        item_windows.iter().all(|w| w.is_empty()) && order_windows.iter().all(|w| w.is_empty());
+        item_windows.iter().all(std::vec::Vec::is_empty) && order_windows.iter().all(std::vec::Vec::is_empty);
     let lazy_limit = if !select.distinct && no_windows {
         limit.map(|l| l.saturating_add(offset))
     } else {
@@ -1149,10 +1149,10 @@ pub(in crate::exec) fn execute_select_scalar(
                 // No ORDER BY: keep the natural scan order, which is what
                 // SQLite returns for a scalar subquery's first row.
                 rows.truncate(boundary);
-            } else if !lazy_limit.is_some() {
+            } else if lazy_limit.is_none() {
                 rows = top_n_rows(rows, &order_terms, boundary);
             }
-        } else if !order_terms.is_empty() && !lazy_limit.is_some() {
+        } else if !order_terms.is_empty() && lazy_limit.is_none() {
             sort_rows_by_keys(&mut rows, &order_terms);
         }
     } else if select.distinct {
@@ -1331,8 +1331,7 @@ fn prepare_vector_select(pager: &mut Pager, select: &Select) -> Result<Option<Ve
         .is_some_and(|expr| !vector_expr_supported(expr, &info))
         || select.group_by.iter().any(|expr| {
             resolve_order_expr(expr, select)
-                .map(|resolved| !vector_expr_supported(&resolved, &info))
-                .unwrap_or(true)
+                .map_or(true, |resolved| !vector_expr_supported(&resolved, &info))
         })
         || select
             .having
@@ -2633,7 +2632,7 @@ fn rewrite_join_expr(
                 None => None,
             };
             Expr::Raise {
-                action: action.clone(),
+                action: *action,
                 message,
             }
         }
@@ -2924,13 +2923,9 @@ fn rowid_bounds_cover_filter(expr: &Expr, info: &TableInfo) -> bool {
                 integer_constant(right).is_some_and(|value| {
                     rowid_comparison_bounds_are_exact(*op, true, value)
                 })
-            } else if is_rowid_column(right, info) {
-                integer_constant(left).is_some_and(|value| {
+            } else { is_rowid_column(right, info) && integer_constant(left).is_some_and(|value| {
                     rowid_comparison_bounds_are_exact(*op, false, value)
-                })
-            } else {
-                false
-            }
+                }) }
         }
         _ => false,
     }
@@ -3003,15 +2998,12 @@ impl JoinModCountGroups {
             self.counts[group] += 1;
             return;
         }
-        let group = match self.int_groups.get(&integer) {
-            Some(&group) => group,
-            None => {
-                let group = self.keys.len();
-                self.keys.push(original);
-                self.counts.push(0);
-                self.int_groups.insert(integer, group);
-                group
-            }
+        let group = if let Some(&group) = self.int_groups.get(&integer) { group } else {
+            let group = self.keys.len();
+            self.keys.push(original);
+            self.counts.push(0);
+            self.int_groups.insert(integer, group);
+            group
         };
         self.cache_int_group(integer, group);
         self.counts[group] += 1;
@@ -3019,15 +3011,12 @@ impl JoinModCountGroups {
 
     #[inline]
     fn add_null(&mut self) {
-        let group = match self.null_group {
-            Some(group) => group,
-            None => {
-                let group = self.keys.len();
-                self.keys.push(Value::Null);
-                self.counts.push(0);
-                self.null_group = Some(group);
-                group
-            }
+        let group = if let Some(group) = self.null_group { group } else {
+            let group = self.keys.len();
+            self.keys.push(Value::Null);
+            self.counts.push(0);
+            self.null_group = Some(group);
+            group
         };
         self.counts[group] += 1;
     }
@@ -3039,15 +3028,12 @@ impl JoinModCountGroups {
         } else {
             real.to_bits()
         };
-        let group = match self.real_groups.get(&bits) {
-            Some(&group) => group,
-            None => {
-                let group = self.keys.len();
-                self.keys.push(Value::Real(real));
-                self.counts.push(0);
-                self.real_groups.insert(bits, group);
-                group
-            }
+        let group = if let Some(&group) = self.real_groups.get(&bits) { group } else {
+            let group = self.keys.len();
+            self.keys.push(Value::Real(real));
+            self.counts.push(0);
+            self.real_groups.insert(bits, group);
+            group
         };
         self.counts[group] += 1;
     }
@@ -3062,8 +3048,7 @@ impl JoinModCountGroups {
                 if real.is_nan() {
                     self.add_null();
                 } else if real.is_finite()
-                    && real >= -9_223_372_036_854_775_808.0
-                    && real < 9_223_372_036_854_775_808.0
+                    && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&real)
                     && (real as i64) as f64 == real
                 {
                     let integer = real as i64;
@@ -4999,9 +4984,7 @@ fn vector_order_limit_borrowed(
                         heap[0].seq,
                         reverse_ties,
                     ) {
-                        for slot in &mut values {
-                            *slot = Value::Null;
-                        }
+                        values.fill(Value::Null);
                         continue;
                     }
                     if heap.len() < boundary {
@@ -5022,9 +5005,7 @@ fn vector_order_limit_borrowed(
                         heap[0].seq = current_seq;
                         heap[0].rowid = rowid;
                         heap[0].loaded = true;
-                        for slot in &mut values {
-                            *slot = Value::Null;
-                        }
+                        values.fill(Value::Null);
                         vector_heap_sift_down(&mut heap, 0, specs, encoding, reverse_ties);
                     }
                     continue;
@@ -5084,9 +5065,7 @@ fn vector_order_limit_borrowed(
             if needs_value_compare {
                 let ordering = compare_vector_values(&values, &heap[0].values, specs, encoding);
                 if !vector_order_accepts(ordering, current_seq, heap[0].seq, reverse_ties) {
-                    for slot in &mut values {
-                        *slot = Value::Null;
-                    }
+                    values.fill(Value::Null);
                     continue;
                 }
             }
@@ -5105,9 +5084,7 @@ fn vector_order_limit_borrowed(
                 std::mem::swap(&mut heap[0].values, &mut values);
                 heap[0].seq = current_seq;
                 heap[0].loaded = true;
-                for slot in &mut values {
-                    *slot = Value::Null;
-                }
+                values.fill(Value::Null);
                 vector_heap_sift_down(&mut heap, 0, specs, encoding, reverse_ties);
             }
         }
@@ -5138,9 +5115,7 @@ fn vector_order_limit_borrowed(
             if found != entry.rowid {
                 return Err(Error::InvalidDatabase("missing deferred ORDER BY row"));
             }
-            for slot in &mut values {
-                *slot = Value::Null;
-            }
+            values.fill(Value::Null);
             record::project_fields(payload.as_ref(), encoding, &decode_targets, &mut values)?;
             rows.push(project_vector_values(expressions, &values, layout, pager)?);
         }
@@ -5986,9 +5961,12 @@ mod tests {
             .is_some()
         );
         assert!(keyless_raw_plan_for("SELECT count(value), total(value) FROM bench;").is_some());
+        // A rowid BETWEEN is fully enforced by the scan bounds (see
+        // `vector_input_with_exact`), so no residual filter remains and the
+        // keyless raw plan is valid over the bounded scan.
         assert!(
             keyless_raw_plan_for("SELECT count(*) FROM bench WHERE id BETWEEN 1000 AND 2000;")
-                .is_none()
+                .is_some()
         );
         for sql in [
             "SELECT count(*) FROM bench GROUP BY value;",

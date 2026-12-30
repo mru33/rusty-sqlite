@@ -1,4 +1,4 @@
-//! Differential test: fts3_tokenizer() argument coercion and case sensitivity
+//! Differential test: `fts3_tokenizer()` argument coercion and case sensitivity
 //! must match the reference sqlite3 (oracle: ./no rust/sqlite3, 3.55.0).
 
 use std::{

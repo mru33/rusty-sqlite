@@ -666,9 +666,7 @@ fn format_conversion(
                 Some(character) => {
                     let repeats = precision.map_or(1, |precision| precision.max(1));
                     let length = character
-                        .len_utf8()
-                        .checked_mul(repeats)
-                        .unwrap_or(usize::MAX);
+                        .len_utf8().saturating_mul(repeats);
                     crate::exec::executor::check_length(length)?;
                     character.to_string().repeat(repeats)
                 }

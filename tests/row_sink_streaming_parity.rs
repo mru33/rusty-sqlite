@@ -399,7 +399,7 @@ fn unstreamable_queries_fall_back_without_calling_sink() {
         StreamingOutcome::Streamed => panic!("TEMP table query should fall back"),
     }
     assert_eq!(sink.column_calls, 0);
-    assert!(sink.rows.is_empty());
+    assert_eq!(sink.rows, [] as [std::vec::Vec<rusty_sqlite::storage::record::Value>; 0]);
 }
 
 #[test]
@@ -449,8 +449,8 @@ fn sink_errors_propagate_and_preserve_transaction_state() {
         "unexpected error: {err}"
     );
     assert_eq!(sink.column_calls, 1);
-    assert!(sink.columns.is_empty());
-    assert!(sink.rows.is_empty());
+    assert_eq!(sink.columns, [] as [std::string::String; 0]);
+    assert_eq!(sink.rows, [] as [std::vec::Vec<rusty_sqlite::storage::record::Value>; 0]);
     assert!(
         !pager.in_transaction(),
         "implicit transaction must be rolled back after a columns error"
@@ -595,8 +595,8 @@ fn comment_only_sql_is_buffered_like_execute_all() {
             StreamingOutcome::Streamed => panic!("comment-only SQL should be buffered: {sql:?}"),
         }
         assert_eq!(sink.column_calls, 0);
-        assert!(sink.columns.is_empty());
-        assert!(sink.rows.is_empty());
+        assert_eq!(sink.columns, [] as [std::string::String; 0]);
+        assert_eq!(sink.rows, [] as [std::vec::Vec<rusty_sqlite::storage::record::Value>; 0]);
         assert!(
             execute_all_with_params(&mut pager, sql, &Params::new())
                 .unwrap()

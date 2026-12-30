@@ -1,4 +1,4 @@
-//! Differential test: a negative default_cache_size in the DB header is a
+//! Differential test: a negative `default_cache_size` in the DB header is a
 //! signed KiB value (SQLite format). The pager must honor it when sizing the
 //! page cache.
 
@@ -58,7 +58,7 @@ fn setup(name: &str) -> PathBuf {
     db
 }
 
-/// Patch the 4-byte big-endian default_cache_size at header offset 48.
+/// Patch the 4-byte big-endian `default_cache_size` at header offset 48.
 fn patch_default_cache_size(db: &Path, value: i32) {
     let mut bytes = fs::read(db).expect("read db");
     bytes[48..52].copy_from_slice(&value.to_be_bytes());

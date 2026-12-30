@@ -1,4 +1,4 @@
-//! Differential parity: sqlite_stmt.mem is non-zero for the running statement.
+//! Differential parity: `sqlite_stmt.mem` is non-zero for the running statement.
 
 use std::{
     path::{Path, PathBuf},

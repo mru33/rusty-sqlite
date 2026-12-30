@@ -160,7 +160,7 @@ fn assert_parity(label: &str, db: &Path, queries: &[&str]) {
 /// `k` is an INTEGER column with many ties and NULLs, `s` is BINARY UTF-8 text
 /// with Unicode, embedded NUL, empty strings, NULLs and duplicates, `u` is a
 /// NOCASE column for fallback, and `m` mixes storage classes.
-const ORDER_SEED: &str = r#"
+const ORDER_SEED: &str = r"
 CREATE TABLE t(
     id INTEGER PRIMARY KEY,
     k INTEGER,
@@ -247,7 +247,7 @@ INSERT INTO missing(id, k, s, extra) VALUES
     (121, 3, 'tail1', 'present'),
     (122, -1, 'tail2', ''),
     (123, NULL, 'A' || char(0) || 'B', 'zzz');
-"#;
+";
 
 #[test]
 fn borrowed_single_key_order_by_integer_and_text() {
@@ -387,7 +387,7 @@ fn borrowed_single_key_missing_fields_and_fallbacks() {
 /// integer, REAL, NULL and negative values, many duplicates in `v` and `w`,
 /// and a NOCASE text column.  Additional tables exercise empty, all-NULL,
 /// REAL-affinity, defaults, generated-column and non-rowid join fallbacks.
-const JOIN_SEED: &str = r#"
+const JOIN_SEED: &str = r"
 CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER);
 WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 150)
 INSERT INTO a(id, k)
@@ -460,7 +460,7 @@ WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 150
 INSERT INTO nb(k, w)
 SELECT i % 37, (i * 11) % 23 - 11
 FROM seq;
-"#;
+";
 
 #[test]
 fn fused_join_direct_count_with_rowid_bounds() {

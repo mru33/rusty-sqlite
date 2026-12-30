@@ -427,7 +427,7 @@ fn match_type_behavior_documentation() {
     // enforcement logic differentiates MATCH FULL/SIMPLE/PARTIAL.
     let result = executor::execute(&mut pager, "PRAGMA foreign_key_check");
     let rows = result.unwrap_or_else(|_| executor::execute(&mut pager, "PRAGMA foreign_key_check").unwrap()).rows;
-    eprintln!("match_type behavior: foreign_key_check rows = {:?}", rows);
+    eprintln!("match_type behavior: foreign_key_check rows = {rows:?}");
     // Currently the insert succeeds (match_type is NONE per parser),
     // so rows is empty. Once the parser gap is fixed, this test should
     // be updated to expect the MATCH FULL behavior.

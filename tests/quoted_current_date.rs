@@ -1,4 +1,4 @@
-//! Quoted "current_date/time/timestamp" must not be treated as the keyword
+//! Quoted "`current_date/time/timestamp`" must not be treated as the keyword
 //! function in token-slice parsed contexts (e.g. DEFAULT expressions).
 
 use std::{

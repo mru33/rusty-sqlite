@@ -156,11 +156,11 @@ fn parse_tokenizer_args(args: &[Value]) -> Result<Tokenizer> {
         names.remove(0);
     }
     // Heuristic: sometimes table name appears before tokenizer arg.
-    let tokenizer_name = names.first().map(String::as_str).unwrap_or("simple");
+    let tokenizer_name = names.first().map_or("simple", String::as_str);
     let tokenizer_name = if is_tokenizer_name(tokenizer_name) || names.len() <= 1 {
         tokenizer_name
     } else {
-        names.get(1).map(String::as_str).unwrap_or(tokenizer_name)
+        names.get(1).map_or(tokenizer_name, String::as_str)
     };
     match tokenizer_name.to_ascii_lowercase().as_str() {
         "simple" => Ok(Tokenizer::Simple),

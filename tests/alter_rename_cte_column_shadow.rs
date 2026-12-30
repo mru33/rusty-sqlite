@@ -36,10 +36,10 @@ fn rename_does_not_rewrite_cte_column_name_list() {
     // reference to t.a and must survive the rename. The body reference `a`
     // (from t) must be renamed, and the outer reference resolves to the CTE
     // column `a` so it must also survive.
-    let sql = r#"CREATE TABLE t(a, b);
+    let sql = r"CREATE TABLE t(a, b);
 CREATE VIEW v AS WITH cte(a) AS (SELECT a FROM t) SELECT a FROM cte;
 ALTER TABLE t RENAME a TO z;
-SELECT sql FROM sqlite_schema WHERE name='v';"#;
+SELECT sql FROM sqlite_schema WHERE name='v';";
     let (o_out, o_code) = run_oracle(sql);
     let (r_out, r_code) = run_ours(sql);
     assert_eq!(

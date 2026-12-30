@@ -902,11 +902,9 @@ fn parse_cli_statements(sql: &str) -> rusty_sqlite::Result<Vec<Statement>> {
             sql.as_bytes().first(),
             Some(b'c' | b'C' | b'-' | b'/')
         )
-    {
-        if let Ok(statement) = parser::parse_statement(sql) {
+        && let Ok(statement) = parser::parse_statement(sql) {
             return Ok(vec![statement]);
         }
-    }
     parser::parse_statements(sql)
 }
 

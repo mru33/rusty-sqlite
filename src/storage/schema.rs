@@ -166,11 +166,7 @@ fn validate_sql(kind: &str, sql: &str) -> Result<()> {
         matches!(statement, Statement::CreateIndex(_))
     } else if kind.eq_ignore_ascii_case("view") {
         matches!(statement, Statement::CreateView(_))
-    } else if kind.eq_ignore_ascii_case("trigger") {
-        matches!(statement, Statement::CreateTrigger(_))
-    } else {
-        false
-    };
+    } else { kind.eq_ignore_ascii_case("trigger") && matches!(statement, Statement::CreateTrigger(_)) };
     if !matches_kind {
         return Err(Error::InvalidDatabase(
             "sqlite_schema SQL does not match the object type",

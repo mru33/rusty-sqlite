@@ -101,7 +101,7 @@ fn run_args(program: &str, args: &[&str], cwd: &Path) -> Outcome {
 
 /// Replaces the first occurrence of `needle` with `replacement`.
 fn replace_first(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
-    assert!(!needle.is_empty());
+    assert_ne!(needle, []);
     match haystack
         .windows(needle.len())
         .position(|window| window == needle)
@@ -349,7 +349,7 @@ fn dot_command_errors_match_reference() {
     let cases = [
         (
             ".bogus".to_owned(),
-            format!("Error: unknown command or invalid arguments:  \"bogus\". Enter \".help\" for help\n"),
+            "Error: unknown command or invalid arguments:  \"bogus\". Enter \".help\" for help\n".to_string(),
         ),
         (
             ".s".to_owned(),

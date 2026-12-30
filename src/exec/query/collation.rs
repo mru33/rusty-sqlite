@@ -26,12 +26,9 @@ pub(in crate::exec) fn compare_values_with(
     encoding: TextEncoding,
 ) -> Ordering {
     for (index, (left, right)) in left.iter().zip(right).enumerate() {
-        let ordering = match (left, right) {
-            (Value::Integer(left), Value::Integer(right)) => left.cmp(right),
-            _ => {
-                let collation = collations.get(index).copied().unwrap_or_default();
-                left.sort_cmp_with_encoding(right, collation, encoding)
-            }
+        let ordering = if let (Value::Integer(left), Value::Integer(right)) = (left, right) { left.cmp(right) } else {
+            let collation = collations.get(index).copied().unwrap_or_default();
+            left.sort_cmp_with_encoding(right, collation, encoding)
         };
         if ordering != Ordering::Equal {
             return ordering;
@@ -239,8 +236,8 @@ pub(in crate::exec) fn table_column_collation(
         }
         // Collation is preserved through parentheses and unary plus, like
         // eval's declared-collation logic.
-        Expr::Parenthesized(inner) => table_column_collation(inner, tables),
-        Expr::Unary {
+        Expr::Parenthesized(inner)
+        | Expr::Unary {
             op: crate::sql::ast::UnaryOp::Plus,
             expr: inner,
         } => table_column_collation(inner, tables),

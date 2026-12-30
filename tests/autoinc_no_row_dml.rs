@@ -44,7 +44,7 @@ fn ours(db: &Path, statements: &[&str]) -> String {
         for row in &result.rows {
             out.push(
                 row.iter()
-                    .map(|v| v.to_cli_string())
+                    .map(rusty_sqlite::storage::record::Value::to_cli_string)
                     .collect::<Vec<_>>()
                     .join("|"),
             );

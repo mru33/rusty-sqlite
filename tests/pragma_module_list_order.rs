@@ -1,4 +1,4 @@
-//! Differential test: PRAGMA module_list preserves registration/internal order,
+//! Differential test: PRAGMA `module_list` preserves registration/internal order,
 //! not alphabetical order. Oracle returns `generate_series` before `bytecode`
 //! even though `bytecode` sorts first alphabetically.
 

@@ -681,9 +681,9 @@ pub fn checksum(big_endian: bool, state: [u32; 2], data: &[u8]) -> [u32; 2] {
     let mut s0 = state[0];
     let mut s1 = state[1];
     let chunks = data.as_chunks::<8>().0;
-    let mut pairs = chunks.chunks_exact(2);
+    let (pairs, remainder) = chunks.as_chunks::<2>();
     if big_endian {
-        for pair in &mut pairs {
+        for pair in pairs {
             let a = u32::from_be_bytes([pair[0][0], pair[0][1], pair[0][2], pair[0][3]]);
             let b = u32::from_be_bytes([pair[0][4], pair[0][5], pair[0][6], pair[0][7]]);
             let c = u32::from_be_bytes([pair[1][0], pair[1][1], pair[1][2], pair[1][3]]);
@@ -694,7 +694,7 @@ pub fn checksum(big_endian: bool, state: [u32; 2], data: &[u8]) -> [u32; 2] {
             s1 = s1.wrapping_add(d).wrapping_add(s0);
         }
     } else {
-        for pair in &mut pairs {
+        for pair in pairs {
             let a = u32::from_le_bytes([pair[0][0], pair[0][1], pair[0][2], pair[0][3]]);
             let b = u32::from_le_bytes([pair[0][4], pair[0][5], pair[0][6], pair[0][7]]);
             let c = u32::from_le_bytes([pair[1][0], pair[1][1], pair[1][2], pair[1][3]]);
@@ -705,7 +705,7 @@ pub fn checksum(big_endian: bool, state: [u32; 2], data: &[u8]) -> [u32; 2] {
             s1 = s1.wrapping_add(d).wrapping_add(s0);
         }
     }
-    if let Some(pair) = pairs.remainder().first() {
+    if let Some(pair) = remainder.first() {
         let (a, b) = if big_endian {
             (
                 u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]),

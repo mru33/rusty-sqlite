@@ -37,7 +37,7 @@ fn python3_oracle(sql: &str) -> (Vec<String>, Option<String>) {
     let lines: Vec<String> = stdout
         .lines()
         .filter(|l| !l.is_empty())
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
     if let Some(err) = lines.iter().find(|l| l.starts_with("ERR:")) {
         return (Vec::new(), Some(err.clone()));
@@ -54,7 +54,7 @@ fn ours(db: &Path, statements: &[&str]) -> Result<Vec<String>, String> {
                 for row in &result.rows {
                     out.push(
                         row.iter()
-                            .map(|v| v.to_cli_string())
+                            .map(rusty_sqlite::storage::record::Value::to_cli_string)
                             .collect::<Vec<_>>()
                             .join("|"),
                     );

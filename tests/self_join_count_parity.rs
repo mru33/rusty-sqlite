@@ -162,7 +162,7 @@ fn assert_parity(label: &str, db: &Path, queries: &[&str]) {
 /// * `t_def` uses DEFAULT values; `t_gen` has VIRTUAL and STORED generated
 ///   columns.
 /// * `empty` has no rows.
-const SEED: &str = r#"
+const SEED: &str = r"
 CREATE TABLE t(
     id INTEGER PRIMARY KEY,
     k INTEGER,
@@ -241,7 +241,7 @@ WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 100
 INSERT INTO t_gen(id, val)
 SELECT i, CASE WHEN i % 5 = 0 THEN NULL ELSE i % 9 END FROM seq;
 CREATE TABLE empty(id INTEGER PRIMARY KEY, v TEXT);
-"#;
+";
 
 #[test]
 fn aliased_self_join_count_shortcut_and_rowid_bounds() {

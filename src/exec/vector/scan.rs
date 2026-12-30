@@ -629,7 +629,7 @@ const NO_PREFILTER: usize = usize::MAX;
 
 /// Reads a cell varint, inlining the common one-, two- and three-byte cases
 /// while preserving [`varint::read`]'s error behavior for longer input.
-#[inline(always)]
+#[inline]
 fn read_cell_varint_fast(buf: &[u8]) -> Result<(u64, usize)> {
     let Some(&first) = buf.first() else {
         return varint::read(buf);

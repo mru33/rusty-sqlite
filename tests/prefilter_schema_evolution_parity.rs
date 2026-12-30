@@ -213,7 +213,7 @@ fn check_queries(label: &str, db: &Path, queries: &[&str]) {
     );
 }
 
-const EVOLVED_FIXTURE: &str = r#"
+const EVOLVED_FIXTURE: &str = r"
 CREATE TABLE evolved(
     id INTEGER PRIMARY KEY,
     a INTEGER,
@@ -251,7 +251,7 @@ INSERT INTO evolved(id, a, s) VALUES
 INSERT INTO evolved(id, a, s, ai, at, ar, an) VALUES
     (18, 140, 'Alpha', 140, 'Alpha', NULL, 9),
     (19, 150, 'A_B', 7, 'dflt', -3.25, 0);
-"#;
+";
 
 const EVOLVED_QUERIES: &[&str] = &[
     // Prefilters on an added INTEGER column (default-filled in older rows).
@@ -329,7 +329,7 @@ fn schema_evolution_prefilter_and_projection_parity() {
     check_queries("evolved schema evolution", &db, EVOLVED_QUERIES);
 }
 
-const GENERATED_AND_ALIAS_FIXTURE: &str = r#"
+const GENERATED_AND_ALIAS_FIXTURE: &str = r"
 CREATE TABLE gen(
     id INTEGER PRIMARY KEY,
     a INTEGER,
@@ -372,7 +372,7 @@ ALTER TABLE aliased ADD COLUMN added_r REAL DEFAULT 1.5;
 INSERT INTO aliased(id, k, tag, added_i, added_t, added_r) VALUES
     (6, 60, 'zeta', 66, 'zz', 6.5),
     (8, NULL, NULL, NULL, NULL, NULL);
-"#;
+";
 
 const GENERATED_AND_ALIAS_QUERIES: &[&str] = &[
     // Generated columns force the prefilter fallback while added defaults

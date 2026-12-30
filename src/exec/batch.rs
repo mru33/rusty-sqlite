@@ -130,9 +130,7 @@ impl Batch {
             };
         }
         if let [index] = *indices {
-            if index >= columns.len() {
-                panic!("project column out of range");
-            }
+            assert!(index < columns.len(), "project column out of range");
             let column = columns.swap_remove(index);
             return Self {
                 columns: vec![column],
@@ -147,16 +145,13 @@ impl Batch {
             let slot = remaining
                 .get_mut(index)
                 .expect("project column out of range");
-            match slot.take() {
-                Some(column) => {
-                    taken_at[index] = Some(selected.len());
-                    selected.push(column);
-                }
-                None => {
-                    let position = taken_at[index].expect("project column out of range");
-                    let duplicate = Rc::clone(&selected[position]);
-                    selected.push(duplicate);
-                }
+            if let Some(column) = slot.take() {
+                taken_at[index] = Some(selected.len());
+                selected.push(column);
+            } else {
+                let position = taken_at[index].expect("project column out of range");
+                let duplicate = Rc::clone(&selected[position]);
+                selected.push(duplicate);
             }
         }
         Self {

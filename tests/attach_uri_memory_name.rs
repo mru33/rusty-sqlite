@@ -20,12 +20,10 @@ fn oracle_ok(db: &Path, sql: &str) -> String {
         .arg(sql)
         .output()
         .expect("failed to run the reference sqlite3");
-    if !output.status.success() {
-        panic!(
-            "reference sqlite3 failed: {}\n{sql}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    assert!(output.status.success(), 
+        "reference sqlite3 failed: {}\n{sql}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     String::from_utf8(output.stdout).expect("sqlite3 output is not UTF-8")
 }
 

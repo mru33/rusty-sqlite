@@ -22,7 +22,7 @@ use super::{super::numeric, SqlRunner};
 
 /// Parse an integer from text the way SQLite's `sqlite3Atoi64()` does:
 /// skip leading whitespace, read an optional sign and decimal digits, and
-/// stop at the first non-digit. Overflow saturates to INT64_MIN/MAX.
+/// stop at the first non-digit. Overflow saturates to `INT64_MIN/MAX`.
 fn parse_int64_text(text: &str) -> i64 {
     let bytes = text.as_bytes();
     let mut i = 0;

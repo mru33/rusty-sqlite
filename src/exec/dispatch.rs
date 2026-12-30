@@ -612,13 +612,13 @@ fn execute_statement_inner(pager: &mut Pager, statement: &Statement) -> Result<Q
                     let Some(index) = pager.attached_index(schema_name) else {
                         return Err(Error::Message(format!("unknown database {schema_name}")));
                     };
-                    let _ = with_database(pager, DatabaseTarget::Attached(index), |sub| {
+                    let () = with_database(pager, DatabaseTarget::Attached(index), |sub| {
                         execute_reindex(sub, None, name.as_deref())
                     })?;
                 }
                 Some(schema_name) if schema_name.eq_ignore_ascii_case("temp") => {
                     if pager.temp_pager_mut().is_some() {
-                        let _ = with_database(pager, DatabaseTarget::Temp, |sub| {
+                        let () = with_database(pager, DatabaseTarget::Temp, |sub| {
                             execute_reindex(sub, None, name.as_deref())
                         })?;
                     } else if name.is_some() {

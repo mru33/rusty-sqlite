@@ -17,7 +17,7 @@ const REFERENCE_SHELL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/no rust/sqli
 const REPO_ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 /// ~108 rows in `t` plus all-NULL, empty, duplicate and join fixtures.
-const FIXTURE: &str = r#"
+const FIXTURE: &str = r"
 CREATE TABLE t(
     id INTEGER PRIMARY KEY,
     n INTEGER,
@@ -135,7 +135,7 @@ INSERT INTO j2 VALUES
     (10, 7, 'iota', 10),
     (11, NULL, 'gamma', 11),
     (12, 2, 'Alpha', 12);
-"#;
+";
 
 /// Raw result of one CLI invocation.
 #[derive(Debug, PartialEq, Eq)]
@@ -825,8 +825,8 @@ fn cli_exact_stdout_bytes_and_exit_status() {
     assert_eq!(one_ours.code, Some(0));
     assert_eq!(one_ref.stdout, b"1\n");
     assert_eq!(one_ours.stdout, b"1\n");
-    assert!(one_ref.stderr.is_empty());
-    assert!(one_ours.stderr.is_empty());
+    assert_eq!(one_ref.stderr, [] as [u8; 0]);
+    assert_eq!(one_ours.stderr, [] as [u8; 0]);
 
     let empty_ref = run_argv(
         REFERENCE_SHELL,
@@ -840,8 +840,8 @@ fn cli_exact_stdout_bytes_and_exit_status() {
     );
     assert_eq!(empty_ref.code, Some(0));
     assert_eq!(empty_ours.code, Some(0));
-    assert!(empty_ref.stdout.is_empty());
-    assert!(empty_ours.stdout.is_empty());
+    assert_eq!(empty_ref.stdout, [] as [u8; 0]);
+    assert_eq!(empty_ours.stdout, [] as [u8; 0]);
 
     // An invalid ESCAPE must fail with the same status and stdout bytes.
     let err_sql = "SELECT id FROM t WHERE s LIKE 'a%' ESCAPE char(0);";
@@ -850,7 +850,7 @@ fn cli_exact_stdout_bytes_and_exit_status() {
     assert_eq!(err_ref.code, Some(1));
     assert_eq!(err_ours.code, err_ref.code);
     assert_eq!(err_ours.stdout, err_ref.stdout);
-    assert!(err_ours.stdout.is_empty());
+    assert_eq!(err_ours.stdout, [] as [u8; 0]);
 
     check_queries(
         "cli_bytes",

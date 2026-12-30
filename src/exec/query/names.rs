@@ -30,7 +30,10 @@ pub(in crate::exec) fn validate_qualified_ambiguity(
             Expr::Column { .. }
             | Expr::Literal(_)
             | Expr::TriggerValue { .. }
-            | Expr::Parameter(_) => Ok(()),
+            | Expr::Parameter(_)
+            | Expr::Subquery(_)
+            | Expr::Exists { .. }
+            | Expr::InSubquery { .. } => Ok(()),
             Expr::Unary { expr, .. }
             | Expr::Parenthesized(expr)
             | Expr::Collate { expr, .. }
@@ -75,7 +78,6 @@ pub(in crate::exec) fn validate_qualified_ambiguity(
                 Ok(())
             }
             // Do not descend into subqueries: they have their own scope.
-            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => Ok(()),
             Expr::InTable {
                 expr,
                 function_args,
@@ -1657,8 +1659,7 @@ fn table_function_columns(name: &str) -> Option<Vec<String>> {
             "database_list" => &["seq", "name", "file"],
             "collation_list" => &["seq", "name"],
             "function_list" => &["name", "builtin", "type", "enc", "narg", "flags"],
-            "module_list" => &["name"],
-            "pragma_list" => &["name"],
+            "module_list" | "pragma_list" => &["name"],
             "compile_options" => &["compile_options"],
             "integrity_check" => &["integrity_check"],
             "quick_check" => &["quick_check"],

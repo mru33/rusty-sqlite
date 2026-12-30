@@ -1,4 +1,4 @@
-//! Differential parity: the oracle build does not report a RUSTY_SQLITE marker.
+//! Differential parity: the oracle build does not report a `RUSTY_SQLITE` marker.
 
 use std::process::Command;
 

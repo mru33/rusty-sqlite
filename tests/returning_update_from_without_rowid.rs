@@ -103,7 +103,7 @@ fn update_from_returning_without_rowid() {
     let ref_norm: String = ref_out
         .lines()
         .filter(|l| !l.is_empty())
-        .map(|l| l.to_string())
+        .map(std::string::ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
     let ref_lines: Vec<&str> = ref_norm.lines().collect();
@@ -116,8 +116,8 @@ fn update_from_returning_without_rowid() {
     let our = run_ours(&our_db, stmt).expect("UPDATE ... FROM ... RETURNING should succeed");
 
     // our renders as Debug values; compare semantically by checking key values
-    assert!(our.contains("1") && our.contains("99"), "missing first row: {our}");
-    assert!(our.contains("3") && our.contains("77"), "missing second row: {our}");
+    assert!(our.contains('1') && our.contains("99"), "missing first row: {our}");
+    assert!(our.contains('3') && our.contains("77"), "missing second row: {our}");
     // should be exactly 2 rows
     let lines: Vec<&str> = our.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(lines.len(), 2, "expected 2 returned rows, got: {our}");
@@ -132,5 +132,5 @@ fn update_from_returning_without_rowid() {
     assert!(our_state.contains("20"));
     assert!(our_state.contains("77"));
     // ensure row 2 unchanged
-    assert!(our_state.lines().any(|l| l.contains("2") && l.contains("20")), "row 2 should be unchanged: {our_state}");
+    assert!(our_state.lines().any(|l| l.contains('2') && l.contains("20")), "row 2 should be unchanged: {our_state}");
 }

@@ -1122,12 +1122,9 @@ impl HashAggregate {
         match raw {
             Value::Integer(integer) if divisor != 0 => {
                 let remainder = integer.wrapping_rem(divisor);
-                match self.cached_int_group(remainder) {
-                    Some(group) => Ok(group),
-                    None => {
-                        let key = Value::Integer(remainder);
-                        self.intern_single_key(&key)
-                    }
+                if let Some(group) = self.cached_int_group(remainder) { Ok(group) } else {
+                    let key = Value::Integer(remainder);
+                    self.intern_single_key(&key)
                 }
             }
             _ => {
@@ -1216,11 +1213,7 @@ impl HashAggregate {
                 matches!(accumulator, AccumulatorColumn::Sum(_))
             } else if spec.name.eq_ignore_ascii_case("avg") {
                 matches!(accumulator, AccumulatorColumn::Avg(_))
-            } else if spec.name.eq_ignore_ascii_case("total") {
-                matches!(accumulator, AccumulatorColumn::Total(_))
-            } else {
-                false
-            };
+            } else { spec.name.eq_ignore_ascii_case("total") && matches!(accumulator, AccumulatorColumn::Total(_)) };
             if !supported {
                 return None;
             }
@@ -1407,12 +1400,9 @@ impl HashAggregate {
                             let index = match raw {
                                 Value::Integer(integer) => {
                                     let remainder = integer.wrapping_rem(divisor);
-                                    match self.cached_int_group(remainder) {
-                                        Some(group) => group,
-                                        None => {
-                                            let key = Value::Integer(remainder);
-                                            self.intern_single_key(&key)?
-                                        }
+                                    if let Some(group) = self.cached_int_group(remainder) { group } else {
+                                        let key = Value::Integer(remainder);
+                                        self.intern_single_key(&key)?
                                     }
                                 }
                                 _ => self.intern_mod_value(raw, divisor)?,
@@ -1795,7 +1785,7 @@ impl KeylessRawFold {
     }
 
     /// Folds one accepted row's raw aggregate field, if any.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn fold(
         &mut self,
         raw: Option<&RawField<'_>>,

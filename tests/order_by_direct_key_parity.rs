@@ -6,6 +6,7 @@
 //! error message (after stripping the CLI's `Parse error in 2nd command line
 //! argument:` framing and the engine's internal `constraint failed:` prefix).
 
+use std::fmt::Write as _;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -173,7 +174,7 @@ fn plain_order_by_asc_desc_with_limit_offset() {
     for i in 0..30 {
         let v = (i * 7) % 13;
         let s = format!("row{:02}", (i * 11) % 17);
-        sql.push_str(&format!("INSERT INTO t(v,s) VALUES({v},'{s}');"));
+        sql.write_fmt(format_args!("INSERT INTO t(v,s) VALUES({v},'{s}');")).expect("write to String cannot fail");
     }
     seed(&db, &sql);
 
@@ -314,7 +315,7 @@ fn ties_keep_stable_rowid_order_across_heap_boundaries() {
     for i in 0..24 {
         let id = (i + 1) * 10;
         let g = (i * 3) % 4;
-        sql.push_str(&format!("INSERT INTO t(id,g,s) VALUES({id},{g},'t{i:02}');"));
+        sql.write_fmt(format_args!("INSERT INTO t(id,g,s) VALUES({id},{g},'t{i:02}');")).expect("write to String cannot fail");
     }
     seed(&db, &sql);
 
@@ -413,10 +414,10 @@ fn order_by_expression_fallback() {
         let v = if i % 7 == 0 {
             "NULL".to_owned()
         } else {
-            (((i * 5) % 11) as i64 - 5).to_string()
+            (i64::from((i * 5) % 11) - 5).to_string()
         };
         let s = format!("s{:02}", (i * 3) % 9);
-        sql.push_str(&format!("INSERT INTO t(v,s) VALUES({v},'{s}');"));
+        sql.write_fmt(format_args!("INSERT INTO t(v,s) VALUES({v},'{s}');")).expect("write to String cannot fail");
     }
     seed(&db, &sql);
 

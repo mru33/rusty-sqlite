@@ -1,8 +1,8 @@
-//! Differential test: rtreenode() must accept TEXT node blobs like oracle.
+//! Differential test: `rtreenode()` must accept TEXT node blobs like oracle.
 //!
-//! SQLite's rtreenode() reads its second argument via sqlite3_value_blob(),
+//! SQLite's `rtreenode()` reads its second argument via `sqlite3_value_blob()`,
 //! which coerces non-NULL values. A TEXT value containing valid node bytes
-//! must be accepted (not treated as NULL). rtreedepth() stays strict and
+//! must be accepted (not treated as NULL). `rtreedepth()` stays strict and
 //! rejects non-BLOB typed values.
 
 use std::{path::Path, process::Command};

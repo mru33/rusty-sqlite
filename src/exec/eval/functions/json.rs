@@ -778,11 +778,10 @@ pub(super) fn json_valid(name: &str, args: &[Value]) -> Result<Value> {
             if (flags & 0x03) != 0 {
                 valid = parse_json(&value.to_cli_string()).is_ok();
             }
-            if !valid && (flags & 0x0C) != 0 {
-                if let Value::Blob(bytes) = value {
+            if !valid && (flags & 0x0C) != 0
+                && let Value::Blob(bytes) = value {
                     valid = super::jsonb::decode(bytes).is_some();
                 }
-            }
             Ok(Value::Integer(i64::from(valid)))
         }
         _ => Err(Error::Function(name.to_owned())),

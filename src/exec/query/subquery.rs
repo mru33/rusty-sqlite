@@ -237,7 +237,7 @@ pub(in crate::exec) fn subquery_literal(value: Value, meta: &ColumnMeta) -> Lite
         collation: meta
             .collation
             .filter(|collation| *collation != Collation::Binary)
-            .map(|collation| collation_name(collation).to_owned()),
+            .map(|collation| collation_name(collation).clone()),
     }
 }
 

@@ -239,7 +239,7 @@ impl Drop for Fixture {
     }
 }
 
-const SEED: &str = r#"
+const SEED: &str = r"
 CREATE TABLE bench(
     id INTEGER PRIMARY KEY,
     value INTEGER,
@@ -337,7 +337,7 @@ INSERT INTO r VALUES
     (20, 'r20', 2),
     (30, 'r30', NULL),
     (40, 'r40b', 3);
-"#;
+";
 
 #[test]
 fn mixed_direct_and_computed_select_lists() {

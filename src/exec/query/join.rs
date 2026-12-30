@@ -858,7 +858,7 @@ fn hash_join_key_part(value: &Value, collation: Collation) -> Option<JoinKeyPart
                     .unwrap_or(bytes.len());
                 let lowered = bytes[..end]
                     .iter()
-                    .map(|byte| byte.to_ascii_lowercase())
+                    .map(u8::to_ascii_lowercase)
                     .collect();
                 let prefix = String::from_utf8(lowered).ok()?;
                 Some(JoinKeyPart::NoCaseText(prefix, bytes.len()))

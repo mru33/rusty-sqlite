@@ -4110,7 +4110,7 @@ mod tests {
         let mut renderer = ListRowRenderer::new(&state);
         renderer.begin(&[]);
         renderer.push_row(&[Value::Integer(1)]);
-        assert!(renderer.out.is_empty());
+        assert_eq!(renderer.out, [] as [u8; 0]);
     }
 
     #[test]

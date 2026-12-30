@@ -1,4 +1,4 @@
-//! DELETE must refuse to modify sqlite_schema / sqlite_master.
+//! DELETE must refuse to modify `sqlite_schema` / `sqlite_master`.
 
 use std::{
     fs,
@@ -29,11 +29,10 @@ fn oracle_err(db: &PathBuf, sql: &str) -> String {
     assert!(!output.status.success(), "oracle unexpectedly succeeded for: {sql}");
     let err = String::from_utf8_lossy(&output.stderr).to_string();
     let line = err.lines().next().unwrap_or("").trim();
-    if let Some((_, msg)) = line.rsplit_once(": ") {
-        if line.starts_with("Parse error") || line.starts_with("Runtime error") {
+    if let Some((_, msg)) = line.rsplit_once(": ")
+        && (line.starts_with("Parse error") || line.starts_with("Runtime error")) {
             return msg.to_string();
         }
-    }
     if let Some(msg) = line.strip_prefix("Error: ") {
         return msg.to_string();
     }

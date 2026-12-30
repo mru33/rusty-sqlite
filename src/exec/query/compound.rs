@@ -69,9 +69,7 @@ pub(in crate::exec) fn execute_compound_output(
     // SQLite rejects HAVING without GROUP BY in compound SELECTs.
     for part in &compound.parts {
         if part.having.is_some() && part.group_by.is_empty() {
-            return Err(Error::Constraint(format!(
-                "HAVING clause on a non-aggregate query"
-            )));
+            return Err(Error::Constraint("HAVING clause on a non-aggregate query".to_string()));
         }
     }
 
@@ -226,13 +224,10 @@ pub(in crate::exec) fn union_values(
                 }
             }
         }
-        match found {
-            Some(index) => rows[index] = row,
-            None => {
-                let index = rows.len();
-                rows.push(row);
-                buckets.entry(hash).or_default().push(index);
-            }
+        if let Some(index) = found { rows[index] = row } else {
+            let index = rows.len();
+            rows.push(row);
+            buckets.entry(hash).or_default().push(index);
         }
     }
     rows

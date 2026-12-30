@@ -224,7 +224,7 @@ fn missing_database_in_existing_directory_is_created() {
     assert_same("create in existing directory", &ours, &reference);
     assert_eq!(ours.code, Some(0));
     assert_eq!(ours.stdout, b"1\n");
-    assert!(ours.stderr.is_empty());
+    assert_eq!(ours.stderr, [] as [u8; 0]);
     assert!(ours_db.is_file());
     assert!(reference_db.is_file());
 }

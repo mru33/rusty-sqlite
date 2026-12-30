@@ -228,7 +228,7 @@ impl PageHeader {
         let mut direction = 0i8;
         let mut prev_start = 0usize;
         let mut prev_end = 0usize;
-        for slot in pointer_array.chunks_exact(2) {
+        for slot in pointer_array.as_chunks::<2>().0 {
             let pointer = usize::from(u16::from_be_bytes([slot[0], slot[1]]));
             if pointer < cell_first {
                 return Err(Error::InvalidDatabase(
@@ -423,12 +423,12 @@ impl PageHeader {
                         local_payload_size(usable, payload_len)
                     };
                     let overflow = if local < payload_len { 4 } else { 0 };
-                    let len = len_len
+                    
+                    len_len
                         .checked_add(rowid_len)
                         .and_then(|total| total.checked_add(local))
                         .and_then(|total| total.checked_add(overflow))
-                        .ok_or(Error::InvalidDatabase("cell too large"))?;
-                    len
+                        .ok_or(Error::InvalidDatabase("cell too large"))?
                 }
                 PAGE_INTERIOR_TABLE => {
                     let rest = cell
@@ -510,8 +510,6 @@ struct ValidatedPage {
     pgno: u32,
     usable: u32,
     cells: Option<Rc<Vec<TableCell>>>,
-    min_rowid: i64,
-    max_rowid: i64,
 }
 
 thread_local! {
@@ -581,8 +579,6 @@ fn validate_page(page: &Rc<Vec<u8>>, pgno: u32, header: PageHeader, usable: u32)
             pgno,
             usable,
             cells: None,
-            min_rowid: i64::MIN,
-            max_rowid: i64::MAX,
         });
     });
     Ok(())
@@ -614,8 +610,6 @@ fn validate_table_leaf_page(
     }
     let cells = Rc::new(header.validate_table_leaf_cells(page.as_slice(), usable)?);
     // Compute min/max rowid for this page (cells sorted by rowid in b-tree leaf pages)
-    let page_rowid_min = cells.first().map(|c| c.rowid).unwrap_or(i64::MIN);
-    let page_rowid_max = cells.last().map(|c| c.rowid).unwrap_or(i64::MAX);
     VALIDATED_PAGES.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(entry) = cache.iter_mut().find(|entry| {
@@ -633,8 +627,6 @@ fn validate_table_leaf_page(
             pgno,
             usable,
             cells: Some(Rc::clone(&cells)),
-            min_rowid: i64::MIN,
-            max_rowid: i64::MAX,
         });
     });
     Ok(cells)
