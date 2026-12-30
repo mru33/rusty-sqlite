@@ -317,30 +317,16 @@ impl TableScan {
         let encoding = pager.header().text_encoding;
         if let Some(simple) = prefilter.and_then(RecordPrefilter::simple_exact) {
             if self.spec.start.is_none() && self.spec.end.is_none() {
-                let mut direct_visited = 0usize;
-                let mut direct_fold = KeylessRawFold::new(plan);
-                let direct = direct_scan_table(pager, self.spec.root, |_rowid, payload| {
-                    direct_visited += 1;
-                    if let Some(column) = aggregate_column {
-                        let (kept, raw) =
-                            simple.match_record_with_column(payload, column, encoding)?;
-                        if kept {
-                            direct_fold.fold(raw.as_ref(), encoding)?;
-                        }
-                    } else if simple.matches_record(payload, encoding)? {
-                        direct_fold.fold(None, encoding)?;
-                    }
-                    Ok(())
-                });
-                if let Ok(Some(())) = direct {
+                if let Some((direct_fold, direct_visited)) = fold_direct_simple(
+                    pager,
+                    self.spec.root,
+                    &simple,
+                    aggregate_column,
+                    encoding,
+                    plan,
+                )? {
                     direct_fold.apply(aggregate)?;
-                    if !self.spec.name.is_empty() {
-                        pager.record_scan(
-                            &self.spec.name,
-                            None,
-                            i64::try_from(direct_visited).unwrap_or(i64::MAX),
-                        );
-                    }
+                    record_visited_scan(pager, &self.spec.name, direct_visited);
                     return Ok(());
                 }
             }
@@ -358,44 +344,22 @@ impl TableScan {
             )?;
             self.done = true;
             fold.apply(aggregate)?;
-            if !self.spec.name.is_empty() {
-                pager.record_scan(
-                    &self.spec.name,
-                    None,
-                    i64::try_from(visited).unwrap_or(i64::MAX),
-                );
-            }
+            record_visited_scan(pager, &self.spec.name, visited);
             return Ok(());
         }
-        let mut prefilter_slots = vec![NO_PREFILTER; self.spec.columns];
-        let mut target_fields = Vec::new();
-        if let Some(prefilter) = prefilter {
-            for (slot, column) in prefilter.columns().enumerate() {
-                let Some(entry) = prefilter_slots.get_mut(column) else {
-                    return Err(Error::Message(
-                        "prefilter column out of range".to_owned(),
-                    ));
-                };
-                *entry = slot;
-                target_fields.push(column);
-            }
-        }
+        let (mut targets, prefilter_column_count) =
+            build_scan_prefilter_targets(prefilter, self.spec.columns)?;
         if let Some(column) = aggregate_column {
             if column >= self.spec.columns {
                 return Err(Error::Message("aggregate column out of range".to_owned()));
             }
-            target_fields.push(column);
+            if !targets.iter().any(|target| target.field == column) {
+                targets.push(FieldTarget {
+                    field: column,
+                    out: NO_PREFILTER,
+                });
+            }
         }
-        target_fields.sort_unstable();
-        target_fields.dedup();
-        let targets: Vec<FieldTarget> = target_fields
-            .into_iter()
-            .map(|field| FieldTarget {
-                field,
-                out: prefilter_slots[field],
-            })
-            .collect();
-        let prefilter_column_count = prefilter.map_or(0, |prefilter| prefilter.columns().count());
 
         let encoding = pager.header().text_encoding;
         let mut cursor = match self.spec.start {
@@ -492,13 +456,7 @@ impl TableScan {
                 encoding,
             )?;
             self.done = true;
-            if !self.spec.name.is_empty() {
-                pager.record_scan(
-                    &self.spec.name,
-                    None,
-                    i64::try_from(visited).unwrap_or(i64::MAX),
-                );
-            }
+            record_visited_scan(pager, &self.spec.name, visited);
             return Ok(i64::try_from(kept).unwrap_or(i64::MAX));
         }
         let (targets, prefilter_column_count) =
@@ -2632,6 +2590,40 @@ mod tests {
             matches!(error, Error::Unsupported("non-UTF-8 text")),
             "{error:?}"
         );
+    }
+}
+
+
+/// Attempts a direct page scan fold for a simple exact prefilter.
+///
+/// Returns `None` when the direct walker rejects the page, in which case the
+/// caller falls back to a cursor scan.
+fn fold_direct_simple(
+    pager: &mut Pager,
+    root: u32,
+    simple: &SimpleExactPrefilter,
+    aggregate_column: Option<usize>,
+    encoding: TextEncoding,
+    plan: KeylessRawPlan,
+) -> Result<Option<(KeylessRawFold, usize)>> {
+    let mut direct_visited = 0usize;
+    let mut direct_fold = KeylessRawFold::new(plan);
+    let direct = direct_scan_table(pager, root, |_rowid, payload| {
+        direct_visited += 1;
+        if let Some(column) = aggregate_column {
+            let (kept, raw) = simple.match_record_with_column(payload, column, encoding)?;
+            if kept {
+                direct_fold.fold(raw.as_ref(), encoding)?;
+            }
+        } else if simple.matches_record(payload, encoding)? {
+            direct_fold.fold(None, encoding)?;
+        }
+        Ok(())
+    });
+    if let Ok(Some(())) = direct {
+        Ok(Some((direct_fold, direct_visited)))
+    } else {
+        Ok(None)
     }
 }
 
