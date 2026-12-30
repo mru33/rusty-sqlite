@@ -106,6 +106,47 @@ pub struct TableScan {
     done: bool,
 }
 
+
+/// Builds the merged decode/prefilter field targets when the prefilter is
+/// safe to evaluate during the scan; otherwise returns `None`.
+fn build_prefilter_targets(
+    spec: &ScanSpec,
+    targets: &[FieldTarget],
+    decoded: &[bool],
+) -> Option<Vec<FieldTarget>> {
+    let prefilter = spec.prefilter.as_ref()?;
+    let all_targets_in_range = targets
+        .iter()
+        .all(|target| target.out < spec.columns && target.field < spec.columns);
+    let prefilter_columns_in_range = prefilter.columns().all(|column| column < spec.columns);
+    // An exact prefilter may inspect filter-only columns that are not
+    // materialized into the batch; it still validates them from the raw record.
+    let prefilter_columns_decoded = prefilter.is_exact()
+        || prefilter
+            .columns()
+            .all(|column| decoded.get(column).copied().unwrap_or(false));
+    if !all_targets_in_range || !prefilter_columns_in_range || !prefilter_columns_decoded {
+        return None;
+    }
+    let mut prefilter_slots = vec![NO_PREFILTER; spec.columns];
+    for (slot, column) in prefilter.columns().enumerate() {
+        prefilter_slots[column] = slot;
+    }
+    let mut fields: Vec<usize> = targets.iter().map(|target| target.field).collect();
+    fields.extend(prefilter.columns());
+    fields.sort_unstable();
+    fields.dedup();
+    Some(
+        fields
+            .into_iter()
+            .map(|field| FieldTarget {
+                field,
+                out: prefilter_slots[field],
+            })
+            .collect(),
+    )
+}
+
 impl TableScan {
     /// Creates a scan.
     #[must_use]
@@ -176,44 +217,7 @@ impl TableScan {
             })
             .collect();
         let values = vec![Value::Null; spec.columns];
-        let prefilter_targets = spec.prefilter.as_ref().and_then(|prefilter| {
-            let all_targets_in_range = targets
-                .iter()
-                .all(|target| target.out < spec.columns && target.field < spec.columns);
-            let prefilter_columns_in_range = prefilter
-                .columns()
-                .all(|column| column < spec.columns);
-            // An exact prefilter may inspect filter-only columns that are not
-            // materialized into the batch; it still validates them from the
-            // raw record.
-            let prefilter_columns_decoded = prefilter.is_exact()
-                || prefilter
-                    .columns()
-                    .all(|column| decoded.get(column).copied().unwrap_or(false));
-            if !all_targets_in_range
-                || !prefilter_columns_in_range
-                || !prefilter_columns_decoded
-            {
-                return None;
-            }
-            let mut prefilter_slots = vec![NO_PREFILTER; spec.columns];
-            for (slot, column) in prefilter.columns().enumerate() {
-                prefilter_slots[column] = slot;
-            }
-            let mut fields: Vec<usize> = targets.iter().map(|target| target.field).collect();
-            fields.extend(prefilter.columns());
-            fields.sort_unstable();
-            fields.dedup();
-            Some(
-                fields
-                    .into_iter()
-                    .map(|field| FieldTarget {
-                        field,
-                        out: prefilter_slots[field],
-                    })
-                    .collect(),
-            )
-        });
+        let prefilter_targets = build_prefilter_targets(&spec, &targets, &decoded);
         let prefilter_column_count = spec
             .prefilter
             .as_ref()

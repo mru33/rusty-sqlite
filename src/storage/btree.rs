@@ -253,6 +253,30 @@ fn check_cell_overlap(
     Ok(())
 }
 
+
+/// Validates one cell pointer's position within a table leaf page.
+fn validate_cell_pointer(
+    pointer: usize,
+    cell_first: usize,
+    page_len: usize,
+    content_start: usize,
+) -> Result<()> {
+    if pointer < cell_first {
+        return Err(Error::InvalidDatabase(
+            "cell pointer overlaps the page header",
+        ));
+    }
+    if pointer >= page_len {
+        return Err(Error::InvalidDatabase("cell pointer out of range"));
+    }
+    if pointer < content_start {
+        return Err(Error::InvalidDatabase(
+            "cell starts before the content area",
+        ));
+    }
+    Ok(())
+}
+
     fn validate_table_leaf_cells(
         self,
         page: &[u8],
@@ -289,19 +313,7 @@ fn check_cell_overlap(
         let mut prev_end = 0usize;
         for slot in pointer_array.as_chunks::<2>().0 {
             let pointer = usize::from(u16::from_be_bytes([slot[0], slot[1]]));
-            if pointer < cell_first {
-                return Err(Error::InvalidDatabase(
-                    "cell pointer overlaps the page header",
-                ));
-            }
-            if pointer >= page_len {
-                return Err(Error::InvalidDatabase("cell pointer out of range"));
-            }
-            if pointer < content_start {
-                return Err(Error::InvalidDatabase(
-                    "cell starts before the content area",
-                ));
-            }
+            Self::validate_cell_pointer(pointer, cell_first, page_len, content_start)?;
             let cell = &page[pointer..];
             let (payload_len, len_len) = read_cell_varint(cell)?;
             let (rowid, rowid_len) = read_cell_varint(&cell[len_len..])?;
