@@ -3643,72 +3643,7 @@ mod tests {
                  (2, 'two'), (3, 'three'), (5, 'five');",
         )
         .unwrap();
-        let cases = [
-            ("SELECT count(*) FROM t WHERE id BETWEEN 2 AND 3;", 2, 2),
-            ("SELECT count(*) FROM t WHERE id >= 2 AND id <= 3;", 2, 2),
-            ("SELECT count(*) FROM t WHERE id > 1 AND id < 4;", 2, 2),
-            ("SELECT count(*) FROM t WHERE 2 <= id AND 3 >= id;", 2, 2),
-            ("SELECT count(*) FROM t WHERE 3 >= id AND 2 <= id;", 2, 2),
-            ("SELECT count(*) FROM t WHERE id = 2;", 1, 1),
-            ("SELECT count(*) FROM t WHERE 2 = id;", 1, 1),
-            ("SELECT count(*) FROM t WHERE id < 0;", 2, 2),
-            ("SELECT count(*) FROM t WHERE 0 > id;", 2, 2),
-            ("SELECT count(*) FROM t WHERE id <= 0;", 3, 3),
-            ("SELECT count(*) FROM t WHERE id > 0;", 3, 3),
-            ("SELECT count(*) FROM t WHERE id >= 5;", 1, 1),
-            ("SELECT count(*) FROM t WHERE id BETWEEN -7 AND -1;", 2, 2),
-            ("SELECT count(*) FROM t WHERE id = -7;", 1, 1),
-            ("SELECT count(*) FROM t WHERE - 7 = id;", 1, 1),
-            ("SELECT count(*) FROM t WHERE +2 = id;", 1, 1),
-            ("SELECT count(*) FROM t WHERE id = +2;", 1, 1),
-            (
-                "SELECT count(*) FROM t WHERE id >= -9223372036854775808 AND id <= 9223372036854775807;",
-                6,
-                6,
-            ),
-            (
-                "SELECT count(*) FROM t WHERE id >= 2 AND id <= 5 AND id != 3;",
-                2,
-                3,
-            ),
-            ("SELECT count(*) FROM t WHERE id != 100;", 6, 6),
-            ("SELECT count(*) FROM t WHERE id = 3 AND id != 3;", 0, 1),
-            ("SELECT count(*) FROM t WHERE id BETWEEN 3 AND 2;", 0, 0),
-            (
-                "SELECT count(*) FROM t WHERE id > 9223372036854775807;",
-                0,
-                0,
-            ),
-            (
-                "SELECT count(*) FROM t WHERE id < -9223372036854775808;",
-                0,
-                0,
-            ),
-            ("SELECT count(*) FROM t WHERE rowid = 2;", 1, 1),
-            ("SELECT count(*) FROM t WHERE _rowid_ = 2;", 1, 1),
-            ("SELECT count(*) FROM t WHERE oid >= 3;", 2, 2),
-            ("SELECT count(*) FROM t WHERE \"id\" BETWEEN 2 AND 3;", 2, 2),
-            ("SELECT COUNT(*) FROM t WHERE id = 2;", 1, 1),
-        ];
-        for (sql, expected, visits) in cases {
-            pager.reset_scan_stats();
-            let fast = try_execute_rowid_count_sql(&mut pager, sql)
-                .unwrap()
-                .unwrap_or_else(|| panic!("query did not take the fast path: {sql}"));
-            let stats = pager.scan_stats().to_vec();
-            let generic = execute(&mut pager, sql).unwrap();
-            assert_eq!(fast, generic, "{sql}");
-            assert_eq!(fast.rows, vec![vec![Value::Integer(expected)]], "{sql}");
-            let expected_column = if sql.starts_with("SELECT COUNT") {
-                "COUNT(*)"
-            } else {
-                "count(*)"
-            };
-            assert_eq!(fast.columns, vec![expected_column.to_owned()], "{sql}");
-            assert_eq!(stats.len(), 1, "{sql}");
-            assert_eq!(stats[0].name, "t", "{sql}");
-            assert_eq!(stats[0].n_visit, visits, "{sql}");
-        }
+        assert_rowid_count_fast_cases(&mut pager);
 
         let fallback_cases = [
             ("SELECT count(*) FROM t WHERE id = NULL;", 0),
@@ -3743,6 +3678,75 @@ mod tests {
             let result = execute(&mut pager, sql).unwrap();
             assert_eq!(result.rows, vec![vec![Value::Integer(expected)]], "{sql}");
         }
+    }
+
+    fn assert_rowid_count_fast_cases(mut pager: &mut Pager) {
+    let cases = [
+        ("SELECT count(*) FROM t WHERE id BETWEEN 2 AND 3;", 2, 2),
+        ("SELECT count(*) FROM t WHERE id >= 2 AND id <= 3;", 2, 2),
+        ("SELECT count(*) FROM t WHERE id > 1 AND id < 4;", 2, 2),
+        ("SELECT count(*) FROM t WHERE 2 <= id AND 3 >= id;", 2, 2),
+        ("SELECT count(*) FROM t WHERE 3 >= id AND 2 <= id;", 2, 2),
+        ("SELECT count(*) FROM t WHERE id = 2;", 1, 1),
+        ("SELECT count(*) FROM t WHERE 2 = id;", 1, 1),
+        ("SELECT count(*) FROM t WHERE id < 0;", 2, 2),
+        ("SELECT count(*) FROM t WHERE 0 > id;", 2, 2),
+        ("SELECT count(*) FROM t WHERE id <= 0;", 3, 3),
+        ("SELECT count(*) FROM t WHERE id > 0;", 3, 3),
+        ("SELECT count(*) FROM t WHERE id >= 5;", 1, 1),
+        ("SELECT count(*) FROM t WHERE id BETWEEN -7 AND -1;", 2, 2),
+        ("SELECT count(*) FROM t WHERE id = -7;", 1, 1),
+        ("SELECT count(*) FROM t WHERE - 7 = id;", 1, 1),
+        ("SELECT count(*) FROM t WHERE +2 = id;", 1, 1),
+        ("SELECT count(*) FROM t WHERE id = +2;", 1, 1),
+        (
+            "SELECT count(*) FROM t WHERE id >= -9223372036854775808 AND id <= 9223372036854775807;",
+            6,
+            6,
+        ),
+        (
+            "SELECT count(*) FROM t WHERE id >= 2 AND id <= 5 AND id != 3;",
+            2,
+            3,
+        ),
+        ("SELECT count(*) FROM t WHERE id != 100;", 6, 6),
+        ("SELECT count(*) FROM t WHERE id = 3 AND id != 3;", 0, 1),
+        ("SELECT count(*) FROM t WHERE id BETWEEN 3 AND 2;", 0, 0),
+        (
+            "SELECT count(*) FROM t WHERE id > 9223372036854775807;",
+            0,
+            0,
+        ),
+        (
+            "SELECT count(*) FROM t WHERE id < -9223372036854775808;",
+            0,
+            0,
+        ),
+        ("SELECT count(*) FROM t WHERE rowid = 2;", 1, 1),
+        ("SELECT count(*) FROM t WHERE _rowid_ = 2;", 1, 1),
+        ("SELECT count(*) FROM t WHERE oid >= 3;", 2, 2),
+        ("SELECT count(*) FROM t WHERE \"id\" BETWEEN 2 AND 3;", 2, 2),
+        ("SELECT COUNT(*) FROM t WHERE id = 2;", 1, 1),
+    ];
+    for (sql, expected, visits) in cases {
+        pager.reset_scan_stats();
+        let fast = try_execute_rowid_count_sql(&mut pager, sql)
+            .unwrap()
+            .unwrap_or_else(|| panic!("query did not take the fast path: {sql}"));
+        let stats = pager.scan_stats().to_vec();
+        let generic = execute(&mut pager, sql).unwrap();
+        assert_eq!(fast, generic, "{sql}");
+        assert_eq!(fast.rows, vec![vec![Value::Integer(expected)]], "{sql}");
+        let expected_column = if sql.starts_with("SELECT COUNT") {
+            "COUNT(*)"
+        } else {
+            "count(*)"
+        };
+        assert_eq!(fast.columns, vec![expected_column.to_owned()], "{sql}");
+        assert_eq!(stats.len(), 1, "{sql}");
+        assert_eq!(stats[0].name, "t", "{sql}");
+        assert_eq!(stats[0].n_visit, visits, "{sql}");
+    }
     }
 
     #[test]
