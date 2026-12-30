@@ -940,9 +940,7 @@ impl BatchSource for TableScan {
             && start > end
         {
             self.done = true;
-            if !self.spec.name.is_empty() {
-                pager.record_scan(&self.spec.name, None, 0);
-            }
+            record_visited_scan(pager, &self.spec.name, 0);
             return Ok(None);
         }
 
@@ -1032,13 +1030,7 @@ impl BatchSource for TableScan {
             }
         }
 
-        if !self.spec.name.is_empty() {
-            pager.record_scan(
-                &self.spec.name,
-                None,
-                i64::try_from(visited).unwrap_or(i64::MAX),
-            );
-        }
+        record_visited_scan(pager, &self.spec.name, visited);
         if row_count == 0 {
             return Ok(None);
         }
@@ -1051,6 +1043,14 @@ impl BatchSource for TableScan {
     }
 }
 
+
+
+/// Records the number of rows visited by a scan when stats collection is on.
+fn record_visited_scan(pager: &mut Pager, name: &str, visited: usize) {
+    if !name.is_empty() {
+        pager.record_scan(name, None, i64::try_from(visited).unwrap_or(i64::MAX));
+    }
+}
 
 /// Allocates one output column per source column, pre-sizing decoded columns.
 fn init_scan_columns(
