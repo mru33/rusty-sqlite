@@ -4506,18 +4506,10 @@ fn vector_order_limit(
                 &batch, &mut heap, seq, boundary, specs, encoding, reverse_ties,
             );
         }
-        heap.sort_by(|left, right| {
-            vector_top_row_cmp(left, right, specs, encoding, reverse_ties)
-        });
-        let mut rows = Vec::new();
-        for entry in heap.iter().skip(offset).take(limit) {
-            rows.push(project_vector_values(
-                &expressions,
-                &entry.values,
-                layout,
-                pager,
-            )?);
-        }
+        let rows = project_top_heap(
+            &mut heap, specs, encoding, reverse_ties, offset, limit,
+            &expressions, layout, pager,
+        )?;
         return Ok(Some(QueryResult { columns, rows }));
     }
 
@@ -4561,6 +4553,28 @@ fn vector_order_limit(
     Ok(Some(QueryResult { columns, rows }))
 }
 
+
+
+/// Sorts the bounded top-N heap and projects the requested offset/limit window.
+#[allow(clippy::too_many_arguments)]
+fn project_top_heap(
+    heap: &mut [VectorTopRow],
+    specs: &[VectorOrderSpec],
+    encoding: TextEncoding,
+    reverse_ties: bool,
+    offset: usize,
+    limit: usize,
+    expressions: &[Expr],
+    layout: &ColumnLayout,
+    pager: &mut Pager,
+) -> Result<Vec<Vec<Value>>> {
+    heap.sort_by(|left, right| vector_top_row_cmp(left, right, specs, encoding, reverse_ties));
+    let mut rows = Vec::new();
+    for entry in heap.iter().skip(offset).take(limit) {
+        rows.push(project_vector_values(expressions, &entry.values, layout, pager)?);
+    }
+    Ok(rows)
+}
 
 /// Scans the large ORDER BY window, collecting only the needed columns.
 fn collect_column_window(
