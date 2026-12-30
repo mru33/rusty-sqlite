@@ -177,9 +177,82 @@ impl PageHeader {
     /// Like [`PageHeader::validate`], also returning the parsed cells of a
     /// table leaf page so the cursor can read them without parsing twice.
     ///
+
+/// Validates the ordering and bounds of a page's freeblock chain.
+fn validate_freeblock_chain(
+    page: &[u8],
+    first_freeblock: usize,
+    cell_first: usize,
+    usable_len: usize,
+) -> Result<()> {
+    let mut freeblock = first_freeblock;
+    while freeblock != 0 {
+        if freeblock < cell_first || freeblock + 4 > usable_len {
+            return Err(Error::InvalidDatabase("freeblock out of range"));
+        }
+        let next = usize::from(read_be_u16(page, freeblock)?);
+        let size = usize::from(read_be_u16(page, freeblock + 2)?);
+        if size < 4 || freeblock + size > usable_len {
+            return Err(Error::InvalidDatabase("freeblock size out of range"));
+        }
+        if next != 0 && (next <= freeblock || next + 4 > usable_len) {
+            return Err(Error::InvalidDatabase("freeblock chain is not ordered"));
+        }
+        freeblock = next;
+    }
+    Ok(())
+}
+
     /// This is the table leaf specialization of [`Self::validate_impl`]: it
     /// performs the same checks in the same order, with the page constants
     /// hoisted out of the per-cell loop and the cell metadata built directly.
+
+/// Marks every validated cell's byte range and rejects overlapping cells.
+fn check_cell_overlap(
+    page: &[u8],
+    cells: &[TableCell],
+    usable: u32,
+    usable_len: usize,
+    max_local: usize,
+) -> Result<()> {
+    let words = usable_len.div_ceil(64);
+    let mut stack_bitmap = [0_u64; 64];
+    let mut heap_bitmap = Vec::new();
+    let occupied: &mut [u64] = if words <= stack_bitmap.len() {
+        &mut stack_bitmap[..words]
+    } else {
+        heap_bitmap.resize(words, 0);
+        &mut heap_bitmap
+    };
+    let mut overlap = false;
+    for cell in cells {
+        let start = cell.data_offset() - cell.header_len();
+        let payload_len = if cell.payload_len == u32::MAX {
+            let bytes = &page[start..];
+            let (length, length_len) = read_cell_varint(bytes)?;
+            let _ = read_cell_varint(&bytes[length_len..])?;
+            usize::try_from(length)
+                .map_err(|_| Error::InvalidDatabase("payload length does not fit in memory"))?
+        } else {
+            cell.payload_len as usize
+        };
+        let local = if payload_len <= max_local {
+            payload_len
+        } else {
+            local_payload_size(usable, payload_len)
+        };
+        let overflow = if local < payload_len { 4 } else { 0 };
+        let end = cell.data_offset() + local + overflow;
+        if mark_occupied(occupied, start, end) {
+            overlap = true;
+        }
+    }
+    if overlap {
+        return Err(Error::InvalidDatabase("b-tree cells overlap"));
+    }
+    Ok(())
+}
+
     fn validate_table_leaf_cells(
         self,
         page: &[u8],
@@ -190,21 +263,7 @@ impl PageHeader {
         if usable_len > page.len() || usable_len < 4 {
             return Err(Error::InvalidDatabase("usable size out of range"));
         }
-        let mut freeblock = self.first_freeblock;
-        while freeblock != 0 {
-            if freeblock < self.cell_first || freeblock + 4 > usable_len {
-                return Err(Error::InvalidDatabase("freeblock out of range"));
-            }
-            let next = usize::from(read_be_u16(page, freeblock)?);
-            let size = usize::from(read_be_u16(page, freeblock + 2)?);
-            if size < 4 || freeblock + size > usable_len {
-                return Err(Error::InvalidDatabase("freeblock size out of range"));
-            }
-            if next != 0 && (next <= freeblock || next + 4 > usable_len) {
-                return Err(Error::InvalidDatabase("freeblock chain is not ordered"));
-            }
-            freeblock = next;
-        }
+        Self::validate_freeblock_chain(page, self.first_freeblock, self.cell_first, usable_len)?;
         if self.n_cells == 0 {
             return Ok(Vec::new());
         }
@@ -305,41 +364,7 @@ impl PageHeader {
             }
         }
         if !monotonic {
-            let words = usable_len.div_ceil(64);
-            let mut stack_bitmap = [0_u64; 64];
-            let mut heap_bitmap = Vec::new();
-            let occupied: &mut [u64] = if words <= stack_bitmap.len() {
-                &mut stack_bitmap[..words]
-            } else {
-                heap_bitmap.resize(words, 0);
-                &mut heap_bitmap
-            };
-            let mut overlap = false;
-            for cell in &cells {
-                let start = cell.data_offset() - cell.header_len();
-                let payload_len = if cell.payload_len == u32::MAX {
-                    let bytes = &page[start..];
-                    let (length, length_len) = read_cell_varint(bytes)?;
-                    let _ = read_cell_varint(&bytes[length_len..])?;
-                    usize::try_from(length)
-                        .map_err(|_| Error::InvalidDatabase("payload length does not fit in memory"))?
-                } else {
-                    cell.payload_len as usize
-                };
-                let local = if payload_len <= max_local {
-                    payload_len
-                } else {
-                    local_payload_size(usable, payload_len)
-                };
-                let overflow = if local < payload_len { 4 } else { 0 };
-                let end = cell.data_offset() + local + overflow;
-                if mark_occupied(occupied, start, end) {
-                    overlap = true;
-                }
-            }
-            if overlap {
-                return Err(Error::InvalidDatabase("b-tree cells overlap"));
-            }
+            Self::check_cell_overlap(page, &cells, usable, usable_len, max_local)?;
         }
         Ok(cells)
     }
