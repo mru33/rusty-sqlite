@@ -68,13 +68,16 @@ fn shadow_table_block(entries: &[schema::SchemaEntry], name: &str) -> Option<Str
 }
 
 
+/// Schema rows retained after a drop, paired with the roots of dropped trees.
+type SchemaPartition = (Vec<(i64, Vec<Value>)>, Vec<u32>);
+
 /// Partitions schema rows into those kept after the drop and the roots of
 /// the trees belonging to the dropped table and its dependents.
 fn partition_schema_rows(
     pager: &mut Pager,
     target: &str,
     shadow_tables: &[String],
-) -> Result<(Vec<(i64, Vec<Value>)>, Vec<u32>)> {
+) -> Result<SchemaPartition> {
     let schema_rows = table::scan(pager, 1)?;
     let mut kept = Vec::with_capacity(schema_rows.len());
     let mut dropped_roots = Vec::new();

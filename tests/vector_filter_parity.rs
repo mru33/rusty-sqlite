@@ -256,9 +256,15 @@ fn check_queries(suite: &str, db: &Path, queries: &[&str]) {
 #[test]
 fn comparisons_affinity_reversed_operands_and_literal_coercion() {
     let db = fixture("comparisons");
+    comparison_column_queries(&db.db);
+    comparison_null_reversed_and_int_affinity_queries(&db.db);
+    comparison_text_numeric_and_blob_queries(&db.db);
+}
+
+fn comparison_column_queries(db: &Path) {
     check_queries(
         "comparisons",
-        &db.db,
+        db,
         &[
             // INTEGER column: all comparison operators.
             "SELECT id, n FROM t WHERE n = 2 ORDER BY id;",
@@ -309,6 +315,15 @@ fn comparisons_affinity_reversed_operands_and_literal_coercion() {
             "SELECT id, quote(s) FROM t WHERE s IS NOT NULL ORDER BY id;",
             "SELECT id, quote(b) FROM t WHERE b IS NULL ORDER BY id;",
             "SELECT id, quote(b) FROM t WHERE b IS NOT NULL ORDER BY id;",
+        ],
+    );
+}
+
+fn comparison_null_reversed_and_int_affinity_queries(db: &Path) {
+    check_queries(
+        "comparisons",
+        db,
+        &[
             "SELECT id, quote(n) FROM t WHERE NULL IS n ORDER BY id;",
             "SELECT id, quote(n) FROM t WHERE 2 IS n ORDER BY id;",
             "SELECT id, quote(n) FROM t WHERE 2 IS NOT n ORDER BY id;",
@@ -344,6 +359,15 @@ fn comparisons_affinity_reversed_operands_and_literal_coercion() {
             "SELECT id, n FROM t WHERE n = 1 + 1 ORDER BY id;",
             "SELECT id, n FROM t WHERE n = abs(-2) ORDER BY id;",
             "SELECT id, n FROM t WHERE n = -(-2) ORDER BY id;",
+        ],
+    );
+}
+
+fn comparison_text_numeric_and_blob_queries(db: &Path) {
+    check_queries(
+        "comparisons",
+        db,
+        &[
             // TEXT affinity: numeric literals are coerced to TEXT.
             "SELECT id, quote(s) FROM t WHERE s = 42 ORDER BY id;",
             "SELECT id, quote(s) FROM t WHERE s = '42' ORDER BY id;",

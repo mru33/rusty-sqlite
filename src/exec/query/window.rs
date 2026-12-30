@@ -480,6 +480,53 @@ pub(in crate::exec) fn compute_expr_windows(
         .collect()
 }
 
+/// Per-row partition keys, order keys, and their respective collations.
+type WindowRowKeys = (
+    Vec<Vec<Value>>,
+    Vec<Vec<Value>>,
+    Vec<Collation>,
+    Vec<Collation>,
+);
+
+/// Evaluates partition and ORDER BY key expressions for every row.
+fn window_row_keys(
+    spec: &WindowSpec,
+    eval_rows: &[EvalRow],
+    source: &Source,
+    outer: Option<&RowContext<'_>>,
+    pager: &mut Pager,
+) -> Result<WindowRowKeys> {
+    let partition_collations: Vec<Collation> = spec
+        .partition_by
+        .iter()
+        .map(|expr| scope_collation(expr, &source.tables, outer))
+        .collect();
+    let order_collations: Vec<Collation> = spec
+        .order_by
+        .iter()
+        .map(|term| scope_collation(&term.expr, &source.tables, outer))
+        .collect();
+
+    let mut partition_keys: Vec<Vec<Value>> = Vec::with_capacity(eval_rows.len());
+    let mut order_keys: Vec<Vec<Value>> = Vec::with_capacity(eval_rows.len());
+    for eval_row in eval_rows {
+        partition_keys.push(
+            spec.partition_by
+                .iter()
+                .map(|expr| eval_eval_row(expr, eval_row, source, outer, &mut *pager))
+                .collect::<Result<_>>()?,
+        );
+        order_keys.push(
+            spec.order_by
+                .iter()
+                .map(|term| eval_eval_row(&term.expr, eval_row, source, outer, &mut *pager))
+                .collect::<Result<_>>()?,
+        );
+    }
+
+    Ok((partition_keys, order_keys, partition_collations, order_collations))
+}
+
 pub(in crate::exec) fn compute_window(
     expr: &Expr,
     select: &Select,
@@ -533,33 +580,8 @@ pub(in crate::exec) fn compute_window(
         .map(|frame| compile_frame(frame, spec.order_by.len()))
         .transpose()?;
 
-    let partition_collations: Vec<Collation> = spec
-        .partition_by
-        .iter()
-        .map(|expr| scope_collation(expr, &source.tables, outer))
-        .collect();
-    let order_collations: Vec<Collation> = spec
-        .order_by
-        .iter()
-        .map(|term| scope_collation(&term.expr, &source.tables, outer))
-        .collect();
-
-    let mut partition_keys: Vec<Vec<Value>> = Vec::with_capacity(eval_rows.len());
-    let mut order_keys: Vec<Vec<Value>> = Vec::with_capacity(eval_rows.len());
-    for eval_row in eval_rows {
-        partition_keys.push(
-            spec.partition_by
-                .iter()
-                .map(|expr| eval_eval_row(expr, eval_row, source, outer, &mut *pager))
-                .collect::<Result<_>>()?,
-        );
-        order_keys.push(
-            spec.order_by
-                .iter()
-                .map(|term| eval_eval_row(&term.expr, eval_row, source, outer, &mut *pager))
-                .collect::<Result<_>>()?,
-        );
-    }
+    let (partition_keys, order_keys, partition_collations, order_collations) =
+        window_row_keys(&spec, eval_rows, source, outer, pager)?;
 
     let mut partitions: Vec<Vec<usize>> = Vec::new();
     let mut partition_reprs: Vec<Vec<Value>> = Vec::new();

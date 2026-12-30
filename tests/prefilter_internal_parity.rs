@@ -23,7 +23,7 @@ use rusty_sqlite::{
     },
     storage::{
         pager::TextEncoding,
-        record::{encode, encode_with, raw_field, Affinity, Collation, Value},
+        record::{Affinity, Collation, Value, encode, encode_with, raw_field},
     },
 };
 
@@ -84,7 +84,11 @@ fn filter_keeps(filter: &Filter, layout: &ColumnLayout, row: &[Value]) -> bool {
     let kept = filter
         .apply(&batch, layout)
         .unwrap_or_else(|error| panic!("Filter::apply failed on row {row:?}: {error:?}"));
-    assert!(kept.len() <= 1, "one-row batch produced {} rows", kept.len());
+    assert!(
+        kept.len() <= 1,
+        "one-row batch produced {} rows",
+        kept.len()
+    );
     kept.len() == 1
 }
 
@@ -138,7 +142,7 @@ fn safe_queries() -> Vec<&'static str> {
 /// Generated rows mixing all five storage classes, extra columns, missing
 /// trailing fields, NULLs, embedded NULs, non-ASCII text and every integer
 /// serial-width boundary.
-fn parity_rows() -> Vec<Vec<Value>> {
+fn parity_rows_a() -> Vec<Vec<Value>> {
     vec![
         vec![
             Value::Integer(7),
@@ -196,6 +200,11 @@ fn parity_rows() -> Vec<Vec<Value>> {
             blob(b"123"),
             Value::Integer(6),
         ],
+    ]
+}
+
+fn parity_rows_b() -> Vec<Vec<Value>> {
+    vec![
         vec![
             Value::Integer(5),
             text("abc"),
@@ -259,6 +268,11 @@ fn parity_rows() -> Vec<Vec<Value>> {
             blob(b"abc"),
             Value::Integer(8_388_607),
         ],
+    ]
+}
+
+fn parity_rows_c() -> Vec<Vec<Value>> {
+    vec![
         vec![
             Value::Integer(-8_388_608),
             text(" row 1"),
@@ -287,7 +301,13 @@ fn parity_rows() -> Vec<Vec<Value>> {
             blob(b""),
             Value::Null,
         ],
-        vec![Value::Null, Value::Null, Value::Null, Value::Null, Value::Null],
+        vec![
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ],
         vec![
             Value::Integer(7),
             Value::Null,
@@ -324,6 +344,11 @@ fn parity_rows() -> Vec<Vec<Value>> {
             blob(b"abc"),
             Value::Real(7.5),
         ],
+    ]
+}
+
+fn parity_rows_d() -> Vec<Vec<Value>> {
+    vec![
         vec![
             Value::Real(15.5),
             text("Alpha"),
@@ -382,6 +407,16 @@ fn parity_rows() -> Vec<Vec<Value>> {
     ]
 }
 
+fn parity_rows() -> Vec<Vec<Value>> {
+    [
+        parity_rows_a(),
+        parity_rows_b(),
+        parity_rows_c(),
+        parity_rows_d(),
+    ]
+    .concat()
+}
+
 fn assert_no_false_negatives(
     sql: &str,
     layout: &ColumnLayout,
@@ -416,8 +451,14 @@ fn assert_no_false_negatives(
 #[test]
 fn safe_conjunctions_compile_to_expected_raw_predicates() {
     let layout = direct_layout();
+    assert_between_and_range_predicates(&layout);
+    assert_like_predicates(&layout);
+    assert_conjunction_and_reversed_predicates(&layout);
+    assert_not_between_and_true_predicates(&layout);
+}
 
-    let between = prefilter_for("v BETWEEN 10 AND 20", &layout).unwrap();
+fn assert_between_and_range_predicates(layout: &ColumnLayout) {
+    let between = prefilter_for("v BETWEEN 10 AND 20", layout).unwrap();
     assert_eq!(
         between,
         RecordPrefilter::compile(&[RawPredicate::BetweenInt {
@@ -431,7 +472,7 @@ fn safe_conjunctions_compile_to_expected_raw_predicates() {
     assert_eq!(between.term_count(), 1);
     assert_eq!(between.columns().collect::<Vec<_>>(), vec![0]);
 
-    let range = prefilter_for("v > 5 AND v < 15", &layout).unwrap();
+    let range = prefilter_for("v > 5 AND v < 15", layout).unwrap();
     assert_eq!(
         range,
         RecordPrefilter::compile(&[
@@ -452,8 +493,10 @@ fn safe_conjunctions_compile_to_expected_raw_predicates() {
     );
     assert_eq!(range.term_count(), 2);
     assert_eq!(range.columns().collect::<Vec<_>>(), vec![0]);
+}
 
-    let like_prefix = prefilter_for("s LIKE 'row 1%'", &layout).unwrap();
+fn assert_like_predicates(layout: &ColumnLayout) {
+    let like_prefix = prefilter_for("s LIKE 'row 1%'", layout).unwrap();
     assert_eq!(
         like_prefix,
         RecordPrefilter::compile(&[RawPredicate::LikePrefix {
@@ -465,7 +508,7 @@ fn safe_conjunctions_compile_to_expected_raw_predicates() {
     assert_eq!(like_prefix.term_count(), 1);
     assert_eq!(like_prefix.columns().collect::<Vec<_>>(), vec![1]);
 
-    let like_exact = prefilter_for("s LIKE 'abc'", &layout).unwrap();
+    let like_exact = prefilter_for("s LIKE 'abc'", layout).unwrap();
     assert_eq!(
         like_exact,
         RecordPrefilter::compile(&[RawPredicate::LikeExact {
@@ -475,8 +518,10 @@ fn safe_conjunctions_compile_to_expected_raw_predicates() {
         .unwrap()
     );
     assert_eq!(like_exact.term_count(), 1);
+}
 
-    let conjunction = prefilter_for("v = 7 AND s LIKE 'Alpha%'", &layout).unwrap();
+fn assert_conjunction_and_reversed_predicates(layout: &ColumnLayout) {
+    let conjunction = prefilter_for("v = 7 AND s LIKE 'Alpha%'", layout).unwrap();
     assert_eq!(
         conjunction,
         RecordPrefilter::compile(&[
@@ -499,7 +544,7 @@ fn safe_conjunctions_compile_to_expected_raw_predicates() {
     assert!(conjunction.has_column(1));
     assert!(!conjunction.has_column(2));
 
-    let reversed = prefilter_for("1 < v", &layout).unwrap();
+    let reversed = prefilter_for("1 < v", layout).unwrap();
     assert_eq!(
         reversed,
         RecordPrefilter::compile(&[RawPredicate::CompareInt {
@@ -510,8 +555,10 @@ fn safe_conjunctions_compile_to_expected_raw_predicates() {
         }])
         .unwrap()
     );
+}
 
-    let not_between = prefilter_for("v NOT BETWEEN 10 AND 20", &layout).unwrap();
+fn assert_not_between_and_true_predicates(layout: &ColumnLayout) {
+    let not_between = prefilter_for("v NOT BETWEEN 10 AND 20", layout).unwrap();
     assert_eq!(
         not_between,
         RecordPrefilter::compile(&[RawPredicate::BetweenInt {
@@ -524,7 +571,7 @@ fn safe_conjunctions_compile_to_expected_raw_predicates() {
     );
 
     assert_eq!(
-        prefilter_for("v = 7 AND TRUE", &layout).unwrap(),
+        prefilter_for("v = 7 AND TRUE", layout).unwrap(),
         RecordPrefilter::compile(&[RawPredicate::CompareInt {
             column: 0,
             op: BinaryOp::Eq,
@@ -533,7 +580,7 @@ fn safe_conjunctions_compile_to_expected_raw_predicates() {
         }])
         .unwrap()
     );
-    assert!(prefilter_for("TRUE", &layout).unwrap().is_empty());
+    assert!(prefilter_for("TRUE", layout).unwrap().is_empty());
 }
 
 #[test]
@@ -802,12 +849,7 @@ fn prefilter_conservatively_keeps_nulls_and_unsupported_storage_classes() {
     let layout = direct_layout();
 
     let integer_prefilter = prefilter_for("v BETWEEN 10 AND 20", &layout).unwrap();
-    for value in [
-        Value::Null,
-        Value::Real(15.0),
-        text("15"),
-        blob(&[15]),
-    ] {
+    for value in [Value::Null, Value::Real(15.0), text("15"), blob(&[15])] {
         let row = vec![
             value.clone(),
             Value::Null,
@@ -823,16 +865,26 @@ fn prefilter_conservatively_keeps_nulls_and_unsupported_storage_classes() {
         );
     }
     // Missing trailing field is also kept.
-    assert!(integer_prefilter
-        .matches(&encode(&[]), TextEncoding::Utf8)
-        .unwrap());
+    assert!(
+        integer_prefilter
+            .matches(&encode(&[]), TextEncoding::Utf8)
+            .unwrap()
+    );
     // Definite out-of-range integer is rejected.
-    assert!(!integer_prefilter
-        .matches(
-            &encode(&[Value::Integer(9), Value::Null, Value::Null, Value::Null, Value::Null]),
-            TextEncoding::Utf8,
-        )
-        .unwrap());
+    assert!(
+        !integer_prefilter
+            .matches(
+                &encode(&[
+                    Value::Integer(9),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null
+                ]),
+                TextEncoding::Utf8,
+            )
+            .unwrap()
+    );
 
     let like_prefilter = prefilter_for("s LIKE 'row 1%'", &layout).unwrap();
     for value in [
@@ -856,24 +908,42 @@ fn prefilter_conservatively_keeps_nulls_and_unsupported_storage_classes() {
         );
     }
     // Definite ASCII text mismatch is rejected.
-    assert!(!like_prefilter
-        .matches(
-            &encode(&[Value::Null, text("row 2"), Value::Null, Value::Null, Value::Null]),
-            TextEncoding::Utf8,
-        )
-        .unwrap());
+    assert!(
+        !like_prefilter
+            .matches(
+                &encode(&[
+                    Value::Null,
+                    text("row 2"),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null
+                ]),
+                TextEncoding::Utf8,
+            )
+            .unwrap()
+    );
 
     // Row whose integer column matches but text column definitively does not.
     let conjunction = prefilter_for("v = 7 AND s LIKE 'Alpha%'", &layout).unwrap();
-    assert!(conjunction
-        .matches(&encode(&exact_rows()[0]), TextEncoding::Utf8)
-        .unwrap());
-    assert!(!conjunction
-        .matches(
-            &encode(&[Value::Integer(7), text("Beta"), Value::Null, Value::Null, Value::Null]),
-            TextEncoding::Utf8,
-        )
-        .unwrap());
+    assert!(
+        conjunction
+            .matches(&encode(&exact_rows()[0]), TextEncoding::Utf8)
+            .unwrap()
+    );
+    assert!(
+        !conjunction
+            .matches(
+                &encode(&[
+                    Value::Integer(7),
+                    text("Beta"),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null
+                ]),
+                TextEncoding::Utf8,
+            )
+            .unwrap()
+    );
 }
 
 #[test]
@@ -908,9 +978,7 @@ fn prefilter_and_filter_handle_empty_batches() {
 
     let empty = RecordPrefilter::new();
     assert!(empty.is_empty());
-    assert!(empty
-        .matches(&empty_record, TextEncoding::Utf8)
-        .unwrap());
+    assert!(empty.matches(&empty_record, TextEncoding::Utf8).unwrap());
 }
 
 #[test]
@@ -971,27 +1039,29 @@ fn rowid_aliases_and_default_columns_are_caller_responsibilities() {
     // in the record, so a record containing only the stored `v = 8` would be
     // inspected as column 0 and rejected by `id = 7`, even though id = 7.
     let alias_payload = encode(&[Value::Integer(8)]);
-    assert!(!id_prefilter
-        .matches(&alias_payload, TextEncoding::Utf8)
-        .unwrap());
+    assert!(
+        !id_prefilter
+            .matches(&alias_payload, TextEncoding::Utf8)
+            .unwrap()
+    );
     // Similarly, with the alias omitted, stored fields `d = 5, v = 8` put v
     // at physical field 1, so `d = 5` would inspect v = 8 and reject.
     let default_payload = encode(&[Value::Integer(5), Value::Integer(8)]);
-    assert!(!default_prefilter
-        .matches(&default_payload, TextEncoding::Utf8)
-        .unwrap());
+    assert!(
+        !default_prefilter
+            .matches(&default_payload, TextEncoding::Utf8)
+            .unwrap()
+    );
     // A direct stored column at its true physical index works as expected.
     let direct_prefilter = prefilter_for("v = 7", &managed).unwrap();
-    assert!(direct_prefilter
-        .matches(
-            &encode(&[
-                Value::Null,
-                Value::Null,
-                Value::Integer(7),
-            ]),
-            TextEncoding::Utf8,
-        )
-        .unwrap());
+    assert!(
+        direct_prefilter
+            .matches(
+                &encode(&[Value::Null, Value::Null, Value::Integer(7),]),
+                TextEncoding::Utf8,
+            )
+            .unwrap()
+    );
 }
 
 #[test]
@@ -1002,10 +1072,7 @@ fn record_prefilter_raw_predicate_and_raw_term_contract() {
     assert_eq!(prefilter.columns().count(), 0);
     assert!(!prefilter.has_column(0));
 
-    assert!(prefilter.add_term(
-        2,
-        RawTerm::LikePrefix(b"row 1".to_vec())
-    ));
+    assert!(prefilter.add_term(2, RawTerm::LikePrefix(b"row 1".to_vec())));
     assert!(prefilter.add_term(
         0,
         RawTerm::CompareInt {
@@ -1022,10 +1089,7 @@ fn record_prefilter_raw_predicate_and_raw_term_contract() {
             not: false,
         }
     ));
-    assert!(prefilter.add_term(
-        1,
-        RawTerm::LikeExact(b"abc".to_vec())
-    ));
+    assert!(prefilter.add_term(1, RawTerm::LikeExact(b"abc".to_vec())));
     assert!(!prefilter.is_empty());
     assert_eq!(prefilter.term_count(), 4);
     assert_eq!(prefilter.columns().collect::<Vec<_>>(), vec![0, 1, 2]);
@@ -1050,53 +1114,41 @@ fn record_prefilter_raw_predicate_and_raw_term_contract() {
     assert_eq!(prefilter.term_count(), 4);
 
     // RawPredicate compilation rejects any unsupported term as a whole.
-    assert!(RecordPrefilter::compile(&[
-        RawPredicate::ConstantTrue,
-        RawPredicate::LikeExact {
+    assert!(
+        RecordPrefilter::compile(&[
+            RawPredicate::ConstantTrue,
+            RawPredicate::LikeExact {
+                column: 0,
+                literal: b"bad_".to_vec(),
+            },
+        ])
+        .is_none()
+    );
+    assert!(
+        RecordPrefilter::compile(&[RawPredicate::CompareInt {
             column: 0,
-            literal: b"bad_".to_vec(),
-        },
-    ])
-    .is_none());
-    assert!(RecordPrefilter::compile(&[RawPredicate::CompareInt {
-        column: 0,
-        op: BinaryOp::And,
-        constant: 1,
-        reversed: false,
-    }])
-    .is_none());
+            op: BinaryOp::And,
+            constant: 1,
+            reversed: false,
+        }])
+        .is_none()
+    );
 
     // may_match evaluates borrowed raw fields against the compiled conjunction.
-    let payload = encode(&[
-        Value::Integer(15),
-        text("abc"),
-        text("row 12"),
-    ]);
+    let payload = encode(&[Value::Integer(15), text("abc"), text("row 12")]);
     let raw0 = raw_field(&payload, 0).unwrap().unwrap();
     let raw1 = raw_field(&payload, 1).unwrap().unwrap();
     let raw2 = raw_field(&payload, 2).unwrap().unwrap();
     assert!(prefilter.may_match(0, &raw0, TextEncoding::Utf8).unwrap());
     assert!(prefilter.may_match(1, &raw1, TextEncoding::Utf8).unwrap());
     assert!(prefilter.may_match(2, &raw2, TextEncoding::Utf8).unwrap());
-    assert!(prefilter
-        .may_match(9, &raw0, TextEncoding::Utf8)
-        .unwrap());
+    assert!(prefilter.may_match(9, &raw0, TextEncoding::Utf8).unwrap());
 
-    let rejecting = encode(&[
-        Value::Integer(4),
-        text("abc"),
-        text("row 12"),
-    ]);
+    let rejecting = encode(&[Value::Integer(4), text("abc"), text("row 12")]);
     let raw0 = raw_field(&rejecting, 0).unwrap().unwrap();
-    assert!(!prefilter
-        .may_match(0, &raw0, TextEncoding::Utf8)
-        .unwrap());
-    assert!(!prefilter
-        .matches(&rejecting, TextEncoding::Utf8)
-        .unwrap());
-    assert!(prefilter
-        .matches(&payload, TextEncoding::Utf8)
-        .unwrap());
+    assert!(!prefilter.may_match(0, &raw0, TextEncoding::Utf8).unwrap());
+    assert!(!prefilter.matches(&rejecting, TextEncoding::Utf8).unwrap());
+    assert!(prefilter.matches(&payload, TextEncoding::Utf8).unwrap());
 }
 
 #[test]
@@ -1146,9 +1198,11 @@ fn utf16_records_never_see_false_negatives() {
             blob(b""),
             Value::Integer(1),
         ];
-        assert!(prefilter
-            .matches(&encode_with(&row, encoding), encoding)
-            .unwrap());
+        assert!(
+            prefilter
+                .matches(&encode_with(&row, encoding), encoding)
+                .unwrap()
+        );
         assert!(!filter_keeps(&filter, &layout, &row));
     }
 }

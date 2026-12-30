@@ -857,7 +857,6 @@ fn fp_multiply160(a: u64, a_lo: u32, b: u64) -> (u64, u32) {
 }
 
 /// Lookup tables for `fp_power_of_ten` (SQLite `powerOfTen` constants).
-
 const FP_A_BASE: [u64; 27] = [
     0x8000_0000_0000_0000,
     0xa000_0000_0000_0000,

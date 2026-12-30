@@ -514,6 +514,13 @@ fn error_exit_codes_and_messages_match_reference() {
     let dir = temp_dir("errors");
     let base = make_fixture(&dir, "base.db");
 
+    error_stdin_cases(&dir, &base);
+    error_argv_cases(&dir, &base);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn error_stdin_cases(dir: &Path, base: &Path) {
     let stdin_cases: &[(&str, &str, Option<i32>)] = &[
         ("missing table", "SELECT * FROM missing_table;\n", Some(1)),
         ("syntax error", "SELECT FROM;\n", Some(1)),
@@ -583,7 +590,9 @@ fn error_exit_codes_and_messages_match_reference() {
             "{label}: expected a diagnostic on stderr"
         );
     }
+}
 
+fn error_argv_cases(dir: &Path, base: &Path) {
     let argv_cases: &[(&str, &str, Option<i32>)] = &[
         ("missing table", "SELECT * FROM missing_table;", Some(1)),
         ("syntax error", "SELECT FROM;", Some(1)),
@@ -615,8 +624,6 @@ fn error_exit_codes_and_messages_match_reference() {
             "{label}: expected a diagnostic on stderr"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

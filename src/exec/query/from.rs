@@ -5886,6 +5886,22 @@ fn probe_covers_on(table_ref: &TableRef, info: &TableInfo, left_exprs: &[Expr]) 
         .all(|(expr, _)| left_exprs.contains(*expr))
 }
 
+/// Appends the decoded right-hand columns for a matched rowid probe.
+fn push_probe_match(
+    left_row: &mut SourceRow,
+    right_width: usize,
+    info: &TableInfo,
+    decode: &ProbeDecode,
+    bytes: &[u8],
+    found: i64,
+) -> Result<()> {
+    let left_len = left_row.values.len();
+    left_row.values.resize(left_len + right_width, Value::Null);
+    decode.decode_into(info, bytes, found, &mut left_row.values[left_len..])?;
+    left_row.rowids.push(Some(found));
+    Ok(())
+}
+
 /// Probes a rowid/INTEGER PRIMARY KEY directly for sorted left keys, keeping
 /// one table cursor and decoding only the right-hand columns the query reads.
 /// Reuses each left row's value vector for its joined row.
@@ -5949,15 +5965,7 @@ fn probe_rowid_direct(
                         continue;
                     }
                     if found == wanted {
-                        let left_len = left_row.values.len();
-                        left_row.values.resize(left_len + right_width, Value::Null);
-                        decode.decode_into(
-                            info,
-                            &bytes,
-                            found,
-                            &mut left_row.values[left_len..],
-                        )?;
-                        left_row.rowids.push(Some(found));
+                        push_probe_match(&mut left_row, right_width, info, decode, &bytes, found)?;
                         matched = true;
                     } else {
                         pending = Some((found, bytes));
@@ -5976,15 +5984,7 @@ fn probe_rowid_direct(
                         if found == wanted {
                             // Decode straight from the page buffer without
                             // copying the payload into a fresh Vec.
-                            let left_len = left_row.values.len();
-                            left_row.values.resize(left_len + right_width, Value::Null);
-                            decode.decode_into(
-                                info,
-                                &bytes,
-                                found,
-                                &mut left_row.values[left_len..],
-                            )?;
-                            left_row.rowids.push(Some(found));
+                            push_probe_match(&mut left_row, right_width, info, decode, &bytes, found)?;
                             matched = true;
                         } else {
                             pending = Some((found, bytes.into_owned()));

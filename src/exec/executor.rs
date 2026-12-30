@@ -510,6 +510,68 @@ impl RowidRangeBuilder {
     }
 }
 
+fn parse_rowid_integer(tokens: &[lexer::Token], index: &mut usize) -> Option<i64> {
+    let negative = match tokens.get(*index).map(|token| &token.kind) {
+        Some(TokenKind::Punct(Punct::Minus)) => {
+            *index += 1;
+            true
+        }
+        Some(TokenKind::Punct(Punct::Plus)) => {
+            *index += 1;
+            false
+        }
+        _ => false,
+    };
+    match tokens.get(*index).map(|token| &token.kind) {
+        Some(TokenKind::Integer(value)) => {
+            *index += 1;
+            if negative {
+                value.checked_neg()
+            } else {
+                Some(*value)
+            }
+        }
+        Some(TokenKind::IntegerText { text, hex }) if negative && !hex => {
+            // The only oversized decimal integer literal SQLite accepts
+            // as an integer is `-9223372036854775808`.
+            let digits: String = text.chars().filter(|c| *c != '_').collect();
+            if digits.trim_start_matches('0') == "9223372036854775808" {
+                *index += 1;
+                Some(i64::MIN)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_rowid_comparison(tokens: &[lexer::Token], index: &mut usize) -> Option<RowidComparison> {
+    let TokenKind::Punct(punct) = &tokens.get(*index)?.kind else {
+        return None;
+    };
+    let op = match punct {
+        Punct::Eq => RowidComparison::Eq,
+        Punct::NotEq => RowidComparison::NotEq,
+        Punct::Lt => RowidComparison::Lt,
+        Punct::LtEq => RowidComparison::LtEq,
+        Punct::Gt => RowidComparison::Gt,
+        Punct::GtEq => RowidComparison::GtEq,
+        _ => return None,
+    };
+    *index += 1;
+    Some(op)
+}
+
+fn add_rowid_column(columns: &mut Vec<String>, name: &str) {
+    if !columns
+        .iter()
+        .any(|column| column.eq_ignore_ascii_case(name))
+    {
+        columns.push(name.to_owned());
+    }
+}
+
 /// Matches the token shapes handled by [`try_execute_rowid_count_sql`].
 ///
 /// Only the canonical `count(*)` spelling is matched so the output column
@@ -517,68 +579,6 @@ impl RowidRangeBuilder {
 /// whitespace, aliases or different clauses falls back to the parser and the
 /// general executor.
 fn rowid_count_plan(sql: &str) -> Option<RowidCountPlan> {
-    fn parse_integer(tokens: &[lexer::Token], index: &mut usize) -> Option<i64> {
-        let negative = match tokens.get(*index).map(|token| &token.kind) {
-            Some(TokenKind::Punct(Punct::Minus)) => {
-                *index += 1;
-                true
-            }
-            Some(TokenKind::Punct(Punct::Plus)) => {
-                *index += 1;
-                false
-            }
-            _ => false,
-        };
-        match tokens.get(*index).map(|token| &token.kind) {
-            Some(TokenKind::Integer(value)) => {
-                *index += 1;
-                if negative {
-                    value.checked_neg()
-                } else {
-                    Some(*value)
-                }
-            }
-            Some(TokenKind::IntegerText { text, hex }) if negative && !hex => {
-                // The only oversized decimal integer literal SQLite accepts
-                // as an integer is `-9223372036854775808`.
-                let digits: String = text.chars().filter(|c| *c != '_').collect();
-                if digits.trim_start_matches('0') == "9223372036854775808" {
-                    *index += 1;
-                    Some(i64::MIN)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn parse_comparison(tokens: &[lexer::Token], index: &mut usize) -> Option<RowidComparison> {
-        let TokenKind::Punct(punct) = &tokens.get(*index)?.kind else {
-            return None;
-        };
-        let op = match punct {
-            Punct::Eq => RowidComparison::Eq,
-            Punct::NotEq => RowidComparison::NotEq,
-            Punct::Lt => RowidComparison::Lt,
-            Punct::LtEq => RowidComparison::LtEq,
-            Punct::Gt => RowidComparison::Gt,
-            Punct::GtEq => RowidComparison::GtEq,
-            _ => return None,
-        };
-        *index += 1;
-        Some(op)
-    }
-
-    fn add_column(columns: &mut Vec<String>, name: &str) {
-        if !columns
-            .iter()
-            .any(|column| column.eq_ignore_ascii_case(name))
-        {
-            columns.push(name.to_owned());
-        }
-    }
-
     let tokens = lexer::tokenize(sql).ok()?;
     let mut index = 0usize;
     if !matches!(
@@ -650,7 +650,7 @@ fn rowid_count_plan(sql: &str) -> Option<RowidCountPlan> {
                     Some(TokenKind::Keyword(Keyword::Between))
                 ) {
                     index += 1;
-                    let low = parse_integer(&tokens, &mut index)?;
+                    let low = parse_rowid_integer(&tokens, &mut index)?;
                     if !matches!(
                         tokens.get(index).map(|token| &token.kind),
                         Some(TokenKind::Keyword(Keyword::And))
@@ -658,13 +658,13 @@ fn rowid_count_plan(sql: &str) -> Option<RowidCountPlan> {
                         return None;
                     }
                     index += 1;
-                    let high = parse_integer(&tokens, &mut index)?;
-                    add_column(&mut columns, &name);
+                    let high = parse_rowid_integer(&tokens, &mut index)?;
+                    add_rowid_column(&mut columns, &name);
                     range.between(low, high);
                 } else {
-                    let op = parse_comparison(&tokens, &mut index)?;
-                    let value = parse_integer(&tokens, &mut index)?;
-                    add_column(&mut columns, &name);
+                    let op = parse_rowid_comparison(&tokens, &mut index)?;
+                    let value = parse_rowid_integer(&tokens, &mut index)?;
+                    add_rowid_column(&mut columns, &name);
                     range.compare(op, true, value);
                 }
             }
@@ -673,14 +673,14 @@ fn rowid_count_plan(sql: &str) -> Option<RowidCountPlan> {
                 | TokenKind::IntegerText { .. }
                 | TokenKind::Punct(Punct::Plus | Punct::Minus),
             ) => {
-                let value = parse_integer(&tokens, &mut index)?;
-                let op = parse_comparison(&tokens, &mut index)?;
+                let value = parse_rowid_integer(&tokens, &mut index)?;
+                let op = parse_rowid_comparison(&tokens, &mut index)?;
                 let TokenKind::Ident(name) = &tokens.get(index)?.kind else {
                     return None;
                 };
                 let name = name.clone();
                 index += 1;
-                add_column(&mut columns, &name);
+                add_rowid_column(&mut columns, &name);
                 range.compare(op, false, value);
             }
             _ => return None,
@@ -733,62 +733,62 @@ struct TableSchemaInfo {
     without_rowid: bool,
 }
 
+fn skip_space(bytes: &[u8], pos: &mut usize) {
+    while bytes
+        .get(*pos)
+        .is_some_and(u8::is_ascii_whitespace)
+    {
+        *pos += 1;
+    }
+}
+fn eat_keyword(bytes: &[u8], pos: &mut usize, keyword: &[u8]) -> bool {
+    let mut probe = *pos;
+    skip_space(bytes, &mut probe);
+    let end = probe + keyword.len();
+    if end > bytes.len()
+        || !bytes[probe..end].eq_ignore_ascii_case(keyword)
+        || bytes
+            .get(end)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        return false;
+    }
+    *pos = end;
+    true
+}
+fn parse_ident<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    skip_space(bytes, pos);
+    let start = *pos;
+    let first = *bytes.get(start)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut end = start + 1;
+    while bytes
+        .get(end)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        end += 1;
+    }
+    *pos = end;
+    std::str::from_utf8(&bytes[start..end]).ok()
+}
+fn expect_char(bytes: &[u8], pos: &mut usize, expected: u8) -> bool {
+    skip_space(bytes, pos);
+    if bytes.get(*pos) == Some(&expected) {
+        *pos += 1;
+        true
+    } else {
+        false
+    }
+}
+
 /// Parses the common `CREATE TABLE t(c TYPE [PRIMARY KEY], ...)` schema
 /// statement without invoking the full SQL parser.
 ///
 /// Returns `None` for any other schema syntax, so the caller falls back to
 /// the full parser and keeps its validation and error behavior unchanged.
 fn simple_table_schema(sql: &str) -> Option<TableSchemaInfo> {
-    fn skip_space(bytes: &[u8], pos: &mut usize) {
-        while bytes
-            .get(*pos)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            *pos += 1;
-        }
-    }
-    fn eat_keyword(bytes: &[u8], pos: &mut usize, keyword: &[u8]) -> bool {
-        let mut probe = *pos;
-        skip_space(bytes, &mut probe);
-        let end = probe + keyword.len();
-        if end > bytes.len()
-            || !bytes[probe..end].eq_ignore_ascii_case(keyword)
-            || bytes
-                .get(end)
-                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-        {
-            return false;
-        }
-        *pos = end;
-        true
-    }
-    fn parse_ident<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a str> {
-        skip_space(bytes, pos);
-        let start = *pos;
-        let first = *bytes.get(start)?;
-        if !(first.is_ascii_alphabetic() || first == b'_') {
-            return None;
-        }
-        let mut end = start + 1;
-        while bytes
-            .get(end)
-            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-        {
-            end += 1;
-        }
-        *pos = end;
-        std::str::from_utf8(&bytes[start..end]).ok()
-    }
-    fn expect_char(bytes: &[u8], pos: &mut usize, expected: u8) -> bool {
-        skip_space(bytes, pos);
-        if bytes.get(*pos) == Some(&expected) {
-            *pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-
     let bytes = sql.as_bytes();
     let mut pos = 0usize;
     if !eat_keyword(bytes, &mut pos, b"CREATE") || !eat_keyword(bytes, &mut pos, b"TABLE") {

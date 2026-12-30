@@ -214,6 +214,12 @@ fn composite_keys_using_and_natural_joins() {
         return;
     }
     let db = TempDb::new("composite");
+    seed_composite_tables(&db);
+    composite_on_and_using_queries(&db);
+    composite_natural_and_collation_queries(&db);
+}
+
+fn seed_composite_tables(db: &TempDb) {
     seed(
         db.path(),
         "\
@@ -267,6 +273,9 @@ fn composite_keys_using_and_natural_joins() {
             (13, 'aa', 'x', 'm13'),\
             (14, 'zz', 'q', 'm14');",
     );
+}
+
+fn composite_on_and_using_queries(db: &TempDb) {
     check_queries(
         db.path(),
         &[
@@ -293,6 +302,14 @@ fn composite_keys_using_and_natural_joins() {
             "SELECT k, s, ca.id, cb.id FROM ca FULL JOIN cb USING(k, s) ORDER BY k, s, ca.id, cb.id",
             "SELECT ca.id, cb.id FROM ca JOIN cb USING(s, k) ORDER BY ca.id, cb.id",
             "SELECT ca.id, cb.id FROM ca FULL JOIN cb USING(s, k) ORDER BY ca.id, cb.id",
+        ],
+    );
+}
+
+fn composite_natural_and_collation_queries(db: &TempDb) {
+    check_queries(
+        db.path(),
+        &[
             // NATURAL JOIN merges all common columns (k, s).
             "SELECT na.aid, nb.bid FROM na NATURAL JOIN nb",
             "SELECT na.aid, nb.bid FROM na NATURAL LEFT JOIN nb",
@@ -330,6 +347,13 @@ fn affinity_mixed_numeric_and_blob_keys() {
         return;
     }
     let db = TempDb::new("affinity");
+    seed_affinity_numeric_tables(&db);
+    seed_affinity_text_blob_tables(&db);
+    affinity_numeric_queries(&db);
+    affinity_text_and_blob_queries(&db);
+}
+
+fn seed_affinity_numeric_tables(db: &TempDb) {
     seed(
         db.path(),
         "\
@@ -363,6 +387,14 @@ fn affinity_mixed_numeric_and_blob_keys() {
             (31, -1e999),\
             (32, 0.0),\
             (33, NULL);\
+        ",
+    );
+}
+
+fn seed_affinity_text_blob_tables(db: &TempDb) {
+    seed(
+        db.path(),
+        "\
         CREATE TABLE tt(id INTEGER, k TEXT);\
         INSERT INTO tt VALUES\
             (1, '1'),\
@@ -417,6 +449,9 @@ fn affinity_mixed_numeric_and_blob_keys() {
             (3, 1.0),\
             (4, NULL);",
     );
+}
+
+fn affinity_numeric_queries(db: &TempDb) {
     check_queries(
         db.path(),
         &[
@@ -441,6 +476,14 @@ fn affinity_mixed_numeric_and_blob_keys() {
             "SELECT tt.id, ti.id FROM tt JOIN ti USING(k) ORDER BY tt.id, ti.id",
             "SELECT tt.id, ti.id FROM tt FULL JOIN ti USING(k) ORDER BY tt.id, ti.id",
             "SELECT tt.id, tt2.id FROM tt JOIN tt2 ON tt.k = tt2.k ORDER BY tt.id, tt2.id",
+        ],
+    );
+}
+
+fn affinity_text_and_blob_queries(db: &TempDb) {
+    check_queries(
+        db.path(),
+        &[
             // NUMERIC/TEXT affinity conversions in both directions.
             "SELECT tn.id, tt2.id FROM tn JOIN tt2 ON tn.k = tt2.k ORDER BY tn.id, tt2.id",
             // Reversed table order: the NUMERIC conversion belongs to the TEXT column
@@ -803,7 +846,8 @@ fn generated_sql() -> String {
         };
         let d = rng.range(3);
         let v = rng.range(1000);
-        sql.write_fmt(format_args!("({i},{k},{kr},{ks},{d},{v})")).expect("write to String cannot fail");
+        sql.write_fmt(format_args!("({i},{k},{kr},{ks},{d},{v})"))
+            .expect("write to String cannot fail");
     }
     sql.push(';');
     sql.push_str(
@@ -832,7 +876,8 @@ fn generated_sql() -> String {
         };
         let d = rng.range(3);
         let w = rng.range(1000);
-        sql.write_fmt(format_args!("({i},{k},{kr},{ks},{d},{w})")).expect("write to String cannot fail");
+        sql.write_fmt(format_args!("({i},{k},{kr},{ks},{d},{w})"))
+            .expect("write to String cannot fail");
     }
     sql.push(';');
     sql.push_str(
@@ -850,7 +895,8 @@ fn generated_sql() -> String {
             (rng.range(9) as i64 - 4).to_string()
         };
         let w = rng.range(100);
-        sql.write_fmt(format_args!("({},{k},{w})", i + 1000)).expect("write to String cannot fail");
+        sql.write_fmt(format_args!("({},{k},{w})", i + 1000))
+            .expect("write to String cannot fail");
     }
     sql.push(';');
     sql

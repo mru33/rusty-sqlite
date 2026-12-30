@@ -2488,6 +2488,36 @@ impl<'a> Parser<'a> {
         Self::ensure_height(expr)
     }
 
+    /// Pushes a window expression's children onto the drop stack.
+    fn push_window_children(
+        stack: &mut Vec<Expr>,
+        function: Box<Expr>,
+        filter: Option<Box<Expr>>,
+        window: WindowSpec,
+    ) {
+        stack.push(*function);
+        if let Some(filter) = filter {
+            stack.push(*filter);
+        }
+        stack.extend(window.partition_by);
+        for term in window.order_by {
+            stack.push(term.expr);
+        }
+        if let Some(frame) = window.frame {
+            let mut bounds = vec![frame.start, frame.end];
+            while let Some(bound) = bounds.pop() {
+                match bound {
+                    FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                        stack.push(*expr);
+                    }
+                    FrameBound::UnboundedPreceding
+                    | FrameBound::CurrentRow
+                    | FrameBound::UnboundedFollowing => {}
+                }
+            }
+        }
+    }
+
     /// Drops an expression tree iteratively so deep trees do not overflow
     /// the stack during unwinding.
     fn safe_drop_expr(expr: Expr) {
@@ -2563,29 +2593,7 @@ impl<'a> Parser<'a> {
                     function,
                     filter,
                     window,
-                } => {
-                    stack.push(*function);
-                    if let Some(filter) = filter {
-                        stack.push(*filter);
-                    }
-                    stack.extend(window.partition_by);
-                    for term in window.order_by {
-                        stack.push(term.expr);
-                    }
-                    if let Some(frame) = window.frame {
-                        let mut bounds = vec![frame.start, frame.end];
-                        while let Some(bound) = bounds.pop() {
-                            match bound {
-                                FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
-                                    stack.push(*expr);
-                                }
-                                FrameBound::UnboundedPreceding
-                                | FrameBound::CurrentRow
-                                | FrameBound::UnboundedFollowing => {}
-                            }
-                        }
-                    }
-                }
+                } => Self::push_window_children(&mut stack, function, filter, window),
                 Expr::Exists { .. }
                 | Expr::Subquery(_)
                 | Expr::Literal(_)

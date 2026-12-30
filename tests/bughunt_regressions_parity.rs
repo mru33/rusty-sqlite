@@ -122,13 +122,7 @@ fn run_cli(program: &str, db: &Path, sql: &str) -> Outcome {
 /// Runs optional setup statements on fresh databases, then runs `sql` through
 /// both CLIs and asserts exact exit-status/stdout/stderr parity plus the
 /// expected oracle result.
-fn check_case(
-    dir: &Path,
-    name: &str,
-    setup: &[&str],
-    sql: &str,
-    expect: &Expect,
-) {
+fn check_case(dir: &Path, name: &str, setup: &[&str], sql: &str, expect: &Expect) {
     let case_dir = dir.join(name);
     fs::create_dir_all(&case_dir).expect("failed to create case dir");
     let oracle_db = case_dir.join("oracle.db");
@@ -157,13 +151,15 @@ fn check_case(
         "exit status differs for {name} {sql:?}\noracle: {oracle:?}\nours: {ours:?}"
     );
     assert_eq!(
-        ours.stdout, oracle.stdout,
+        ours.stdout,
+        oracle.stdout,
         "stdout differs for {name} {sql:?}\noracle: {:?}\nours: {:?}",
         oracle.stdout_text(),
         ours.stdout_text()
     );
     assert_eq!(
-        ours.stderr, oracle.stderr,
+        ours.stderr,
+        oracle.stderr,
         "stderr differs for {name} {sql:?}\noracle: {:?}\nours: {:?}",
         oracle.stderr_text(),
         ours.stderr_text()
@@ -199,6 +195,11 @@ fn generate_series_hidden_column_where_constraints_parity() {
     let dir = TempDir::new("generate_series");
     let missing_start = "Parse error in 2nd command line argument: first argument to \"generate_series()\" missing or unusable\n";
 
+    generate_series_bound_cases(dir.path());
+    generate_series_unbound_and_null_cases(dir.path(), missing_start);
+}
+
+fn generate_series_bound_cases(dir: &Path) {
     let cases: &[(&str, &str, Expect)] = &[
         (
             "baseline_args",
@@ -260,6 +261,15 @@ fn generate_series_hidden_column_where_constraints_parity() {
             r"SELECT * FROM generate_series WHERE stop=3 AND start=1 ORDER BY 1 LIMIT 2;",
             ok("1\n2\n"),
         ),
+    ];
+
+    for (name, sql, expect) in cases {
+        check_case(dir, name, &[], sql, expect);
+    }
+}
+
+fn generate_series_unbound_and_null_cases(dir: &Path, missing_start: &str) {
+    let cases: &[(&str, &str, Expect)] = &[
         (
             "where_start_then_stop_order",
             r"SELECT * FROM generate_series WHERE start=1 AND stop=3 ORDER BY 1;",
@@ -328,7 +338,7 @@ fn generate_series_hidden_column_where_constraints_parity() {
     ];
 
     for (name, sql, expect) in cases {
-        check_case(dir.path(), name, &[], sql, expect);
+        check_case(dir, name, &[], sql, expect);
     }
 }
 
@@ -343,6 +353,14 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
         return;
     }
     let dir = TempDir::new("json_edit");
+    json_edit_text_cases(dir.path());
+    jsonb_rendered_cases(dir.path());
+    jsonb_hex_cases(dir.path());
+    json_lazy_ignored_cases(dir.path());
+    json_lazy_error_cases(dir.path());
+}
+
+fn json_edit_text_cases(dir: &Path) {
     let cases: &[(&str, &str, Expect)] = &[
         // JSON edit functions: no phantom containers when the final step
         // cannot be applied.
@@ -456,6 +474,15 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
             r#"SELECT json_insert('{"a":[1,2]}','$.a[#]',3);"#,
             ok("{\"a\":[1,2,3]}\n"),
         ),
+    ];
+
+    for (name, sql, expect) in cases {
+        check_case(dir, name, &[], sql, expect);
+    }
+}
+
+fn jsonb_rendered_cases(dir: &Path) {
+    let cases: &[(&str, &str, Expect)] = &[
         // JSONB equivalents, rendered through json().
         (
             "jsonb_insert_missing_parent_index",
@@ -517,6 +544,15 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
             r#"SELECT json(jsonb_insert(jsonb('{"a":[1,2]}'),'$.a[#]',3));"#,
             ok("{\"a\":[1,2,3]}\n"),
         ),
+    ];
+
+    for (name, sql, expect) in cases {
+        check_case(dir, name, &[], sql, expect);
+    }
+}
+
+fn jsonb_hex_cases(dir: &Path) {
+    let cases: &[(&str, &str, Expect)] = &[
         // JSONB equivalents, compared via exact hex oracle output.
         (
             "jsonb_insert_missing_parent_index_hex",
@@ -568,6 +604,15 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
             r"SELECT hex(jsonb_array_insert(jsonb('[1]'),'$[1]',99));",
             ok("5B1331233939\n"),
         ),
+    ];
+
+    for (name, sql, expect) in cases {
+        check_case(dir, name, &[], sql, expect);
+    }
+}
+
+fn json_lazy_ignored_cases(dir: &Path) {
+    let cases: &[(&str, &str, Expect)] = &[
         // Lazy malformed paths: ignored when a container type mismatch stops
         // the walk before the malformed step.
         (
@@ -645,6 +690,15 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
             r#"SELECT json(jsonb_extract(jsonb('{"a":1}'),'$[#1]'));"#,
             ok("\n"),
         ),
+    ];
+
+    for (name, sql, expect) in cases {
+        check_case(dir, name, &[], sql, expect);
+    }
+}
+
+fn json_lazy_error_cases(dir: &Path) {
+    let cases: &[(&str, &str, Expect)] = &[
         // Lazy malformed paths: errors once the walk reaches the malformed
         // step on the matching container type.
         (
@@ -715,7 +769,7 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
     ];
 
     for (name, sql, expect) in cases {
-        check_case(dir.path(), name, &[], sql, expect);
+        check_case(dir, name, &[], sql, expect);
     }
 }
 
@@ -961,6 +1015,12 @@ fn invalid_json_hash_index_path_parity() {
     }
     let dir = TempDir::new("json_hash_path");
     let bad_path = bad_json_path("$[#1]");
+    invalid_json_non_array_cases(dir.path());
+    invalid_json_jsonb_cases(dir.path());
+    invalid_json_array_cases(dir.path(), &bad_path);
+}
+
+fn invalid_json_non_array_cases(dir: &Path) {
     let cases: &[(&str, &str, Expect)] = &[
         // Non-array JSON documents return the document unchanged (or NULL for
         // extraction).
@@ -1014,6 +1074,15 @@ fn invalid_json_hash_index_path_parity() {
             r"SELECT json_set('1', '$[#1]', 2);",
             ok("1\n"),
         ),
+    ];
+
+    for (name, sql, expect) in cases {
+        check_case(dir, name, &[], sql, expect);
+    }
+}
+
+fn invalid_json_jsonb_cases(dir: &Path) {
+    let cases: &[(&str, &str, Expect)] = &[
         // Non-array JSONB documents.
         (
             "jsonb_set_object_unchanged",
@@ -1060,6 +1129,16 @@ fn invalid_json_hash_index_path_parity() {
             r"SELECT json(jsonb_set(jsonb('1'), '$[#1]', 2));",
             ok("1\n"),
         ),
+    ];
+
+    for (name, sql, expect) in cases {
+        check_case(dir, name, &[], sql, expect);
+    }
+}
+
+fn invalid_json_array_cases(dir: &Path, bad_path: &Expect) {
+    let bad_path = bad_path.clone();
+    let cases: &[(&str, &str, Expect)] = &[
         // Array documents error exactly.
         (
             "json_set_array_error",
@@ -1139,6 +1218,6 @@ fn invalid_json_hash_index_path_parity() {
     ];
 
     for (name, sql, expect) in cases {
-        check_case(dir.path(), name, &[], sql, expect);
+        check_case(dir, name, &[], sql, expect);
     }
 }

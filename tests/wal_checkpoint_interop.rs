@@ -151,6 +151,13 @@ fn passive_checkpoint_then_read_and_uncheckpointed_wal_frames() {
     }
 
     let fx = fixture("passive");
+    let mut oracle = passive_checkpoint_setup(&fx);
+    let (wal_before, shm_before) = insert_uncheckpointed_rows(&fx, &mut oracle);
+    assert_foreign_shm_index(&fx, &shm_before);
+    assert_readonly_fallback_and_untouched(&fx, &wal_before, &shm_before, oracle);
+}
+
+fn passive_checkpoint_setup(fx: &Fixture) -> OracleSession {
     let mut oracle = OracleSession::spawn(&fx.db);
     oracle.run(
         "PRAGMA journal_mode=WAL;\n\
@@ -188,7 +195,10 @@ fn passive_checkpoint_then_read_and_uncheckpointed_wal_frames() {
         shm_before,
         "reading after PASSIVE must not modify the foreign -shm"
     );
+    oracle
+}
 
+fn insert_uncheckpointed_rows(fx: &Fixture, oracle: &mut OracleSession) -> (Vec<u8>, Vec<u8>) {
     // These rows live only in the WAL (wal_autocheckpoint=0).
     oracle.run("INSERT INTO t VALUES (3,'uncheckpointed'),(4,'uncheckpointed');\n");
     let wal_before = fs::read(wal_path(&fx.db)).unwrap();
@@ -206,7 +216,10 @@ fn passive_checkpoint_then_read_and_uncheckpointed_wal_frames() {
         .trim(),
         "1,2"
     );
+    (wal_before, shm_before)
+}
 
+fn assert_foreign_shm_index(fx: &Fixture, shm_before: &Vec<u8>) {
     // A process-local index is rebuilt from the WAL for the foreign -shm; it
     // carries the foreign (non-rusty-sqlite) owner and is never written back.
     let wal = Wal::read(&fx.db, None)
@@ -228,8 +241,15 @@ fn passive_checkpoint_then_read_and_uncheckpointed_wal_frames() {
         .expect("target frame") as u32
         + 1;
     assert_eq!(index.lookup(target), Some(latest));
-    assert_eq!(fs::read(shm_path(&fx.db)).unwrap(), shm_before);
+    assert_eq!(&fs::read(shm_path(&fx.db)).unwrap(), shm_before);
+}
 
+fn assert_readonly_fallback_and_untouched(
+    fx: &Fixture,
+    wal_before: &Vec<u8>,
+    shm_before: &Vec<u8>,
+    oracle: OracleSession,
+) {
     // Read-only open sees checkpointed and uncheckpointed rows.
     assert_eq!(
         query_rows(&fx.db, "SELECT id, v FROM t ORDER BY id;"),
@@ -275,12 +295,12 @@ fn passive_checkpoint_then_read_and_uncheckpointed_wal_frames() {
     drop(pager);
 
     assert_eq!(
-        fs::read(shm_path(&fx.db)).unwrap(),
+        &fs::read(shm_path(&fx.db)).unwrap(),
         shm_before,
         "rusty-sqlite must not claim or modify the foreign -shm"
     );
     assert_eq!(
-        fs::read(wal_path(&fx.db)).unwrap(),
+        &fs::read(wal_path(&fx.db)).unwrap(),
         wal_before,
         "rusty-sqlite read-only access must not modify the WAL"
     );
