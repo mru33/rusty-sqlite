@@ -757,68 +757,9 @@ impl Lexer<'_> {
         }
         let raw = &self.input[start..self.pos];
         if qnumber {
-            let check = if hex_literal { is_hex } else { is_digit };
-            let raw_bytes = raw.as_bytes();
-            for (index, &byte) in raw_bytes.iter().enumerate() {
-                if byte == b'_'
-                    && (index == 0
-                        || index + 1 >= raw_bytes.len()
-                        || !check(raw_bytes[index - 1])
-                        || !check(raw_bytes[index + 1]))
-                {
-                    // SQLite reports QNUMBER underscore errors from the
-                    // parser without a source position (no caret context),
-                    // while tokenizer errors carry one. An offset past the end
-                    // of the input encodes that no-position error.
-                    return Err(Error::Syntax {
-                        message: format!("unrecognized token: \"{raw}\""),
-                        offset: self.input.len(),
-                    });
-                }
-            }
+            validate_number_underscores(raw, hex_literal, self.input.len())?;
         }
-        if hex_literal {
-            let raw_digits = &raw[2..];
-            let digits = if raw_digits.as_bytes().contains(&b'_') {
-                Cow::Owned(raw_digits.chars().filter(|c| *c != '_').collect::<String>())
-            } else {
-                Cow::Borrowed(raw_digits)
-            };
-            let significant = digits.trim_start_matches('0');
-            let value = u64::from_str_radix(significant, 16).ok();
-            return match value {
-                Some(value) if significant.len() <= 16 && i64::try_from(value).is_ok() => {
-                    Ok(TokenKind::Integer(value as i64))
-                }
-                _ if significant.is_empty() => Ok(TokenKind::Integer(0)),
-                _ => Ok(TokenKind::IntegerText {
-                    text: raw.to_owned(),
-                    hex: true,
-                }),
-            };
-        }
-        let text = if raw.as_bytes().contains(&b'_') {
-            Cow::Owned(raw.chars().filter(|c| *c != '_').collect::<String>())
-        } else {
-            Cow::Borrowed(raw)
-        };
-        if float || text.contains(['.', 'e', 'E']) {
-            text.parse::<f64>()
-                .map(TokenKind::Real)
-                .map_err(|_| Error::Syntax {
-                    message: format!("unrecognized token: \"{raw}\""),
-                    offset: self.input.len(),
-                })
-        } else if let Ok(value) = text.parse::<i64>() {
-            Ok(TokenKind::Integer(value))
-        } else {
-            // Integer literals that do not fit in i64 keep their text: the
-            // parser turns them into reals, except `-9223372036854775808`.
-            Ok(TokenKind::IntegerText {
-                text: raw.to_owned(),
-                hex: false,
-            })
-        }
+        finish_number_literal(raw, float, hex_literal, self.input.len())
     }
 
     /// Builds the `unrecognized token` error for the span from `start` to the
@@ -1169,5 +1110,85 @@ mod tests {
                 other => panic!("{sql}: expected a syntax error, got {other:?}"),
             }
         }
+    }
+}
+
+/// Validates that every underscore in a numeric literal sits between digits
+/// of the appropriate base.
+fn validate_number_underscores(raw: &str, hex_literal: bool, input_len: usize) -> Result<()> {
+    let check: fn(&u8) -> bool = if hex_literal {
+        u8::is_ascii_hexdigit
+    } else {
+        u8::is_ascii_digit
+    };
+    let raw_bytes = raw.as_bytes();
+    for (index, &byte) in raw_bytes.iter().enumerate() {
+        if byte == b'_'
+            && (index == 0
+                || index + 1 >= raw_bytes.len()
+                || !check(&raw_bytes[index - 1])
+                || !check(&raw_bytes[index + 1]))
+        {
+            // SQLite reports QNUMBER underscore errors from the parser
+            // without a source position (no caret context), while tokenizer
+            // errors carry one. An offset past the end of the input encodes
+            // that no-position error.
+            return Err(Error::Syntax {
+                message: format!("unrecognized token: \"{raw}\""),
+                offset: input_len,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Converts a scanned numeric literal into its token kind.
+fn finish_number_literal(
+    raw: &str,
+    float: bool,
+    hex_literal: bool,
+    input_len: usize,
+) -> Result<TokenKind> {
+    if hex_literal {
+        let raw_digits = &raw[2..];
+        let digits = if raw_digits.as_bytes().contains(&b'_') {
+            Cow::Owned(raw_digits.chars().filter(|c| *c != '_').collect::<String>())
+        } else {
+            Cow::Borrowed(raw_digits)
+        };
+        let significant = digits.trim_start_matches('0');
+        let value = u64::from_str_radix(significant, 16).ok();
+        return match value {
+            Some(value) if significant.len() <= 16 && i64::try_from(value).is_ok() => {
+                Ok(TokenKind::Integer(value as i64))
+            }
+            _ if significant.is_empty() => Ok(TokenKind::Integer(0)),
+            _ => Ok(TokenKind::IntegerText {
+                text: raw.to_owned(),
+                hex: true,
+            }),
+        };
+    }
+    let text = if raw.as_bytes().contains(&b'_') {
+        Cow::Owned(raw.chars().filter(|c| *c != '_').collect::<String>())
+    } else {
+        Cow::Borrowed(raw)
+    };
+    if float || text.contains(['.', 'e', 'E']) {
+        text.parse::<f64>()
+            .map(TokenKind::Real)
+            .map_err(|_| Error::Syntax {
+                message: format!("unrecognized token: \"{raw}\""),
+                offset: input_len,
+            })
+    } else if let Ok(value) = text.parse::<i64>() {
+        Ok(TokenKind::Integer(value))
+    } else {
+        // Integer literals that do not fit in i64 keep their text: the
+        // parser turns them into reals, except `-9223372036854775808`.
+        Ok(TokenKind::IntegerText {
+            text: raw.to_owned(),
+            hex: false,
+        })
     }
 }
