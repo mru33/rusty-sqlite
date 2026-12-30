@@ -4502,46 +4502,9 @@ fn vector_order_limit(
                 Some(filter) => filter.apply(&batch, &input.layout)?,
                 None => batch,
             };
-            for logical in 0..batch.len() {
-                let current_seq = seq;
-                seq += 1;
-                let accepted = if boundary == 0 {
-                    false
-                } else if heap.len() < boundary {
-                    true
-                } else {
-                    vector_order_accepts(
-                        compare_batch_row_to_values(
-                            &batch,
-                            logical,
-                            specs,
-                            &heap[0].values,
-                            encoding,
-                        ),
-                        current_seq,
-                        heap[0].seq,
-                        reverse_ties,
-                    )
-                };
-                if !accepted {
-                    continue;
-                }
-                let values = crate::exec::vector::batch_row_values(&batch, logical);
-                let entry = VectorTopRow {
-                    seq: current_seq,
-                    values,
-                    rowid: 0,
-                    loaded: true,
-                };
-                if heap.len() < boundary {
-                    heap.push(entry);
-                    let last = heap.len() - 1;
-                    vector_heap_sift_up(&mut heap, last, specs, encoding, reverse_ties);
-                } else {
-                    heap[0] = entry;
-                    vector_heap_sift_down(&mut heap, 0, specs, encoding, reverse_ties);
-                }
-            }
+            seq = insert_batch_top_rows(
+                &batch, &mut heap, seq, boundary, specs, encoding, reverse_ties,
+            );
         }
         heap.sort_by(|left, right| {
             vector_top_row_cmp(left, right, specs, encoding, reverse_ties)
@@ -6408,5 +6371,62 @@ fn rewrite_join_case(
         whens: rewritten_whens,
         else_expr,
     })
+}
+
+
+
+/// Inserts every accepted row of one batch into the bounded top-N heap,
+/// returning the advanced sequence counter.
+#[allow(clippy::too_many_arguments)]
+fn insert_batch_top_rows(
+    batch: &Batch,
+    heap: &mut Vec<VectorTopRow>,
+    mut seq: usize,
+    boundary: usize,
+    specs: &[VectorOrderSpec],
+    encoding: TextEncoding,
+    reverse_ties: bool,
+) -> usize {
+    for logical in 0..batch.len() {
+        let current_seq = seq;
+        seq += 1;
+        let accepted = if boundary == 0 {
+            false
+        } else if heap.len() < boundary {
+            true
+        } else {
+            vector_order_accepts(
+                compare_batch_row_to_values(
+                    batch,
+                    logical,
+                    specs,
+                    &heap[0].values,
+                    encoding,
+                ),
+                current_seq,
+                heap[0].seq,
+                reverse_ties,
+            )
+        };
+        if !accepted {
+            continue;
+        }
+        let values = crate::exec::vector::batch_row_values(batch, logical);
+        let entry = VectorTopRow {
+            seq: current_seq,
+            values,
+            rowid: 0,
+            loaded: true,
+        };
+        if heap.len() < boundary {
+            heap.push(entry);
+            let last = heap.len() - 1;
+            vector_heap_sift_up(heap, last, specs, encoding, reverse_ties);
+        } else {
+            heap[0] = entry;
+            vector_heap_sift_down(heap, 0, specs, encoding, reverse_ties);
+        }
+    }
+    seq
 }
 
