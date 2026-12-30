@@ -1051,8 +1051,10 @@ pub(in crate::exec) fn execute_select_scalar(
                         &order_terms,
                         &order_collations,
                         encoding,
-                        offset,
-                        wanted,
+                        super::order::Pagination {
+                            offset,
+                            limit: wanted,
+                        },
                     )
                 } else {
                     let mut keyed: Vec<(Vec<SortKey>, usize)> = Vec::with_capacity(eval_rows.len());

@@ -6,6 +6,22 @@ use crate::sql::ast::NullsOrder;
 /// NULLS FIRST/LAST.
 pub(in crate::exec) type OrderTermKey = (Expr, bool, Option<NullsOrder>);
 
+/// Row-window pagination applied after sorting.
+#[derive(Clone, Copy)]
+pub(in crate::exec) struct Pagination {
+    pub offset: usize,
+    pub limit: usize,
+}
+
+/// Comparison settings for one direct column ORDER BY key.
+#[derive(Clone, Copy)]
+pub(in crate::exec) struct ColumnOrdering {
+    pub collation: Collation,
+    pub encoding: TextEncoding,
+    pub descending: bool,
+    pub nulls: Option<NullsOrder>,
+}
+
 fn compare_order_values(
     left: &Value,
     right: &Value,
@@ -705,13 +721,16 @@ fn select_direct_column_indices(
     source: &Source,
     eval_rows: &[EvalRow],
     column_offset: usize,
-    collation: Collation,
-    encoding: TextEncoding,
-    descending: bool,
-    nulls: Option<NullsOrder>,
-    offset: usize,
-    limit: usize,
+    order: ColumnOrdering,
+    page: Pagination,
 ) -> Vec<usize> {
+    let ColumnOrdering {
+        collation,
+        encoding,
+        descending,
+        nulls,
+    } = order;
+    let Pagination { offset, limit } = page;
     let len = eval_rows.len();
     let value_at = |index: usize| -> &Value {
         let row = &source.rows[eval_rows[index]
@@ -776,9 +795,9 @@ pub(in crate::exec) fn select_direct_order_indices(
     terms: &[OrderTermKey],
     collations: &[Collation],
     encoding: TextEncoding,
-    offset: usize,
-    limit: usize,
+    page: Pagination,
 ) -> Vec<usize> {
+    let Pagination { offset, limit } = page;
     if limit == 0 || offset >= eval_rows.len() {
         return Vec::new();
     }
@@ -796,12 +815,13 @@ pub(in crate::exec) fn select_direct_order_indices(
             source,
             eval_rows,
             key_offset + col,
-            collations[0],
-            encoding,
-            *descending,
-            *nulls,
-            offset,
-            limit,
+            ColumnOrdering {
+                collation: collations[0],
+                encoding,
+                descending: *descending,
+                nulls: *nulls,
+            },
+            Pagination { offset, limit },
         );
     }
     let mut cmp = |left_index: usize, right_index: usize| -> Ordering {
