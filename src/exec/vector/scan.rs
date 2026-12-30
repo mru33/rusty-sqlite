@@ -299,18 +299,14 @@ impl TableScan {
         }
         let aggregate_column = plan.column();
         if let Some(prefilter) = prefilter
-            && prefilter
-                .columns()
-                .any(|column| column >= self.spec.columns)
+            && prefilter.columns().any(|column| column >= self.spec.columns)
         {
-            return Err(Error::Message(
-                "prefilter column out of range".to_owned(),
-            ));
+            return Err(Error::Message("prefilter column out of range".into()));
         }
         if let Some(column) = aggregate_column
             && column >= self.spec.columns
         {
-            return Err(Error::Message("aggregate column out of range".to_owned()));
+            return Err(Error::Message("aggregate column out of range".into()));
         }
         let encoding = pager.header().text_encoding;
         if let Some(simple) = prefilter.and_then(RecordPrefilter::simple_exact) {
