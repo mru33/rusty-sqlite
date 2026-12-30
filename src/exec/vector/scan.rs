@@ -1000,21 +1000,29 @@ impl BatchSource for TableScan {
         if row_count == 0 {
             return Ok(None);
         }
-        if columns.is_empty() {
-            return Ok(Some(Batch::from_rows(&vec![Vec::new(); row_count])));
-        }
-        for column in &mut columns {
-            if column.len() < row_count {
-                column.resize(row_count, Value::Null);
-            }
-        }
-        let batch = Batch::from_columns(columns);
+        let batch = assemble_scan_batch(columns, row_count);
         if self.needs_remap {
             Ok(Some(batch.into_project_columns(&self.column_map)))
         } else {
             Ok(Some(batch))
         }
     }
+}
+
+/// Pads short columns with NULL and builds the scanned [`Batch`].
+fn assemble_scan_batch(
+    mut columns: Vec<Vec<Value>>,
+    row_count: usize,
+) -> Batch {
+    if columns.is_empty() {
+        return Batch::from_rows(&vec![Vec::new(); row_count]);
+    }
+    for column in &mut columns {
+        if column.len() < row_count {
+            column.resize(row_count, Value::Null);
+        }
+    }
+    Batch::from_columns(columns)
 }
 
 #[cfg(test)]
