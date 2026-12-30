@@ -8,177 +8,202 @@ pub(in crate::exec) fn validate_qualified_ambiguity(
     select: &Select,
     tables: &[SourceTable],
 ) -> Result<()> {
-    fn check_expr(expr: &Expr, tables: &[SourceTable]) -> Result<()> {
-        match expr {
-            Expr::Column {
-                table: Some(q),
-                name,
-            } => {
-                let matches = tables
-                    .iter()
-                    .filter(|t| {
-                        t.name.eq_ignore_ascii_case(q)
-                            && (t.columns.iter().any(|c| c.eq_ignore_ascii_case(name))
-                                || (crate::exec::eval::is_rowid_name(name) && t.has_rowid))
-                    })
-                    .count();
-                if matches > 1 {
-                    return Err(Error::AmbiguousColumn(format!("{q}.{name}")));
-                }
-                Ok(())
-            }
-            Expr::Column { .. }
-            | Expr::Literal(_)
-            | Expr::TriggerValue { .. }
-            | Expr::Parameter(_)
-            | Expr::Subquery(_)
-            | Expr::Exists { .. }
-            | Expr::InSubquery { .. } => Ok(()),
-            Expr::Unary { expr, .. }
-            | Expr::Parenthesized(expr)
-            | Expr::Collate { expr, .. }
-            | Expr::Cast { expr, .. } => check_expr(expr, tables),
-            Expr::Binary { left, right, .. } => {
-                check_expr(left, tables)?;
-                check_expr(right, tables)
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                check_expr(expr, tables)?;
-                check_expr(low, tables)?;
-                check_expr(high, tables)
-            }
-            Expr::InList { expr, list, .. } => {
-                check_expr(expr, tables)?;
-                for item in list {
-                    check_expr(item, tables)?;
-                }
-                Ok(())
-            }
-            Expr::Function { args, order_by, .. } => {
-                for a in args {
-                    check_expr(a, tables)?;
-                }
-                for t in order_by {
-                    check_expr(&t.expr, tables)?;
-                }
-                Ok(())
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-            } => {
-                check_expr(expr, tables)?;
-                check_expr(pattern, tables)?;
-                if let Some(e) = escape {
-                    check_expr(e, tables)?;
-                }
-                Ok(())
-            }
-            // Do not descend into subqueries: they have their own scope.
-            Expr::InTable {
-                expr,
-                function_args,
-                ..
-            } => {
-                check_expr(expr, tables)?;
-                if let Some(args) = function_args {
-                    for a in args {
-                        check_expr(a, tables)?;
-                    }
-                }
-                Ok(())
-            }
-            Expr::Row(items) => {
-                for i in items {
-                    check_expr(i, tables)?;
-                }
-                Ok(())
-            }
-            Expr::Case {
-                base,
-                whens,
-                else_expr,
-            } => {
-                if let Some(b) = base {
-                    check_expr(b, tables)?;
-                }
-                for (w, t) in whens {
-                    check_expr(w, tables)?;
-                    check_expr(t, tables)?;
-                }
-                if let Some(e) = else_expr {
-                    check_expr(e, tables)?;
-                }
-                Ok(())
-            }
-            Expr::Raise { message, .. } => {
-                if let Some(m) = message {
-                    check_expr(m, tables)?;
-                }
-                Ok(())
-            }
-            Expr::Filter { function, filter } => {
-                check_expr(function, tables)?;
-                check_expr(filter, tables)
-            }
-            Expr::Window {
-                function,
-                filter,
-                window,
-            } => {
-                check_expr(function, tables)?;
-                if let Some(f) = filter {
-                    check_expr(f, tables)?;
-                }
-                for p in &window.partition_by {
-                    check_expr(p, tables)?;
-                }
-                for t in &window.order_by {
-                    check_expr(&t.expr, tables)?;
-                }
-                if let Some(frame) = &window.frame {
-                    let _ = frame;
-                }
-                Ok(())
-            }
-        }
+    check_select_clauses(select, tables)
+}
+
+/// Recursively validates qualified column references inside one expression.
+
+
+
+/// Validates qualified references inside a CASE expression.
+fn check_case_qualified(
+    base: &Option<Box<Expr>>,
+    whens: &[(Expr, Expr)],
+    else_expr: &Option<Box<Expr>>,
+    tables: &[SourceTable],
+) -> Result<()> {
+    if let Some(b) = base {
+        check_qualified_expr(b, tables)?;
     }
-    for item in &select.items {
-        if let SelectItem::Expr { expr, .. } = item {
-            check_expr(expr, tables)?;
-        }
+    for (when, then) in whens {
+        check_qualified_expr(when, tables)?;
+        check_qualified_expr(then, tables)?;
     }
-    if let Some(f) = &select.filter {
-        check_expr(f, tables)?;
-    }
-    for g in &select.group_by {
-        check_expr(g, tables)?;
-    }
-    if let Some(h) = &select.having {
-        check_expr(h, tables)?;
-    }
-    for t in &select.order_by {
-        check_expr(&t.expr, tables)?;
-    }
-    for t in &select.from {
-        if let Some(on) = &t.on {
-            check_expr(on, tables)?;
-        }
-    }
-    for def in &select.window_defs {
-        for p in &def.spec.partition_by {
-            check_expr(p, tables)?;
-        }
-        for o in &def.spec.order_by {
-            check_expr(&o.expr, tables)?;
-        }
-        let _ = &def.spec.frame;
+    if let Some(e) = else_expr {
+        check_qualified_expr(e, tables)?;
     }
     Ok(())
 }
+
+/// Validates qualified references inside a window expression.
+fn check_window_qualified(
+    function: &Expr,
+    filter: &Option<Box<Expr>>,
+    window: &WindowSpec,
+    tables: &[SourceTable],
+) -> Result<()> {
+    check_qualified_expr(function, tables)?;
+    if let Some(f) = filter {
+        check_qualified_expr(f, tables)?;
+    }
+    for p in &window.partition_by {
+        check_qualified_expr(p, tables)?;
+    }
+    for term in &window.order_by {
+        check_qualified_expr(&term.expr, tables)?;
+    }
+    Ok(())
+}
+
+fn check_qualified_expr(expr: &Expr, tables: &[SourceTable]) -> Result<()> {
+    match expr {
+        Expr::Column {
+            table: Some(q),
+            name,
+        } => {
+            let matches = tables
+                .iter()
+                .filter(|t| {
+                    t.name.eq_ignore_ascii_case(q)
+                        && (t.columns.iter().any(|c| c.eq_ignore_ascii_case(name))
+                            || (crate::exec::eval::is_rowid_name(name) && t.has_rowid))
+                })
+                .count();
+            if matches > 1 {
+                return Err(Error::AmbiguousColumn(format!("{q}.{name}")));
+            }
+            Ok(())
+        }
+        Expr::Column { .. }
+        | Expr::Literal(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Parameter(_)
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. } => Ok(()),
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => check_qualified_expr(expr, tables),
+        Expr::Binary { left, right, .. } => {
+            check_qualified_expr(left, tables)?;
+            check_qualified_expr(right, tables)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            check_qualified_expr(expr, tables)?;
+            check_qualified_expr(low, tables)?;
+            check_qualified_expr(high, tables)
+        }
+        Expr::InList { expr, list, .. } => {
+            check_qualified_expr(expr, tables)?;
+            for item in list {
+                check_qualified_expr(item, tables)?;
+            }
+            Ok(())
+        }
+        Expr::Function { args, order_by, .. } => {
+            for a in args {
+                check_qualified_expr(a, tables)?;
+            }
+            for t in order_by {
+                check_qualified_expr(&t.expr, tables)?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            check_qualified_expr(expr, tables)?;
+            check_qualified_expr(pattern, tables)?;
+            if let Some(e) = escape {
+                check_qualified_expr(e, tables)?;
+            }
+            Ok(())
+        }
+        // Do not descend into subqueries: they have their own scope.
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => {
+            check_qualified_expr(expr, tables)?;
+            if let Some(args) = function_args {
+                for a in args {
+                    check_qualified_expr(a, tables)?;
+                }
+            }
+            Ok(())
+        }
+        Expr::Row(items) => {
+            for i in items {
+                check_qualified_expr(i, tables)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => check_case_qualified(base, whens, else_expr, tables),
+        Expr::Raise { message, .. } => {
+            if let Some(m) = message {
+                check_qualified_expr(m, tables)?;
+            }
+            Ok(())
+        }
+        Expr::Filter { function, filter } => {
+            check_qualified_expr(function, tables)?;
+            check_qualified_expr(filter, tables)
+        }
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => check_window_qualified(function, filter, window, tables),
+    }
+}
+
+
+/// Runs qualified-reference validation over every clause of a SELECT.
+fn check_select_clauses(select: &Select, tables: &[SourceTable]) -> Result<()> {
+for item in &select.items {
+    if let SelectItem::Expr { expr, .. } = item {
+        check_qualified_expr(expr, tables)?;
+    }
+}
+if let Some(f) = &select.filter {
+    check_qualified_expr(f, tables)?;
+}
+for g in &select.group_by {
+    check_qualified_expr(g, tables)?;
+}
+if let Some(h) = &select.having {
+    check_qualified_expr(h, tables)?;
+}
+for t in &select.order_by {
+    check_qualified_expr(&t.expr, tables)?;
+}
+for t in &select.from {
+    if let Some(on) = &t.on {
+        check_qualified_expr(on, tables)?;
+    }
+}
+for def in &select.window_defs {
+    for p in &def.spec.partition_by {
+        check_qualified_expr(p, tables)?;
+    }
+    for o in &def.spec.order_by {
+        check_qualified_expr(&o.expr, tables)?;
+    }
+    let _ = &def.spec.frame;
+}
+Ok(())
+}
+
 
 /// Builds the per-table slices an expression is evaluated against.
 pub(in crate::exec) fn row_scope<'a>(
