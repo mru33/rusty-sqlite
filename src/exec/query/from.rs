@@ -3777,16 +3777,23 @@ fn pragma_source(result: QueryResult, alias: &str) -> Source {
 }
 
 /// Loads one FROM item, named table or derived subquery.
+/// Ordering and column-projection hints used when loading a table source.
+#[derive(Clone, Copy)]
+pub(in crate::exec) struct LoadHints<'a> {
+    order: &'a [(Expr, bool)],
+    needed: Option<&'a NeededColumns>,
+}
+
 pub(in crate::exec) fn load_source(
     pager: &mut Pager,
     table_ref: &TableRef,
     filter: Option<&Expr>,
     outer: Option<&RowContext<'_>>,
     row_cap: Option<usize>,
-    order: &[(Expr, bool)],
-    needed: Option<&NeededColumns>,
+    hints: LoadHints<'_>,
     reserve: JoinReserve,
 ) -> Result<Source> {
+    let LoadHints { order, needed } = hints;
     match &table_ref.source {
         TableSource::Table(_) => {
             let name = table_ref.table_name().unwrap_or_default();
@@ -3874,8 +3881,10 @@ pub(in crate::exec) fn load_source(
                     None,
                     outer,
                     None,
-                    &[],
-                    None,
+                    LoadHints {
+                        order: &[],
+                        needed: None,
+                    },
                     JoinReserve::default(),
                 )?;
                 let qualified_ref = if join_on(table)
@@ -5178,8 +5187,7 @@ pub(in crate::exec) fn load_from_hinted(
             filter,
             outer,
             row_cap,
-            order,
-            needed,
+            LoadHints { order, needed },
             JoinReserve::default(),
         );
     }
@@ -5267,8 +5275,10 @@ pub(in crate::exec) fn load_from_hinted(
                 first_filter.as_ref(),
                 outer,
                 None,
-                &[],
-                needed,
+                LoadHints {
+                    order: &[],
+                    needed,
+                },
                 first_reserve,
             )?;
             continue;
@@ -5390,8 +5400,10 @@ pub(in crate::exec) fn load_from_hinted(
                 None,
                 outer,
                 None,
-                &[],
-                None,
+                LoadHints {
+                    order: &[],
+                    needed: None,
+                },
                 JoinReserve::default(),
             )?;
             let qualified_ref = if join_on(table_ref).is_some_and(expr_has_unqualified_rowid) {
