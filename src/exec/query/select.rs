@@ -4527,37 +4527,9 @@ fn vector_order_limit(
         Some(columns) => columns.to_vec(),
         None => (0..layout.columns.len()).collect(),
     };
-    let mut collected: Vec<Vec<Value>> = needed_columns
-        .iter()
-        .map(|_| Vec::new())
-        .collect();
-    let mut row_count = 0usize;
-    while let Some(batch) = input.scan.next_batch(pager)? {
-        let batch = match &input.filter {
-            Some(filter) => filter.apply(&batch, &input.layout)?,
-            None => batch,
-        };
-        for logical in 0..batch.len() {
-            for (slot, &column) in needed_columns.iter().enumerate() {
-                collected[slot].push(
-                    batch
-                        .value(column, logical)
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                );
-            }
-            row_count += 1;
-        }
-    }
-    let spec_slots: Vec<usize> = specs
-        .iter()
-        .map(|spec| {
-            needed_columns
-                .iter()
-                .position(|&column| column == spec.column)
-                .expect("order key column is decoded")
-        })
-        .collect();
+    let (collected, row_count) =
+        collect_column_window(&mut input, pager, &needed_columns)?;
+    let spec_slots = order_spec_slots(specs, &needed_columns);
     let mut compare = |left: usize, right: usize| -> Ordering {
         if left == right {
             return Ordering::Equal;
@@ -4578,20 +4550,83 @@ fn vector_order_limit(
         vector_tie_seq_cmp(left, right, reverse_ties)
     };
     let selected = select_vector_positions(row_count, offset, limit, &mut compare);
+    let rows = project_window_rows(
+        &selected,
+        &collected,
+        &needed_columns,
+        layout,
+        &expressions,
+        pager,
+    )?;
+    Ok(Some(QueryResult { columns, rows }))
+}
+
+
+/// Scans the large ORDER BY window, collecting only the needed columns.
+fn collect_column_window(
+    input: &mut VectorInput,
+    pager: &mut Pager,
+    needed_columns: &[usize],
+) -> Result<(Vec<Vec<Value>>, usize)> {
+    let mut collected: Vec<Vec<Value>> =
+        needed_columns.iter().map(|_| Vec::new()).collect();
+    let mut row_count = 0usize;
+    while let Some(batch) = input.scan.next_batch(pager)? {
+        let batch = match &input.filter {
+            Some(filter) => filter.apply(&batch, &input.layout)?,
+            None => batch,
+        };
+        for logical in 0..batch.len() {
+            for (slot, &column) in needed_columns.iter().enumerate() {
+                collected[slot].push(
+                    batch
+                        .value(column, logical)
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+            }
+            row_count += 1;
+        }
+    }
+    Ok((collected, row_count))
+}
+
+/// Maps each ORDER BY spec to its slot in the collected column window.
+fn order_spec_slots(specs: &[VectorOrderSpec], needed_columns: &[usize]) -> Vec<usize> {
+    specs
+        .iter()
+        .map(|spec| {
+            needed_columns
+                .iter()
+                .position(|&column| column == spec.column)
+                .expect("order key column is decoded")
+        })
+        .collect()
+}
+
+/// Reconstructs full rows from the selected window positions and projects them.
+fn project_window_rows(
+    selected: &[usize],
+    collected: &[Vec<Value>],
+    needed_columns: &[usize],
+    layout: &ColumnLayout,
+    expressions: &[Expr],
+    pager: &mut Pager,
+) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::with_capacity(selected.len());
-    for index in selected {
+    for &index in selected {
         let mut values = vec![Value::Null; layout.columns.len()];
         for (slot, &column) in needed_columns.iter().enumerate() {
             values[column] = collected[slot][index].clone();
         }
         rows.push(project_vector_values(
-            &expressions,
+            expressions,
             &values,
             layout,
             pager,
         )?);
     }
-    Ok(Some(QueryResult { columns, rows }))
+    Ok(rows)
 }
 
 /// One single-key update for the deferred borrowed ORDER BY heap.
