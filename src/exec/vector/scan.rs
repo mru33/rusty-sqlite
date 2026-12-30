@@ -650,8 +650,7 @@ where
     F: FnMut(i64, &[u8]) -> Result<()>,
 {
     let usable = pager.header().usable_size();
-    let usable_len = usize::try_from(usable)
-        .map_err(|_| Error::InvalidDatabase("usable size does not fit in memory"))?;
+    let usable_len = direct_usable_len(usable)?;
     let max_local = usable.saturating_sub(35) as usize;
     let mut visited_pages = std::collections::HashSet::new();
     let mut leaf_depth: Option<usize> = None;
@@ -760,6 +759,13 @@ where
 }
 
 
+
+
+/// Converts the page usable size to a host `usize`.
+fn direct_usable_len(usable: u32) -> Result<usize> {
+    usize::try_from(usable)
+        .map_err(|_| Error::InvalidDatabase("usable size does not fit in memory"))
+}
 
 /// Parsed location of one direct-scan table cell's payload.
 struct DirectCellRef {
