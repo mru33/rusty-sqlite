@@ -688,40 +688,8 @@ fn run_statement_inner(
         }
         ensure_cli_vtabs(pager, statement);
         if stream_list {
-            let mut sink = CliStreamSink::new(&settings.mode);
-            let mut single = parsed.into_iter();
-            let outcome = if let (Some(mut first), None) = (single.next(), single.next()) {
-                match executor::execute_streaming_parsed_with_params(
-                    pager, statement, &mut first, &params, &mut sink,
-                ) {
-                    Ok(outcome) => outcome,
-                    Err(err) => {
-                        sink.finish();
-                        settings.error_context_sql = Some(statement.to_owned());
-                        return Err(err);
-                    }
-                }
-            } else {
-                match executor::execute_streaming_with_params(pager, statement, &params, &mut sink) {
-                    Ok(outcome) => outcome,
-                    Err(err) => {
-                        sink.finish();
-                        settings.error_context_sql = Some(statement.to_owned());
-                        return Err(err);
-                    }
-                }
-            };
-            match outcome {
-                executor::StreamingOutcome::Streamed => {
-                    printed_any = true;
-                    sink.finish();
-                }
-                executor::StreamingOutcome::Buffered(result) => {
-                    printed_any = true;
-                    // `stream_list` excludes .www and EXPLAIN output.
-                    print_result_fast(&result, settings);
-                }
-            }
+            run_streaming_statement(pager, statement, parsed, &params, settings)?;
+            printed_any = true;
             continue;
         }
         let results = match executor::execute_all_parsed_with_params(
@@ -7259,3 +7227,49 @@ mod tests {
         );
     }
 }
+
+
+/// Executes one parsed statement through the streaming sink and prints its
+/// outcome. Errors are tagged with the originating statement text.
+fn run_streaming_statement(
+    pager: &mut Pager,
+    statement: &str,
+    parsed: Vec<Statement>,
+    params: &Params,
+    settings: &mut Settings,
+) -> rusty_sqlite::Result<()> {
+    let mut sink = CliStreamSink::new(&settings.mode);
+    let mut single = parsed.into_iter();
+    let outcome = if let (Some(mut first), None) = (single.next(), single.next()) {
+        match executor::execute_streaming_parsed_with_params(
+            pager, statement, &mut first, params, &mut sink,
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                sink.finish();
+                settings.error_context_sql = Some(statement.to_owned());
+                return Err(err);
+            }
+        }
+    } else {
+        match executor::execute_streaming_with_params(pager, statement, params, &mut sink) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                sink.finish();
+                settings.error_context_sql = Some(statement.to_owned());
+                return Err(err);
+            }
+        }
+    };
+    match outcome {
+        executor::StreamingOutcome::Streamed => {
+            sink.finish();
+        }
+        executor::StreamingOutcome::Buffered(result) => {
+            // `stream_list` excludes .www and EXPLAIN output.
+            print_result_fast(&result, settings);
+        }
+    }
+    Ok(())
+}
+
