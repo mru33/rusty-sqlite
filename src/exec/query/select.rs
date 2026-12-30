@@ -2488,6 +2488,7 @@ fn rewrite_join_expr(
     left_slots: &[Option<usize>],
     right_slots: &[Option<usize>],
 ) -> Option<Expr> {
+    let ctx = JoinRewriteCtx { left, right, left_slots, right_slots };
     Some(match expr {
         Expr::Column { table, name } => {
             let (side, index) = resolve_join_column(table.as_deref(), name, left, right)?;
@@ -2560,72 +2561,18 @@ fn rewrite_join_expr(
             if !order_by.is_empty() {
                 return None;
             }
-            let mut rewritten_args = Vec::with_capacity(args.len());
-            for arg in args {
-                if matches!(arg, Expr::Column { table: None, name } if name == "*") {
-                    rewritten_args.push(arg.clone());
-                } else {
-                    rewritten_args.push(rewrite_join_expr(
-                        arg, left, right, left_slots, right_slots,
-                    )?);
-                }
-            }
-            Expr::Function {
-                name: name.clone(),
-                args: rewritten_args,
-                distinct: *distinct,
-                order_by: Vec::new(),
-            }
+            rewrite_join_function(ctx, name, args, *distinct)?
         }
         Expr::Like {
             expr,
             pattern,
             escape,
-        } => {
-            let escape = match escape {
-                Some(escape) => Some(Box::new(rewrite_join_expr(
-                    escape, left, right, left_slots, right_slots,
-                )?)),
-                None => None,
-            };
-            Expr::Like {
-                expr: Box::new(rewrite_join_expr(expr, left, right, left_slots, right_slots)?),
-                pattern: Box::new(rewrite_join_expr(
-                    pattern, left, right, left_slots, right_slots,
-                )?),
-                escape,
-            }
-        }
+        } => rewrite_join_like(ctx, expr, pattern, escape)?,
         Expr::Case {
             base,
             whens,
             else_expr,
-        } => {
-            let base = match base {
-                Some(base) => Some(Box::new(rewrite_join_expr(
-                    base, left, right, left_slots, right_slots,
-                )?)),
-                None => None,
-            };
-            let mut rewritten_whens = Vec::with_capacity(whens.len());
-            for (when, then) in whens {
-                rewritten_whens.push((
-                    rewrite_join_expr(when, left, right, left_slots, right_slots)?,
-                    rewrite_join_expr(then, left, right, left_slots, right_slots)?,
-                ));
-            }
-            let else_expr = match else_expr {
-                Some(else_expr) => Some(Box::new(rewrite_join_expr(
-                    else_expr, left, right, left_slots, right_slots,
-                )?)),
-                None => None,
-            };
-            Expr::Case {
-                base,
-                whens: rewritten_whens,
-                else_expr,
-            }
-        }
+        } => rewrite_join_case(ctx, base, whens, else_expr)?,
         Expr::Raise { action, message } => {
             let message = match message {
                 Some(message) => Some(Box::new(rewrite_join_expr(
@@ -6360,3 +6307,93 @@ mod tests {
         }
     }
 }
+
+
+/// Shared context for recursive join-expression rewriting.
+#[derive(Clone, Copy)]
+struct JoinRewriteCtx<'a> {
+    left: &'a TableInfo,
+    right: &'a TableInfo,
+    left_slots: &'a [Option<usize>],
+    right_slots: &'a [Option<usize>],
+}
+
+impl<'a> JoinRewriteCtx<'a> {
+    fn rw(self, expr: &Expr) -> Option<Expr> {
+        rewrite_join_expr(
+            expr,
+            self.left,
+            self.right,
+            self.left_slots,
+            self.right_slots,
+        )
+    }
+}
+
+/// Rewrites a function call's arguments for the flattened join schema.
+fn rewrite_join_function(
+    ctx: JoinRewriteCtx<'_>,
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+) -> Option<Expr> {
+    let mut rewritten_args = Vec::with_capacity(args.len());
+    for arg in args {
+        if matches!(arg, Expr::Column { table: None, name } if name == "*") {
+            rewritten_args.push(arg.clone());
+        } else {
+            rewritten_args.push(ctx.rw(arg)?);
+        }
+    }
+    Some(Expr::Function {
+        name: name.to_owned(),
+        args: rewritten_args,
+        distinct,
+        order_by: Vec::new(),
+    })
+}
+
+/// Rewrites a LIKE expression and its optional ESCAPE.
+fn rewrite_join_like(
+    ctx: JoinRewriteCtx<'_>,
+    expr: &Expr,
+    pattern: &Expr,
+    escape: &Option<Box<Expr>>,
+) -> Option<Expr> {
+    let escape = match escape {
+        Some(escape) => Some(Box::new(ctx.rw(escape)?)),
+        None => None,
+    };
+    Some(Expr::Like {
+        expr: Box::new(ctx.rw(expr)?),
+        pattern: Box::new(ctx.rw(pattern)?),
+        escape,
+    })
+}
+
+/// Rewrites a CASE expression's base, arms and ELSE.
+fn rewrite_join_case(
+    ctx: JoinRewriteCtx<'_>,
+    base: &Option<Box<Expr>>,
+    whens: &[(Expr, Expr)],
+    else_expr: &Option<Box<Expr>>,
+) -> Option<Expr> {
+    let base = match base {
+        Some(base) => Some(Box::new(ctx.rw(base)?)),
+        None => None,
+    };
+    let mut rewritten_whens = Vec::with_capacity(whens.len());
+    for (when, then) in whens {
+        rewritten_whens.push((ctx.rw(when)?, ctx.rw(then)?));
+    }
+    let else_expr = match else_expr {
+        Some(else_expr) => Some(Box::new(ctx.rw(else_expr)?)),
+        None => None,
+    };
+    Some(Expr::Case {
+        base,
+        whens: rewritten_whens,
+        else_expr,
+    })
+}
+
