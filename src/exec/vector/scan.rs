@@ -685,32 +685,20 @@ where
                     };
                     let cell_pointers = header_offset + 8;
                     let cell_first = cell_pointers + header.n_cells * 2;
-                    let mut freeblock = first_freeblock;
-                    while freeblock != 0 {
-                        if freeblock < cell_first || freeblock + 4 > usable_len {
-                            return Ok(None);
-                        }
-                        let next = usize::from(read_be_u16(page_bytes, freeblock)?);
-                        let size = usize::from(read_be_u16(page_bytes, freeblock + 2)?);
-                        if size < 4 || freeblock + size > usable_len {
-                            return Ok(None);
-                        }
-                        if next != 0 && (next <= freeblock || next + 4 > usable_len) {
-                            return Ok(None);
-                        }
-                        freeblock = next;
+                    if !direct_freeblocks_ok(
+                        page_bytes,
+                        first_freeblock,
+                        cell_first,
+                        usable_len,
+                    )? {
+                        return Ok(None);
                     }
                     // Overlap detection: ordinary SQLite leaf pages lay cells
                     // out monotonically (usually descending), so interval
                     // checks alone prove cells are disjoint. Any non-monotonic
                     // or overlapping page falls back to TableCursor, which
                     // runs full validation.
-                    let mut ordered = false;
-                    // 0 until two cells are seen, then 1 for ascending address
-                    // order and -1 for descending.
-                    let mut direction = 0i8;
-                    let mut prev_start = 0usize;
-                    let mut prev_end = 0usize;
+                    let mut cell_order = DirectCellOrder::default();
                     for index in 0..header.n_cells {
                         let offset = cell_pointers + index * 2;
                         let pointer = usize::from(read_be_u16(page_bytes, offset)?);
@@ -741,31 +729,7 @@ where
                         if end_abs > usable_len {
                             return Ok(None);
                         }
-                        if !ordered {
-                            ordered = true;
-                            prev_start = pointer;
-                            prev_end = end_abs;
-                        } else if direction == 0 {
-                            if end_abs <= prev_start {
-                                direction = -1;
-                            } else if pointer >= prev_end {
-                                direction = 1;
-                            } else {
-                                return Ok(None);
-                            }
-                            prev_start = pointer;
-                            prev_end = end_abs;
-                        } else if direction < 0 {
-                            if end_abs <= prev_start {
-                                prev_start = pointer;
-                                prev_end = end_abs;
-                            } else {
-                                return Ok(None);
-                            }
-                        } else if pointer >= prev_end {
-                            prev_start = pointer;
-                            prev_end = end_abs;
-                        } else {
+                        if !cell_order.observe(pointer, end_abs) {
                             return Ok(None);
                         }
                         let data_start = pointer + start;
@@ -810,6 +774,82 @@ where
         }
     }
     Ok(Some(()))
+}
+
+
+/// Validates the ordering and bounds of a direct-scan leaf page's freeblock chain.
+fn direct_freeblocks_ok(
+    page: &[u8],
+    first_freeblock: usize,
+    cell_first: usize,
+    usable_len: usize,
+) -> Result<bool> {
+    let mut freeblock = first_freeblock;
+    while freeblock != 0 {
+        if freeblock < cell_first || freeblock + 4 > usable_len {
+            return Ok(false);
+        }
+        let next = usize::from(read_be_u16(page, freeblock)?);
+        let size = usize::from(read_be_u16(page, freeblock + 2)?);
+        if size < 4 || freeblock + size > usable_len {
+            return Ok(false);
+        }
+        if next != 0 && (next <= freeblock || next + 4 > usable_len) {
+            return Ok(false);
+        }
+        freeblock = next;
+    }
+    Ok(true)
+}
+
+/// Tracks whether leaf cells are laid out in a consistent monotonic order,
+/// which proves they cannot overlap without a full bitmap check.
+#[derive(Default)]
+struct DirectCellOrder {
+    ordered: bool,
+    /// 0 until two cells are seen, then 1 ascending, -1 descending.
+    direction: i8,
+    prev_start: usize,
+    prev_end: usize,
+}
+
+impl DirectCellOrder {
+    /// Records one cell's absolute byte range; returns `false` on overlap.
+    fn observe(&mut self, pointer: usize, end_abs: usize) -> bool {
+        if !self.ordered {
+            self.ordered = true;
+            self.prev_start = pointer;
+            self.prev_end = end_abs;
+            return true;
+        }
+        if self.direction == 0 {
+            if end_abs <= self.prev_start {
+                self.direction = -1;
+            } else if pointer >= self.prev_end {
+                self.direction = 1;
+            } else {
+                return false;
+            }
+            self.prev_start = pointer;
+            self.prev_end = end_abs;
+            return true;
+        }
+        if self.direction < 0 {
+            if end_abs <= self.prev_start {
+                self.prev_start = pointer;
+                self.prev_end = end_abs;
+                true
+            } else {
+                false
+            }
+        } else if pointer >= self.prev_end {
+            self.prev_start = pointer;
+            self.prev_end = end_abs;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Validates text in every decoded target exactly as eager decode would.
