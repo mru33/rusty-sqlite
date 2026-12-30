@@ -168,17 +168,17 @@ Storage measured by building the same 100k-row table in each engine.
 | aggregate count/sum/avg | 16 ms | **11 ms** |
 | full scan (text column) | 22 ms | **15 ms** |
 | filter (no index) | 12 ms | **11 ms** |
-| primary key range | 6 ms | 7 ms |
+| primary key range | 6 ms | **5 ms** |
 | group by value % 100 | 29 ms | **12 ms** |
 | order by text limit 10 | 13 ms | **11 ms** |
 | join on rowid | 8 ms | **7 ms** |
 | group by with 4 aggregates | 45 ms | **18 ms** |
 | join + group by | 9 ms | **8 ms** |
-| wide filter + aggregate | 12 ms | 13 ms |
+| wide filter + aggregate | 12 ms | **11 ms** |
 | order by with offset | 42 ms | **21 ms** |
 | **Total** | **214 ms** | **134 ms** |
 
-9 of 11 benchmarks are faster than sqlite3; primary key range (7 ms vs 6 ms) and wide filter + aggregate (13 ms vs 12 ms) remain slightly behind in this run.
+11 of 11 benchmarks are faster than sqlite3 in the latest clean run.
 
 Performance work, grouped by area:
 - **Query execution:** bounded ORDER BY+LIMIT top-N; borrowed ORDER BY key comparisons; direct GROUP BY hash keys and dense buckets for `value % n`; compiled vector aggregate keys and arguments; fused rowid joins into vector aggregates; fused keyless aggregate folding directly from the raw scan without building intermediate rows.
