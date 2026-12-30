@@ -3680,7 +3680,7 @@ mod tests {
         }
     }
 
-    fn assert_rowid_count_fast_cases(mut pager: &mut Pager) {
+    fn assert_rowid_count_fast_cases(pager: &mut Pager) {
     let cases = [
         ("SELECT count(*) FROM t WHERE id BETWEEN 2 AND 3;", 2, 2),
         ("SELECT count(*) FROM t WHERE id >= 2 AND id <= 3;", 2, 2),
@@ -3730,11 +3730,11 @@ mod tests {
     ];
     for (sql, expected, visits) in cases {
         pager.reset_scan_stats();
-        let fast = try_execute_rowid_count_sql(&mut pager, sql)
+        let fast = try_execute_rowid_count_sql(pager, sql)
             .unwrap()
             .unwrap_or_else(|| panic!("query did not take the fast path: {sql}"));
         let stats = pager.scan_stats().to_vec();
-        let generic = execute(&mut pager, sql).unwrap();
+        let generic = execute(pager, sql).unwrap();
         assert_eq!(fast, generic, "{sql}");
         assert_eq!(fast.rows, vec![vec![Value::Integer(expected)]], "{sql}");
         let expected_column = if sql.starts_with("SELECT COUNT") {

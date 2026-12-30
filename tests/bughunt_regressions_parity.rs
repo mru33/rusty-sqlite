@@ -368,7 +368,7 @@ fn json_edit_text_cases(dir: &Path) {
     }
 }
 
-fn json_edit_text_case_table() -> Vec<(&'static str, &'static str, Expect)> {
+fn json_edit_text_cases_a() -> Vec<(&'static str, &'static str, Expect)> {
     vec![
         // JSON edit functions: no phantom containers when the final step
         // cannot be applied.
@@ -427,6 +427,11 @@ fn json_edit_text_case_table() -> Vec<(&'static str, &'static str, Expect)> {
             r#"SELECT json_insert('{"a":[1]}','$.a[1]',99);"#,
             ok("{\"a\":[1,99]}\n"),
         ),
+    ]
+}
+
+fn json_edit_text_cases_b() -> Vec<(&'static str, &'static str, Expect)> {
+    vec![
         (
             "json_insert_from_end_existing",
             r#"SELECT json_insert('{"a":[1]}','$.a[#-1]',99);"#,
@@ -484,6 +489,13 @@ fn json_edit_text_case_table() -> Vec<(&'static str, &'static str, Expect)> {
         ),
     ]
 }
+
+fn json_edit_text_case_table() -> Vec<(&'static str, &'static str, Expect)> {
+    let mut cases = json_edit_text_cases_a();
+    cases.extend(json_edit_text_cases_b());
+    cases
+}
+
 
 fn jsonb_rendered_cases(dir: &Path) {
     let cases: &[(&str, &str, Expect)] = &[

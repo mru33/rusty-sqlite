@@ -7155,6 +7155,50 @@ fn valid_layout(names: &[String], columns: usize, screen_width: usize) -> Option
     (total <= screen_width).then_some(widths)
 }
 
+/// Executes one parsed statement through the streaming sink and prints its
+/// outcome. Errors are tagged with the originating statement text.
+fn run_streaming_statement(
+    pager: &mut Pager,
+    statement: &str,
+    parsed: Vec<Statement>,
+    params: &Params,
+    settings: &mut Settings,
+) -> rusty_sqlite::Result<()> {
+    let mut sink = CliStreamSink::new(&settings.mode);
+    let mut single = parsed.into_iter();
+    let outcome = if let (Some(mut first), None) = (single.next(), single.next()) {
+        match executor::execute_streaming_parsed_with_params(
+            pager, statement, &mut first, params, &mut sink,
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                sink.finish();
+                settings.error_context_sql = Some(statement.to_owned());
+                return Err(err);
+            }
+        }
+    } else {
+        match executor::execute_streaming_with_params(pager, statement, params, &mut sink) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                sink.finish();
+                settings.error_context_sql = Some(statement.to_owned());
+                return Err(err);
+            }
+        }
+    };
+    match outcome {
+        executor::StreamingOutcome::Streamed => {
+            sink.finish();
+        }
+        executor::StreamingOutcome::Buffered(result) => {
+            // `stream_list` excludes .www and EXPLAIN output.
+            print_result_fast(&result, settings);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7227,49 +7271,3 @@ mod tests {
         );
     }
 }
-
-
-/// Executes one parsed statement through the streaming sink and prints its
-/// outcome. Errors are tagged with the originating statement text.
-fn run_streaming_statement(
-    pager: &mut Pager,
-    statement: &str,
-    parsed: Vec<Statement>,
-    params: &Params,
-    settings: &mut Settings,
-) -> rusty_sqlite::Result<()> {
-    let mut sink = CliStreamSink::new(&settings.mode);
-    let mut single = parsed.into_iter();
-    let outcome = if let (Some(mut first), None) = (single.next(), single.next()) {
-        match executor::execute_streaming_parsed_with_params(
-            pager, statement, &mut first, params, &mut sink,
-        ) {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                sink.finish();
-                settings.error_context_sql = Some(statement.to_owned());
-                return Err(err);
-            }
-        }
-    } else {
-        match executor::execute_streaming_with_params(pager, statement, params, &mut sink) {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                sink.finish();
-                settings.error_context_sql = Some(statement.to_owned());
-                return Err(err);
-            }
-        }
-    };
-    match outcome {
-        executor::StreamingOutcome::Streamed => {
-            sink.finish();
-        }
-        executor::StreamingOutcome::Buffered(result) => {
-            // `stream_list` excludes .www and EXPLAIN output.
-            print_result_fast(&result, settings);
-        }
-    }
-    Ok(())
-}
-
