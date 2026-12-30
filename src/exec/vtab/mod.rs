@@ -1073,7 +1073,7 @@ match &insert.source {
             let mut values = vec![Value::Null; schema.columns.len()];
             let mut rowid = Value::Null;
             for (expr, target) in row.iter().zip(targets) {
-                let value = eval_row(expr, table_name, &schema, &[], None)?;
+                let value = eval_row(expr, table_name, schema, &[], None)?;
                 match target {
                     WriteTarget::Column(column) => values[*column] = value,
                     WriteTarget::Rowid => rowid = rowid_value(&value)?,

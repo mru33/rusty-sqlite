@@ -3916,7 +3916,7 @@ pub(in crate::exec) fn load_source(
                     tables,
                     position,
                     table,
-                    JoinSides {
+                    &JoinSides {
                         joined: &source.tables,
                         right: &right.tables,
                     },
@@ -5104,7 +5104,7 @@ fn defer_forward_on(
     planned_tables: &[TableRef],
     position: usize,
     join_ref: &TableRef,
-    sides: JoinSides<'_>,
+    sides: &JoinSides<'_>,
     has_right_or_full: bool,
     deferred: &mut Vec<Expr>,
 ) -> Result<Option<TableRef>> {
@@ -5335,7 +5335,7 @@ pub(in crate::exec) fn load_from_hinted(
                 &tables_ref,
                 position,
                 effective_ref,
-                JoinSides {
+                &JoinSides {
                     joined: &source.tables,
                     right: std::slice::from_ref(&right_meta),
                 },
@@ -5433,7 +5433,7 @@ pub(in crate::exec) fn load_from_hinted(
                 &tables_ref,
                 position,
                 effective_ref,
-                JoinSides {
+                &JoinSides {
                     joined: &source.tables,
                     right: &right.tables,
                 },

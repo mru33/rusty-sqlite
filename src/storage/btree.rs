@@ -1303,8 +1303,8 @@ impl<'p> Cursor<'p> {
 
 
 /// Computes the next walk step for an interior index page frame.
-fn interior_index_step(frame: Option<&mut Frame>) -> Result<Step> {
-    let Some(Frame::Interior { page, header, next }) = frame else {
+fn interior_index_step(frame: &mut Frame) -> Result<Step> {
+    let Frame::Interior { page, header, next } = frame else {
         return Ok(Step::None);
     };
     if *next % 2 == 0 {
@@ -1334,9 +1334,12 @@ fn interior_index_step(frame: Option<&mut Frame>) -> Result<Step> {
         loop {
             // Index interior pages hold real entries between their children,
             // so walk them as child0, cell0, child1, ...
-            let step = match Self::interior_index_step(self.stack.last_mut()) {
-                Ok(step) => step,
-                Err(err) => return Some(Err(err)),
+            let step = match self.stack.last_mut() {
+                Some(frame) => match Self::interior_index_step(frame) {
+                    Ok(step) => step,
+                    Err(err) => return Some(Err(err)),
+                },
+                None => Step::None,
             };
             match step {
                 Step::Descend(child) => {

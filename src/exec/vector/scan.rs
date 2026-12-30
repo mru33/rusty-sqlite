@@ -2651,10 +2651,7 @@ fn count_cursor_rows(
 ) -> Result<(usize, usize)> {
     let mut visited = 0usize;
     let mut kept = 0usize;
-    loop {
-        let Some(row) = cursor.next_row_ref() else {
-            break;
-        };
+    while let Some(row) = cursor.next_row_ref() {
         let (rowid, payload) = row?;
         if let Some(end) = end
             && rowid > end
@@ -2692,8 +2689,7 @@ fn count_simple_cursor_rows(
 ) -> Result<(usize, usize)> {
     let mut visited = 0usize;
     let mut kept = 0usize;
-    loop {
-        let Some(row) = cursor.next_row_ref() else { break };
+    while let Some(row) = cursor.next_row_ref() {
         let (rowid, payload) = row?;
         if let Some(end) = end
             && rowid > end
