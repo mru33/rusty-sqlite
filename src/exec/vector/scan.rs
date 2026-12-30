@@ -701,40 +701,23 @@ where
                     let mut cell_order = DirectCellOrder::default();
                     for index in 0..header.n_cells {
                         let offset = cell_pointers + index * 2;
-                        let pointer = usize::from(read_be_u16(page_bytes, offset)?);
-                        if pointer < cell_first
-                            || pointer >= page_bytes.len()
-                            || pointer < content_start
-                        {
-                            return Ok(None);
-                        }
-                        let cell = &page_bytes[pointer..];
-                        let (payload_len, payload_len_size) = read_cell_varint_fast(cell)?;
-                        let rest = cell
-                            .get(payload_len_size..)
-                            .ok_or(Error::InvalidDatabase("truncated table cell"))?;
-                        let (rowid, rowid_size) = read_cell_varint_fast(rest)?;
-                        let payload_len = usize::try_from(payload_len)
-                            .map_err(|_| Error::InvalidDatabase("payload too large"))?;
-                        if payload_len > max_local {
-                            return Ok(None);
-                        }
-                        let start = payload_len_size + rowid_size;
-                        let Some(payload_end) = start.checked_add(payload_len) else {
+                        let Some(cell_ref) = direct_parse_cell(
+                            page_bytes,
+                            offset,
+                            cell_first,
+                            content_start,
+                            usable_len,
+                            max_local,
+                        )?
+                        else {
                             return Ok(None);
                         };
-                        let Some(end_abs) = pointer.checked_add(payload_end) else {
-                            return Ok(None);
-                        };
-                        if end_abs > usable_len {
+                        if !cell_order.observe(cell_ref.pointer, cell_ref.end_abs) {
                             return Ok(None);
                         }
-                        if !cell_order.observe(pointer, end_abs) {
-                            return Ok(None);
-                        }
-                        let data_start = pointer + start;
-                        let payload = &page_bytes[data_start..data_start + payload_len];
-                        if visit(rowid.cast_signed(), payload).is_err() {
+                        let payload = &page_bytes
+                            [cell_ref.data_start..cell_ref.data_start + cell_ref.payload_len];
+                        if visit(cell_ref.rowid, payload).is_err() {
                             return Ok(None);
                         }
                     }
@@ -776,6 +759,61 @@ where
     Ok(Some(()))
 }
 
+
+
+/// Parsed location of one direct-scan table cell's payload.
+struct DirectCellRef {
+    pointer: usize,
+    rowid: i64,
+    end_abs: usize,
+    data_start: usize,
+    payload_len: usize,
+}
+
+/// Reads and validates one leaf cell pointer and its rowid/payload bounds.
+#[allow(clippy::too_many_arguments)]
+fn direct_parse_cell(
+    page: &[u8],
+    pointer_offset: usize,
+    cell_first: usize,
+    content_start: usize,
+    usable_len: usize,
+    max_local: usize,
+) -> Result<Option<DirectCellRef>> {
+    let pointer = usize::from(read_be_u16(page, pointer_offset)?);
+    if pointer < cell_first || pointer >= page.len() || pointer < content_start {
+        return Ok(None);
+    }
+    let cell = &page[pointer..];
+    let (payload_len, payload_len_size) = read_cell_varint_fast(cell)?;
+    let rest = cell
+        .get(payload_len_size..)
+        .ok_or(Error::InvalidDatabase("truncated table cell"))?;
+    let (rowid, rowid_size) = read_cell_varint_fast(rest)?;
+    let payload_len = usize::try_from(payload_len)
+        .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+    if payload_len > max_local {
+        return Ok(None);
+    }
+    let start = payload_len_size + rowid_size;
+    let Some(payload_end) = start.checked_add(payload_len) else {
+        return Ok(None);
+    };
+    let Some(end_abs) = pointer.checked_add(payload_end) else {
+        return Ok(None);
+    };
+    if end_abs > usable_len {
+        return Ok(None);
+    }
+    let data_start = pointer + start;
+    Ok(Some(DirectCellRef {
+        pointer,
+        rowid: rowid.cast_signed(),
+        end_abs,
+        data_start,
+        payload_len,
+    }))
+}
 
 /// Validates the ordering and bounds of a direct-scan leaf page's freeblock chain.
 fn direct_freeblocks_ok(
