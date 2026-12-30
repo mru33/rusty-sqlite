@@ -361,7 +361,15 @@ fn json_edit_phantom_containers_and_lazy_paths_parity() {
 }
 
 fn json_edit_text_cases(dir: &Path) {
-    let cases: &[(&str, &str, Expect)] = &[
+    let cases = json_edit_text_case_table();
+
+    for (name, sql, expect) in &cases {
+        check_case(dir, name, &[], sql, expect);
+    }
+}
+
+fn json_edit_text_case_table() -> Vec<(&'static str, &'static str, Expect)> {
+    vec![
         // JSON edit functions: no phantom containers when the final step
         // cannot be applied.
         (
@@ -474,11 +482,7 @@ fn json_edit_text_cases(dir: &Path) {
             r#"SELECT json_insert('{"a":[1,2]}','$.a[#]',3);"#,
             ok("{\"a\":[1,2,3]}\n"),
         ),
-    ];
-
-    for (name, sql, expect) in cases {
-        check_case(dir, name, &[], sql, expect);
-    }
+    ]
 }
 
 fn jsonb_rendered_cases(dir: &Path) {
