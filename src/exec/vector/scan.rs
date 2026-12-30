@@ -913,10 +913,12 @@ impl BatchSource for TableScan {
             Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
             None => TableCursor::new(pager, self.spec.root)?,
         };
-        let mut columns: Vec<Vec<Value>> = vec![Vec::new(); self.source_columns];
-        for &index in &self.decoded_indices {
-            columns[self.column_map[index]] = Vec::with_capacity(batch_rows);
-        }
+        let mut columns = init_scan_columns(
+            self.source_columns,
+            &self.decoded_indices,
+            &self.column_map,
+            batch_rows,
+        );
         let has_defaults = !self.active_defaults.is_empty();
         let mut row_count = 0usize;
         let mut visited = 0usize;
@@ -1007,6 +1009,21 @@ impl BatchSource for TableScan {
             Ok(Some(batch))
         }
     }
+}
+
+
+/// Allocates one output column per source column, pre-sizing decoded columns.
+fn init_scan_columns(
+    source_columns: usize,
+    decoded_indices: &[usize],
+    column_map: &[usize],
+    batch_rows: usize,
+) -> Vec<Vec<Value>> {
+    let mut columns = vec![Vec::new(); source_columns];
+    for &index in decoded_indices {
+        columns[column_map[index]] = Vec::with_capacity(batch_rows);
+    }
+    columns
 }
 
 /// Pads short columns with NULL and builds the scanned [`Batch`].
