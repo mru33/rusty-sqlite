@@ -510,6 +510,8 @@ struct ValidatedPage {
     pgno: u32,
     usable: u32,
     cells: Option<Rc<Vec<TableCell>>>,
+    min_rowid: i64,
+    max_rowid: i64,
 }
 
 thread_local! {
@@ -579,6 +581,8 @@ fn validate_page(page: &Rc<Vec<u8>>, pgno: u32, header: PageHeader, usable: u32)
             pgno,
             usable,
             cells: None,
+            min_rowid: i64::MIN,
+            max_rowid: i64::MAX,
         });
     });
     Ok(())
@@ -609,6 +613,9 @@ fn validate_table_leaf_page(
         return Ok(cells);
     }
     let cells = Rc::new(header.validate_table_leaf_cells(page.as_slice(), usable)?);
+    // Compute min/max rowid for this page (cells sorted by rowid in b-tree leaf pages)
+    let page_rowid_min = cells.first().map(|c| c.rowid).unwrap_or(i64::MIN);
+    let page_rowid_max = cells.last().map(|c| c.rowid).unwrap_or(i64::MAX);
     VALIDATED_PAGES.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(entry) = cache.iter_mut().find(|entry| {
@@ -626,6 +633,8 @@ fn validate_table_leaf_page(
             pgno,
             usable,
             cells: Some(Rc::clone(&cells)),
+            min_rowid: i64::MIN,
+            max_rowid: i64::MAX,
         });
     });
     Ok(cells)
