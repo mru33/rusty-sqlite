@@ -4727,6 +4727,68 @@ enum RawComparison {
 /// The single-key specialization avoids the per-row comparison scratch and
 /// column lookup used by multi-key ORDER BY terms.
 #[allow(clippy::too_many_arguments)]
+/// Single ORDER BY key specialization of [`decide_borrowed_order_row`].
+#[allow(clippy::too_many_arguments)]
+fn decide_single_key_order_row(
+    payload: &[u8],
+    decode_targets: &[record::FieldTarget],
+    heap: &[VectorTopRow],
+    heap_full: bool,
+    spec: &VectorOrderSpec,
+    key_field: usize,
+    encoding: TextEncoding,
+    reverse_ties: bool,
+) -> Result<(bool, bool)> {
+    let mut must_decode = !heap_full;
+    let mut needs_value_compare = false;
+    let mut raw_ordering = RawComparison::NotComputed;
+    record::visit_fields(payload, decode_targets, |_, raw| {
+        if raw.is_text() && !raw.bytes.is_ascii() {
+            std::str::from_utf8(raw.bytes)
+                .map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
+        }
+        if heap_full && raw.field == key_field {
+            raw_ordering = RawComparison::Computed(compare_raw_to_order_key(
+                Some(raw),
+                &heap[0].values[spec.column],
+                spec.collation,
+                encoding,
+                spec.descending,
+                spec.nulls,
+            ));
+        }
+        Ok(())
+    })?;
+    if heap_full {
+        let ordering = match raw_ordering {
+            RawComparison::Computed(ordering) => ordering,
+            RawComparison::NotComputed => compare_raw_to_order_key(
+                None,
+                &heap[0].values[spec.column],
+                spec.collation,
+                encoding,
+                spec.descending,
+                spec.nulls,
+            ),
+        };
+        match ordering {
+            Some(Ordering::Greater) => {}
+            Some(Ordering::Less) => must_decode = true,
+            Some(Ordering::Equal) => {
+                if reverse_ties {
+                    must_decode = true;
+                }
+            }
+            None => {
+                must_decode = true;
+                needs_value_compare = true;
+            }
+        }
+    }
+    Ok((must_decode, needs_value_compare))
+}
+
+
 fn decide_borrowed_order_row(
     payload: &[u8],
     decode_targets: &[record::FieldTarget],
@@ -4742,51 +4804,16 @@ fn decide_borrowed_order_row(
     let mut must_decode = !heap_full;
     let mut needs_value_compare = false;
     if let Some((spec, key_field)) = single_spec {
-        let mut raw_ordering = RawComparison::NotComputed;
-        record::visit_fields(payload, decode_targets, |_, raw| {
-            if raw.is_text() && !raw.bytes.is_ascii() {
-                std::str::from_utf8(raw.bytes)
-                    .map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
-            }
-            if heap_full && raw.field == key_field {
-                raw_ordering = RawComparison::Computed(compare_raw_to_order_key(
-                    Some(raw),
-                    &heap[0].values[spec.column],
-                    spec.collation,
-                    encoding,
-                    spec.descending,
-                    spec.nulls,
-                ));
-            }
-            Ok(())
-        })?;
-        if heap_full {
-            let ordering = match raw_ordering {
-                RawComparison::Computed(ordering) => ordering,
-                RawComparison::NotComputed => compare_raw_to_order_key(
-                    None,
-                    &heap[0].values[spec.column],
-                    spec.collation,
-                    encoding,
-                    spec.descending,
-                    spec.nulls,
-                ),
-            };
-            match ordering {
-                Some(Ordering::Greater) => {}
-                Some(Ordering::Less) => must_decode = true,
-                Some(Ordering::Equal) => {
-                    if reverse_ties {
-                        must_decode = true;
-                    }
-                }
-                None => {
-                    must_decode = true;
-                    needs_value_compare = true;
-                }
-            }
-        }
-        return Ok((must_decode, needs_value_compare));
+        return decide_single_key_order_row(
+            payload,
+            decode_targets,
+            heap,
+            heap_full,
+            &spec,
+            key_field,
+            encoding,
+            reverse_ties,
+        );
     }
     if heap_full {
         raw_comparisons.fill(RawComparison::NotComputed);

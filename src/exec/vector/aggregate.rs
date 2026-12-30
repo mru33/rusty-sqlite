@@ -1493,6 +1493,48 @@ impl HashAggregate {
         Ok(())
     }
 
+
+/// Folds `value % const` groups, recording representative rows for extrema.
+#[allow(clippy::too_many_arguments)]
+fn fold_mod_const_groups(
+    column: &mut AccumulatorColumn,
+    reader: &ColumnReader<'_>,
+    group_indices: &[usize],
+    divisor: i64,
+    encoding: TextEncoding,
+    is_extremum: bool,
+    representative_updates: &mut Vec<(usize, usize)>,
+) {
+    if reader.identity {
+        for (logical, &group) in group_indices.iter().enumerate() {
+            let raw = reader.column.get(logical).unwrap_or(&NULL_VALUE);
+            let value = eval_mod(raw, divisor);
+            let improved = column.extremum_improves(group, &value, encoding);
+            column.step(group, &value, encoding);
+            if improved && is_extremum {
+                representative_updates.push((group, logical));
+            }
+        }
+    } else {
+        for (logical, (&group, &physical)) in group_indices
+            .iter()
+            .zip(reader.selection.iter())
+            .enumerate()
+        {
+            let raw = reader
+                .column
+                .get(physical as usize)
+                .unwrap_or(&NULL_VALUE);
+            let value = eval_mod(raw, divisor);
+            let improved = column.extremum_improves(group, &value, encoding);
+            column.step(group, &value, encoding);
+            if improved && is_extremum {
+                representative_updates.push((group, logical));
+            }
+        }
+    }
+}
+
     /// Folds one batch's rows into the grouped accumulator columns.
     fn fold_groups(&mut self, agg_readers: &[Option<ColumnReader<'_>>], group_indices: &[usize]) {
         let encoding = self.encoding;
@@ -1569,34 +1611,15 @@ impl HashAggregate {
                     let Some(reader) = reader else {
                         continue;
                     };
-                    if reader.identity {
-                        for (logical, &group) in group_indices.iter().enumerate() {
-                            let raw = reader.column.get(logical).unwrap_or(&NULL_VALUE);
-                            let value = eval_mod(raw, *divisor);
-                            let improved = column.extremum_improves(group, &value, encoding);
-                            column.step(group, &value, encoding);
-                            if improved && is_extremum {
-                                representative_updates.push((group, logical));
-                            }
-                        }
-                    } else {
-                        for (logical, (&group, &physical)) in group_indices
-                            .iter()
-                            .zip(reader.selection.iter())
-                            .enumerate()
-                        {
-                            let raw = reader
-                                .column
-                                .get(physical as usize)
-                                .unwrap_or(&NULL_VALUE);
-                            let value = eval_mod(raw, *divisor);
-                            let improved = column.extremum_improves(group, &value, encoding);
-                            column.step(group, &value, encoding);
-                            if improved && is_extremum {
-                                representative_updates.push((group, logical));
-                            }
-                        }
-                    }
+                    Self::fold_mod_const_groups(
+                        column,
+                        reader,
+                        group_indices,
+                        *divisor,
+                        encoding,
+                        is_extremum,
+                        &mut representative_updates,
+                    );
                 }
                 ValueExpr::General(_) => {
                     unreachable!("fast path has no general aggregate expressions");
