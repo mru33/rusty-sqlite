@@ -572,6 +572,72 @@ fn add_rowid_column(columns: &mut Vec<String>, name: &str) {
     }
 }
 
+
+/// Parses the AND-separated rowid predicate list of a count plan.
+fn parse_rowid_predicates(
+    tokens: &[lexer::Token],
+    mut index: usize,
+) -> Option<(usize, Vec<String>, RowidRangeBuilder)> {
+    let mut columns = Vec::new();
+    let mut range = RowidRangeBuilder::new();
+loop {
+    match tokens.get(index).map(|token| &token.kind) {
+        Some(TokenKind::Ident(name)) => {
+            let name = name.clone();
+            index += 1;
+            if matches!(
+                tokens.get(index).map(|token| &token.kind),
+                Some(TokenKind::Keyword(Keyword::Between))
+            ) {
+                index += 1;
+                let low = parse_rowid_integer(&tokens, &mut index)?;
+                if !matches!(
+                    tokens.get(index).map(|token| &token.kind),
+                    Some(TokenKind::Keyword(Keyword::And))
+                ) {
+                    return None;
+                }
+                index += 1;
+                let high = parse_rowid_integer(&tokens, &mut index)?;
+                add_rowid_column(&mut columns, &name);
+                range.between(low, high);
+            } else {
+                let op = parse_rowid_comparison(&tokens, &mut index)?;
+                let value = parse_rowid_integer(&tokens, &mut index)?;
+                add_rowid_column(&mut columns, &name);
+                range.compare(op, true, value);
+            }
+        }
+        Some(
+            TokenKind::Integer(_)
+            | TokenKind::IntegerText { .. }
+            | TokenKind::Punct(Punct::Plus | Punct::Minus),
+        ) => {
+            let value = parse_rowid_integer(&tokens, &mut index)?;
+            let op = parse_rowid_comparison(&tokens, &mut index)?;
+            let TokenKind::Ident(name) = &tokens.get(index)?.kind else {
+                return None;
+            };
+            let name = name.clone();
+            index += 1;
+            add_rowid_column(&mut columns, &name);
+            range.compare(op, false, value);
+        }
+        _ => return None,
+    }
+    if matches!(
+        tokens.get(index).map(|token| &token.kind),
+        Some(TokenKind::Keyword(Keyword::And))
+    ) {
+        index += 1;
+        continue;
+    }
+    break;
+}
+    Some((index, columns, range))
+}
+
+
 /// Matches the token shapes handled by [`try_execute_rowid_count_sql`].
 ///
 /// Only the canonical `count(*)` spelling is matched so the output column
@@ -638,62 +704,8 @@ fn rowid_count_plan(sql: &str) -> Option<RowidCountPlan> {
     }
     index += 1;
 
-    let mut columns = Vec::new();
-    let mut range = RowidRangeBuilder::new();
-    loop {
-        match tokens.get(index).map(|token| &token.kind) {
-            Some(TokenKind::Ident(name)) => {
-                let name = name.clone();
-                index += 1;
-                if matches!(
-                    tokens.get(index).map(|token| &token.kind),
-                    Some(TokenKind::Keyword(Keyword::Between))
-                ) {
-                    index += 1;
-                    let low = parse_rowid_integer(&tokens, &mut index)?;
-                    if !matches!(
-                        tokens.get(index).map(|token| &token.kind),
-                        Some(TokenKind::Keyword(Keyword::And))
-                    ) {
-                        return None;
-                    }
-                    index += 1;
-                    let high = parse_rowid_integer(&tokens, &mut index)?;
-                    add_rowid_column(&mut columns, &name);
-                    range.between(low, high);
-                } else {
-                    let op = parse_rowid_comparison(&tokens, &mut index)?;
-                    let value = parse_rowid_integer(&tokens, &mut index)?;
-                    add_rowid_column(&mut columns, &name);
-                    range.compare(op, true, value);
-                }
-            }
-            Some(
-                TokenKind::Integer(_)
-                | TokenKind::IntegerText { .. }
-                | TokenKind::Punct(Punct::Plus | Punct::Minus),
-            ) => {
-                let value = parse_rowid_integer(&tokens, &mut index)?;
-                let op = parse_rowid_comparison(&tokens, &mut index)?;
-                let TokenKind::Ident(name) = &tokens.get(index)?.kind else {
-                    return None;
-                };
-                let name = name.clone();
-                index += 1;
-                add_rowid_column(&mut columns, &name);
-                range.compare(op, false, value);
-            }
-            _ => return None,
-        }
-        if matches!(
-            tokens.get(index).map(|token| &token.kind),
-            Some(TokenKind::Keyword(Keyword::And))
-        ) {
-            index += 1;
-            continue;
-        }
-        break;
-    }
+    let (new_index, columns, range) = parse_rowid_predicates(&tokens, index)?;
+    index = new_index;
 
     // Optional trailing semicolon, then end of input.
     if matches!(
