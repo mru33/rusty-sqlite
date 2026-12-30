@@ -188,6 +188,15 @@ pub(in crate::exec) fn execute_create_temp_trigger(
     let target_logical = with_database(pager, target_database, |sub| {
         Ok(sub.logical_name().to_owned())
     })?;
+    insert_temp_trigger_row(pager, create, &target_logical)
+}
+
+/// Writes the trigger's `sqlite_temp_schema` row and refreshes the temp schema.
+fn insert_temp_trigger_row(
+    pager: &mut Pager,
+    create: &CreateTrigger,
+    target_logical: &str,
+) -> Result<()> {
     let temp = pager.ensure_temp()?;
     let schema_rowid = max_rowid(temp, 1)?
         .checked_add(1)
@@ -204,7 +213,7 @@ pub(in crate::exec) fn execute_create_temp_trigger(
     );
     BtreeWriter::table(temp, 1).insert_row(schema_rowid, &payload)?;
     temp.bump_schema_cookie();
-    temp.set_trigger_target(&create.name, &target_logical);
+    temp.set_trigger_target(&create.name, target_logical);
     finish(temp)
 }
 

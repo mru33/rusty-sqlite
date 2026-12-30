@@ -1266,43 +1266,50 @@ impl<'p> Cursor<'p> {
         }
     }
 
+
+/// Computes the next walk step for an interior index page frame.
+fn interior_index_step(frame: Option<&mut Frame>) -> Result<Step> {
+    let Some(Frame::Interior { page, header, next }) = frame else {
+        return Ok(Step::None);
+    };
+    if *next % 2 == 0 {
+        let child_index = *next / 2;
+        if child_index <= header.n_cells {
+            match child_at(page.as_slice(), *header, child_index) {
+                Ok(child) => {
+                    *next += 1;
+                    Ok(Step::Descend(child))
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            Ok(Step::Pop)
+        }
+    } else {
+        let cell_index = *next / 2;
+        if cell_index < header.n_cells {
+            match header.cell_pointer(page.as_slice(), cell_index) {
+                Ok(pointer) => {
+                    *next += 1;
+                    Ok(Step::Emit(pointer))
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            Ok(Step::Pop)
+        }
+    }
+}
+
     /// Returns the next index cell's record payload, borrowing from the
     /// cached page when it fits entirely in the cell.
     fn next_index_cell_ref(&mut self) -> Option<Result<Cow<'_, [u8]>>> {
         loop {
             // Index interior pages hold real entries between their children,
             // so walk them as child0, cell0, child1, ...
-            let step = match self.stack.last_mut() {
-                Some(Frame::Interior { page, header, next }) => {
-                    if *next % 2 == 0 {
-                        let child_index = *next / 2;
-                        if child_index <= header.n_cells {
-                            match child_at(page.as_slice(), *header, child_index) {
-                                Ok(child) => {
-                                    *next += 1;
-                                    Step::Descend(child)
-                                }
-                                Err(err) => return Some(Err(err)),
-                            }
-                        } else {
-                            Step::Pop
-                        }
-                    } else {
-                        let cell_index = *next / 2;
-                        if cell_index < header.n_cells {
-                            match header.cell_pointer(page.as_slice(), cell_index) {
-                                Ok(pointer) => {
-                                    *next += 1;
-                                    Step::Emit(pointer)
-                                }
-                                Err(err) => return Some(Err(err)),
-                            }
-                        } else {
-                            Step::Pop
-                        }
-                    }
-                }
-                _ => Step::None,
+            let step = match Self::interior_index_step(self.stack.last_mut()) {
+                Ok(step) => step,
+                Err(err) => return Some(Err(err)),
             };
             match step {
                 Step::Descend(child) => {

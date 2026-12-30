@@ -523,6 +523,40 @@ enum EditMode {
     Replace,
 }
 
+
+/// Applies a path edit at a resolved array index, including append-at-end.
+fn edit_array_index(
+    items: &mut Vec<BVal>,
+    index: usize,
+    rest: &[char],
+    original: &str,
+    value: BVal,
+    mode: EditMode,
+) -> Result<bool> {
+    if index < items.len() {
+        if rest.is_empty() {
+            if mode != EditMode::Insert {
+                items[index] = value;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        return edit_chars(&mut items[index], rest, original, value, mode);
+    }
+    if index == items.len() && mode != EditMode::Replace {
+        if rest.is_empty() {
+            items.push(value);
+            return Ok(true);
+        }
+        let mut child = empty_for_char(rest[0]);
+        if edit_chars(&mut child, rest, original, value, mode)? {
+            items.push(child);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn edit_chars(
     document: &mut BVal,
     path: &[char],
@@ -577,60 +611,15 @@ fn edit_chars(
             let (step, consumed) =
                 json::parse_path_step(path).ok_or_else(|| json::bad_path(original))?;
             let rest = &path[consumed..];
-            match step {
-                Step::Index(index) => {
-                    if index < items.len() {
-                        if rest.is_empty() {
-                            if mode != EditMode::Insert {
-                                items[index] = value;
-                                return Ok(true);
-                            }
-                            return Ok(false);
-                        }
-                        return edit_chars(&mut items[index], rest, original, value, mode);
-                    }
-                    if index == items.len() && mode != EditMode::Replace {
-                        if rest.is_empty() {
-                            items.push(value);
-                            return Ok(true);
-                        }
-                        let mut child = empty_for_char(rest[0]);
-                        if edit_chars(&mut child, rest, original, value, mode)? {
-                            items.push(child);
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                }
-                Step::FromEnd(distance) => {
-                    let Some(index) = items.len().checked_sub(distance) else {
-                        return Ok(false);
-                    };
-                    if index < items.len() {
-                        if rest.is_empty() {
-                            if mode != EditMode::Insert {
-                                items[index] = value;
-                                return Ok(true);
-                            }
-                            return Ok(false);
-                        }
-                        return edit_chars(&mut items[index], rest, original, value, mode);
-                    }
-                    if index == items.len() && mode != EditMode::Replace {
-                        if rest.is_empty() {
-                            items.push(value);
-                            return Ok(true);
-                        }
-                        let mut child = empty_for_char(rest[0]);
-                        if edit_chars(&mut child, rest, original, value, mode)? {
-                            items.push(child);
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                }
-                Step::Key(_) => Ok(false),
-            }
+            let index = match step {
+                Step::Index(index) => Some(index),
+                Step::FromEnd(distance) => items.len().checked_sub(distance),
+                Step::Key(_) => None,
+            };
+            let Some(index) = index else {
+                return Ok(false);
+            };
+            edit_array_index(items, index, rest, original, value, mode)
         }
         _ => Err(json::bad_path(original)),
     }

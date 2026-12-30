@@ -3978,33 +3978,42 @@ fn function_call(table_ref: &TableRef) -> Option<(&str, &[Expr], Option<&str>)> 
     }
 }
 
+
+/// Whether a column reference resolves to one of `tables`, honoring explicit
+/// qualifiers, rowid aliases, and hidden-column visibility.
+fn column_reference_matches_tables(
+    table: &Option<String>,
+    name: &str,
+    tables: &[SourceTable],
+) -> bool {
+    if let Some(qualifier) = table {
+        let (skip, explicit_table) = eval::outer_column_table(qualifier);
+        if skip != 0 {
+            return false;
+        }
+        return tables.iter().any(|source| {
+            source.name.eq_ignore_ascii_case(explicit_table)
+                || qualifier
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|last| last.eq_ignore_ascii_case(&source.name))
+        });
+    }
+    if eval::is_rowid_name(name) && tables.iter().any(|source| source.has_rowid) {
+        return true;
+    }
+    tables.iter().any(|source| {
+        source.columns.iter().enumerate().any(|(index, column)| {
+            !source.hidden.get(index).copied().unwrap_or(false)
+                && column.eq_ignore_ascii_case(name)
+        })
+    })
+}
+
 /// Whether an expression references a column of one of `tables`.
 fn expr_references_tables(expr: &Expr, tables: &[SourceTable]) -> bool {
     match expr {
-        Expr::Column { table, name } => {
-            if let Some(qualifier) = table {
-                let (skip, explicit_table) = eval::outer_column_table(qualifier);
-                if skip != 0 {
-                    return false;
-                }
-                return tables.iter().any(|source| {
-                    source.name.eq_ignore_ascii_case(explicit_table)
-                        || qualifier
-                            .rsplit('.')
-                            .next()
-                            .is_some_and(|last| last.eq_ignore_ascii_case(&source.name))
-                });
-            }
-            if eval::is_rowid_name(name) && tables.iter().any(|source| source.has_rowid) {
-                return true;
-            }
-            tables.iter().any(|source| {
-                source.columns.iter().enumerate().any(|(index, column)| {
-                    !source.hidden.get(index).copied().unwrap_or(false)
-                        && column.eq_ignore_ascii_case(name)
-                })
-            })
-        }
+        Expr::Column { table, name } => column_reference_matches_tables(table, name, tables),
         Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => false,
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
