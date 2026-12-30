@@ -592,6 +592,37 @@ pub(super) fn regexp(name: &str, args: &[Value]) -> Result<Value> {
 }
 
 
+
+/// Evaluates a character-class opcode for character `c`, returning the state
+/// to advance to when the class matches (after EXC/INC inversion).
+fn re_char_class_target(re: &ReCompiled<'_>, x: usize, c: i32) -> Option<usize> {
+    if re.a_op[x] == RE_OP_CC_EXC && c == 0 {
+        return None;
+    }
+    let n = re.a_arg[x] as usize;
+    let mut j = 1usize;
+    let mut hit = false;
+    while j < n {
+        if re.a_op[x + j] == RE_OP_CC_VALUE {
+            if re.a_arg[x + j] == c {
+                hit = true;
+                break;
+            }
+            j += 1;
+        } else {
+            if re.a_arg[x + j] <= c && re.a_arg[x + j + 1] >= c {
+                hit = true;
+                break;
+            }
+            j += 2;
+        }
+    }
+    if re.a_op[x] == RE_OP_CC_EXC {
+        hit = !hit;
+    }
+    hit.then_some(x + n)
+}
+
 /// Applies one NFA state transition for the current character. Returns `true`
 /// when an ACCEPT state is reached.
 #[allow(clippy::too_many_arguments)]
@@ -679,32 +710,8 @@ match re.a_op[x] {
         return accepted;
     }
     RE_OP_CC_EXC | RE_OP_CC_INC => {
-        if re.a_op[x] == RE_OP_CC_EXC && c == 0 {
-            return false;
-        }
-        let n = re.a_arg[x] as usize;
-        let mut j = 1usize;
-        let mut hit = false;
-        while j < n {
-            if re.a_op[x + j] == RE_OP_CC_VALUE {
-                if re.a_arg[x + j] == c {
-                    hit = true;
-                    break;
-                }
-                j += 1;
-            } else {
-                if re.a_arg[x + j] <= c && re.a_arg[x + j + 1] >= c {
-                    hit = true;
-                    break;
-                }
-                j += 2;
-            }
-        }
-        if re.a_op[x] == RE_OP_CC_EXC {
-            hit = !hit;
-        }
-        if hit {
-            add_state(&mut sets[next_idx], x + n);
+        if let Some(target) = re_char_class_target(re, x, c) {
+            add_state(&mut sets[next_idx], target);
         }
     }
     _ => {}
