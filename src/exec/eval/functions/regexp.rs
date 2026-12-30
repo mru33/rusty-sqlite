@@ -547,109 +547,9 @@ fn re_match(re: &ReCompiled<'_>, input: &[u8]) -> bool {
         while position < sets[this_idx].len() {
             let x = sets[this_idx][position];
             position += 1;
-            match re.a_op[x] {
-                RE_OP_MATCH => {
-                    if re.a_arg[x] == c {
-                        add_state(&mut sets[next_idx], x + 1);
-                    }
-                }
-                RE_OP_ATSTART => {
-                    if c_prev == RE_START {
-                        add_state(&mut sets[this_idx], x + 1);
-                    }
-                }
-                RE_OP_ATEND => {
-                    if c == RE_EOF {
-                        add_state(&mut sets[this_idx], x + 1);
-                    }
-                }
-                RE_OP_ANY => {
-                    if c != 0 {
-                        add_state(&mut sets[next_idx], x + 1);
-                    }
-                }
-                RE_OP_WORD => {
-                    if word_char(c as u32) {
-                        add_state(&mut sets[next_idx], x + 1);
-                    }
-                }
-                RE_OP_NOTWORD => {
-                    if !word_char(c as u32) && c != 0 {
-                        add_state(&mut sets[next_idx], x + 1);
-                    }
-                }
-                RE_OP_DIGIT => {
-                    if digit_char(c as u32) {
-                        add_state(&mut sets[next_idx], x + 1);
-                    }
-                }
-                RE_OP_NOTDIGIT => {
-                    if !digit_char(c as u32) && c != 0 {
-                        add_state(&mut sets[next_idx], x + 1);
-                    }
-                }
-                RE_OP_SPACE => {
-                    if space_char(c as u32) {
-                        add_state(&mut sets[next_idx], x + 1);
-                    }
-                }
-                RE_OP_NOTSPACE => {
-                    if !space_char(c as u32) && c != 0 {
-                        add_state(&mut sets[next_idx], x + 1);
-                    }
-                }
-                RE_OP_BOUNDARY => {
-                    if word_char(c as u32) != word_char(c_prev as u32) {
-                        add_state(&mut sets[this_idx], x + 1);
-                    }
-                }
-                RE_OP_ANYSTAR => {
-                    add_state(&mut sets[next_idx], x);
-                    add_state(&mut sets[this_idx], x + 1);
-                }
-                RE_OP_FORK => {
-                    let target = x as i32 + re.a_arg[x];
-                    add_state(&mut sets[this_idx], target as usize);
-                    add_state(&mut sets[this_idx], x + 1);
-                }
-                RE_OP_GOTO => {
-                    let target = x as i32 + re.a_arg[x];
-                    add_state(&mut sets[this_idx], target as usize);
-                }
-                RE_OP_ACCEPT => {
-                    rc = true;
-                    return rc;
-                }
-                RE_OP_CC_EXC | RE_OP_CC_INC => {
-                    if re.a_op[x] == RE_OP_CC_EXC && c == 0 {
-                        continue;
-                    }
-                    let n = re.a_arg[x] as usize;
-                    let mut j = 1usize;
-                    let mut hit = false;
-                    while j < n {
-                        if re.a_op[x + j] == RE_OP_CC_VALUE {
-                            if re.a_arg[x + j] == c {
-                                hit = true;
-                                break;
-                            }
-                            j += 1;
-                        } else {
-                            if re.a_arg[x + j] <= c && re.a_arg[x + j + 1] >= c {
-                                hit = true;
-                                break;
-                            }
-                            j += 2;
-                        }
-                    }
-                    if re.a_op[x] == RE_OP_CC_EXC {
-                        hit = !hit;
-                    }
-                    if hit {
-                        add_state(&mut sets[next_idx], x + n);
-                    }
-                }
-                _ => {}
+            if re_step_state(re, x, c, c_prev, this_idx, next_idx, &mut sets) {
+                rc = true;
+                return rc;
             }
         }
     }
@@ -688,3 +588,125 @@ pub(super) fn regexp(name: &str, args: &[Value]) -> Result<Value> {
     let matched = re_match(&compiled, c_bytes(&text));
     Ok(Value::Integer(i64::from(matched)))
 }
+
+
+/// Applies one NFA state transition for the current character. Returns `true`
+/// when an ACCEPT state is reached.
+#[allow(clippy::too_many_arguments)]
+fn re_step_state(
+    re: &ReCompiled<'_>,
+    x: usize,
+    c: i32,
+    c_prev: i32,
+    this_idx: usize,
+    next_idx: usize,
+    sets: &mut [Vec<usize>; 2],
+) -> bool {
+    let mut accepted = false;
+match re.a_op[x] {
+    RE_OP_MATCH => {
+        if re.a_arg[x] == c {
+            add_state(&mut sets[next_idx], x + 1);
+        }
+    }
+    RE_OP_ATSTART => {
+        if c_prev == RE_START {
+            add_state(&mut sets[this_idx], x + 1);
+        }
+    }
+    RE_OP_ATEND => {
+        if c == RE_EOF {
+            add_state(&mut sets[this_idx], x + 1);
+        }
+    }
+    RE_OP_ANY => {
+        if c != 0 {
+            add_state(&mut sets[next_idx], x + 1);
+        }
+    }
+    RE_OP_WORD => {
+        if word_char(c as u32) {
+            add_state(&mut sets[next_idx], x + 1);
+        }
+    }
+    RE_OP_NOTWORD => {
+        if !word_char(c as u32) && c != 0 {
+            add_state(&mut sets[next_idx], x + 1);
+        }
+    }
+    RE_OP_DIGIT => {
+        if digit_char(c as u32) {
+            add_state(&mut sets[next_idx], x + 1);
+        }
+    }
+    RE_OP_NOTDIGIT => {
+        if !digit_char(c as u32) && c != 0 {
+            add_state(&mut sets[next_idx], x + 1);
+        }
+    }
+    RE_OP_SPACE => {
+        if space_char(c as u32) {
+            add_state(&mut sets[next_idx], x + 1);
+        }
+    }
+    RE_OP_NOTSPACE => {
+        if !space_char(c as u32) && c != 0 {
+            add_state(&mut sets[next_idx], x + 1);
+        }
+    }
+    RE_OP_BOUNDARY => {
+        if word_char(c as u32) != word_char(c_prev as u32) {
+            add_state(&mut sets[this_idx], x + 1);
+        }
+    }
+    RE_OP_ANYSTAR => {
+        add_state(&mut sets[next_idx], x);
+        add_state(&mut sets[this_idx], x + 1);
+    }
+    RE_OP_FORK => {
+        let target = x as i32 + re.a_arg[x];
+        add_state(&mut sets[this_idx], target as usize);
+        add_state(&mut sets[this_idx], x + 1);
+    }
+    RE_OP_GOTO => {
+        let target = x as i32 + re.a_arg[x];
+        add_state(&mut sets[this_idx], target as usize);
+    }
+    RE_OP_ACCEPT => {
+        accepted = true;
+        return accepted;
+    }
+    RE_OP_CC_EXC | RE_OP_CC_INC => {
+        if re.a_op[x] == RE_OP_CC_EXC && c == 0 {
+            return false;
+        }
+        let n = re.a_arg[x] as usize;
+        let mut j = 1usize;
+        let mut hit = false;
+        while j < n {
+            if re.a_op[x + j] == RE_OP_CC_VALUE {
+                if re.a_arg[x + j] == c {
+                    hit = true;
+                    break;
+                }
+                j += 1;
+            } else {
+                if re.a_arg[x + j] <= c && re.a_arg[x + j + 1] >= c {
+                    hit = true;
+                    break;
+                }
+                j += 2;
+            }
+        }
+        if re.a_op[x] == RE_OP_CC_EXC {
+            hit = !hit;
+        }
+        if hit {
+            add_state(&mut sets[next_idx], x + n);
+        }
+    }
+    _ => {}
+}
+    accepted
+}
+
