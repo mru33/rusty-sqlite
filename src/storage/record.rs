@@ -3004,7 +3004,7 @@ mod tests {
         // release each name on unregistration.
         for cycle in 0..2_000u32 {
             let name = format!("ffi7_cycle_{cycle}");
-            let handle = register_collation(&name, Rc::new(|left, right| left.cmp(right)));
+            let handle = register_collation(&name, Rc::new(std::cmp::Ord::cmp));
             assert_eq!(handle.name().as_ref(), name.to_ascii_uppercase());
             assert_eq!(active_collations(), 1);
             assert_eq!(custom_collation_names(), vec![name.to_ascii_uppercase()]);
@@ -3017,7 +3017,7 @@ mod tests {
     #[test]
     fn re_registering_custom_collation_updates_live_handles() {
         unregister_collation("ffi7_update");
-        let handle = register_collation("ffi7_update", Rc::new(|left, right| left.cmp(right)));
+        let handle = register_collation("ffi7_update", Rc::new(std::cmp::Ord::cmp));
         assert_eq!(handle.compare(b"a", b"b"), Ordering::Less);
         assert_eq!(
             handle.compare_text("a", "b", TextEncoding::Utf8),
@@ -3068,7 +3068,7 @@ mod tests {
     fn pragma_collation_list_includes_custom_collations_in_registration_order() {
         unregister_collation("ffi7_first");
         unregister_collation("ffi7_second");
-        let first = register_collation("ffi7_first", Rc::new(|left, right| left.cmp(right)));
+        let first = register_collation("ffi7_first", Rc::new(std::cmp::Ord::cmp));
         let second = register_collation("ffi7_second", Rc::new(|_, _| Ordering::Equal));
 
         // Re-registering updates the callback and keeps the existing id and

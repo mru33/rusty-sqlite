@@ -353,11 +353,7 @@ fn single_sql_argument_large_streaming_result_matches_oracle() {
     let outcome = assert_arg_and_stdin_match("5000-row streaming", &db, streaming_query, None);
     assert_eq!(outcome.code, Some(0));
     assert_eq!(
-        outcome
-            .stdout
-            .iter()
-            .filter(|&&byte| byte == b'\n')
-            .count(),
+        outcome.stdout.split(|byte| *byte == b'\n').count() - 1,
         BIG_ROWS,
         "expected one line per row"
     );

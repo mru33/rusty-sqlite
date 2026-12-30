@@ -971,12 +971,12 @@ impl HashAggregate {
         encoding: TextEncoding,
     ) -> Self {
         let key_ops: Vec<ValueExpr> = group_by
-            .iter()
-            .map(|expr| compile_expr(expr, &layout))
+            .into_iter()
+            .map(|expr| compile_expr(&expr, &layout))
             .collect();
-        let key_collations: Vec<Collation> = (0..key_ops.len())
-            .map(|index| collations.get(index).copied().unwrap_or_default())
-            .collect();
+        let mut key_collations: Vec<Collation> =
+            collations.into_iter().take(key_ops.len()).collect();
+        key_collations.resize(key_ops.len(), Collation::default());
         let agg_ops: Vec<ValueExpr> = aggregates
             .iter()
             .map(|spec| {
@@ -2184,7 +2184,7 @@ mod tests {
         }
     }
 
-    fn run_single_result(name: &str, rows: Vec<Vec<Value>>) -> Result<Vec<Vec<Value>>> {
+    fn run_single_result(name: &str, rows: &[Vec<Value>]) -> Result<Vec<Vec<Value>>> {
         let layout = layout(&["v"], &[Collation::Binary]);
         let mut aggregate = HashAggregate::new(
             Vec::new(),
@@ -2193,14 +2193,14 @@ mod tests {
             Vec::new(),
             TextEncoding::Utf8,
         );
-        aggregate.push(&Batch::from_rows(&rows))?;
+        aggregate.push(&Batch::from_rows(rows))?;
         Ok(aggregate.finish()?.rows())
     }
 
     #[test]
     fn sum_states_pin_shared_numerical_semantics() {
         let value = |name: &str, rows: &[Vec<Value>]| {
-            run_single_result(name, rows.to_vec()).unwrap()[0][0].clone()
+            run_single_result(name, rows).unwrap()[0][0].clone()
         };
         let row = |value: Value| vec![value];
 
@@ -2245,7 +2245,7 @@ mod tests {
 
         // Integer overflow errors until a REAL resets the overflow flag.
         let overflow = [row(Value::Integer(i64::MAX)), row(Value::Integer(1))];
-        assert!(run_single_result("sum", overflow.to_vec()).is_err());
+        assert!(run_single_result("sum", &overflow).is_err());
         let overflow_then_real = [
             row(Value::Integer(i64::MAX)),
             row(Value::Integer(1)),
@@ -2431,7 +2431,7 @@ mod tests {
             vec![Value::Integer(i64::MAX)],
             vec![Value::Integer(1)],
         ];
-        let batch_error = run_single_result("sum", overflow.to_vec()).unwrap_err();
+        let batch_error = run_single_result("sum", &overflow).unwrap_err();
         let raw_error = fold_raw_values(
             vec![spec("sum", column("v"))],
             keyless_layout(),

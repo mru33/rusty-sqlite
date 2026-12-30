@@ -76,19 +76,20 @@ fn rtreenode_accepts_text_blob_coercion() {
     let depth_sql = "SELECT rtreedepth(CAST(X'00010000' AS TEXT));";
     let o = oracle(depth_sql);
     let r = ours(depth_sql);
-    if o.is_ok() || r.is_ok() {
-        failures.push(format!(
-            "SQL: {depth_sql}\n  oracle: {o:?}\n  ours:   {r:?}\n  expected: both error"
-        ));
-    } else {
-        // Also confirm the core message matches.
-        let o_msg = o.as_ref().unwrap_err();
-        let r_msg = r.as_ref().unwrap_err();
-        if !o_msg.contains("Invalid argument to rtreedepth()")
-            || !r_msg.contains("Invalid argument to rtreedepth()")
-        {
+    match (&o, &r) {
+        (Err(o_msg), Err(r_msg)) => {
+            // Also confirm the core message matches.
+            if !o_msg.contains("Invalid argument to rtreedepth()")
+                || !r_msg.contains("Invalid argument to rtreedepth()")
+            {
+                failures.push(format!(
+                    "SQL: {depth_sql}\n  oracle error: {o_msg:?}\n  ours error:   {r_msg:?}"
+                ));
+            }
+        }
+        _ => {
             failures.push(format!(
-                "SQL: {depth_sql}\n  oracle error: {o_msg:?}\n  ours error:   {r_msg:?}"
+                "SQL: {depth_sql}\n  oracle: {o:?}\n  ours:   {r:?}\n  expected: both error"
             ));
         }
     }

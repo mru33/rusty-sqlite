@@ -242,11 +242,10 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     if arg.starts_with('-') {
-                        let shown = if arg.starts_with("--") {
-                            &arg[1..]
-                        } else {
-                            arg.as_str()
-                        };
+                        let shown = arg
+                            .strip_prefix('-')
+                            .filter(|_| arg.starts_with("--"))
+                            .unwrap_or(arg.as_str());
                         errln!(
                             "{program}: Error: unknown option: {shown}\nUse -help for a list of options."
                         );
@@ -6840,7 +6839,10 @@ fn recover_table_rows(pager: &mut Pager, entry: &schema::SchemaEntry) -> rusty_s
                 // The recover output spells blob literals with a capital X and
                 // uppercase hex digits, like the reference shell.
                 Value::Blob(bytes) => {
-                    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+                    let mut hex = String::new();
+                    for byte in bytes {
+                        write!(hex, "{byte:02X}").expect("write to String cannot fail");
+                    }
                     format!("X'{hex}'")
                 }
                 _ => quote_value(value, "NULL"),

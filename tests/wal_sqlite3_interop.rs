@@ -8,7 +8,8 @@
 
 use std::{
     fs,
-    path::PathBuf,
+    io::Write as _,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -31,7 +32,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn wait_for_wal(database: &PathBuf) {
+fn wait_for_wal(database: &Path) {
     let wal = database.with_extension("db-wal");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !wal.exists() {
@@ -56,7 +57,6 @@ fn reads_committed_frames_from_sqlite3_wal_and_keeps_foreign_shm_readonly() {
         .expect("failed to spawn reference sqlite3");
     {
         let stdin = child.stdin.as_mut().expect("stdin piped");
-        use std::io::Write;
         stdin
             .write_all(
                 b"PRAGMA journal_mode=WAL;\n\

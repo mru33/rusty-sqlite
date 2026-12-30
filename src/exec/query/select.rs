@@ -1439,11 +1439,10 @@ pub(in crate::exec) fn try_vector_select(
         let Some((specs, reverse_ties)) = resolve_vector_order_specs(select, &info, pager) else {
             return Ok(None);
         };
-        let (limit, offset) = match row_limits(pager, select) {
-            Ok((Some(limit), offset)) => (limit, offset),
-            // Invalid or unbounded LIMIT/OFFSET falls back to the scalar path,
-            // preserving its exact error and full-sort behavior.
-            _ => return Ok(None),
+        // Invalid or unbounded LIMIT/OFFSET falls back to the scalar path,
+        // preserving its exact error and full-sort behavior.
+        let Ok((Some(limit), offset)) = row_limits(pager, select) else {
+            return Ok(None);
         };
         let mut decode_columns = decode_columns;
         if let Some(columns) = &mut decode_columns {
@@ -1923,18 +1922,18 @@ fn sort_vector_aggregate_rows(
     metas: &[ColumnMeta],
     encoding: TextEncoding,
     rows: &mut [Vec<Value>],
-) -> Result<bool> {
+) -> bool {
     if select.order_by.is_empty() {
-        return Ok(true);
+        return true;
     }
     let mut specs = Vec::with_capacity(select.order_by.len());
     for term in &select.order_by {
         // Only simple output-column references/collate-free terms are handled.
         if matches!(&term.expr, Expr::Collate { .. }) || term.nulls.is_some() {
-            return Ok(false);
+            return false;
         }
         let Some(index) = vector_order_column(select, columns, &term.expr) else {
-            return Ok(false);
+            return false;
         };
         let collation = metas
             .get(index)
@@ -1956,7 +1955,7 @@ fn sort_vector_aggregate_rows(
         }
         std::cmp::Ordering::Equal
     });
-    Ok(true)
+    true
 }
 
 /// Whether `expr` is exactly `count(*)`.
@@ -2199,7 +2198,7 @@ pub(in crate::exec) fn vector_aggregate(
             &metas,
             pager.header().text_encoding,
             &mut rows,
-        )? {
+        ) {
             return Ok(None);
         }
     }
@@ -3049,7 +3048,7 @@ impl JoinModCountGroups {
                     self.add_null();
                 } else if real.is_finite()
                     && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&real)
-                    && (real as i64) as f64 == real
+                    && real.fract() == 0.0
                 {
                     let integer = real as i64;
                     // Keep the first-seen REAL representation for output while
@@ -3458,8 +3457,7 @@ fn try_vector_join_aggregate(
             &output_metas,
             pager.header().text_encoding,
             &mut Vec::new(),
-        )?
-    {
+        ) {
         return Ok(None);
     }
 
@@ -3685,7 +3683,6 @@ fn try_vector_join_aggregate(
                             .as_mut()
                             .expect("direct group accumulator initialized")
                             .add(raw, divisor);
-                        continue;
                     }
                 }
             }
@@ -3837,8 +3834,7 @@ fn try_vector_join_aggregate(
             &output_metas,
             pager.header().text_encoding,
             &mut rows,
-        )?
-    {
+        ) {
         return Ok(None);
     }
     Ok(Some(QueryResult { columns, rows }))
@@ -4141,11 +4137,8 @@ fn index_tie_specs(
 /// reference, possibly wrapped in parentheses or an explicit COLLATE.
 fn vector_order_physical_column(expr: &Expr, info: &TableInfo) -> Option<usize> {
     let mut inner = expr;
-    loop {
-        match inner {
-            Expr::Collate { expr, .. } | Expr::Parenthesized(expr) => inner = expr,
-            _ => break,
-        }
+    while let Expr::Collate { expr, .. } | Expr::Parenthesized(expr) = inner {
+        inner = expr;
     }
     let Expr::Column { table, name } = inner else {
         return None;
@@ -4720,6 +4713,14 @@ fn apply_single_key_update(slot: &mut Value, update: SingleKeyUpdate<'_>) {
     }
 }
 
+/// A raw order comparison: not computed yet, or computed (possibly
+/// yielding no ordering when the raw value cannot be compared directly).
+#[derive(Clone, Copy, PartialEq)]
+enum RawComparison {
+    NotComputed,
+    Computed(Option<Ordering>),
+}
+
 /// Decides whether one borrowed raw order row must be decoded and whether it
 /// still needs an exact decoded comparison against the heap root.
 ///
@@ -4734,21 +4735,21 @@ fn decide_borrowed_order_row(
     specs: &[VectorOrderSpec],
     single_spec: Option<(VectorOrderSpec, usize)>,
     specs_for_column: &[Vec<usize>],
-    raw_comparisons: &mut [Option<Option<Ordering>>],
+    raw_comparisons: &mut [RawComparison],
     encoding: TextEncoding,
     reverse_ties: bool,
 ) -> Result<(bool, bool)> {
     let mut must_decode = !heap_full;
     let mut needs_value_compare = false;
     if let Some((spec, key_field)) = single_spec {
-        let mut raw_ordering: Option<Option<Ordering>> = None;
+        let mut raw_ordering = RawComparison::NotComputed;
         record::visit_fields(payload, decode_targets, |_, raw| {
             if raw.is_text() && !raw.bytes.is_ascii() {
                 std::str::from_utf8(raw.bytes)
                     .map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
             }
             if heap_full && raw.field == key_field {
-                raw_ordering = Some(compare_raw_to_order_key(
+                raw_ordering = RawComparison::Computed(compare_raw_to_order_key(
                     Some(raw),
                     &heap[0].values[spec.column],
                     spec.collation,
@@ -4761,8 +4762,8 @@ fn decide_borrowed_order_row(
         })?;
         if heap_full {
             let ordering = match raw_ordering {
-                Some(ordering) => ordering,
-                None => compare_raw_to_order_key(
+                RawComparison::Computed(ordering) => ordering,
+                RawComparison::NotComputed => compare_raw_to_order_key(
                     None,
                     &heap[0].values[spec.column],
                     spec.collation,
@@ -4788,7 +4789,7 @@ fn decide_borrowed_order_row(
         return Ok((must_decode, needs_value_compare));
     }
     if heap_full {
-        raw_comparisons.fill(None);
+        raw_comparisons.fill(RawComparison::NotComputed);
     }
     record::visit_fields(payload, decode_targets, |_, raw| {
         if raw.is_text() && !raw.bytes.is_ascii() {
@@ -4798,7 +4799,8 @@ fn decide_borrowed_order_row(
         if heap_full {
             for &spec_index in &specs_for_column[raw.field] {
                 let spec = &specs[spec_index];
-                raw_comparisons[spec_index] = Some(compare_raw_to_order_key(
+                raw_comparisons[spec_index] =
+                    RawComparison::Computed(compare_raw_to_order_key(
                     Some(raw),
                     &heap[0].values[spec.column],
                     spec.collation,
@@ -4815,8 +4817,8 @@ fn decide_borrowed_order_row(
         for spec_index in 0..specs.len() {
             let spec = &specs[spec_index];
             let ordering = match raw_comparisons[spec_index] {
-                Some(ordering) => ordering,
-                None => compare_raw_to_order_key(
+                RawComparison::Computed(ordering) => ordering,
+                RawComparison::NotComputed => compare_raw_to_order_key(
                     None,
                     &heap[0].values[spec.column],
                     spec.collation,
@@ -4913,10 +4915,10 @@ fn vector_order_limit_borrowed(
 
     let mut values = vec![Value::Null; layout.columns.len()];
     let mut heap: Vec<VectorTopRow> = Vec::with_capacity(boundary);
-    let mut raw_comparisons: Vec<Option<Option<Ordering>>> = if single_spec.is_some() {
+    let mut raw_comparisons: Vec<RawComparison> = if single_spec.is_some() {
         Vec::new()
     } else {
-        vec![None; specs.len()]
+        vec![RawComparison::NotComputed; specs.len()]
     };
     // When the single ORDER BY key is the only selected column, rows that
     // enter the heap through a raw comparison only need their key stored;

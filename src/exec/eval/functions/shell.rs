@@ -60,9 +60,7 @@ fn parse_int64_text(text: &str) -> i64 {
     }
     if negative {
         let limit = (i64::MAX as u64) + 1;
-        if overflow || value > limit {
-            i64::MIN
-        } else if value == limit {
+        if overflow || value >= limit {
             i64::MIN
         } else {
             -(value as i64)

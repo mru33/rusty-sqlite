@@ -4892,7 +4892,7 @@ fn validate_column_conflict_clauses(tokens: &[Token]) -> Result<()> {
                 index += 1;
                 continue;
             }
-            TokenKind::Keyword(Keyword::Check) => {
+            TokenKind::Keyword(Keyword::Check | Keyword::As) => {
                 allowed_conflict = false;
                 index = skip_parenthesized(tokens, index + 1);
                 continue;
@@ -4909,11 +4909,6 @@ fn validate_column_conflict_clauses(tokens: &[Token]) -> Result<()> {
                 Keyword::Generated | Keyword::Collate | Keyword::References,
             ) => {
                 allowed_conflict = false;
-            }
-            TokenKind::Keyword(Keyword::As) => {
-                allowed_conflict = false;
-                index = skip_parenthesized(tokens, index + 1);
-                continue;
             }
             TokenKind::Keyword(Keyword::On) if is_conflict(index + 1) => {
                 if !allowed_conflict {
@@ -5666,7 +5661,7 @@ mod tests {
                 SelectItem::Expr { expr, .. } => {
                     assert!(matches!(expr, Expr::Literal(Literal::Integer(1))));
                 }
-                _ => panic!("expected expression item"),
+                SelectItem::Wildcard(_) => panic!("expected expression item"),
             },
             _ => panic!("expected select"),
         }

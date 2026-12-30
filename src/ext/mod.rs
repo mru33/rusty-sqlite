@@ -167,7 +167,9 @@ impl TableSchema {
                         true
                     };
                     if is_boundary {
-                        decl_type = decl_type[6..].trim_start().to_owned();
+                        decl_type.drain(..6);
+                        let leading = decl_type.len() - decl_type.trim_start().len();
+                        decl_type.drain(..leading);
                         Hidden::Hidden
                     } else {
                         Hidden::No

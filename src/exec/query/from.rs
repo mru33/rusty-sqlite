@@ -3983,12 +3983,12 @@ fn expr_references_tables(expr: &Expr, tables: &[SourceTable]) -> bool {
     match expr {
         Expr::Column { table, name } => {
             if let Some(qualifier) = table {
-                let (skip, qualifier) = eval::outer_column_table(qualifier);
+                let (skip, explicit_table) = eval::outer_column_table(qualifier);
                 if skip != 0 {
                     return false;
                 }
                 return tables.iter().any(|source| {
-                    source.name.eq_ignore_ascii_case(qualifier)
+                    source.name.eq_ignore_ascii_case(explicit_table)
                         || qualifier
                             .rsplit('.')
                             .next()
@@ -5059,22 +5059,22 @@ fn on_references_later_tables(
 /// references on outer joins or joins accompanied by RIGHT/FULL joins.
 fn defer_forward_on(
     pager: &mut Pager,
-    tables_ref: &[TableRef],
+    planned_tables: &[TableRef],
     position: usize,
-    table_ref: &TableRef,
+    join_ref: &TableRef,
     joined: &[SourceTable],
     right: &[SourceTable],
     has_right_or_full: bool,
     deferred: &mut Vec<Expr>,
 ) -> Result<Option<TableRef>> {
-    let Some(on) = join_on(table_ref) else {
+    let Some(on) = join_on(join_ref) else {
         return Ok(None);
     };
-    if !on_references_later_tables(pager, tables_ref, position, on, joined, right) {
+    if !on_references_later_tables(pager, planned_tables, position, on, joined, right) {
         return Ok(None);
     }
     if matches!(
-        table_ref.join,
+        join_ref.join,
         JoinKind::Left | JoinKind::Right | JoinKind::Full
     ) || has_right_or_full
     {
@@ -5084,7 +5084,7 @@ fn defer_forward_on(
         });
     }
     deferred.push(on.clone());
-    let mut modified = table_ref.clone();
+    let mut modified = join_ref.clone();
     modified.constraint = JoinConstraint::None;
     modified.on = None;
     Ok(Some(modified))
@@ -5287,19 +5287,19 @@ pub(in crate::exec) fn load_from_hinted(
             } else {
                 None
             };
-            let table_ref = qualified_ref.as_ref().unwrap_or(table_ref);
+            let effective_ref = qualified_ref.as_ref().unwrap_or(table_ref);
             let deferred_ref = defer_forward_on(
                 pager,
                 &tables_ref,
                 position,
-                table_ref,
+                effective_ref,
                 &source.tables,
                 std::slice::from_ref(&right_meta),
                 has_right_or_full,
                 &mut deferred_on,
             )?;
-            let table_ref = deferred_ref.as_ref().unwrap_or(table_ref);
-            let pairs = using_pairs(table_ref, &source.tables, &right_meta, left_width)?;
+            let effective_ref = deferred_ref.as_ref().unwrap_or(effective_ref);
+            let pairs = using_pairs(effective_ref, &source.tables, &right_meta, left_width)?;
             let probe = if probe_safe {
                 let probe_filter = if filter.is_some() && position + 1 < tables_ref.len() {
                     match later_source_tables(pager, &tables_ref, position) {
@@ -5310,14 +5310,14 @@ pub(in crate::exec) fn load_from_hinted(
                     filter.cloned()
                 };
                 probe_for_join(
-                    table_ref,
+                    effective_ref,
                     &info,
                     &source.tables,
                     &pairs,
                     left_width,
                     probe_filter.as_ref(),
                 )
-                .filter(|(left_exprs, _)| probe_covers_on(table_ref, &info, left_exprs))
+                .filter(|(left_exprs, _)| probe_covers_on(effective_ref, &info, left_exprs))
             } else {
                 None
             };
@@ -5328,7 +5328,7 @@ pub(in crate::exec) fn load_from_hinted(
                         source,
                         &info,
                         &left_exprs,
-                        table_ref.join == JoinKind::Left,
+                        effective_ref.join == JoinKind::Left,
                         outer,
                         needed,
                     )?,
@@ -5338,11 +5338,11 @@ pub(in crate::exec) fn load_from_hinted(
                         &info,
                         &lookup,
                         &left_exprs,
-                        table_ref.join == JoinKind::Left,
+                        effective_ref.join == JoinKind::Left,
                         outer,
                     )?,
                 };
-                apply_merges(&mut source.tables, &pairs, table_ref.join);
+                apply_merges(&mut source.tables, &pairs, effective_ref.join);
                 continue;
             }
             let constant_filter = constants[original_index].as_ref();
@@ -5356,7 +5356,7 @@ pub(in crate::exec) fn load_from_hinted(
                     JoinReserve::default(),
                 )
             })?;
-            source = join(source, right, table_ref, outer, pager)?;
+            source = join(source, right, effective_ref, outer, pager)?;
         } else {
             if function_call(table_ref).is_some_and(|(_, args, _)| {
                 function_args_reference_tables(args, &source.tables)
@@ -5381,19 +5381,19 @@ pub(in crate::exec) fn load_from_hinted(
             } else {
                 None
             };
-            let table_ref = qualified_ref.as_ref().unwrap_or(table_ref);
+            let effective_ref = qualified_ref.as_ref().unwrap_or(table_ref);
             let deferred_ref = defer_forward_on(
                 pager,
                 &tables_ref,
                 position,
-                table_ref,
+                effective_ref,
                 &source.tables,
                 &right.tables,
                 has_right_or_full,
                 &mut deferred_on,
             )?;
-            let table_ref = deferred_ref.as_ref().unwrap_or(table_ref);
-            source = join(source, right, table_ref, outer, pager)?;
+            let effective_ref = deferred_ref.as_ref().unwrap_or(effective_ref);
+            source = join(source, right, effective_ref, outer, pager)?;
         }
     }
     apply_deferred_on(&mut source, &deferred_on, outer, pager)?;

@@ -158,6 +158,33 @@ macro_rules! for_rows {
     };
 }
 
+/// Sets `out` at every row in `rows` to `value`.
+fn fill_rows(rows: Rows<'_>, out: &mut [Truth], value: Truth) {
+    match rows {
+        Rows::All(len) => out[..len].fill(value),
+        Rows::Some(indices) => {
+            for &row in indices {
+                out[row] = value;
+            }
+        }
+    }
+}
+
+/// Appends every row in `rows` whose current truth value is not `decided`.
+fn collect_undecided(rows: Rows<'_>, out: &[Truth], decided: Truth, pending: &mut Vec<usize>) {
+    match rows {
+        Rows::All(len) => pending.extend(
+            out[..len]
+                .iter()
+                .enumerate()
+                .filter_map(|(row, value)| (*value != decided).then_some(row)),
+        ),
+        Rows::Some(indices) => {
+            pending.extend(indices.iter().copied().filter(|&row| out[row] != decided));
+        }
+    }
+}
+
 /// Reusable per-thread buffers for filter evaluation.
 #[derive(Default)]
 struct FilterScratch {
@@ -174,7 +201,7 @@ fn take_buffer<T>(pool: &mut Vec<Vec<T>>, depth: usize) -> Vec<T> {
     std::mem::take(&mut pool[depth])
 }
 
-fn put_buffer<T>(pool: &mut Vec<Vec<T>>, depth: usize, mut buffer: Vec<T>) {
+fn put_buffer<T>(pool: &mut [Vec<T>], depth: usize, mut buffer: Vec<T>) {
     buffer.clear();
     pool[depth] = buffer;
 }
@@ -760,9 +787,7 @@ impl Predicate {
         match self {
             Self::And(parts) => {
                 let Some((first, rest)) = parts.split_first() else {
-                    for_rows!(rows, |row| {
-                        out[row] = Truth::True;
-                    });
+                    fill_rows(rows, out, Truth::True);
                     return Ok(());
                 };
                 first.eval_rows(
@@ -780,11 +805,7 @@ impl Predicate {
                 }
                 let mut pending = take_buffer(pending_buffers, depth);
                 pending.clear();
-                for_rows!(rows, |row| {
-                    if out[row] != Truth::False {
-                        pending.push(row);
-                    }
-                });
+                collect_undecided(rows, out, Truth::False, &mut pending);
                 if !pending.is_empty() {
                     eval_and_rest(
                         rest,
@@ -802,9 +823,7 @@ impl Predicate {
             }
             Self::Or(parts) => {
                 let Some((first, rest)) = parts.split_first() else {
-                    for_rows!(rows, |row| {
-                        out[row] = Truth::False;
-                    });
+                    fill_rows(rows, out, Truth::False);
                     return Ok(());
                 };
                 first.eval_rows(
@@ -822,11 +841,7 @@ impl Predicate {
                 }
                 let mut pending = take_buffer(pending_buffers, depth);
                 pending.clear();
-                for_rows!(rows, |row| {
-                    if out[row] != Truth::True {
-                        pending.push(row);
-                    }
-                });
+                collect_undecided(rows, out, Truth::True, &mut pending);
                 if pending.is_empty() {
                     put_buffer(pending_buffers, depth, pending);
                     return Ok(());
@@ -847,17 +862,11 @@ impl Predicate {
                         partial_buffers,
                         depth + 1,
                     )?;
-                    let mut write = 0;
-                    for read in 0..pending.len() {
-                        let row = pending[read];
+                    pending.retain(|&row| {
                         let combined = or_truth(out[row], partial[row]);
                         out[row] = combined;
-                        if combined != Truth::True {
-                            pending[write] = row;
-                            write += 1;
-                        }
-                    }
-                    pending.truncate(write);
+                        combined != Truth::True
+                    });
                     if pending.is_empty() {
                         break;
                     }
@@ -876,9 +885,18 @@ impl Predicate {
                     partial_buffers,
                     depth + 1,
                 )?;
-                for_rows!(rows, |row| {
-                    out[row] = out[row].not();
-                });
+                match rows {
+                    Rows::All(len) => {
+                        for slot in &mut out[..len] {
+                            *slot = slot.not();
+                        }
+                    }
+                    Rows::Some(indices) => {
+                        for &row in indices {
+                            out[row] = out[row].not();
+                        }
+                    }
+                }
             }
             _ => {
                 debug_assert!(self.is_leaf());
@@ -1567,11 +1585,11 @@ mod tests {
             let compiled = Filter::compile(&parse_filter(sql), &layout);
             let prefilter = compiled.prefilter(&layout).unwrap();
             let truth = compiled.evaluate(&batch, &layout).unwrap();
-            for row in 0..batch.len() {
+            for (row, &truth_value) in truth.iter().enumerate() {
                 let payload = encode(&batch_row_values(&batch, row));
                 let kept = prefilter.matches(&payload, TextEncoding::Utf8).unwrap();
                 assert!(
-                    !(truth[row] == Truth::True && !kept),
+                    truth_value != Truth::True || kept,
                     "false negative for {sql} on row {row}"
                 );
             }
@@ -1595,14 +1613,10 @@ mod tests {
             let compiled = Filter::compile(&parse_filter(sql), &layout);
             let prefilter = compiled.prefilter(&layout).unwrap();
             let truth = compiled.evaluate(&exact_batch, &layout).unwrap();
-            for row in 0..exact_batch.len() {
+            for (row, &truth_value) in truth.iter().enumerate() {
                 let payload = encode(&batch_row_values(&exact_batch, row));
                 let kept = prefilter.matches(&payload, TextEncoding::Utf8).unwrap();
-                assert_eq!(
-                    kept,
-                    truth[row] == Truth::True,
-                    "mismatch for {sql} on row {row}"
-                );
+                assert_eq!(kept, truth_value == Truth::True, "mismatch for {sql} on row {row}");
             }
         }
     }

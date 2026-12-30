@@ -148,10 +148,10 @@ fn read_journal_header(
 /// declared sector size is therefore what decides whether the header reached
 /// the disk in full; a journal whose header cannot be read at all is held to
 /// the larger default, as before.
-fn durable_header_bytes(journal: &mut File, journal_len: u64, page_size_hint: u32) -> Result<u64> {
+fn durable_header_bytes(journal: &mut File, journal_len: u64, page_size_hint: u32) -> u64 {
     match read_journal_header(journal, 0, journal_len, page_size_hint) {
-        Ok(Some(header)) => Ok(u64::from(header.sector_size)),
-        _ => Ok(u64::from(JOURNAL_SECTOR_SIZE)),
+        Ok(Some(header)) => u64::from(header.sector_size),
+        _ => u64::from(JOURNAL_SECTOR_SIZE),
     }
 }
 
@@ -278,7 +278,7 @@ pub(super) fn recover_hot_journal(file: &mut File, path: &Path) -> Result<()> {
     let mut journal = File::open(&journal_path)?;
     // A journal whose header sector never reached the disk in full has no
     // durable header. The sector size is the one the writer declared.
-    if journal_len <= durable_header_bytes(&mut journal, journal_len, page_size_hint)? {
+    if journal_len <= durable_header_bytes(&mut journal, journal_len, page_size_hint) {
         drop(journal);
         discard_journal(&journal_path);
         return Ok(());

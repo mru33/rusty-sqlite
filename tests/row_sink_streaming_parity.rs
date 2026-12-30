@@ -488,14 +488,6 @@ fn sink_errors_propagate_and_preserve_transaction_state() {
 
 #[test]
 fn interrupt_and_progress_parity() {
-    let mut pager = Pager::open_memory().unwrap();
-    execute_all(
-        &mut pager,
-        "CREATE TABLE t(id INTEGER PRIMARY KEY);
-         INSERT INTO t VALUES (1), (2), (3);",
-    )
-    .unwrap();
-
     fn aborting_control(use_progress: bool) -> ExecControl {
         ExecControl {
             interrupted: Box::new(move || !use_progress),
@@ -508,6 +500,15 @@ fn interrupt_and_progress_parity() {
             countdown: 0,
         }
     }
+
+    let mut pager = Pager::open_memory().unwrap();
+    execute_all(
+        &mut pager,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY);
+         INSERT INTO t VALUES (1), (2), (3);",
+    )
+    .unwrap();
+
 
     for use_progress in [false, true] {
         let label = if use_progress {

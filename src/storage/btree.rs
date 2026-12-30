@@ -605,7 +605,7 @@ fn validate_table_leaf_page(
         cache.push(entry);
         Some(cells)
     });
-    if let Some(Some(cells)) = cached_cells {
+    if let Some(cells) = cached_cells.flatten() {
         return Ok(cells);
     }
     let cells = Rc::new(header.validate_table_leaf_cells(page.as_slice(), usable)?);
@@ -1248,13 +1248,10 @@ impl<'p> Cursor<'p> {
                         Some(Frame::Leaf { page, .. }) => page.as_slice(),
                         _ => unreachable!("table leaf pointer always has a leaf frame"),
                     };
-                    let cell_bytes = match page_bytes.get(pointer..) {
-                        Some(bytes) => bytes,
-                        None => {
-                            return Some(Err(Error::InvalidDatabase(
-                                "cell pointer out of range",
-                            )));
-                        }
+                    let Some(cell_bytes) = page_bytes.get(pointer..) else {
+                        return Some(Err(Error::InvalidDatabase(
+                            "cell pointer out of range",
+                        )));
                     };
                     return Some(read_table_leaf_cell_ref(
                         self.pager,

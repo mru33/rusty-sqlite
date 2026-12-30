@@ -339,12 +339,13 @@ fn is_text_serial_type(serial_type: u64) -> bool {
     serial_type >= 13 && serial_type % 2 == 1
 }
 
+/// Serial type and body range of each of the three fields of a dense record.
+type DenseThreeFields<'a> = [(u64, &'a [u8]); 3];
+
 /// Parses the three one-byte serial types and body ranges of a compact
 /// three-field record, or returns `None` when the record has another shape.
 #[inline]
-fn dense_three_fields(
-    payload: &[u8],
-) -> Result<Option<[(u64, &[u8]); 3]>> {
+fn dense_three_fields(payload: &[u8]) -> Result<Option<DenseThreeFields<'_>>> {
     if payload.len() < 4
         || payload[0] != 4
         || payload[1] >= 0x80
@@ -2792,7 +2793,7 @@ mod tests {
         let mut like = RecordPrefilter::new();
         assert!(like.add_like_prefix(0, "x"));
         // Field 0 is text "a" (serial 15), field 1 is truncated integer.
-        let payload = manual_record(&[15, 6], &[b'a']);
+        let payload = manual_record(&[15, 6], b"a");
         let error = like.matches(&payload, TextEncoding::Utf8).unwrap_err();
         assert!(matches!(
             error,

@@ -1199,13 +1199,13 @@ mod tests {
 
         let mut spec = ScanSpec::new(root, 12);
         spec.batch_rows = 3;
-        let rows = drain(&mut TableScan::new(spec), &mut pager).unwrap();
+        let drained = drain(&mut TableScan::new(spec), &mut pager).unwrap();
         let nulls = vec![Value::Null; 12];
         let mut row3_expected = vec![Value::Null; 12];
         row3_expected[0] = Value::Text(String::new());
         row3_expected[1] = Value::Blob(Vec::new());
         assert_eq!(
-            rows,
+            drained,
             vec![
                 vec![
                     Value::Null,
@@ -1231,12 +1231,12 @@ mod tests {
         let mut spec = ScanSpec::new(root, 12);
         spec.decode_columns = Some(vec![10, 11]);
         spec.batch_rows = 2;
-        let rows = drain(&mut TableScan::new(spec), &mut pager).unwrap();
+        let drained = drain(&mut TableScan::new(spec), &mut pager).unwrap();
         let mut row1_expected = nulls.clone();
         row1_expected[10] = Value::Text("héllo".to_owned());
         row1_expected[11] = Value::Blob(vec![1, 2, 3]);
         assert_eq!(
-            rows,
+            drained,
             vec![row1_expected, nulls.clone(), nulls.clone(), nulls]
         );
     }

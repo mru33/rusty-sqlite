@@ -1111,12 +1111,11 @@ fn run_hash_join(
     let mut rows = Vec::new();
     let mut right_matched = vec![false; right_rows.len()];
     for left_row in left_rows {
-        let matches = row_hash_key(left_row, terms, JoinKeySide::Left, left_tables)
+        let candidate_indices = row_hash_key(left_row, terms, JoinKeySide::Left, left_tables)
             .and_then(|key| index.get(&key))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .map_or(&[][..], Vec::as_slice);
         let mut matched = false;
-        for &right_index in matches {
+        for &right_index in candidate_indices {
             let right_row = &right_rows[right_index];
             let mut values = left_row.values.clone();
             values.extend(right_row.values.iter().cloned());

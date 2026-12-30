@@ -2087,10 +2087,10 @@ fn push_i64(out: &mut Vec<u8>, number: i64) {
 /// can never be control bytes.
 #[inline]
 fn first_control_byte(bytes: &[u8]) -> Option<usize> {
-    let mut chunks = bytes.chunks_exact(8);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
     let mut offset = 0usize;
-    for chunk in &mut chunks {
-        let word = u64::from_ne_bytes(chunk.try_into().expect("eight-byte chunk"));
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
         if (word.wrapping_sub(0x2020_2020_2020_2020) & !word & 0x8080_8080_8080_8080) != 0 {
             return chunk
                 .iter()
@@ -2099,8 +2099,7 @@ fn first_control_byte(bytes: &[u8]) -> Option<usize> {
         }
         offset += 8;
     }
-    chunks
-        .remainder()
+    remainder
         .iter()
         .position(|&byte| byte <= 0x1f)
         .map(|position| offset + position)
@@ -4115,18 +4114,22 @@ mod tests {
 
     #[test]
     fn list_row_renderer_uses_state_null_and_separators() {
-        let mut state = ModeState::default();
-        state.nullvalue = "NULL".to_owned();
-        state.col_separator = ",".to_owned();
-        state.row_separator = ";".to_owned();
+        let state = ModeState {
+            nullvalue: "NULL".to_owned(),
+            col_separator: ",".to_owned(),
+            row_separator: ";".to_owned(),
+            ..Default::default()
+        };
         let columns = vec!["a".to_owned(), "b".to_owned()];
         let mut renderer = ListRowRenderer::new(&state);
         renderer.begin(&columns);
         renderer.push_row(&[Value::Null, Value::Text("v".into())]);
         assert_eq!(renderer.out, b"NULL,v;");
 
-        let mut state = ModeState::default();
-        state.row_separator = ";".to_owned();
+        let state = ModeState {
+            row_separator: ";".to_owned(),
+            ..Default::default()
+        };
         let columns = vec!["a".to_owned()];
         let mut renderer = ListRowRenderer::new(&state);
         renderer.begin(&columns);

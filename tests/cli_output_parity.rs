@@ -439,11 +439,11 @@ fn blob_rendering_matches_reference() {
 
 #[test]
 fn large_output_matches_reference() {
+    const ROWS: usize = 1200;
     if !reference_available() {
         eprintln!("skipping: reference sqlite3 not found");
         return;
     }
-    const ROWS: usize = 1200;
     let dir = temp_dir("large");
     let db = dir.join("large.db");
 
@@ -466,11 +466,7 @@ fn large_output_matches_reference() {
     let reference_stdin = run_stdin(REFERENCE_SHELL, &db, &stdin_script);
     assert_same_outcome("large list via stdin", &ours_stdin, &reference_stdin);
     assert_eq!(
-        ours_stdin
-            .stdout
-            .iter()
-            .filter(|&&byte| byte == b'\n')
-            .count(),
+        ours_stdin.stdout.split(|byte| *byte == b'\n').count() - 1,
         ROWS
     );
     assert!(ours_stdin.stdout.len() > 20_000);
@@ -485,11 +481,7 @@ fn large_output_matches_reference() {
     let reference_csv = run_stdin(REFERENCE_SHELL, &db, &csv_script);
     assert_same_outcome("large csv", &ours_csv, &reference_csv);
     assert_eq!(
-        ours_csv
-            .stdout
-            .iter()
-            .filter(|&&byte| byte == b'\n')
-            .count(),
+        ours_csv.stdout.split(|byte| *byte == b'\n').count() - 1,
         ROWS + 1
     );
     assert!(ours_csv.stdout.starts_with(b"id,label,weight\r\n"));

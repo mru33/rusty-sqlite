@@ -124,24 +124,23 @@ impl KeyInfo {
     /// Compares two encoded records.
     #[must_use]
     pub fn compare_records(&self, left: &[u8], right: &[u8]) -> Ordering {
-        match (
+        if let (Ok(left), Ok(right)) = (
             record::parse_with(left, self.encoding),
             record::parse_with(right, self.encoding),
         ) {
-            (Ok(left), Ok(right)) => self.compare_values(&left, &right),
+            self.compare_values(&left, &right)
+        } else {
             // Overflow-truncated records fall back to a byte comparison.
             // For a single DESC BINARY field, reverse the byte order so the
             // fallback preserves the key's direction.
-            _ => {
-                let ord = left.cmp(right);
-                if self.fields.len() == 1
-                    && self.fields[0].descending
-                    && self.fields[0].collation == Collation::Binary
-                {
-                    ord.reverse()
-                } else {
-                    ord
-                }
+            let ord = left.cmp(right);
+            if self.fields.len() == 1
+                && self.fields[0].descending
+                && self.fields[0].collation == Collation::Binary
+            {
+                ord.reverse()
+            } else {
+                ord
             }
         }
     }
