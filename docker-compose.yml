@@ -14,6 +14,9 @@ services:
       CARGO_HOME: /usr/local/cargo
       RUSTUP_HOME: /usr/local/rustup
       CARGO_TERM_COLOR: always
+      # The crate is large and release LTO is memory-heavy; cap rustc/codegen
+      # parallelism so Docker Desktop's WSL VM does not balloon on small hosts.
+      CARGO_BUILD_JOBS: "2"
     volumes:
       # The checkout itself; edits on the host are visible immediately.
       - .:/work

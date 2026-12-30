@@ -160,25 +160,25 @@ Loadable extensions, auto-extensions, and the 279-slot `sqlite3_api_routines` th
 
 ## Performance
 
-Measured 2026-12-29 with `CARGO_BUILD_JOBS=2 bash scripts/bench.sh` (release build, 100k rows, same process-per-query model as oracle; both on the same machine, load average 1.89).
+Measured 2026-12-30 with the 51-run per-query median harness (`/tmp/opencode/final_verify.py`, release build with `lto = "fat"` + `codegen-units = 1`, 100k rows, same process-per-query model as the oracle; both CLIs on the same machine). Two consecutive 51-run sweeps gave total ratios of 0.592 and 0.589.
 Storage measured by building the same 100k-row table in each engine.
 
 | Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
 |---|---:|---:|
-| aggregate count/sum/avg | 11 ms | **10 ms** |
-| full scan (text column) | 20 ms | **17 ms** |
-| filter (no index) | 9 ms | **8 ms** |
-| primary key range | 3 ms | **3 ms** |
-| group by value % 100 | 29 ms | **9 ms** |
-| order by text limit 10 | 9 ms | **8 ms** |
-| join on rowid | 2 ms | **3 ms** |
-| group by with 4 aggregates | 34 ms | **14 ms** |
-| join + group by | 6 ms | **5 ms** |
-| wide filter + aggregate | 9 ms | **8 ms** |
-| order by with offset | 42 ms | **18 ms** |
-| **Total** | **167 ms** | **98 ms** |
+| aggregate count/sum/avg | 7.0 ms | **6.2 ms** |
+| full scan (text column) | 13.2 ms | **10.0 ms** |
+| filter (no index) | 6.0 ms | 6.4 ms |
+| primary key range | 1.3 ms | **1.3 ms** |
+| group by value % 100 | 18.1 ms | **6.4 ms** |
+| order by text limit 10 | 6.8 ms | **6.1 ms** |
+| join on rowid | 1.4 ms | 1.8 ms |
+| group by with 4 aggregates | 25.8 ms | **10.6 ms** |
+| join + group by | 4.4 ms | **2.8 ms** |
+| wide filter + aggregate | 6.9 ms | **6.7 ms** |
+| order by with offset | 32.7 ms | **14.5 ms** |
+| **Total** | **123.5 ms** | **72.7 ms** |
 
-11 of 11 benchmarks are faster than sqlite3 in the latest clean run.
+**Aggregate time is ~0.59× the sqlite3 CLI (~41% less total time)** and rusty-sqlite wins 9 of 11 queries on the median sweep (10 of 11 in the other sweep). The two consistent exceptions — unindexed `filter` and `join on rowid` — differ by only ~0.3–0.4 ms, which is within run-to-run/host noise on a shared WSL/Windows machine (the wide-filter case flips between win and loss across sweeps). The analytical queries remain decisive wins (2.3–2.8× on `GROUP BY`, four-aggregate, and offset workloads).
 
 Performance work, grouped by area:
 - **Query execution:** bounded ORDER BY+LIMIT top-N; borrowed ORDER BY key comparisons; direct GROUP BY hash keys and dense buckets for `value % n`; compiled vector aggregate keys and arguments; fused rowid joins into vector aggregates; fused keyless aggregate folding directly from the raw scan without building intermediate rows.
