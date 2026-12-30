@@ -4452,31 +4452,17 @@ fn vector_order_limit(
     // makes is proven: no filter, UTF-8 text, BINARY collations, direct column
     // output, no defaults or REAL-affinity conversion, and no decoded rowid
     // alias columns. Anything else keeps the existing batch path.
-    let borrowed_order_keys = boundary > 0
-        && boundary <= MAX_HEAP_WINDOW
-        && input.filter.is_none()
-        && select.filter.is_none()
-        && encoding == TextEncoding::Utf8
-        && specs.iter().all(|spec| spec.collation == Collation::Binary)
-        && expressions
-            .iter()
-            .all(|expr| vector_direct_column(expr, layout).is_some())
-        && info.defaults.is_empty()
-        && !info.without_rowid
-        && layout
-            .affinities
-            .iter()
-            .all(|affinity| *affinity != Affinity::Real)
-        && specs.iter().all(|spec| {
-            spec.column < layout.columns.len()
-                && decode_columns.is_none_or(|columns| columns.contains(&spec.column))
-        })
-        && match decode_columns {
-            Some(columns) => columns.iter().all(|&column| {
-                column < layout.columns.len() && !info.alias_indices.contains(&column)
-            }),
-            None => info.alias_indices.is_empty(),
-        };
+    let borrowed_order_keys = borrowed_order_keys_eligible(
+        boundary,
+        input.filter.is_none(),
+        select.filter.is_none(),
+        encoding,
+        specs,
+        &expressions,
+        info,
+        layout,
+        decode_columns,
+    );
     if borrowed_order_keys {
         return Ok(Some(vector_order_limit_borrowed(
             pager,
@@ -5341,6 +5327,47 @@ fn rewrite_join_case(
 }
 
 
+
+
+/// Checks every assumption required by the borrowed raw-key ORDER BY heap.
+#[allow(clippy::too_many_arguments)]
+fn borrowed_order_keys_eligible(
+    boundary: usize,
+    no_input_filter: bool,
+    no_select_filter: bool,
+    encoding: TextEncoding,
+    specs: &[VectorOrderSpec],
+    expressions: &[Expr],
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    decode_columns: Option<&[usize]>,
+) -> bool {
+    boundary > 0
+        && boundary <= 1024
+        && no_input_filter
+        && no_select_filter
+        && encoding == TextEncoding::Utf8
+        && specs.iter().all(|spec| spec.collation == Collation::Binary)
+        && expressions
+            .iter()
+            .all(|expr| vector_direct_column(expr, layout).is_some())
+        && info.defaults.is_empty()
+        && !info.without_rowid
+        && layout
+            .affinities
+            .iter()
+            .all(|affinity| *affinity != Affinity::Real)
+        && specs.iter().all(|spec| {
+            spec.column < layout.columns.len()
+                && decode_columns.is_none_or(|columns| columns.contains(&spec.column))
+        })
+        && match decode_columns {
+            Some(columns) => columns.iter().all(|&column| {
+                column < layout.columns.len() && !info.alias_indices.contains(&column)
+            }),
+            None => info.alias_indices.is_empty(),
+        }
+}
 
 /// Inserts every accepted row of one batch into the bounded top-N heap,
 /// returning the advanced sequence counter.
