@@ -3784,6 +3784,47 @@ pub(in crate::exec) struct LoadHints<'a> {
     needed: Option<&'a NeededColumns>,
 }
 
+
+/// Loads a plain table (or pragma table-valued function), honoring an explicit
+/// index choice and routing to the table's owning database.
+fn load_named_table_source(
+    pager: &mut Pager,
+    table_ref: &TableRef,
+    filter: Option<&Expr>,
+    order: &[(Expr, bool)],
+    needed: Option<&NeededColumns>,
+    reserve: JoinReserve,
+) -> Result<Source> {
+    let name = table_ref.table_name().unwrap_or_default();
+    if table_ref.schema.is_none()
+        && name
+            .get(.."pragma_".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pragma_"))
+    {
+        if let Some(result) = crate::exec::pragma::table_valued(pager, name, &[])? {
+            return Ok(pragma_source(
+                result,
+                table_ref.alias.as_deref().unwrap_or(name),
+            ));
+        }
+        return Err(Error::TableNotFound(name.to_owned()));
+    }
+    if let Some(IndexChoice::Index(index)) = &table_ref.indexed_by {
+        let entries = schema::load(pager)?;
+        if !entries.iter().any(|entry| {
+            entry.kind == "index"
+                && entry.name.eq_ignore_ascii_case(index)
+                && entry.table_name.eq_ignore_ascii_case(name)
+        }) {
+            return Err(Error::Message(format!("no such index: {index}")));
+        }
+    }
+    let target = resolve_table_database(pager, table_ref.schema.as_deref(), name)?;
+    with_database(pager, target, |sub| {
+        load_table(sub, table_ref, filter, order, needed, reserve)
+    })
+}
+
 pub(in crate::exec) fn load_source(
     pager: &mut Pager,
     table_ref: &TableRef,
@@ -3796,34 +3837,7 @@ pub(in crate::exec) fn load_source(
     let LoadHints { order, needed } = hints;
     match &table_ref.source {
         TableSource::Table(_) => {
-            let name = table_ref.table_name().unwrap_or_default();
-            if table_ref.schema.is_none()
-                && name
-                    .get(.."pragma_".len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pragma_"))
-            {
-                if let Some(result) = crate::exec::pragma::table_valued(pager, name, &[])? {
-                    return Ok(pragma_source(
-                        result,
-                        table_ref.alias.as_deref().unwrap_or(name),
-                    ));
-                }
-                return Err(Error::TableNotFound(name.to_owned()));
-            }
-            if let Some(IndexChoice::Index(index)) = &table_ref.indexed_by {
-                let entries = schema::load(pager)?;
-                if !entries.iter().any(|entry| {
-                    entry.kind == "index"
-                        && entry.name.eq_ignore_ascii_case(index)
-                        && entry.table_name.eq_ignore_ascii_case(name)
-                }) {
-                    return Err(Error::Message(format!("no such index: {index}")));
-                }
-            }
-            let target = resolve_table_database(pager, table_ref.schema.as_deref(), name)?;
-            with_database(pager, target, |sub| {
-                load_table(sub, table_ref, filter, order, needed, reserve)
-            })
+            load_named_table_source(pager, table_ref, filter, order, needed, reserve)
         }
         // The outer query applies WHERE after the FROM clause; pushing it
         // into the subquery could change LIMIT semantics.
