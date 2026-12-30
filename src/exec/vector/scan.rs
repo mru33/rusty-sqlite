@@ -586,37 +586,15 @@ impl TableScan {
             Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
             None => TableCursor::new(pager, self.spec.root)?,
         };
-        let mut visited = 0usize;
-        let mut kept = 0usize;
-        loop {
-            let Some(row) = cursor.next_row_ref() else {
-                self.done = true;
-                break;
-            };
-            let (rowid, payload) = row?;
-            if let Some(end) = self.spec.end
-                && rowid > end
-            {
-                self.done = true;
-                break;
-            }
-            visited += 1;
-            let payload = payload.as_ref();
-            if let Some(prefilter) = prefilter {
-                if !validate_and_exact_prefilter(
-                    payload,
-                    &targets,
-                    prefilter,
-                    encoding,
-                    prefilter_column_count,
-                )? {
-                    continue;
-                }
-            } else {
-                record::visit_fields(payload, &[], |_, _| Ok(()))?;
-            }
-            kept += 1;
-        }
+        let (visited, kept) = count_cursor_rows(
+            &mut cursor,
+            self.spec.end,
+            prefilter,
+            &targets,
+            prefilter_column_count,
+            encoding,
+        )?;
+        self.done = true;
         if !self.spec.name.is_empty() {
             pager.record_scan(
                 &self.spec.name,
@@ -2525,3 +2503,47 @@ mod tests {
         );
     }
 }
+
+
+/// Walks a table cursor over the requested rowid range, counting rows that
+/// pass the exact prefilter (or validating records when none is present).
+fn count_cursor_rows(
+    cursor: &mut TableCursor<'_>,
+    end: Option<i64>,
+    prefilter: Option<&RecordPrefilter>,
+    targets: &[FieldTarget],
+    prefilter_column_count: usize,
+    encoding: TextEncoding,
+) -> Result<(usize, usize)> {
+    let mut visited = 0usize;
+    let mut kept = 0usize;
+    loop {
+        let Some(row) = cursor.next_row_ref() else {
+            break;
+        };
+        let (rowid, payload) = row?;
+        if let Some(end) = end
+            && rowid > end
+        {
+            break;
+        }
+        visited += 1;
+        let payload = payload.as_ref();
+        if let Some(prefilter) = prefilter {
+            if !validate_and_exact_prefilter(
+                payload,
+                targets,
+                prefilter,
+                encoding,
+                prefilter_column_count,
+            )? {
+                continue;
+            }
+        } else {
+            record::visit_fields(payload, &[], |_, _| Ok(()))?;
+        }
+        kept += 1;
+    }
+    Ok((visited, kept))
+}
+
