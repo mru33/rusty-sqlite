@@ -4501,9 +4501,10 @@ fn vector_order_limit(
 
     // Larger windows: keep only the referenced columns column-wise, then
     // partition/select the requested sorted window.
-    let needed_columns: Vec<usize> = decode_columns
-        .map(<[usize]>::to_vec)
-        .unwrap_or_else(|| (0..layout.columns.len()).collect());
+    let needed_columns: Vec<usize> = decode_columns.map_or_else(
+        || (0..layout.columns.len()).collect(),
+        <[usize]>::to_vec,
+    );
     let (collected, row_count) =
         collect_column_window(&mut input, pager, &needed_columns)?;
     let spec_slots = order_spec_slots(specs, &needed_columns);
