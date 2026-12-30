@@ -201,6 +201,16 @@ struct RestScratch<'a> {
     depth: usize,
 }
 
+impl<'a> RestScratch<'a> {
+    fn reborrow(
+        pending_buffers: &'a mut Vec<Vec<usize>>,
+        partial_buffers: &'a mut Vec<Vec<Truth>>,
+        depth: usize,
+    ) -> Self {
+        Self { pending_buffers, partial_buffers, depth }
+    }
+}
+
 fn take_buffer<T>(pool: &mut Vec<Vec<T>>, depth: usize) -> Vec<T> {
     while pool.len() <= depth {
         pool.push(Vec::new());
@@ -364,11 +374,7 @@ impl Filter {
                 }
             })?;
             if !rest.is_empty() && !active.is_empty() {
-                let mut rest_scratch = RestScratch {
-                    pending_buffers: &mut *pending,
-                    partial_buffers: &mut *partial,
-                    depth: 0,
-                };
+                let mut rest_scratch = RestScratch::reborrow(pending, partial, 0);
                 eval_and_rest(
                     rest,
                     batch,
@@ -817,11 +823,7 @@ impl Predicate {
                 pending.clear();
                 collect_undecided(rows, out, Truth::False, &mut pending);
                 if !pending.is_empty() {
-                    let mut scratch = RestScratch {
-                        pending_buffers: &mut *pending_buffers,
-                        partial_buffers: &mut *partial_buffers,
-                        depth,
-                    };
+                    let mut scratch = RestScratch::reborrow(pending_buffers, partial_buffers, depth);
                     eval_and_rest(
                         rest,
                         batch,
@@ -859,11 +861,7 @@ impl Predicate {
                     put_buffer(pending_buffers, depth, pending);
                     return Ok(());
                 }
-                let mut scratch = RestScratch {
-                    pending_buffers: &mut *pending_buffers,
-                    partial_buffers: &mut *partial_buffers,
-                    depth,
-                };
+                let mut scratch = RestScratch::reborrow(pending_buffers, partial_buffers, depth);
                 eval_or_rest(
                     rest,
                     batch,
