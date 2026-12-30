@@ -5064,15 +5064,31 @@ fn vector_order_limit_borrowed(
     heap.sort_by(|left, right| {
         vector_top_row_cmp(left, right, specs, encoding, reverse_ties)
     });
+    let rows = project_borrowed_top_rows(
+        &heap, offset, limit, expressions, layout, pager, info, encoding,
+        &decode_targets, &mut values,
+    )?;
+    Ok(QueryResult { columns, rows })
+}
+
+/// Projects the selected borrowed top-N rows, loading deferred raw-key rows.
+#[allow(clippy::too_many_arguments)]
+fn project_borrowed_top_rows(
+    heap: &[VectorTopRow],
+    offset: usize,
+    limit: usize,
+    expressions: &[Expr],
+    layout: &ColumnLayout,
+    pager: &mut Pager,
+    info: &TableInfo,
+    encoding: TextEncoding,
+    decode_targets: &[record::FieldTarget],
+    values: &mut Vec<Value>,
+) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
     for entry in heap.iter().skip(offset).take(limit) {
         if entry.loaded {
-            rows.push(project_vector_values(
-                expressions,
-                &entry.values,
-                layout,
-                pager,
-            )?);
+            rows.push(project_vector_values(expressions, &entry.values, layout, pager)?);
         } else {
             let mut cursor =
                 crate::storage::btree::TableCursor::seek(pager, info.root, entry.rowid)?;
@@ -5084,11 +5100,11 @@ fn vector_order_limit_borrowed(
                 return Err(Error::InvalidDatabase("missing deferred ORDER BY row"));
             }
             values.fill(Value::Null);
-            record::project_fields(payload.as_ref(), encoding, &decode_targets, &mut values)?;
-            rows.push(project_vector_values(expressions, &values, layout, pager)?);
+            record::project_fields(payload.as_ref(), encoding, decode_targets, values)?;
+            rows.push(project_vector_values(expressions, values, layout, pager)?);
         }
     }
-    Ok(QueryResult { columns, rows })
+    Ok(rows)
 }
 
 /// Selects the row indices at sorted positions `offset..offset + limit`.
