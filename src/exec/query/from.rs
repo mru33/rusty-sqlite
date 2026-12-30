@@ -3893,8 +3893,10 @@ pub(in crate::exec) fn load_source(
                     tables,
                     position,
                     table,
-                    &source.tables,
-                    &right.tables,
+                    JoinSides {
+                        joined: &source.tables,
+                        right: &right.tables,
+                    },
                     has_right_or_full,
                     &mut deferred_on,
                 )?;
@@ -5066,6 +5068,12 @@ fn on_references_later_tables(
     false
 }
 
+/// The already-joined left sources and the new right source of a join step.
+struct JoinSides<'a> {
+    joined: &'a [SourceTable],
+    right: &'a [SourceTable],
+}
+
 /// Defers an inner-join ON that references later tables; rejects forward
 /// references on outer joins or joins accompanied by RIGHT/FULL joins.
 fn defer_forward_on(
@@ -5073,15 +5081,14 @@ fn defer_forward_on(
     planned_tables: &[TableRef],
     position: usize,
     join_ref: &TableRef,
-    joined: &[SourceTable],
-    right: &[SourceTable],
+    sides: JoinSides<'_>,
     has_right_or_full: bool,
     deferred: &mut Vec<Expr>,
 ) -> Result<Option<TableRef>> {
     let Some(on) = join_on(join_ref) else {
         return Ok(None);
     };
-    if !on_references_later_tables(pager, planned_tables, position, on, joined, right) {
+    if !on_references_later_tables(pager, planned_tables, position, on, sides.joined, sides.right) {
         return Ok(None);
     }
     if matches!(
@@ -5304,8 +5311,10 @@ pub(in crate::exec) fn load_from_hinted(
                 &tables_ref,
                 position,
                 effective_ref,
-                &source.tables,
-                std::slice::from_ref(&right_meta),
+                JoinSides {
+                    joined: &source.tables,
+                    right: std::slice::from_ref(&right_meta),
+                },
                 has_right_or_full,
                 &mut deferred_on,
             )?;
@@ -5398,8 +5407,10 @@ pub(in crate::exec) fn load_from_hinted(
                 &tables_ref,
                 position,
                 effective_ref,
-                &source.tables,
-                &right.tables,
+                JoinSides {
+                    joined: &source.tables,
+                    right: &right.tables,
+                },
                 has_right_or_full,
                 &mut deferred_on,
             )?;

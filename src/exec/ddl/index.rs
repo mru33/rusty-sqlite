@@ -338,18 +338,33 @@ fn frame_bound_has_parameter(bound: &crate::sql::ast::FrameBound) -> bool {
     }
 }
 
+/// Context identifying the index tree and the key layout to populate.
+struct IndexPopulate<'a> {
+    table_root: u32,
+    index_root: u32,
+    column_indices: &'a [usize],
+    pk_suffix: &'a [usize],
+    key_info: &'a KeyInfo,
+    unique: bool,
+    table_name: &'a str,
+    filter: Option<&'a Expr>,
+}
+
 fn populate_index(
     pager: &mut Pager,
     def: &TableDef,
-    table_root: u32,
-    index_root: u32,
-    column_indices: &[usize],
-    pk_suffix: &[usize],
-    key_info: &KeyInfo,
-    unique: bool,
-    table_name: &str,
-    filter: Option<&Expr>,
+    args: &IndexPopulate<'_>,
 ) -> Result<()> {
+    let IndexPopulate {
+        table_root,
+        index_root,
+        column_indices,
+        pk_suffix,
+        key_info,
+        unique,
+        table_name,
+        filter,
+    } = *args;
     let encoding = pager.header().text_encoding;
     let unique_columns: Vec<String> = column_indices
         .iter()
@@ -475,14 +490,16 @@ pub(in crate::exec) fn execute_create_index(pager: &mut Pager, create: &CreateIn
     populate_index(
         pager,
         &def,
-        table_root,
-        index_root,
-        &column_indices,
-        &pk_suffix,
-        &key_info,
-        create.unique,
-        &create.table,
-        create.filter.as_ref(),
+        &IndexPopulate {
+            table_root,
+            index_root,
+            column_indices: &column_indices,
+            pk_suffix: &pk_suffix,
+            key_info: &key_info,
+            unique: create.unique,
+            table_name: &create.table,
+            filter: create.filter.as_ref(),
+        },
     )?;
 
     let schema_rowid = max_rowid(pager, 1)?
