@@ -348,32 +348,15 @@ impl TableScan {
                 Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
                 None => TableCursor::new(pager, self.spec.root)?,
             };
-            let mut visited = 0usize;
-            let mut fold = KeylessRawFold::new(plan);
-            loop {
-                let Some(row) = cursor.next_row_ref() else {
-                    self.done = true;
-                    break;
-                };
-                let (rowid, payload) = row?;
-                if let Some(end) = self.spec.end
-                    && rowid > end
-                {
-                    self.done = true;
-                    break;
-                }
-                visited += 1;
-                let payload = payload.as_ref();
-                if let Some(column) = aggregate_column {
-                    let (kept, raw) =
-                        simple.match_record_with_column(payload, column, encoding)?;
-                    if kept {
-                        fold.fold(raw.as_ref(), encoding)?;
-                    }
-                } else if simple.matches_record(payload, encoding)? {
-                    fold.fold(None, encoding)?;
-                }
-            }
+            let (fold, visited) = fold_simple_cursor_rows(
+                &mut cursor,
+                self.spec.end,
+                &simple,
+                aggregate_column,
+                encoding,
+                plan,
+            )?;
+            self.done = true;
             fold.apply(aggregate)?;
             if !self.spec.name.is_empty() {
                 pager.record_scan(
@@ -419,69 +402,19 @@ impl TableScan {
             Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
             None => TableCursor::new(pager, self.spec.root)?,
         };
-        let mut visited = 0usize;
         let validate_text = encoding == TextEncoding::Utf8;
-        let mut fold = KeylessRawFold::new(plan);
-        loop {
-            let Some(row) = cursor.next_row_ref() else {
-                self.done = true;
-                break;
-            };
-            let (rowid, payload) = row?;
-            if let Some(end) = self.spec.end
-                && rowid > end
-            {
-                self.done = true;
-                break;
-            }
-            visited += 1;
-            let payload = payload.as_ref();
-            if aggregate_column.is_none() {
-                if let Some(prefilter) = prefilter {
-                    if !validate_and_exact_prefilter(
-                        payload,
-                        &targets,
-                        prefilter,
-                        encoding,
-                        prefilter_column_count,
-                    )? {
-                        continue;
-                    }
-                } else {
-                    record::visit_fields(payload, &[], |_, _| Ok(()))?;
-                }
-                fold.fold(None, encoding)?;
-                continue;
-            }
-            let mut kept = true;
-            let mut seen_prefilter = 0usize;
-            let mut raw: Option<RawField<'_>> = None;
-            record::visit_fields(payload, &targets, |target, field| {
-                if validate_text && field.is_text() {
-                    validate_utf8_text(field.bytes)?;
-                }
-                if target.out != NO_PREFILTER {
-                    seen_prefilter += 1;
-                    if kept
-                        && !prefilter
-                            .expect("prefilter slot requires a prefilter")
-                            .exact_match_validated_at(target.out, &field, encoding)?
-                    {
-                        kept = false;
-                    }
-                }
-                if Some(field.field) == aggregate_column {
-                    raw = Some(field);
-                }
-                Ok(())
-            })?;
-            if prefilter.is_some() && seen_prefilter != prefilter_column_count {
-                kept = false;
-            }
-            if kept {
-                fold.fold(raw.as_ref(), encoding)?;
-            }
-        }
+        let (fold, visited) = fold_general_cursor_rows(
+            &mut cursor,
+            self.spec.end,
+            prefilter,
+            &targets,
+            prefilter_column_count,
+            aggregate_column,
+            encoding,
+            validate_text,
+            plan,
+        )?;
+        self.done = true;
         fold.apply(aggregate)?;
         if !self.spec.name.is_empty() {
             pager.record_scan(
@@ -2701,3 +2634,113 @@ mod tests {
         );
     }
 }
+
+/// Folds rows from a cursor through a simple exact prefilter.
+fn fold_simple_cursor_rows(
+    cursor: &mut TableCursor<'_>,
+    end: Option<i64>,
+    simple: &SimpleExactPrefilter,
+    aggregate_column: Option<usize>,
+    encoding: TextEncoding,
+    plan: KeylessRawPlan,
+) -> Result<(KeylessRawFold, usize)> {
+    let mut visited = 0usize;
+    let mut fold = KeylessRawFold::new(plan);
+    loop {
+        let Some(row) = cursor.next_row_ref() else { break };
+        let (rowid, payload) = row?;
+        if let Some(end) = end
+            && rowid > end
+        {
+            break;
+        }
+        visited += 1;
+        let payload = payload.as_ref();
+        if let Some(column) = aggregate_column {
+            let (kept, raw) = simple.match_record_with_column(payload, column, encoding)?;
+            if kept {
+                fold.fold(raw.as_ref(), encoding)?;
+            }
+        } else if simple.matches_record(payload, encoding)? {
+            fold.fold(None, encoding)?;
+        }
+    }
+    Ok((fold, visited))
+}
+
+
+
+/// Folds rows from a cursor through the general exact-prefilter projection.
+#[allow(clippy::too_many_arguments)]
+fn fold_general_cursor_rows(
+    cursor: &mut TableCursor<'_>,
+    end: Option<i64>,
+    prefilter: Option<&RecordPrefilter>,
+    targets: &[FieldTarget],
+    prefilter_column_count: usize,
+    aggregate_column: Option<usize>,
+    encoding: TextEncoding,
+    validate_text: bool,
+    plan: KeylessRawPlan,
+) -> Result<(KeylessRawFold, usize)> {
+    let mut visited = 0usize;
+    let mut fold = KeylessRawFold::new(plan);
+    loop {
+        let Some(row) = cursor.next_row_ref() else { break };
+        let (rowid, payload) = row?;
+        if let Some(end) = end
+            && rowid > end
+        {
+            break;
+        }
+        visited += 1;
+        let payload = payload.as_ref();
+        if aggregate_column.is_none() {
+            if let Some(prefilter) = prefilter {
+                if !validate_and_exact_prefilter(
+                    payload,
+                    targets,
+                    prefilter,
+                    encoding,
+                    prefilter_column_count,
+                )? {
+                    continue;
+                }
+            } else {
+                record::visit_fields(payload, &[], |_, _| Ok(()))?;
+            }
+            fold.fold(None, encoding)?;
+            continue;
+        }
+        let mut kept = true;
+        let mut seen_prefilter = 0usize;
+        let mut raw: Option<RawField<'_>> = None;
+        record::visit_fields(payload, targets, |target, field| {
+            if validate_text && field.is_text() {
+                validate_utf8_text(field.bytes)?;
+            }
+            if target.out != NO_PREFILTER {
+                seen_prefilter += 1;
+                if kept
+                    && !prefilter
+                        .expect("prefilter slot requires a prefilter")
+                        .exact_match_validated_at(target.out, &field, encoding)?
+                {
+                    kept = false;
+                }
+            }
+            if Some(field.field) == aggregate_column {
+                raw = Some(field);
+            }
+            Ok(())
+        })?;
+        if prefilter.is_some() && seen_prefilter != prefilter_column_count {
+            kept = false;
+        }
+        if kept {
+            fold.fold(raw.as_ref(), encoding)?;
+        }
+    }
+    Ok((fold, visited))
+}
+
