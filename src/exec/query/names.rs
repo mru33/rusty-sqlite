@@ -1489,36 +1489,40 @@ fn resolve_select_aliases(
         &from_scope,
         &from_capture,
     )?;
+    resolve_select_clause_aliases(
+        pager,
+        &mut select,
+        aliases,
+        &clause_scope,
+        &clause_capture,
+    )?;
+    Ok(select)
+}
+
+/// Resolves aliases in WHERE/GROUP BY/HAVING/WINDOW/ORDER BY clauses.
+fn resolve_select_clause_aliases(
+    pager: &mut Pager,
+    select: &mut Select,
+    aliases: &[(String, Expr)],
+    scope: &HashSet<String>,
+    capture: &HashSet<String>,
+) -> Result<()> {
     if let Some(filter) = &mut select.filter {
-        *filter = resolve_aliases_scoped(pager, filter, aliases, &clause_scope, &clause_capture)?;
+        *filter = resolve_aliases_scoped(pager, filter, aliases, scope, capture)?;
     }
     for group in &mut select.group_by {
-        *group = resolve_aliases_scoped(pager, group, aliases, &clause_scope, &clause_capture)?;
+        *group = resolve_aliases_scoped(pager, group, aliases, scope, capture)?;
     }
     if let Some(having) = &mut select.having {
-        *having =
-            resolve_aliases_scoped(pager, having, aliases, &clause_scope, &clause_capture)?;
+        *having = resolve_aliases_scoped(pager, having, aliases, scope, capture)?;
     }
     for def in &mut select.window_defs {
-        def.spec = resolve_window_aliases(
-            pager,
-            &def.spec,
-            aliases,
-            aliases,
-            &clause_scope,
-            &clause_capture,
-        )?;
+        def.spec = resolve_window_aliases(pager, &def.spec, aliases, aliases, scope, capture)?;
     }
     for term in &mut select.order_by {
-        term.expr = resolve_aliases_scoped(
-            pager,
-            &term.expr,
-            aliases,
-            &clause_scope,
-            &clause_capture,
-        )?;
+        term.expr = resolve_aliases_scoped(pager, &term.expr, aliases, scope, capture)?;
     }
-    Ok(select)
+    Ok(())
 }
 
 /// Whether substituting `expr` inside a nested scope could be captured: one
