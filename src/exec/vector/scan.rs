@@ -666,15 +666,13 @@ where
             match header.kind {
                 PAGE_LEAF_TABLE => {
                     let depth = stack.len() + 1;
-                    match leaf_depth {
-                        Some(expected) if expected != depth => return Ok(None),
-                        Some(_) => {}
-                        None => leaf_depth = Some(depth),
-                    }
-                    let page_bytes = page.as_slice();
-                    if usable_len > page_bytes.len() || usable_len < 4 {
+                    if leaf_depth.is_none() {
+                        leaf_depth = Some(depth);
+                    } else if leaf_depth != Some(depth) {
                         return Ok(None);
                     }
+                    let page_bytes = page.as_slice();
+                    if usable_len > page_bytes.len() || usable_len < 4 { return Ok(None); }
                     let header_offset = header.header_offset;
                     let first_freeblock =
                         usize::from(read_be_u16(page_bytes, header_offset + 1)?);
