@@ -133,7 +133,7 @@ fn fake_super_journal_marker_does_not_skip_hot_journal() {
     header2[0..8].copy_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
     header2[8..12].copy_from_slice(&nrec.to_be_bytes());
     header2[12..16].copy_from_slice(&nonce.to_be_bytes());
-    header2[16..20].copy_from_slice(&original_pages.to_be_bytes());
+    header2[16..20].copy_from_slice(&total_pages.to_be_bytes());
     header2[20..24].copy_from_slice(&sector_size.to_be_bytes());
     header2[24..28].copy_from_slice(&page_size.to_be_bytes());
     journal2.extend_from_slice(&header2);
