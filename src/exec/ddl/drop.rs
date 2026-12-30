@@ -67,6 +67,44 @@ fn shadow_table_block(entries: &[schema::SchemaEntry], name: &str) -> Option<Str
     None
 }
 
+
+/// Partitions schema rows into those kept after the drop and the roots of
+/// the trees belonging to the dropped table and its dependents.
+fn partition_schema_rows(
+    pager: &mut Pager,
+    target: &str,
+    shadow_tables: &[String],
+) -> Result<(Vec<(i64, Vec<Value>)>, Vec<u32>)> {
+    let schema_rows = table::scan(pager, 1)?;
+    let mut kept = Vec::with_capacity(schema_rows.len());
+    let mut dropped_roots = Vec::new();
+    for (rowid, values) in schema_rows {
+        let kind = schema_text(&values, 0)?;
+        let name = schema_text(&values, 1)?;
+        let table_name = schema_text(&values, 2)?;
+        let root = match values.get(3) {
+            Some(Value::Integer(root)) => u32::try_from(*root).unwrap_or(0),
+            _ => 0,
+        };
+        let is_shadow = shadow_tables.iter().any(|shadow| {
+            name.eq_ignore_ascii_case(shadow)
+                || (matches!(kind.as_str(), "index" | "trigger")
+                    && table_name.eq_ignore_ascii_case(shadow))
+        });
+        let is_target = (kind == "table" && name.eq_ignore_ascii_case(target)) || is_shadow;
+        let belongs_to_target = matches!(kind.as_str(), "index" | "trigger")
+            && table_name.eq_ignore_ascii_case(target);
+        if is_target || belongs_to_target {
+            if root > 0 {
+                dropped_roots.push(root);
+            }
+        } else {
+            kept.push((rowid, values));
+        }
+    }
+    Ok((kept, dropped_roots))
+}
+
 pub(in crate::exec) fn execute_drop_table(pager: &mut Pager, drop_table: &DropTable) -> Result<()> {
     ensure_writable_schema(pager, drop_table.schema.as_deref())?;
     if drop_table.name.eq_ignore_ascii_case("sqlite_master")
@@ -128,33 +166,7 @@ pub(in crate::exec) fn execute_drop_table(pager: &mut Pager, drop_table: &DropTa
         .map(|sql| super::vtab::shadow_names(sql, &target))
         .unwrap_or_default();
     delete_referencing_rows_before_drop(pager, &entries, &target)?;
-    let schema_rows = table::scan(pager, 1)?;
-    let mut kept = Vec::with_capacity(schema_rows.len());
-    let mut dropped_roots = Vec::new();
-    for (rowid, values) in schema_rows {
-        let kind = schema_text(&values, 0)?;
-        let name = schema_text(&values, 1)?;
-        let table_name = schema_text(&values, 2)?;
-        let root = match values.get(3) {
-            Some(Value::Integer(root)) => u32::try_from(*root).unwrap_or(0),
-            _ => 0,
-        };
-        let is_shadow = shadow_tables.iter().any(|shadow| {
-            name.eq_ignore_ascii_case(shadow)
-                || (matches!(kind.as_str(), "index" | "trigger")
-                    && table_name.eq_ignore_ascii_case(shadow))
-        });
-        let is_target = (kind == "table" && name.eq_ignore_ascii_case(&target)) || is_shadow;
-        let belongs_to_target = matches!(kind.as_str(), "index" | "trigger")
-            && table_name.eq_ignore_ascii_case(&target);
-        if is_target || belongs_to_target {
-            if root > 0 {
-                dropped_roots.push(root);
-            }
-        } else {
-            kept.push((rowid, values));
-        }
-    }
+    let (kept, dropped_roots) = partition_schema_rows(pager, &target, &shadow_tables)?;
 
     for root in dropped_roots {
         free::free_tree(pager, root)?;

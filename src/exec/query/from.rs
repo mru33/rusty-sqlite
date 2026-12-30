@@ -4991,13 +4991,13 @@ fn on_references_later_tables(
     joined: &[SourceTable],
     right: &[SourceTable],
 ) -> bool {
-    let mut qualified = Vec::new();
-    let mut unqualified = Vec::new();
+    let mut explicit_refs = Vec::new();
+    let mut bare_refs = Vec::new();
     visit_expr(on, &mut |table, name| match table {
-        Some(table) => qualified.push(table.to_owned()),
-        None => unqualified.push(name.to_owned()),
+        Some(table) => explicit_refs.push(table.to_owned()),
+        None => bare_refs.push(name.to_owned()),
     });
-    if qualified.is_empty() && unqualified.is_empty() {
+    if explicit_refs.is_empty() && bare_refs.is_empty() {
         return false;
     }
     let later_names: Vec<String> = tables_ref
@@ -5006,7 +5006,7 @@ fn on_references_later_tables(
         .map(|table| table.display_name().to_owned())
         .filter(|name| !name.is_empty())
         .collect();
-    for qualifier in &qualified {
+    for qualifier in &explicit_refs {
         let (skip, qualifier) = eval::outer_column_table(qualifier);
         if skip != 0 {
             continue;
@@ -5026,7 +5026,7 @@ fn on_references_later_tables(
         }
     }
     let mut later_tables: Option<Vec<SourceTable>> = None;
-    for name in &unqualified {
+    for name in &bare_refs {
         if eval::is_rowid_name(name)
             && joined.iter().chain(right).any(|table| table.has_rowid)
         {

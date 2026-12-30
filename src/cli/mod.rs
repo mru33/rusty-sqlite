@@ -470,6 +470,15 @@ pub(crate) fn visit_columns(expr: &Expr, f: &mut impl FnMut(&Option<String>, &st
 
 /// Calls `f` for each scalar function name in an expression.
 fn visit_functions(expr: &Expr, f: &mut impl FnMut(&str)) {
+    fn visit_many<'a>(
+        exprs: impl IntoIterator<Item = &'a Expr>,
+        f: &mut impl FnMut(&str),
+    ) {
+        for expr in exprs {
+            visit_functions(expr, f);
+        }
+    }
+
     match expr {
         Expr::Function {
             name,
@@ -478,12 +487,8 @@ fn visit_functions(expr: &Expr, f: &mut impl FnMut(&str)) {
             ..
         } => {
             f(name);
-            for arg in args {
-                visit_functions(arg, f);
-            }
-            for term in order_by {
-                visit_functions(&term.expr, f);
-            }
+            visit_many(args, f);
+            visit_many(order_by.iter().map(|term| &term.expr), f);
         }
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
@@ -503,9 +508,7 @@ fn visit_functions(expr: &Expr, f: &mut impl FnMut(&str)) {
         }
         Expr::InList { expr, list, .. } => {
             visit_functions(expr, f);
-            for item in list {
-                visit_functions(item, f);
-            }
+            visit_many(list, f);
         }
         Expr::Like {
             expr,
@@ -525,16 +528,10 @@ fn visit_functions(expr: &Expr, f: &mut impl FnMut(&str)) {
         } => {
             visit_functions(expr, f);
             if let Some(args) = function_args {
-                for arg in args {
-                    visit_functions(arg, f);
-                }
+                visit_many(args, f);
             }
         }
-        Expr::Row(items) => {
-            for item in items {
-                visit_functions(item, f);
-            }
-        }
+        Expr::Row(items) => visit_many(items, f),
         Expr::Case {
             base,
             whens,

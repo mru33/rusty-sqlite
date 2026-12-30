@@ -594,11 +594,9 @@ fn validate_table_leaf_page(
 ) -> Result<Rc<Vec<TableCell>>> {
     let cached_cells = VALIDATED_PAGES.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let Some(position) = cache.iter().position(|entry| {
+        let position = cache.iter().position(|entry| {
             entry.pgno == pgno && entry.usable == usable && Rc::ptr_eq(&entry.page, page)
-        }) else {
-            return None;
-        };
+        })?;
         // Refresh on use so pages revisited by every batch stay cached.
         let entry = cache.remove(position);
         let cells = entry.cells.clone();
@@ -2004,12 +2002,12 @@ mod tests {
             *byte = (index % 251) as u8;
         }
         pager.write_page(first, &page).unwrap();
-        let mut page2 = vec![0_u8; page_size];
-        page2[0..4].copy_from_slice(&0_u32.to_be_bytes());
-        for (index, byte) in page2[4..].iter_mut().enumerate() {
+        let mut overflow_page = vec![0_u8; page_size];
+        overflow_page[0..4].copy_from_slice(&0_u32.to_be_bytes());
+        for (index, byte) in overflow_page[4..].iter_mut().enumerate() {
             *byte = 255 - (index % 251) as u8;
         }
-        pager.write_page(second, &page2).unwrap();
+        pager.write_page(second, &overflow_page).unwrap();
         pager.commit().unwrap();
         drop(pager);
 
@@ -2020,7 +2018,7 @@ mod tests {
         assert_eq!(payload.len(), payload_len);
         assert_eq!(&payload[..local.len()], &local);
         assert_eq!(&payload[local.len()..local.len() + chunk], &page[4..4 + chunk]);
-        assert_eq!(&payload[local.len() + chunk..], &page2[4..20]);
+        assert_eq!(&payload[local.len() + chunk..], &overflow_page[4..20]);
         // The direct path neither inserts the overflow pages into the cache
         // nor counts a cache hit or miss.
         assert_eq!(reader.cache_counters(), before);

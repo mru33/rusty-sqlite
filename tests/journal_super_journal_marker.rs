@@ -81,14 +81,14 @@ fn fake_super_journal_marker_does_not_skip_hot_journal() {
     // Journal that would restore the original page 2.
     let nonce = 0x1234_5678u32;
     let nrec = 1u32;
-    let original_pages = 2u32;
+    let total_pages = 2u32;
     let sector_size = 512u32;
     let page_size = 1024u32;
     let mut header = vec![0u8; 512];
     header[0..8].copy_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
     header[8..12].copy_from_slice(&nrec.to_be_bytes());
     header[12..16].copy_from_slice(&nonce.to_be_bytes());
-    header[16..20].copy_from_slice(&original_pages.to_be_bytes());
+    header[16..20].copy_from_slice(&total_pages.to_be_bytes());
     header[20..24].copy_from_slice(&sector_size.to_be_bytes());
     header[24..28].copy_from_slice(&page_size.to_be_bytes());
 

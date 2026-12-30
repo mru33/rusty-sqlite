@@ -43,7 +43,11 @@ fn make_bad_sqlar(db: &Path) {
     // Insert via python-less path: use our own built binary? No - use sqlite3.
     // We need to bind a blob; easiest is to use the sqlite3 CLI's readfile-like
     // approach is not available. Use a hex literal.
-    let hex: String = bad.iter().map(|b| format!("{b:02X}")).collect();
+    let mut hex = String::new();
+    for byte in &bad {
+        use std::fmt::Write as _;
+        write!(hex, "{byte:02X}").expect("write to String cannot fail");
+    }
     let sql = format!(
         "INSERT INTO sqlar VALUES('h.txt', 33188, 0, 11, X'{hex}');"
     );

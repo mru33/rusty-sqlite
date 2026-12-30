@@ -790,6 +790,65 @@ impl Wal {
         }
     }
 
+    /// Scans valid frames in the WAL image, returning the committed page
+    /// map, ordered frame pages, database size, last commit frame, and the
+    /// commit checksum.
+    fn scan_frames(
+        image: &[u8],
+        page_size: u32,
+        big_endian: bool,
+        salt: [u32; 2],
+        header_checksum: [u32; 2],
+    ) -> (HashMap<u32, usize>, Vec<u32>, u32, u32, [u32; 2]) {
+    let frame_size = FRAME_HEADER_SIZE + page_size as usize;
+    let mut state = header_checksum;
+    let mut commit_checksum = header_checksum;
+    let mut pending: Vec<(u32, usize)> = Vec::new();
+    let mut pending_frames: Vec<u32> = Vec::new();
+    let mut frame_pages: Vec<u32> = Vec::new();
+    let mut pages: HashMap<u32, usize> = HashMap::new();
+    let mut db_size = 0;
+    let mut mx_frame = 0;
+    let mut frame = 0;
+    let mut offset = WAL_HEADER_SIZE;
+
+    while offset + frame_size <= image.len() {
+        let frame_header = &image[offset..offset + FRAME_HEADER_SIZE];
+        let pgno = be_u32(frame_header, 0);
+        let truncate = be_u32(frame_header, 4);
+        if pgno == 0
+            || be_u32(frame_header, 8) != salt[0]
+            || be_u32(frame_header, 12) != salt[1]
+        {
+            break;
+        }
+        state = checksum(big_endian, state, &frame_header[0..8]);
+        state = checksum(
+            big_endian,
+            state,
+            &image[offset + FRAME_HEADER_SIZE..offset + frame_size],
+        );
+        if state != [be_u32(frame_header, 16), be_u32(frame_header, 20)] {
+            break;
+        }
+
+        frame += 1;
+        pending.push((pgno, offset + FRAME_HEADER_SIZE));
+        pending_frames.push(pgno);
+        if truncate != 0 {
+            mx_frame = frame;
+            db_size = truncate;
+            commit_checksum = state;
+            for (page, data) in pending.drain(..) {
+                pages.insert(page, data);
+            }
+            frame_pages.append(&mut pending_frames);
+        }
+        offset += frame_size;
+    }
+        (pages, frame_pages, db_size, mx_frame, commit_checksum)
+    }
+
     fn read_inner(database: &Path, page_size_hint: Option<u32>) -> Result<Option<Self>> {
         let Ok(image) = std::fs::read(wal_path(database)) else {
             return Ok(None);
@@ -828,52 +887,14 @@ impl Wal {
             return Err(Error::Unsupported("WAL file format version"));
         }
 
-        let frame_size = FRAME_HEADER_SIZE + page_size as usize;
-        let mut state = header_checksum;
-        let mut commit_checksum = header_checksum;
-        let mut pending: Vec<(u32, usize)> = Vec::new();
-        let mut pending_frames: Vec<u32> = Vec::new();
-        let mut frame_pages: Vec<u32> = Vec::new();
-        let mut pages: HashMap<u32, usize> = HashMap::new();
-        let mut db_size = 0;
-        let mut mx_frame = 0;
-        let mut frame = 0;
-        let mut offset = WAL_HEADER_SIZE;
-
-        while offset + frame_size <= image.len() {
-            let frame_header = &image[offset..offset + FRAME_HEADER_SIZE];
-            let pgno = be_u32(frame_header, 0);
-            let truncate = be_u32(frame_header, 4);
-            if pgno == 0
-                || be_u32(frame_header, 8) != salt[0]
-                || be_u32(frame_header, 12) != salt[1]
-            {
-                break;
-            }
-            state = checksum(big_endian, state, &frame_header[0..8]);
-            state = checksum(
-                big_endian,
-                state,
-                &image[offset + FRAME_HEADER_SIZE..offset + frame_size],
-            );
-            if state != [be_u32(frame_header, 16), be_u32(frame_header, 20)] {
-                break;
-            }
-
-            frame += 1;
-            pending.push((pgno, offset + FRAME_HEADER_SIZE));
-            pending_frames.push(pgno);
-            if truncate != 0 {
-                mx_frame = frame;
-                db_size = truncate;
-                commit_checksum = state;
-                for (page, data) in pending.drain(..) {
-                    pages.insert(page, data);
-                }
-                frame_pages.append(&mut pending_frames);
-            }
-            offset += frame_size;
-        }
+        let (mut pages, mut frame_pages, db_size, mx_frame, commit_checksum) =
+            Self::scan_frames(
+            &image,
+            page_size,
+            big_endian,
+            salt,
+            header_checksum,
+        );
 
         pages.retain(|&page, _| page <= db_size);
         frame_pages.truncate(mx_frame as usize);
