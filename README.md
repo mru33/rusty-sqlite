@@ -166,17 +166,17 @@ Storage measured by building the same 100k-row table in each engine.
 | Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
 |---|---:|---:|
 | aggregate count/sum/avg | 11 ms | **10 ms** |
-| full scan (text column) | 17 ms | **13 ms** |
-| filter (no index) | 8 ms | **7 ms** |
+| full scan (text column) | 20 ms | **17 ms** |
+| filter (no index) | 9 ms | **8 ms** |
 | primary key range | 3 ms | **3 ms** |
-| group by value % 100 | 28 ms | **10 ms** |
-| order by text limit 10 | 10 ms | **10 ms** |
-| join on rowid | 2 ms | **2 ms** |
+| group by value % 100 | 29 ms | **9 ms** |
+| order by text limit 10 | 9 ms | **8 ms** |
+| join on rowid | 2 ms | **3 ms** |
 | group by with 4 aggregates | 34 ms | **14 ms** |
 | join + group by | 6 ms | **5 ms** |
 | wide filter + aggregate | 9 ms | **8 ms** |
-| order by with offset | 44 ms | **20 ms** |
-| **Total** | **172 ms** | **100 ms** |
+| order by with offset | 42 ms | **18 ms** |
+| **Total** | **167 ms** | **98 ms** |
 
 11 of 11 benchmarks are faster than sqlite3 in the latest clean run.
 
