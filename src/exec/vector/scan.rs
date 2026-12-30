@@ -288,15 +288,13 @@ impl TableScan {
             && start > end
         {
             self.done = true;
-            if !self.spec.name.is_empty() {
-                pager.record_scan(&self.spec.name, None, 0);
-            }
+            record_visited_scan(pager, &self.spec.name, 0);
             return Ok(());
         }
         let prefilter = self.spec.prefilter.as_ref();
         if prefilter.is_some_and(|prefilter| !prefilter.is_exact()) {
             return Err(Error::Message(
-                "keyless raw fold requires an exact prefilter".to_owned(),
+                "keyless raw fold requires an exact prefilter".into(),
             ));
         }
         let aggregate_column = plan.column();
