@@ -148,6 +148,28 @@ fn build_prefilter_targets(
 }
 
 impl TableScan {
+    /// Fills defaulted/alias columns for a decoded row and applies REAL
+    /// affinity to the REAL-typed slots.
+    fn apply_row_defaults_and_affinity(&mut self, rowid: i64, stored: usize) {
+        for (index, default) in &self.active_defaults {
+            if *index >= stored
+                && let Some(slot) = self.values.get_mut(*index)
+            {
+                *slot = default.clone();
+            }
+        }
+        for &index in &self.active_aliases {
+            if let Some(slot) = self.values.get_mut(index) {
+                *slot = Value::Integer(rowid);
+            }
+        }
+        for &index in &self.real_indices {
+            if let Some(value) = self.values.get(index) {
+                self.values[index] = value.apply_affinity(Affinity::Real);
+            }
+        }
+    }
+
     /// Creates a scan.
     #[must_use]
     pub fn new(spec: ScanSpec) -> Self {
@@ -916,24 +938,14 @@ impl BatchSource for TableScan {
                 // Preserve eager decode's first-error behavior, including
                 // invalid UTF-8 in decoded text columns the prefilter does
                 // not inspect.
-                let kept = if let Some(prefilter_targets) = &self.prefilter_targets {
-                    if prefilter.is_exact() {
-                        validate_and_exact_prefilter(
-                            payload,
-                            prefilter_targets,
-                            prefilter,
-                            encoding,
-                            self.prefilter_column_count,
-                        )?
-                    } else {
-                        validate_and_prefilter(payload, prefilter_targets, prefilter, encoding)?
-                    }
-                } else {
-                    if encoding == TextEncoding::Utf8 {
-                        validate_decoded_text(payload, &self.targets)?;
-                    }
-                    prefilter.matches(payload, encoding)?
-                };
+                let kept = row_passes_scan_prefilter(
+                    payload,
+                    prefilter,
+                    self.prefilter_targets.as_deref(),
+                    self.prefilter_column_count,
+                    &self.targets,
+                    encoding,
+                )?;
                 if !kept {
                     if let Some(next) = rowid.checked_add(1) {
                         self.next_rowid = Some(next);
@@ -964,23 +976,7 @@ impl BatchSource for TableScan {
                 }
                 return Err(error);
             }
-            for (index, default) in &self.active_defaults {
-                if *index >= stored
-                    && let Some(slot) = self.values.get_mut(*index)
-                {
-                    *slot = default.clone();
-                }
-            }
-            for &index in &self.active_aliases {
-                if let Some(slot) = self.values.get_mut(index) {
-                    *slot = Value::Integer(rowid);
-                }
-            }
-            for &index in &self.real_indices {
-                if let Some(value) = self.values.get(index) {
-                    self.values[index] = value.apply_affinity(Affinity::Real);
-                }
-            }
+            self.apply_row_defaults_and_affinity(rowid, stored);
             for &index in &self.decoded_indices {
                 let value = std::mem::replace(&mut self.values[index], Value::Null);
                 columns[self.column_map[index]].push(value);
@@ -2503,6 +2499,37 @@ fn build_scan_prefilter_targets(
         .collect();
     let prefilter_column_count = prefilter.map_or(0, |prefilter| prefilter.columns().count());
     Ok((targets, prefilter_column_count))
+}
+
+
+/// Evaluates the scan prefilter for one payload, preserving eager-decode
+/// validation of decoded text columns the prefilter does not inspect.
+fn row_passes_scan_prefilter(
+    payload: &[u8],
+    prefilter: &RecordPrefilter,
+    prefilter_targets: Option<&[FieldTarget]>,
+    prefilter_column_count: usize,
+    decode_targets: &[FieldTarget],
+    encoding: TextEncoding,
+) -> Result<bool> {
+    if let Some(prefilter_targets) = prefilter_targets {
+        if prefilter.is_exact() {
+            validate_and_exact_prefilter(
+                payload,
+                prefilter_targets,
+                prefilter,
+                encoding,
+                prefilter_column_count,
+            )
+        } else {
+            validate_and_prefilter(payload, prefilter_targets, prefilter, encoding)
+        }
+    } else {
+        if encoding == TextEncoding::Utf8 {
+            validate_decoded_text(payload, decode_targets)?;
+        }
+        prefilter.matches(payload, encoding)
+    }
 }
 
 /// Walks a table cursor over the requested rowid range, counting rows that
