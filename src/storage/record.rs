@@ -1612,7 +1612,7 @@ where
 /// the record has fewer fields.
 ///
 /// The whole record is validated, including fields after `field`.
-pub fn raw_field<'a>(payload: &'a [u8], field: usize) -> Result<Option<RawField<'a>>> {
+pub fn raw_field(payload: &[u8], field: usize) -> Result<Option<RawField<'_>>> {
     let (header_size, varint_len) = read_header_size(payload)?;
     let payload_len = payload.len();
     let mut header = varint_len;
@@ -2997,7 +2997,7 @@ mod tests {
         assert_eq!(active_collations(), 1);
         unregister_collation("FFI7_CYCLE");
         assert_eq!(active_collations(), 0);
-        assert!(custom_collation_names().is_empty());
+assert_eq!(custom_collation_names().is_empty(), []);
 
         // Repeated cycles with distinct names keep exactly one active entry and
         // release each name on unregistration.
@@ -3009,7 +3009,7 @@ mod tests {
             assert_eq!(custom_collation_names(), vec![name.to_ascii_uppercase()]);
             unregister_collation(&name);
             assert_eq!(active_collations(), 0);
-            assert!(custom_collation_names().is_empty());
+assert_eq!(custom_collation_names().is_empty(), []);
         }
     }
 
@@ -3059,7 +3059,7 @@ mod tests {
         );
         assert_eq!(handle.name().as_ref(), "BINARY");
         assert_eq!(Collation::from_name("ffi7_gone"), None);
-        assert!(custom_collation_names().is_empty());
+assert_eq!(custom_collation_names().is_empty(), []);
         assert_eq!(active_collations(), 0);
     }
 

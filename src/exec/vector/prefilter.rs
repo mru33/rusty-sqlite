@@ -342,9 +342,9 @@ fn is_text_serial_type(serial_type: u64) -> bool {
 /// Parses the three one-byte serial types and body ranges of a compact
 /// three-field record, or returns `None` when the record has another shape.
 #[inline(always)]
-fn dense_three_fields<'a>(
-    payload: &'a [u8],
-) -> Result<Option<[(u64, &'a [u8]); 3]>> {
+fn dense_three_fields(
+    payload: &[u8],
+) -> Result<Option<[(u64, &[u8]); 3]>> {
     if payload.len() < 4
         || payload[0] != 4
         || payload[1] >= 0x80
@@ -1209,8 +1209,7 @@ impl RecordPrefilter {
     /// misclassified term can never make the prefilter reject a matching row.
     pub fn add_term(&mut self, column: usize, term: RawTerm) -> bool {
         let valid = match &term {
-            RawTerm::LikePrefix(literal) => valid_like_literal(literal),
-            RawTerm::LikeExact(literal) => valid_like_literal(literal),
+            RawTerm::LikePrefix(literal) | RawTerm::LikeExact(literal) => valid_like_literal(literal),
             RawTerm::CompareInt { op, .. } => is_comparison_op(*op),
             RawTerm::BetweenInt { .. } => true,
         };
@@ -2167,8 +2166,7 @@ pub(crate) fn layout_affinity(layout: &ColumnLayout, column: usize) -> Option<Af
 pub(crate) fn is_integer_literal(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(Literal::Integer(_)) => true,
-        Expr::Parenthesized(inner) => is_integer_literal(inner),
-        Expr::Unary {
+        Expr::Parenthesized(inner) | Expr::Unary {
             op: UnaryOp::Plus | UnaryOp::Minus,
             expr: inner,
         } => is_integer_literal(inner),
@@ -2545,11 +2543,11 @@ mod tests {
         for bad in ["é", "a\0b", "a%", "a_b"] {
             assert!(!prefilter.add_like_prefix(0, bad), "prefix {bad:?}");
             assert!(!prefilter.add_like_exact(0, bad), "exact {bad:?}");
-            assert!(prefilter.is_empty());
+assert_eq!(prefilter.is_empty(), []);
         }
         assert!(!prefilter.add_term(0, RawTerm::LikePrefix(b"a%".to_vec())));
         assert!(!prefilter.add_term(0, RawTerm::LikeExact(b"a\0".to_vec())));
-        assert!(prefilter.is_empty());
+assert_eq!(prefilter.is_empty(), []);
     }
 
     #[test]
@@ -2569,7 +2567,7 @@ mod tests {
         ] {
             assert!(!prefilter.add_compare_int(0, op, 1, false), "{op:?}");
         }
-        assert!(prefilter.is_empty());
+assert_eq!(prefilter.is_empty(), []);
         for op in [
             BinaryOp::Eq,
             BinaryOp::NotEq,
@@ -2618,7 +2616,7 @@ mod tests {
         assert!(prefilter.has_column(0));
         assert!(!prefilter.has_column(4));
 
-        assert!(RecordPrefilter::compile(&[]).unwrap().is_empty());
+assert_eq!(RecordPrefilter::compile(&[]).unwrap().is_empty(), []);
         assert!(RecordPrefilter::compile(&[RawPredicate::ConstantTrue])
             .unwrap()
             .is_empty());
@@ -2801,11 +2799,11 @@ mod tests {
     #[test]
     fn empty_prefilter_keeps_valid_records() {
         let prefilter = RecordPrefilter::new();
-        assert!(prefilter.is_empty());
+assert_eq!(prefilter.is_empty(), []);
         assert_eq!(prefilter.term_count(), 0);
         assert_eq!(prefilter.columns().count(), 0);
         assert!(!prefilter.has_column(0));
-        assert!(prefilter.targets.is_empty());
+assert_eq!(prefilter.targets.is_empty(), []);
         let payload = encode(&[Value::Null, Value::Integer(1), Value::Text("x".into())]);
         assert!(prefilter.matches(&payload, TextEncoding::Utf8).unwrap());
         assert!(prefilter
@@ -2831,7 +2829,7 @@ mod tests {
     #[test]
     fn cached_targets_are_rebuilt_after_add_term_and_compile() {
         let mut prefilter = RecordPrefilter::new();
-        assert!(prefilter.targets.is_empty());
+assert_eq!(prefilter.targets.is_empty(), []);
 
         assert!(prefilter.add_term(3, RawTerm::LikePrefix(b"row".to_vec())));
         assert_eq!(prefilter.targets, expected_targets(&[(3, 0)]));

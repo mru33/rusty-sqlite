@@ -3428,13 +3428,13 @@ mod tests {
                 .unwrap();
         match outcome {
             StreamingOutcome::Buffered(result) => {
-                assert!(result.columns.is_empty());
-                assert!(result.rows.is_empty());
+assert_eq!(result.columns.is_empty(), []);
+assert_eq!(result.rows.is_empty(), []);
             }
             StreamingOutcome::Streamed => panic!("comment-only SQL should be buffered"),
         }
-        assert!(sink.columns.is_empty());
-        assert!(sink.rows.is_empty());
+assert_eq!(sink.columns.is_empty(), []);
+assert_eq!(sink.rows.is_empty(), []);
         assert!(
             execute_all_with_params(&mut pager, "-- comment", &Params::new())
                 .unwrap()
@@ -3496,8 +3496,8 @@ mod tests {
             )
             .unwrap_err();
             assert!(matches!(err, Error::Interrupted), "streaming {name}");
-            assert!(sink.columns.is_empty());
-            assert!(sink.rows.is_empty());
+assert_eq!(sink.columns.is_empty(), []);
+assert_eq!(sink.rows.is_empty(), []);
 
             pager.set_exec_control(Some(control()));
             let err = execute_with_params(&mut pager, "SELECT a FROM t;", &Params::new())
@@ -3519,8 +3519,8 @@ mod tests {
             StreamingOutcome::Buffered(result) => assert_eq!(result, expected),
             StreamingOutcome::Streamed => panic!("sqlite_stmt query should be buffered"),
         }
-        assert!(sink.columns.is_empty());
-        assert!(sink.rows.is_empty());
+assert_eq!(sink.columns.is_empty(), []);
+assert_eq!(sink.rows.is_empty(), []);
     }
 
     #[test]
