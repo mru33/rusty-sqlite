@@ -4899,7 +4899,7 @@ fn vector_order_limit_borrowed(
     } else {
         None
     };
-    let mut seq = 0usize;
+    let seq = 0usize;
 
         let mut scan = BorrowedHeapScan {
             heap: &mut heap,
@@ -4923,9 +4923,9 @@ fn vector_order_limit_borrowed(
         };
         scan.scan_rows(&mut cursor, end)?;
     }
-
-    if scan.seq > 0 && !info.name.is_empty() {
-        pager.record_scan(&info.name, None, i64::try_from(seq).unwrap_or(i64::MAX));
+    let scanned = scan.seq;
+    if scanned > 0 && !info.name.is_empty() {
+        pager.record_scan(&info.name, None, i64::try_from(scanned).unwrap_or(i64::MAX));
     }
     heap.sort_by(|left, right| {
         vector_top_row_cmp(left, right, specs, encoding, reverse_ties)
@@ -4949,7 +4949,7 @@ fn project_borrowed_top_rows(
     info: &TableInfo,
     encoding: TextEncoding,
     decode_targets: &[record::FieldTarget],
-    values: &mut Vec<Value>,
+    values: &mut [Value],
 ) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
     for entry in heap.iter().skip(offset).take(limit) {
@@ -5305,6 +5305,201 @@ fn insert_batch_top_rows(
         }
     }
     seq
+}
+
+/// Mutable heap/key state for the borrowed ORDER BY cursor scan.
+struct BorrowedHeapScan<'a> {
+    heap: &'a mut Vec<VectorTopRow>,
+    values: &'a mut Vec<Value>,
+    raw_comparisons: &'a mut Vec<RawComparison>,
+    seq: usize,
+    boundary: usize,
+    deferred_single_key: Option<(VectorOrderSpec, usize)>,
+    single_spec: Option<(VectorOrderSpec, usize)>,
+    specs: &'a [VectorOrderSpec],
+    encoding: TextEncoding,
+    reverse_ties: bool,
+    decode_targets: &'a [record::FieldTarget],
+    specs_for_column: &'a [Vec<usize>],
+    layout: &'a ColumnLayout,
+}
+
+impl BorrowedHeapScan<'_> {
+    /// Advances the borrowed-key heap scan over every cursor row.
+    /// Handles one row for the deferred single-key heap path.
+    fn deferred_key_row(
+        &mut self,
+        rowid: i64,
+        payload: &[u8],
+        current_seq: usize,
+        heap_full: bool,
+    ) -> Result<()> {
+        if let Some((spec, key_field)) = self.deferred_single_key {
+            let raw = record::raw_field(payload, key_field)?;
+            if let Some(raw) = &raw
+                && raw.is_text()
+                && !raw.bytes.is_ascii()
+                && std::str::from_utf8(raw.bytes).is_err()
+            {
+                return Err(Error::Unsupported("non-UTF-8 text"));
+            }
+            let mut needs_value_compare = false;
+            if heap_full {
+                let root_key = &self.heap[0].values[spec.column];
+                match compare_raw_to_order_key(
+                    raw,
+                    root_key,
+                    spec.collation,
+                    self.encoding,
+                    spec.descending,
+                    spec.nulls,
+                ) {
+                    Some(Ordering::Greater) => return Ok(()),
+                    Some(Ordering::Equal) if !self.reverse_ties => return Ok(()),
+                    Some(Ordering::Less | Ordering::Equal) => {}
+                    None => needs_value_compare = true,
+                }
+            }
+            if needs_value_compare {
+                record::project_fields(payload, self.encoding, self.decode_targets, &mut *self.values)?;
+                let ordering = compare_vector_values(&*self.values, &self.heap[0].values, self.specs, self.encoding);
+                if !vector_order_accepts(
+                    ordering,
+                    current_seq,
+                    self.heap[0].seq,
+                    self.reverse_ties,
+                ) {
+                    self.values.fill(Value::Null);
+                    return Ok(());
+                }
+                if self.heap.len() < self.boundary {
+                    let row_values = std::mem::replace(
+                        &mut *self.values,
+                        vec![Value::Null; self.layout.columns.len()],
+                    );
+                    self.heap.push(VectorTopRow {
+                        seq: current_seq,
+                        values: row_values,
+                        rowid,
+                        loaded: true,
+                    });
+                    let last = self.heap.len() - 1;
+                    vector_heap_sift_up(&mut *self.heap, last, self.specs, self.encoding, self.reverse_ties);
+                } else {
+                    std::mem::swap(&mut self.heap[0].values, &mut *self.values);
+                    self.heap[0].seq = current_seq;
+                    self.heap[0].rowid = rowid;
+                    self.heap[0].loaded = true;
+                    self.values.fill(Value::Null);
+                    vector_heap_sift_down(&mut *self.heap, 0, self.specs, self.encoding, self.reverse_ties);
+                }
+                return Ok(());
+            }
+            let update = match &raw {
+                Some(raw) if !raw_decodes_to_null(raw) => {
+                    if raw.is_text() {
+                        SingleKeyUpdate::Text(
+                            std::str::from_utf8(raw.bytes)
+                                .map_err(|_| Error::Unsupported("non-UTF-8 text"))?,
+                        )
+                    } else {
+                        SingleKeyUpdate::Value(raw.decode(self.encoding)?)
+                    }
+                }
+                _ => SingleKeyUpdate::Null,
+            };
+            if self.heap.len() < self.boundary {
+                let mut row_values = std::mem::replace(
+                    &mut *self.values,
+                    vec![Value::Null; self.layout.columns.len()],
+                );
+                apply_single_key_update(&mut row_values[spec.column], update);
+                self.heap.push(VectorTopRow {
+                    seq: current_seq,
+                    values: row_values,
+                    rowid,
+                    loaded: false,
+                });
+                let last = self.heap.len() - 1;
+                vector_heap_sift_up(&mut *self.heap, last, self.specs, self.encoding, self.reverse_ties);
+            } else {
+                apply_single_key_update(&mut self.heap[0].values[spec.column], update);
+                self.heap[0].seq = current_seq;
+                self.heap[0].rowid = rowid;
+                self.heap[0].loaded = false;
+                vector_heap_sift_down(&mut *self.heap, 0, self.specs, self.encoding, self.reverse_ties);
+            }
+            return Ok(());
+        }
+        Ok(())
+    }
+
+
+    fn scan_rows(
+        &mut self,
+        cursor: &mut crate::storage::btree::TableCursor<'_>,
+        end: Option<i64>,
+    ) -> Result<()> {
+        while let Some(row) = cursor.next_row_ref() {
+            let (rowid, payload) = row?;
+            if let Some(end) = end
+                && rowid > end
+            {
+                break;
+            }
+            let current_seq = self.seq;
+            self.seq += 1;
+            let payload = payload.as_ref();
+            let heap_full = self.heap.len() == self.boundary;
+            if self.deferred_single_key.is_some() {
+                self.deferred_key_row(rowid, payload, current_seq, heap_full)?;
+                continue;
+            }
+            let (must_decode, needs_value_compare) = decide_borrowed_order_row(
+                payload,
+                self.decode_targets,
+                self.heap,
+                heap_full,
+                self.specs,
+                self.single_spec,
+                self.specs_for_column,
+                &mut *self.raw_comparisons,
+                self.encoding,
+                self.reverse_ties,
+            )?;
+            if !must_decode {
+                continue;
+            }
+            record::project_fields(payload, self.encoding, self.decode_targets, &mut *self.values)?;
+            if needs_value_compare {
+                let ordering = compare_vector_values(&*self.values, &self.heap[0].values, self.specs, self.encoding);
+                if !vector_order_accepts(ordering, current_seq, self.heap[0].seq, self.reverse_ties) {
+                    self.values.fill(Value::Null);
+                    continue;
+                }
+            }
+            if self.heap.len() < self.boundary {
+                let row_values =
+                    std::mem::replace(&mut *self.values, vec![Value::Null; self.layout.columns.len()]);
+                self.heap.push(VectorTopRow {
+                    seq: current_seq,
+                    values: row_values,
+                    rowid: 0,
+                    loaded: true,
+                });
+                let last = self.heap.len() - 1;
+                vector_heap_sift_up(&mut *self.heap, last, self.specs, self.encoding, self.reverse_ties);
+            } else {
+                std::mem::swap(&mut self.heap[0].values, &mut *self.values);
+                self.heap[0].seq = current_seq;
+                self.heap[0].loaded = true;
+                self.values.fill(Value::Null);
+                vector_heap_sift_down(&mut *self.heap, 0, self.specs, self.encoding, self.reverse_ties);
+            }
+        }
+        Ok(())
+    }
+
 }
 
 #[cfg(test)]
@@ -6385,183 +6580,3 @@ mod tests {
         }
     }
 }
-
-/// Mutable heap/key state for the borrowed ORDER BY cursor scan.
-struct BorrowedHeapScan<'a> {
-    heap: &'a mut Vec<VectorTopRow>,
-    values: &'a mut Vec<Value>,
-    raw_comparisons: &'a mut Vec<RawComparison>,
-    seq: usize,
-    boundary: usize,
-    deferred_single_key: Option<(VectorOrderSpec, usize)>,
-    single_spec: Option<(VectorOrderSpec, usize)>,
-    specs: &'a [VectorOrderSpec],
-    encoding: TextEncoding,
-    reverse_ties: bool,
-    decode_targets: &'a [record::FieldTarget],
-    specs_for_column: &'a [Vec<usize>],
-    layout: &'a ColumnLayout,
-}
-
-impl<'a> BorrowedHeapScan<'a> {
-    /// Advances the borrowed-key heap scan over every cursor row.
-    fn scan_rows(
-        &mut self,
-        cursor: &mut crate::storage::btree::TableCursor<'_>,
-        end: Option<i64>,
-    ) -> Result<()> {
-        while let Some(row) = cursor.next_row_ref() {
-            let (rowid, payload) = row?;
-            if let Some(end) = end
-                && rowid > end
-            {
-                break;
-            }
-            let current_seq = self.seq;
-            self.seq += 1;
-            let payload = payload.as_ref();
-            let heap_full = self.heap.len() == self.boundary;
-            if let Some((spec, key_field)) = self.deferred_single_key {
-                let raw = record::raw_field(payload, key_field)?;
-                if let Some(raw) = &raw
-                    && raw.is_text()
-                    && !raw.bytes.is_ascii()
-                    && std::str::from_utf8(raw.bytes).is_err()
-                {
-                    return Err(Error::Unsupported("non-UTF-8 text"));
-                }
-                let mut needs_value_compare = false;
-                if heap_full {
-                    let root_key = &self.heap[0].values[spec.column];
-                    match compare_raw_to_order_key(
-                        raw,
-                        root_key,
-                        spec.collation,
-                        self.encoding,
-                        spec.descending,
-                        spec.nulls,
-                    ) {
-                        Some(Ordering::Greater) => continue,
-                        Some(Ordering::Equal) if !self.reverse_ties => continue,
-                        Some(Ordering::Less | Ordering::Equal) => {}
-                        None => needs_value_compare = true,
-                    }
-                }
-                if needs_value_compare {
-                    record::project_fields(payload, self.encoding, &self.decode_targets, &mut *self.values)?;
-                    let ordering = compare_vector_values(&self.values, &self.heap[0].values, self.specs, self.encoding);
-                    if !vector_order_accepts(
-                        ordering,
-                        current_seq,
-                        self.heap[0].seq,
-                        self.reverse_ties,
-                    ) {
-                        self.values.fill(Value::Null);
-                        continue;
-                    }
-                    if self.heap.len() < self.boundary {
-                        let row_values = std::mem::replace(
-                            &mut *self.values,
-                            vec![Value::Null; self.layout.columns.len()],
-                        );
-                        self.heap.push(VectorTopRow {
-                            seq: current_seq,
-                            values: row_values,
-                            rowid,
-                            loaded: true,
-                        });
-                        let last = self.heap.len() - 1;
-                        vector_heap_sift_up(&mut self.heap, last, self.specs, self.encoding, self.reverse_ties);
-                    } else {
-                        std::mem::swap(&mut self.heap[0].values, &mut *self.values);
-                        self.heap[0].seq = current_seq;
-                        self.heap[0].rowid = rowid;
-                        self.heap[0].loaded = true;
-                        self.values.fill(Value::Null);
-                        vector_heap_sift_down(&mut self.heap, 0, self.specs, self.encoding, self.reverse_ties);
-                    }
-                    continue;
-                }
-                let update = match &raw {
-                    Some(raw) if !raw_decodes_to_null(raw) => {
-                        if raw.is_text() {
-                            SingleKeyUpdate::Text(
-                                std::str::from_utf8(raw.bytes)
-                                    .map_err(|_| Error::Unsupported("non-UTF-8 text"))?,
-                            )
-                        } else {
-                            SingleKeyUpdate::Value(raw.decode(self.encoding)?)
-                        }
-                    }
-                    _ => SingleKeyUpdate::Null,
-                };
-                if self.heap.len() < self.boundary {
-                    let mut row_values = std::mem::replace(
-                        &mut *self.values,
-                        vec![Value::Null; self.layout.columns.len()],
-                    );
-                    apply_single_key_update(&mut row_values[spec.column], update);
-                    self.heap.push(VectorTopRow {
-                        seq: current_seq,
-                        values: row_values,
-                        rowid,
-                        loaded: false,
-                    });
-                    let last = self.heap.len() - 1;
-                    vector_heap_sift_up(&mut self.heap, last, self.specs, self.encoding, self.reverse_ties);
-                } else {
-                    apply_single_key_update(&mut self.heap[0].values[spec.column], update);
-                    self.heap[0].seq = current_seq;
-                    self.heap[0].rowid = rowid;
-                    self.heap[0].loaded = false;
-                    vector_heap_sift_down(&mut self.heap, 0, self.specs, self.encoding, self.reverse_ties);
-                }
-                continue;
-            }
-            let (must_decode, needs_value_compare) = decide_borrowed_order_row(
-                payload,
-                &self.decode_targets,
-                &self.heap,
-                heap_full,
-                self.specs,
-                self.single_spec,
-                &self.specs_for_column,
-                &mut self.raw_comparisons,
-                self.encoding,
-                self.reverse_ties,
-            )?;
-            if !must_decode {
-                continue;
-            }
-            record::project_fields(payload, self.encoding, &self.decode_targets, &mut *self.values)?;
-            if needs_value_compare {
-                let ordering = compare_vector_values(&self.values, &self.heap[0].values, self.specs, self.encoding);
-                if !vector_order_accepts(ordering, current_seq, self.heap[0].seq, self.reverse_ties) {
-                    self.values.fill(Value::Null);
-                    continue;
-                }
-            }
-            if self.heap.len() < self.boundary {
-                let row_values =
-                    std::mem::replace(&mut *self.values, vec![Value::Null; self.layout.columns.len()]);
-                self.heap.push(VectorTopRow {
-                    seq: current_seq,
-                    values: row_values,
-                    rowid: 0,
-                    loaded: true,
-                });
-                let last = self.heap.len() - 1;
-                vector_heap_sift_up(&mut self.heap, last, self.specs, self.encoding, self.reverse_ties);
-            } else {
-                std::mem::swap(&mut self.heap[0].values, &mut *self.values);
-                self.heap[0].seq = current_seq;
-                self.heap[0].loaded = true;
-                self.values.fill(Value::Null);
-                vector_heap_sift_down(&mut self.heap, 0, self.specs, self.encoding, self.reverse_ties);
-            }
-        }
-        Ok(())
-    }
-
-}
-
