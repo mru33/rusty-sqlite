@@ -11,15 +11,11 @@ pub(in crate::exec) fn validate_qualified_ambiguity(
     check_select_clauses(select, tables)
 }
 
-/// Recursively validates qualified column references inside one expression.
-
-
-
 /// Validates qualified references inside a CASE expression.
 fn check_case_qualified(
-    base: &Option<Box<Expr>>,
+    base: Option<&Expr>,
     whens: &[(Expr, Expr)],
-    else_expr: &Option<Box<Expr>>,
+    else_expr: Option<&Expr>,
     tables: &[SourceTable],
 ) -> Result<()> {
     if let Some(b) = base {
@@ -38,7 +34,7 @@ fn check_case_qualified(
 /// Validates qualified references inside a window expression.
 fn check_window_qualified(
     function: &Expr,
-    filter: &Option<Box<Expr>>,
+    filter: Option<&Expr>,
     window: &WindowSpec,
     tables: &[SourceTable],
 ) -> Result<()> {
@@ -152,7 +148,7 @@ fn check_qualified_expr(expr: &Expr, tables: &[SourceTable]) -> Result<()> {
             base,
             whens,
             else_expr,
-        } => check_case_qualified(base, whens, else_expr, tables),
+        } => check_case_qualified(base.as_deref(), whens, else_expr.as_deref(), tables),
         Expr::Raise { message, .. } => {
             if let Some(m) = message {
                 check_qualified_expr(m, tables)?;
@@ -167,7 +163,7 @@ fn check_qualified_expr(expr: &Expr, tables: &[SourceTable]) -> Result<()> {
             function,
             filter,
             window,
-        } => check_window_qualified(function, filter, window, tables),
+        } => check_window_qualified(function, filter.as_deref(), window, tables),
     }
 }
 

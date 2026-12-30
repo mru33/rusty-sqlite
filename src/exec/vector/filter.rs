@@ -1174,11 +1174,6 @@ fn between_slow(
     and_truth(at_least_low, at_most_high)
 }
 
-/// Evaluates the remaining conjuncts of an `AND` over rows whose current
-/// result is not `FALSE`, updating `out` in place and compacting `pending`.
-#[allow(clippy::too_many_arguments)]
-
-
 /// Flips the truth value of every row in `rows` within `out`.
 fn negate_rows(rows: Rows<'_>, out: &mut [Truth]) {
     match rows {
@@ -1239,6 +1234,8 @@ fn eval_or_rest(
     Ok(())
 }
 
+/// Evaluates the remaining conjuncts of an `AND` over rows whose current
+/// result is not `FALSE`, updating `out` in place and compacting `pending`.
 fn eval_and_rest(
     parts: &[Predicate],
     batch: &Batch,

@@ -1069,9 +1069,9 @@ pub(in crate::exec) fn find_aggregate(expr: &Expr) -> Option<&str> {
 
 /// Collects extrema from a CASE expression's base, arms, and ELSE.
 fn collect_case_extrema<'a>(
-    base: Option<&'a Box<Expr>>,
+    base: Option<&'a Expr>,
     whens: &'a [(Expr, Expr)],
-    else_expr: Option<&'a Box<Expr>>,
+    else_expr: Option<&'a Expr>,
     found: &mut Vec<(&'a str, &'a Expr, bool)>,
 ) {
     if let Some(base) = base {
@@ -1170,7 +1170,7 @@ fn collect_extrema<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, &'a Expr, bool)
             base,
             whens,
             else_expr,
-        } => collect_case_extrema(base.as_ref(), whens, else_expr.as_ref(), found),
+        } => collect_case_extrema(base.as_deref(), whens, else_expr.as_deref(), found),
         Expr::Raise { message, .. } => {
             if let Some(message) = message {
                 collect_extrema(message, found);

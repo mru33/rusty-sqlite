@@ -590,7 +590,7 @@ loop {
                 Some(TokenKind::Keyword(Keyword::Between))
             ) {
                 index += 1;
-                let low = parse_rowid_integer(&tokens, &mut index)?;
+                let low = parse_rowid_integer(tokens, &mut index)?;
                 if !matches!(
                     tokens.get(index).map(|token| &token.kind),
                     Some(TokenKind::Keyword(Keyword::And))
@@ -598,12 +598,12 @@ loop {
                     return None;
                 }
                 index += 1;
-                let high = parse_rowid_integer(&tokens, &mut index)?;
+                let high = parse_rowid_integer(tokens, &mut index)?;
                 add_rowid_column(&mut columns, &name);
                 range.between(low, high);
             } else {
-                let op = parse_rowid_comparison(&tokens, &mut index)?;
-                let value = parse_rowid_integer(&tokens, &mut index)?;
+                let op = parse_rowid_comparison(tokens, &mut index)?;
+                let value = parse_rowid_integer(tokens, &mut index)?;
                 add_rowid_column(&mut columns, &name);
                 range.compare(op, true, value);
             }
@@ -613,8 +613,8 @@ loop {
             | TokenKind::IntegerText { .. }
             | TokenKind::Punct(Punct::Plus | Punct::Minus),
         ) => {
-            let value = parse_rowid_integer(&tokens, &mut index)?;
-            let op = parse_rowid_comparison(&tokens, &mut index)?;
+            let value = parse_rowid_integer(tokens, &mut index)?;
+            let op = parse_rowid_comparison(tokens, &mut index)?;
             let TokenKind::Ident(name) = &tokens.get(index)?.kind else {
                 return None;
             };

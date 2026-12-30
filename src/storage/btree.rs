@@ -174,10 +174,6 @@ impl PageHeader {
         self.validate_impl(page, usable)
     }
 
-    /// Like [`PageHeader::validate`], also returning the parsed cells of a
-    /// table leaf page so the cursor can read them without parsing twice.
-    ///
-
 /// Validates the ordering and bounds of a page's freeblock chain.
 fn validate_freeblock_chain(
     page: &[u8],
@@ -202,10 +198,6 @@ fn validate_freeblock_chain(
     }
     Ok(())
 }
-
-    /// This is the table leaf specialization of [`Self::validate_impl`]: it
-    /// performs the same checks in the same order, with the page constants
-    /// hoisted out of the per-cell loop and the cell metadata built directly.
 
 /// Marks every validated cell's byte range and rejects overlapping cells.
 fn check_cell_overlap(
@@ -277,6 +269,12 @@ fn validate_cell_pointer(
     Ok(())
 }
 
+    /// Like [`PageHeader::validate`], also returning the parsed cells of a
+    /// table leaf page so the cursor can read them without parsing twice.
+    ///
+    /// This is the table leaf specialization of [`Self::validate_impl`]: it
+    /// performs the same checks in the same order, with the page constants
+    /// hoisted out of the per-cell loop and the cell metadata built directly.
     fn validate_table_leaf_cells(
         self,
         page: &[u8],
