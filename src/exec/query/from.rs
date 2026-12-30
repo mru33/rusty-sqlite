@@ -90,7 +90,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
             affinities: vtab_schema
                 .columns
                 .iter()
-                .map(|column| Affinity::of_type(Some(&column.decl_type)))
+                .map(|column| Affinity::of_type((!column.decl_type.is_empty()).then_some(column.decl_type.as_str())))
                 .collect(),
             types: vtab_schema
                 .columns
@@ -138,7 +138,7 @@ pub(in crate::exec) fn table_info(pager: &mut Pager, table_ref: &TableRef) -> Re
             affinities: vtab_schema
                 .columns
                 .iter()
-                .map(|column| Affinity::of_type(Some(&column.decl_type)))
+                .map(|column| Affinity::of_type((!column.decl_type.is_empty()).then_some(column.decl_type.as_str())))
                 .collect(),
             types: vtab_schema
                 .columns

@@ -949,9 +949,12 @@ fn constraint_from_expr<'a>(
     }
 }
 
-/// Maps a declared type to an affinity.
+/// Maps a virtual-table declared type to an affinity.
+///
+/// An empty virtual-table declaration means "no type" (BLOB affinity); it is
+/// not the explicit empty type name accepted in a real CREATE TABLE.
 fn affinity_of(decl_type: &str) -> Affinity {
-    Affinity::of_type(Some(decl_type))
+    Affinity::of_type((!decl_type.is_empty()).then_some(decl_type))
 }
 
 /// A toy module exercising the framework end to end.
