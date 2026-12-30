@@ -1275,26 +1275,18 @@ fn interior_index_step(frame: Option<&mut Frame>) -> Result<Step> {
     if *next % 2 == 0 {
         let child_index = *next / 2;
         if child_index <= header.n_cells {
-            match child_at(page.as_slice(), *header, child_index) {
-                Ok(child) => {
-                    *next += 1;
-                    Ok(Step::Descend(child))
-                }
-                Err(err) => return Err(err),
-            }
+            let child = child_at(page.as_slice(), *header, child_index)?;
+            *next += 1;
+            Ok(Step::Descend(child))
         } else {
             Ok(Step::Pop)
         }
     } else {
         let cell_index = *next / 2;
         if cell_index < header.n_cells {
-            match header.cell_pointer(page.as_slice(), cell_index) {
-                Ok(pointer) => {
-                    *next += 1;
-                    Ok(Step::Emit(pointer))
-                }
-                Err(err) => return Err(err),
-            }
+            let pointer = header.cell_pointer(page.as_slice(), cell_index)?;
+            *next += 1;
+            Ok(Step::Emit(pointer))
         } else {
             Ok(Step::Pop)
         }

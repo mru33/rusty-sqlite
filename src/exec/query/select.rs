@@ -4721,12 +4721,6 @@ enum RawComparison {
     Computed(Option<Ordering>),
 }
 
-/// Decides whether one borrowed raw order row must be decoded and whether it
-/// still needs an exact decoded comparison against the heap root.
-///
-/// The single-key specialization avoids the per-row comparison scratch and
-/// column lookup used by multi-key ORDER BY terms.
-#[allow(clippy::too_many_arguments)]
 /// Single ORDER BY key specialization of [`decide_borrowed_order_row`].
 #[allow(clippy::too_many_arguments)]
 fn decide_single_key_order_row(
@@ -4789,6 +4783,12 @@ fn decide_single_key_order_row(
 }
 
 
+/// Decides whether one borrowed raw order row must be decoded and whether it
+/// still needs an exact decoded comparison against the heap root.
+///
+/// The single-key specialization avoids the per-row comparison scratch and
+/// column lookup used by multi-key ORDER BY terms.
+#[allow(clippy::too_many_arguments)]
 fn decide_borrowed_order_row(
     payload: &[u8],
     decode_targets: &[record::FieldTarget],

@@ -2491,11 +2491,11 @@ impl<'a> Parser<'a> {
     /// Pushes a window expression's children onto the drop stack.
     fn push_window_children(
         stack: &mut Vec<Expr>,
-        function: Box<Expr>,
+        function: Expr,
         filter: Option<Box<Expr>>,
         window: WindowSpec,
     ) {
-        stack.push(*function);
+        stack.push(function);
         if let Some(filter) = filter {
             stack.push(*filter);
         }
@@ -2593,7 +2593,7 @@ impl<'a> Parser<'a> {
                     function,
                     filter,
                     window,
-                } => Self::push_window_children(&mut stack, function, filter, window),
+                } => Self::push_window_children(&mut stack, *function, filter, window),
                 Expr::Exists { .. }
                 | Expr::Subquery(_)
                 | Expr::Literal(_)

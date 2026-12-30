@@ -3982,7 +3982,7 @@ fn function_call(table_ref: &TableRef) -> Option<(&str, &[Expr], Option<&str>)> 
 /// Whether a column reference resolves to one of `tables`, honoring explicit
 /// qualifiers, rowid aliases, and hidden-column visibility.
 fn column_reference_matches_tables(
-    table: &Option<String>,
+    table: Option<&String>,
     name: &str,
     tables: &[SourceTable],
 ) -> bool {
@@ -4013,7 +4013,9 @@ fn column_reference_matches_tables(
 /// Whether an expression references a column of one of `tables`.
 fn expr_references_tables(expr: &Expr, tables: &[SourceTable]) -> bool {
     match expr {
-        Expr::Column { table, name } => column_reference_matches_tables(table, name, tables),
+        Expr::Column { table, name } => {
+                column_reference_matches_tables(table.as_ref(), name, tables)
+            }
         Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => false,
         Expr::Unary { expr, .. }
         | Expr::Parenthesized(expr)
