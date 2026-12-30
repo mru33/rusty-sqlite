@@ -2490,18 +2490,9 @@ fn rewrite_join_expr(
 ) -> Option<Expr> {
     let ctx = JoinRewriteCtx { left, right, left_slots, right_slots };
     Some(match expr {
-        Expr::Column { table, name } => {
-            let (side, index) = resolve_join_column(table.as_deref(), name, left, right)?;
-            let slot = if side == 0 {
-                left_slots.get(index).copied().flatten()?
-            } else {
-                right_slots.get(index).copied().flatten()?
-            };
-            Expr::Column {
-                table: None,
-                name: join_flat_column_name(slot),
-            }
-        }
+        Expr::Column { table, name } => rewrite_join_column(
+            table, name, left, right, left_slots, right_slots,
+        )?,
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
         Expr::TriggerValue {
             literal,
@@ -6308,6 +6299,28 @@ mod tests {
     }
 }
 
+
+
+/// Resolves a joined column to its flattened output slot.
+fn rewrite_join_column(
+    table: &Option<String>,
+    name: &str,
+    left: &TableInfo,
+    right: &TableInfo,
+    left_slots: &[Option<usize>],
+    right_slots: &[Option<usize>],
+) -> Option<Expr> {
+    let (side, index) = resolve_join_column(table.as_deref(), name, left, right)?;
+    let slot = if side == 0 {
+        left_slots.get(index).copied().flatten()?
+    } else {
+        right_slots.get(index).copied().flatten()?
+    };
+    Some(Expr::Column {
+        table: None,
+        name: join_flat_column_name(slot),
+    })
+}
 
 /// Shared context for recursive join-expression rewriting.
 #[derive(Clone, Copy)]
