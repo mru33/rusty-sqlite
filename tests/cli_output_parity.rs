@@ -573,8 +573,8 @@ fn error_stdin_cases(dir: &Path, base: &Path) {
     for (index, (label, script, expected_code)) in stdin_cases.iter().enumerate() {
         let ours_db = dir.join(format!("ours-stdin-{index}.db"));
         let reference_db = dir.join(format!("reference-stdin-{index}.db"));
-        std::fs::copy(&base, &ours_db).unwrap();
-        std::fs::copy(&base, &reference_db).unwrap();
+        std::fs::copy(std::path::Path::new(&base), &ours_db).unwrap();
+        std::fs::copy(std::path::Path::new(&base), &reference_db).unwrap();
 
         let ours = run_stdin(cli(), &ours_db, script);
         let reference = run_stdin(REFERENCE_SHELL, &reference_db, script);
@@ -612,8 +612,8 @@ fn error_argv_cases(dir: &Path, base: &Path) {
     for (index, (label, sql, expected_code)) in argv_cases.iter().enumerate() {
         let ours_db = dir.join(format!("ours-argv-{index}.db"));
         let reference_db = dir.join(format!("reference-argv-{index}.db"));
-        std::fs::copy(&base, &ours_db).unwrap();
-        std::fs::copy(&base, &reference_db).unwrap();
+        std::fs::copy(std::path::Path::new(&base), &ours_db).unwrap();
+        std::fs::copy(std::path::Path::new(&base), &reference_db).unwrap();
 
         let ours = run_argv(cli(), &ours_db, &[sql]);
         let reference = run_argv(REFERENCE_SHELL, &reference_db, &[sql]);

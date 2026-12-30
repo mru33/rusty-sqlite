@@ -1124,6 +1124,134 @@ fn assemble_scan_batch(
     Batch::from_columns(columns)
 }
 
+/// Builds the merged decode/prefilter field targets and the prefilter column
+/// count for a scan, validating that every prefilter column is in range.
+fn build_scan_prefilter_targets(
+    prefilter: Option<&RecordPrefilter>,
+    column_count: usize,
+) -> Result<(Vec<FieldTarget>, usize)> {
+    let mut prefilter_slots = vec![NO_PREFILTER; column_count];
+    let mut target_fields = Vec::new();
+    if let Some(prefilter) = prefilter {
+        for (slot, column) in prefilter.columns().enumerate() {
+            let Some(entry) = prefilter_slots.get_mut(column) else {
+                return Err(Error::Message(
+                    "prefilter column out of range".to_owned(),
+                ));
+            };
+            *entry = slot;
+            target_fields.push(column);
+        }
+    }
+    target_fields.sort_unstable();
+    target_fields.dedup();
+    let targets = target_fields
+        .into_iter()
+        .map(|field| FieldTarget {
+            field,
+            out: prefilter_slots[field],
+        })
+        .collect();
+    let prefilter_column_count = prefilter.map_or(0, |prefilter| prefilter.columns().count());
+    Ok((targets, prefilter_column_count))
+}
+
+
+/// Evaluates the scan prefilter for one payload, preserving eager-decode
+/// validation of decoded text columns the prefilter does not inspect.
+fn row_passes_scan_prefilter(
+    payload: &[u8],
+    prefilter: &RecordPrefilter,
+    prefilter_targets: Option<&[FieldTarget]>,
+    prefilter_column_count: usize,
+    decode_targets: &[FieldTarget],
+    encoding: TextEncoding,
+) -> Result<bool> {
+    if let Some(prefilter_targets) = prefilter_targets {
+        if prefilter.is_exact() {
+            validate_and_exact_prefilter(
+                payload,
+                prefilter_targets,
+                prefilter,
+                encoding,
+                prefilter_column_count,
+            )
+        } else {
+            validate_and_prefilter(payload, prefilter_targets, prefilter, encoding)
+        }
+    } else {
+        if encoding == TextEncoding::Utf8 {
+            validate_decoded_text(payload, decode_targets)?;
+        }
+        prefilter.matches(payload, encoding)
+    }
+}
+
+/// Walks a table cursor over the requested rowid range, counting rows that
+/// pass the exact prefilter (or validating records when none is present).
+fn count_cursor_rows(
+    cursor: &mut TableCursor<'_>,
+    end: Option<i64>,
+    prefilter: Option<&RecordPrefilter>,
+    targets: &[FieldTarget],
+    prefilter_column_count: usize,
+    encoding: TextEncoding,
+) -> Result<(usize, usize)> {
+    let mut visited = 0usize;
+    let mut kept = 0usize;
+    while let Some(row) = cursor.next_row_ref() {
+        let (rowid, payload) = row?;
+        if let Some(end) = end
+            && rowid > end
+        {
+            break;
+        }
+        visited += 1;
+        let payload = payload.as_ref();
+        if let Some(prefilter) = prefilter {
+            if !validate_and_exact_prefilter(
+                payload,
+                targets,
+                prefilter,
+                encoding,
+                prefilter_column_count,
+            )? {
+                continue;
+            }
+        } else {
+            record::visit_fields(payload, &[], |_, _| Ok(()))?;
+        }
+        kept += 1;
+    }
+    Ok((visited, kept))
+}
+
+
+
+/// Walks a cursor counting records accepted by a simple exact prefilter.
+fn count_simple_cursor_rows(
+    cursor: &mut TableCursor<'_>,
+    end: Option<i64>,
+    simple: &SimpleExactPrefilter,
+    encoding: TextEncoding,
+) -> Result<(usize, usize)> {
+    let mut visited = 0usize;
+    let mut kept = 0usize;
+    while let Some(row) = cursor.next_row_ref() {
+        let (rowid, payload) = row?;
+        if let Some(end) = end
+            && rowid > end
+        {
+            break;
+        }
+        visited += 1;
+        if simple.matches_record(payload.as_ref(), encoding)? {
+            kept += 1;
+        }
+    }
+    Ok((visited, kept))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -2573,134 +2701,3 @@ mod tests {
         );
     }
 }
-
-
-
-/// Builds the merged decode/prefilter field targets and the prefilter column
-/// count for a scan, validating that every prefilter column is in range.
-fn build_scan_prefilter_targets(
-    prefilter: Option<&RecordPrefilter>,
-    column_count: usize,
-) -> Result<(Vec<FieldTarget>, usize)> {
-    let mut prefilter_slots = vec![NO_PREFILTER; column_count];
-    let mut target_fields = Vec::new();
-    if let Some(prefilter) = prefilter {
-        for (slot, column) in prefilter.columns().enumerate() {
-            let Some(entry) = prefilter_slots.get_mut(column) else {
-                return Err(Error::Message(
-                    "prefilter column out of range".to_owned(),
-                ));
-            };
-            *entry = slot;
-            target_fields.push(column);
-        }
-    }
-    target_fields.sort_unstable();
-    target_fields.dedup();
-    let targets = target_fields
-        .into_iter()
-        .map(|field| FieldTarget {
-            field,
-            out: prefilter_slots[field],
-        })
-        .collect();
-    let prefilter_column_count = prefilter.map_or(0, |prefilter| prefilter.columns().count());
-    Ok((targets, prefilter_column_count))
-}
-
-
-/// Evaluates the scan prefilter for one payload, preserving eager-decode
-/// validation of decoded text columns the prefilter does not inspect.
-fn row_passes_scan_prefilter(
-    payload: &[u8],
-    prefilter: &RecordPrefilter,
-    prefilter_targets: Option<&[FieldTarget]>,
-    prefilter_column_count: usize,
-    decode_targets: &[FieldTarget],
-    encoding: TextEncoding,
-) -> Result<bool> {
-    if let Some(prefilter_targets) = prefilter_targets {
-        if prefilter.is_exact() {
-            validate_and_exact_prefilter(
-                payload,
-                prefilter_targets,
-                prefilter,
-                encoding,
-                prefilter_column_count,
-            )
-        } else {
-            validate_and_prefilter(payload, prefilter_targets, prefilter, encoding)
-        }
-    } else {
-        if encoding == TextEncoding::Utf8 {
-            validate_decoded_text(payload, decode_targets)?;
-        }
-        prefilter.matches(payload, encoding)
-    }
-}
-
-/// Walks a table cursor over the requested rowid range, counting rows that
-/// pass the exact prefilter (or validating records when none is present).
-fn count_cursor_rows(
-    cursor: &mut TableCursor<'_>,
-    end: Option<i64>,
-    prefilter: Option<&RecordPrefilter>,
-    targets: &[FieldTarget],
-    prefilter_column_count: usize,
-    encoding: TextEncoding,
-) -> Result<(usize, usize)> {
-    let mut visited = 0usize;
-    let mut kept = 0usize;
-    while let Some(row) = cursor.next_row_ref() {
-        let (rowid, payload) = row?;
-        if let Some(end) = end
-            && rowid > end
-        {
-            break;
-        }
-        visited += 1;
-        let payload = payload.as_ref();
-        if let Some(prefilter) = prefilter {
-            if !validate_and_exact_prefilter(
-                payload,
-                targets,
-                prefilter,
-                encoding,
-                prefilter_column_count,
-            )? {
-                continue;
-            }
-        } else {
-            record::visit_fields(payload, &[], |_, _| Ok(()))?;
-        }
-        kept += 1;
-    }
-    Ok((visited, kept))
-}
-
-
-
-/// Walks a cursor counting records accepted by a simple exact prefilter.
-fn count_simple_cursor_rows(
-    cursor: &mut TableCursor<'_>,
-    end: Option<i64>,
-    simple: &SimpleExactPrefilter,
-    encoding: TextEncoding,
-) -> Result<(usize, usize)> {
-    let mut visited = 0usize;
-    let mut kept = 0usize;
-    while let Some(row) = cursor.next_row_ref() {
-        let (rowid, payload) = row?;
-        if let Some(end) = end
-            && rowid > end
-        {
-            break;
-        }
-        visited += 1;
-        if simple.matches_record(payload.as_ref(), encoding)? {
-            kept += 1;
-        }
-    }
-    Ok((visited, kept))
-}
-

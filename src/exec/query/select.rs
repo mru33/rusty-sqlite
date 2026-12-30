@@ -5183,6 +5183,172 @@ fn validate_explicit_order_collation(expr: &Expr, pager: &mut Pager) -> Result<(
     }
 }
 
+/// Resolves a joined column to its flattened output slot.
+fn rewrite_join_column(
+    table: Option<&str>,
+    name: &str,
+    left: &TableInfo,
+    right: &TableInfo,
+    left_slots: &[Option<usize>],
+    right_slots: &[Option<usize>],
+) -> Option<Expr> {
+    let (side, index) = resolve_join_column(table, name, left, right)?;
+    let slot = if side == 0 {
+        left_slots.get(index).copied().flatten()?
+    } else {
+        right_slots.get(index).copied().flatten()?
+    };
+    Some(Expr::Column {
+        table: None,
+        name: join_flat_column_name(slot),
+    })
+}
+
+/// Shared context for recursive join-expression rewriting.
+#[derive(Clone, Copy)]
+struct JoinRewriteCtx<'a> {
+    left: &'a TableInfo,
+    right: &'a TableInfo,
+    left_slots: &'a [Option<usize>],
+    right_slots: &'a [Option<usize>],
+}
+
+impl JoinRewriteCtx<'_> {
+    fn rw(self, expr: &Expr) -> Option<Expr> {
+        rewrite_join_expr(
+            expr,
+            self.left,
+            self.right,
+            self.left_slots,
+            self.right_slots,
+        )
+    }
+}
+
+/// Rewrites a function call's arguments for the flattened join schema.
+fn rewrite_join_function(
+    ctx: JoinRewriteCtx<'_>,
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+) -> Option<Expr> {
+    let mut rewritten_args = Vec::with_capacity(args.len());
+    for arg in args {
+        if matches!(arg, Expr::Column { table: None, name } if name == "*") {
+            rewritten_args.push(arg.clone());
+        } else {
+            rewritten_args.push(ctx.rw(arg)?);
+        }
+    }
+    Some(Expr::Function {
+        name: name.to_owned(),
+        args: rewritten_args,
+        distinct,
+        order_by: Vec::new(),
+    })
+}
+
+/// Rewrites a LIKE expression and its optional ESCAPE.
+fn rewrite_join_like(
+    ctx: JoinRewriteCtx<'_>,
+    expr: &Expr,
+    pattern: &Expr,
+    escape: Option<&Expr>,
+) -> Option<Expr> {
+    let escape = match escape {
+        Some(escape) => Some(Box::new(ctx.rw(escape)?)),
+        None => None,
+    };
+    Some(Expr::Like {
+        expr: Box::new(ctx.rw(expr)?),
+        pattern: Box::new(ctx.rw(pattern)?),
+        escape,
+    })
+}
+
+/// Rewrites a CASE expression's base, arms and ELSE.
+fn rewrite_join_case(
+    ctx: JoinRewriteCtx<'_>,
+    base: Option<&Expr>,
+    whens: &[(Expr, Expr)],
+    else_expr: Option<&Expr>,
+) -> Option<Expr> {
+    let base = match base {
+        Some(base) => Some(Box::new(ctx.rw(base)?)),
+        None => None,
+    };
+    let mut rewritten_whens = Vec::with_capacity(whens.len());
+    for (when, then) in whens {
+        rewritten_whens.push((ctx.rw(when)?, ctx.rw(then)?));
+    }
+    let else_expr = match else_expr {
+        Some(else_expr) => Some(Box::new(ctx.rw(else_expr)?)),
+        None => None,
+    };
+    Some(Expr::Case {
+        base,
+        whens: rewritten_whens,
+        else_expr,
+    })
+}
+
+
+
+/// Inserts every accepted row of one batch into the bounded top-N heap,
+/// returning the advanced sequence counter.
+#[allow(clippy::too_many_arguments)]
+fn insert_batch_top_rows(
+    batch: &Batch,
+    heap: &mut Vec<VectorTopRow>,
+    mut seq: usize,
+    boundary: usize,
+    specs: &[VectorOrderSpec],
+    encoding: TextEncoding,
+    reverse_ties: bool,
+) -> usize {
+    for logical in 0..batch.len() {
+        let current_seq = seq;
+        seq += 1;
+        let accepted = if boundary == 0 {
+            false
+        } else if heap.len() < boundary {
+            true
+        } else {
+            vector_order_accepts(
+                compare_batch_row_to_values(
+                    batch,
+                    logical,
+                    specs,
+                    &heap[0].values,
+                    encoding,
+                ),
+                current_seq,
+                heap[0].seq,
+                reverse_ties,
+            )
+        };
+        if !accepted {
+            continue;
+        }
+        let values = crate::exec::vector::batch_row_values(batch, logical);
+        let entry = VectorTopRow {
+            seq: current_seq,
+            values,
+            rowid: 0,
+            loaded: true,
+        };
+        if heap.len() < boundary {
+            heap.push(entry);
+            let last = heap.len() - 1;
+            vector_heap_sift_up(heap, last, specs, encoding, reverse_ties);
+        } else {
+            heap[0] = entry;
+            vector_heap_sift_down(heap, 0, specs, encoding, reverse_ties);
+        }
+    }
+    seq
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6261,172 +6427,3 @@ mod tests {
         }
     }
 }
-
-
-
-/// Resolves a joined column to its flattened output slot.
-fn rewrite_join_column(
-    table: Option<&str>,
-    name: &str,
-    left: &TableInfo,
-    right: &TableInfo,
-    left_slots: &[Option<usize>],
-    right_slots: &[Option<usize>],
-) -> Option<Expr> {
-    let (side, index) = resolve_join_column(table, name, left, right)?;
-    let slot = if side == 0 {
-        left_slots.get(index).copied().flatten()?
-    } else {
-        right_slots.get(index).copied().flatten()?
-    };
-    Some(Expr::Column {
-        table: None,
-        name: join_flat_column_name(slot),
-    })
-}
-
-/// Shared context for recursive join-expression rewriting.
-#[derive(Clone, Copy)]
-struct JoinRewriteCtx<'a> {
-    left: &'a TableInfo,
-    right: &'a TableInfo,
-    left_slots: &'a [Option<usize>],
-    right_slots: &'a [Option<usize>],
-}
-
-impl JoinRewriteCtx<'_> {
-    fn rw(self, expr: &Expr) -> Option<Expr> {
-        rewrite_join_expr(
-            expr,
-            self.left,
-            self.right,
-            self.left_slots,
-            self.right_slots,
-        )
-    }
-}
-
-/// Rewrites a function call's arguments for the flattened join schema.
-fn rewrite_join_function(
-    ctx: JoinRewriteCtx<'_>,
-    name: &str,
-    args: &[Expr],
-    distinct: bool,
-) -> Option<Expr> {
-    let mut rewritten_args = Vec::with_capacity(args.len());
-    for arg in args {
-        if matches!(arg, Expr::Column { table: None, name } if name == "*") {
-            rewritten_args.push(arg.clone());
-        } else {
-            rewritten_args.push(ctx.rw(arg)?);
-        }
-    }
-    Some(Expr::Function {
-        name: name.to_owned(),
-        args: rewritten_args,
-        distinct,
-        order_by: Vec::new(),
-    })
-}
-
-/// Rewrites a LIKE expression and its optional ESCAPE.
-fn rewrite_join_like(
-    ctx: JoinRewriteCtx<'_>,
-    expr: &Expr,
-    pattern: &Expr,
-    escape: Option<&Expr>,
-) -> Option<Expr> {
-    let escape = match escape {
-        Some(escape) => Some(Box::new(ctx.rw(escape)?)),
-        None => None,
-    };
-    Some(Expr::Like {
-        expr: Box::new(ctx.rw(expr)?),
-        pattern: Box::new(ctx.rw(pattern)?),
-        escape,
-    })
-}
-
-/// Rewrites a CASE expression's base, arms and ELSE.
-fn rewrite_join_case(
-    ctx: JoinRewriteCtx<'_>,
-    base: Option<&Expr>,
-    whens: &[(Expr, Expr)],
-    else_expr: Option<&Expr>,
-) -> Option<Expr> {
-    let base = match base {
-        Some(base) => Some(Box::new(ctx.rw(base)?)),
-        None => None,
-    };
-    let mut rewritten_whens = Vec::with_capacity(whens.len());
-    for (when, then) in whens {
-        rewritten_whens.push((ctx.rw(when)?, ctx.rw(then)?));
-    }
-    let else_expr = match else_expr {
-        Some(else_expr) => Some(Box::new(ctx.rw(else_expr)?)),
-        None => None,
-    };
-    Some(Expr::Case {
-        base,
-        whens: rewritten_whens,
-        else_expr,
-    })
-}
-
-
-
-/// Inserts every accepted row of one batch into the bounded top-N heap,
-/// returning the advanced sequence counter.
-#[allow(clippy::too_many_arguments)]
-fn insert_batch_top_rows(
-    batch: &Batch,
-    heap: &mut Vec<VectorTopRow>,
-    mut seq: usize,
-    boundary: usize,
-    specs: &[VectorOrderSpec],
-    encoding: TextEncoding,
-    reverse_ties: bool,
-) -> usize {
-    for logical in 0..batch.len() {
-        let current_seq = seq;
-        seq += 1;
-        let accepted = if boundary == 0 {
-            false
-        } else if heap.len() < boundary {
-            true
-        } else {
-            vector_order_accepts(
-                compare_batch_row_to_values(
-                    batch,
-                    logical,
-                    specs,
-                    &heap[0].values,
-                    encoding,
-                ),
-                current_seq,
-                heap[0].seq,
-                reverse_ties,
-            )
-        };
-        if !accepted {
-            continue;
-        }
-        let values = crate::exec::vector::batch_row_values(batch, logical);
-        let entry = VectorTopRow {
-            seq: current_seq,
-            values,
-            rowid: 0,
-            loaded: true,
-        };
-        if heap.len() < boundary {
-            heap.push(entry);
-            let last = heap.len() - 1;
-            vector_heap_sift_up(heap, last, specs, encoding, reverse_ties);
-        } else {
-            heap[0] = entry;
-            vector_heap_sift_down(heap, 0, specs, encoding, reverse_ties);
-        }
-    }
-    seq
-}
-
