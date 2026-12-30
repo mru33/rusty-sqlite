@@ -1320,6 +1320,47 @@ fn resolve_query_aliases(
     })
 }
 
+
+/// Resolves aliases inside a recursive CTE's initial/term queries and its
+/// ORDER BY, extending the recursive scope with the CTE column names.
+fn resolve_recursive_cte_aliases(
+    pager: &mut Pager,
+    cte: &mut RecursiveCte,
+    aliases: &[(String, Expr)],
+    shadow: &HashSet<String>,
+    capture: &HashSet<String>,
+) -> Result<()> {
+    let nested = from_subquery_aliases(aliases);
+    *cte.initial = resolve_query_aliases(pager, &cte.initial, &nested, shadow, capture)?;
+    let mut recursive = shadow.clone();
+    let mut recursive_capture = capture.clone();
+    if let Some(columns) = query_column_names(pager, &cte.initial) {
+        let lowered = columns
+            .into_iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        recursive.extend(lowered.iter().cloned());
+        recursive_capture.extend(lowered);
+    }
+    *cte.term = resolve_query_aliases(
+        pager,
+        &cte.term,
+        &nested,
+        &recursive,
+        &recursive_capture,
+    )?;
+    for term in &mut cte.order_by {
+        term.expr = resolve_aliases_scoped(
+            pager,
+            &term.expr,
+            aliases,
+            &recursive,
+            &recursive_capture,
+        )?;
+    }
+    Ok(())
+}
+
 fn resolve_select_aliases(
     pager: &mut Pager,
     select: &Select,
@@ -1386,35 +1427,9 @@ fn resolve_select_aliases(
                 }
             }
             TableSource::RecursiveCte(cte) => {
-                let nested = from_subquery_aliases(aliases);
-                *cte.initial =
-                    resolve_query_aliases(pager, &cte.initial, &nested, shadow, capture)?;
-                let mut recursive = shadow.clone();
-                let mut recursive_capture = capture.clone();
-                if let Some(columns) = query_column_names(pager, &cte.initial) {
-                    let lowered = columns
-                        .into_iter()
-                        .map(|name| name.to_ascii_lowercase())
-                        .collect::<Vec<_>>();
-                    recursive.extend(lowered.iter().cloned());
-                    recursive_capture.extend(lowered);
-                }
-                *cte.term = resolve_query_aliases(
-                    pager,
-                    &cte.term,
-                    &nested,
-                    &recursive,
-                    &recursive_capture,
+                resolve_recursive_cte_aliases(
+                    pager, cte, aliases, shadow, capture,
                 )?;
-                for term in &mut cte.order_by {
-                    term.expr = resolve_aliases_scoped(
-                        pager,
-                        &term.expr,
-                        aliases,
-                        &recursive,
-                        &recursive_capture,
-                    )?;
-                }
             }
             TableSource::Table(_) | TableSource::CteRef(_) => {}
             TableSource::Function { args, .. } | TableSource::TableValuedFunction { args, .. } => {
