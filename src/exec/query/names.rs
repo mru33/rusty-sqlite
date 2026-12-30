@@ -55,25 +55,29 @@ fn check_window_qualified(
     Ok(())
 }
 
+
+/// Rejects a qualified column that matches more than one source table.
+fn check_qualified_column(q: &str, name: &str, tables: &[SourceTable]) -> Result<()> {
+    let matches = tables
+        .iter()
+        .filter(|t| {
+            t.name.eq_ignore_ascii_case(q)
+                && (t.columns.iter().any(|c| c.eq_ignore_ascii_case(name))
+                    || (crate::exec::eval::is_rowid_name(name) && t.has_rowid))
+        })
+        .count();
+    if matches > 1 {
+        return Err(Error::AmbiguousColumn(format!("{q}.{name}")));
+    }
+    Ok(())
+}
+
 fn check_qualified_expr(expr: &Expr, tables: &[SourceTable]) -> Result<()> {
     match expr {
         Expr::Column {
             table: Some(q),
             name,
-        } => {
-            let matches = tables
-                .iter()
-                .filter(|t| {
-                    t.name.eq_ignore_ascii_case(q)
-                        && (t.columns.iter().any(|c| c.eq_ignore_ascii_case(name))
-                            || (crate::exec::eval::is_rowid_name(name) && t.has_rowid))
-                })
-                .count();
-            if matches > 1 {
-                return Err(Error::AmbiguousColumn(format!("{q}.{name}")));
-            }
-            Ok(())
-        }
+        } => check_qualified_column(q, name, tables),
         Expr::Column { .. }
         | Expr::Literal(_)
         | Expr::TriggerValue { .. }
@@ -1361,6 +1365,32 @@ fn resolve_recursive_cte_aliases(
     Ok(())
 }
 
+
+/// Resolves aliases in each select-list expression, synthesizing an output
+/// alias when a bare column was rewritten by alias substitution.
+fn resolve_select_item_aliases(
+    pager: &mut Pager,
+    items: &mut [SelectItem],
+    aliases: &[(String, Expr)],
+    scope: &HashSet<String>,
+    capture: &HashSet<String>,
+) -> Result<()> {
+    for item in items {
+        if let SelectItem::Expr { expr, alias } = item {
+            let original_name = match expr {
+                Expr::Column { table: None, name } => Some(name.clone()),
+                _ => None,
+            };
+            let resolved = resolve_aliases_scoped(pager, expr, aliases, scope, capture)?;
+            if alias.is_none() && original_name.is_some() && resolved != *expr {
+                *alias = original_name;
+            }
+            *expr = resolved;
+        }
+    }
+    Ok(())
+}
+
 fn resolve_select_aliases(
     pager: &mut Pager,
     select: &Select,
@@ -1452,20 +1482,13 @@ fn resolve_select_aliases(
             }
         }
     }
-    for item in &mut select.items {
-        if let SelectItem::Expr { expr, alias } = item {
-            let original_name = match expr {
-                Expr::Column { table: None, name } => Some(name.clone()),
-                _ => None,
-            };
-            let resolved =
-                resolve_aliases_scoped(pager, expr, aliases, &from_scope, &from_capture)?;
-            if alias.is_none() && original_name.is_some() && resolved != *expr {
-                *alias = original_name;
-            }
-            *expr = resolved;
-        }
-    }
+    resolve_select_item_aliases(
+        pager,
+        &mut select.items,
+        aliases,
+        &from_scope,
+        &from_capture,
+    )?;
     if let Some(filter) = &mut select.filter {
         *filter = resolve_aliases_scoped(pager, filter, aliases, &clause_scope, &clause_capture)?;
     }
