@@ -2491,7 +2491,7 @@ fn rewrite_join_expr(
     let ctx = JoinRewriteCtx { left, right, left_slots, right_slots };
     Some(match expr {
         Expr::Column { table, name } => rewrite_join_column(
-            table, name, left, right, left_slots, right_slots,
+            table.as_deref(), name, left, right, left_slots, right_slots,
         )?,
         Expr::Literal(literal) => Expr::Literal(literal.clone()),
         Expr::TriggerValue {
@@ -2558,12 +2558,12 @@ fn rewrite_join_expr(
             expr,
             pattern,
             escape,
-        } => rewrite_join_like(ctx, expr, pattern, escape)?,
+        } => rewrite_join_like(ctx, expr, pattern, escape.as_deref())?,
         Expr::Case {
             base,
             whens,
             else_expr,
-        } => rewrite_join_case(ctx, base, whens, else_expr)?,
+        } => rewrite_join_case(ctx, base.as_deref(), whens, else_expr.as_deref())?,
         Expr::Raise { action, message } => {
             let message = match message {
                 Some(message) => Some(Box::new(rewrite_join_expr(
@@ -6266,14 +6266,14 @@ mod tests {
 
 /// Resolves a joined column to its flattened output slot.
 fn rewrite_join_column(
-    table: &Option<String>,
+    table: Option<&str>,
     name: &str,
     left: &TableInfo,
     right: &TableInfo,
     left_slots: &[Option<usize>],
     right_slots: &[Option<usize>],
 ) -> Option<Expr> {
-    let (side, index) = resolve_join_column(table.as_deref(), name, left, right)?;
+    let (side, index) = resolve_join_column(table, name, left, right)?;
     let slot = if side == 0 {
         left_slots.get(index).copied().flatten()?
     } else {
@@ -6294,7 +6294,7 @@ struct JoinRewriteCtx<'a> {
     right_slots: &'a [Option<usize>],
 }
 
-impl<'a> JoinRewriteCtx<'a> {
+impl JoinRewriteCtx<'_> {
     fn rw(self, expr: &Expr) -> Option<Expr> {
         rewrite_join_expr(
             expr,
@@ -6334,7 +6334,7 @@ fn rewrite_join_like(
     ctx: JoinRewriteCtx<'_>,
     expr: &Expr,
     pattern: &Expr,
-    escape: &Option<Box<Expr>>,
+    escape: Option<&Expr>,
 ) -> Option<Expr> {
     let escape = match escape {
         Some(escape) => Some(Box::new(ctx.rw(escape)?)),
@@ -6350,9 +6350,9 @@ fn rewrite_join_like(
 /// Rewrites a CASE expression's base, arms and ELSE.
 fn rewrite_join_case(
     ctx: JoinRewriteCtx<'_>,
-    base: &Option<Box<Expr>>,
+    base: Option<&Expr>,
     whens: &[(Expr, Expr)],
-    else_expr: &Option<Box<Expr>>,
+    else_expr: Option<&Expr>,
 ) -> Option<Expr> {
     let base = match base {
         Some(base) => Some(Box::new(ctx.rw(base)?)),
