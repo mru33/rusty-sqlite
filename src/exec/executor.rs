@@ -1301,109 +1301,110 @@ fn prepare_row_stream(pager: &mut Pager, select: &Select) -> Result<Option<RowSt
     }))
 }
 
+#[derive(Default)]
+struct Collector {
+    wildcard: bool,
+    unsupported: bool,
+    names: std::collections::BTreeSet<String>,
+}
+
+impl Collector {
+    fn add(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Column { name, .. } => {
+                if name == "*" {
+                    self.wildcard = true;
+                } else {
+                    self.names.insert(name.clone());
+                }
+            }
+            Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => {}
+            Expr::Unary { expr, .. }
+            | Expr::Parenthesized(expr)
+            | Expr::Collate { expr, .. }
+            | Expr::Cast { expr, .. } => self.add(expr),
+            Expr::Binary { left, right, .. } => {
+                self.add(left);
+                self.add(right);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                self.add(expr);
+                self.add(low);
+                self.add(high);
+            }
+            Expr::InList { expr, list, .. } => {
+                self.add(expr);
+                for item in list {
+                    self.add(item);
+                }
+            }
+            Expr::Function { args, order_by, .. } => {
+                for arg in args {
+                    if let Expr::Column { name, .. } = arg
+                        && name == "*"
+                    {
+                        continue;
+                    }
+                    self.add(arg);
+                }
+                for term in order_by {
+                    self.add(&term.expr);
+                }
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                escape,
+            } => {
+                self.add(expr);
+                self.add(pattern);
+                if let Some(escape) = escape {
+                    self.add(escape);
+                }
+            }
+            Expr::Case {
+                base,
+                whens,
+                else_expr,
+            } => {
+                if let Some(base) = base {
+                    self.add(base);
+                }
+                for (when, then) in whens {
+                    self.add(when);
+                    self.add(then);
+                }
+                if let Some(else_expr) = else_expr {
+                    self.add(else_expr);
+                }
+            }
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.add(message);
+                }
+            }
+            Expr::Filter { function, filter } => {
+                self.add(function);
+                self.add(filter);
+            }
+            Expr::Subquery(_)
+            | Expr::Exists { .. }
+            | Expr::InSubquery { .. }
+            | Expr::InTable { .. }
+            | Expr::Row(_)
+            | Expr::Window { .. } => self.unsupported = true,
+        }
+    }
+}
+
 /// Physical columns referenced by a streamed single-table SELECT.
 ///
 /// Returns `None` when every column has to be decoded: a wildcard, an
 /// unsupported expression, or a name that does not map to a declared column
 /// (such as a rowid pseudo-column).
 fn row_stream_decode_columns(select: &Select, info: &TableInfo) -> Option<Vec<usize>> {
-    #[derive(Default)]
-    struct Collector {
-        wildcard: bool,
-        unsupported: bool,
-        names: std::collections::BTreeSet<String>,
-    }
-
-    impl Collector {
-        fn add(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Column { name, .. } => {
-                    if name == "*" {
-                        self.wildcard = true;
-                    } else {
-                        self.names.insert(name.clone());
-                    }
-                }
-                Expr::Literal(_) | Expr::TriggerValue { .. } | Expr::Parameter(_) => {}
-                Expr::Unary { expr, .. }
-                | Expr::Parenthesized(expr)
-                | Expr::Collate { expr, .. }
-                | Expr::Cast { expr, .. } => self.add(expr),
-                Expr::Binary { left, right, .. } => {
-                    self.add(left);
-                    self.add(right);
-                }
-                Expr::Between {
-                    expr, low, high, ..
-                } => {
-                    self.add(expr);
-                    self.add(low);
-                    self.add(high);
-                }
-                Expr::InList { expr, list, .. } => {
-                    self.add(expr);
-                    for item in list {
-                        self.add(item);
-                    }
-                }
-                Expr::Function { args, order_by, .. } => {
-                    for arg in args {
-                        if let Expr::Column { name, .. } = arg
-                            && name == "*"
-                        {
-                            continue;
-                        }
-                        self.add(arg);
-                    }
-                    for term in order_by {
-                        self.add(&term.expr);
-                    }
-                }
-                Expr::Like {
-                    expr,
-                    pattern,
-                    escape,
-                } => {
-                    self.add(expr);
-                    self.add(pattern);
-                    if let Some(escape) = escape {
-                        self.add(escape);
-                    }
-                }
-                Expr::Case {
-                    base,
-                    whens,
-                    else_expr,
-                } => {
-                    if let Some(base) = base {
-                        self.add(base);
-                    }
-                    for (when, then) in whens {
-                        self.add(when);
-                        self.add(then);
-                    }
-                    if let Some(else_expr) = else_expr {
-                        self.add(else_expr);
-                    }
-                }
-                Expr::Raise { message, .. } => {
-                    if let Some(message) = message {
-                        self.add(message);
-                    }
-                }
-                Expr::Filter { function, filter } => {
-                    self.add(function);
-                    self.add(filter);
-                }
-                Expr::Subquery(_)
-                | Expr::Exists { .. }
-                | Expr::InSubquery { .. }
-                | Expr::InTable { .. }
-                | Expr::Row(_)
-                | Expr::Window { .. } => self.unsupported = true,
-            }
-        }
-    }
 
     let mut collector = Collector::default();
     for item in &select.items {
