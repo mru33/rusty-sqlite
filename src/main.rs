@@ -2560,6 +2560,41 @@ fn dot_prompt(line: &str, settings: &mut Settings) -> DotResult {
     DotResult::Continue
 }
 
+
+/// Implements `.tables [PATTERN]`: lists matching tables and views across
+/// attached schemas in columnized form.
+fn dot_tables(pager: &mut Pager, argument: Option<&str>) {
+    let pattern = argument.unwrap_or("%");
+    let schemas = match database_schemas(pager) {
+        Ok(schemas) => schemas,
+        Err(err) => {
+            errln!("error: {err}");
+            return;
+        }
+    };
+    let mut names: Vec<String> = Vec::new();
+    for (schema_name, entries) in &schemas {
+        for entry in entries {
+            if !matches!(entry.kind.as_str(), "table" | "view") {
+                continue;
+            }
+            if entry.name.to_ascii_lowercase().starts_with("sqlite_") {
+                continue;
+            }
+            if !like_match(&entry.name, pattern, None) {
+                continue;
+            }
+            if schema_name == "main" {
+                names.push(entry.name.clone());
+            } else {
+                names.push(format!("{schema_name}.{}", entry.name));
+            }
+        }
+    }
+    names.sort();
+    print_columnized(&names);
+}
+
 fn dot_command(
     line: &str,
     pager: &mut Pager,
@@ -2605,37 +2640,7 @@ fn dot_command(
             return Ok(DotResult::Quit);
         }
         "help" => dot_help(&args),
-        "tables" => {
-            let pattern = argument.unwrap_or("%");
-            let schemas = match database_schemas(pager) {
-                Ok(schemas) => schemas,
-                Err(err) => {
-                    errln!("error: {err}");
-                    return Ok(DotResult::Error);
-                }
-            };
-            let mut names: Vec<String> = Vec::new();
-            for (schema_name, entries) in &schemas {
-                for entry in entries {
-                    if !matches!(entry.kind.as_str(), "table" | "view") {
-                        continue;
-                    }
-                    if entry.name.to_ascii_lowercase().starts_with("sqlite_") {
-                        continue;
-                    }
-                    if !like_match(&entry.name, pattern, None) {
-                        continue;
-                    }
-                    if schema_name == "main" {
-                        names.push(entry.name.clone());
-                    } else {
-                        names.push(format!("{schema_name}.{}", entry.name));
-                    }
-                }
-            }
-            names.sort();
-            print_columnized(&names);
-        }
+        "tables" => dot_tables(pager, argument),
         "indexes" => return Ok(dot_indexes(pager, settings, &args)),
         "schema" => return Ok(dot_schema(pager, &args)),
         "mode" => return Ok(set_mode(settings, &args, line)),
