@@ -194,6 +194,13 @@ struct FilterScratch {
     partial: Vec<Vec<Truth>>,
 }
 
+/// Reusable buffer pools and recursion depth shared by the AND/OR rest loops.
+struct RestScratch<'a> {
+    pending_buffers: &'a mut Vec<Vec<usize>>,
+    partial_buffers: &'a mut Vec<Vec<Truth>>,
+    depth: usize,
+}
+
 fn take_buffer<T>(pool: &mut Vec<Vec<T>>, depth: usize) -> Vec<T> {
     while pool.len() <= depth {
         pool.push(Vec::new());
@@ -357,6 +364,11 @@ impl Filter {
                 }
             })?;
             if !rest.is_empty() && !active.is_empty() {
+                let mut rest_scratch = RestScratch {
+                    pending_buffers: &mut *pending,
+                    partial_buffers: &mut *partial,
+                    depth: 0,
+                };
                 eval_and_rest(
                     rest,
                     batch,
@@ -364,9 +376,7 @@ impl Filter {
                     identity,
                     &mut active,
                     truth,
-                    pending,
-                    partial,
-                    0,
+                    &mut rest_scratch,
                 )?;
             }
             for &row in &active {
@@ -807,6 +817,11 @@ impl Predicate {
                 pending.clear();
                 collect_undecided(rows, out, Truth::False, &mut pending);
                 if !pending.is_empty() {
+                    let mut scratch = RestScratch {
+                        pending_buffers: &mut *pending_buffers,
+                        partial_buffers: &mut *partial_buffers,
+                        depth,
+                    };
                     eval_and_rest(
                         rest,
                         batch,
@@ -814,9 +829,7 @@ impl Predicate {
                         identity,
                         &mut pending,
                         out,
-                        pending_buffers,
-                        partial_buffers,
-                        depth,
+                        &mut scratch,
                     )?;
                 }
                 put_buffer(pending_buffers, depth, pending);
@@ -846,6 +859,11 @@ impl Predicate {
                     put_buffer(pending_buffers, depth, pending);
                     return Ok(());
                 }
+                let mut scratch = RestScratch {
+                    pending_buffers: &mut *pending_buffers,
+                    partial_buffers: &mut *partial_buffers,
+                    depth,
+                };
                 eval_or_rest(
                     rest,
                     batch,
@@ -853,9 +871,7 @@ impl Predicate {
                     identity,
                     &mut pending,
                     out,
-                    pending_buffers,
-                    partial_buffers,
-                    depth,
+                    &mut scratch,
                 )?;
                 put_buffer(pending_buffers, depth, pending);
             }
@@ -1191,10 +1207,11 @@ fn eval_or_rest(
     identity: bool,
     pending: &mut Vec<usize>,
     out: &mut [Truth],
-    pending_buffers: &mut Vec<Vec<usize>>,
-    partial_buffers: &mut Vec<Vec<Truth>>,
-    depth: usize,
+    scratch: &mut RestScratch<'_>,
 ) -> Result<()> {
+    let depth = scratch.depth;
+    let pending_buffers = &mut *scratch.pending_buffers;
+    let partial_buffers = &mut *scratch.partial_buffers;
     let mut partial = take_buffer(partial_buffers, depth);
     if partial.len() < batch.len() {
         partial.resize(batch.len(), Truth::Null);
@@ -1231,10 +1248,11 @@ fn eval_and_rest(
     identity: bool,
     pending: &mut Vec<usize>,
     out: &mut [Truth],
-    pending_buffers: &mut Vec<Vec<usize>>,
-    partial_buffers: &mut Vec<Vec<Truth>>,
-    depth: usize,
+    scratch: &mut RestScratch<'_>,
 ) -> Result<()> {
+    let depth = scratch.depth;
+    let pending_buffers = &mut *scratch.pending_buffers;
+    let partial_buffers = &mut *scratch.partial_buffers;
     let mut partial = take_buffer(partial_buffers, depth);
     if partial.len() < batch.len() {
         partial.resize(batch.len(), Truth::Null);
