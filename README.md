@@ -160,7 +160,7 @@ Loadable extensions, auto-extensions, and the 279-slot `sqlite3_api_routines` th
 
 ## Performance
 
-Measured 2026-12-30 with the 51-run per-query median harness (`/tmp/opencode/final_verify.py`, release build with `lto = "fat"` + `codegen-units = 1`, 100k rows, same process-per-query model as the oracle; both CLIs on the same machine). Two consecutive 51-run sweeps gave total ratios of 0.592 and 0.589.
+Measured 2026-12-30: release build (`lto = "fat"`, `codegen-units = 1`), 100k rows, 51-run per-query medians, same process-per-query model as the oracle, both CLIs on the same machine. Two consecutive sweeps gave total ratios of 0.592 and 0.589.
 Storage measured by building the same 100k-row table in each engine.
 
 | Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
