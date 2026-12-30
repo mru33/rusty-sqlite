@@ -1472,88 +1472,13 @@ where
     let payload_len = payload.len();
 
     if let [target] = targets {
-        let target = *target;
-        let mut header = varint_len;
-        let mut body = header_size;
-        let mut field = 0usize;
-        while header < header_size {
-            let (serial_type, len) = read_serial_type(payload, header, header_size)?;
-            header += len;
-            let Some(end) = body.checked_add(serial_size(serial_type)) else {
-                return Err(Error::InvalidDatabase("record body size overflow"));
-            };
-            if end > payload_len {
-                return Err(Error::InvalidDatabase("record body truncated"));
-            }
-            if field == target.field {
-                visit(
-                    target,
-                    RawField {
-                        field,
-                        serial_type,
-                        bytes: &payload[body..end],
-                    },
-                )?;
-            }
-            body = end;
-            field += 1;
-        }
-        return Ok(());
+        return visit_single_field(payload, *target, varint_len, header_size, &mut visit);
     }
 
     // Two sorted targets (the common filter/aggregate shape) need no target
     // cursor bookkeeping: compare each field against both directly.
     if let [first, second] = targets {
-        let first = *first;
-        let second = *second;
-        if first.field <= second.field {
-            let mut header = varint_len;
-            let mut body = header_size;
-            let mut field = 0usize;
-            while header < header_size {
-                let (serial_type, len) = read_serial_type(payload, header, header_size)?;
-                header += len;
-                let Some(end) = body.checked_add(serial_size(serial_type)) else {
-                    return Err(Error::InvalidDatabase("record body size overflow"));
-                };
-                if end > payload_len {
-                    return Err(Error::InvalidDatabase("record body truncated"));
-                }
-                let bytes = &payload[body..end];
-                if field == first.field {
-                    visit(
-                        first,
-                        RawField {
-                            field,
-                            serial_type,
-                            bytes,
-                        },
-                    )?;
-                    if second.field == first.field {
-                        visit(
-                            second,
-                            RawField {
-                                field,
-                                serial_type,
-                                bytes,
-                            },
-                        )?;
-                    }
-                } else if field == second.field {
-                    visit(
-                        second,
-                        RawField {
-                            field,
-                            serial_type,
-                            bytes,
-                        },
-                    )?;
-                }
-                body = end;
-                field += 1;
-            }
-            return Ok(());
-        }
+        return visit_two_fields(payload, *first, *second, varint_len, header_size, &mut visit);
     }
 
     let sorted = targets
@@ -3136,3 +3061,91 @@ mod tests {
         assert_eq!(active_collations(), 0);
     }
 }
+
+
+/// Visits the one requested field in a record.
+fn visit_single_field<'a, F>(
+    payload: &'a [u8],
+    target: FieldTarget,
+    varint_len: usize,
+    header_size: usize,
+    visit: &mut F,
+) -> Result<()>
+where
+    F: FnMut(FieldTarget, RawField<'a>) -> Result<()>,
+{
+    let payload_len = payload.len();
+    let mut header = varint_len;
+    let mut body = header_size;
+    let mut field = 0usize;
+    while header < header_size {
+        let (serial_type, len) = read_serial_type(payload, header, header_size)?;
+        header += len;
+        let Some(end) = body.checked_add(serial_size(serial_type)) else {
+            return Err(Error::InvalidDatabase("record body size overflow"));
+        };
+        if end > payload_len {
+            return Err(Error::InvalidDatabase("record body truncated"));
+        }
+        if field == target.field {
+            visit(
+                target,
+                RawField {
+                    field,
+                    serial_type,
+                    bytes: &payload[body..end],
+                },
+            )?;
+        }
+        body = end;
+        field += 1;
+    }
+    Ok(())
+}
+
+
+
+/// Visits the two requested fields in a record in a single scan.
+#[allow(clippy::too_many_arguments)]
+fn visit_two_fields<'a, F>(
+    payload: &'a [u8],
+    first: FieldTarget,
+    second: FieldTarget,
+    varint_len: usize,
+    header_size: usize,
+    visit: &mut F,
+) -> Result<()>
+where
+    F: FnMut(FieldTarget, RawField<'a>) -> Result<()>,
+{
+    if first.field > second.field {
+        return Ok(());
+    }
+    let payload_len = payload.len();
+    let mut header = varint_len;
+    let mut body = header_size;
+    let mut field = 0usize;
+    while header < header_size {
+        let (serial_type, len) = read_serial_type(payload, header, header_size)?;
+        header += len;
+        let Some(end) = body.checked_add(serial_size(serial_type)) else {
+            return Err(Error::InvalidDatabase("record body size overflow"));
+        };
+        if end > payload_len {
+            return Err(Error::InvalidDatabase("record body truncated"));
+        }
+        let bytes = &payload[body..end];
+        if field == first.field {
+            visit(first, RawField { field, serial_type, bytes })?;
+            if second.field == first.field {
+                visit(second, RawField { field, serial_type, bytes })?;
+            }
+        } else if field == second.field {
+            visit(second, RawField { field, serial_type, bytes })?;
+        }
+        body = end;
+        field += 1;
+    }
+    Ok(())
+}
+
