@@ -7,7 +7,7 @@ use crate::{
         vector::{
             BatchSource, DEFAULT_BATCH_ROWS,
             aggregate::{HashAggregate, KeylessRawFold, KeylessRawPlan},
-            prefilter::{RecordPrefilter, validate_utf8_text},
+            prefilter::{RecordPrefilter, SimpleExactPrefilter, validate_utf8_text},
         },
     },
     storage::{
@@ -530,25 +530,13 @@ impl TableScan {
                 Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
                 None => TableCursor::new(pager, self.spec.root)?,
             };
-            let mut visited = 0usize;
-            let mut kept = 0usize;
-            loop {
-                let Some(row) = cursor.next_row_ref() else {
-                    self.done = true;
-                    break;
-                };
-                let (rowid, payload) = row?;
-                if let Some(end) = self.spec.end
-                    && rowid > end
-                {
-                    self.done = true;
-                    break;
-                }
-                visited += 1;
-                if simple.matches_record(payload.as_ref(), encoding)? {
-                    kept += 1;
-                }
-            }
+            let (visited, kept) = count_simple_cursor_rows(
+                &mut cursor,
+                self.spec.end,
+                &simple,
+                encoding,
+            )?;
+            self.done = true;
             if !self.spec.name.is_empty() {
                 pager.record_scan(
                     &self.spec.name,
@@ -2543,6 +2531,33 @@ fn count_cursor_rows(
             record::visit_fields(payload, &[], |_, _| Ok(()))?;
         }
         kept += 1;
+    }
+    Ok((visited, kept))
+}
+
+
+
+/// Walks a cursor counting records accepted by a simple exact prefilter.
+fn count_simple_cursor_rows(
+    cursor: &mut TableCursor<'_>,
+    end: Option<i64>,
+    simple: &SimpleExactPrefilter,
+    encoding: TextEncoding,
+) -> Result<(usize, usize)> {
+    let mut visited = 0usize;
+    let mut kept = 0usize;
+    loop {
+        let Some(row) = cursor.next_row_ref() else { break };
+        let (rowid, payload) = row?;
+        if let Some(end) = end
+            && rowid > end
+        {
+            break;
+        }
+        visited += 1;
+        if simple.matches_record(payload.as_ref(), encoding)? {
+            kept += 1;
+        }
     }
     Ok((visited, kept))
 }
