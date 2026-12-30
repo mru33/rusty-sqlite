@@ -846,33 +846,18 @@ impl Predicate {
                     put_buffer(pending_buffers, depth, pending);
                     return Ok(());
                 }
-                let mut partial = take_buffer(partial_buffers, depth);
-                if partial.len() < batch.len() {
-                    partial.resize(batch.len(), Truth::Null);
-                }
-                for part in rest {
-                    // Each later disjunct runs only on rows still undecided.
-                    part.eval_rows(
-                        batch,
-                        layout,
-                        identity,
-                        Rows::Some(&pending),
-                        &mut partial,
-                        pending_buffers,
-                        partial_buffers,
-                        depth + 1,
-                    )?;
-                    pending.retain(|&row| {
-                        let combined = or_truth(out[row], partial[row]);
-                        out[row] = combined;
-                        combined != Truth::True
-                    });
-                    if pending.is_empty() {
-                        break;
-                    }
-                }
+                eval_or_rest(
+                    rest,
+                    batch,
+                    layout,
+                    identity,
+                    &mut pending,
+                    out,
+                    pending_buffers,
+                    partial_buffers,
+                    depth,
+                )?;
                 put_buffer(pending_buffers, depth, pending);
-                put_buffer(partial_buffers, depth, partial);
             }
             Self::Not(inner) => {
                 inner.eval_rows(
@@ -1189,6 +1174,50 @@ fn between_slow(
 /// Evaluates the remaining conjuncts of an `AND` over rows whose current
 /// result is not `FALSE`, updating `out` in place and compacting `pending`.
 #[allow(clippy::too_many_arguments)]
+
+/// Evaluates the remaining disjuncts of an OR on the still-undecided rows,
+/// folding each result into `out`.
+#[allow(clippy::too_many_arguments)]
+fn eval_or_rest(
+    parts: &[Predicate],
+    batch: &Batch,
+    layout: &ColumnLayout,
+    identity: bool,
+    pending: &mut Vec<usize>,
+    out: &mut [Truth],
+    pending_buffers: &mut Vec<Vec<usize>>,
+    partial_buffers: &mut Vec<Vec<Truth>>,
+    depth: usize,
+) -> Result<()> {
+    let mut partial = take_buffer(partial_buffers, depth);
+    if partial.len() < batch.len() {
+        partial.resize(batch.len(), Truth::Null);
+    }
+    for part in parts {
+        // Each later disjunct runs only on rows still undecided.
+        part.eval_rows(
+            batch,
+            layout,
+            identity,
+            Rows::Some(pending),
+            &mut partial,
+            pending_buffers,
+            partial_buffers,
+            depth + 1,
+        )?;
+        pending.retain(|&row| {
+            let combined = or_truth(out[row], partial[row]);
+            out[row] = combined;
+            combined != Truth::True
+        });
+        if pending.is_empty() {
+            break;
+        }
+    }
+    put_buffer(partial_buffers, depth, partial);
+    Ok(())
+}
+
 fn eval_and_rest(
     parts: &[Predicate],
     batch: &Batch,

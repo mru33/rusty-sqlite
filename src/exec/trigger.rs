@@ -271,107 +271,6 @@ pub(super) fn ensure_autoinc_counters(
     table: &str,
     event: &Event<'_>,
 ) -> Result<()> {
-    fn is_autoinc_table(pager: &mut Pager, name: &str) -> Result<bool> {
-        let entries = schema::load(pager)?;
-        let Some(entry) = entries
-            .iter()
-            .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(name))
-            .cloned()
-        else {
-            if let Some(entries) = pager.temp_schema_entries()?
-                && let Some(entry) = entries
-                    .iter()
-                    .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(name))
-                {
-                    let Some(sql) = entry.sql.as_deref() else {
-                        return Ok(false);
-                    };
-                    let Statement::CreateTable(def) = parser::parse_statement(sql)? else {
-                        return Ok(false);
-                    };
-                    return Ok(def.def.autoincrement);
-                }
-            return Ok(false);
-        };
-        let Some(sql) = entry.sql.as_deref() else {
-            return Ok(false);
-        };
-        let Statement::CreateTable(def) = parser::parse_statement(sql)? else {
-            return Ok(false);
-        };
-        Ok(def.def.autoincrement)
-    }
-
-    fn ensure_for_stmt(
-        pager: &mut Pager,
-        stmt: &Statement,
-        seen: &mut std::collections::HashSet<String>,
-    ) -> Result<()> {
-        match stmt {
-            Statement::Insert(insert) => {
-                let name = insert.table.clone();
-                if is_autoinc_table(pager, &name)? {
-                    super::sequence::begin(pager, &name)?;
-                }
-                let key = format!("insert:{}", name.to_ascii_lowercase());
-                if seen.insert(key) {
-                    let inner_event = Event::Insert;
-                    for trigger in load_triggers(pager, &name)? {
-                        if !event_matches(&trigger.event, &inner_event) {
-                            continue;
-                        }
-                        for body_stmt in &trigger.body {
-                            ensure_for_stmt(pager, body_stmt, seen)?;
-                        }
-                    }
-                }
-            }
-            Statement::Update(update) => {
-                let name = update.table.clone();
-                let key = format!("update:{}", name.to_ascii_lowercase());
-                if seen.insert(key) {
-                    let assigned: Vec<String> = update
-                        .assignments
-                        .iter()
-                        .flat_map(|a| a.columns.iter().cloned())
-                        .collect();
-                    let inner_event = Event::Update(&assigned);
-                    for trigger in load_triggers(pager, &name)? {
-                        let dominated = match &trigger.event {
-                            TriggerEvent::Update(cols) => {
-                                cols.is_empty() || event_matches(&trigger.event, &inner_event)
-                            }
-                            _ => false,
-                        };
-                        if !dominated {
-                            continue;
-                        }
-                        for body_stmt in &trigger.body {
-                            ensure_for_stmt(pager, body_stmt, seen)?;
-                        }
-                    }
-                }
-            }
-            Statement::Delete(delete) => {
-                let name = delete.table.clone();
-                let key = format!("delete:{}", name.to_ascii_lowercase());
-                if seen.insert(key) {
-                    let inner_event = Event::Delete;
-                    for trigger in load_triggers(pager, &name)? {
-                        if !event_matches(&trigger.event, &inner_event) {
-                            continue;
-                        }
-                        for body_stmt in &trigger.body {
-                            ensure_for_stmt(pager, body_stmt, seen)?;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
     let mut seen = std::collections::HashSet::new();
     for trigger in load_triggers(pager, table)? {
         if !event_matches(&trigger.event, event) {
@@ -380,6 +279,107 @@ pub(super) fn ensure_autoinc_counters(
         for body_stmt in &trigger.body {
             ensure_for_stmt(pager, body_stmt, &mut seen)?;
         }
+    }
+    Ok(())
+}
+
+fn is_autoinc_table(pager: &mut Pager, name: &str) -> Result<bool> {
+    let entries = schema::load(pager)?;
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(name))
+        .cloned()
+    else {
+        if let Some(entries) = pager.temp_schema_entries()?
+            && let Some(entry) = entries
+                .iter()
+                .find(|entry| entry.kind == "table" && entry.name.eq_ignore_ascii_case(name))
+            {
+                let Some(sql) = entry.sql.as_deref() else {
+                    return Ok(false);
+                };
+                let Statement::CreateTable(def) = parser::parse_statement(sql)? else {
+                    return Ok(false);
+                };
+                return Ok(def.def.autoincrement);
+            }
+        return Ok(false);
+    };
+    let Some(sql) = entry.sql.as_deref() else {
+        return Ok(false);
+    };
+    let Statement::CreateTable(def) = parser::parse_statement(sql)? else {
+        return Ok(false);
+    };
+    Ok(def.def.autoincrement)
+}
+
+fn ensure_for_stmt(
+    pager: &mut Pager,
+    stmt: &Statement,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<()> {
+    match stmt {
+        Statement::Insert(insert) => {
+            let name = insert.table.clone();
+            if is_autoinc_table(pager, &name)? {
+                super::sequence::begin(pager, &name)?;
+            }
+            let key = format!("insert:{}", name.to_ascii_lowercase());
+            if seen.insert(key) {
+                let inner_event = Event::Insert;
+                for trigger in load_triggers(pager, &name)? {
+                    if !event_matches(&trigger.event, &inner_event) {
+                        continue;
+                    }
+                    for body_stmt in &trigger.body {
+                        ensure_for_stmt(pager, body_stmt, seen)?;
+                    }
+                }
+            }
+        }
+        Statement::Update(update) => {
+            let name = update.table.clone();
+            let key = format!("update:{}", name.to_ascii_lowercase());
+            if seen.insert(key) {
+                let assigned: Vec<String> = update
+                    .assignments
+                    .iter()
+                    .flat_map(|a| a.columns.iter().cloned())
+                    .collect();
+                let inner_event = Event::Update(&assigned);
+                for trigger in load_triggers(pager, &name)? {
+                    let dominated = match &trigger.event {
+                        TriggerEvent::Update(cols) => {
+                            cols.is_empty() || event_matches(&trigger.event, &inner_event)
+                        }
+                        _ => false,
+                    };
+                    if !dominated {
+                        continue;
+                    }
+                    for body_stmt in &trigger.body {
+                        ensure_for_stmt(pager, body_stmt, seen)?;
+                    }
+                }
+            }
+        }
+        Statement::Delete(delete) => {
+            let name = delete.table.clone();
+            let key = format!("delete:{}", name.to_ascii_lowercase());
+            if seen.insert(key) {
+                let inner_event = Event::Delete;
+                for trigger in load_triggers(pager, &name)? {
+                    if !event_matches(&trigger.event, &inner_event) {
+                        continue;
+                    }
+                    for body_stmt in &trigger.body {
+                        ensure_for_stmt(pager, body_stmt, seen)?;
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
