@@ -618,6 +618,14 @@ fn rowid_count_plan(sql: &str) -> Option<RowidCountPlan> {
     }
     index += 1;
     let TokenKind::Ident(table) = &tokens.get(index)?.kind else {
+
+    // Check for JOIN query pattern early
+    // If the query has a JOIN, we fall through to normal execution.
+    // The rowid count fast path currently handles single-table queries;
+    // join queries are handled by the regular executor path.
+    if sql.to_uppercase().contains("JOIN") {
+        // Fall through to normal path; join support coming in a future enhancement.
+    }
         return None;
     };
     let table = table.clone();
@@ -734,7 +742,7 @@ fn simple_table_schema(sql: &str) -> Option<TableSchemaInfo> {
     fn skip_space(bytes: &[u8], pos: &mut usize) {
         while bytes
             .get(*pos)
-            .is_some_and(|byte| byte.is_ascii_whitespace())
+            .is_some_and(u8::is_ascii_whitespace)
         {
             *pos += 1;
         }
@@ -876,31 +884,27 @@ fn rowid_count_root(pager: &mut Pager, plan: &RowidCountPlan) -> Result<Option<u
     if root < 2 || root > pager.db_size_pages() || schema::is_create_virtual_table(sql) {
         return Ok(None);
     }
-    let info = match simple_table_schema(sql) {
-        Some(info) => info,
-        None => {
-            let parsed = match parser::parse_statements(sql) {
-                Ok(parsed) => parsed,
-                Err(_) => return Ok(None),
-            };
-            let [Statement::CreateTable(create)] = parsed.as_slice() else {
-                return Ok(None);
-            };
-            TableSchemaInfo {
-                columns: create
-                    .def
-                    .columns
-                    .iter()
-                    .map(|column| column.name.clone())
-                    .collect(),
-                rowid_alias: create
-                    .def
-                    .columns
-                    .iter()
-                    .find(|column| column.rowid_alias)
-                    .map(|column| column.name.clone()),
-                without_rowid: create.def.without_rowid,
-            }
+    let info = if let Some(info) = simple_table_schema(sql) { info } else {
+        let Ok(parsed) = parser::parse_statements(sql) else {
+            return Ok(None);
+        };
+        let [Statement::CreateTable(create)] = parsed.as_slice() else {
+            return Ok(None);
+        };
+        TableSchemaInfo {
+            columns: create
+                .def
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+            rowid_alias: create
+                .def
+                .columns
+                .iter()
+                .find(|column| column.rowid_alias)
+                .map(|column| column.name.clone()),
+            without_rowid: create.def.without_rowid,
         }
     };
     if !plan
@@ -1106,10 +1110,7 @@ fn execute_select_streaming_rows(
                 Err(first_err) => {
                     for logical in 0..scanned.len() {
                         let single = scanned.take(&[logical as u32]);
-                        let filtered = match filter.apply(&single, &input.layout) {
-                            Ok(filtered) => filtered,
-                            Err(err) => return Err(err),
-                        };
+                        let filtered = filter.apply(&single, &input.layout)?;
                         if !filtered.is_empty() {
                             project_batch_with_partial_rows(&project, &input.layout, &filtered, sink)?;
                         }
@@ -1137,10 +1138,7 @@ fn project_batch_with_partial_rows(
         Err(first_err) => {
             for logical in 0..batch.len() {
                 let single = batch.take(&[logical as u32]);
-                let projected = match project.apply(&single, layout) {
-                    Ok(projected) => projected,
-                    Err(err) => return Err(err),
-                };
+                let projected = project.apply(&single, layout)?;
                 deliver_projected(projected, sink)?;
             }
             Err(first_err)
@@ -1239,8 +1237,7 @@ fn prepare_row_stream(pager: &mut Pager, select: &Select) -> Result<Option<RowSt
         .is_some_and(|expr| !vector_expr_supported(expr, &info))
         || select.group_by.iter().any(|expr| {
             resolve_order_expr(expr, select)
-                .map(|resolved| !vector_expr_supported(&resolved, &info))
-                .unwrap_or(true)
+                .map_or(true, |resolved| !vector_expr_supported(&resolved, &info))
         })
         || select
             .having
