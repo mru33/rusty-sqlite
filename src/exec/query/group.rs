@@ -859,6 +859,63 @@ pub(in crate::exec) fn query_extrema<'a>(
     found
 }
 
+
+/// Index of the row holding the best direct-column value for min/max.
+fn best_column_index(
+    rows: &[&SourceRow],
+    column: usize,
+    collation: Collation,
+    encoding: TextEncoding,
+    want_max: bool,
+) -> Option<usize> {
+    let mut best: Option<(usize, &Value)> = None;
+    for (index, row) in rows.iter().enumerate() {
+        let value = row.values.get(column).unwrap_or(&NULL_VALUE);
+        if value.is_null() {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((_, current)) => {
+                let ordering = value.sort_cmp_with_encoding(current, collation, encoding);
+                if want_max {
+                    ordering == Ordering::Greater
+                } else {
+                    ordering == Ordering::Less
+                }
+            }
+        };
+        if replace {
+            best = Some((index, value));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Index of the row holding the best direct rowid value for min/max.
+fn best_rowid_index(rows: &[&SourceRow], table: usize, want_max: bool) -> Option<usize> {
+    let mut best: Option<(usize, i64)> = None;
+    for (index, row) in rows.iter().enumerate() {
+        let Some(rowid) = row.rowids.get(table).copied().flatten() else {
+            continue;
+        };
+        let replace = match best {
+            None => true,
+            Some((_, current)) => {
+                if want_max {
+                    rowid > current
+                } else {
+                    rowid < current
+                }
+            }
+        };
+        if replace {
+            best = Some((index, rowid));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
 /// The index of the row holding one `min`/`max` extremum, so bare columns
 /// follow that row. A `DISTINCT` extremum has no defined bare-column row.
 pub(in crate::exec) fn extremum_row(
@@ -895,51 +952,12 @@ pub(in crate::exec) fn extremum_row(
     {
         match direct {
             DirectValue::Column(column) => {
-                let mut best: Option<(usize, &Value)> = None;
-                for (index, row) in rows.iter().enumerate() {
-                    let value = row.values.get(column).unwrap_or(&NULL_VALUE);
-                    if value.is_null() {
-                        continue;
-                    }
-                    let replace = match &best {
-                        None => true,
-                        Some((_, current)) => {
-                            let ordering =
-                                value.sort_cmp_with_encoding(current, collation, encoding);
-                            if want_max {
-                                ordering == Ordering::Greater
-                            } else {
-                                ordering == Ordering::Less
-                            }
-                        }
-                    };
-                    if replace {
-                        best = Some((index, value));
-                    }
-                }
-                return Ok(best.map(|(index, _)| index));
+                return Ok(best_column_index(
+                    rows, column, collation, encoding, want_max,
+                ));
             }
             DirectValue::RowId(table) => {
-                let mut best: Option<(usize, i64)> = None;
-                for (index, row) in rows.iter().enumerate() {
-                    let Some(rowid) = row.rowids.get(table).copied().flatten() else {
-                        continue;
-                    };
-                    let replace = match best {
-                        None => true,
-                        Some((_, current)) => {
-                            if want_max {
-                                rowid > current
-                            } else {
-                                rowid < current
-                            }
-                        }
-                    };
-                    if replace {
-                        best = Some((index, rowid));
-                    }
-                }
-                return Ok(best.map(|(index, _)| index));
+                return Ok(best_rowid_index(rows, table, want_max));
             }
         }
     }
@@ -1048,6 +1066,53 @@ pub(in crate::exec) fn find_aggregate(expr: &Expr) -> Option<&str> {
     }
 }
 
+
+/// Collects extrema from a CASE expression's base, arms, and ELSE.
+fn collect_case_extrema<'a>(
+    base: &'a Option<Box<Expr>>,
+    whens: &'a [(Expr, Expr)],
+    else_expr: &'a Option<Box<Expr>>,
+    found: &mut Vec<(&'a str, &'a Expr, bool)>,
+) {
+    if let Some(base) = base {
+        collect_extrema(base, found);
+    }
+    for (when, then) in whens {
+        collect_extrema(when, found);
+        collect_extrema(then, found);
+    }
+    if let Some(else_expr) = else_expr {
+        collect_extrema(else_expr, found);
+    }
+}
+
+/// Collects extrema behind a FILTER clause; a filtered min/max keeps the
+/// whole FILTER node so the bare-column row applies the same filter.
+fn collect_filter_extrema<'a>(
+    whole: &'a Expr,
+    function: &'a Expr,
+    filter: &'a Expr,
+    found: &mut Vec<(&'a str, &'a Expr, bool)>,
+) {
+    if let Expr::Function {
+        name,
+        args,
+        distinct,
+        ..
+    } = function
+        && eval::is_aggregate(name, args.len())
+    {
+        if args.len() == 1
+            && (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
+        {
+            found.push((name, whole, *distinct));
+        }
+    } else {
+        collect_extrema(function, found);
+    }
+    collect_extrema(filter, found);
+}
+
 /// Collects the `min`/`max` aggregate calls of an expression, with the
 /// argument expression and DISTINCT flag each was written with.
 fn collect_extrema<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, &'a Expr, bool)>) {
@@ -1105,18 +1170,7 @@ fn collect_extrema<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, &'a Expr, bool)
             base,
             whens,
             else_expr,
-        } => {
-            if let Some(base) = base {
-                collect_extrema(base, found);
-            }
-            for (when, then) in whens {
-                collect_extrema(when, found);
-                collect_extrema(then, found);
-            }
-            if let Some(else_expr) = else_expr {
-                collect_extrema(else_expr, found);
-            }
-        }
+        } => collect_case_extrema(base, whens, else_expr, found),
         Expr::Raise { message, .. } => {
             if let Some(message) = message {
                 collect_extrema(message, found);
@@ -1128,26 +1182,7 @@ fn collect_extrema<'a>(expr: &'a Expr, found: &mut Vec<(&'a str, &'a Expr, bool)
             }
         }
         Expr::Filter { function, filter } => {
-            if let Expr::Function {
-                name,
-                args,
-                distinct,
-                ..
-            } = &**function
-                && eval::is_aggregate(name, args.len())
-            {
-                if args.len() == 1
-                    && (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
-                {
-                    // Carry the FILTER node so extremum_row can apply it when
-                    // choosing the bare-column row.
-                    found.push((name, expr, *distinct));
-                }
-                // Other aggregates (or min/max args) do not contribute extrema.
-            } else {
-                collect_extrema(function, found);
-            }
-            collect_extrema(filter, found);
+            collect_filter_extrema(expr, function, filter, found);
         }
         Expr::InTable {
             expr,
