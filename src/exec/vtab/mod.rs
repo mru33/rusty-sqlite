@@ -289,60 +289,7 @@ pub(in crate::exec) fn execute_insert_virtual(
     let schema = table_schema_cached(pager, &vtab.table, &vtab.module, &vtab.args)?;
     let targets = insert_columns(&schema, &insert.columns)?;
     let named = !insert.columns.is_empty();
-    let rows: Vec<(Value, Vec<Value>)> = match &insert.source {
-        InsertSource::Values(rows) => {
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                if row.len() != targets.len() {
-                    return Err(insert_width_error(
-                        &vtab.table,
-                        targets.len(),
-                        row.len(),
-                        named,
-                    ));
-                }
-                let mut values = vec![Value::Null; schema.columns.len()];
-                let mut rowid = Value::Null;
-                for (expr, target) in row.iter().zip(&targets) {
-                    let value = eval_row(expr, &vtab.table, &schema, &[], None)?;
-                    match target {
-                        WriteTarget::Column(column) => values[*column] = value,
-                        WriteTarget::Rowid => rowid = rowid_value(&value)?,
-                    }
-                }
-                out.push((rowid, values));
-            }
-            out
-        }
-        InsertSource::Select(query) => {
-            let result = match query.as_ref() {
-                Query::Select(select) => execute_select(pager, select)?,
-                Query::Compound(compound) => execute_compound(pager, compound)?,
-            };
-            if result.columns.len() != targets.len() {
-                return Err(insert_width_error(
-                    &vtab.table,
-                    targets.len(),
-                    result.columns.len(),
-                    named,
-                ));
-            }
-            let mut out = Vec::with_capacity(result.rows.len());
-            for row in result.rows {
-                let mut values = vec![Value::Null; schema.columns.len()];
-                let mut rowid = Value::Null;
-                for (value, target) in row.into_iter().zip(&targets) {
-                    match target {
-                        WriteTarget::Column(column) => values[*column] = value,
-                        WriteTarget::Rowid => rowid = rowid_value(&value)?,
-                    }
-                }
-                out.push((rowid, values));
-            }
-            out
-        }
-        InsertSource::DefaultValues => vec![(Value::Null, vec![Value::Null; schema.columns.len()])],
-    };
+    let rows = build_virtual_insert_rows(pager, insert, &schema, &vtab.table, &targets, named)?;
     let replace = matches!(insert.conflict, Some(ConflictAction::Replace));
     let ignore = matches!(insert.conflict, Some(ConflictAction::Ignore));
     let mut table = write_instance(pager, vtab)?;
@@ -1100,3 +1047,72 @@ impl Cursor for ToyCursor {
         Ok(self.rows.get(self.position).map_or(0, |(rowid, _)| *rowid))
     }
 }
+
+
+/// Builds the `(rowid, column values)` rows a virtual-table insert feeds in.
+fn build_virtual_insert_rows(
+    pager: &mut Pager,
+    insert: &Insert,
+    schema: &TableSchema,
+    table_name: &str,
+    targets: &[WriteTarget],
+    named: bool,
+) -> Result<Vec<(Value, Vec<Value>)>> {
+match &insert.source {
+    InsertSource::Values(rows) => {
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.len() != targets.len() {
+                return Err(insert_width_error(
+                    table_name,
+                    targets.len(),
+                    row.len(),
+                    named,
+                ));
+            }
+            let mut values = vec![Value::Null; schema.columns.len()];
+            let mut rowid = Value::Null;
+            for (expr, target) in row.iter().zip(targets) {
+                let value = eval_row(expr, table_name, &schema, &[], None)?;
+                match target {
+                    WriteTarget::Column(column) => values[*column] = value,
+                    WriteTarget::Rowid => rowid = rowid_value(&value)?,
+                }
+            }
+            out.push((rowid, values));
+        }
+        Ok(out)
+    }
+    InsertSource::Select(query) => {
+        let result = match query.as_ref() {
+            Query::Select(select) => execute_select(pager, select)?,
+            Query::Compound(compound) => execute_compound(pager, compound)?,
+        };
+        if result.columns.len() != targets.len() {
+            return Err(insert_width_error(
+                table_name,
+                targets.len(),
+                result.columns.len(),
+                named,
+            ));
+        }
+        let mut out = Vec::with_capacity(result.rows.len());
+        for row in result.rows {
+            let mut values = vec![Value::Null; schema.columns.len()];
+            let mut rowid = Value::Null;
+            for (value, target) in row.into_iter().zip(targets) {
+                match target {
+                    WriteTarget::Column(column) => values[*column] = value,
+                    WriteTarget::Rowid => rowid = rowid_value(&value)?,
+                }
+            }
+            out.push((rowid, values));
+        }
+        Ok(out)
+    }
+    InsertSource::DefaultValues => {
+        Ok(vec![(Value::Null, vec![Value::Null; schema.columns.len()])])
+    }
+}
+}
+
