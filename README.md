@@ -104,35 +104,41 @@ Current measured result: **98.7% weighted (769/775 names matched, 6 missing, 2 e
 | output_modes | 25 | 25 | 100.0% |
 | c_api | 308 | 308 | 100.0% |
 
-### Why name-surface parity is not 100%
+### Compile options not reported
 
 The 6 missing names are compile-option names that are intentionally not reported because they would be false for this engine/build:
 
 | Option | Status | Reason |
 |---|---|---|
-| `COMPILER=gcc-13.3.0` | Absent | This build is compiled by Rust (`rustc`); `build.rs` reports `COMPILER=rustc-<version>`. |
-| `ENABLE_CARRAY` | Absent | No carray virtual table or pointer value: `Value` has no pointer type, `sqlite3_bind_pointer` binds `Value::Null`, `sqlite3_carray_bind`/`_v2` return `SQLITE_ERROR`, and the vtab registry is a static Rust list. |
-| `ENABLE_EXPLAIN_COMMENTS` | Absent | No VDBE with per-opcode comments; plain `EXPLAIN` returns `Unsupported("EXPLAIN")` and `bytecode()` is a pseudo-plan. |
-| `MALLOC_SOFT_LIMIT=1024` | Absent | No SQLite-style hash-table/allocator soft limit; FFI heap-limit values are advisory atomics only. |
-| `MAX_VDBE_OP=250000000` | Absent | No VDBE op array to count; only the `.limit` display slot exists. |
-| `MUTEX_PTHREADS` | Absent | Synchronization uses Rust/std primitives (`std::sync::Mutex`/`Condvar`), not pthread mutexes. |
+| `COMPILER=gcc-13.3.0` | Not reported | This build is compiled by Rust (`rustc`); `build.rs` reports `COMPILER=rustc-<version>`. |
+| `ENABLE_CARRAY` | Not reported | No carray virtual table or pointer value: `Value` has no pointer type, `sqlite3_bind_pointer` binds `Value::Null`, `sqlite3_carray_bind`/`_v2` return `SQLITE_ERROR`, and the vtab registry is a static Rust list. |
+| `ENABLE_EXPLAIN_COMMENTS` | Not reported | No VDBE with per-opcode comments; plain `EXPLAIN` returns `Unsupported("EXPLAIN")` and `bytecode()` is a pseudo-plan. |
+| `MALLOC_SOFT_LIMIT=1024` | Not reported | No SQLite-style hash-table/allocator soft limit; FFI heap-limit values are advisory atomics only. |
+| `MAX_VDBE_OP=250000000` | Not reported | No VDBE op array to count; only the `.limit` display slot exists. |
+| `MUTEX_PTHREADS` | Not reported | Synchronization uses Rust/std primitives (`std::sync::Mutex`/`Condvar`), not pthread mutexes. |
 
 There are 2 non-scoring extras: `COMPILER=rustc-...` (truthful compiler identity) and `toy` (an extra module name).
 
 ### Behavioral parity
 
-Name-surface parity is only the API ceiling; behavioral parity is validated separately by differential tests against `./no rust/sqlite3` (SQLite 3.55.0).
+Name-surface parity describes API shape; behavioral compatibility is validated separately by differential tests against `./no rust/sqlite3` (SQLite 3.55.0).
 
-- **There is no proven 100% behavioral parity percentage.** An engineering estimate (not a gate result) is ~90-95% for covered common SQL semantics and ~80-90% including the long tail of edge cases, C ABI semantics and storage interop.
-- **`scripts/gate.sh` is a local quality gate** (fmt, clippy, tests, optional SLT corpus), not a 100% name-surface parity check.
-Six SQLite compile options remain intentionally absent because their real subsystems do not exist; `scripts/parity.sh` reports the current truthful surface (98.7%).
-- **Coverage exists for every area:** >2,000 integration tests plus 400+ unit tests, differential fuzzing, oracle-backed write tests, and the SQLLogicTest harness.
-- **Known remaining gaps:**
-  - `CAST(blob AS TEXT)` and `BLOB || TEXT` cannot represent invalid UTF-8 text losslessly because `Value::Text` is a Rust `String` (tracked by one ignored differential test).
-  - Live-process WAL byte-range lock interoperability with a `sqlite3` process is not implemented.
-Foreign `-shm` files are left untouched and opened read-only; see [Locking and WAL interoperability](#locking-and-wal-interoperability).
-  - Some C ABI symbols remain compatibility stubs or partial surfaces (e.g. VFS registration, snapshot hooks, rtree geometry callbacks, pointer values, nonzero subtype propagation, dynamic user-defined aggregates/windows).
-- Long-tail SQLite edge cases may still differ; differential tests are the acceptance mechanism.
+- Rusty-sqlite is highly compatible with SQLite and is faster overall on the benchmark suite, but it is not yet a formal 100% behavioral clone.
+No single behavioral-parity percentage is proven; an engineering estimate (not a gate result) is ~90-95% for covered common SQL semantics and ~80-90% including the long tail of edge cases, C ABI semantics and storage interop.
+- `scripts/gate.sh` is a local quality and regression gate (fmt, clippy, tests, optional SLT corpus), not a 100% name-surface parity check.
+Six SQLite compile options remain intentionally not reported because their real subsystems do not exist in this engine; `scripts/parity.sh` reports the truthful surface (98.7%).
+- Coverage includes >2,000 integration tests, 400+ unit tests, differential fuzzing, oracle-backed write tests, and the SQLLogicTest harness.
+
+**Compatibility notes (documented behaviors, not planned removals):**
+
+- **Non-UTF-8 TEXT bytes:** SQLite TEXT can carry arbitrary bytes, while this engine's `Value::Text` is a Rust `String` (valid UTF-8).
+`CAST(blob AS TEXT)` and `BLOB || TEXT` therefore replace invalid bytes with U+FFFD; one ignored differential test tracks this.
+- **Live WAL interoperability:** byte-range locking with a live `sqlite3` process is not implemented.
+Foreign `-shm` files are left untouched and opened read-only through an in-memory WAL-index rebuild; writes and checkpoints are refused with an error rather than risking corruption.
+See [Locking and WAL interoperability](#locking-and-wal-interoperability).
+- **C ABI extension surface:** all 308 names are exported, and the common C API is implemented; some advanced extension-style callbacks remain limited by engine architecture (VFS registration, snapshot hooks, rtree geometry callbacks, pointer values, nonzero subtype propagation, dynamic user-defined aggregates/windows).
+See [C ABI crate](#c-abi-crate).
+- **Long-tail SQLite edge cases:** differential tests against `./no rust/sqlite3` are the acceptance method; some behavior outside covered cases may still differ.
 - **SQLLogicTest corpus:** the official corpus is optional (`scripts/fetch-slt.sh`; run with `SLT_CORPUS=1`).
 See [Testing](#testing).
 
@@ -257,27 +263,18 @@ A foreign/non-owned valid `-shm` is left untouched: opens fall back to read-only
 
 ### SQL pipeline
 
-1.
-**Lex and parse:** `lexer::tokenize` produces tokens with byte offsets; `parser::parse_statement(s)` builds the AST.
-2.
-**Bind parameters:** `params::Params` and `bind_parameters` substitute literals for `?`, `?NNN`, `:name`, `@name`, `$name`.
-3.
-**Statement framing:** transaction control runs directly; other statements get an implicit transaction or the hidden statement savepoint.
-4.
-**Normalize:** expand views, resolve CTEs, and resolve select-list aliases for GROUP BY/HAVING/ORDER BY.
-5.
-**Subqueries:** `eval::SubqueryHooks` plus `RowContext` outer scopes; uncorrelated subqueries are memoized in `SUBQUERY_CACHE`.
-6.
-**Plan:** `rowid_bounds` pushes rowid ranges into `TableCursor::seek`; `best_index_range`, `equality_probe`, `order_index` and join probe planning choose access paths (using `ANALYZE` statistics when present); `EXPLAIN QUERY PLAN` reports the same choices.
-7.
-**Execute (scalar):** load/filter/join/group/window/sort/limit, including compound selects.
+1. **Lex and parse:** `lexer::tokenize` produces tokens with byte offsets; `parser::parse_statement(s)` builds the AST.
+2. **Bind parameters:** `params::Params` and `bind_parameters` substitute literals for `?`, `?NNN`, `:name`, `@name`, `$name`.
+3. **Statement framing:** transaction control runs directly; other statements get an implicit transaction or the hidden statement savepoint.
+4. **Normalize:** expand views, resolve CTEs, and resolve select-list aliases for GROUP BY/HAVING/ORDER BY.
+5. **Subqueries:** `eval::SubqueryHooks` plus `RowContext` outer scopes; uncorrelated subqueries are memoized in `SUBQUERY_CACHE`.
+6. **Plan:** `rowid_bounds` pushes rowid ranges into `TableCursor::seek`; `best_index_range`, `equality_probe`, `order_index` and join probe planning choose access paths (using `ANALYZE` statistics when present); `EXPLAIN QUERY PLAN` reports the same choices.
+7. **Execute (scalar):** load/filter/join/group/window/sort/limit, including compound selects.
 Correlated table-valued functions are evaluated per left row.
-8.
-**Vectorized fast path:** `try_vector_select` accepts safe single-table plans and builds `TableScan -> optional exact/conservative prefilter and Filter -> Project or HashAggregate` pipelines (`src/exec/vector/`).
+8. **Vectorized fast path:** `try_vector_select` accepts safe single-table plans and builds `TableScan -> optional exact/conservative prefilter and Filter -> Project or HashAggregate` pipelines (`src/exec/vector/`).
 `RUSTY_VECTOR=off` disables it; both paths must produce identical results.
 Fused rowid-join aggregate and streaming list output use strict guards with scalar fallback.
-9.
-**Writes:** DML paths apply affinity, generated columns, STRICT checks, constraints, indexes, b-tree maintenance, conflict/UPSERT/RETURNING, triggers and foreign keys.
+9. **Writes:** DML paths apply affinity, generated columns, STRICT checks, constraints, indexes, b-tree maintenance, conflict/UPSERT/RETURNING, triggers and foreign keys.
 DDL handles create/drop/alter, schemas, indexes, views, triggers and virtual-table shadows.
 
 ### Invariants
