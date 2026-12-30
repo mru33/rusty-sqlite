@@ -1411,7 +1411,12 @@ mod tests {
         );
         check_queries(
             &mut pager,
-            &[
+            &hash_join_cases(),
+        );
+    }
+
+    fn hash_join_cases() -> Vec<(&'static str, &'static str)> {
+        vec![
                 (
                     "SELECT lk.id, rk.id FROM lk JOIN rk USING(k)",
                     "1|10\n1|11\n2|10\n2|11\n4|12",
@@ -1480,7 +1485,6 @@ mod tests {
                     "SELECT ld.id, rd.id FROM ld LEFT JOIN rd ON ld.k = rd.k",
                     "1|10\n2|10\n3|11\n4|",
                 ),
-            ],
-        );
+        ]
     }
 }
