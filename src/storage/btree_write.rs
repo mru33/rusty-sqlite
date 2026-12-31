@@ -397,19 +397,19 @@ impl<'p> BtreeWriter<'p> {
     fn insert_cell(&mut self, cell: Vec<u8>) -> Result<()> {
         let usable = self.pager.header().usable_size();
         let probe = cell_key(self.kind, &cell, false, usable)?;
-        let path = self.find_leaf_for(probe)?;
+        let (path, mut page) = self.find_leaf_for(probe)?;
+        let header = PageHeader::parse(&page, path.leaf)?;
+        if header.kind != self.kind.leaf() {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
+        }
 
         if self.kind == TreeKind::Table
-            && self.try_append_table_leaf(path.leaf, probe, &cell, usable)?
+            && self.try_append_table_leaf_from_page(&mut page, &header, path.leaf, probe, &cell, usable)?
         {
             return Ok(());
         }
 
-        let (kind, mut cells, _) = self.read_cells(path.leaf)?;
-        if kind != self.kind.leaf() {
-            return Err(Error::InvalidDatabase("expected a leaf page"));
-        }
-
+        let mut cells = self.cells_from_page(&page, &header, usable)?;
         let mut low = 0;
         let mut high = cells.len();
         while low < high {
@@ -447,8 +447,10 @@ impl<'p> BtreeWriter<'p> {
     /// without rebuilding all cells. Returns `Ok(false)` when the caller must
     /// use the normal path (non-append position, no space, fragmented page,
     /// or any ambiguous case).
-    fn try_append_table_leaf(
+    fn try_append_table_leaf_from_page(
         &mut self,
+        page: &mut [u8],
+        header: &PageHeader,
         leaf: u32,
         probe: CellKey<'_>,
         new_cell: &[u8],
@@ -457,9 +459,6 @@ impl<'p> BtreeWriter<'p> {
         let CellKey::Rowid(new_rowid) = probe else {
             return Ok(false);
         };
-
-        let page = self.pager.read_page(leaf)?;
-        let header = PageHeader::parse(&page, leaf)?;
         if header.kind != PAGE_LEAF_TABLE {
             return Ok(false);
         }
@@ -474,7 +473,7 @@ impl<'p> BtreeWriter<'p> {
 
         // Verify append-at-end: new rowid must be greater than the last rowid.
         if n_cells > 0 {
-            let last_ptr = header.cell_pointer(&page, n_cells - 1)?;
+            let last_ptr = header.cell_pointer(page, n_cells - 1)?;
             let last_key = cell_key(self.kind, &page[last_ptr..], false, usable)?;
             let CellKey::Rowid(last_rowid) = last_key else {
                 return Ok(false);
@@ -491,53 +490,38 @@ impl<'p> BtreeWriter<'p> {
             return Ok(false);
         }
         let new_content_start = header.content_start.saturating_sub(new_space);
-        if new_content_start < new_ptr_array_end {
-            return Ok(false);
-        }
-        // Also ensure the content start doesn't go below the cell pointer area.
-        if new_content_start < header.cell_first + 2 {
-            return Ok(false);
-        }
-        if new_content_start > usable_usize {
+        if new_content_start < new_ptr_array_end || new_content_start > usable_usize {
             return Ok(false);
         }
 
-        // Build updated page: preserve header/reserved bytes, then patch.
-        let mut out = page;
-        // zero any stale bytes only where needed? no - we copy full existing page.
-        // Update cell count.
+        // All eligibility checks passed: patch the page in place.
         let new_n_cells = u16::try_from(n_cells + 1)
             .map_err(|_| Error::InvalidDatabase("cell count overflow"))?;
-        out[header.header_offset + 3..header.header_offset + 5]
+        page[header.header_offset + 3..header.header_offset + 5]
             .copy_from_slice(&new_n_cells.to_be_bytes());
-        // Update content start.
         let encoded_start = if new_content_start == 65536 {
             0u16
         } else {
             u16::try_from(new_content_start)
                 .map_err(|_| Error::InvalidDatabase("content start overflow"))?
         };
-        out[header.header_offset + 5..header.header_offset + 7]
+        page[header.header_offset + 5..header.header_offset + 7]
             .copy_from_slice(&encoded_start.to_be_bytes());
-        // Write new cell content.
         let cell_end = new_content_start + new_space;
         if cell_end > usable_usize {
             return Ok(false);
         }
-        out[new_content_start..new_content_start + new_cell.len()].copy_from_slice(new_cell);
-        // Pad bytes (if any) are already whatever was in page; for safety zero them.
-        for b in &mut out[new_content_start + new_cell.len()..cell_end] {
+        page[new_content_start..new_content_start + new_cell.len()].copy_from_slice(new_cell);
+        for b in &mut page[new_content_start + new_cell.len()..cell_end] {
             *b = 0;
         }
-        // Append pointer.
         let pointer = u16::try_from(new_content_start)
             .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
         let pointer_offset = header.header_offset + header_size + n_cells * 2;
-        out[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
+        page[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
 
         // Defensive: ensure the page still parses as valid after our edit.
-        // (Keeps us from silently producing corrupt pages.)
-        let parsed = PageHeader::parse(&out, leaf)?;
+        let parsed = PageHeader::parse(page, leaf)?;
         if parsed.n_cells != n_cells + 1
             || parsed.first_freeblock != 0
             || parsed.content_start != new_content_start
@@ -545,8 +529,31 @@ impl<'p> BtreeWriter<'p> {
             return Ok(false);
         }
 
-        self.pager.write_page(leaf, &out)?;
+        self.pager.write_page(leaf, page)?;
         Ok(true)
+    }
+
+    fn cells_from_page(&self, page: &[u8], header: &PageHeader, usable: u32) -> Result<Vec<Vec<u8>>> {
+        let interior = matches!(header.kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
+        let mut cells = Vec::with_capacity(header.n_cells);
+        for index in 0..header.n_cells {
+            let pointer = header.cell_pointer(page, index)?;
+            let len = cell_len(
+                self.kind,
+                page.get(pointer..)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?,
+                interior,
+                usable,
+            )?;
+            let end = pointer
+                .checked_add(len)
+                .ok_or(Error::InvalidDatabase("cell too large"))?;
+            let cell = page
+                .get(pointer..end)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            cells.push(cell.to_vec());
+        }
+        Ok(cells)
     }
 
     /// Grows the tree by appending a cell to its rightmost leaf.
@@ -614,7 +621,7 @@ impl<'p> BtreeWriter<'p> {
         if self.kind == TreeKind::Index {
             return self.delete_index_key(key);
         }
-        let path = self.find_leaf_for(key)?;
+        let (path, _page) = self.find_leaf_for(key)?;
         self.delete_leaf_key(&path, key, true)
     }
 
@@ -1234,7 +1241,7 @@ impl<'p> BtreeWriter<'p> {
         self.pager.free_page(survivor)
     }
 
-    fn find_leaf_for(&mut self, key: CellKey<'_>) -> Result<LeafPath> {
+    fn find_leaf_for(&mut self, key: CellKey<'_>) -> Result<(LeafPath, Vec<u8>)> {
         let usable = self.pager.header().usable_size();
         let mut pgno = self.root;
         let mut interior = Vec::new();
@@ -1242,10 +1249,13 @@ impl<'p> BtreeWriter<'p> {
             let page = self.pager.read_page(pgno)?;
             let header = PageHeader::parse(&page, pgno)?;
             if header.kind == self.kind.leaf() {
-                return Ok(LeafPath {
-                    leaf: pgno,
-                    interior,
-                });
+                return Ok((
+                    LeafPath {
+                        leaf: pgno,
+                        interior,
+                    },
+                    page[..].to_vec(),
+                ));
             }
             if header.kind != self.kind.interior() {
                 return Err(Error::InvalidDatabase("mismatched b-tree page kind"));

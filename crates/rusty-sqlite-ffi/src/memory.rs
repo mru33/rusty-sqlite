@@ -201,6 +201,13 @@ pub unsafe extern "C" fn sqlite3_free(pointer: *mut c_void) {
     });
 }
 
+unsafe fn sqlite3_malloc_inner(n: c_int) -> *mut c_void {
+    if n <= 0 {
+        return ptr::null_mut();
+    }
+    alloc_raw(n as usize)
+}
+
 /// Allocates `n` bytes (`sqlite3_malloc`).
 ///
 /// The memory is zeroed and released with [`sqlite3_free`]. A negative size
@@ -209,21 +216,13 @@ pub unsafe extern "C" fn sqlite3_free(pointer: *mut c_void) {
 /// # Safety
 ///
 /// The caller owns the returned buffer and must not use it after freeing it.
+/// Callers must uphold the inner contract; see [`sqlite3_malloc_inner`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_malloc(n: c_int) -> *mut c_void {
-    if n <= 0 {
-        return ptr::null_mut();
-    }
-    alloc_raw(n as usize)
+    crate::ffi_catch_unwind(ptr::null_mut(), || unsafe { sqlite3_malloc_inner(n) })
 }
 
-/// Allocates `n` bytes with a 64-bit size (`sqlite3_malloc64`).
-///
-/// # Safety
-///
-/// See [`sqlite3_malloc`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_malloc64(n: u64) -> *mut c_void {
+unsafe fn sqlite3_malloc64_inner(n: u64) -> *mut c_void {
     if n == 0 {
         return ptr::null_mut();
     }
@@ -231,6 +230,16 @@ pub unsafe extern "C" fn sqlite3_malloc64(n: u64) -> *mut c_void {
         return ptr::null_mut();
     };
     alloc_raw(n)
+}
+
+/// Allocates `n` bytes with a 64-bit size (`sqlite3_malloc64`).
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract; see [`sqlite3_malloc64_inner`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_malloc64(n: u64) -> *mut c_void {
+    crate::ffi_catch_unwind(ptr::null_mut(), || unsafe { sqlite3_malloc64_inner(n) })
 }
 
 /// Resizes an allocation from [`sqlite3_malloc`] (`sqlite3_realloc`).
@@ -265,16 +274,10 @@ pub unsafe extern "C" fn sqlite3_realloc(pointer: *mut c_void, n: c_int) -> *mut
     })
 }
 
-/// Resizes an allocation with a 64-bit size (`sqlite3_realloc64`).
-///
-/// # Safety
-///
-/// See [`sqlite3_realloc`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_realloc64(pointer: *mut c_void, n: u64) -> *mut c_void {
+unsafe fn sqlite3_realloc64_inner(pointer: *mut c_void, n: u64) -> *mut c_void {
     if pointer.is_null() {
         // SAFETY: forwarded contract.
-        return unsafe { sqlite3_malloc64(n) };
+        return unsafe { sqlite3_malloc64_inner(n) };
     }
     if n == 0 {
         free_raw(pointer);
@@ -285,6 +288,18 @@ pub unsafe extern "C" fn sqlite3_realloc64(pointer: *mut c_void, n: u64) -> *mut
     };
     // SAFETY: pointer is a live allocation per the caller contract.
     unsafe { realloc_raw(pointer, n) }
+}
+
+/// Resizes an allocation with a 64-bit size (`sqlite3_realloc64`).
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract; see [`sqlite3_realloc64_inner`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_realloc64(pointer: *mut c_void, n: u64) -> *mut c_void {
+    crate::ffi_catch_unwind(ptr::null_mut(), || unsafe {
+        sqlite3_realloc64_inner(pointer, n)
+    })
 }
 
 unsafe fn realloc_raw(pointer: *mut c_void, size: usize) -> *mut c_void {
@@ -303,14 +318,18 @@ unsafe fn realloc_raw(pointer: *mut c_void, size: usize) -> *mut c_void {
     fresh
 }
 
+unsafe fn sqlite3_msize_inner(pointer: *mut c_void) -> u64 {
+    allocation_size(pointer) as u64
+}
+
 /// Usable size of an allocation (`sqlite3_msize`); 0 for NULL.
 ///
 /// # Safety
 ///
-/// `pointer` must be NULL or a live allocation from this crate.
+/// Callers must uphold the inner contract; see [`sqlite3_msize_inner`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_msize(pointer: *mut c_void) -> u64 {
-    allocation_size(pointer) as u64
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_msize_inner(pointer) })
 }
 
 /// `sqlite3_status` op: bytes of heap in use.
@@ -330,19 +349,7 @@ pub const SQLITE_STATUS_SCRATCH_SIZE: c_int = 8;
 /// `sqlite3_status` op: number of live allocations.
 pub const SQLITE_STATUS_MALLOC_COUNT: c_int = 9;
 
-/// Heap statistics (`sqlite3_status64`).
-///
-/// `SQLITE_STATUS_MEMORY_USED`, `SQLITE_STATUS_MALLOC_COUNT` and
-/// `SQLITE_STATUS_MALLOC_SIZE` report real counters from the crate
-/// allocator; the page-cache and scratch ops are recognised but report 0
-/// because the engine exposes no such counters. Unknown ops return
-/// `SQLITE_MISUSE`, like SQLite.
-///
-/// # Safety
-///
-/// `current` and `highwater` must be NULL or writable for one integer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_status64(
+unsafe fn sqlite3_status64_inner(
     op: c_int,
     current: *mut i64,
     highwater: *mut i64,
@@ -393,13 +400,30 @@ pub unsafe extern "C" fn sqlite3_status64(
     crate::error::SQLITE_OK
 }
 
-/// Heap statistics, 32-bit form (`sqlite3_status`).
+/// Heap statistics (`sqlite3_status64`).
+///
+/// `SQLITE_STATUS_MEMORY_USED`, `SQLITE_STATUS_MALLOC_COUNT` and
+/// `SQLITE_STATUS_MALLOC_SIZE` report real counters from the crate
+/// allocator; the page-cache and scratch ops are recognised but report 0
+/// because the engine exposes no such counters. Unknown ops return
+/// `SQLITE_MISUSE`, like SQLite.
 ///
 /// # Safety
 ///
-/// `current` and `highwater` must be NULL or writable for one integer.
+/// Callers must uphold the inner contract; see [`sqlite3_status64_inner`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_status(
+pub unsafe extern "C" fn sqlite3_status64(
+    op: c_int,
+    current: *mut i64,
+    highwater: *mut i64,
+    reset_flag: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::error::SQLITE_ERROR, || unsafe {
+        sqlite3_status64_inner(op, current, highwater, reset_flag)
+    })
+}
+
+unsafe fn sqlite3_status_inner(
     op: c_int,
     current: *mut c_int,
     highwater: *mut c_int,
@@ -408,7 +432,7 @@ pub unsafe extern "C" fn sqlite3_status(
     let mut now = 0i64;
     let mut high = 0i64;
     // SAFETY: the outputs are local and writable.
-    let code = unsafe { sqlite3_status64(op, &mut now, &mut high, reset_flag) };
+    let code = unsafe { sqlite3_status64_inner(op, &mut now, &mut high, reset_flag) };
     if code == crate::error::SQLITE_OK {
         if !current.is_null() {
             // SAFETY: current is writable per the caller contract.
@@ -422,17 +446,34 @@ pub unsafe extern "C" fn sqlite3_status(
     code
 }
 
-/// Bytes of heap currently in use (`sqlite3_memory_used`).
+/// Heap statistics, 32-bit form (`sqlite3_status`).
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract; see [`sqlite3_status_inner`].
 #[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_memory_used() -> i64 {
+pub unsafe extern "C" fn sqlite3_status(
+    op: c_int,
+    current: *mut c_int,
+    highwater: *mut c_int,
+    reset_flag: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::error::SQLITE_ERROR, || unsafe {
+        sqlite3_status_inner(op, current, highwater, reset_flag)
+    })
+}
+
+fn sqlite3_memory_used_inner() -> i64 {
     MEMORY_USED.load(Ordering::Relaxed) as i64
 }
 
-/// Peak heap use (`sqlite3_memory_highwater`).
-///
-/// A non-zero `reset_flag` resets the peak to the current value.
+/// Bytes of heap currently in use (`sqlite3_memory_used`).
 #[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_memory_highwater(reset_flag: c_int) -> i64 {
+pub extern "C" fn sqlite3_memory_used() -> i64 {
+    crate::ffi_catch_unwind(0, sqlite3_memory_used_inner)
+}
+
+fn sqlite3_memory_highwater_inner(reset_flag: c_int) -> i64 {
     let peak = MEMORY_PEAK.load(Ordering::Relaxed) as i64;
     if reset_flag != 0 {
         MEMORY_PEAK.store(MEMORY_USED.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -440,13 +481,32 @@ pub extern "C" fn sqlite3_memory_highwater(reset_flag: c_int) -> i64 {
     peak
 }
 
+/// Peak heap use (`sqlite3_memory_highwater`).
+///
+/// A non-zero `reset_flag` resets the peak to the current value.
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_memory_highwater(reset_flag: c_int) -> i64 {
+    crate::ffi_catch_unwind(0, || sqlite3_memory_highwater_inner(reset_flag))
+}
+
+fn sqlite3_release_memory_inner(_n: c_int) -> c_int {
+    0
+}
+
 /// Attempts to free `n` bytes of heap (`sqlite3_release_memory`).
 ///
 /// The allocator has no reclaimable caches, so this frees nothing and
 /// returns 0.
 #[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_release_memory(_n: c_int) -> c_int {
-    0
+pub extern "C" fn sqlite3_release_memory(n: c_int) -> c_int {
+    crate::ffi_catch_unwind(0, || sqlite3_release_memory_inner(n))
+}
+
+fn sqlite3_hard_heap_limit64_inner(limit: i64) -> i64 {
+    if limit < 0 {
+        return HARD_LIMIT.load(Ordering::Relaxed);
+    }
+    HARD_LIMIT.swap(limit, Ordering::Relaxed)
 }
 
 /// Sets or queries the hard heap limit (`sqlite3_hard_heap_limit64`).
@@ -456,10 +516,14 @@ pub extern "C" fn sqlite3_release_memory(_n: c_int) -> c_int {
 /// allocator cannot turn a failed allocation into `SQLITE_NOMEM`.
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_hard_heap_limit64(limit: i64) -> i64 {
+    crate::ffi_catch_unwind(0, || sqlite3_hard_heap_limit64_inner(limit))
+}
+
+fn sqlite3_soft_heap_limit64_inner(limit: i64) -> i64 {
     if limit < 0 {
-        return HARD_LIMIT.load(Ordering::Relaxed);
+        return SOFT_LIMIT.load(Ordering::Relaxed);
     }
-    HARD_LIMIT.swap(limit, Ordering::Relaxed)
+    SOFT_LIMIT.swap(limit, Ordering::Relaxed)
 }
 
 /// Sets or queries the soft heap limit (`sqlite3_soft_heap_limit64`).
@@ -468,8 +532,5 @@ pub extern "C" fn sqlite3_hard_heap_limit64(limit: i64) -> i64 {
 /// advisory in this engine.
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_soft_heap_limit64(limit: i64) -> i64 {
-    if limit < 0 {
-        return SOFT_LIMIT.load(Ordering::Relaxed);
-    }
-    SOFT_LIMIT.swap(limit, Ordering::Relaxed)
+    crate::ffi_catch_unwind(0, || sqlite3_soft_heap_limit64_inner(limit))
 }

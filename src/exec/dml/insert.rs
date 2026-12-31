@@ -174,6 +174,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
     // Pre-compute default values once; they are table-level and do not change per row.
     let precomputed_defaults = default_values(&def)?;
+    let has_generated = def.columns.iter().any(|column| column.generated.is_some());
 
     // Pre-allocate assigned vector; reset with fill(false) each row instead of reallocating.
     let mut assigned = vec![false; def.columns.len()];
@@ -235,7 +236,9 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         // Use the real rowid when known; otherwise leave it NULL for
         // generated-column evaluation (SQLite does not expose a synthetic -1
         // rowid to expressions before allocation).
-        compute_generated(&def, &mut values, explicit_rowid, false)?;
+        if has_generated {
+            compute_generated(&def, &mut values, explicit_rowid, false)?;
+        }
         // STRICT types are checked before BEFORE triggers, and cannot be
         // suppressed by a conflict clause.
         check_strict_types(&table_name, &def, &values)?;
@@ -271,9 +274,11 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             allocator.candidate(pager, root)?
         };
         // The rowid is known now: recompute generated columns that read it.
-        compute_generated(&def, &mut values, Some(rowid), false)?;
-        if explicit_rowid.is_none() {
-            check_strict_types(&table_name, &def, &values)?;
+        if has_generated {
+            compute_generated(&def, &mut values, Some(rowid), false)?;
+            if explicit_rowid.is_none() {
+                check_strict_types(&table_name, &def, &values)?;
+            }
         }
         let mut resolved = image_values(&values, alias_index, rowid);
 
