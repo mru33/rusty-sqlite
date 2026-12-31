@@ -337,3 +337,39 @@ pub const SQLITE_STMTSTATUS_FILTER_MISS: core::ffi::c_int = 7;
 pub const SQLITE_STMTSTATUS_FILTER_HIT: core::ffi::c_int = 8;
 /// `sqlite3_stmt_status` counter: memory currently used.
 pub const SQLITE_STMTSTATUS_MEMUSED: core::ffi::c_int = 9;
+
+/// Runs the body of a `#[no_mangle] extern "C"` entry point and converts any
+/// Rust panic into the supplied fallback value, so unwinding never crosses the
+/// C ABI boundary (which would be undefined behavior / abort).
+///
+/// The C entry points own raw pointers and handles; asserting unwind safety is
+/// acceptable because a caught panic leaves the connection/statement in an
+/// error state and callers must treat the call as failed, matching SQLite's
+/// own error contract.
+pub(crate) fn ffi_catch_unwind<F, R>(fallback: R, body: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(result) => result,
+        Err(_) => fallback,
+    }
+}
+
+#[cfg(test)]
+mod ffi_panic_guard_tests {
+    use super::ffi_catch_unwind;
+
+    #[test]
+    fn returns_body_value_without_panic() {
+        assert_eq!(ffi_catch_unwind(99, || 40 + 2), 42);
+    }
+
+    #[test]
+    fn returns_fallback_when_body_panics() {
+        let result = ffi_catch_unwind(super::SQLITE_ERROR, || -> i32 {
+            panic!("simulated engine panic across the FFI boundary");
+        });
+        assert_eq!(result, super::SQLITE_ERROR);
+    }
+}

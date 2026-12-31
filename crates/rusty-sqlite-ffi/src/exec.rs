@@ -54,8 +54,7 @@ unsafe fn set_errmsg(db: *mut sqlite3, errmsg: *mut *mut c_char) {
 /// `db` must be NULL or a live connection; `sql` must be NULL or a valid
 /// NUL-terminated string; `callback` must be NULL or a valid function pointer;
 /// `errmsg` must be NULL or point to writable storage for one pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_exec(
+unsafe fn sqlite3_exec_inner(
     db: *mut sqlite3,
     sql: *const c_char,
     callback: ExecCallback,
@@ -144,4 +143,20 @@ pub unsafe extern "C" fn sqlite3_exec(
         }
         remaining = tail;
     }
+}
+
+
+/// Panic-guarded `sqlite3_exec` entry point. A Rust panic from the engine is
+/// converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_exec(
+    db: *mut sqlite3,
+    sql: *const c_char,
+    callback: ExecCallback,
+    arg: *mut c_void,
+    errmsg: *mut *mut c_char,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        sqlite3_exec_inner(db, sql, callback, arg, errmsg)
+    })
 }
