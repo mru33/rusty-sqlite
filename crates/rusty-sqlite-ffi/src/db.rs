@@ -103,6 +103,14 @@ pub struct sqlite3 {
     /// Head of the doubly linked list of prepared statements that have not
     /// been finalized yet (`sqlite3_next_stmt`, `sqlite3_close`).
     pub(crate) stmts: *mut sqlite3_stmt,
+    /// Statement currently being stepped by `sqlite3_exec_inner` while its
+    /// row callback runs, or NULL. Owned by the connection so it stays
+    /// readable after the callback finalizes (and frees) that statement.
+    pub(crate) exec_active_stmt: *mut sqlite3_stmt,
+    /// Set by `sqlite3_finalize` when it frees `exec_active_stmt` from
+    /// inside the exec row callback; `sqlite3_exec_inner` checks this
+    /// before touching the statement again.
+    pub(crate) exec_stmt_finalized: bool,
     /// Set by `sqlite3_close_v2` while statements are still alive: the
     /// connection is freed when the last statement is finalized.
     pub(crate) zombie: bool,
@@ -201,6 +209,8 @@ impl sqlite3 {
             deserialize_buffer: std::ptr::null_mut(),
             filename_object: std::ptr::null_mut(),
             stmts: std::ptr::null_mut(),
+            exec_active_stmt: std::ptr::null_mut(),
+            exec_stmt_finalized: false,
             zombie: false,
             last_error16: None,
             clientdata: HashMap::new(),

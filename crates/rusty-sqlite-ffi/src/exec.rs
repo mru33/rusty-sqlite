@@ -99,6 +99,23 @@ unsafe fn sqlite3_exec_inner(
             let rc = unsafe { sqlite3_step(stmt) };
             if rc == SQLITE_ROW {
                 if let Some(callback) = callback {
+                    // Record the active statement on the connection before
+                    // handing control to C: the callback may rediscover it
+                    // (sqlite3_next_stmt) and finalize it, freeing it.
+                    // Save any outer exec's state so a nested sqlite3_exec
+                    // from inside the callback restores it on return.
+                    // SAFETY: db is live per the caller contract.
+                    let (prev_active, prev_finalized) = unsafe {
+                        (
+                            (*db).exec_active_stmt,
+                            (*db).exec_stmt_finalized,
+                        )
+                    };
+                    // SAFETY: db is live.
+                    unsafe {
+                        (*db).exec_active_stmt = stmt;
+                        (*db).exec_stmt_finalized = false;
+                    }
                     // SAFETY: stmt has a current row.
                     let count = unsafe { sqlite3_column_count(stmt) };
                     let width = usize::try_from(count).unwrap_or(0);
@@ -116,6 +133,35 @@ unsafe fn sqlite3_exec_inner(
                     // caller contract; arrays have exactly `count` entries.
                     let stop =
                         unsafe { callback(arg, count, names.as_mut_ptr(), values.as_mut_ptr()) };
+                    // The callback may have finalized stmt (freeing it), so
+                    // only the connection-owned flags may be consulted here;
+                    // never touch stmt until this check passes.
+                    // SAFETY: db outlives stmt per the caller contract.
+                    let finalized_by_callback = unsafe {
+                        (*db).exec_active_stmt == stmt && (*db).exec_stmt_finalized
+                    };
+                    // Restore the outer exec's tracking (or clear ours) so
+                    // sqlite3_finalize below does not flag our own finalize.
+                    // SAFETY: db is live.
+                    unsafe {
+                        (*db).exec_active_stmt = prev_active;
+                        (*db).exec_stmt_finalized = prev_finalized;
+                    }
+                    if finalized_by_callback {
+                        // stmt is already freed; do not step/finalize it.
+                        // Remaining statements in the batch are skipped.
+                        if stop != 0 {
+                            // SAFETY: db is live.
+                            unsafe {
+                                (*db).set_error(
+                                    SQLITE_ABORT,
+                                    "callback requested query abort",
+                                )
+                            };
+                            return SQLITE_ABORT;
+                        }
+                        return SQLITE_OK;
+                    }
                     if stop != 0 {
                         // SAFETY: stmt is live and finalized once; db is live.
                         unsafe {
@@ -128,16 +174,30 @@ unsafe fn sqlite3_exec_inner(
             } else if rc == SQLITE_DONE {
                 break;
             } else {
-                // SAFETY: stmt is live and finalized once; db is live.
+                // SAFETY: stmt is live and finalized once; db is live. Clear
+                // our tracking first (only if it still names this stmt, so
+                // an outer exec's marker is preserved) so finalize does not
+                // flag db.exec_stmt_finalized.
                 unsafe {
+                    if (*db).exec_active_stmt == stmt {
+                        (*db).exec_active_stmt = ptr::null_mut();
+                        (*db).exec_stmt_finalized = false;
+                    }
                     sqlite3_finalize(stmt);
                     set_errmsg(db, errmsg);
                 }
                 return rc;
             }
         }
-        // SAFETY: stmt is live and finalized once.
-        unsafe { sqlite3_finalize(stmt) };
+        // SAFETY: stmt is live and finalized once; db is live. Clear our
+        // tracking first (only if it still names this stmt) as above.
+        unsafe {
+            if (*db).exec_active_stmt == stmt {
+                (*db).exec_active_stmt = ptr::null_mut();
+                (*db).exec_stmt_finalized = false;
+            }
+            sqlite3_finalize(stmt)
+        };
         if tail.is_null() || unsafe { *tail } == 0 {
             return SQLITE_OK;
         }
@@ -148,6 +208,14 @@ unsafe fn sqlite3_exec_inner(
 
 /// Panic-guarded `sqlite3_exec` entry point. A Rust panic from the engine is
 /// converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same contract as `sqlite3_exec_inner`:
+/// `db` must be NULL or a live connection, `sql` must be NULL or a valid
+/// NUL-terminated string, `callback` must be NULL or a valid function
+/// pointer, and `errmsg` must be NULL or point to writable storage for one
+/// pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_exec(
     db: *mut sqlite3,

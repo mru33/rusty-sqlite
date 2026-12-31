@@ -1140,6 +1140,13 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
             // SAFETY: next is a live statement of the same connection.
             unsafe { (*statement.next).prev = statement.prev };
         }
+        // If this statement is the one `sqlite3_exec_inner` is currently
+        // stepping, its row callback rediscovered and finalized it. Flag
+        // that on the connection (which outlives the statement freed below)
+        // so exec can stop without touching the dangling pointer.
+        if handle.exec_active_stmt == stmt {
+            handle.exec_stmt_finalized = true;
+        }
         let visible = handle.visible_code(code);
         if code == SQLITE_OK {
             handle.clear_error();

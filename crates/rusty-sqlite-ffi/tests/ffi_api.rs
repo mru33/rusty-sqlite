@@ -20,7 +20,8 @@ use rusty_sqlite_ffi::{
     sqlite3_column_text, sqlite3_column_type, sqlite3_column_value, sqlite3_context,
     sqlite3_context_db_handle, sqlite3_create_collation_v2, sqlite3_create_function_v2, sqlite3_create_window_function,
     sqlite3_data_count, sqlite3_errmsg, sqlite3_exec, sqlite3_expanded_sql, sqlite3_finalize,
-    sqlite3_free, sqlite3_last_insert_rowid, sqlite3_open, sqlite3_overload_function,
+    sqlite3_free, sqlite3_last_insert_rowid, sqlite3_next_stmt, sqlite3_open,
+    sqlite3_overload_function,
     sqlite3_prepare_v2, sqlite3_result_int64, sqlite3_sql, sqlite3_step, sqlite3_stmt,
     sqlite3_stmt_scanstatus, sqlite3_stmt_scanstatus_reset, sqlite3_total_changes,
     sqlite3_user_data, sqlite3_value, sqlite3_value_int64,
@@ -88,6 +89,33 @@ unsafe extern "C" fn collect(
     0
 }
 
+struct FinalizeActiveArg {
+    db: *mut sqlite3,
+    calls: core::ffi::c_int,
+}
+
+/// Row callback that rediscovers the statement `sqlite3_exec` is stepping
+/// and finalizes it, returning 0 (continue) to the exec loop.
+unsafe extern "C" fn finalize_active_stmt(
+    arg: *mut core::ffi::c_void,
+    _count: core::ffi::c_int,
+    _names: *mut *mut core::ffi::c_char,
+    _values: *mut *mut core::ffi::c_char,
+) -> core::ffi::c_int {
+    // SAFETY: exec passes the `&mut FinalizeActiveArg` we gave it, and db
+    // is the live connection the statement belongs to.
+    let state = unsafe { &mut *arg.cast::<FinalizeActiveArg>() };
+    state.calls += 1;
+    if state.calls == 1 {
+        // SAFETY: db is live and the statement returned is its active one.
+        let stmt = unsafe { sqlite3_next_stmt(state.db, ptr::null_mut()) };
+        assert!(!stmt.is_null());
+        // SAFETY: stmt is live and finalized exactly once, here.
+        unsafe { sqlite3_finalize(stmt) };
+    }
+    0
+}
+
 unsafe extern "C" fn abort_after_first(
     _arg: *mut core::ffi::c_void,
     _count: core::ffi::c_int,
@@ -148,6 +176,33 @@ fn exec_runs_batches_and_calls_back() {
         assert!(!CStr::from_ptr(errmsg).to_bytes().is_empty());
         sqlite3_free(errmsg.cast());
 
+        assert_eq!(sqlite3_close(db), SQLITE_OK);
+    }
+}
+
+#[test]
+fn exec_callback_finalizing_active_stmt_does_not_double_free() {
+    // SAFETY: handles come from the API and are used per its contract.
+    unsafe {
+        let db = open_memory();
+        let mut state = FinalizeActiveArg {
+            db,
+            calls: 0,
+        };
+        let query = c("SELECT 1 UNION ALL SELECT 2");
+        let rc = sqlite3_exec(
+            db,
+            query.as_ptr(),
+            Some(finalize_active_stmt),
+            (&raw mut state).cast(),
+            ptr::null_mut(),
+        );
+        // The callback finalized the active statement and returned 0, so
+        // exec stops without touching the freed statement and reports OK.
+        assert_eq!(rc, SQLITE_OK);
+        assert_eq!(state.calls, 1);
+        // The connection is still usable for a subsequent simple query.
+        assert_eq!(exec(db, "SELECT 1"), SQLITE_OK);
         assert_eq!(sqlite3_close(db), SQLITE_OK);
     }
 }
