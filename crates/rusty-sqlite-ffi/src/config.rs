@@ -274,21 +274,7 @@ fn boolean_config(db: &mut sqlite3, op: c_int, onoff: c_int, out: *mut c_int) ->
     true
 }
 
-/// Changes or queries connection settings (`sqlite3_db_config`).
-///
-/// The real SQLite function is variadic. This implementation takes the two
-/// arguments every supported option uses: an `int` (or `const char *`) value
-/// in `arg` and an optional `int *` result in `out`. Boolean options,
-/// `SQLITE_DBCONFIG_MAINDBNAME` and `SQLITE_DBCONFIG_ENABLE_FKEY` (which also
-/// toggles the engine's `PRAGMA foreign_keys` state) are supported;
-/// `LOOKASIDE` and other pointer/length options return `SQLITE_ERROR`.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `arg` must be the argument the
-/// option expects; `out` must be NULL or writable for one `int`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_db_config(
+unsafe fn sqlite3_db_config_inner(
     db: *mut sqlite3,
     op: c_int,
     arg: *mut c_void,
@@ -321,21 +307,31 @@ pub unsafe extern "C" fn sqlite3_db_config(
     }
 }
 
-/// Changes or queries a connection limit (`sqlite3_limit`).
+/// Changes or queries connection settings (`sqlite3_db_config`).
 ///
-/// A negative `new_value` queries without changing anything. Out-of-range
-/// limit ids return -1. The FFI layer enforces the prepare-time limits
-/// (`SQLITE_LIMIT_SQL_LENGTH`, `SQLITE_LIMIT_VARIABLE_NUMBER`,
-/// `SQLITE_LIMIT_COLUMN`, `SQLITE_LIMIT_EXPR_DEPTH`,
-/// `SQLITE_LIMIT_COMPOUND_SELECT`, `SQLITE_LIMIT_FUNCTION_ARG`,
-/// `SQLITE_LIMIT_ATTACHED`) and `SQLITE_LIMIT_LENGTH` on bindings; the other
-/// categories are recorded per connection.
+/// The real SQLite function is variadic. This implementation takes the two
+/// arguments every supported option uses: an `int` (or `const char *`) value
+/// in `arg` and an optional `int *` result in `out`. Boolean options,
+/// `SQLITE_DBCONFIG_MAINDBNAME` and `SQLITE_DBCONFIG_ENABLE_FKEY` (which also
+/// toggles the engine's `PRAGMA foreign_keys` state) are supported;
+/// `LOOKASIDE` and other pointer/length options return `SQLITE_ERROR`.
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection.
+/// `db` must be NULL or a live connection; `arg` must be the argument the
+/// option expects; `out` must be NULL or writable for one `int`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, id: c_int, new_value: c_int) -> c_int {
+pub unsafe extern "C" fn sqlite3_db_config(
+    db: *mut sqlite3,
+    op: c_int,
+    arg: *mut c_void,
+    out: *mut c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_db_config_inner(db, op, arg, out) })
+}
+
+unsafe fn sqlite3_limit_inner(db: *mut sqlite3, id: c_int, new_value: c_int) -> c_int {
     if db.is_null() {
         return -1;
     }
@@ -359,6 +355,37 @@ pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, id: c_int, new_value: c
     old
 }
 
+/// Changes or queries a connection limit (`sqlite3_limit`).
+///
+/// A negative `new_value` queries without changing anything. Out-of-range
+/// limit ids return -1. The FFI layer enforces the prepare-time limits
+/// (`SQLITE_LIMIT_SQL_LENGTH`, `SQLITE_LIMIT_VARIABLE_NUMBER`,
+/// `SQLITE_LIMIT_COLUMN`, `SQLITE_LIMIT_EXPR_DEPTH`,
+/// `SQLITE_LIMIT_COMPOUND_SELECT`, `SQLITE_LIMIT_FUNCTION_ARG`,
+/// `SQLITE_LIMIT_ATTACHED`) and `SQLITE_LIMIT_LENGTH` on bindings; the other
+/// categories are recorded per connection.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, id: c_int, new_value: c_int) -> c_int {
+    crate::ffi_catch_unwind(-1, || unsafe { sqlite3_limit_inner(db, id, new_value) })
+}
+
+unsafe fn sqlite3_interrupt_inner(db: *mut sqlite3) {
+    if db.is_null() {
+        return;
+    }
+    // SAFETY: db is a live handle per the caller contract. The flag is
+    // atomic, so a concurrent reader sees the store.
+    let handle = unsafe { &*db };
+    handle
+        .interrupted
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Aborts running statements (`sqlite3_interrupt`).
 ///
 /// The flag is shared with the pager, so the statement currently running stops
@@ -372,32 +399,13 @@ pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, id: c_int, new_value: c
 /// `db` must be NULL or a live connection. It is safe to call this from
 /// another thread while the connection is in use, as long as the connection is
 /// not closed concurrently.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_interrupt(db: *mut sqlite3) {
-    if db.is_null() {
-        return;
-    }
-    // SAFETY: db is a live handle per the caller contract. The flag is
-    // atomic, so a concurrent reader sees the store.
-    let handle = unsafe { &*db };
-    handle
-        .interrupted
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_interrupt_inner(db) })
 }
 
-/// Registers a progress-handler callback (`sqlite3_progress_handler`).
-///
-/// The callback is invoked every `n` engine operations while a statement runs,
-/// with `arg` as its argument. A non-zero return aborts the statement with
-/// `SQLITE_INTERRUPT`. A NULL callback, or `n` less than one, removes the
-/// handler, as SQLite documents.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
-/// function pointer and `arg` must stay valid while it is registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_progress_handler(
+unsafe fn sqlite3_progress_handler_inner(
     db: *mut sqlite3,
     n: c_int,
     callback: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
@@ -421,20 +429,29 @@ pub unsafe extern "C" fn sqlite3_progress_handler(
     handle.refresh_exec_control();
 }
 
-/// Registers a busy-handler callback (`sqlite3_busy_handler`).
+/// Registers a progress-handler callback (`sqlite3_progress_handler`).
 ///
-/// The callback is stored and called with `arg` when a statement step reports
-/// `SQLITE_BUSY`: a non-zero return retries the statement. A NULL callback
-/// removes the handler. Registering a handler also clears any busy timeout set
-/// by `sqlite3_busy_timeout`, matching SQLite (the two share one slot).
-/// Returns `SQLITE_OK`.
+/// The callback is invoked every `n` engine operations while a statement runs,
+/// with `arg` as its argument. A non-zero return aborts the statement with
+/// `SQLITE_INTERRUPT`. A NULL callback, or `n` less than one, removes the
+/// handler, as SQLite documents.
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection; `callback` must be NULL or a valid
 /// function pointer and `arg` must stay valid while it is registered.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_busy_handler(
+pub unsafe extern "C" fn sqlite3_progress_handler(
+    db: *mut sqlite3,
+    n: c_int,
+    callback: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    arg: *mut c_void,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_progress_handler_inner(db, n, callback, arg) })
+}
+
+unsafe fn sqlite3_busy_handler_inner(
     db: *mut sqlite3,
     callback: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
     arg: *mut c_void,
@@ -454,6 +471,37 @@ pub unsafe extern "C" fn sqlite3_busy_handler(
     SQLITE_OK
 }
 
+/// Registers a busy-handler callback (`sqlite3_busy_handler`).
+///
+/// The callback is stored and called with `arg` when a statement step reports
+/// `SQLITE_BUSY`: a non-zero return retries the statement. A NULL callback
+/// removes the handler. Registering a handler also clears any busy timeout set
+/// by `sqlite3_busy_timeout`, matching SQLite (the two share one slot).
+/// Returns `SQLITE_OK`.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
+/// function pointer and `arg` must stay valid while it is registered.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_busy_handler(
+    db: *mut sqlite3,
+    callback: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
+    arg: *mut c_void,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_busy_handler_inner(db, callback, arg) })
+}
+
+unsafe fn sqlite3_extended_result_codes_inner(db: *mut sqlite3, onoff: c_int) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    unsafe { &mut *db }.extended_result_codes = onoff != 0;
+    SQLITE_OK
+}
+
 /// Enables or disables extended result codes (`sqlite3_extended_result_codes`).
 ///
 /// When enabled, `sqlite3_errcode` and public API return codes are extended
@@ -463,27 +511,13 @@ pub unsafe extern "C" fn sqlite3_busy_handler(
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_extended_result_codes(db: *mut sqlite3, onoff: c_int) -> c_int {
-    if db.is_null() {
-        return SQLITE_MISUSE;
-    }
-    // SAFETY: db is a live handle per the caller contract.
-    unsafe { &mut *db }.extended_result_codes = onoff != 0;
-    SQLITE_OK
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_extended_result_codes_inner(db, onoff) })
 }
 
-/// Whether a database was opened read-only (`sqlite3_db_readonly`).
-///
-/// Returns 1 for read-only, 0 for read-write and -1 for an unknown database
-/// name. Only `main` exists here.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `name` must be NULL or a valid
-/// NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, name: *const c_char) -> c_int {
+unsafe fn sqlite3_db_readonly_inner(db: *mut sqlite3, name: *const c_char) -> c_int {
     if db.is_null() {
         return -1;
     }
@@ -501,17 +535,22 @@ pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, name: *const c_ch
         .map_or(-1, |pager| i32::from(!pager.is_writable()))
 }
 
-/// The filename of an open database (`sqlite3_db_filename`).
+/// Whether a database was opened read-only (`sqlite3_db_readonly`).
 ///
-/// Returns the cached NUL-terminated path, or NULL for an unknown database
-/// name. In-memory connections report an empty string, as SQLite does.
+/// Returns 1 for read-only, 0 for read-write and -1 for an unknown database
+/// name. Only `main` exists here.
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection; `name` must be NULL or a valid
 /// NUL-terminated string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_db_filename(
+pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, name: *const c_char) -> c_int {
+    crate::ffi_catch_unwind(-1, || unsafe { sqlite3_db_readonly_inner(db, name) })
+}
+
+unsafe fn sqlite3_db_filename_inner(
     db: *mut sqlite3,
     name: *const c_char,
 ) -> *const c_char {
@@ -549,6 +588,32 @@ pub unsafe extern "C" fn sqlite3_db_filename(
     db.filename_object
 }
 
+/// The filename of an open database (`sqlite3_db_filename`).
+///
+/// Returns the cached NUL-terminated path, or NULL for an unknown database
+/// name. In-memory connections report an empty string, as SQLite does.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `name` must be NULL or a valid
+/// NUL-terminated string.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_filename(
+    db: *mut sqlite3,
+    name: *const c_char,
+) -> *const c_char {
+    crate::ffi_catch_unwind(core::ptr::null(), || unsafe { sqlite3_db_filename_inner(db, name) })
+}
+
+unsafe fn sqlite3_system_errno_inner(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return 0;
+    }
+    // SAFETY: db is a live connection per the caller contract.
+    unsafe { &*db }.last_system_errno
+}
+
 /// The OS error of the most recent I/O failure (`sqlite3_system_errno`).
 ///
 /// Returns 0 when the most recent error did not come from the operating
@@ -557,13 +622,18 @@ pub unsafe extern "C" fn sqlite3_db_filename(
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_system_errno(db: *mut sqlite3) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_system_errno_inner(db) })
+}
+
+unsafe fn sqlite3_error_offset_inner(db: *mut sqlite3) -> c_int {
     if db.is_null() {
-        return 0;
+        return -1;
     }
     // SAFETY: db is a live connection per the caller contract.
-    unsafe { &*db }.last_system_errno
+    unsafe { &*db }.last_error_offset
 }
 
 /// Byte offset of the most recent syntax error (`sqlite3_error_offset`).
@@ -574,13 +644,10 @@ pub unsafe extern "C" fn sqlite3_system_errno(db: *mut sqlite3) -> c_int {
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_error_offset(db: *mut sqlite3) -> c_int {
-    if db.is_null() {
-        return -1;
-    }
-    // SAFETY: db is a live connection per the caller contract.
-    unsafe { &*db }.last_error_offset
+    crate::ffi_catch_unwind(-1, || unsafe { sqlite3_error_offset_inner(db) })
 }
 
 /// `sqlite3_txn_state` value: no transaction is open.
@@ -590,15 +657,7 @@ pub const SQLITE_TXN_READ: c_int = 1;
 /// `sqlite3_txn_state` value: a write transaction is open.
 pub const SQLITE_TXN_WRITE: c_int = 2;
 
-/// Whether the connection is in autocommit mode (`sqlite3_get_autocommit`).
-///
-/// Returns 1 outside a transaction and 0 while one is open.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
+unsafe fn sqlite3_get_autocommit_inner(db: *mut sqlite3) -> c_int {
     if db.is_null() {
         return 1;
     }
@@ -609,18 +668,20 @@ pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
         .map_or(1, |pager| c_int::from(!pager.in_transaction()))
 }
 
-/// Transaction state of a schema (`sqlite3_txn_state`).
+/// Whether the connection is in autocommit mode (`sqlite3_get_autocommit`).
 ///
-/// Reports `SQLITE_TXN_WRITE` when the open transaction has uncommitted
-/// writes, `SQLITE_TXN_READ` for a read transaction and `SQLITE_TXN_NONE`
-/// outside a transaction. An unknown schema name reports -1.
+/// Returns 1 outside a transaction and 0 while one is open.
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection; `schema` must be NULL or a valid
-/// NUL-terminated string.
+/// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_txn_state(db: *mut sqlite3, schema: *const c_char) -> c_int {
+pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
+    crate::ffi_catch_unwind(1, || unsafe { sqlite3_get_autocommit_inner(db) })
+}
+
+unsafe fn sqlite3_txn_state_inner(db: *mut sqlite3, schema: *const c_char) -> c_int {
     if db.is_null() {
         return -1;
     }
@@ -655,14 +716,23 @@ pub unsafe extern "C" fn sqlite3_txn_state(db: *mut sqlite3, schema: *const c_ch
     }
 }
 
-/// Whether `sqlite3_interrupt` was called for this connection
-/// (`sqlite3_is_interrupted`).
+/// Transaction state of a schema (`sqlite3_txn_state`).
+///
+/// Reports `SQLITE_TXN_WRITE` when the open transaction has uncommitted
+/// writes, `SQLITE_TXN_READ` for a read transaction and `SQLITE_TXN_NONE`
+/// outside a transaction. An unknown schema name reports -1.
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection.
+/// `db` must be NULL or a live connection; `schema` must be NULL or a valid
+/// NUL-terminated string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_is_interrupted(db: *mut sqlite3) -> c_int {
+pub unsafe extern "C" fn sqlite3_txn_state(db: *mut sqlite3, schema: *const c_char) -> c_int {
+    crate::ffi_catch_unwind(-1, || unsafe { sqlite3_txn_state_inner(db, schema) })
+}
+
+unsafe fn sqlite3_is_interrupted_inner(db: *mut sqlite3) -> c_int {
     if db.is_null() {
         return 0;
     }
@@ -674,15 +744,19 @@ pub unsafe extern "C" fn sqlite3_is_interrupted(db: *mut sqlite3) -> c_int {
     )
 }
 
-/// Client data previously registered under `name`
-/// (`sqlite3_get_clientdata`).
+/// Whether `sqlite3_interrupt` was called for this connection
+/// (`sqlite3_is_interrupted`).
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection and `name` must be NULL or a valid
-/// NUL-terminated string.
+/// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_get_clientdata(
+pub unsafe extern "C" fn sqlite3_is_interrupted(db: *mut sqlite3) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_is_interrupted_inner(db) })
+}
+
+unsafe fn sqlite3_get_clientdata_inner(
     db: *mut sqlite3,
     name: *const c_char,
 ) -> *mut c_void {
@@ -698,20 +772,23 @@ pub unsafe extern "C" fn sqlite3_get_clientdata(
         .map_or(core::ptr::null_mut(), |(pointer, _)| *pointer)
 }
 
-/// Registers or removes client data (`sqlite3_set_clientdata`).
-///
-/// A NULL `data` removes the entry. Replacing or removing an entry calls its
-/// destructor. Returns `SQLITE_OK`, or `SQLITE_MISUSE` for a NULL connection or
-/// name.
+/// Client data previously registered under `name`
+/// (`sqlite3_get_clientdata`).
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection, `name` must be NULL or a valid
-/// NUL-terminated string, and `data`/`destructor` follow SQLite's contract
-/// (the destructor runs once, when the entry is replaced or the connection
-/// closes).
+/// `db` must be NULL or a live connection and `name` must be NULL or a valid
+/// NUL-terminated string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_set_clientdata(
+pub unsafe extern "C" fn sqlite3_get_clientdata(
+    db: *mut sqlite3,
+    name: *const c_char,
+) -> *mut c_void {
+    crate::ffi_catch_unwind(core::ptr::null_mut(), || unsafe { sqlite3_get_clientdata_inner(db, name) })
+}
+
+unsafe fn sqlite3_set_clientdata_inner(
     db: *mut sqlite3,
     name: *const c_char,
     data: *mut c_void,
@@ -738,16 +815,30 @@ pub unsafe extern "C" fn sqlite3_set_clientdata(
     SQLITE_OK
 }
 
-/// Sets the connection's error code and message (`sqlite3_set_errmsg`).
+/// Registers or removes client data (`sqlite3_set_clientdata`).
 ///
-/// A NULL `message` uses the default text for `errcode`.
+/// A NULL `data` removes the entry. Replacing or removing an entry calls its
+/// destructor. Returns `SQLITE_OK`, or `SQLITE_MISUSE` for a NULL connection or
+/// name.
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection; `message` must be NULL or a valid
-/// NUL-terminated string.
+/// `db` must be NULL or a live connection, `name` must be NULL or a valid
+/// NUL-terminated string, and `data`/`destructor` follow SQLite's contract
+/// (the destructor runs once, when the entry is replaced or the connection
+/// closes).
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_set_errmsg(
+pub unsafe extern "C" fn sqlite3_set_clientdata(
+    db: *mut sqlite3,
+    name: *const c_char,
+    data: *mut c_void,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_set_clientdata_inner(db, name, data, destructor) })
+}
+
+unsafe fn sqlite3_set_errmsg_inner(
     db: *mut sqlite3,
     errcode: c_int,
     message: *const c_char,
@@ -770,6 +861,24 @@ pub unsafe extern "C" fn sqlite3_set_errmsg(
     SQLITE_OK
 }
 
+/// Sets the connection's error code and message (`sqlite3_set_errmsg`).
+///
+/// A NULL `message` uses the default text for `errcode`.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `message` must be NULL or a valid
+/// NUL-terminated string.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_set_errmsg(
+    db: *mut sqlite3,
+    errcode: c_int,
+    message: *const c_char,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_set_errmsg_inner(db, errcode, message) })
+}
+
 /// Error-log callback signature (`SQLITE_CONFIG_LOG`).
 pub type LogCallback = Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_char)>;
 
@@ -786,18 +895,7 @@ pub(crate) fn set_log(callback: LogCallback, arg: *mut c_void) {
     *state = (callback, arg as usize);
 }
 
-/// Writes a message to the error log (`sqlite3_log`).
-///
-/// The real function is variadic; this shim formats with the fixed-arity
-/// argument convention documented in [`crate::str`]. It is a no-op when no
-/// log callback is configured.
-///
-/// # Safety
-///
-/// `fmt` must be NULL or a valid C string, and the arguments it consumes must
-/// be valid for their conversions.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_log(
+unsafe fn sqlite3_log_inner(
     error_code: c_int,
     fmt: *const c_char,
     a1: usize,
@@ -830,6 +928,33 @@ pub unsafe extern "C" fn sqlite3_log(
     // SAFETY: the callback and argument were registered together and the
     // message is NUL-terminated.
     unsafe { callback(arg, error_code, message.as_ptr()) };
+}
+
+/// Writes a message to the error log (`sqlite3_log`).
+///
+/// The real function is variadic; this shim formats with the fixed-arity
+/// argument convention documented in [`crate::str`]. It is a no-op when no
+/// log callback is configured.
+///
+/// # Safety
+///
+/// `fmt` must be NULL or a valid C string, and the arguments it consumes must
+/// be valid for their conversions.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_log(
+    error_code: c_int,
+    fmt: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_log_inner(error_code, fmt, a1, a2, a3, a4, a5, a6, a7, a8) })
 }
 
 /// `sqlite3_file_control` op: report the current lock level.
@@ -872,17 +997,7 @@ pub const SQLITE_LOCK_PENDING: c_int = 3;
 /// Lock level: exclusive lock.
 pub const SQLITE_LOCK_EXCLUSIVE: c_int = 4;
 
-/// Flushes dirty pages to disk without committing (`sqlite3_db_cacheflush`).
-///
-/// Returns `SQLITE_OK` when every dirty page reached the file, or the first
-/// error code. In WAL mode uncommitted pages are not written (the log is
-/// atomic at commit); committed data is already durable.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_db_cacheflush(db: *mut sqlite3) -> c_int {
+unsafe fn sqlite3_db_cacheflush_inner(db: *mut sqlite3) -> c_int {
     if db.is_null() {
         return SQLITE_MISUSE;
     }
@@ -902,17 +1017,22 @@ pub unsafe extern "C" fn sqlite3_db_cacheflush(db: *mut sqlite3) -> c_int {
     }
 }
 
-/// Sets the timeout for blocking WAL locks (`sqlite3_setlk_timeout`).
+/// Flushes dirty pages to disk without committing (`sqlite3_db_cacheflush`).
 ///
-/// `0` disables blocking, `-1` waits indefinitely and a positive value is a
-/// timeout in milliseconds. The value configures the pager's lock wait, like
-/// the busy timeout does for rollback-mode locks.
+/// Returns `SQLITE_OK` when every dirty page reached the file, or the first
+/// error code. In WAL mode uncommitted pages are not written (the log is
+/// atomic at commit); committed data is already durable.
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_setlk_timeout(
+pub unsafe extern "C" fn sqlite3_db_cacheflush(db: *mut sqlite3) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_db_cacheflush_inner(db) })
+}
+
+unsafe fn sqlite3_setlk_timeout_inner(
     db: *mut sqlite3,
     milliseconds: c_int,
     _flags: c_int,
@@ -933,25 +1053,26 @@ pub unsafe extern "C" fn sqlite3_setlk_timeout(
     SQLITE_OK
 }
 
-/// Sends a control message to the database file's VFS layer
-/// (`sqlite3_file_control`).
+/// Sets the timeout for blocking WAL locks (`sqlite3_setlk_timeout`).
 ///
-/// Handles the operations this storage layer can answer
-/// ([`SQLITE_FCNTL_LOCKSTATE`], [`SQLITE_FCNTL_SIZE_HINT`],
-/// [`SQLITE_FCNTL_SYNC`], [`SQLITE_FCNTL_MMAP_SIZE`],
-/// [`SQLITE_FCNTL_PERSIST_WAL`], [`SQLITE_FCNTL_VFSNAME`],
-/// [`SQLITE_FCNTL_TEMPFILENAME`], [`SQLITE_FCNTL_WAL_BLOCK`] and
-/// [`SQLITE_FCNTL_LAST_ERRNO`]); every other op (including
-/// [`SQLITE_FCNTL_FILE_POINTER`], since this storage layer has no
-/// `sqlite3_file` object) returns `SQLITE_NOTFOUND`, as SQLite documents for a
-/// VFS that does not recognise it.
+/// `0` disables blocking, `-1` waits indefinitely and a positive value is a
+/// timeout in milliseconds. The value configures the pager's lock wait, like
+/// the busy timeout does for rollback-mode locks.
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection; `name` must be NULL or a valid C
-/// string; `arg` must point to the type each op expects (or be NULL).
+/// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_file_control(
+pub unsafe extern "C" fn sqlite3_setlk_timeout(
+    db: *mut sqlite3,
+    milliseconds: c_int,
+    _flags: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_setlk_timeout_inner(db, milliseconds, _flags) })
+}
+
+unsafe fn sqlite3_file_control_inner(
     db: *mut sqlite3,
     name: *const c_char,
     op: c_int,
@@ -1071,6 +1192,34 @@ pub unsafe extern "C" fn sqlite3_file_control(
     }
 }
 
+/// Sends a control message to the database file's VFS layer
+/// (`sqlite3_file_control`).
+///
+/// Handles the operations this storage layer can answer
+/// ([`SQLITE_FCNTL_LOCKSTATE`], [`SQLITE_FCNTL_SIZE_HINT`],
+/// [`SQLITE_FCNTL_SYNC`], [`SQLITE_FCNTL_MMAP_SIZE`],
+/// [`SQLITE_FCNTL_PERSIST_WAL`], [`SQLITE_FCNTL_VFSNAME`],
+/// [`SQLITE_FCNTL_TEMPFILENAME`], [`SQLITE_FCNTL_WAL_BLOCK`] and
+/// [`SQLITE_FCNTL_LAST_ERRNO`]); every other op (including
+/// [`SQLITE_FCNTL_FILE_POINTER`], since this storage layer has no
+/// `sqlite3_file` object) returns `SQLITE_NOTFOUND`, as SQLite documents for a
+/// VFS that does not recognise it.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `name` must be NULL or a valid C
+/// string; `arg` must point to the type each op expects (or be NULL).
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_file_control(
+    db: *mut sqlite3,
+    name: *const c_char,
+    op: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_file_control_inner(db, name, op, arg) })
+}
+
 /// `sqlite3_db_status` op: lookaside slots in use (no lookaside allocator).
 pub const SQLITE_DBSTATUS_LOOKASIDE_USED: c_int = 0;
 /// `sqlite3_db_status` op: bytes of page-cache memory.
@@ -1102,18 +1251,7 @@ pub const SQLITE_DBSTATUS_TEMPBUF_SPILL: c_int = 13;
 /// `sqlite3_db_status` op: largest defined status.
 pub const SQLITE_DBSTATUS_MAX: c_int = 13;
 
-/// Connection memory and cache statistics (`sqlite3_db_status64`).
-///
-/// `current` and `highwater` receive the counters for `op`; `reset` clears the
-/// cumulative page-cache counters afterwards. Unknown ops return
-/// `SQLITE_ERROR`.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; the out-pointers must be NULL or
-/// writable for one `sqlite3_int64`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_db_status64(
+unsafe fn sqlite3_db_status64_inner(
     db: *mut sqlite3,
     op: c_int,
     current: *mut i64,
@@ -1193,15 +1331,29 @@ pub unsafe extern "C" fn sqlite3_db_status64(
     SQLITE_OK
 }
 
-/// Connection memory and cache statistics (`sqlite3_db_status`).
+/// Connection memory and cache statistics (`sqlite3_db_status64`).
 ///
-/// The 32-bit form of [`sqlite3_db_status64`], saturating at `INT_MAX`.
+/// `current` and `highwater` receive the counters for `op`; `reset` clears the
+/// cumulative page-cache counters afterwards. Unknown ops return
+/// `SQLITE_ERROR`.
 ///
 /// # Safety
 ///
-/// See [`sqlite3_db_status64`]; the out-pointers are `int` here.
+/// `db` must be NULL or a live connection; the out-pointers must be NULL or
+/// writable for one `sqlite3_int64`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_db_status(
+pub unsafe extern "C" fn sqlite3_db_status64(
+    db: *mut sqlite3,
+    op: c_int,
+    current: *mut i64,
+    highwater: *mut i64,
+    reset: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_db_status64_inner(db, op, current, highwater, reset) })
+}
+
+unsafe fn sqlite3_db_status_inner(
     db: *mut sqlite3,
     op: c_int,
     current: *mut c_int,
@@ -1224,6 +1376,25 @@ pub unsafe extern "C" fn sqlite3_db_status(
         }
     }
     code
+}
+
+/// Connection memory and cache statistics (`sqlite3_db_status`).
+///
+/// The 32-bit form of [`sqlite3_db_status64`], saturating at `INT_MAX`.
+///
+/// # Safety
+///
+/// See [`sqlite3_db_status64`]; the out-pointers are `int` here.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_status(
+    db: *mut sqlite3,
+    op: c_int,
+    current: *mut c_int,
+    highwater: *mut c_int,
+    reset: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_db_status_inner(db, op, current, highwater, reset) })
 }
 
 /// An auto-vacuum page-count callback (`sqlite3_autovacuum_pages`).
@@ -1283,19 +1454,7 @@ pub(crate) fn refresh_autovacuum_pages(db: &mut sqlite3) {
     }
 }
 
-/// Registers the auto-vacuum page-count callback (`sqlite3_autovacuum_pages`).
-///
-/// The callback decides how many free pages auto-vacuum removes: 0 disables
-/// it and a value at least the free page count removes them all. The
-/// destructor runs when the callback is replaced or the connection closes,
-/// even when the callback is NULL, matching SQLite.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `callback` and `destructor` must be
-/// NULL or valid function pointers, and `arg` must be usable by them.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_autovacuum_pages(
+unsafe fn sqlite3_autovacuum_pages_inner(
     db: *mut sqlite3,
     callback: Option<AutovacuumCallback>,
     arg: *mut c_void,
@@ -1319,6 +1478,28 @@ pub unsafe extern "C" fn sqlite3_autovacuum_pages(
     });
     refresh_autovacuum_pages(db);
     SQLITE_OK
+}
+
+/// Registers the auto-vacuum page-count callback (`sqlite3_autovacuum_pages`).
+///
+/// The callback decides how many free pages auto-vacuum removes: 0 disables
+/// it and a value at least the free page count removes them all. The
+/// destructor runs when the callback is replaced or the connection closes,
+/// even when the callback is NULL, matching SQLite.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `callback` and `destructor` must be
+/// NULL or valid function pointers, and `arg` must be usable by them.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_autovacuum_pages(
+    db: *mut sqlite3,
+    callback: Option<AutovacuumCallback>,
+    arg: *mut c_void,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_autovacuum_pages_inner(db, callback, arg, destructor) })
 }
 
 #[cfg(test)]

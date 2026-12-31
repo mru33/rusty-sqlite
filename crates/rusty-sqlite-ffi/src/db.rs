@@ -476,18 +476,7 @@ pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut 
     })
 }
 
-/// Opens a database connection with flags (`sqlite3_open_v2`).
-///
-/// `z_vfs` is accepted and ignored; only the engine's default pager is
-/// available. `SQLITE_OPEN_URI` filenames are refused for now.
-///
-/// # Safety
-///
-/// `filename` must be NULL or a valid NUL-terminated C string, `z_vfs`
-/// must be NULL or a valid NUL-terminated C string, and `pp_db` must be
-/// NULL or point to writable storage for one pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_open_v2(
+unsafe fn sqlite3_open_v2_inner(
     filename: *const c_char,
     pp_db: *mut *mut sqlite3,
     flags: c_int,
@@ -517,17 +506,28 @@ pub unsafe extern "C" fn sqlite3_open_v2(
     code
 }
 
-/// Opens a connection from a UTF-16 filename (`sqlite3_open16`).
+/// Opens a database connection with flags (`sqlite3_open_v2`).
 ///
-/// Like `sqlite3_open`, it always requests a read/write connection that is
-/// created when missing; there is no flags or VFS argument in this API.
+/// `z_vfs` is accepted and ignored; only the engine's default pager is
+/// available. `SQLITE_OPEN_URI` filenames are refused for now.
 ///
 /// # Safety
 ///
-/// `filename` must be NULL or a NUL-terminated UTF-16 string in native byte
-/// order, and `pp_db` must be NULL or writable for one pointer.
+/// `filename` must be NULL or a valid NUL-terminated C string, `z_vfs`
+/// must be NULL or a valid NUL-terminated C string, and `pp_db` must be
+/// NULL or point to writable storage for one pointer.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_open16(
+pub unsafe extern "C" fn sqlite3_open_v2(
+    filename: *const c_char,
+    pp_db: *mut *mut sqlite3,
+    flags: c_int,
+    _z_vfs: *const c_char,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_open_v2_inner(filename, pp_db, flags, _z_vfs) })
+}
+
+unsafe fn sqlite3_open16_inner(
     filename: *const c_void,
     pp_db: *mut *mut sqlite3,
 ) -> c_int {
@@ -597,6 +597,24 @@ pub unsafe extern "C" fn sqlite3_open16(
             std::ptr::null(),
         )
     }
+}
+
+/// Opens a connection from a UTF-16 filename (`sqlite3_open16`).
+///
+/// Like `sqlite3_open`, it always requests a read/write connection that is
+/// created when missing; there is no flags or VFS argument in this API.
+///
+/// # Safety
+///
+/// `filename` must be NULL or a NUL-terminated UTF-16 string in native byte
+/// order, and `pp_db` must be NULL or writable for one pointer.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_open16(
+    filename: *const c_void,
+    pp_db: *mut *mut sqlite3,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_open16_inner(filename, pp_db) })
 }
 
 /// Frees a connection that was marked as a zombie by
@@ -674,15 +692,7 @@ pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
     })
 }
 
-/// Closes a connection, deferring the actual free until all statements,
-/// blobs, backups and sessions are gone (`sqlite3_close_v2`).
-///
-/// # Safety
-///
-/// `db` must be NULL or a pointer returned by `sqlite3_open*` that has not
-/// been closed yet.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_close_v2(db: *mut sqlite3) -> c_int {
+unsafe fn sqlite3_close_v2_inner(db: *mut sqlite3) -> c_int {
     if db.is_null() {
         return SQLITE_OK;
     }
@@ -696,17 +706,20 @@ pub unsafe extern "C" fn sqlite3_close_v2(db: *mut sqlite3) -> c_int {
     unsafe { sqlite3_close(db) }
 }
 
-/// Iterates over the statements of a connection (`sqlite3_next_stmt`).
-///
-/// Passing NULL for `stmt` returns the first statement; passing the previous
-/// result returns the next one; NULL means there are no more.
+/// Closes a connection, deferring the actual free until all statements,
+/// blobs, backups and sessions are gone (`sqlite3_close_v2`).
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection, and `stmt` must be NULL or a
-/// statement of that connection that is still alive.
+/// `db` must be NULL or a pointer returned by `sqlite3_open*` that has not
+/// been closed yet.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_next_stmt(
+pub unsafe extern "C" fn sqlite3_close_v2(db: *mut sqlite3) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_close_v2_inner(db) })
+}
+
+unsafe fn sqlite3_next_stmt_inner(
     db: *mut sqlite3,
     stmt: *mut sqlite3_stmt,
 ) -> *mut sqlite3_stmt {
@@ -723,17 +736,25 @@ pub unsafe extern "C" fn sqlite3_next_stmt(
     }
 }
 
-/// Name of the database schema at index `n` (`sqlite3_db_name`).
+/// Iterates over the statements of a connection (`sqlite3_next_stmt`).
 ///
-/// Returns `"main"` for index 0 and `"temp"` for index 1, matching the
-/// fixed schema slots SQLite always exposes. Other indices return NULL. The
-/// returned pointer has static lifetime.
+/// Passing NULL for `stmt` returns the first statement; passing the previous
+/// result returns the next one; NULL means there are no more.
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection.
+/// `db` must be NULL or a live connection, and `stmt` must be NULL or a
+/// statement of that connection that is still alive.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_db_name(db: *mut sqlite3, n: c_int) -> *const c_char {
+pub unsafe extern "C" fn sqlite3_next_stmt(
+    db: *mut sqlite3,
+    stmt: *mut sqlite3_stmt,
+) -> *mut sqlite3_stmt {
+    crate::ffi_catch_unwind(core::ptr::null_mut(), || unsafe { sqlite3_next_stmt_inner(db, stmt) })
+}
+
+unsafe fn sqlite3_db_name_inner(db: *mut sqlite3, n: c_int) -> *const c_char {
     if db.is_null() {
         return std::ptr::null();
     }
@@ -744,6 +765,29 @@ pub unsafe extern "C" fn sqlite3_db_name(db: *mut sqlite3, n: c_int) -> *const c
     }
 }
 
+/// Name of the database schema at index `n` (`sqlite3_db_name`).
+///
+/// Returns `"main"` for index 0 and `"temp"` for index 1, matching the
+/// fixed schema slots SQLite always exposes. Other indices return NULL. The
+/// returned pointer has static lifetime.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_name(db: *mut sqlite3, n: c_int) -> *const c_char {
+    crate::ffi_catch_unwind(core::ptr::null(), || unsafe { sqlite3_db_name_inner(db, n) })
+}
+
+unsafe fn sqlite3_errmsg_inner(db: *mut sqlite3) -> *const c_char {
+    if db.is_null() {
+        return c"out of memory".as_ptr();
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    unsafe { &*db }.last_error.as_ptr()
+}
+
 /// The most recent error message for a connection (`sqlite3_errmsg`).
 ///
 /// The returned pointer is owned by the connection and stays valid until the
@@ -752,27 +796,16 @@ pub unsafe extern "C" fn sqlite3_db_name(db: *mut sqlite3, n: c_int) -> *const c
 /// # Safety
 ///
 /// `db` must be NULL or a live connection handle.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
-    if db.is_null() {
-        return c"out of memory".as_ptr();
-    }
-    // SAFETY: db is a live handle per the caller contract.
-    unsafe { &*db }.last_error.as_ptr()
+    crate::ffi_catch_unwind(core::ptr::null(), || unsafe { sqlite3_errmsg_inner(db) })
 }
 
 /// Cached UTF-16 "out of memory" for a NULL connection.
 static NULL_ERRMSG16: OnceLock<Vec<u8>> = OnceLock::new();
 
-/// The most recent error message as UTF-16 (`sqlite3_errmsg16`).
-///
-/// The pointer is owned by the connection and valid until the next error.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_errmsg16(db: *mut sqlite3) -> *const c_void {
+unsafe fn sqlite3_errmsg16_inner(db: *mut sqlite3) -> *const c_void {
     if db.is_null() {
         return NULL_ERRMSG16
             .get_or_init(|| utf16_native_nul("out of memory"))
@@ -791,19 +824,45 @@ pub unsafe extern "C" fn sqlite3_errmsg16(db: *mut sqlite3) -> *const c_void {
         .map_or(std::ptr::null(), |bytes| bytes.as_ptr().cast())
 }
 
-/// The primary result code of the most recent error (`sqlite3_errcode`).
+/// The most recent error message as UTF-16 (`sqlite3_errmsg16`).
+///
+/// The pointer is owned by the connection and valid until the next error.
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection handle.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_errcode(db: *mut sqlite3) -> c_int {
+pub unsafe extern "C" fn sqlite3_errmsg16(db: *mut sqlite3) -> *const c_void {
+    crate::ffi_catch_unwind(core::ptr::null(), || unsafe { sqlite3_errmsg16_inner(db) })
+}
+
+unsafe fn sqlite3_errcode_inner(db: *mut sqlite3) -> c_int {
     if db.is_null() {
         return SQLITE_NOMEM;
     }
     // SAFETY: db is a live handle per the caller contract.
     let handle = unsafe { &*db };
     handle.visible_code(handle.last_code)
+}
+
+/// The primary result code of the most recent error (`sqlite3_errcode`).
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_errcode(db: *mut sqlite3) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_errcode_inner(db) })
+}
+
+unsafe fn sqlite3_extended_errcode_inner(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return SQLITE_NOMEM;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    unsafe { &*db }.last_code
 }
 
 /// The extended result code of the most recent error
@@ -815,19 +874,25 @@ pub unsafe extern "C" fn sqlite3_errcode(db: *mut sqlite3) -> c_int {
 /// # Safety
 ///
 /// `db` must be NULL or a live connection handle.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
-    if db.is_null() {
-        return SQLITE_NOMEM;
-    }
-    // SAFETY: db is a live handle per the caller contract.
-    unsafe { &*db }.last_code
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_extended_errcode_inner(db) })
 }
 
 /// A static English description of a result code (`sqlite3_errstr`).
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_errstr(code: c_int) -> *const c_char {
     errstr_bytes(code).as_ptr().cast::<c_char>()
+}
+
+unsafe fn sqlite3_changes_inner(db: *mut sqlite3) -> c_int {
+    if db.is_null() {
+        return 0;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    let changes = unsafe { &*db }.changes;
+    c_int::try_from(changes).unwrap_or(c_int::MAX)
 }
 
 /// Rows changed by the most recent INSERT/UPDATE/DELETE (`sqlite3_changes`).
@@ -840,23 +905,13 @@ pub extern "C" fn sqlite3_errstr(code: c_int) -> *const c_char {
 /// # Safety
 ///
 /// `db` must be NULL or a live connection handle.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_changes(db: *mut sqlite3) -> c_int {
-    if db.is_null() {
-        return 0;
-    }
-    // SAFETY: db is a live handle per the caller contract.
-    let changes = unsafe { &*db }.changes;
-    c_int::try_from(changes).unwrap_or(c_int::MAX)
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_changes_inner(db) })
 }
 
-/// Like [`sqlite3_changes`] but 64-bit (`sqlite3_changes64`).
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_changes64(db: *mut sqlite3) -> i64 {
+unsafe fn sqlite3_changes64_inner(db: *mut sqlite3) -> i64 {
     if db.is_null() {
         return 0;
     }
@@ -864,13 +919,18 @@ pub unsafe extern "C" fn sqlite3_changes64(db: *mut sqlite3) -> i64 {
     unsafe { &*db }.changes
 }
 
-/// Total rows changed on this connection (`sqlite3_total_changes`).
+/// Like [`sqlite3_changes`] but 64-bit (`sqlite3_changes64`).
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection handle.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_total_changes(db: *mut sqlite3) -> c_int {
+pub unsafe extern "C" fn sqlite3_changes64(db: *mut sqlite3) -> i64 {
+    crate::ffi_catch_unwind(0i64, || unsafe { sqlite3_changes64_inner(db) })
+}
+
+unsafe fn sqlite3_total_changes_inner(db: *mut sqlite3) -> c_int {
     if db.is_null() {
         return 0;
     }
@@ -879,18 +939,42 @@ pub unsafe extern "C" fn sqlite3_total_changes(db: *mut sqlite3) -> c_int {
     c_int::try_from(total).unwrap_or(c_int::MAX)
 }
 
-/// Like [`sqlite3_total_changes`] but 64-bit (`sqlite3_total_changes64`).
+/// Total rows changed on this connection (`sqlite3_total_changes`).
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection handle.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_total_changes64(db: *mut sqlite3) -> i64 {
+pub unsafe extern "C" fn sqlite3_total_changes(db: *mut sqlite3) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_total_changes_inner(db) })
+}
+
+unsafe fn sqlite3_total_changes64_inner(db: *mut sqlite3) -> i64 {
     if db.is_null() {
         return 0;
     }
     // SAFETY: db is a live handle per the caller contract.
     unsafe { &*db }.total_changes
+}
+
+/// Like [`sqlite3_total_changes`] but 64-bit (`sqlite3_total_changes64`).
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection handle.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_total_changes64(db: *mut sqlite3) -> i64 {
+    crate::ffi_catch_unwind(0i64, || unsafe { sqlite3_total_changes64_inner(db) })
+}
+
+unsafe fn sqlite3_last_insert_rowid_inner(db: *mut sqlite3) -> i64 {
+    if db.is_null() {
+        return 0;
+    }
+    // SAFETY: db is a live handle per the caller contract.
+    unsafe { &*db }.last_insert_rowid
 }
 
 /// Rowid of the most recent successful insert (`sqlite3_last_insert_rowid`).
@@ -903,13 +987,18 @@ pub unsafe extern "C" fn sqlite3_total_changes64(db: *mut sqlite3) -> i64 {
 /// # Safety
 ///
 /// `db` must be NULL or a live connection handle.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64 {
+    crate::ffi_catch_unwind(0i64, || unsafe { sqlite3_last_insert_rowid_inner(db) })
+}
+
+unsafe fn sqlite3_set_last_insert_rowid_inner(db: *mut sqlite3, rowid: i64) {
     if db.is_null() {
-        return 0;
+        return;
     }
     // SAFETY: db is a live handle per the caller contract.
-    unsafe { &*db }.last_insert_rowid
+    unsafe { &mut *db }.last_insert_rowid = rowid;
 }
 
 /// Overrides the value returned by [`sqlite3_last_insert_rowid`]
@@ -918,13 +1007,27 @@ pub unsafe extern "C" fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64 {
 /// # Safety
 ///
 /// `db` must be NULL or a live connection handle.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_set_last_insert_rowid(db: *mut sqlite3, rowid: i64) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_set_last_insert_rowid_inner(db, rowid) })
+}
+
+unsafe fn sqlite3_busy_timeout_inner(db: *mut sqlite3, milliseconds: c_int) -> c_int {
     if db.is_null() {
-        return;
+        return SQLITE_MISUSE;
     }
     // SAFETY: db is a live handle per the caller contract.
-    unsafe { &mut *db }.last_insert_rowid = rowid;
+    let handle = unsafe { &mut *db };
+    handle.busy_timeout_ms = milliseconds.max(0);
+    if let Some(pager) = handle.pager.as_mut() {
+        // Let retry_busy own waits so interrupt checks run between retries.
+        pager.set_lock_timeout(Some(std::time::Duration::ZERO));
+    }
+    // sqlite3_busy_timeout replaces any previously registered busy handler.
+    handle.busy_handler = None;
+    handle.busy_arg = std::ptr::null_mut();
+    SQLITE_OK
 }
 
 /// Sets how long a locked database is retried before giving up
@@ -941,20 +1044,8 @@ pub unsafe extern "C" fn sqlite3_set_last_insert_rowid(db: *mut sqlite3, rowid: 
 /// # Safety
 ///
 /// `db` must be NULL or a live connection handle.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_busy_timeout(db: *mut sqlite3, milliseconds: c_int) -> c_int {
-    if db.is_null() {
-        return SQLITE_MISUSE;
-    }
-    // SAFETY: db is a live handle per the caller contract.
-    let handle = unsafe { &mut *db };
-    handle.busy_timeout_ms = milliseconds.max(0);
-    if let Some(pager) = handle.pager.as_mut() {
-        // Let retry_busy own waits so interrupt checks run between retries.
-        pager.set_lock_timeout(Some(std::time::Duration::ZERO));
-    }
-    // sqlite3_busy_timeout replaces any previously registered busy handler.
-    handle.busy_handler = None;
-    handle.busy_arg = std::ptr::null_mut();
-    SQLITE_OK
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_busy_timeout_inner(db, milliseconds) })
 }
