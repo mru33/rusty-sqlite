@@ -36,11 +36,37 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
     let before = trigger::has(pager, &update.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &update.table, TriggerTiming::After, &event)?;
     let action = update.conflict.unwrap_or(ConflictAction::Abort);
+    // Matched rows may be reused from the snapshot loaded above only when
+    // nothing in this statement can rewrite or delete a later matched row:
+    // no BEFORE/AFTER UPDATE triggers, no REPLACE conflict deletes (which
+    // remove the conflicting row), and no foreign-key actions referencing
+    // this table (a CASCADE/SET NULL on a self-referencing key rewrites
+    // later rows, and through another child table could fire its triggers).
+    let reuse_snapshot = !before
+        && !after
+        && action != ConflictAction::Replace
+        && (!pager.foreign_keys() || {
+            let entries = schema::load(pager)?;
+            let mut referenced = false;
+            for entry in entries.iter().filter(|entry| entry.kind == "table") {
+                if let Some(entry_def) = pager.table_def(&entry.name)?
+                    && entry_def
+                        .foreign_keys
+                        .iter()
+                        .any(|fk| fk.parent_table.eq_ignore_ascii_case(&update.table))
+                {
+                    referenced = true;
+                    break;
+                }
+            }
+            !referenced
+        });
     let mut returned = Vec::new();
 
     // SQLite evaluates WHERE once, while building the rowid list, and never
-    // re-tests it. Triggers may still delete or rewrite a later row, so the
-    // list only holds rowids: each row is re-read (existence) but not filtered.
+    // re-tests it. Triggers may still delete or rewrite a later row, so when
+    // the snapshot is not reused the list only holds rowids: each row is
+    // re-read (existence) but not filtered.
     //
     // With `UPDATE ... FROM`, WHERE runs over the join of the target row and
     // every FROM row; a target row is updated once, with the last matching
@@ -51,7 +77,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         Some(load_from(pager, &update.from, None, None, None)?)
     };
     let target_name = update.alias.as_deref().unwrap_or(&update.table);
-    let mut doomed: Vec<(i64, Option<usize>)> = Vec::new();
+    let mut doomed: Vec<(i64, Option<usize>, Option<Vec<Value>>)> = Vec::new();
     for (rowid, values) in &rows {
         let mut matched = false;
         let mut matched_from = None;
@@ -106,14 +132,26 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             };
         }
         if matched {
-            doomed.push((*rowid, matched_from));
+            doomed.push((
+                *rowid,
+                matched_from,
+                reuse_snapshot.then(|| values.clone()),
+            ));
         }
     }
 
-    for (rowid, from_index) in doomed {
-        // Re-read: an earlier row's trigger may have rewritten or deleted it.
-        let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
-            continue;
+    for (rowid, from_index, carried) in doomed {
+        // Re-read unless the snapshot row was carried through: an earlier
+        // row's trigger may have rewritten or deleted it.
+        let values = if let Some(values) = carried {
+            values
+        } else {
+            let Some(values) =
+                lookup_aliased(pager, root, &columns, alias_index, rowid, &def)?
+            else {
+                continue;
+            };
+            values
         };
         let mut scope = vec![TableRow {
             name: target_name,
@@ -204,9 +242,16 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         }
 
         // A BEFORE trigger may have deleted the row or changed columns this
-        // statement did not assign; skip it or reload those columns.
-        let Some(current) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? else {
-            continue;
+        // statement did not assign; skip it or reload those columns. Without
+        // one, nothing since the read above can have touched this row, so
+        // the values already in hand are the current row.
+        let current = if before {
+            match lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? {
+                Some(current) => current,
+                None => continue,
+            }
+        } else {
+            values.clone()
         };
         for (index, value) in current.iter().enumerate() {
             if Some(index) != alias_index && !assigned_indices.contains(&index) {
