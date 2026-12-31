@@ -1223,8 +1223,7 @@ pub unsafe extern "C" fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int 
 /// # Safety
 ///
 /// `stmt` must be NULL or a live prepared statement.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_column_name(
+unsafe fn sqlite3_column_name_inner(
     stmt: *mut sqlite3_stmt,
     index: c_int,
 ) -> *const c_char {
@@ -1238,6 +1237,23 @@ pub unsafe extern "C" fn sqlite3_column_name(
         .map_or(std::ptr::null(), |name| name.as_ptr())
 }
 
+/// Panic-guarded `sqlite3_column_name` entry point. A Rust panic from the engine is
+/// converted to NULL instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same contract as `sqlite3_column_name_inner`:
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_name(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+) -> *const c_char {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_column_name_inner(stmt, index)
+    })
+}
+
 /// UTF-16 name of result column `index` (`sqlite3_column_name16`).
 ///
 /// The bytes are in the platform byte order and owned by the statement.
@@ -1246,8 +1262,7 @@ pub unsafe extern "C" fn sqlite3_column_name(
 /// # Safety
 ///
 /// `stmt` must be NULL or a live prepared statement.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_column_name16(
+unsafe fn sqlite3_column_name16_inner(
     stmt: *mut sqlite3_stmt,
     index: c_int,
 ) -> *const c_void {
@@ -1259,6 +1274,23 @@ pub unsafe extern "C" fn sqlite3_column_name16(
         .ok()
         .and_then(|index| stmt.column_names16.get(index))
         .map_or(std::ptr::null(), |name| name.as_ptr().cast::<c_void>())
+}
+
+/// Panic-guarded `sqlite3_column_name16` entry point. A Rust panic from the engine is
+/// converted to NULL instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same contract as `sqlite3_column_name16_inner`:
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_name16(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+) -> *const c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_column_name16_inner(stmt, index)
+    })
 }
 
 /// Storage class of result column `index` (`sqlite3_column_type`).
@@ -1289,8 +1321,7 @@ pub unsafe extern "C" fn sqlite3_column_type(stmt: *mut sqlite3_stmt, index: c_i
 /// # Safety
 ///
 /// `stmt` must be NULL or a live prepared statement.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_column_text(
+unsafe fn sqlite3_column_text_inner(
     stmt: *mut sqlite3_stmt,
     index: c_int,
 ) -> *const c_char {
@@ -1305,6 +1336,23 @@ pub unsafe extern "C" fn sqlite3_column_text(
         .map_or(std::ptr::null(), |bytes| bytes.as_ptr().cast::<c_char>())
 }
 
+/// Panic-guarded `sqlite3_column_text` entry point. A Rust panic from the engine is
+/// converted to NULL instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same contract as `sqlite3_column_text_inner`:
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_text(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+) -> *const c_char {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_column_text_inner(stmt, index)
+    })
+}
+
 /// UTF-16 text form of result column `index` (`sqlite3_column_text16`).
 ///
 /// The bytes are in the platform byte order and NUL-terminated. Valid until
@@ -1313,8 +1361,7 @@ pub unsafe extern "C" fn sqlite3_column_text(
 /// # Safety
 ///
 /// `stmt` must be NULL or a live prepared statement.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_column_text16(
+unsafe fn sqlite3_column_text16_inner(
     stmt: *mut sqlite3_stmt,
     index: c_int,
 ) -> *const c_void {
@@ -1329,6 +1376,23 @@ pub unsafe extern "C" fn sqlite3_column_text16(
         .map_or(std::ptr::null(), |bytes| bytes.as_ptr().cast::<c_void>())
 }
 
+/// Panic-guarded `sqlite3_column_text16` entry point. A Rust panic from the engine is
+/// converted to NULL instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same contract as `sqlite3_column_text16_inner`:
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_text16(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+) -> *const c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_column_text16_inner(stmt, index)
+    })
+}
+
 /// Blob form of result column `index` (`sqlite3_column_blob`).
 ///
 /// Returns bytes for BLOB and TEXT columns and NULL otherwise.
@@ -1336,8 +1400,7 @@ pub unsafe extern "C" fn sqlite3_column_text16(
 /// # Safety
 ///
 /// `stmt` must be NULL or a live prepared statement.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_column_blob(
+unsafe fn sqlite3_column_blob_inner(
     stmt: *mut sqlite3_stmt,
     index: c_int,
 ) -> *const c_void {
@@ -1350,6 +1413,23 @@ pub unsafe extern "C" fn sqlite3_column_blob(
         .and_then(|index| stmt.blob_cache.get(index))
         .and_then(Option::as_ref)
         .map_or(std::ptr::null(), |bytes| bytes.as_ptr().cast::<c_void>())
+}
+
+/// Panic-guarded `sqlite3_column_blob` entry point. A Rust panic from the engine is
+/// converted to NULL instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same contract as `sqlite3_column_blob_inner`:
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_blob(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+) -> *const c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_column_blob_inner(stmt, index)
+    })
 }
 
 /// Size in bytes of result column `index` (`sqlite3_column_bytes`).
