@@ -1279,6 +1279,10 @@ impl<'p> Cursor<'p> {
                 Top::Leaf { pointer, .. } => {
                     let page_bytes = match self.stack.last() {
                         Some(Frame::Leaf { page, .. }) => page.as_slice(),
+                        // INVARIANT: `Top::Leaf` is constructed only by the
+                        // `Frame::Leaf` arm of the `stack.last_mut()` match
+                        // above (exhausted cells pop and `continue`), and the
+                        // stack is not mutated before this re-borrow.
                         _ => unreachable!("table leaf pointer always has a leaf frame"),
                     };
                     let Some(cell_bytes) = page_bytes.get(pointer..) else {
@@ -1351,6 +1355,10 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
                 Step::Emit(pointer) => {
                     let cell = match self.stack.last() {
                         Some(Frame::Interior { page, .. }) => &page.as_slice()[pointer..],
+                        // INVARIANT: `Step::Emit` is returned only after
+                        // `interior_index_step`'s `Frame::Interior` destructure
+                        // succeeds; it only advances `next` and cannot pop the
+                        // stack, and no pop/descend runs before this re-borrow.
                         _ => unreachable!("interior index step always has an interior frame"),
                     };
                     return Some(read_index_interior_cell_ref(
@@ -1398,6 +1406,10 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
                 Top::Leaf { pointer, .. } => {
                     let cell_bytes = match self.stack.last() {
                         Some(Frame::Leaf { page, .. }) => &page.as_slice()[pointer..],
+                        // INVARIANT: `Top::Leaf` is constructed only by the
+                        // `Frame::Leaf` arm of the `stack.last_mut()` match
+                        // above (exhausted cells pop and `continue`), and the
+                        // stack is not mutated before this re-borrow.
                         _ => unreachable!("index leaf pointer always has a leaf frame"),
                     };
                     return Some(read_index_leaf_cell_ref(
