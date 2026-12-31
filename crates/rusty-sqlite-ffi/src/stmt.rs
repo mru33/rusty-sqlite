@@ -772,8 +772,22 @@ unsafe fn prepare16(
     }
     let length = if n_byte < 0 {
         let mut units = 0usize;
-        // SAFETY: z_sql is NUL-terminated UTF-16 per the caller contract.
-        while unsafe { z_sql.cast::<u16>().add(units).read() } != 0 {
+        loop {
+            // Bound the NUL scan so a missing terminator cannot read past the
+            // shared UTF-16 length cap.
+            if !crate::utf16_scan_within_limit(units, crate::MAX_UTF16_UNITS) {
+                if db.is_null() {
+                    return SQLITE_TOOBIG;
+                }
+                // SAFETY: db is non-null and live per the prepare contract.
+                let db_ref = unsafe { &mut *db };
+                return db_ref.report_error(SQLITE_TOOBIG, "string or blob too big");
+            }
+            // SAFETY: z_sql is NUL-terminated UTF-16 per the caller contract.
+            let unit = unsafe { z_sql.cast::<u16>().add(units).read() };
+            if unit == 0 {
+                break;
+            }
             units += 1;
         }
         units * 2
@@ -1918,15 +1932,21 @@ pub unsafe extern "C" fn sqlite3_bind_text16(
         // SAFETY: text points to readable bytes per the caller contract.
         let bytes = unsafe {
             if n < 0 {
-                let mut length = 0usize;
+                let mut units = 0usize;
                 loop {
+                    // Bound the NUL scan; a missing terminator is reported as
+                    // too big instead of causing an unbounded read.
+                    if !crate::utf16_scan_within_limit(units, crate::MAX_UTF16_UNITS) {
+                        return set_error(stmt, SQLITE_TOOBIG, "string or blob too big");
+                    }
+                    let length = units * 2;
                     let unit = slice::from_raw_parts(text.cast::<u8>().add(length), 2);
                     if unit[0] == 0 && unit[1] == 0 {
                         break;
                     }
-                    length += 2;
+                    units += 1;
                 }
-                slice::from_raw_parts(text.cast::<u8>(), length)
+                slice::from_raw_parts(text.cast::<u8>(), units * 2)
             } else {
                 slice::from_raw_parts(text.cast::<u8>(), n as usize)
             }

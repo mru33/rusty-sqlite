@@ -691,15 +691,20 @@ unsafe fn utf16_arg<'a>(text: *const c_void, n: c_int) -> &'a [u8] {
     // SAFETY: guaranteed by the caller.
     unsafe {
         if n < 0 {
-            let mut length = 0usize;
-            loop {
+            // Count code units and enforce the shared cap so a missing NUL
+            // terminator cannot read past it; on overflow the scan stops and
+            // returns the bounded prefix instead of failing (this helper has
+            // no error channel).
+            let mut units = 0usize;
+            while crate::utf16_scan_within_limit(units, crate::MAX_UTF16_UNITS) {
+                let length = units * 2;
                 let unit = slice::from_raw_parts(text.cast::<u8>().add(length), 2);
                 if unit[0] == 0 && unit[1] == 0 {
                     break;
                 }
-                length += 2;
+                units += 1;
             }
-            slice::from_raw_parts(text.cast::<u8>(), length)
+            slice::from_raw_parts(text.cast::<u8>(), units * 2)
         } else {
             slice::from_raw_parts(text.cast::<u8>(), n as usize)
         }
@@ -1441,5 +1446,30 @@ mod tests {
             assert_eq!((*copy).value, Value::Text("x".to_owned()));
             sqlite3_value_free(copy);
         }
+    }
+
+    #[test]
+    fn utf16_scan_bound_constant_and_predicate() {
+        // The shared cap mirrors SQLITE_MAX_LENGTH (1_000_000_000 bytes / 2).
+        assert_eq!(crate::MAX_UTF16_UNITS, 500_000_000);
+
+        // Exercise the exact boundary predicate with a tiny stand-in limit so
+        // no 500-million-unit buffer is allocated.
+        let limit = 4usize;
+        for units in 0..limit {
+            assert!(crate::utf16_scan_within_limit(units, limit));
+        }
+        assert!(!crate::utf16_scan_within_limit(limit, limit));
+        assert!(!crate::utf16_scan_within_limit(limit + 1, limit));
+
+        // The production cap has the same off-by-one boundary.
+        assert!(crate::utf16_scan_within_limit(
+            crate::MAX_UTF16_UNITS - 1,
+            crate::MAX_UTF16_UNITS
+        ));
+        assert!(!crate::utf16_scan_within_limit(
+            crate::MAX_UTF16_UNITS,
+            crate::MAX_UTF16_UNITS
+        ));
     }
 }

@@ -19,8 +19,8 @@ use crate::{
     SQLITE_OPEN_CREATE, SQLITE_OPEN_MEMORY, SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE,
     SQLITE_OPEN_URI,
     error::{
-        SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_MISUSE, SQLITE_NOMEM, SQLITE_OK, code_for, cstring,
-        errstr_bytes,
+        SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_ERROR, SQLITE_MISUSE, SQLITE_NOMEM, SQLITE_OK,
+        code_for, cstring, errstr_bytes,
     },
     func::{CollationEntry, FunctionEntry},
     hooks::{CommitHook, PreupdateHook, RollbackHook, UpdateHook, WalHook},
@@ -516,8 +516,30 @@ pub unsafe extern "C" fn sqlite3_open16(
     }
     let mut units = Vec::new();
     let mut index = 0usize;
-    // SAFETY: filename is a NUL-terminated UTF-16 string per the contract.
     loop {
+        // Bound the scan and the Vec growth so a missing terminator cannot
+        // make open16 read or allocate without limit.
+        if !crate::utf16_scan_within_limit(index, crate::MAX_UTF16_UNITS) {
+            // Mirror the invalid-encoding path: still hand back a connection
+            // carrying the error, as sqlite3_open16 does.
+            // SAFETY: pp_db is writable and sqlite3_open accepts a NULL name.
+            let code = unsafe { sqlite3_open(std::ptr::null(), pp_db) };
+            if !pp_db.is_null() {
+                // SAFETY: the connection was just created (or is NULL on failure).
+                let handle = unsafe { *pp_db };
+                if !handle.is_null() {
+                    unsafe {
+                        (*handle).set_error(SQLITE_ERROR, "UTF-16 filename is too long");
+                    }
+                }
+            }
+            return if code == SQLITE_OK {
+                SQLITE_ERROR
+            } else {
+                code
+            };
+        }
+        // SAFETY: filename is a NUL-terminated UTF-16 string per the contract.
         let unit = unsafe { filename.cast::<u16>().add(index).read() };
         if unit == 0 {
             break;

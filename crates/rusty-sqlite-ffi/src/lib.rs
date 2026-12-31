@@ -275,6 +275,26 @@ pub(crate) unsafe fn invoke_destructor(
     unsafe { destructor(pointer) };
 }
 
+/// Maximum number of UTF-16 code units a NUL-terminated scan may inspect.
+///
+/// This is the UTF-16 equivalent of SQLite's default `SQLITE_MAX_LENGTH`
+/// (1_000_000_000 bytes / 2). The `*16` entry points scan for a NUL code unit
+/// when their length argument is negative; without a cap a missing terminator
+/// would read (and, for the filename path, grow a buffer) without bound. Inputs
+/// within the cap behave exactly as before.
+pub(crate) const MAX_UTF16_UNITS: usize = 500_000_000;
+
+/// Bound check shared by every NUL-terminated UTF-16 scan in the crate.
+///
+/// A scan that has already inspected `units` code units may inspect another
+/// only while `units < limit`. `limit` is normally [`MAX_UTF16_UNITS`]; it is
+/// a parameter so the boundary can be unit-tested with a tiny limit instead of
+/// allocating a 500-million-unit buffer.
+#[inline]
+pub(crate) fn utf16_scan_within_limit(units: usize, limit: usize) -> bool {
+    units < limit
+}
+
 /// Column storage class: 64-bit signed integer.
 pub const SQLITE_INTEGER: core::ffi::c_int = 1;
 /// Column storage class: IEEE floating point.
