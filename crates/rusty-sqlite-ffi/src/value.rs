@@ -301,11 +301,8 @@ fn storage_class(value: &Value) -> c_int {
     }
 }
 
-/// # Safety
-///
-/// `value` must be NULL or a live `sqlite3_value`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_type(value: *mut sqlite3_value) -> c_int {
+unsafe fn sqlite3_value_type_inner(value: *mut sqlite3_value) -> c_int {
+
     if value.is_null() {
         return SQLITE_NULL;
     }
@@ -313,14 +310,17 @@ pub unsafe extern "C" fn sqlite3_value_type(value: *mut sqlite3_value) -> c_int 
     storage_class(&unsafe { &*value }.value)
 }
 
-/// The numeric storage class after applying NUMERIC affinity
-/// (`sqlite3_value_numeric_type`).
-///
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_numeric_type(value: *mut sqlite3_value) -> c_int {
+pub unsafe extern "C" fn sqlite3_value_type(value: *mut sqlite3_value) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_value_type_inner(value) })
+}
+
+unsafe fn sqlite3_value_numeric_type_inner(value: *mut sqlite3_value) -> c_int {
+
     if value.is_null() {
         return SQLITE_NULL;
     }
@@ -337,11 +337,20 @@ pub unsafe extern "C" fn sqlite3_value_numeric_type(value: *mut sqlite3_value) -
     storage_class(&value.value)
 }
 
+/// The numeric storage class after applying NUMERIC affinity
+/// (`sqlite3_value_numeric_type`).
+///
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_int(value: *mut sqlite3_value) -> c_int {
+pub unsafe extern "C" fn sqlite3_value_numeric_type(value: *mut sqlite3_value) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_value_numeric_type_inner(value) })
+}
+
+unsafe fn sqlite3_value_int_inner(value: *mut sqlite3_value) -> c_int {
+
     // SAFETY: forwarded contract; value_int64 checks NULL.
     unsafe { sqlite3_value_int64(value) as c_int }
 }
@@ -349,8 +358,14 @@ pub unsafe extern "C" fn sqlite3_value_int(value: *mut sqlite3_value) -> c_int {
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_int64(value: *mut sqlite3_value) -> i64 {
+pub unsafe extern "C" fn sqlite3_value_int(value: *mut sqlite3_value) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_value_int_inner(value) })
+}
+
+unsafe fn sqlite3_value_int64_inner(value: *mut sqlite3_value) -> i64 {
+
     if value.is_null() {
         return 0;
     }
@@ -361,8 +376,14 @@ pub unsafe extern "C" fn sqlite3_value_int64(value: *mut sqlite3_value) -> i64 {
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_double(value: *mut sqlite3_value) -> f64 {
+pub unsafe extern "C" fn sqlite3_value_int64(value: *mut sqlite3_value) -> i64 {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_value_int64_inner(value) })
+}
+
+unsafe fn sqlite3_value_double_inner(value: *mut sqlite3_value) -> f64 {
+
     if value.is_null() {
         return 0.0;
     }
@@ -373,8 +394,14 @@ pub unsafe extern "C" fn sqlite3_value_double(value: *mut sqlite3_value) -> f64 
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_text(value: *mut sqlite3_value) -> *const c_char {
+pub unsafe extern "C" fn sqlite3_value_double(value: *mut sqlite3_value) -> f64 {
+    crate::ffi_catch_unwind(0.0, || unsafe { sqlite3_value_double_inner(value) })
+}
+
+unsafe fn sqlite3_value_text_inner(value: *mut sqlite3_value) -> *const c_char {
+
     if value.is_null() {
         return ptr::null();
     }
@@ -385,14 +412,17 @@ pub unsafe extern "C" fn sqlite3_value_text(value: *mut sqlite3_value) -> *const
         .map_or(ptr::null(), |bytes| bytes.as_ptr().cast::<c_char>())
 }
 
-/// UTF-16 text form of a value in the platform byte order
-/// (`sqlite3_value_text16`).
-///
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_text16(value: *mut sqlite3_value) -> *const c_void {
+pub unsafe extern "C" fn sqlite3_value_text(value: *mut sqlite3_value) -> *const c_char {
+    crate::ffi_catch_unwind(std::ptr::null(), || unsafe { sqlite3_value_text_inner(value) })
+}
+
+unsafe fn sqlite3_value_text16_inner(value: *mut sqlite3_value) -> *const c_void {
+
     if value.is_null() {
         return ptr::null();
     }
@@ -403,13 +433,20 @@ pub unsafe extern "C" fn sqlite3_value_text16(value: *mut sqlite3_value) -> *con
         .map_or(ptr::null(), |bytes| bytes.as_ptr().cast::<c_void>())
 }
 
-/// UTF-16LE text form of a value (`sqlite3_value_text16le`).
+/// UTF-16 text form of a value in the platform byte order
+/// (`sqlite3_value_text16`).
 ///
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_text16le(value: *mut sqlite3_value) -> *const c_void {
+pub unsafe extern "C" fn sqlite3_value_text16(value: *mut sqlite3_value) -> *const c_void {
+    crate::ffi_catch_unwind(std::ptr::null(), || unsafe { sqlite3_value_text16_inner(value) })
+}
+
+unsafe fn sqlite3_value_text16le_inner(value: *mut sqlite3_value) -> *const c_void {
+
     if value.is_null() {
         return ptr::null();
     }
@@ -420,13 +457,19 @@ pub unsafe extern "C" fn sqlite3_value_text16le(value: *mut sqlite3_value) -> *c
         .map_or(ptr::null(), |bytes| bytes.as_ptr().cast::<c_void>())
 }
 
-/// UTF-16BE text form of a value (`sqlite3_value_text16be`).
+/// UTF-16LE text form of a value (`sqlite3_value_text16le`).
 ///
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_text16be(value: *mut sqlite3_value) -> *const c_void {
+pub unsafe extern "C" fn sqlite3_value_text16le(value: *mut sqlite3_value) -> *const c_void {
+    crate::ffi_catch_unwind(std::ptr::null(), || unsafe { sqlite3_value_text16le_inner(value) })
+}
+
+unsafe fn sqlite3_value_text16be_inner(value: *mut sqlite3_value) -> *const c_void {
+
     if value.is_null() {
         return ptr::null();
     }
@@ -437,14 +480,19 @@ pub unsafe extern "C" fn sqlite3_value_text16be(value: *mut sqlite3_value) -> *c
         .map_or(ptr::null(), |bytes| bytes.as_ptr().cast::<c_void>())
 }
 
-/// Size in bytes of the UTF-16 text form of a value, excluding the
-/// terminator (`sqlite3_value_bytes16`).
+/// UTF-16BE text form of a value (`sqlite3_value_text16be`).
 ///
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_bytes16(value: *mut sqlite3_value) -> c_int {
+pub unsafe extern "C" fn sqlite3_value_text16be(value: *mut sqlite3_value) -> *const c_void {
+    crate::ffi_catch_unwind(std::ptr::null(), || unsafe { sqlite3_value_text16be_inner(value) })
+}
+
+unsafe fn sqlite3_value_bytes16_inner(value: *mut sqlite3_value) -> c_int {
+
     if value.is_null() {
         return 0;
     }
@@ -456,11 +504,20 @@ pub unsafe extern "C" fn sqlite3_value_bytes16(value: *mut sqlite3_value) -> c_i
     c_int::try_from(length).unwrap_or(c_int::MAX)
 }
 
+/// Size in bytes of the UTF-16 text form of a value, excluding the
+/// terminator (`sqlite3_value_bytes16`).
+///
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_blob(value: *mut sqlite3_value) -> *const c_void {
+pub unsafe extern "C" fn sqlite3_value_bytes16(value: *mut sqlite3_value) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_value_bytes16_inner(value) })
+}
+
+unsafe fn sqlite3_value_blob_inner(value: *mut sqlite3_value) -> *const c_void {
+
     if value.is_null() {
         return ptr::null();
     }
@@ -474,8 +531,14 @@ pub unsafe extern "C" fn sqlite3_value_blob(value: *mut sqlite3_value) -> *const
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_bytes(value: *mut sqlite3_value) -> c_int {
+pub unsafe extern "C" fn sqlite3_value_blob(value: *mut sqlite3_value) -> *const c_void {
+    crate::ffi_catch_unwind(std::ptr::null(), || unsafe { sqlite3_value_blob_inner(value) })
+}
+
+unsafe fn sqlite3_value_bytes_inner(value: *mut sqlite3_value) -> c_int {
+
     if value.is_null() {
         return 0;
     }
@@ -487,6 +550,24 @@ pub unsafe extern "C" fn sqlite3_value_bytes(value: *mut sqlite3_value) -> c_int
     c_int::try_from(length).unwrap_or(c_int::MAX)
 }
 
+/// # Safety
+///
+/// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_bytes(value: *mut sqlite3_value) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_value_bytes_inner(value) })
+}
+
+unsafe fn sqlite3_value_pointer_inner(
+    value: *mut sqlite3_value,
+    _type_name: *const c_char,
+) -> *mut c_void {
+
+    let _ = value;
+    ptr::null_mut()
+}
+
 /// Pointer payload of a value (`sqlite3_value_pointer`).
 ///
 /// Pointer values are not representable in this ABI yet, so this always
@@ -496,13 +577,19 @@ pub unsafe extern "C" fn sqlite3_value_bytes(value: *mut sqlite3_value) -> c_int
 ///
 /// `value` must be NULL or a live `sqlite3_value`; `type_name` must be NULL or
 /// a valid NUL-terminated string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_pointer(
     value: *mut sqlite3_value,
     _type_name: *const c_char,
 ) -> *mut c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_value_pointer_inner(value, _type_name) })
+}
+
+unsafe fn sqlite3_value_subtype_inner(value: *mut sqlite3_value) -> u32 {
+
     let _ = value;
-    ptr::null_mut()
+    0
 }
 
 /// Subtype of a value (`sqlite3_value_subtype`); always 0 here.
@@ -510,10 +597,16 @@ pub unsafe extern "C" fn sqlite3_value_pointer(
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_subtype(value: *mut sqlite3_value) -> u32 {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_value_subtype_inner(value) })
+}
+
+unsafe fn sqlite3_value_encoding_inner(value: *mut sqlite3_value) -> c_int {
+
     let _ = value;
-    0
+    crate::SQLITE_UTF8
 }
 
 /// Text encoding of a value (`sqlite3_value_encoding`).
@@ -523,10 +616,19 @@ pub unsafe extern "C" fn sqlite3_value_subtype(value: *mut sqlite3_value) -> u32
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_encoding(value: *mut sqlite3_value) -> c_int {
-    let _ = value;
-    crate::SQLITE_UTF8
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_value_encoding_inner(value) })
+}
+
+unsafe fn sqlite3_value_frombind_inner(value: *mut sqlite3_value) -> c_int {
+
+    if value.is_null() {
+        return 0;
+    }
+    // SAFETY: value is live per the caller contract.
+    c_int::from(unsafe { &*value }.from_bind)
 }
 
 /// Whether a value came from a bound parameter (`sqlite3_value_frombind`).
@@ -534,13 +636,16 @@ pub unsafe extern "C" fn sqlite3_value_encoding(value: *mut sqlite3_value) -> c_
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_frombind(value: *mut sqlite3_value) -> c_int {
-    if value.is_null() {
-        return 0;
-    }
-    // SAFETY: value is live per the caller contract.
-    c_int::from(unsafe { &*value }.from_bind)
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_value_frombind_inner(value) })
+}
+
+unsafe fn sqlite3_value_nochange_inner(value: *mut sqlite3_value) -> c_int {
+
+    let _ = value;
+    0
 }
 
 /// Whether a value is unchanged in an UPDATE of a virtual table
@@ -551,22 +656,14 @@ pub unsafe extern "C" fn sqlite3_value_frombind(value: *mut sqlite3_value) -> c_
 /// # Safety
 ///
 /// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_nochange(value: *mut sqlite3_value) -> c_int {
-    let _ = value;
-    0
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_value_nochange_inner(value) })
 }
 
-/// Duplicates a value (`sqlite3_value_dup`).
-///
-/// The result is owned by the caller and must be freed with
-/// [`sqlite3_value_free`].
-///
-/// # Safety
-///
-/// `value` must be NULL or a live `sqlite3_value`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_dup(value: *const sqlite3_value) -> *mut sqlite3_value {
+unsafe fn sqlite3_value_dup_inner(value: *const sqlite3_value) -> *mut sqlite3_value {
+
     if value.is_null() {
         return ptr::null_mut();
     }
@@ -577,14 +674,22 @@ pub unsafe extern "C" fn sqlite3_value_dup(value: *const sqlite3_value) -> *mut 
     Box::into_raw(Box::new(copy))
 }
 
-/// Frees a copy made by [`sqlite3_value_dup`] (`sqlite3_value_free`).
+/// Duplicates a value (`sqlite3_value_dup`).
+///
+/// The result is owned by the caller and must be freed with
+/// [`sqlite3_value_free`].
 ///
 /// # Safety
 ///
-/// `value` must be NULL or a pointer returned by `sqlite3_value_dup` that has
-/// not been freed yet.
+/// `value` must be NULL or a live `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_value_free(value: *mut sqlite3_value) {
+pub unsafe extern "C" fn sqlite3_value_dup(value: *const sqlite3_value) -> *mut sqlite3_value {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_value_dup_inner(value) })
+}
+
+unsafe fn sqlite3_value_free_inner(value: *mut sqlite3_value) {
+
     if value.is_null() {
         return;
     }
@@ -592,16 +697,40 @@ pub unsafe extern "C" fn sqlite3_value_free(value: *mut sqlite3_value) {
     drop(unsafe { Box::from_raw(value) });
 }
 
+/// Frees a copy made by [`sqlite3_value_dup`] (`sqlite3_value_free`).
+///
+/// # Safety
+///
+/// `value` must be NULL or a pointer returned by `sqlite3_value_dup` that has
+/// not been freed yet.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_free(value: *mut sqlite3_value) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_value_free_inner(value) })
+}
+
+unsafe fn sqlite3_result_null_inner(context: *mut sqlite3_context) {
+
+    if let Some(context) = unsafe { context_mut(context) } {
+        context.result = Value::Null;
+    }
+}
+
 /// Replaces the context's result with SQL NULL (`sqlite3_result_null`).
 ///
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_null(context: *mut sqlite3_context) {
-    if let Some(context) = unsafe { context_mut(context) } {
-        context.result = Value::Null;
-    }
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_null_inner(context) })
+}
+
+unsafe fn sqlite3_result_int_inner(context: *mut sqlite3_context, value: c_int) {
+
+    // SAFETY: context is NULL or valid; result_int64 checks NULL.
+    unsafe { sqlite3_result_int64(context, i64::from(value)) };
 }
 
 /// Sets an integer result (`sqlite3_result_int`).
@@ -609,10 +738,17 @@ pub unsafe extern "C" fn sqlite3_result_null(context: *mut sqlite3_context) {
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_int(context: *mut sqlite3_context, value: c_int) {
-    // SAFETY: context is NULL or valid; result_int64 checks NULL.
-    unsafe { sqlite3_result_int64(context, i64::from(value)) };
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_int_inner(context, value) })
+}
+
+unsafe fn sqlite3_result_int64_inner(context: *mut sqlite3_context, value: i64) {
+
+    if let Some(context) = unsafe { context_mut(context) } {
+        context.result = Value::Integer(value);
+    }
 }
 
 /// Sets a 64-bit integer result (`sqlite3_result_int64`).
@@ -620,10 +756,16 @@ pub unsafe extern "C" fn sqlite3_result_int(context: *mut sqlite3_context, value
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_int64(context: *mut sqlite3_context, value: i64) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_int64_inner(context, value) })
+}
+
+unsafe fn sqlite3_result_double_inner(context: *mut sqlite3_context, value: f64) {
+
     if let Some(context) = unsafe { context_mut(context) } {
-        context.result = Value::Integer(value);
+        context.result = Value::Real(value);
     }
 }
 
@@ -632,31 +774,19 @@ pub unsafe extern "C" fn sqlite3_result_int64(context: *mut sqlite3_context, val
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_double(context: *mut sqlite3_context, value: f64) {
-    if let Some(context) = unsafe { context_mut(context) } {
-        context.result = Value::Real(value);
-    }
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_double_inner(context, value) })
 }
 
-/// Sets a text result (`sqlite3_result_text`).
-///
-/// The bytes are copied, then a custom `destructor` is invoked because SQLite
-/// is done with the buffer. `SQLITE_STATIC` and `SQLITE_TRANSIENT` are never
-/// invoked. Non-UTF-8 input is stored lossily because the engine's text is a
-/// Rust `String`.
-///
-/// # Safety
-///
-/// `context` must be NULL or live; `text` must be NULL or point to at least
-/// `n` readable bytes (or a NUL-terminated string when `n` is negative).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_text(
+unsafe fn sqlite3_result_text_inner(
     context: *mut sqlite3_context,
     text: *const c_char,
     n: c_int,
     destructor: sqlite3_destructor_type,
 ) {
+
     let Some(context) = (unsafe { context_mut(context) }) else {
         // SAFETY: SQLite's contract requires the destructor to run even on
         // failure; the sentinel and NULL pointer are excluded by the helper.
@@ -679,6 +809,28 @@ pub unsafe extern "C" fn sqlite3_result_text(
     // SAFETY: the bytes were copied; the destructor runs once now that SQLite
     // is done with the original buffer.
     unsafe { crate::invoke_destructor(text.cast_mut().cast(), destructor) };
+}
+
+/// Sets a text result (`sqlite3_result_text`).
+///
+/// The bytes are copied, then a custom `destructor` is invoked because SQLite
+/// is done with the buffer. `SQLITE_STATIC` and `SQLITE_TRANSIENT` are never
+/// invoked. Non-UTF-8 input is stored lossily because the engine's text is a
+/// Rust `String`.
+///
+/// # Safety
+///
+/// `context` must be NULL or live; `text` must be NULL or point to at least
+/// `n` readable bytes (or a NUL-terminated string when `n` is negative).
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_text(
+    context: *mut sqlite3_context,
+    text: *const c_char,
+    n: c_int,
+    destructor: sqlite3_destructor_type,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_text_inner(context, text, n, destructor) })
 }
 
 /// Reads a UTF-16 argument: `n` bytes, or up to the first NUL unit when
@@ -742,6 +894,17 @@ unsafe fn result_text16(
     unsafe { crate::invoke_destructor(text.cast_mut(), destructor) };
 }
 
+unsafe fn sqlite3_result_text16_inner(
+    context: *mut sqlite3_context,
+    text: *const c_void,
+    n: c_int,
+    destructor: sqlite3_destructor_type,
+) {
+
+    // SAFETY: forwarded contract from the caller.
+    unsafe { result_text16(context, text, n, native_big_endian(), destructor) };
+}
+
 /// Sets a UTF-16 text result in the platform byte order
 /// (`sqlite3_result_text16`).
 ///
@@ -749,6 +912,7 @@ unsafe fn result_text16(
 ///
 /// `context` must be NULL or live; `text` must be NULL or point to at least
 /// `n` readable bytes (or a NUL-terminated UTF-16 string when `n` is negative).
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_text16(
     context: *mut sqlite3_context,
@@ -756,8 +920,18 @@ pub unsafe extern "C" fn sqlite3_result_text16(
     n: c_int,
     destructor: sqlite3_destructor_type,
 ) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_text16_inner(context, text, n, destructor) })
+}
+
+unsafe fn sqlite3_result_text16le_inner(
+    context: *mut sqlite3_context,
+    text: *const c_void,
+    n: c_int,
+    destructor: sqlite3_destructor_type,
+) {
+
     // SAFETY: forwarded contract from the caller.
-    unsafe { result_text16(context, text, n, native_big_endian(), destructor) };
+    unsafe { result_text16(context, text, n, false, destructor) };
 }
 
 /// Sets a UTF-16LE text result (`sqlite3_result_text16le`).
@@ -765,6 +939,7 @@ pub unsafe extern "C" fn sqlite3_result_text16(
 /// # Safety
 ///
 /// See [`sqlite3_result_text16`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_text16le(
     context: *mut sqlite3_context,
@@ -772,8 +947,18 @@ pub unsafe extern "C" fn sqlite3_result_text16le(
     n: c_int,
     destructor: sqlite3_destructor_type,
 ) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_text16le_inner(context, text, n, destructor) })
+}
+
+unsafe fn sqlite3_result_text16be_inner(
+    context: *mut sqlite3_context,
+    text: *const c_void,
+    n: c_int,
+    destructor: sqlite3_destructor_type,
+) {
+
     // SAFETY: forwarded contract from the caller.
-    unsafe { result_text16(context, text, n, false, destructor) };
+    unsafe { result_text16(context, text, n, true, destructor) };
 }
 
 /// Sets a UTF-16BE text result (`sqlite3_result_text16be`).
@@ -781,6 +966,7 @@ pub unsafe extern "C" fn sqlite3_result_text16le(
 /// # Safety
 ///
 /// See [`sqlite3_result_text16`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_text16be(
     context: *mut sqlite3_context,
@@ -788,26 +974,16 @@ pub unsafe extern "C" fn sqlite3_result_text16be(
     n: c_int,
     destructor: sqlite3_destructor_type,
 ) {
-    // SAFETY: forwarded contract from the caller.
-    unsafe { result_text16(context, text, n, true, destructor) };
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_text16be_inner(context, text, n, destructor) })
 }
 
-/// Sets a blob result (`sqlite3_result_blob`).
-///
-/// The bytes are copied, then a custom `destructor` is invoked. `SQLITE_STATIC`
-/// and `SQLITE_TRANSIENT` are never invoked.
-///
-/// # Safety
-///
-/// `context` must be NULL or live; `blob` must be NULL or point to at least
-/// `n` readable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_blob(
+unsafe fn sqlite3_result_blob_inner(
     context: *mut sqlite3_context,
     blob: *const c_void,
     n: c_int,
     destructor: sqlite3_destructor_type,
 ) {
+
     let Some(context) = (unsafe { context_mut(context) }) else {
         // SAFETY: the destructor must still run on failure.
         unsafe { crate::invoke_destructor(blob.cast_mut(), destructor) };
@@ -824,22 +1000,34 @@ pub unsafe extern "C" fn sqlite3_result_blob(
     unsafe { crate::invoke_destructor(blob.cast_mut(), destructor) };
 }
 
-/// Sets a text result with an explicit encoding (`sqlite3_result_text64`).
+/// Sets a blob result (`sqlite3_result_blob`).
 ///
-/// UTF-8 is stored directly; UTF-16 (little endian, big endian or native) is
-/// converted to UTF-8 first, as the engine stores text as UTF-8.
+/// The bytes are copied, then a custom `destructor` is invoked. `SQLITE_STATIC`
+/// and `SQLITE_TRANSIENT` are never invoked.
 ///
 /// # Safety
 ///
-/// See [`sqlite3_result_text`]; `n` is the byte count.
+/// `context` must be NULL or live; `blob` must be NULL or point to at least
+/// `n` readable bytes.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_text64(
+pub unsafe extern "C" fn sqlite3_result_blob(
+    context: *mut sqlite3_context,
+    blob: *const c_void,
+    n: c_int,
+    destructor: sqlite3_destructor_type,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_blob_inner(context, blob, n, destructor) })
+}
+
+unsafe fn sqlite3_result_text64_inner(
     context: *mut sqlite3_context,
     text: *const c_char,
     n: u64,
     destructor: sqlite3_destructor_type,
     encoding: u8,
 ) {
+
     if encoding == crate::SQLITE_UTF8 as u8 {
         let Ok(n) = c_int::try_from(n) else {
             // SAFETY: context is NULL or live.
@@ -884,18 +1072,33 @@ pub unsafe extern "C" fn sqlite3_result_text64(
     }
 }
 
-/// Sets a blob result with a 64-bit length (`sqlite3_result_blob64`).
+/// Sets a text result with an explicit encoding (`sqlite3_result_text64`).
+///
+/// UTF-8 is stored directly; UTF-16 (little endian, big endian or native) is
+/// converted to UTF-8 first, as the engine stores text as UTF-8.
 ///
 /// # Safety
 ///
-/// See [`sqlite3_result_blob`]; `n` is the byte count.
+/// See [`sqlite3_result_text`]; `n` is the byte count.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_blob64(
+pub unsafe extern "C" fn sqlite3_result_text64(
+    context: *mut sqlite3_context,
+    text: *const c_char,
+    n: u64,
+    destructor: sqlite3_destructor_type,
+    encoding: u8,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_text64_inner(context, text, n, destructor, encoding) })
+}
+
+unsafe fn sqlite3_result_blob64_inner(
     context: *mut sqlite3_context,
     blob: *const c_void,
     n: u64,
     destructor: sqlite3_destructor_type,
 ) {
+
     let Ok(n) = c_int::try_from(n) else {
         // SAFETY: context is NULL or live.
         unsafe { sqlite3_result_error_toobig(context) };
@@ -907,26 +1110,42 @@ pub unsafe extern "C" fn sqlite3_result_blob64(
     unsafe { sqlite3_result_blob(context, blob, n, destructor) };
 }
 
-/// Sets a zero-filled blob result (`sqlite3_result_zeroblob`).
+/// Sets a blob result with a 64-bit length (`sqlite3_result_blob64`).
 ///
 /// # Safety
 ///
-/// `context` must be NULL or a live `sqlite3_context`.
+/// See [`sqlite3_result_blob`]; `n` is the byte count.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_zeroblob(context: *mut sqlite3_context, n: c_int) {
+pub unsafe extern "C" fn sqlite3_result_blob64(
+    context: *mut sqlite3_context,
+    blob: *const c_void,
+    n: u64,
+    destructor: sqlite3_destructor_type,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_blob64_inner(context, blob, n, destructor) })
+}
+
+unsafe fn sqlite3_result_zeroblob_inner(context: *mut sqlite3_context, n: c_int) {
+
     if let Some(context) = unsafe { context_mut(context) } {
         context.result = Value::Blob(vec![0; n.max(0) as usize]);
     }
 }
 
-/// Sets a zero-filled blob result with a 64-bit length
-/// (`sqlite3_result_zeroblob64`).
+/// Sets a zero-filled blob result (`sqlite3_result_zeroblob`).
 ///
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_zeroblob64(context: *mut sqlite3_context, n: u64) {
+pub unsafe extern "C" fn sqlite3_result_zeroblob(context: *mut sqlite3_context, n: c_int) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_zeroblob_inner(context, n) })
+}
+
+unsafe fn sqlite3_result_zeroblob64_inner(context: *mut sqlite3_context, n: u64) {
+
     let Ok(n) = c_int::try_from(n) else {
         // SAFETY: context is NULL or live.
         unsafe { sqlite3_result_error_toobig(context) };
@@ -936,17 +1155,23 @@ pub unsafe extern "C" fn sqlite3_result_zeroblob64(context: *mut sqlite3_context
     unsafe { sqlite3_result_zeroblob(context, n) };
 }
 
-/// Copies another value into the result (`sqlite3_result_value`).
+/// Sets a zero-filled blob result with a 64-bit length
+/// (`sqlite3_result_zeroblob64`).
 ///
 /// # Safety
 ///
-/// `context` must be NULL or live; `value` must be NULL or a live
-/// `sqlite3_value`.
+/// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_value(
+pub unsafe extern "C" fn sqlite3_result_zeroblob64(context: *mut sqlite3_context, n: u64) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_zeroblob64_inner(context, n) })
+}
+
+unsafe fn sqlite3_result_value_inner(
     context: *mut sqlite3_context,
     value: *mut sqlite3_value,
 ) {
+
     let Some(context) = (unsafe { context_mut(context) }) else {
         return;
     };
@@ -958,18 +1183,27 @@ pub unsafe extern "C" fn sqlite3_result_value(
     context.result = unsafe { &*value }.value.clone();
 }
 
-/// Sets an error result with a message (`sqlite3_result_error`).
+/// Copies another value into the result (`sqlite3_result_value`).
 ///
 /// # Safety
 ///
-/// `context` must be NULL or live; `message` must be NULL or point to at
-/// least `n` readable bytes (or a NUL-terminated string when `n` is negative).
+/// `context` must be NULL or live; `value` must be NULL or a live
+/// `sqlite3_value`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_error(
+pub unsafe extern "C" fn sqlite3_result_value(
+    context: *mut sqlite3_context,
+    value: *mut sqlite3_value,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_value_inner(context, value) })
+}
+
+unsafe fn sqlite3_result_error_inner(
     context: *mut sqlite3_context,
     message: *const c_char,
     n: c_int,
 ) {
+
     let Some(context) = (unsafe { context_mut(context) }) else {
         return;
     };
@@ -989,19 +1223,28 @@ pub unsafe extern "C" fn sqlite3_result_error(
     context.result = Value::Null;
 }
 
-/// Sets an error result from UTF-16 text (`sqlite3_result_error16`).
+/// Sets an error result with a message (`sqlite3_result_error`).
 ///
 /// # Safety
 ///
-/// `context` must be NULL or live and `message` must be NULL or point to at
-/// least `n` readable bytes (or a NUL-terminated UTF-16 string when `n` is
-/// negative).
+/// `context` must be NULL or live; `message` must be NULL or point to at
+/// least `n` readable bytes (or a NUL-terminated string when `n` is negative).
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_error16(
+pub unsafe extern "C" fn sqlite3_result_error(
+    context: *mut sqlite3_context,
+    message: *const c_char,
+    n: c_int,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_error_inner(context, message, n) })
+}
+
+unsafe fn sqlite3_result_error16_inner(
     context: *mut sqlite3_context,
     message: *const c_void,
     n: c_int,
 ) {
+
     let Some(context) = (unsafe { context_mut(context) }) else {
         return;
     };
@@ -1016,22 +1259,29 @@ pub unsafe extern "C" fn sqlite3_result_error16(
     context.result = Value::Null;
 }
 
-/// Sets a result from a dynamic string (`sqlite3_result_str`).
-///
-/// `flags` is `SQLITE_COPY` (0, the string is left intact), `SQLITE_XFER`
-/// (1, the string is reset to empty) or `SQLITE_FINISH` (2, the string is
-/// freed). A string that recorded an error reports it as the result error.
+/// Sets an error result from UTF-16 text (`sqlite3_result_error16`).
 ///
 /// # Safety
 ///
-/// `context` must be NULL or live and `string` must be NULL or a live
-/// `sqlite3_str`.
+/// `context` must be NULL or live and `message` must be NULL or point to at
+/// least `n` readable bytes (or a NUL-terminated UTF-16 string when `n` is
+/// negative).
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_str(
+pub unsafe extern "C" fn sqlite3_result_error16(
+    context: *mut sqlite3_context,
+    message: *const c_void,
+    n: c_int,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_error16_inner(context, message, n) })
+}
+
+unsafe fn sqlite3_result_str_inner(
     context: *mut sqlite3_context,
     string: *mut crate::str::sqlite3_str,
     flags: c_int,
 ) {
+
     let Some(context) = (unsafe { context_mut(context) }) else {
         if !string.is_null() && flags == 2 {
             // SAFETY: the handle came from Box::into_raw and SQLITE_FINISH
@@ -1065,15 +1315,48 @@ pub unsafe extern "C" fn sqlite3_result_str(
     }
 }
 
+/// Sets a result from a dynamic string (`sqlite3_result_str`).
+///
+/// `flags` is `SQLITE_COPY` (0, the string is left intact), `SQLITE_XFER`
+/// (1, the string is reset to empty) or `SQLITE_FINISH` (2, the string is
+/// freed). A string that recorded an error reports it as the result error.
+///
+/// # Safety
+///
+/// `context` must be NULL or live and `string` must be NULL or a live
+/// `sqlite3_str`.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_str(
+    context: *mut sqlite3_context,
+    string: *mut crate::str::sqlite3_str,
+    flags: c_int,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_str_inner(context, string, flags) })
+}
+
+unsafe fn sqlite3_result_error_code_inner(context: *mut sqlite3_context, code: c_int) {
+
+    if let Some(context) = unsafe { context_mut(context) } {
+        context.error_code = code;
+    }
+}
+
 /// Overrides the result code of an error result (`sqlite3_result_error_code`).
 ///
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_error_code(context: *mut sqlite3_context, code: c_int) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_error_code_inner(context, code) })
+}
+
+unsafe fn sqlite3_result_error_nomem_inner(context: *mut sqlite3_context) {
+
     if let Some(context) = unsafe { context_mut(context) } {
-        context.error_code = code;
+        context.error_code = crate::SQLITE_NOMEM;
     }
 }
 
@@ -1082,10 +1365,16 @@ pub unsafe extern "C" fn sqlite3_result_error_code(context: *mut sqlite3_context
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_error_nomem(context: *mut sqlite3_context) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_error_nomem_inner(context) })
+}
+
+unsafe fn sqlite3_result_error_toobig_inner(context: *mut sqlite3_context) {
+
     if let Some(context) = unsafe { context_mut(context) } {
-        context.error_code = crate::SQLITE_NOMEM;
+        context.error_code = SQLITE_TOOBIG;
     }
 }
 
@@ -1094,24 +1383,14 @@ pub unsafe extern "C" fn sqlite3_result_error_nomem(context: *mut sqlite3_contex
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_error_toobig(context: *mut sqlite3_context) {
-    if let Some(context) = unsafe { context_mut(context) } {
-        context.error_code = SQLITE_TOOBIG;
-    }
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_error_toobig_inner(context) })
 }
 
-/// Sets the result subtype (`sqlite3_result_subtype`).
-///
-/// With the `STRICT_SUBTYPE` compile option active, calling this from a
-/// function registered without `SQLITE_RESULT_SUBTYPE` records the same
-/// "misuse" error as SQLite instead of setting a subtype.
-///
-/// # Safety
-///
-/// `context` must be NULL or a live `sqlite3_context`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_subtype(context: *mut sqlite3_context, subtype: u32) {
+unsafe fn sqlite3_result_subtype_inner(context: *mut sqlite3_context, subtype: u32) {
+
     let Some(context) = (unsafe { context_mut(context) }) else {
         return;
     };
@@ -1126,21 +1405,28 @@ pub unsafe extern "C" fn sqlite3_result_subtype(context: *mut sqlite3_context, s
     context.subtype = subtype & 0xff;
 }
 
-/// Sets a pointer result (`sqlite3_result_pointer`).
+/// Sets the result subtype (`sqlite3_result_subtype`).
 ///
-/// The destructor runs when the result is replaced or the context is dropped.
+/// With the `STRICT_SUBTYPE` compile option active, calling this from a
+/// function registered without `SQLITE_RESULT_SUBTYPE` records the same
+/// "misuse" error as SQLite instead of setting a subtype.
 ///
 /// # Safety
 ///
-/// `context` must be NULL or live; `pointer` must be NULL or valid for
-/// `destructor`, and `type_name` must be NULL or a valid C string.
+/// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_result_pointer(
+pub unsafe extern "C" fn sqlite3_result_subtype(context: *mut sqlite3_context, subtype: u32) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_subtype_inner(context, subtype) })
+}
+
+unsafe fn sqlite3_result_pointer_inner(
     context: *mut sqlite3_context,
     pointer: *mut c_void,
     _type_name: *const c_char,
     destructor: sqlite3_destructor_type,
 ) {
+
     let Some(context) = (unsafe { context_mut(context) }) else {
         return;
     };
@@ -1152,19 +1438,30 @@ pub unsafe extern "C" fn sqlite3_result_pointer(
     context.result = Value::Null;
 }
 
-/// Aggregate state storage (`sqlite3_aggregate_context`).
+/// Sets a pointer result (`sqlite3_result_pointer`).
 ///
-/// Allocates `n_bytes` of zeroed state on first use and returns the same
-/// buffer on later calls. `n_bytes == 0` only queries the existing buffer.
+/// The destructor runs when the result is replaced or the context is dropped.
 ///
 /// # Safety
 ///
-/// `context` must be NULL or a live `sqlite3_context`.
+/// `context` must be NULL or live; `pointer` must be NULL or valid for
+/// `destructor`, and `type_name` must be NULL or a valid C string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_aggregate_context(
+pub unsafe extern "C" fn sqlite3_result_pointer(
+    context: *mut sqlite3_context,
+    pointer: *mut c_void,
+    _type_name: *const c_char,
+    destructor: sqlite3_destructor_type,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_result_pointer_inner(context, pointer, _type_name, destructor) })
+}
+
+unsafe fn sqlite3_aggregate_context_inner(
     context: *mut sqlite3_context,
     n_bytes: c_int,
 ) -> *mut c_void {
+
     let Some(context) = (unsafe { context_mut(context) }) else {
         return ptr::null_mut();
     };
@@ -1178,16 +1475,28 @@ pub unsafe extern "C" fn sqlite3_aggregate_context(
     buffer.as_mut_ptr().cast()
 }
 
-/// Auxiliary data held for argument `n` (`sqlite3_get_auxdata`).
+/// Aggregate state storage (`sqlite3_aggregate_context`).
+///
+/// Allocates `n_bytes` of zeroed state on first use and returns the same
+/// buffer on later calls. `n_bytes == 0` only queries the existing buffer.
 ///
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_get_auxdata(
+pub unsafe extern "C" fn sqlite3_aggregate_context(
+    context: *mut sqlite3_context,
+    n_bytes: c_int,
+) -> *mut c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_aggregate_context_inner(context, n_bytes) })
+}
+
+unsafe fn sqlite3_get_auxdata_inner(
     context: *mut sqlite3_context,
     n: c_int,
 ) -> *mut c_void {
+
     let Some(context) = (unsafe { context_mut(context) }) else {
         return ptr::null_mut();
     };
@@ -1197,22 +1506,27 @@ pub unsafe extern "C" fn sqlite3_get_auxdata(
         .map_or(ptr::null_mut(), |(pointer, _)| *pointer)
 }
 
-/// Stores auxiliary data for argument `n` (`sqlite3_set_auxdata`).
-///
-/// A NULL `data` removes the entry. Replacing or removing an entry calls its
-/// destructor; remaining entries are destroyed when the invocation ends.
+/// Auxiliary data held for argument `n` (`sqlite3_get_auxdata`).
 ///
 /// # Safety
 ///
-/// `context` must be NULL or a live `sqlite3_context`, and `data`/`destructor`
-/// follow SQLite's contract (the destructor runs once).
+/// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_set_auxdata(
+pub unsafe extern "C" fn sqlite3_get_auxdata(
+    context: *mut sqlite3_context,
+    n: c_int,
+) -> *mut c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_get_auxdata_inner(context, n) })
+}
+
+unsafe fn sqlite3_set_auxdata_inner(
     context: *mut sqlite3_context,
     n: c_int,
     data: *mut c_void,
     destructor: Option<unsafe extern "C" fn(*mut c_void)>,
 ) {
+
     let Some(context) = (unsafe { context_mut(context) }) else {
         return;
     };
@@ -1229,15 +1543,49 @@ pub unsafe extern "C" fn sqlite3_set_auxdata(
     }
 }
 
+/// Stores auxiliary data for argument `n` (`sqlite3_set_auxdata`).
+///
+/// A NULL `data` removes the entry. Replacing or removing an entry calls its
+/// destructor; remaining entries are destroyed when the invocation ends.
+///
+/// # Safety
+///
+/// `context` must be NULL or a live `sqlite3_context`, and `data`/`destructor`
+/// follow SQLite's contract (the destructor runs once).
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_set_auxdata(
+    context: *mut sqlite3_context,
+    n: c_int,
+    data: *mut c_void,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_set_auxdata_inner(context, n, data, destructor) })
+}
+
+unsafe fn sqlite3_user_data_inner(context: *mut sqlite3_context) -> *mut c_void {
+
+    match unsafe { context_mut(context) } {
+        Some(context) => context.user_data,
+        None => ptr::null_mut(),
+    }
+}
+
 /// Application data registered with the function (`sqlite3_user_data`).
 ///
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_user_data(context: *mut sqlite3_context) -> *mut c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_user_data_inner(context) })
+}
+
+unsafe fn sqlite3_context_db_handle_inner(context: *mut sqlite3_context) -> *mut sqlite3 {
+
     match unsafe { context_mut(context) } {
-        Some(context) => context.user_data,
+        Some(context) => context.db,
         None => ptr::null_mut(),
     }
 }
@@ -1247,12 +1595,10 @@ pub unsafe extern "C" fn sqlite3_user_data(context: *mut sqlite3_context) -> *mu
 /// # Safety
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_context_db_handle(context: *mut sqlite3_context) -> *mut sqlite3 {
-    match unsafe { context_mut(context) } {
-        Some(context) => context.db,
-        None => ptr::null_mut(),
-    }
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_context_db_handle_inner(context) })
 }
 
 /// Looks up a mutable context, or `None` for NULL.

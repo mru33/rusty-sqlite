@@ -280,6 +280,11 @@ fn alloc_c_string(bytes: &[u8]) -> *mut c_char {
     alloc_bytes(&owned)
 }
 
+unsafe fn sqlite3_str_new_inner(_db: *mut crate::db::sqlite3) -> *mut sqlite3_str {
+
+    Box::into_raw(Box::new(sqlite3_str::new()))
+}
+
 /// Creates a new dynamic string (`sqlite3_str_new`).
 ///
 /// `db` is accepted for error reporting and otherwise ignored.
@@ -287,9 +292,23 @@ fn alloc_c_string(bytes: &[u8]) -> *mut c_char {
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_str_new(_db: *mut crate::db::sqlite3) -> *mut sqlite3_str {
-    Box::into_raw(Box::new(sqlite3_str::new()))
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_str_new_inner(_db) })
+}
+
+unsafe fn sqlite3_str_finish_inner(str: *mut sqlite3_str) -> *mut c_char {
+
+    if str.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: str came from Box::into_raw and is finished once.
+    let owned = unsafe { Box::from_raw(str) };
+    if owned.errcode != crate::error::SQLITE_OK {
+        return ptr::null_mut();
+    }
+    alloc_c_string(owned.as_bytes())
 }
 
 /// Finishes a dynamic string (`sqlite3_str_finish`).
@@ -302,17 +321,18 @@ pub unsafe extern "C" fn sqlite3_str_new(_db: *mut crate::db::sqlite3) -> *mut s
 ///
 /// `str` must be NULL or a handle from `sqlite3_str_new` that has not been
 /// finished or freed.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_str_finish(str: *mut sqlite3_str) -> *mut c_char {
-    if str.is_null() {
-        return ptr::null_mut();
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_str_finish_inner(str) })
+}
+
+unsafe fn sqlite3_str_free_inner(str: *mut sqlite3_str) {
+
+    if !str.is_null() {
+        // SAFETY: str came from Box::into_raw and is freed once.
+        drop(unsafe { Box::from_raw(str) });
     }
-    // SAFETY: str came from Box::into_raw and is finished once.
-    let owned = unsafe { Box::from_raw(str) };
-    if owned.errcode != crate::error::SQLITE_OK {
-        return ptr::null_mut();
-    }
-    alloc_c_string(owned.as_bytes())
 }
 
 /// Frees a dynamic string without returning its content
@@ -322,24 +342,14 @@ pub unsafe extern "C" fn sqlite3_str_finish(str: *mut sqlite3_str) -> *mut c_cha
 ///
 /// `str` must be NULL or a handle from `sqlite3_str_new` that has not been
 /// finished or freed.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_str_free(str: *mut sqlite3_str) {
-    if !str.is_null() {
-        // SAFETY: str came from Box::into_raw and is freed once.
-        drop(unsafe { Box::from_raw(str) });
-    }
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_str_free_inner(str) })
 }
 
-/// Appends `n` bytes to a dynamic string (`sqlite3_str_append`).
-///
-/// A negative `n` appends the NUL-terminated text.
-///
-/// # Safety
-///
-/// `str` must be NULL or a live string, and `text` must point to at least `n`
-/// readable bytes (or be NUL-terminated when `n` is negative).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_str_append(str: *mut sqlite3_str, text: *const c_char, n: c_int) {
+unsafe fn sqlite3_str_append_inner(str: *mut sqlite3_str, text: *const c_char, n: c_int) {
+
     if str.is_null() || text.is_null() {
         return;
     }
@@ -355,25 +365,40 @@ pub unsafe extern "C" fn sqlite3_str_append(str: *mut sqlite3_str, text: *const 
     str.push_bytes(bytes);
 }
 
+/// Appends `n` bytes to a dynamic string (`sqlite3_str_append`).
+///
+/// A negative `n` appends the NUL-terminated text.
+///
+/// # Safety
+///
+/// `str` must be NULL or a live string, and `text` must point to at least `n`
+/// readable bytes (or be NUL-terminated when `n` is negative).
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_append(str: *mut sqlite3_str, text: *const c_char, n: c_int) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_str_append_inner(str, text, n) })
+}
+
+unsafe fn sqlite3_str_appendall_inner(str: *mut sqlite3_str, text: *const c_char) {
+
+    // SAFETY: forwarded contract; -1 means NUL-terminated.
+    unsafe { sqlite3_str_append(str, text, -1) };
+}
+
 /// Appends a NUL-terminated string (`sqlite3_str_appendall`).
 ///
 /// # Safety
 ///
 /// `str` must be NULL or a live string, and `text` must be NULL or a valid C
 /// string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_str_appendall(str: *mut sqlite3_str, text: *const c_char) {
-    // SAFETY: forwarded contract; -1 means NUL-terminated.
-    unsafe { sqlite3_str_append(str, text, -1) };
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_str_appendall_inner(str, text) })
 }
 
-/// Appends `n` copies of a byte (`sqlite3_str_appendchar`).
-///
-/// # Safety
-///
-/// `str` must be NULL or a live string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_str_appendchar(str: *mut sqlite3_str, n: c_int, ch: c_char) {
+unsafe fn sqlite3_str_appendchar_inner(str: *mut sqlite3_str, n: c_int, ch: c_char) {
+
     if str.is_null() || n <= 0 {
         return;
     }
@@ -382,13 +407,19 @@ pub unsafe extern "C" fn sqlite3_str_appendchar(str: *mut sqlite3_str, n: c_int,
     str.push_bytes(&vec![ch as u8; n as usize]);
 }
 
-/// Resets a dynamic string to empty (`sqlite3_str_reset`).
+/// Appends `n` copies of a byte (`sqlite3_str_appendchar`).
 ///
 /// # Safety
 ///
 /// `str` must be NULL or a live string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_str_reset(str: *mut sqlite3_str) {
+pub unsafe extern "C" fn sqlite3_str_appendchar(str: *mut sqlite3_str, n: c_int, ch: c_char) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_str_appendchar_inner(str, n, ch) })
+}
+
+unsafe fn sqlite3_str_reset_inner(str: *mut sqlite3_str) {
+
     if str.is_null() {
         return;
     }
@@ -398,13 +429,19 @@ pub unsafe extern "C" fn sqlite3_str_reset(str: *mut sqlite3_str) {
     str.content.push(0);
 }
 
-/// Truncates a dynamic string to `n` bytes (`sqlite3_str_truncate`).
+/// Resets a dynamic string to empty (`sqlite3_str_reset`).
 ///
 /// # Safety
 ///
 /// `str` must be NULL or a live string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_str_truncate(str: *mut sqlite3_str, n: c_int) {
+pub unsafe extern "C" fn sqlite3_str_reset(str: *mut sqlite3_str) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_str_reset_inner(str) })
+}
+
+unsafe fn sqlite3_str_truncate_inner(str: *mut sqlite3_str, n: c_int) {
+
     if str.is_null() || n < 0 {
         return;
     }
@@ -416,19 +453,45 @@ pub unsafe extern "C" fn sqlite3_str_truncate(str: *mut sqlite3_str, n: c_int) {
     str.content.push(0);
 }
 
-/// Current length of a dynamic string (`sqlite3_str_length`).
+/// Truncates a dynamic string to `n` bytes (`sqlite3_str_truncate`).
 ///
 /// # Safety
 ///
 /// `str` must be NULL or a live string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_str_length(str: *mut sqlite3_str) -> c_int {
+pub unsafe extern "C" fn sqlite3_str_truncate(str: *mut sqlite3_str, n: c_int) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_str_truncate_inner(str, n) })
+}
+
+unsafe fn sqlite3_str_length_inner(str: *mut sqlite3_str) -> c_int {
+
     if str.is_null() {
         return 0;
     }
     // SAFETY: str is live per the caller contract.
     let length = unsafe { &*str }.as_bytes().len();
     c_int::try_from(length).unwrap_or(c_int::MAX)
+}
+
+/// Current length of a dynamic string (`sqlite3_str_length`).
+///
+/// # Safety
+///
+/// `str` must be NULL or a live string.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_length(str: *mut sqlite3_str) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_str_length_inner(str) })
+}
+
+unsafe fn sqlite3_str_value_inner(str: *mut sqlite3_str) -> *const c_char {
+
+    if str.is_null() {
+        return c"".as_ptr();
+    }
+    // SAFETY: str is live per the caller contract.
+    unsafe { &*str }.content.as_ptr().cast::<c_char>()
 }
 
 /// Current content of a dynamic string (`sqlite3_str_value`).
@@ -438,13 +501,19 @@ pub unsafe extern "C" fn sqlite3_str_length(str: *mut sqlite3_str) -> c_int {
 /// # Safety
 ///
 /// `str` must be NULL or a live string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_str_value(str: *mut sqlite3_str) -> *const c_char {
+    crate::ffi_catch_unwind(std::ptr::null(), || unsafe { sqlite3_str_value_inner(str) })
+}
+
+unsafe fn sqlite3_str_errcode_inner(str: *mut sqlite3_str) -> c_int {
+
     if str.is_null() {
-        return c"".as_ptr();
+        return crate::error::SQLITE_NOMEM;
     }
     // SAFETY: str is live per the caller contract.
-    unsafe { &*str }.content.as_ptr().cast::<c_char>()
+    unsafe { &*str }.errcode
 }
 
 /// Error code recorded by a dynamic string (`sqlite3_str_errcode`).
@@ -452,13 +521,30 @@ pub unsafe extern "C" fn sqlite3_str_value(str: *mut sqlite3_str) -> *const c_ch
 /// # Safety
 ///
 /// `str` must be NULL or a live string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_str_errcode(str: *mut sqlite3_str) -> c_int {
-    if str.is_null() {
-        return crate::error::SQLITE_NOMEM;
-    }
-    // SAFETY: str is live per the caller contract.
-    unsafe { &*str }.errcode
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_str_errcode_inner(str) })
+}
+
+unsafe fn sqlite3_str_appendf_inner(
+    str: *mut sqlite3_str,
+    fmt: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) {
+
+    // SAFETY: str is NULL or live, fmt is NULL or a C string.
+    let (Some(str), fmt) = (unsafe { str.as_mut() }, unsafe { c_bytes(fmt) }) else {
+        return;
+    };
+    str.push_bytes(&format(fmt, &[a1, a2, a3, a4, a5, a6, a7, a8]));
 }
 
 /// Formats and appends to a dynamic string (`sqlite3_str_appendf`).
@@ -468,6 +554,7 @@ pub unsafe extern "C" fn sqlite3_str_errcode(str: *mut sqlite3_str) -> c_int {
 /// `str` must be NULL or a live string and `fmt` must be NULL or a valid C
 /// string. The fixed-arity arguments are read as described in the module
 /// documentation.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_str_appendf(
     str: *mut sqlite3_str,
@@ -481,11 +568,24 @@ pub unsafe extern "C" fn sqlite3_str_appendf(
     a7: usize,
     a8: usize,
 ) {
-    // SAFETY: str is NULL or live, fmt is NULL or a C string.
-    let (Some(str), fmt) = (unsafe { str.as_mut() }, unsafe { c_bytes(fmt) }) else {
-        return;
-    };
-    str.push_bytes(&format(fmt, &[a1, a2, a3, a4, a5, a6, a7, a8]));
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_str_appendf_inner(str, fmt, a1, a2, a3, a4, a5, a6, a7, a8) })
+}
+
+unsafe fn sqlite3_str_vappendf_inner(
+    str: *mut sqlite3_str,
+    fmt: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) {
+
+    // SAFETY: forwarded contract.
+    unsafe { sqlite3_str_appendf(str, fmt, a1, a2, a3, a4, a5, a6, a7, a8) };
 }
 
 /// Formats and appends to a dynamic string from an argument list
@@ -497,6 +597,7 @@ pub unsafe extern "C" fn sqlite3_str_appendf(
 /// # Safety
 ///
 /// See [`sqlite3_str_appendf`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_str_vappendf(
     str: *mut sqlite3_str,
@@ -510,40 +611,112 @@ pub unsafe extern "C" fn sqlite3_str_vappendf(
     a7: usize,
     a8: usize,
 ) {
-    // SAFETY: forwarded contract.
-    unsafe { sqlite3_str_appendf(str, fmt, a1, a2, a3, a4, a5, a6, a7, a8) };
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_str_vappendf_inner(str, fmt, a1, a2, a3, a4, a5, a6, a7, a8) })
 }
 
-macro_rules! mprintf_shim {
-    ($name:ident) => {
-        /// Formats a string into a `sqlite3_malloc` allocation (free with
-        /// `sqlite3_free`).
-        ///
-        /// # Safety
-        ///
-        /// `fmt` must be NULL or a valid C string; string arguments must be
-        /// valid C strings.
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(
-            fmt: *const c_char,
-            a1: usize,
-            a2: usize,
-            a3: usize,
-            a4: usize,
-            a5: usize,
-            a6: usize,
-            a7: usize,
-            a8: usize,
-        ) -> *mut c_char {
-            // SAFETY: fmt is NULL or a C string per the caller contract.
-            let fmt = unsafe { c_bytes(fmt) };
-            alloc_c_string(&format(fmt, &[a1, a2, a3, a4, a5, a6, a7, a8]))
-        }
-    };
+unsafe fn sqlite3_mprintf_inner(
+    fmt: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) -> *mut c_char {
+    // SAFETY: fmt is NULL or a C string per the caller contract.
+    let fmt = unsafe { c_bytes(fmt) };
+    alloc_c_string(&format(fmt, &[a1, a2, a3, a4, a5, a6, a7, a8]))
 }
 
-mprintf_shim!(sqlite3_mprintf);
-mprintf_shim!(sqlite3_vmprintf);
+/// Formats a string into a `sqlite3_malloc` allocation (free with
+/// `sqlite3_free`).
+///
+/// # Safety
+///
+/// `fmt` must be NULL or a valid C string; string arguments must be
+/// valid C strings. Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_mprintf(
+    fmt: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) -> *mut c_char {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_mprintf_inner(fmt, a1, a2, a3, a4, a5, a6, a7, a8)
+    })
+}
+
+unsafe fn sqlite3_vmprintf_inner(
+    fmt: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) -> *mut c_char {
+    // SAFETY: fmt is NULL or a C string per the caller contract.
+    let fmt = unsafe { c_bytes(fmt) };
+    alloc_c_string(&format(fmt, &[a1, a2, a3, a4, a5, a6, a7, a8]))
+}
+
+/// Formats a string into a `sqlite3_malloc` allocation (free with
+/// `sqlite3_free`).
+///
+/// # Safety
+///
+/// `fmt` must be NULL or a valid C string; string arguments must be
+/// valid C strings. Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_vmprintf(
+    fmt: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) -> *mut c_char {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_vmprintf_inner(fmt, a1, a2, a3, a4, a5, a6, a7, a8)
+    })
+}
+
+unsafe fn sqlite3_snprintf_inner(
+    n: c_int,
+    buffer: *mut c_char,
+    fmt: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) -> *mut c_char {
+
+    if buffer.is_null() {
+        return buffer;
+    }
+    // SAFETY: fmt is NULL or a C string per the caller contract.
+    let fmt = unsafe { c_bytes(fmt) };
+    let text = format(fmt, &[a1, a2, a3, a4, a5, a6, a7, a8]);
+    copy_into(n, buffer, &text);
+    buffer
+}
 
 /// Formats into a caller buffer (`sqlite3_snprintf`).
 ///
@@ -553,6 +726,7 @@ mprintf_shim!(sqlite3_vmprintf);
 ///
 /// `buffer` must point to at least `n` writable bytes and `fmt` must be NULL
 /// or a valid C string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_snprintf(
     n: c_int,
@@ -567,14 +741,25 @@ pub unsafe extern "C" fn sqlite3_snprintf(
     a7: usize,
     a8: usize,
 ) -> *mut c_char {
-    if buffer.is_null() {
-        return buffer;
-    }
-    // SAFETY: fmt is NULL or a C string per the caller contract.
-    let fmt = unsafe { c_bytes(fmt) };
-    let text = format(fmt, &[a1, a2, a3, a4, a5, a6, a7, a8]);
-    copy_into(n, buffer, &text);
-    buffer
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_snprintf_inner(n, buffer, fmt, a1, a2, a3, a4, a5, a6, a7, a8) })
+}
+
+unsafe fn sqlite3_vsnprintf_inner(
+    n: c_int,
+    buffer: *mut c_char,
+    fmt: *const c_char,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) -> *mut c_char {
+
+    // SAFETY: forwarded contract.
+    unsafe { sqlite3_snprintf(n, buffer, fmt, a1, a2, a3, a4, a5, a6, a7, a8) }
 }
 
 /// Formats into a caller buffer from an argument list
@@ -586,6 +771,7 @@ pub unsafe extern "C" fn sqlite3_snprintf(
 /// # Safety
 ///
 /// See [`sqlite3_snprintf`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_vsnprintf(
     n: c_int,
@@ -600,8 +786,7 @@ pub unsafe extern "C" fn sqlite3_vsnprintf(
     a7: usize,
     a8: usize,
 ) -> *mut c_char {
-    // SAFETY: forwarded contract.
-    unsafe { sqlite3_snprintf(n, buffer, fmt, a1, a2, a3, a4, a5, a6, a7, a8) }
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_vsnprintf_inner(n, buffer, fmt, a1, a2, a3, a4, a5, a6, a7, a8) })
 }
 
 /// Copies `text` and a NUL into a buffer of `n` bytes.
@@ -617,17 +802,30 @@ fn copy_into(n: c_int, buffer: *mut c_char, text: &[u8]) {
     }
 }
 
+unsafe fn sqlite3_stricmp_inner(a: *const c_char, b: *const c_char) -> c_int {
+
+    // SAFETY: both pointers are NULL or valid C strings.
+    let (a, b) = unsafe { (c_bytes(a), c_bytes(b)) };
+    compare_ascii_nocase(a, b, usize::MAX)
+}
+
 /// Compares two C strings as UTF-8 case-insensitively, ASCII only
 /// (`sqlite3_stricmp`).
 ///
 /// # Safety
 ///
 /// `a` and `b` must be NULL or valid C strings.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_stricmp(a: *const c_char, b: *const c_char) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_stricmp_inner(a, b) })
+}
+
+unsafe fn sqlite3_strnicmp_inner(a: *const c_char, b: *const c_char, n: c_int) -> c_int {
+
     // SAFETY: both pointers are NULL or valid C strings.
     let (a, b) = unsafe { (c_bytes(a), c_bytes(b)) };
-    compare_ascii_nocase(a, b, usize::MAX)
+    compare_ascii_nocase(a, b, if n < 0 { usize::MAX } else { n as usize })
 }
 
 /// Compares at most `n` bytes of two C strings, case-insensitively
@@ -636,11 +834,10 @@ pub unsafe extern "C" fn sqlite3_stricmp(a: *const c_char, b: *const c_char) -> 
 /// # Safety
 ///
 /// `a` and `b` must be NULL or valid C strings.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_strnicmp(a: *const c_char, b: *const c_char, n: c_int) -> c_int {
-    // SAFETY: both pointers are NULL or valid C strings.
-    let (a, b) = unsafe { (c_bytes(a), c_bytes(b)) };
-    compare_ascii_nocase(a, b, if n < 0 { usize::MAX } else { n as usize })
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_strnicmp_inner(a, b, n) })
 }
 
 fn compare_ascii_nocase(a: &[u8], b: &[u8], limit: usize) -> c_int {
@@ -658,6 +855,13 @@ fn compare_ascii_nocase(a: &[u8], b: &[u8], limit: usize) -> c_int {
     0
 }
 
+unsafe fn sqlite3_strglob_inner(pattern: *const c_char, text: *const c_char) -> c_int {
+
+    // SAFETY: both pointers are NULL or valid C strings.
+    let (pattern, text) = unsafe { (c_bytes(pattern), c_bytes(text)) };
+    c_int::from(!glob_match(pattern, text))
+}
+
 /// Matches a string against a GLOB pattern (`sqlite3_strglob`).
 ///
 /// Returns 0 on a match and non-zero otherwise. `*` matches any sequence,
@@ -666,11 +870,10 @@ fn compare_ascii_nocase(a: &[u8], b: &[u8], limit: usize) -> c_int {
 /// # Safety
 ///
 /// `pattern` and `text` must be NULL or valid C strings.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_strglob(pattern: *const c_char, text: *const c_char) -> c_int {
-    // SAFETY: both pointers are NULL or valid C strings.
-    let (pattern, text) = unsafe { (c_bytes(pattern), c_bytes(text)) };
-    c_int::from(!glob_match(pattern, text))
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_strglob_inner(pattern, text) })
 }
 
 fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
@@ -748,6 +951,17 @@ fn match_class(pattern: &[u8], byte: u8) -> (bool, usize) {
     (matched != negate, index)
 }
 
+unsafe fn sqlite3_strlike_inner(
+    pattern: *const c_char,
+    text: *const c_char,
+    escape: u32,
+) -> c_int {
+
+    // SAFETY: both pointers are NULL or valid C strings.
+    let (pattern, text) = unsafe { (c_bytes(pattern), c_bytes(text)) };
+    c_int::from(!like_match(pattern, text, escape as u8))
+}
+
 /// Matches a string against a LIKE pattern (`sqlite3_strlike`).
 ///
 /// Returns 0 on a match and non-zero otherwise. `%` matches any sequence,
@@ -757,15 +971,14 @@ fn match_class(pattern: &[u8], byte: u8) -> (bool, usize) {
 /// # Safety
 ///
 /// `pattern` and `text` must be NULL or valid C strings.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_strlike(
     pattern: *const c_char,
     text: *const c_char,
     escape: u32,
 ) -> c_int {
-    // SAFETY: both pointers are NULL or valid C strings.
-    let (pattern, text) = unsafe { (c_bytes(pattern), c_bytes(text)) };
-    c_int::from(!like_match(pattern, text, escape as u8))
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_strlike_inner(pattern, text, escape) })
 }
 
 fn like_match(pattern: &[u8], text: &[u8], escape: u8) -> bool {

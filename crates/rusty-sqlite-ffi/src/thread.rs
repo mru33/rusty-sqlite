@@ -142,6 +142,11 @@ pub const SQLITE_CONFIG_SERIALIZED: c_int = 3;
 /// Configuration option: global error-log callback.
 pub const SQLITE_CONFIG_LOG: c_int = 16;
 
+unsafe fn sqlite3_threadsafe_inner() -> c_int {
+
+    0
+}
+
 /// Whether SQLite was compiled thread-safe (`sqlite3_threadsafe`).
 ///
 /// Returns 0 (`SQLITE_THREADSAFE=0`, single-thread mode): each connection and
@@ -149,26 +154,17 @@ pub const SQLITE_CONFIG_LOG: c_int = 16;
 /// time, because the engine has no connection mutex. The standalone
 /// [`sqlite3_mutex`] primitives are provided for API compatibility but are not
 /// wired into connections.
-#[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_threadsafe() -> c_int {
-    0
-}
-
-/// Configures the library (`sqlite3_config`).
-///
-/// Accepts the thread-mode options (recording them) and
-/// `SQLITE_CONFIG_LOG` (with the callback in `arg1` and its argument in
-/// `arg2`). Because the real function is variadic, this fixed-arity
-/// definition reads the option id and two pointer-sized arguments; options
-/// that need other arguments return `SQLITE_ERROR`.
 ///
 /// # Safety
 ///
-/// The real function is variadic. For `SQLITE_CONFIG_LOG`, `arg1` must be
-/// NULL or a valid `void(*)(void*,int,const char*)` function pointer and
-/// `arg2` must remain valid while the callback is installed.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_config(op: c_int, arg1: *mut c_void, arg2: *mut c_void) -> c_int {
+pub extern "C" fn sqlite3_threadsafe() -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_threadsafe_inner() })
+}
+
+unsafe fn sqlite3_config_inner(op: c_int, arg1: *mut c_void, arg2: *mut c_void) -> c_int {
+
     let mode = match op {
         SQLITE_CONFIG_SINGLETHREAD => 0,
         SQLITE_CONFIG_MULTITHREAD => 1,
@@ -194,29 +190,98 @@ pub unsafe extern "C" fn sqlite3_config(op: c_int, arg1: *mut c_void, arg2: *mut
     crate::SQLITE_OK
 }
 
+/// Configures the library (`sqlite3_config`).
+///
+/// Accepts the thread-mode options (recording them) and
+/// `SQLITE_CONFIG_LOG` (with the callback in `arg1` and its argument in
+/// `arg2`). Because the real function is variadic, this fixed-arity
+/// definition reads the option id and two pointer-sized arguments; options
+/// that need other arguments return `SQLITE_ERROR`.
+///
+/// # Safety
+///
+/// The real function is variadic. For `SQLITE_CONFIG_LOG`, `arg1` must be
+/// NULL or a valid `void(*)(void*,int,const char*)` function pointer and
+/// `arg2` must remain valid while the callback is installed.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_config(op: c_int, arg1: *mut c_void, arg2: *mut c_void) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_config_inner(op, arg1, arg2) })
+}
+
+unsafe fn sqlite3_initialize_inner() -> c_int {
+
+    crate::SQLITE_OK
+}
+
 /// Initializes the library (`sqlite3_initialize`); always succeeds.
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_initialize() -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_initialize_inner() })
+}
+
+unsafe fn sqlite3_shutdown_inner() -> c_int {
+
     crate::SQLITE_OK
 }
 
 /// Shuts the library down (`sqlite3_shutdown`); nothing to release.
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_shutdown() -> c_int {
-    crate::SQLITE_OK
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_shutdown_inner() })
+}
+
+unsafe fn sqlite3_os_init_inner() -> c_int {
+
+    0
 }
 
 /// OS-layer initialisation (`sqlite3_os_init`); returns the sub-initializer
 /// count (0 here).
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_os_init() -> c_int {
-    0
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_os_init_inner() })
+}
+
+unsafe fn sqlite3_os_end_inner() -> c_int {
+
+    crate::SQLITE_OK
 }
 
 /// OS-layer shutdown (`sqlite3_os_end`).
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_os_end() -> c_int {
-    crate::SQLITE_OK
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_os_end_inner() })
+}
+
+unsafe fn sqlite3_mutex_alloc_inner(id: c_int) -> *mut sqlite3_mutex {
+
+    match id {
+        SQLITE_MUTEX_FAST => Box::into_raw(Box::new(sqlite3_mutex::new(false, false))),
+        SQLITE_MUTEX_RECURSIVE => Box::into_raw(Box::new(sqlite3_mutex::new(true, false))),
+        id if id >= STATIC_MUTEX_MIN
+            && ((id - STATIC_MUTEX_MIN) as usize) < STATIC_MUTEX_COUNT =>
+        {
+            static_mutex((id - STATIC_MUTEX_MIN) as usize)
+        }
+        _ => std::ptr::null_mut(),
+    }
 }
 
 /// Allocates a mutex (`sqlite3_mutex_alloc`).
@@ -228,30 +293,14 @@ pub extern "C" fn sqlite3_os_end() -> c_int {
 /// # Safety
 ///
 /// The returned pointer is only valid for the mutex functions in this module.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_mutex_alloc(id: c_int) -> *mut sqlite3_mutex {
-    match id {
-        SQLITE_MUTEX_FAST => Box::into_raw(Box::new(sqlite3_mutex::new(false, false))),
-        SQLITE_MUTEX_RECURSIVE => Box::into_raw(Box::new(sqlite3_mutex::new(true, false))),
-        id if id >= STATIC_MUTEX_MIN
-            && ((id - STATIC_MUTEX_MIN) as usize) < STATIC_MUTEX_COUNT =>
-        {
-            static_mutex((id - STATIC_MUTEX_MIN) as usize)
-        }
-        _ => core::ptr::null_mut(),
-    }
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_mutex_alloc_inner(id) })
 }
 
-/// Releases a mutex (`sqlite3_mutex_free`).
-///
-/// Static mutexes are ignored; dynamic mutexes come from `Box::into_raw`.
-///
-/// # Safety
-///
-/// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`] that
-/// has not been freed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_mutex_free(mutex: *mut sqlite3_mutex) {
+unsafe fn sqlite3_mutex_free_inner(mutex: *mut sqlite3_mutex) {
+
     if mutex.is_null() {
         return;
     }
@@ -263,29 +312,41 @@ pub unsafe extern "C" fn sqlite3_mutex_free(mutex: *mut sqlite3_mutex) {
     drop(unsafe { Box::from_raw(mutex) });
 }
 
-/// Enters a mutex (`sqlite3_mutex_enter`).
+/// Releases a mutex (`sqlite3_mutex_free`).
+///
+/// Static mutexes are ignored; dynamic mutexes come from `Box::into_raw`.
 ///
 /// # Safety
 ///
-/// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
+/// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`] that
+/// has not been freed.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_mutex_enter(mutex: *mut sqlite3_mutex) {
+pub unsafe extern "C" fn sqlite3_mutex_free(mutex: *mut sqlite3_mutex) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_mutex_free_inner(mutex) })
+}
+
+unsafe fn sqlite3_mutex_enter_inner(mutex: *mut sqlite3_mutex) {
+
     if !mutex.is_null() {
         // SAFETY: mutex is live per the caller contract.
         unsafe { &*mutex }.enter();
     }
 }
 
-/// Tries to enter a mutex (`sqlite3_mutex_try`).
-///
-/// Returns `SQLITE_OK` when acquired and `SQLITE_BUSY` when another thread
-/// (or, for a fast mutex, this thread) holds it.
+/// Enters a mutex (`sqlite3_mutex_enter`).
 ///
 /// # Safety
 ///
 /// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_mutex_try(mutex: *mut sqlite3_mutex) -> c_int {
+pub unsafe extern "C" fn sqlite3_mutex_enter(mutex: *mut sqlite3_mutex) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_mutex_enter_inner(mutex) })
+}
+
+unsafe fn sqlite3_mutex_try_inner(mutex: *mut sqlite3_mutex) -> c_int {
+
     if mutex.is_null() {
         return crate::SQLITE_MISUSE;
     }
@@ -297,17 +358,46 @@ pub unsafe extern "C" fn sqlite3_mutex_try(mutex: *mut sqlite3_mutex) -> c_int {
     }
 }
 
+/// Tries to enter a mutex (`sqlite3_mutex_try`).
+///
+/// Returns `SQLITE_OK` when acquired and `SQLITE_BUSY` when another thread
+/// (or, for a fast mutex, this thread) holds it.
+///
+/// # Safety
+///
+/// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_mutex_try(mutex: *mut sqlite3_mutex) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_mutex_try_inner(mutex) })
+}
+
+unsafe fn sqlite3_mutex_leave_inner(mutex: *mut sqlite3_mutex) {
+
+    if !mutex.is_null() {
+        // SAFETY: mutex is live per the caller contract.
+        unsafe { &*mutex }.leave();
+    }
+}
+
 /// Leaves a mutex (`sqlite3_mutex_leave`).
 ///
 /// # Safety
 ///
 /// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_mutex_leave(mutex: *mut sqlite3_mutex) {
-    if !mutex.is_null() {
-        // SAFETY: mutex is live per the caller contract.
-        unsafe { &*mutex }.leave();
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_mutex_leave_inner(mutex) })
+}
+
+unsafe fn sqlite3_mutex_held_inner(mutex: *const sqlite3_mutex) -> c_int {
+
+    if mutex.is_null() {
+        return 0;
     }
+    // SAFETY: mutex is live per the caller contract.
+    c_int::from(unsafe { &*mutex }.held())
 }
 
 /// Whether a mutex is held by the calling thread (`sqlite3_mutex_held`).
@@ -315,13 +405,19 @@ pub unsafe extern "C" fn sqlite3_mutex_leave(mutex: *mut sqlite3_mutex) {
 /// # Safety
 ///
 /// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_mutex_held(mutex: *const sqlite3_mutex) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_mutex_held_inner(mutex) })
+}
+
+unsafe fn sqlite3_mutex_notheld_inner(mutex: *const sqlite3_mutex) -> c_int {
+
     if mutex.is_null() {
-        return 0;
+        return 1;
     }
     // SAFETY: mutex is live per the caller contract.
-    c_int::from(unsafe { &*mutex }.held())
+    c_int::from(!unsafe { &*mutex }.held())
 }
 
 /// Whether a mutex is not held by the calling thread
@@ -330,13 +426,18 @@ pub unsafe extern "C" fn sqlite3_mutex_held(mutex: *const sqlite3_mutex) -> c_in
 /// # Safety
 ///
 /// `mutex` must be NULL or a pointer returned by [`sqlite3_mutex_alloc`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_mutex_notheld(mutex: *const sqlite3_mutex) -> c_int {
-    if mutex.is_null() {
-        return 1;
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_mutex_notheld_inner(mutex) })
+}
+
+unsafe fn sqlite3_db_mutex_inner(db: *mut crate::sqlite3) -> *mut sqlite3_mutex {
+
+    if db.is_null() {
+        return std::ptr::null_mut();
     }
-    // SAFETY: mutex is live per the caller contract.
-    c_int::from(!unsafe { &*mutex }.held())
+    static_mutex(0)
 }
 
 /// The mutex associated with a connection (`sqlite3_db_mutex`).
@@ -346,10 +447,8 @@ pub unsafe extern "C" fn sqlite3_mutex_notheld(mutex: *const sqlite3_mutex) -> c
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_db_mutex(db: *mut crate::sqlite3) -> *mut sqlite3_mutex {
-    if db.is_null() {
-        return core::ptr::null_mut();
-    }
-    static_mutex(0)
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe { sqlite3_db_mutex_inner(db) })
 }
