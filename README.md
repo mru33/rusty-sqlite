@@ -1,3 +1,5 @@
+Notes from the Author: I am simply a father, building interesting project in his free time. I would be grateful for your support on [https://patreon.com/ControlledIntelligence?utm_medium=unknown&utm_source=join_link&utm_campaign=creatorshare_creator&utm_content=copyLink ](https://www.patreon.com/cw/ControlledIntelligence) if you enjoy this and other upcoming projects, which I am developing in my free time. Thank you!
+
 # rusty-sqlite
 
 A SQLite-compatible embedded database engine in Rust.
