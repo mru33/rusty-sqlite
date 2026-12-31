@@ -478,7 +478,9 @@ fn hook_registration_returns_the_previous_argument() {
 fn thread_modes_and_mutexes() {
     // SAFETY: the mutex comes from the API and is used per its contract.
     unsafe {
-        assert_eq!(sqlite3_threadsafe(), 1);
+        // No connection mutex: connections/statements are single-threaded,
+        // so the advertised mode is SQLITE_THREADSAFE=0.
+        assert_eq!(sqlite3_threadsafe(), 0);
         assert_eq!(
             sqlite3_config(SQLITE_CONFIG_MULTITHREAD, ptr::null_mut(), ptr::null_mut()),
             SQLITE_OK

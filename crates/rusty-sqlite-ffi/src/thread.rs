@@ -1,11 +1,14 @@
 //! Threading and process-wide initialisation.
 //!
 //! The engine keeps connection state in each pager and has no process-wide
-//! mutable state that would race between independent connections, so this
-//! crate is built thread-safe: [`sqlite3_threadsafe`] returns 1, and the
-//! [`sqlite3_mutex`] family provides real fast, recursive and static mutexes.
-//! Each connection still must be used by one thread at a time; callers that
-//! need serialized access to a connection must synchronize it themselves.
+//! mutable state that would race between independent connections, but
+//! connections and statements are `Rc`/`&mut` based with no connection mutex,
+//! so each connection (and its statements) must be used by one thread at a
+//! time and [`sqlite3_threadsafe`] returns 0 (single-thread mode). The
+//! [`sqlite3_mutex`] family provides real fast, recursive and static mutexes
+//! for API compatibility, but the mutexes are not wired into connections;
+//! callers that need serialized access to a connection must synchronize it
+//! themselves.
 //!
 //! `sqlite3_config` is variadic in SQLite. This implementation takes the
 //! option id plus the two pointer-sized arguments the supported options use,
@@ -141,11 +144,14 @@ pub const SQLITE_CONFIG_LOG: c_int = 16;
 
 /// Whether SQLite was compiled thread-safe (`sqlite3_threadsafe`).
 ///
-/// Returns 1: the mutex interface is real and the crate is compiled in
-/// serialized-safe mode.
+/// Returns 0 (`SQLITE_THREADSAFE=0`, single-thread mode): each connection and
+/// its statements are `Rc`/`&mut` based and must be used from one thread at a
+/// time, because the engine has no connection mutex. The standalone
+/// [`sqlite3_mutex`] primitives are provided for API compatibility but are not
+/// wired into connections.
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_threadsafe() -> c_int {
-    1
+    0
 }
 
 /// Configures the library (`sqlite3_config`).

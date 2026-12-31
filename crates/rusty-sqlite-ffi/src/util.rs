@@ -207,6 +207,11 @@ pub unsafe extern "C" fn sqlite3_complete16(sql: *const c_void) -> c_int {
     let mut index = 0usize;
     // SAFETY: sql is a NUL-terminated UTF-16 string per the caller contract.
     loop {
+        // Bound the NUL scan so a missing terminator cannot read or grow the
+        // buffer without limit; an over-long/malformed input is not complete.
+        if !crate::utf16_scan_within_limit(index, crate::MAX_UTF16_UNITS) {
+            return 0;
+        }
         let unit = unsafe { sql.cast::<u16>().add(index).read() };
         if unit == 0 {
             break;
