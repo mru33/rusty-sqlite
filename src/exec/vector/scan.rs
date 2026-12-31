@@ -566,6 +566,59 @@ struct DirectInterior {
     next: usize,
 }
 
+/// Page count at which `VisitedPages` promotes from linear search to a
+/// hash set.
+///
+/// 128 bounds the small-path work tightly — at most 128 comparisons per
+/// insert and roughly 8k comparisons in total before promotion, negligible
+/// beside the page reads each insert precedes — while keeping tables of up
+/// to 128 pages free of hash-table allocation and hashing. Larger (or
+/// corrupt/cyclic) trees promote once and stay O(1) per insert, so cycle
+/// detection never degrades to quadratic.
+const VISITED_PAGES_PROMOTE_THRESHOLD: usize = 128;
+
+/// Visited-page set for `direct_scan_table`'s cycle detection.
+///
+/// Starts as a `Vec` preallocated for 64 pages (256 bytes: a root/interior
+/// path plus a few dozen leaves, one allocation, no hashing — a growing
+/// `Vec` at most doubles once before the 128-entry promotion threshold).
+/// Promotion collects the `Vec` into a `HashSet`, preserving every entry.
+enum VisitedPages {
+    Small(Vec<u32>),
+    Large(std::collections::HashSet<u32>),
+}
+
+impl VisitedPages {
+    fn new() -> Self {
+        Self::Small(Vec::with_capacity(64))
+    }
+
+    /// Inserts `pgno`; returns `true` iff it was not already present,
+    /// matching `HashSet::insert` semantics.
+    #[inline]
+    fn insert(&mut self, pgno: u32) -> bool {
+        let mut to_promote: Option<Vec<u32>> = None;
+        let inserted = match self {
+            Self::Small(pages) => {
+                if pages.contains(&pgno) {
+                    false
+                } else {
+                    pages.push(pgno);
+                    if pages.len() >= VISITED_PAGES_PROMOTE_THRESHOLD {
+                        to_promote = Some(std::mem::take(pages));
+                    }
+                    true
+                }
+            }
+            Self::Large(set) => set.insert(pgno),
+        };
+        if let Some(pages) = to_promote {
+            *self = Self::Large(pages.into_iter().collect());
+        }
+        inserted
+    }
+}
+
 /// Streams every row of a table directly from cached pages, validating leaf
 /// pages and extracting local payloads in one pass.
 ///
@@ -582,7 +635,7 @@ where
     let usable = pager.header().usable_size();
     let usable_len = direct_usable_len(usable)?;
     let max_local = usable.saturating_sub(35) as usize;
-    let mut visited_pages = std::collections::HashSet::new();
+    let mut visited_pages = VisitedPages::new();
     let mut leaf_depth: Option<usize> = None;
     let mut stack: Vec<DirectInterior> = Vec::new();
     let mut pending: Option<u32> = Some(root);
