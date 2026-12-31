@@ -1,6 +1,13 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+/// Hard safety bound on recursive-CTE expansion work (rows popped from the
+/// recursion queue), independent of LIMIT, so an unbounded `UNION ALL`
+/// recursion cannot grow memory without limit when no interrupt/progress
+/// handler is installed.
+const MAX_RECURSIVE_EXPANSIONS: usize = 10_000_000;
+
+
 pub(in crate::exec) fn push_binding(binding: RecursiveBinding) -> BindingGuard {
     RECURSIVE_BINDINGS.with(|bindings| bindings.borrow_mut().push(binding));
     BindingGuard
@@ -650,7 +657,18 @@ pub(in crate::exec) fn materialize_recursive(
         queue.push(row);
     }
 
+    let mut expansions = 0usize;
+
     while let Some(row) = queue.pop() {
+        expansions += 1;
+        if expansions > MAX_RECURSIVE_EXPANSIONS {
+            return Err(Error::Message(
+                "recursive CTE expansion exceeded the safety limit".to_owned(),
+            ));
+        }
+        // Honor sqlite3_interrupt / progress handlers during recursion, as
+        // the row-evaluation path does for ordinary scans.
+        pager.exec_check()?;
         // OFFSET rows are expanded but never output.
         if offset > 0 {
             offset -= 1;
