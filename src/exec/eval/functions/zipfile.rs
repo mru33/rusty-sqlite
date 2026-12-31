@@ -513,7 +513,20 @@ fn dynamic_tables(reader: &mut BitReader) -> std::result::Result<(Huffman, Huffm
     ))
 }
 
-fn inflate_stored(reader: &mut BitReader, out: &mut Vec<u8>) -> std::result::Result<(), String> {
+/// Fails before the output grows past `max_out`, so a high-compression bomb
+/// cannot force an unbounded allocation.
+fn ensure_output_room(out: &[u8], max_out: usize) -> std::result::Result<(), String> {
+    if out.len() >= max_out {
+        return Err("inflated output too large".to_owned());
+    }
+    Ok(())
+}
+
+fn inflate_stored(
+    reader: &mut BitReader,
+    out: &mut Vec<u8>,
+    max_out: usize,
+) -> std::result::Result<(), String> {
     reader.align();
     let length = u32::from(reader.byte()?) | u32::from(reader.byte()?) << 8;
     let complement = u32::from(reader.byte()?) | u32::from(reader.byte()?) << 8;
@@ -521,6 +534,7 @@ fn inflate_stored(reader: &mut BitReader, out: &mut Vec<u8>) -> std::result::Res
         return Err("invalid stored block length".to_owned());
     }
     for _ in 0..length {
+        ensure_output_room(out, max_out)?;
         out.push(reader.byte()?);
     }
     Ok(())
@@ -531,11 +545,15 @@ fn inflate_block(
     out: &mut Vec<u8>,
     literals: &Huffman,
     distances: &Huffman,
+    max_out: usize,
 ) -> std::result::Result<(), String> {
     loop {
         let symbol = literals.decode(reader)?;
         match symbol {
-            0..=255 => out.push(symbol as u8),
+            0..=255 => {
+                ensure_output_room(out, max_out)?;
+                out.push(symbol as u8);
+            }
             256 => return Ok(()),
             257..=285 => {
                 let index = usize::from(symbol - 257);
@@ -552,6 +570,7 @@ fn inflate_block(
                     return Err("distance reaches before the output".to_owned());
                 }
                 for _ in 0..length {
+                    ensure_output_room(out, max_out)?;
                     let byte = out[out.len() - distance];
                     out.push(byte);
                 }
@@ -561,21 +580,25 @@ fn inflate_block(
     }
 }
 
-/// Decompresses a raw DEFLATE stream.
-pub(crate) fn inflate_raw(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
+/// Decompresses a raw DEFLATE stream, failing once the output exceeds
+/// `max_out` bytes.
+pub(crate) fn inflate_raw_bounded(
+    data: &[u8],
+    max_out: usize,
+) -> std::result::Result<Vec<u8>, String> {
     let mut reader = BitReader::new(data);
     let mut out = Vec::new();
     loop {
         let last = reader.read(1)? != 0;
         match reader.read(2)? {
-            0 => inflate_stored(&mut reader, &mut out)?,
+            0 => inflate_stored(&mut reader, &mut out, max_out)?,
             1 => {
                 let (literals, distances) = fixed_tables();
-                inflate_block(&mut reader, &mut out, &literals, &distances)?;
+                inflate_block(&mut reader, &mut out, &literals, &distances, max_out)?;
             }
             2 => {
                 let (literals, distances) = dynamic_tables(&mut reader)?;
-                inflate_block(&mut reader, &mut out, &literals, &distances)?;
+                inflate_block(&mut reader, &mut out, &literals, &distances, max_out)?;
             }
             _ => return Err("invalid DEFLATE block type".to_owned()),
         }
@@ -585,8 +608,18 @@ pub(crate) fn inflate_raw(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
     }
 }
 
-/// Decompresses a zlib stream wrapping DEFLATE data.
-pub(super) fn zlib_decompress(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
+/// Decompresses a raw DEFLATE stream, capped at the engine-wide SQL length
+/// limit.
+pub(crate) fn inflate_raw(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    inflate_raw_bounded(data, crate::exec::executor::MAX_LENGTH)
+}
+
+/// Decompresses a zlib stream wrapping DEFLATE data, failing once the output
+/// exceeds `max_out` bytes.
+pub(super) fn zlib_decompress(
+    data: &[u8],
+    max_out: usize,
+) -> std::result::Result<Vec<u8>, String> {
     if data.len() < 6 {
         return Err("zlib stream is too short".to_owned());
     }
@@ -598,7 +631,7 @@ pub(super) fn zlib_decompress(data: &[u8]) -> std::result::Result<Vec<u8>, Strin
     if flg & 0x20 != 0 {
         return Err("zlib preset dictionaries are not supported".to_owned());
     }
-    let out = inflate_raw(&data[2..data.len() - 4])?;
+    let out = inflate_raw_bounded(&data[2..data.len() - 4], max_out)?;
     let expected = u32::from_be_bytes([
         data[data.len() - 4],
         data[data.len() - 3],
@@ -652,7 +685,7 @@ pub(super) fn sqlar_uncompress(name: &str, args: &[Value]) -> Result<Value> {
                     return decompress_text(text.as_bytes(), size);
                 }
             };
-            let decompressed = zlib_decompress(bytes)
+            let decompressed = zlib_decompress(bytes, inflate_cap(size))
                 .map_err(|_| Error::Message("error in uncompress()".to_owned()))?;
             if decompressed.len() as i64 > size {
                 return Err(Error::Message("error in uncompress()".to_owned()));
@@ -663,9 +696,20 @@ pub(super) fn sqlar_uncompress(name: &str, args: &[Value]) -> Result<Value> {
     }
 }
 
+/// Chooses the inflation cap: the attacker-declared uncompressed size when it
+/// is a sane positive value, otherwise the engine's SQL length ceiling. The
+/// engine limit is always the absolute ceiling.
+fn inflate_cap(declared_size: i64) -> usize {
+    if declared_size > 0 {
+        declared_size.min(crate::exec::executor::MAX_LENGTH as i64) as usize
+    } else {
+        crate::exec::executor::MAX_LENGTH
+    }
+}
+
 fn decompress_text(bytes: &[u8], size: i64) -> Result<Value> {
-    let decompressed =
-        zlib_decompress(bytes).map_err(|_| Error::Message("error in uncompress()".to_owned()))?;
+    let decompressed = zlib_decompress(bytes, inflate_cap(size))
+        .map_err(|_| Error::Message("error in uncompress()".to_owned()))?;
     if decompressed.len() as i64 > size {
         return Err(Error::Message("error in uncompress()".to_owned()));
     }
@@ -1039,4 +1083,37 @@ fn serialize_cds(entry: &ZipfileEntry) -> Vec<u8> {
     out.push(1);
     put_u32(&mut out, entry.m_unix_time);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inflate_raw_bounded;
+
+    // Raw DEFLATE (RFC 1951) encoding of `b"hello world"`: the zlib header
+    // (`78 9c`) and Adler-32 trailer (`1a 0b 04 5d`) are stripped from
+    // `78 9c cb 48 cd c9 c9 57 28 cf 2f ca 49 01 00 1a 0b 04 5d`.
+    const HELLO_WORLD_RAW: [u8; 13] = [
+        0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x01, 0x00,
+    ];
+
+    #[test]
+    fn inflate_bounded_rejects_output_past_cap() {
+        // The stream expands to 11 bytes; a 4-byte cap must fail while the
+        // output is growing, not after the full payload is allocated.
+        let error = inflate_raw_bounded(&HELLO_WORLD_RAW, 4).unwrap_err();
+        assert!(
+            error.contains("too large"),
+            "expected an output-cap error, got {error}"
+        );
+
+        // The same stream under a generous cap decodes normally.
+        let output = inflate_raw_bounded(&HELLO_WORLD_RAW, 1024).unwrap();
+        assert_eq!(output, b"hello world");
+    }
+
+    #[test]
+    fn inflate_bounded_allows_output_equal_to_cap() {
+        let output = inflate_raw_bounded(&HELLO_WORLD_RAW, b"hello world".len()).unwrap();
+        assert_eq!(output, b"hello world");
+    }
 }

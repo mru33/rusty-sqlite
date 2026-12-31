@@ -1,6 +1,10 @@
 //! A minimal zlib/DEFLATE decompressor for extracting compressed SQLAR
 //! members. Creating compressed data is not needed, so there is no deflate.
 
+/// Absolute cap on decompressed output, matching the engine's
+/// `SQLITE_MAX_LENGTH` (the CLI module cannot see the engine constant).
+const MAX_INFLATE: usize = 1_000_000_000;
+
 /// Decompresses a zlib stream (RFC 1950) wrapping DEFLATE data (RFC 1951).
 pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < 6 {
@@ -16,7 +20,7 @@ pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     }
     let mut reader = BitReader::new(&data[2..data.len() - 4]);
     let mut out = Vec::new();
-    inflate(&mut reader, &mut out)?;
+    inflate(&mut reader, &mut out, MAX_INFLATE)?;
     if reader.has_trailing_bytes() {
         return Err("zlib stream has trailing data".to_owned());
     }
@@ -36,7 +40,7 @@ pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
 pub fn raw_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut reader = BitReader::new(data);
     let mut out = Vec::new();
-    inflate(&mut reader, &mut out)?;
+    inflate(&mut reader, &mut out, MAX_INFLATE)?;
     if reader.has_trailing_bytes() {
         return Err("deflate stream has trailing data".to_owned());
     }
@@ -182,19 +186,28 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
+/// Fails before the output grows past `max_out`, so a high-compression bomb
+/// cannot force an unbounded allocation.
+fn ensure_output_room(out: &[u8], max_out: usize) -> Result<(), String> {
+    if out.len() >= max_out {
+        return Err("inflated output too large".to_owned());
+    }
+    Ok(())
+}
+
 /// Decompresses a full DEFLATE stream into `out`.
-fn inflate(reader: &mut BitReader, out: &mut Vec<u8>) -> Result<(), String> {
+fn inflate(reader: &mut BitReader, out: &mut Vec<u8>, max_out: usize) -> Result<(), String> {
     loop {
         let last = reader.read(1)? != 0;
         match reader.read(2)? {
-            0 => inflate_stored(reader, out)?,
+            0 => inflate_stored(reader, out, max_out)?,
             1 => {
                 let (literals, distances) = fixed_tables();
-                inflate_block(reader, out, &literals, &distances)?;
+                inflate_block(reader, out, &literals, &distances, max_out)?;
             }
             2 => {
                 let (literals, distances) = dynamic_tables(reader)?;
-                inflate_block(reader, out, &literals, &distances)?;
+                inflate_block(reader, out, &literals, &distances, max_out)?;
             }
             _ => return Err("invalid DEFLATE block type".to_owned()),
         }
@@ -205,7 +218,11 @@ fn inflate(reader: &mut BitReader, out: &mut Vec<u8>) -> Result<(), String> {
 }
 
 /// Copies a stored (uncompressed) block.
-fn inflate_stored(reader: &mut BitReader, out: &mut Vec<u8>) -> Result<(), String> {
+fn inflate_stored(
+    reader: &mut BitReader,
+    out: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<(), String> {
     reader.align();
     let length = u32::from(reader.byte()?) | u32::from(reader.byte()?) << 8;
     let complement = u32::from(reader.byte()?) | u32::from(reader.byte()?) << 8;
@@ -213,6 +230,7 @@ fn inflate_stored(reader: &mut BitReader, out: &mut Vec<u8>) -> Result<(), Strin
         return Err("invalid stored block length".to_owned());
     }
     for _ in 0..length {
+        ensure_output_room(out, max_out)?;
         out.push(reader.byte()?);
     }
     Ok(())
@@ -290,11 +308,15 @@ fn inflate_block(
     out: &mut Vec<u8>,
     literals: &Huffman,
     distances: &Huffman,
+    max_out: usize,
 ) -> Result<(), String> {
     loop {
         let symbol = literals.decode(reader)?;
         match symbol {
-            0..=255 => out.push(symbol as u8),
+            0..=255 => {
+                ensure_output_room(out, max_out)?;
+                out.push(symbol as u8);
+            }
             256 => return Ok(()),
             257..=285 => {
                 let index = usize::from(symbol - 257);
@@ -311,6 +333,7 @@ fn inflate_block(
                     return Err("distance reaches before the output".to_owned());
                 }
                 for _ in 0..length {
+                    ensure_output_room(out, max_out)?;
                     let byte = out[out.len() - distance];
                     out.push(byte);
                 }
