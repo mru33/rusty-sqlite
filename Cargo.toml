@@ -24,6 +24,7 @@ unsafe_code = "forbid"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+strip = true
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
