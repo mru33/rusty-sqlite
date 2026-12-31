@@ -6,6 +6,12 @@ A SQLite-compatible embedded database engine in Rust.
 It reads and writes ordinary SQLite database files, covers a large subset of SQLite's SQL dialect, and ships as a library plus a small `rusty-sqlite` CLI.
 SQLite is the executable specification: a feature is accepted only when a differential test passes.
 
+## Highlights
+
+- **Zero dependencies & zero `unsafe` in the engine** — the C ABI lives in an isolated `crates/rusty-sqlite-ffi` crate.
+- **~1.7× faster overall than the bundled sqlite3 CLI** on the 100k-row analytical benchmark suite (aggregate time ~0.59×; GROUP BY / ORDER BY / offset queries 2.3–2.8× faster).
+- **98.7% SQLite 3.55.0 name-surface parity** and **308/308** `sqlite3_*` C symbols exported, with 439+ unit tests and differential oracle tests.
+
 ## Guarantees
 
 - **Zero third-party dependencies.** Standard library only; `scripts/check-no-deps.sh` enforces it.
@@ -77,6 +83,9 @@ cargo test
 ```
 
 Differential and oracle-backed tests use `no rust/sqlite3` and skip cleanly when it is absent.
+
+_`no rust/` is the pinned reference **C SQLite 3.55.0 oracle** used by differential tests — it is not part of the Rust build._
+
 There is no CI workflow; the equivalent checks run locally or through the compose wrappers.
 
 ```sh
@@ -163,7 +172,6 @@ Loadable extensions, auto-extensions, and the 279-slot `sqlite3_api_routines` th
 ## Performance
 
 Measured 2026-12-30: release build (`lto = "fat"`, `codegen-units = 1`), 100k rows, 51-run per-query medians, same process-per-query model as the oracle, both CLIs on the same machine. Two consecutive sweeps gave total ratios of 0.592 and 0.589.
-Storage measured by building the same 100k-row table in each engine.
 
 | Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
 |---|---:|---:|
@@ -181,6 +189,8 @@ Storage measured by building the same 100k-row table in each engine.
 | **Total** | **123.5 ms** | **72.7 ms** |
 
 **Aggregate time is ~0.59× the sqlite3 CLI (~41% less total time)** and rusty-sqlite wins 9 of 11 queries on the median sweep (10 of 11 in the other sweep). The two consistent exceptions — unindexed `filter` and `join on rowid` — differ by only ~0.3–0.4 ms, which is within run-to-run/host noise on a shared WSL/Windows machine (the wide-filter case flips between win and loss across sweeps). The analytical queries remain decisive wins (2.3–2.8× on `GROUP BY`, four-aggregate, and offset workloads).
+
+Storage measured by building the same 100k-row table in each engine.
 
 Performance work, grouped by area:
 - **Query execution:** bounded ORDER BY+LIMIT top-N; borrowed ORDER BY key comparisons; direct GROUP BY hash keys and dense buckets for `value % n`; compiled vector aggregate keys and arguments; fused rowid joins into vector aggregates; fused keyless aggregate folding directly from the raw scan without building intermediate rows.
