@@ -56,3 +56,43 @@ run_all ours
 echo
 echo "storage for $ROWS rows:"
 printf "%-7s %-44s %7s pages\n" sqlite "(bench.db)" "$("$SQLITE" "$DB" 'PRAGMA page_count;' | tr -d '\r')"
+
+# Opt-in write benchmarks (BENCH_WRITES=1): each run uses a fresh copy of $DB
+# in an isolated temp dir, so fixtures/bench.db is never mutated.
+bench_write() {
+  local label=$1 engine=$2 target_db=$3 sql=$4
+  local bin
+  if [ "$engine" = sqlite ]; then bin="$SQLITE"; else bin="$OURS"; fi
+  local start end
+  start=$(now)
+  "$bin" "$target_db" "$sql" > /dev/null
+  end=$(now)
+  printf "%-7s %-44s %7d ms\n" "$engine" "$label" $(((end - start) / 1000000))
+}
+
+run_writes() {
+  local tmp
+  tmp=$(mktemp -d)
+  trap "rm -rf -- \"$tmp\"" EXIT
+  local sql_insert="BEGIN; INSERT INTO bench(value,text) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000) SELECT i+1000000, 'w'||i FROM n; COMMIT;"
+  local sql_update="UPDATE bench SET value = value + 1 WHERE id BETWEEN 1 AND 10000;"
+  local sql_wal="PRAGMA journal_mode=WAL; UPDATE bench SET value = value + 1 WHERE id BETWEEN 1 AND 10000;"
+  echo
+  echo "write benchmarks (BENCH_WRITES=1):"
+  local engine insert_db rollback_db wal_db
+  for engine in sqlite ours; do
+    insert_db="$tmp/$engine-insert.db"
+    rollback_db="$tmp/$engine-rollback.db"
+    wal_db="$tmp/$engine-wal.db"
+    cp "$DB" "$insert_db"
+    bench_write "bulk insert 10k (txn)" "$engine" "$insert_db" "$sql_insert"
+    cp "$DB" "$rollback_db"
+    bench_write "update 10k (rollback)" "$engine" "$rollback_db" "$sql_update"
+    cp "$DB" "$wal_db"
+    bench_write "update 10k (wal)" "$engine" "$wal_db" "$sql_wal"
+  done
+}
+
+if [ "${BENCH_WRITES:-0}" = "1" ]; then
+  run_writes
+fi
