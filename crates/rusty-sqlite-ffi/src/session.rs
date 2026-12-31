@@ -669,14 +669,7 @@ fn table_index(session: &sqlite3_session, name: &str) -> Option<usize> {
  * Exported session API.
  */
 
-/// Creates a session object (`sqlite3session_create`).
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `z_db` must be NULL or a valid C
-/// string; `pp_session` must be NULL or writable for one pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_create(
+unsafe fn sqlite3session_create_inner(
     db: *mut sqlite3,
     z_db: *const c_char,
     pp_session: *mut *mut sqlite3_session,
@@ -715,14 +708,24 @@ pub unsafe extern "C" fn sqlite3session_create(
     SQLITE_OK
 }
 
-/// Destroys a session object (`sqlite3session_delete`).
+/// Creates a session object (`sqlite3session_create`).
 ///
 /// # Safety
 ///
-/// `session` must be NULL or a pointer returned by [`sqlite3session_create`]
-/// that has not been deleted.
+/// Callers must uphold the inner contract.
+///
+/// `db` must be NULL or a live connection; `z_db` must be NULL or a valid C
+/// string; `pp_session` must be NULL or writable for one pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_delete(session: *mut sqlite3_session) {
+pub unsafe extern "C" fn sqlite3session_create(
+    db: *mut sqlite3,
+    z_db: *const c_char,
+    pp_session: *mut *mut sqlite3_session,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3session_create_inner(db, z_db, pp_session) })
+}
+
+unsafe fn sqlite3session_delete_inner(session: *mut sqlite3_session) {
     if session.is_null() {
         return;
     }
@@ -746,14 +749,20 @@ pub unsafe extern "C" fn sqlite3session_delete(session: *mut sqlite3_session) {
     }
 }
 
-/// Configures a session object (`sqlite3session_object_config`).
+/// Destroys a session object (`sqlite3session_delete`).
 ///
 /// # Safety
 ///
-/// `session` must be NULL or a live session; `p_arg` must be NULL or point to
-/// a writable `int`.
+/// Callers must uphold the inner contract.
+///
+/// `session` must be NULL or a pointer returned by [`sqlite3session_create`]
+/// that has not been deleted.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_object_config(
+pub unsafe extern "C" fn sqlite3session_delete(session: *mut sqlite3_session) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3session_delete_inner(session) })
+}
+
+unsafe fn sqlite3session_object_config_inner(
     session: *mut sqlite3_session,
     op: c_int,
     p_arg: *mut c_void,
@@ -790,13 +799,24 @@ pub unsafe extern "C" fn sqlite3session_object_config(
     }
 }
 
-/// Enables, disables or queries a session (`sqlite3session_enable`).
+/// Configures a session object (`sqlite3session_object_config`).
 ///
 /// # Safety
 ///
-/// `session` must be NULL or a live session.
+/// Callers must uphold the inner contract.
+///
+/// `session` must be NULL or a live session; `p_arg` must be NULL or point to
+/// a writable `int`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_enable(session: *mut sqlite3_session, enable: c_int) -> c_int {
+pub unsafe extern "C" fn sqlite3session_object_config(
+    session: *mut sqlite3_session,
+    op: c_int,
+    p_arg: *mut c_void,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3session_object_config_inner(session, op, p_arg) })
+}
+
+unsafe fn sqlite3session_enable_inner(session: *mut sqlite3_session, enable: c_int) -> c_int {
     if session.is_null() {
         return 0;
     }
@@ -808,13 +828,19 @@ pub unsafe extern "C" fn sqlite3session_enable(session: *mut sqlite3_session, en
     c_int::from(session.enabled)
 }
 
-/// Sets or queries the indirect-change flag (`sqlite3session_indirect`).
+/// Enables, disables or queries a session (`sqlite3session_enable`).
 ///
 /// # Safety
 ///
+/// Callers must uphold the inner contract.
+///
 /// `session` must be NULL or a live session.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_indirect(
+pub unsafe extern "C" fn sqlite3session_enable(session: *mut sqlite3_session, enable: c_int) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3session_enable_inner(session, enable) })
+}
+
+unsafe fn sqlite3session_indirect_inner(
     session: *mut sqlite3_session,
     indirect: c_int,
 ) -> c_int {
@@ -829,15 +855,22 @@ pub unsafe extern "C" fn sqlite3session_indirect(
     c_int::from(session.indirect)
 }
 
-/// Attaches one table, or every table when `z_tab` is NULL
-/// (`sqlite3session_attach`).
+/// Sets or queries the indirect-change flag (`sqlite3session_indirect`).
 ///
 /// # Safety
 ///
-/// `session` must be NULL or a live session; `z_tab` must be NULL or a valid C
-/// string.
+/// Callers must uphold the inner contract.
+///
+/// `session` must be NULL or a live session.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_attach(
+pub unsafe extern "C" fn sqlite3session_indirect(
+    session: *mut sqlite3_session,
+    indirect: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3session_indirect_inner(session, indirect) })
+}
+
+unsafe fn sqlite3session_attach_inner(
     session: *mut sqlite3_session,
     z_tab: *const c_char,
 ) -> c_int {
@@ -871,14 +904,24 @@ pub unsafe extern "C" fn sqlite3session_attach(
     SQLITE_OK
 }
 
-/// Sets a table filter (`sqlite3session_table_filter`).
+/// Attaches one table, or every table when `z_tab` is NULL
+/// (`sqlite3session_attach`).
 ///
 /// # Safety
 ///
-/// `session` must be NULL or a live session; `callback` must be NULL or a
-/// valid function pointer and `arg` must remain valid while registered.
+/// Callers must uphold the inner contract.
+///
+/// `session` must be NULL or a live session; `z_tab` must be NULL or a valid C
+/// string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_table_filter(
+pub unsafe extern "C" fn sqlite3session_attach(
+    session: *mut sqlite3_session,
+    z_tab: *const c_char,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3session_attach_inner(session, z_tab) })
+}
+
+unsafe fn sqlite3session_table_filter_inner(
     session: *mut sqlite3_session,
     callback: TableFilterCallback,
     arg: *mut c_void,
@@ -891,14 +934,24 @@ pub unsafe extern "C" fn sqlite3session_table_filter(
     session.filter = callback.map(|callback| (callback, arg));
 }
 
-/// Produces a changeset (`sqlite3session_changeset`).
+/// Sets a table filter (`sqlite3session_table_filter`).
 ///
 /// # Safety
 ///
-/// `session` must be NULL or a live session; `pn_changeset` and
-/// `pp_changeset` must be NULL or writable for `int` and `void*`.
+/// Callers must uphold the inner contract.
+///
+/// `session` must be NULL or a live session; `callback` must be NULL or a
+/// valid function pointer and `arg` must remain valid while registered.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_changeset(
+pub unsafe extern "C" fn sqlite3session_table_filter(
+    session: *mut sqlite3_session,
+    callback: TableFilterCallback,
+    arg: *mut c_void,
+) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3session_table_filter_inner(session, callback, arg) })
+}
+
+unsafe fn sqlite3session_changeset_inner(
     session: *mut sqlite3_session,
     pn_changeset: *mut c_int,
     pp_changeset: *mut *mut c_void,
@@ -935,13 +988,24 @@ pub unsafe extern "C" fn sqlite3session_changeset(
     SQLITE_OK
 }
 
-/// Produces a patchset (`sqlite3session_patchset`).
+/// Produces a changeset (`sqlite3session_changeset`).
 ///
 /// # Safety
 ///
-/// See [`sqlite3session_changeset`].
+/// Callers must uphold the inner contract.
+///
+/// `session` must be NULL or a live session; `pn_changeset` and
+/// `pp_changeset` must be NULL or writable for `int` and `void*`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_patchset(
+pub unsafe extern "C" fn sqlite3session_changeset(
+    session: *mut sqlite3_session,
+    pn_changeset: *mut c_int,
+    pp_changeset: *mut *mut c_void,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3session_changeset_inner(session, pn_changeset, pp_changeset) })
+}
+
+unsafe fn sqlite3session_patchset_inner(
     session: *mut sqlite3_session,
     pn_patchset: *mut c_int,
     pp_patchset: *mut *mut c_void,
@@ -978,13 +1042,23 @@ pub unsafe extern "C" fn sqlite3session_patchset(
     SQLITE_OK
 }
 
-/// Whether a session is empty (`sqlite3session_isempty`).
+/// Produces a patchset (`sqlite3session_patchset`).
 ///
 /// # Safety
 ///
-/// `session` must be NULL or a live session.
+/// Callers must uphold the inner contract.
+///
+/// See [`sqlite3session_changeset`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_isempty(session: *mut sqlite3_session) -> c_int {
+pub unsafe extern "C" fn sqlite3session_patchset(
+    session: *mut sqlite3_session,
+    pn_patchset: *mut c_int,
+    pp_patchset: *mut *mut c_void,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3session_patchset_inner(session, pn_patchset, pp_patchset) })
+}
+
+unsafe fn sqlite3session_isempty_inner(session: *mut sqlite3_session) -> c_int {
     if session.is_null() {
         return 1;
     }
@@ -992,13 +1066,19 @@ pub unsafe extern "C" fn sqlite3session_isempty(session: *mut sqlite3_session) -
     c_int::from(!session_has_rows(unsafe { &*session }))
 }
 
-/// Upper bound on the changeset size (`sqlite3session_changeset_size`).
+/// Whether a session is empty (`sqlite3session_isempty`).
 ///
 /// # Safety
 ///
+/// Callers must uphold the inner contract.
+///
 /// `session` must be NULL or a live session.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_changeset_size(session: *mut sqlite3_session) -> i64 {
+pub unsafe extern "C" fn sqlite3session_isempty(session: *mut sqlite3_session) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3session_isempty_inner(session) })
+}
+
+unsafe fn sqlite3session_changeset_size_inner(session: *mut sqlite3_session) -> i64 {
     if session.is_null() {
         return 0;
     }
@@ -1010,13 +1090,19 @@ pub unsafe extern "C" fn sqlite3session_changeset_size(session: *mut sqlite3_ses
     i64::try_from(generate_changeset(session, false).len()).unwrap_or(i64::MAX)
 }
 
-/// Heap memory attributed to a session (`sqlite3session_memory_used`).
+/// Upper bound on the changeset size (`sqlite3session_changeset_size`).
 ///
 /// # Safety
 ///
+/// Callers must uphold the inner contract.
+///
 /// `session` must be NULL or a live session.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_memory_used(session: *mut sqlite3_session) -> i64 {
+pub unsafe extern "C" fn sqlite3session_changeset_size(session: *mut sqlite3_session) -> i64 {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3session_changeset_size_inner(session) })
+}
+
+unsafe fn sqlite3session_memory_used_inner(session: *mut sqlite3_session) -> i64 {
     if session.is_null() {
         return 0;
     }
@@ -1024,19 +1110,19 @@ pub unsafe extern "C" fn sqlite3session_memory_used(session: *mut sqlite3_sessio
     session_memory_used(unsafe { &*session })
 }
 
-/// Compares a table in another database with the session
-/// (`sqlite3session_diff`).
-///
-/// Cross-database diffing is not implemented; returns `SQLITE_ERROR` with an
-/// explanatory message on the connection.
+/// Heap memory attributed to a session (`sqlite3session_memory_used`).
 ///
 /// # Safety
 ///
-/// `session` must be NULL or a live session; `from_db`, `z_tab`, `z_from`
-/// must be NULL or valid C strings; `pz_err_msg` must be NULL or writable for
-/// one pointer.
+/// Callers must uphold the inner contract.
+///
+/// `session` must be NULL or a live session.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_diff(
+pub unsafe extern "C" fn sqlite3session_memory_used(session: *mut sqlite3_session) -> i64 {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3session_memory_used_inner(session) })
+}
+
+unsafe fn sqlite3session_diff_inner(
     session: *mut sqlite3_session,
     _from_db: *const c_char,
     _z_tab: *const c_char,
@@ -1050,6 +1136,30 @@ pub unsafe extern "C" fn sqlite3session_diff(
     let db = unsafe { &mut *(*session).db };
     db.set_error(SQLITE_ERROR, "sqlite3session_diff is not supported");
     SQLITE_ERROR
+}
+
+/// Compares a table in another database with the session
+/// (`sqlite3session_diff`).
+///
+/// Cross-database diffing is not implemented; returns `SQLITE_ERROR` with an
+/// explanatory message on the connection.
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
+///
+/// `session` must be NULL or a live session; `from_db`, `z_tab`, `z_from`
+/// must be NULL or valid C strings; `pz_err_msg` must be NULL or writable for
+/// one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_diff(
+    session: *mut sqlite3_session,
+    _from_db: *const c_char,
+    _z_tab: *const c_char,
+    _z_from: *const c_char,
+    _pz_err_msg: *mut *mut c_char,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3session_diff_inner(session, _from_db, _z_tab, _z_from, _pz_err_msg) })
 }
 
 /***
@@ -1244,13 +1354,7 @@ pub unsafe extern "C" fn sqlite3changeset_start_v2(
     })
 }
 
-/// Advances a changeset iterator (`sqlite3changeset_next`).
-///
-/// # Safety
-///
-/// `iterator` must be NULL or a live changeset iterator.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_next(iterator: *mut sqlite3_changeset_iter) -> c_int {
+unsafe fn sqlite3changeset_next_inner(iterator: *mut sqlite3_changeset_iter) -> c_int {
     if iterator.is_null() {
         return SQLITE_MISUSE;
     }
@@ -1270,14 +1374,19 @@ pub unsafe extern "C" fn sqlite3changeset_next(iterator: *mut sqlite3_changeset_
     }
 }
 
-/// Describes the current change (`sqlite3changeset_op`).
+/// Advances a changeset iterator (`sqlite3changeset_next`).
 ///
 /// # Safety
 ///
-/// `iterator` must be NULL or a live iterator; every non-NULL output pointer
-/// must be writable for its type.
+/// Callers must uphold the inner contract.
+///
+/// `iterator` must be NULL or a live changeset iterator.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_op(
+pub unsafe extern "C" fn sqlite3changeset_next(iterator: *mut sqlite3_changeset_iter) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_next_inner(iterator) })
+}
+
+unsafe fn sqlite3changeset_op_inner(
     iterator: *mut sqlite3_changeset_iter,
     pz_tab: *mut *const c_char,
     pn_col: *mut c_int,
@@ -1311,15 +1420,26 @@ pub unsafe extern "C" fn sqlite3changeset_op(
     SQLITE_OK
 }
 
-/// Reports the primary-key columns of the current change
-/// (`sqlite3changeset_pk`).
+/// Describes the current change (`sqlite3changeset_op`).
 ///
 /// # Safety
 ///
-/// `iterator` must be NULL or a live iterator; `pab_pk` and `pn_col` must be
-/// NULL or writable for a pointer and an int.
+/// Callers must uphold the inner contract.
+///
+/// `iterator` must be NULL or a live iterator; every non-NULL output pointer
+/// must be writable for its type.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_pk(
+pub unsafe extern "C" fn sqlite3changeset_op(
+    iterator: *mut sqlite3_changeset_iter,
+    pz_tab: *mut *const c_char,
+    pn_col: *mut c_int,
+    p_op: *mut c_int,
+    pb_indirect: *mut c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_op_inner(iterator, pz_tab, pn_col, p_op, pb_indirect) })
+}
+
+unsafe fn sqlite3changeset_pk_inner(
     iterator: *mut sqlite3_changeset_iter,
     pab_pk: *mut *mut u8,
     pn_col: *mut c_int,
@@ -1343,14 +1463,25 @@ pub unsafe extern "C" fn sqlite3changeset_pk(
     SQLITE_OK
 }
 
-/// Reads an old.* value from the current change (`sqlite3changeset_old`).
+/// Reports the primary-key columns of the current change
+/// (`sqlite3changeset_pk`).
 ///
 /// # Safety
 ///
-/// `iterator` must be NULL or a live iterator; `pp_value` must be NULL or
-/// writable for one pointer.
+/// Callers must uphold the inner contract.
+///
+/// `iterator` must be NULL or a live iterator; `pab_pk` and `pn_col` must be
+/// NULL or writable for a pointer and an int.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_old(
+pub unsafe extern "C" fn sqlite3changeset_pk(
+    iterator: *mut sqlite3_changeset_iter,
+    pab_pk: *mut *mut u8,
+    pn_col: *mut c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_pk_inner(iterator, pab_pk, pn_col) })
+}
+
+unsafe fn sqlite3changeset_old_inner(
     iterator: *mut sqlite3_changeset_iter,
     index: c_int,
     pp_value: *mut *mut sqlite3_value,
@@ -1383,14 +1514,24 @@ pub unsafe extern "C" fn sqlite3changeset_old(
     SQLITE_OK
 }
 
-/// Reads a new.* value from the current change (`sqlite3changeset_new`).
+/// Reads an old.* value from the current change (`sqlite3changeset_old`).
 ///
 /// # Safety
+///
+/// Callers must uphold the inner contract.
 ///
 /// `iterator` must be NULL or a live iterator; `pp_value` must be NULL or
 /// writable for one pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_new(
+pub unsafe extern "C" fn sqlite3changeset_old(
+    iterator: *mut sqlite3_changeset_iter,
+    index: c_int,
+    pp_value: *mut *mut sqlite3_value,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_old_inner(iterator, index, pp_value) })
+}
+
+unsafe fn sqlite3changeset_new_inner(
     iterator: *mut sqlite3_changeset_iter,
     index: c_int,
     pp_value: *mut *mut sqlite3_value,
@@ -1423,14 +1564,24 @@ pub unsafe extern "C" fn sqlite3changeset_new(
     SQLITE_OK
 }
 
-/// Reads a conflicting-row value (`sqlite3changeset_conflict`).
+/// Reads a new.* value from the current change (`sqlite3changeset_new`).
 ///
 /// # Safety
+///
+/// Callers must uphold the inner contract.
 ///
 /// `iterator` must be NULL or a live iterator; `pp_value` must be NULL or
 /// writable for one pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_conflict(
+pub unsafe extern "C" fn sqlite3changeset_new(
+    iterator: *mut sqlite3_changeset_iter,
+    index: c_int,
+    pp_value: *mut *mut sqlite3_value,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_new_inner(iterator, index, pp_value) })
+}
+
+unsafe fn sqlite3changeset_conflict_inner(
     iterator: *mut sqlite3_changeset_iter,
     index: c_int,
     pp_value: *mut *mut sqlite3_value,
@@ -1462,15 +1613,24 @@ pub unsafe extern "C" fn sqlite3changeset_conflict(
     SQLITE_OK
 }
 
-/// Number of foreign-key violations during apply
-/// (`sqlite3changeset_fk_conflicts`).
+/// Reads a conflicting-row value (`sqlite3changeset_conflict`).
 ///
 /// # Safety
 ///
-/// `iterator` must be NULL or a live iterator; `pn_out` must be NULL or
-/// writable for an int.
+/// Callers must uphold the inner contract.
+///
+/// `iterator` must be NULL or a live iterator; `pp_value` must be NULL or
+/// writable for one pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_fk_conflicts(
+pub unsafe extern "C" fn sqlite3changeset_conflict(
+    iterator: *mut sqlite3_changeset_iter,
+    index: c_int,
+    pp_value: *mut *mut sqlite3_value,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_conflict_inner(iterator, index, pp_value) })
+}
+
+unsafe fn sqlite3changeset_fk_conflicts_inner(
     iterator: *mut sqlite3_changeset_iter,
     pn_out: *mut c_int,
 ) -> c_int {
@@ -1487,20 +1647,43 @@ pub unsafe extern "C" fn sqlite3changeset_fk_conflicts(
     SQLITE_OK
 }
 
-/// Destroys a changeset iterator (`sqlite3changeset_finalize`).
+/// Number of foreign-key violations during apply
+/// (`sqlite3changeset_fk_conflicts`).
 ///
 /// # Safety
 ///
-/// `iterator` must be NULL or an iterator from [`sqlite3changeset_start`] that
-/// has not been finalized.
+/// Callers must uphold the inner contract.
+///
+/// `iterator` must be NULL or a live iterator; `pn_out` must be NULL or
+/// writable for an int.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_finalize(iterator: *mut sqlite3_changeset_iter) -> c_int {
+pub unsafe extern "C" fn sqlite3changeset_fk_conflicts(
+    iterator: *mut sqlite3_changeset_iter,
+    pn_out: *mut c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_fk_conflicts_inner(iterator, pn_out) })
+}
+
+unsafe fn sqlite3changeset_finalize_inner(iterator: *mut sqlite3_changeset_iter) -> c_int {
     if iterator.is_null() {
         return SQLITE_OK;
     }
     // SAFETY: iterator came from Box::into_raw and is finalized once.
     let iterator = unsafe { Box::from_raw(iterator) };
     iterator.error
+}
+
+/// Destroys a changeset iterator (`sqlite3changeset_finalize`).
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
+///
+/// `iterator` must be NULL or an iterator from [`sqlite3changeset_start`] that
+/// has not been finalized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changeset_finalize(iterator: *mut sqlite3_changeset_iter) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_finalize_inner(iterator) })
 }
 
 /// Allocates and copies `bytes` for a changeset output parameter.
@@ -1612,15 +1795,7 @@ fn sql_error(db: &mut sqlite3, err: &EngineError) -> c_int {
     db.set_engine_error(err)
 }
 
-/// Applies a changeset or patchset to a database (`sqlite3changeset_apply`).
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `p_changeset` must point to
-/// `n_changeset` readable bytes; `x_filter` and `x_conflict` must be NULL or
-/// valid function pointers and `p_ctx` must remain valid during the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_apply(
+unsafe fn sqlite3changeset_apply_inner(
     db: *mut sqlite3,
     n_changeset: c_int,
     p_changeset: *mut c_void,
@@ -1646,15 +1821,31 @@ pub unsafe extern "C" fn sqlite3changeset_apply(
     }
 }
 
-/// Applies a changeset with flags and optional rebase output
-/// (`sqlite3changeset_apply_v2`).
+/// Applies a changeset or patchset to a database (`sqlite3changeset_apply`).
 ///
 /// # Safety
 ///
-/// See [`sqlite3changeset_apply`].
+/// Callers must uphold the inner contract.
+///
+/// `db` must be NULL or a live connection; `p_changeset` must point to
+/// `n_changeset` readable bytes; `x_filter` and `x_conflict` must be NULL or
+/// valid function pointers and `p_ctx` must remain valid during the call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changeset_apply(
+    db: *mut sqlite3,
+    n_changeset: c_int,
+    p_changeset: *mut c_void,
+    x_filter: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int>,
+    x_conflict: Option<
+        unsafe extern "C" fn(*mut c_void, c_int, *mut sqlite3_changeset_iter) -> c_int,
+    >,
+    p_ctx: *mut c_void,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_apply_inner(db, n_changeset, p_changeset, x_filter, x_conflict, p_ctx) })
+}
+
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn sqlite3changeset_apply_v2(
+unsafe fn sqlite3changeset_apply_v2_inner(
     db: *mut sqlite3,
     n_changeset: c_int,
     p_changeset: *mut c_void,
@@ -1897,18 +2088,34 @@ pub unsafe extern "C" fn sqlite3changeset_apply_v2(
     SQLITE_OK
 }
 
-/// Applies a changeset with an iterator filter (`sqlite3changeset_apply_v3`).
-///
-/// The iterator-filter variant falls back to the table filter form when
-/// `x_filter` is NULL; otherwise each change is forwarded to `x_filter` as a
-/// one-change iterator.
+/// Applies a changeset with flags and optional rebase output
+/// (`sqlite3changeset_apply_v2`).
 ///
 /// # Safety
+///
+/// Callers must uphold the inner contract.
 ///
 /// See [`sqlite3changeset_apply`].
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn sqlite3changeset_apply_v3(
+pub unsafe extern "C" fn sqlite3changeset_apply_v2(
+    db: *mut sqlite3,
+    n_changeset: c_int,
+    p_changeset: *mut c_void,
+    x_filter: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int>,
+    x_conflict: Option<
+        unsafe extern "C" fn(*mut c_void, c_int, *mut sqlite3_changeset_iter) -> c_int,
+    >,
+    p_ctx: *mut c_void,
+    pp_rebase: *mut *mut c_void,
+    pn_rebase: *mut c_int,
+    flags: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_apply_v2_inner(db, n_changeset, p_changeset, x_filter, x_conflict, p_ctx, pp_rebase, pn_rebase, flags) })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn sqlite3changeset_apply_v3_inner(
     db: *mut sqlite3,
     n_changeset: c_int,
     p_changeset: *mut c_void,
@@ -2027,14 +2234,38 @@ pub unsafe extern "C" fn sqlite3changeset_apply_v3(
     }
 }
 
-/// Inverts a changeset (`sqlite3changeset_invert`).
+/// Applies a changeset with an iterator filter (`sqlite3changeset_apply_v3`).
+///
+/// The iterator-filter variant falls back to the table filter form when
+/// `x_filter` is NULL; otherwise each change is forwarded to `x_filter` as a
+/// one-change iterator.
 ///
 /// # Safety
 ///
-/// `in_changeset` must point to `n_in` readable bytes; `pn_out` and `p_out`
-/// must be NULL or writable.
+/// Callers must uphold the inner contract.
+///
+/// See [`sqlite3changeset_apply`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_invert(
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sqlite3changeset_apply_v3(
+    db: *mut sqlite3,
+    n_changeset: c_int,
+    p_changeset: *mut c_void,
+    x_filter: Option<
+        unsafe extern "C" fn(*mut c_void, *mut sqlite3_changeset_iter) -> c_int,
+    >,
+    x_conflict: Option<
+        unsafe extern "C" fn(*mut c_void, c_int, *mut sqlite3_changeset_iter) -> c_int,
+    >,
+    p_ctx: *mut c_void,
+    pp_rebase: *mut *mut c_void,
+    pn_rebase: *mut c_int,
+    flags: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_apply_v3_inner(db, n_changeset, p_changeset, x_filter, x_conflict, p_ctx, pp_rebase, pn_rebase, flags) })
+}
+
+unsafe fn sqlite3changeset_invert_inner(
     n_in: c_int,
     in_changeset: *mut c_void,
     pn_out: *mut c_int,
@@ -2083,16 +2314,25 @@ pub unsafe extern "C" fn sqlite3changeset_invert(
     allocate_changeset(&out, pn_out, p_out)
 }
 
-/// Configures the session extension (`sqlite3session_config`).
-///
-/// Only [`SQLITE_SESSION_CONFIG_STRMSIZE`] is defined; the streaming chunk
-/// size is accepted and recorded.
+/// Inverts a changeset (`sqlite3changeset_invert`).
 ///
 /// # Safety
 ///
-/// `p_arg` must be NULL or point to a readable `int`.
+/// Callers must uphold the inner contract.
+///
+/// `in_changeset` must point to `n_in` readable bytes; `pn_out` and `p_out`
+/// must be NULL or writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3session_config(op: c_int, p_arg: *mut c_void) -> c_int {
+pub unsafe extern "C" fn sqlite3changeset_invert(
+    n_in: c_int,
+    in_changeset: *mut c_void,
+    pn_out: *mut c_int,
+    p_out: *mut *mut c_void,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3changeset_invert_inner(n_in, in_changeset, pn_out, p_out) })
+}
+
+unsafe fn sqlite3session_config_inner(op: c_int, p_arg: *mut c_void) -> c_int {
     if op != SQLITE_SESSION_CONFIG_STRMSIZE {
         return SQLITE_ERROR;
     }
@@ -2105,6 +2345,21 @@ pub unsafe extern "C" fn sqlite3session_config(op: c_int, p_arg: *mut c_void) ->
         STRM_SIZE.store(value, std::sync::atomic::Ordering::Relaxed);
     }
     SQLITE_OK
+}
+
+/// Configures the session extension (`sqlite3session_config`).
+///
+/// Only [`SQLITE_SESSION_CONFIG_STRMSIZE`] is defined; the streaming chunk
+/// size is accepted and recorded.
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
+///
+/// `p_arg` must be NULL or point to a readable `int`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3session_config(op: c_int, p_arg: *mut c_void) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3session_config_inner(op, p_arg) })
 }
 
 static STRM_SIZE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(4096);
