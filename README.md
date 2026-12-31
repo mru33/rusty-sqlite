@@ -1,5 +1,3 @@
-_Notes from the Author_: I'm just a dad trying to provide for my family and build interesting projects in my spare time. If you enjoy this and want to see what I make next, I'd really appreciate your support on Patreon: [https://www.patreon.com/cw/ControlledIntelligence], or via a one-time donation on Revolut [https://revolut.me/mru333]. Thank you!
-
 # rusty-sqlite
 
 A SQLite-compatible embedded database engine in Rust.
@@ -11,6 +9,8 @@ SQLite is the executable specification: a feature is accepted only when a differ
 - **Zero dependencies & zero `unsafe` in the engine** — the C ABI lives in an isolated `crates/rusty-sqlite-ffi` crate.
 - **~1.7× faster overall than the bundled sqlite3 CLI** on the 100k-row analytical benchmark suite (aggregate time ~0.59×; GROUP BY / ORDER BY / offset queries 2.3–2.8× faster).
 - **98.7% SQLite 3.55.0 name-surface parity** and **308/308** `sqlite3_*` C symbols exported, with 439+ unit tests and differential oracle tests.
+
+_Notes from the Author_: I'm just a dad trying to provide for my family and build interesting projects in my spare time. If you enjoy this and want to see what I make next, I'd really appreciate your support on Patreon: [https://www.patreon.com/cw/ControlledIntelligence], or via a one-time donation on Revolut [https://revolut.me/mru333]. Thank you!
 
 ## Guarantees
 
