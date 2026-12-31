@@ -252,20 +252,7 @@ pub struct PreupdateHook {
     pub(crate) arg: *mut c_void,
 }
 
-/// Registers the update hook (`sqlite3_update_hook`).
-///
-/// Returns the previous hook argument, or NULL. The callback runs for every
-/// inserted, updated or deleted row of a rowid table, with the operation
-/// code, the database and table names and the rowid (after an update). As in
-/// SQLite it does not run for WITHOUT ROWID tables, nor for rows removed by an
-/// `ON CONFLICT REPLACE` conflict.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
-/// function pointer and `arg` must remain valid while registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_update_hook(
+unsafe fn sqlite3_update_hook_inner(
     db: *mut sqlite3,
     callback: Option<UpdateCallback>,
     arg: *mut c_void,
@@ -286,15 +273,31 @@ pub unsafe extern "C" fn sqlite3_update_hook(
     previous
 }
 
-/// Registers the commit hook (`sqlite3_commit_hook`).
+/// Registers the update hook (`sqlite3_update_hook`).
 ///
-/// Returns the previous hook argument, or NULL.
+/// Returns the previous hook argument, or NULL. The callback runs for every
+/// inserted, updated or deleted row of a rowid table, with the operation
+/// code, the database and table names and the rowid (after an update). As in
+/// SQLite it does not run for WITHOUT ROWID tables, nor for rows removed by an
+/// `ON CONFLICT REPLACE` conflict.
 ///
 /// # Safety
 ///
-/// See [`sqlite3_update_hook`].
+/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
+/// function pointer and `arg` must remain valid while registered.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_commit_hook(
+pub unsafe extern "C" fn sqlite3_update_hook(
+    db: *mut sqlite3,
+    callback: Option<UpdateCallback>,
+    arg: *mut c_void,
+) -> *mut c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_update_hook_inner(db, callback, arg)
+    })
+}
+
+unsafe fn sqlite3_commit_hook_inner(
     db: *mut sqlite3,
     callback: Option<CommitCallback>,
     arg: *mut c_void,
@@ -315,15 +318,26 @@ pub unsafe extern "C" fn sqlite3_commit_hook(
     previous
 }
 
-/// Registers the rollback hook (`sqlite3_rollback_hook`).
+/// Registers the commit hook (`sqlite3_commit_hook`).
 ///
 /// Returns the previous hook argument, or NULL.
 ///
 /// # Safety
 ///
 /// See [`sqlite3_update_hook`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_rollback_hook(
+pub unsafe extern "C" fn sqlite3_commit_hook(
+    db: *mut sqlite3,
+    callback: Option<CommitCallback>,
+    arg: *mut c_void,
+) -> *mut c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_commit_hook_inner(db, callback, arg)
+    })
+}
+
+unsafe fn sqlite3_rollback_hook_inner(
     db: *mut sqlite3,
     callback: Option<RollbackCallback>,
     arg: *mut c_void,
@@ -344,15 +358,26 @@ pub unsafe extern "C" fn sqlite3_rollback_hook(
     previous
 }
 
-/// Registers the WAL hook (`sqlite3_wal_hook`).
+/// Registers the rollback hook (`sqlite3_rollback_hook`).
 ///
 /// Returns the previous hook argument, or NULL.
 ///
 /// # Safety
 ///
 /// See [`sqlite3_update_hook`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_wal_hook(
+pub unsafe extern "C" fn sqlite3_rollback_hook(
+    db: *mut sqlite3,
+    callback: Option<RollbackCallback>,
+    arg: *mut c_void,
+) -> *mut c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_rollback_hook_inner(db, callback, arg)
+    })
+}
+
+unsafe fn sqlite3_wal_hook_inner(
     db: *mut sqlite3,
     callback: Option<WalCallback>,
     arg: *mut c_void,
@@ -373,15 +398,26 @@ pub unsafe extern "C" fn sqlite3_wal_hook(
     previous
 }
 
-/// Registers the pre-update hook (`sqlite3_preupdate_hook`).
+/// Registers the WAL hook (`sqlite3_wal_hook`).
 ///
 /// Returns the previous hook argument, or NULL.
 ///
 /// # Safety
 ///
 /// See [`sqlite3_update_hook`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_preupdate_hook(
+pub unsafe extern "C" fn sqlite3_wal_hook(
+    db: *mut sqlite3,
+    callback: Option<WalCallback>,
+    arg: *mut c_void,
+) -> *mut c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_wal_hook_inner(db, callback, arg)
+    })
+}
+
+unsafe fn sqlite3_preupdate_hook_inner(
     db: *mut sqlite3,
     callback: Option<PreupdateCallback>,
     arg: *mut c_void,
@@ -402,15 +438,26 @@ pub unsafe extern "C" fn sqlite3_preupdate_hook(
     previous
 }
 
-/// Number of columns in the row being changed (`sqlite3_preupdate_count`).
+/// Registers the pre-update hook (`sqlite3_preupdate_hook`).
 ///
-/// Returns 0 when no pre-update callback is running.
+/// Returns the previous hook argument, or NULL.
 ///
 /// # Safety
 ///
-/// `db` must be the connection passed to the running callback.
+/// See [`sqlite3_update_hook`].
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_preupdate_count(_db: *mut sqlite3) -> c_int {
+pub unsafe extern "C" fn sqlite3_preupdate_hook(
+    db: *mut sqlite3,
+    callback: Option<PreupdateCallback>,
+    arg: *mut c_void,
+) -> *mut c_void {
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        sqlite3_preupdate_hook_inner(db, callback, arg)
+    })
+}
+
+unsafe fn sqlite3_preupdate_count_inner(_db: *mut sqlite3) -> c_int {
     let state = preupdate_state();
     if state.is_null() {
         return 0;
@@ -418,6 +465,28 @@ pub unsafe extern "C" fn sqlite3_preupdate_count(_db: *mut sqlite3) -> c_int {
     // SAFETY: the pointer is valid until the callback that set it returns.
     let state = unsafe { &*state };
     c_int::try_from(state.old.len().max(state.new.len())).unwrap_or(c_int::MAX)
+}
+
+/// Number of columns in the row being changed (`sqlite3_preupdate_count`).
+///
+/// Returns 0 when no pre-update callback is running.
+///
+/// # Safety
+///
+/// `db` must be the connection passed to the running callback.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_preupdate_count(_db: *mut sqlite3) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_preupdate_count_inner(_db) })
+}
+
+unsafe fn sqlite3_preupdate_depth_inner(_db: *mut sqlite3) -> c_int {
+    let state = preupdate_state();
+    if state.is_null() {
+        return 0;
+    }
+    // SAFETY: the pointer is valid until the callback that set it returns.
+    unsafe { &*state }.depth
 }
 
 /// Trigger/foreign-key depth of the running callback
@@ -428,27 +497,13 @@ pub unsafe extern "C" fn sqlite3_preupdate_count(_db: *mut sqlite3) -> c_int {
 /// # Safety
 ///
 /// `db` must be the connection passed to the running callback.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_preupdate_depth(_db: *mut sqlite3) -> c_int {
-    let state = preupdate_state();
-    if state.is_null() {
-        return 0;
-    }
-    // SAFETY: the pointer is valid until the callback that set it returns.
-    unsafe { &*state }.depth
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_preupdate_depth_inner(_db) })
 }
 
-/// Column of the row before the change (`sqlite3_preupdate_old`).
-///
-/// Only meaningful in an UPDATE or DELETE callback; the returned value is
-/// valid until the callback returns.
-///
-/// # Safety
-///
-/// `db` must be the connection passed to the running callback and `slot`
-/// must be writable for one pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_preupdate_old(
+unsafe fn sqlite3_preupdate_old_inner(
     _db: *mut sqlite3,
     index: c_int,
     slot: *mut *mut sqlite3_value,
@@ -470,17 +525,28 @@ pub unsafe extern "C" fn sqlite3_preupdate_old(
     SQLITE_OK
 }
 
-/// Column of the row after the change (`sqlite3_preupdate_new`).
+/// Column of the row before the change (`sqlite3_preupdate_old`).
 ///
-/// Only meaningful in an INSERT or UPDATE callback; the returned value is
+/// Only meaningful in an UPDATE or DELETE callback; the returned value is
 /// valid until the callback returns.
 ///
 /// # Safety
 ///
 /// `db` must be the connection passed to the running callback and `slot`
 /// must be writable for one pointer.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_preupdate_new(
+pub unsafe extern "C" fn sqlite3_preupdate_old(
+    _db: *mut sqlite3,
+    index: c_int,
+    slot: *mut *mut sqlite3_value,
+) -> c_int {
+    crate::ffi_catch_unwind(SQLITE_ERROR, || unsafe {
+        sqlite3_preupdate_old_inner(_db, index, slot)
+    })
+}
+
+unsafe fn sqlite3_preupdate_new_inner(
     _db: *mut sqlite3,
     index: c_int,
     slot: *mut *mut sqlite3_value,
@@ -502,6 +568,32 @@ pub unsafe extern "C" fn sqlite3_preupdate_new(
     SQLITE_OK
 }
 
+/// Column of the row after the change (`sqlite3_preupdate_new`).
+///
+/// Only meaningful in an INSERT or UPDATE callback; the returned value is
+/// valid until the callback returns.
+///
+/// # Safety
+///
+/// `db` must be the connection passed to the running callback and `slot`
+/// must be writable for one pointer.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_preupdate_new(
+    _db: *mut sqlite3,
+    index: c_int,
+    slot: *mut *mut sqlite3_value,
+) -> c_int {
+    crate::ffi_catch_unwind(SQLITE_ERROR, || unsafe {
+        sqlite3_preupdate_new_inner(_db, index, slot)
+    })
+}
+
+unsafe fn sqlite3_preupdate_blobwrite_inner(db: *mut sqlite3) -> c_int {
+    let _ = db;
+    -1
+}
+
 /// Column written by `sqlite3_blob_write` (`sqlite3_preupdate_blobwrite`).
 ///
 /// This implementation writes blobs with ordinary UPDATE statements, so the
@@ -511,25 +603,13 @@ pub unsafe extern "C" fn sqlite3_preupdate_new(
 /// # Safety
 ///
 /// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_preupdate_blobwrite(db: *mut sqlite3) -> c_int {
-    let _ = db;
-    -1
+    crate::ffi_catch_unwind(-1, || unsafe { sqlite3_preupdate_blobwrite_inner(db) })
 }
 
-/// Registers a trace callback (`sqlite3_trace_v2`).
-///
-/// The callback receives the events selected by `mask` ([`SQLITE_TRACE_STMT`],
-/// [`SQLITE_TRACE_PROFILE`], [`SQLITE_TRACE_ROW`], [`SQLITE_TRACE_CLOSE`]). A
-/// NULL callback or an empty mask removes it. Returns `SQLITE_OK` (and
-/// `SQLITE_MISUSE` for a NULL connection), as SQLite documents.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
-/// function pointer and `arg` must stay valid while it is registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_trace_v2(
+unsafe fn sqlite3_trace_v2_inner(
     db: *mut sqlite3,
     mask: u32,
     callback: Option<TraceCallback>,
@@ -547,16 +627,31 @@ pub unsafe extern "C" fn sqlite3_trace_v2(
     SQLITE_OK
 }
 
-/// Sets the WAL auto-checkpoint threshold in pages (`sqlite3_wal_autocheckpoint`).
+/// Registers a trace callback (`sqlite3_trace_v2`).
 ///
-/// Like SQLite, this replaces any registered WAL hook with the built-in
-/// automatic checkpoint behaviour; a threshold of 0 or less disables it.
+/// The callback receives the events selected by `mask` ([`SQLITE_TRACE_STMT`],
+/// [`SQLITE_TRACE_PROFILE`], [`SQLITE_TRACE_ROW`], [`SQLITE_TRACE_CLOSE`]). A
+/// NULL callback or an empty mask removes it. Returns `SQLITE_OK` (and
+/// `SQLITE_MISUSE` for a NULL connection), as SQLite documents.
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection.
+/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
+/// function pointer and `arg` must stay valid while it is registered.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_wal_autocheckpoint(db: *mut sqlite3, n: c_int) -> c_int {
+pub unsafe extern "C" fn sqlite3_trace_v2(
+    db: *mut sqlite3,
+    mask: u32,
+    callback: Option<TraceCallback>,
+    arg: *mut c_void,
+) -> c_int {
+    crate::ffi_catch_unwind(SQLITE_ERROR, || unsafe {
+        sqlite3_trace_v2_inner(db, mask, callback, arg)
+    })
+}
+
+unsafe fn sqlite3_wal_autocheckpoint_inner(db: *mut sqlite3, n: c_int) -> c_int {
     if db.is_null() {
         return SQLITE_MISUSE;
     }
@@ -571,6 +666,22 @@ pub unsafe extern "C" fn sqlite3_wal_autocheckpoint(db: *mut sqlite3, n: c_int) 
     SQLITE_OK
 }
 
+/// Sets the WAL auto-checkpoint threshold in pages (`sqlite3_wal_autocheckpoint`).
+///
+/// Like SQLite, this replaces any registered WAL hook with the built-in
+/// automatic checkpoint behaviour; a threshold of 0 or less disables it.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_wal_autocheckpoint(db: *mut sqlite3, n: c_int) -> c_int {
+    crate::ffi_catch_unwind(SQLITE_ERROR, || unsafe {
+        sqlite3_wal_autocheckpoint_inner(db, n)
+    })
+}
+
 /// Checkpoint mode: do not wait for readers (`sqlite3_wal_checkpoint_v2`).
 pub const SQLITE_CHECKPOINT_PASSIVE: c_int = 0;
 /// Checkpoint mode: wait for readers and writers.
@@ -582,20 +693,7 @@ pub const SQLITE_CHECKPOINT_TRUNCATE: c_int = 3;
 /// Checkpoint mode: checkpoint nothing, only report the counts.
 pub const SQLITE_CHECKPOINT_NOOP: c_int = 4;
 
-/// Checkpoints a WAL database (`sqlite3_wal_checkpoint_v2`).
-///
-/// Calls the pager's real checkpoint, which writes every committed frame
-/// back and restarts the log, so RESTART and TRUNCATE are satisfied and
-/// PASSIVE/FULL are accepted with that same effect. `pn_log` receives the
-/// log size in frames before the checkpoint and `pn_ckpt` the number of
-/// frames checkpointed; both are -1 when the database is not in WAL mode.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `z_db` must be NULL or a valid
-/// NUL-terminated string; `pn_log` and `pn_ckpt` must be NULL or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_wal_checkpoint_v2(
+unsafe fn sqlite3_wal_checkpoint_v2_inner(
     db: *mut sqlite3,
     z_db: *const c_char,
     mode: c_int,
@@ -666,14 +764,47 @@ pub unsafe extern "C" fn sqlite3_wal_checkpoint_v2(
     }
 }
 
+/// Checkpoints a WAL database (`sqlite3_wal_checkpoint_v2`).
+///
+/// Calls the pager's real checkpoint, which writes every committed frame
+/// back and restarts the log, so RESTART and TRUNCATE are satisfied and
+/// PASSIVE/FULL are accepted with that same effect. `pn_log` receives the
+/// log size in frames before the checkpoint and `pn_ckpt` the number of
+/// frames checkpointed; both are -1 when the database is not in WAL mode.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `z_db` must be NULL or a valid
+/// NUL-terminated string; `pn_log` and `pn_ckpt` must be NULL or writable.
+/// Callers must uphold the inner contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_wal_checkpoint_v2(
+    db: *mut sqlite3,
+    z_db: *const c_char,
+    mode: c_int,
+    pn_log: *mut c_int,
+    pn_ckpt: *mut c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(SQLITE_ERROR, || unsafe {
+        sqlite3_wal_checkpoint_v2_inner(db, z_db, mode, pn_log, pn_ckpt)
+    })
+}
+
+unsafe fn sqlite3_wal_checkpoint_inner(db: *mut sqlite3, z_db: *const c_char) -> c_int {
+    // SAFETY: forwarded contract from the caller.
+    unsafe { sqlite3_wal_checkpoint_v2(db, z_db, 0, core::ptr::null_mut(), core::ptr::null_mut()) }
+}
+
 /// Checkpoints a WAL database (`sqlite3_wal_checkpoint`).
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection and `z_db` must be NULL or a valid
 /// NUL-terminated string.
+/// Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_wal_checkpoint(db: *mut sqlite3, z_db: *const c_char) -> c_int {
-    // SAFETY: forwarded contract from the caller.
-    unsafe { sqlite3_wal_checkpoint_v2(db, z_db, 0, core::ptr::null_mut(), core::ptr::null_mut()) }
+    crate::ffi_catch_unwind(SQLITE_ERROR, || unsafe {
+        sqlite3_wal_checkpoint_inner(db, z_db)
+    })
 }
