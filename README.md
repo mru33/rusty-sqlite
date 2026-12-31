@@ -1,4 +1,4 @@
-_Notes from the Author_: I'm just a dad trying to provide for my family and build interesting projects in my spare time. If you enjoy this and want to see what I make next, I'd really appreciate your support on Patreon: [https://www.patreon.com/cw/ControlledIntelligence], or via a one-time-donation on Revolut [https://revolut.me/mru333]. Thank you!
+_Notes from the Author_: I'm just a dad trying to provide for my family and build interesting projects in my spare time. If you enjoy this and want to see what I make next, I'd really appreciate your support on Patreon: [https://www.patreon.com/cw/ControlledIntelligence], or via a one-time donation on Revolut [https://revolut.me/mru333]. Thank you!
 
 # rusty-sqlite
 
