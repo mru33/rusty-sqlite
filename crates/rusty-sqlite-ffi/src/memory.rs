@@ -187,9 +187,18 @@ pub(crate) fn free_raw(pointer: *mut c_void) {
 ///
 /// `pointer` must be NULL or a pointer returned by this crate that has not
 /// been freed yet.
+/// Panic-guarded `sqlite3_free` entry point. A Rust panic from the engine is
+/// converted to `ptr::null_mut()` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// `pointer` must be NULL or a live allocation from the `sqlite3_malloc`
+/// family.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_free(pointer: *mut c_void) {
-    free_raw(pointer);
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        free_raw(pointer)
+    })
 }
 
 /// Allocates `n` bytes (`sqlite3_malloc`).
@@ -233,18 +242,27 @@ pub unsafe extern "C" fn sqlite3_malloc64(n: u64) -> *mut c_void {
 ///
 /// `pointer` must be NULL or a live allocation from the `sqlite3_malloc`
 /// family.
+/// Panic-guarded `sqlite3_realloc` entry point. A Rust panic from the engine is
+/// converted to `ptr::null_mut()` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// `pointer` must be NULL or a live allocation from the `sqlite3_malloc`
+/// family.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_realloc(pointer: *mut c_void, n: c_int) -> *mut c_void {
-    if pointer.is_null() {
-        // SAFETY: forwarded contract; allocation is independent of a buffer.
-        return unsafe { sqlite3_malloc(n) };
-    }
-    if n <= 0 {
-        free_raw(pointer);
-        return ptr::null_mut();
-    }
-    // SAFETY: pointer is a live allocation per the caller contract.
-    unsafe { realloc_raw(pointer, n as usize) }
+    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
+        if pointer.is_null() {
+            // SAFETY: forwarded contract; allocation is independent of a buffer.
+            return unsafe { sqlite3_malloc(n) };
+        }
+        if n <= 0 {
+            free_raw(pointer);
+            return ptr::null_mut();
+        }
+        // SAFETY: pointer is a live allocation per the caller contract.
+        unsafe { realloc_raw(pointer, n as usize) }
+    })
 }
 
 /// Resizes an allocation with a 64-bit size (`sqlite3_realloc64`).

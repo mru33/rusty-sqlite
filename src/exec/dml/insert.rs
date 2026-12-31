@@ -172,6 +172,9 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
     let input_rows = insert_input_rows(pager, insert, target_indices.len())?;
 
+    // Pre-compute default values once; they are table-level and do not change per row.
+    let precomputed_defaults = default_values(&def)?;
+
     let event = TriggerEvent::Insert;
     trigger::ensure_autoinc_counters(pager, &table_name, &trigger::Event::Insert)?;
     let before = trigger::has(pager, &table_name, TriggerTiming::Before, &event)?;
@@ -188,7 +191,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             ));
         }
 
-        let mut values = default_values(&def)?;
+        let mut values = precomputed_defaults.clone();
         let mut explicit_rowid = None;
         // A column named twice keeps its first value; the rowid (or its
         // alias) keeps the last.

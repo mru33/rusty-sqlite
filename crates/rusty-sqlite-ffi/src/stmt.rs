@@ -1154,8 +1154,29 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
 ///
 /// `stmt` must be NULL or a pointer from `sqlite3_prepare_v2` that has not
 /// been finalized yet.
+/// Panic-guarded `sqlite3_finalize` entry point. A Rust panic from the engine is
+/// converted to `SQLITE_OK` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
+    crate::ffi_catch_unwind(SQLITE_OK, || unsafe {
+        sqlite3_finalize_inner(stmt)
+    })
+}
+
+/// Destroys a prepared statement (`sqlite3_finalize`).
+///
+/// Returns the statement's last result code, or `SQLITE_OK`. A NULL handle is
+/// accepted and returns `SQLITE_OK`.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a pointer from `sqlite3_prepare_v2` that has not
+/// been finalized yet.
+unsafe fn sqlite3_finalize_inner(stmt: *mut sqlite3_stmt) -> c_int {
     if stmt.is_null() {
         return SQLITE_OK;
     }
