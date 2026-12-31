@@ -852,7 +852,9 @@ pub unsafe extern "C" fn sqlite3_prepare16(
     pz_tail: *mut *const c_void,
 ) -> c_int {
     // SAFETY: forwarded contract from the caller.
-    unsafe { prepare16(db, z_sql, n_byte, pp_stmt, pz_tail) }
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        prepare16(db, z_sql, n_byte, pp_stmt, pz_tail)
+    })
 }
 
 /// Prepares a statement from UTF-16 SQL (`sqlite3_prepare16_v2`).
@@ -871,7 +873,9 @@ pub unsafe extern "C" fn sqlite3_prepare16_v2(
     pz_tail: *mut *const c_void,
 ) -> c_int {
     // SAFETY: forwarded contract from the caller.
-    unsafe { prepare16(db, z_sql, n_byte, pp_stmt, pz_tail) }
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        prepare16(db, z_sql, n_byte, pp_stmt, pz_tail)
+    })
 }
 
 /// Prepares a statement from UTF-16 SQL with flags (`sqlite3_prepare16_v3`).
@@ -891,7 +895,9 @@ pub unsafe extern "C" fn sqlite3_prepare16_v3(
     pz_tail: *mut *const c_void,
 ) -> c_int {
     // SAFETY: forwarded contract from the caller.
-    unsafe { prepare16(db, z_sql, n_byte, pp_stmt, pz_tail) }
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        prepare16(db, z_sql, n_byte, pp_stmt, pz_tail)
+    })
 }
 
 /// Executes a prepared statement (`sqlite3_step`).
