@@ -178,13 +178,7 @@ fn complete(sql: &str) -> bool {
     false
 }
 
-/// Whether `sql` ends in a complete statement (`sqlite3_complete`).
-///
-/// # Safety
-///
-/// `sql` must be NULL or a valid NUL-terminated UTF-8 C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_complete(sql: *const c_char) -> c_int {
+unsafe fn sqlite3_complete_inner(sql: *const c_char) -> c_int {
     if sql.is_null() {
         return 0;
     }
@@ -193,13 +187,19 @@ pub unsafe extern "C" fn sqlite3_complete(sql: *const c_char) -> c_int {
     c_int::from(complete(&text))
 }
 
-/// Whether a UTF-16 statement is complete (`sqlite3_complete16`).
+/// Whether `sql` ends in a complete statement (`sqlite3_complete`).
 ///
 /// # Safety
 ///
-/// `sql` must be NULL or a NUL-terminated UTF-16 string in native byte order.
+/// `sql` must be NULL or a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_complete16(sql: *const c_void) -> c_int {
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_complete(sql: *const c_char) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_complete_inner(sql) })
+}
+
+unsafe fn sqlite3_complete16_inner(sql: *const c_void) -> c_int {
     if sql.is_null() {
         return 0;
     }
@@ -225,16 +225,19 @@ pub unsafe extern "C" fn sqlite3_complete16(sql: *const c_void) -> c_int {
     c_int::from(complete(&text))
 }
 
-/// How much more input is needed for `sql` (`sqlite3_incomplete`).
-///
-/// Returns `SQLITE_OK` when complete, `SQLITE_EMPTY` for whitespace/comments
-/// only, `SQLITE_MISUSE` for NULL and a non-zero error code when incomplete.
+/// Whether a UTF-16 statement is complete (`sqlite3_complete16`).
 ///
 /// # Safety
 ///
-/// `sql` must be NULL or a valid NUL-terminated UTF-8 C string.
+/// `sql` must be NULL or a NUL-terminated UTF-16 string in native byte order.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_incomplete(sql: *const c_char) -> i64 {
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_complete16(sql: *const c_void) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_complete16_inner(sql) })
+}
+
+unsafe fn sqlite3_incomplete_inner(sql: *const c_char) -> i64 {
     if sql.is_null() {
         return i64::from(SQLITE_MISUSE);
     }
@@ -263,6 +266,21 @@ pub unsafe extern "C" fn sqlite3_incomplete(sql: *const c_char) -> i64 {
         Ok(_) if complete(text) => 0,
         _ => INCOMPLETE,
     }
+}
+
+/// How much more input is needed for `sql` (`sqlite3_incomplete`).
+///
+/// Returns `SQLITE_OK` when complete, `SQLITE_EMPTY` for whitespace/comments
+/// only, `SQLITE_MISUSE` for NULL and a non-zero error code when incomplete.
+///
+/// # Safety
+///
+/// `sql` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_incomplete(sql: *const c_char) -> i64 {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_incomplete_inner(sql) })
 }
 
 /// The keywords SQLite recognises, in oracle (3.55.0) order.
@@ -417,23 +435,21 @@ static KEYWORDS: [&[u8]; 147] = [
 ];
 
 
-/// Number of SQL keywords (`sqlite3_keyword_count`).
-#[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_keyword_count() -> c_int {
+fn sqlite3_keyword_count_inner() -> c_int {
     c_int::try_from(KEYWORDS.len()).unwrap_or(c_int::MAX)
 }
 
-/// Name of the `n`-th keyword (`sqlite3_keyword_name`).
-///
-/// Returns `SQLITE_OK` on success and stores a pointer to the keyword in
-/// `*name` and its length in `*size`, or `SQLITE_ERROR` when `n` is out of
-/// range. The string is not NUL-terminated, matching SQLite's contract.
+/// Number of SQL keywords (`sqlite3_keyword_count`).
+#[unsafe(no_mangle)]
 ///
 /// # Safety
 ///
-/// `name` and `size` must be NULL or writable for one value each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_keyword_name(
+/// Callers must uphold the inner contract.
+pub extern "C" fn sqlite3_keyword_count() -> c_int {
+    crate::ffi_catch_unwind(0, || sqlite3_keyword_count_inner())
+}
+
+unsafe fn sqlite3_keyword_name_inner(
     n: c_int,
     name: *mut *const c_char,
     size: *mut c_int,
@@ -454,6 +470,26 @@ pub unsafe extern "C" fn sqlite3_keyword_name(
         unsafe { *size = c_int::try_from(len).unwrap_or(c_int::MAX) };
     }
     SQLITE_OK
+}
+
+/// Name of the `n`-th keyword (`sqlite3_keyword_name`).
+///
+/// Returns `SQLITE_OK` on success and stores a pointer to the keyword in
+/// `*name` and its length in `*size`, or `SQLITE_ERROR` when `n` is out of
+/// range. The string is not NUL-terminated, matching SQLite's contract.
+///
+/// # Safety
+///
+/// `name` and `size` must be NULL or writable for one value each.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_keyword_name(
+    n: c_int,
+    name: *mut *const c_char,
+    size: *mut c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_keyword_name_inner(n, name, size) })
 }
 
 thread_local! {
@@ -514,17 +550,7 @@ fn uri_pairs(uri: &str) -> impl Iterator<Item = (&str, &str)> {
         .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
 }
 
-/// Value of a URI query parameter (`sqlite3_uri_parameter`).
-///
-/// Returns NULL when the filename has no `file:` URI form or the parameter is
-/// absent. A parameter without `=` yields an empty string.
-///
-/// # Safety
-///
-/// `filename` must be NULL or a valid C string and `name` must be NULL or a
-/// valid C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_uri_parameter(
+unsafe fn sqlite3_uri_parameter_inner(
     filename: *const c_char,
     name: *const c_char,
 ) -> *const c_char {
@@ -543,6 +569,25 @@ pub unsafe extern "C" fn sqlite3_uri_parameter(
     uri_pairs(&filename)
         .find(|(key, _)| *key == name)
         .map_or(ptr::null(), |(_, value)| scratch_uri_string(value))
+}
+
+/// Value of a URI query parameter (`sqlite3_uri_parameter`).
+///
+/// Returns NULL when the filename has no `file:` URI form or the parameter is
+/// absent. A parameter without `=` yields an empty string.
+///
+/// # Safety
+///
+/// `filename` must be NULL or a valid C string and `name` must be NULL or a
+/// valid C string.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_uri_parameter(
+    filename: *const c_char,
+    name: *const c_char,
+) -> *const c_char {
+    crate::ffi_catch_unwind(core::ptr::null(), || unsafe { sqlite3_uri_parameter_inner(filename, name) })
 }
 
 /// SQLite's `sqlite3GetInt32`: parses the leading decimal or `0x` hex
@@ -716,18 +761,7 @@ fn decode_or_hex_to_i64(text: &[u8]) -> Option<i64> {
     }
 }
 
-/// Boolean value of a URI query parameter (`sqlite3_uri_boolean`).
-///
-/// Matches SQLite's `sqlite3GetBoolean`: exact case-insensitive
-/// `yes`/`true`/`on` are true, `no`/`false`/`off` are false, and a value
-/// beginning with a digit is parsed as an integer (true when non-zero).
-/// Anything else, or an absent parameter, yields `default != 0`.
-///
-/// # Safety
-///
-/// See [`sqlite3_uri_parameter`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_uri_boolean(
+unsafe fn sqlite3_uri_boolean_inner(
     filename: *const c_char,
     name: *const c_char,
     default: c_int,
@@ -744,17 +778,28 @@ pub unsafe extern "C" fn sqlite3_uri_boolean(
     get_boolean(value.as_bytes(), default)
 }
 
-/// 64-bit integer value of a URI query parameter (`sqlite3_uri_int64`).
+/// Boolean value of a URI query parameter (`sqlite3_uri_boolean`).
 ///
-/// Parses decimal integers (with optional surrounding whitespace and sign)
-/// and `0x` hexadecimal integers, like SQLite's `sqlite3DecOrHexToI64`.
-/// Returns `default` when the parameter is absent or is not an integer.
+/// Matches SQLite's `sqlite3GetBoolean`: exact case-insensitive
+/// `yes`/`true`/`on` are true, `no`/`false`/`off` are false, and a value
+/// beginning with a digit is parsed as an integer (true when non-zero).
+/// Anything else, or an absent parameter, yields `default != 0`.
 ///
 /// # Safety
 ///
 /// See [`sqlite3_uri_parameter`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_uri_int64(
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_uri_boolean(
+    filename: *const c_char,
+    name: *const c_char,
+    default: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_uri_boolean_inner(filename, name, default) })
+}
+
+unsafe fn sqlite3_uri_int64_inner(
     filename: *const c_char,
     name: *const c_char,
     default: i64,
@@ -771,15 +816,27 @@ pub unsafe extern "C" fn sqlite3_uri_int64(
     decode_or_hex_to_i64(value.as_bytes()).unwrap_or(default)
 }
 
-/// Name of the `n`-th URI query parameter (`sqlite3_uri_key`).
+/// 64-bit integer value of a URI query parameter (`sqlite3_uri_int64`).
 ///
-/// `n` is zero-based; out-of-range indexes return NULL.
+/// Parses decimal integers (with optional surrounding whitespace and sign)
+/// and `0x` hexadecimal integers, like SQLite's `sqlite3DecOrHexToI64`.
+/// Returns `default` when the parameter is absent or is not an integer.
 ///
 /// # Safety
 ///
-/// `filename` must be NULL or a valid C string.
+/// See [`sqlite3_uri_parameter`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_uri_key(filename: *const c_char, n: c_int) -> *const c_char {
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_uri_int64(
+    filename: *const c_char,
+    name: *const c_char,
+    default: i64,
+) -> i64 {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_uri_int64_inner(filename, name, default) })
+}
+
+unsafe fn sqlite3_uri_key_inner(filename: *const c_char, n: c_int) -> *const c_char {
     if filename.is_null() || n < 0 {
         return ptr::null();
     }
@@ -795,17 +852,21 @@ pub unsafe extern "C" fn sqlite3_uri_key(filename: *const c_char, n: c_int) -> *
         .map_or(ptr::null(), |(key, _)| scratch_uri_string(key))
 }
 
-/// Whether the `n` bytes at `text` are a SQL keyword
-/// (`sqlite3_keyword_check`).
+/// Name of the `n`-th URI query parameter (`sqlite3_uri_key`).
 ///
-/// A negative `n` means NUL-terminated. Matching is ASCII case-insensitive.
+/// `n` is zero-based; out-of-range indexes return NULL.
 ///
 /// # Safety
 ///
-/// `text` must point to at least `n` readable bytes, or be NUL-terminated when
-/// `n` is negative.
+/// `filename` must be NULL or a valid C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_keyword_check(text: *const c_char, n: c_int) -> c_int {
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_uri_key(filename: *const c_char, n: c_int) -> *const c_char {
+    crate::ffi_catch_unwind(core::ptr::null(), || unsafe { sqlite3_uri_key_inner(filename, n) })
+}
+
+unsafe fn sqlite3_keyword_check_inner(text: *const c_char, n: c_int) -> c_int {
     if text.is_null() {
         return 0;
     }
@@ -821,13 +882,23 @@ pub unsafe extern "C" fn sqlite3_keyword_check(text: *const c_char, n: c_int) ->
     }))
 }
 
-/// Suspends the calling thread for `milliseconds` (`sqlite3_sleep`).
+/// Whether the `n` bytes at `text` are a SQL keyword
+/// (`sqlite3_keyword_check`).
 ///
-/// A negative argument sleeps for zero milliseconds, and the request is
-/// capped at 2147483 milliseconds like SQLite's default VFS. Returns the
-/// number of milliseconds of sleep requested (0 for a non-positive delay).
+/// A negative `n` means NUL-terminated. Matching is ASCII case-insensitive.
+///
+/// # Safety
+///
+/// `text` must point to at least `n` readable bytes, or be NUL-terminated when
+/// `n` is negative.
 #[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_sleep(milliseconds: c_int) -> c_int {
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_keyword_check(text: *const c_char, n: c_int) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_keyword_check_inner(text, n) })
+}
+
+fn sqlite3_sleep_inner(milliseconds: c_int) -> c_int {
     let milliseconds = if milliseconds < 0 {
         0
     } else if milliseconds > 2_147_483 {
@@ -839,6 +910,20 @@ pub extern "C" fn sqlite3_sleep(milliseconds: c_int) -> c_int {
         std::thread::sleep(Duration::from_millis(milliseconds as u64));
     }
     milliseconds
+}
+
+/// Suspends the calling thread for `milliseconds` (`sqlite3_sleep`).
+///
+/// A negative argument sleeps for zero milliseconds, and the request is
+/// capped at 2147483 milliseconds like SQLite's default VFS. Returns the
+/// number of milliseconds of sleep requested (0 for a non-positive delay).
+#[unsafe(no_mangle)]
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
+pub extern "C" fn sqlite3_sleep(milliseconds: c_int) -> c_int {
+    crate::ffi_catch_unwind(0, || sqlite3_sleep_inner(milliseconds))
 }
 
 /// Pseudo-random state shared by all callers.
@@ -870,15 +955,7 @@ fn next_random() -> u64 {
     }
 }
 
-/// Fills `n` bytes at `buffer` with pseudo-random data (`sqlite3_randomness`).
-///
-/// The generator is a seeded xorshift, not a cryptographic source.
-///
-/// # Safety
-///
-/// `buffer` must point to at least `n` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_randomness(n: c_int, buffer: *mut c_void) {
+unsafe fn sqlite3_randomness_inner(n: c_int, buffer: *mut c_void) {
     if buffer.is_null() || n <= 0 {
         return;
     }
@@ -895,6 +972,20 @@ pub unsafe extern "C" fn sqlite3_randomness(n: c_int, buffer: *mut c_void) {
     }
 }
 
+/// Fills `n` bytes at `buffer` with pseudo-random data (`sqlite3_randomness`).
+///
+/// The generator is a seeded xorshift, not a cryptographic source.
+///
+/// # Safety
+///
+/// `buffer` must point to at least `n` writable bytes.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_randomness(n: c_int, buffer: *mut c_void) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_randomness_inner(n, buffer) })
+}
+
 /// Copies a C string into a new `sqlite3_malloc` allocation.
 fn copy_c_string(text: *const c_char) -> *mut c_char {
     if text.is_null() {
@@ -905,19 +996,7 @@ fn copy_c_string(text: *const c_char) -> *mut c_char {
     alloc_bytes(bytes).cast::<c_char>()
 }
 
-/// Runs SQL and returns the whole result set as a flat string array
-/// (`sqlite3_get_table`).
-///
-/// The array has `(rows + 1) * columns` entries: the column names first, then
-/// the row values in text form, with NULL values as NULL pointers. Release it
-/// with [`sqlite3_free_table`].
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection, `sql` must be NULL or a valid C
-/// string, and each output pointer must be NULL or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_get_table(
+unsafe fn sqlite3_get_table_inner(
     db: *mut sqlite3,
     sql: *const c_char,
     result: *mut *mut *mut c_char,
@@ -1052,6 +1131,35 @@ pub unsafe extern "C" fn sqlite3_get_table(
     SQLITE_OK
 }
 
+/// Runs SQL and returns the whole result set as a flat string array
+/// (`sqlite3_get_table`).
+///
+/// The array has `(rows + 1) * columns` entries: the column names first, then
+/// the row values in text form, with NULL values as NULL pointers. Release it
+/// with [`sqlite3_free_table`].
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection, `sql` must be NULL or a valid C
+/// string, and each output pointer must be NULL or writable.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_get_table(
+    db: *mut sqlite3,
+    sql: *const c_char,
+    result: *mut *mut *mut c_char,
+    rows: *mut c_int,
+    columns: *mut c_int,
+    errmsg: *mut *mut c_char,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_get_table_inner(db, sql, result, rows, columns, errmsg) })
+}
+
+unsafe fn sqlite3_expired_inner(_stmt: *mut sqlite3_stmt) -> c_int {
+    0
+}
+
 /// Whether a statement expired (`sqlite3_expired`), a deprecated interface.
 ///
 /// Statements never expire automatically here, so this returns 0.
@@ -1060,7 +1168,15 @@ pub unsafe extern "C" fn sqlite3_get_table(
 ///
 /// `stmt` must be NULL or a live prepared statement.
 #[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
 pub unsafe extern "C" fn sqlite3_expired(_stmt: *mut sqlite3_stmt) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_expired_inner(_stmt) })
+}
+
+unsafe fn sqlite3_aggregate_count_inner(
+    _context: *mut crate::value::sqlite3_context,
+) -> c_int {
     0
 }
 
@@ -1072,21 +1188,47 @@ pub unsafe extern "C" fn sqlite3_expired(_stmt: *mut sqlite3_stmt) -> c_int {
 ///
 /// `context` must be NULL or a live `sqlite3_context`.
 #[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
 pub unsafe extern "C" fn sqlite3_aggregate_count(
     _context: *mut crate::value::sqlite3_context,
 ) -> c_int {
-    0
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_aggregate_count_inner(_context) })
+}
+
+fn sqlite3_global_recover_inner() -> c_int {
+    SQLITE_OK
 }
 
 /// Deprecated no-op (`sqlite3_global_recover`); returns `SQLITE_OK`.
 #[unsafe(no_mangle)]
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
 pub extern "C" fn sqlite3_global_recover() -> c_int {
-    SQLITE_OK
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || sqlite3_global_recover_inner())
 }
+
+fn sqlite3_thread_cleanup_inner() {}
 
 /// Deprecated no-op (`sqlite3_thread_cleanup`).
 #[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_thread_cleanup() {}
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
+pub extern "C" fn sqlite3_thread_cleanup() {
+    crate::ffi_catch_unwind((), || sqlite3_thread_cleanup_inner())
+}
+
+unsafe fn sqlite3_memory_alarm_inner(
+    _callback: Option<unsafe extern "C" fn(*mut c_void, i64, c_int)>,
+    _argument: *mut c_void,
+    _milliseconds: i64,
+) -> c_int {
+    SQLITE_OK
+}
 
 /// Deprecated memory alarm (`sqlite3_memory_alarm`).
 ///
@@ -1096,25 +1238,47 @@ pub extern "C" fn sqlite3_thread_cleanup() {}
 ///
 /// The callback/argument follow SQLite's contract; neither is invoked.
 #[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
 pub unsafe extern "C" fn sqlite3_memory_alarm(
     _callback: Option<unsafe extern "C" fn(*mut c_void, i64, c_int)>,
     _argument: *mut c_void,
     _milliseconds: i64,
 ) -> c_int {
-    SQLITE_OK
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_memory_alarm_inner(_callback, _argument, _milliseconds) })
+}
+
+fn sqlite3_soft_heap_limit_inner(limit: c_int) {
+    crate::memory::sqlite3_soft_heap_limit64(i64::from(limit));
 }
 
 /// Deprecated soft heap limit setter (`sqlite3_soft_heap_limit`).
 #[unsafe(no_mangle)]
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
 pub extern "C" fn sqlite3_soft_heap_limit(limit: c_int) {
-    crate::memory::sqlite3_soft_heap_limit64(i64::from(limit));
+    crate::ffi_catch_unwind((), || sqlite3_soft_heap_limit_inner(limit))
+}
+
+fn sqlite3_enable_shared_cache_inner(_enabled: c_int) -> c_int {
+    SQLITE_OK
 }
 
 /// Deprecated shared-cache switch (`sqlite3_enable_shared_cache`).
 ///
 /// Shared cache is not supported; returns `SQLITE_OK`.
 #[unsafe(no_mangle)]
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract.
 pub extern "C" fn sqlite3_enable_shared_cache(_enabled: c_int) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || sqlite3_enable_shared_cache_inner(_enabled))
+}
+
+unsafe fn sqlite3_db_release_memory_inner(_db: *mut sqlite3) -> c_int {
     SQLITE_OK
 }
 
@@ -1126,22 +1290,13 @@ pub extern "C" fn sqlite3_enable_shared_cache(_enabled: c_int) -> c_int {
 ///
 /// `db` must be NULL or a live connection.
 #[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
 pub unsafe extern "C" fn sqlite3_db_release_memory(_db: *mut sqlite3) -> c_int {
-    SQLITE_OK
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_db_release_memory_inner(_db) })
 }
 
-/// Deprecated profiling callback registration (`sqlite3_profile`).
-///
-/// Installs the callback invoked with the SQL text and execution time in
-/// nanoseconds after each statement runs. Returns the previous argument, or
-/// NULL. Passing NULL removes the callback.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
-/// function pointer and `argument` must stay valid while registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_profile(
+unsafe fn sqlite3_profile_inner(
     db: *mut sqlite3,
     callback: Option<unsafe extern "C" fn(*mut c_void, *const c_char, u64)>,
     argument: *mut c_void,
@@ -1161,18 +1316,28 @@ pub unsafe extern "C" fn sqlite3_profile(
     previous
 }
 
-/// Deprecated tracing callback registration (`sqlite3_trace`).
+/// Deprecated profiling callback registration (`sqlite3_profile`).
 ///
-/// Installs the callback invoked with the SQL text just before a statement
-/// first runs. Returns the previous argument, or NULL. Passing NULL removes
-/// the callback.
+/// Installs the callback invoked with the SQL text and execution time in
+/// nanoseconds after each statement runs. Returns the previous argument, or
+/// NULL. Passing NULL removes the callback.
 ///
 /// # Safety
 ///
 /// `db` must be NULL or a live connection; `callback` must be NULL or a valid
 /// function pointer and `argument` must stay valid while registered.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_trace(
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_profile(
+    db: *mut sqlite3,
+    callback: Option<unsafe extern "C" fn(*mut c_void, *const c_char, u64)>,
+    argument: *mut c_void,
+) -> *mut c_void {
+    crate::ffi_catch_unwind(core::ptr::null_mut(), || unsafe { sqlite3_profile_inner(db, callback, argument) })
+}
+
+unsafe fn sqlite3_trace_inner(
     db: *mut sqlite3,
     callback: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
     argument: *mut c_void,
@@ -1192,16 +1357,28 @@ pub unsafe extern "C" fn sqlite3_trace(
     previous
 }
 
-/// Test-only control interface (`sqlite3_test_control`).
+/// Deprecated tracing callback registration (`sqlite3_trace`).
 ///
-/// The real function is variadic and only meaningful for SQLite's own test
-/// suite; this shim accepts four machine words and returns 0.
+/// Installs the callback invoked with the SQL text just before a statement
+/// first runs. Returns the previous argument, or NULL. Passing NULL removes
+/// the callback.
 ///
 /// # Safety
 ///
-/// Arguments follow SQLite's test-control contract; none are interpreted.
+/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
+/// function pointer and `argument` must stay valid while registered.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_test_control(
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_trace(
+    db: *mut sqlite3,
+    callback: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+    argument: *mut c_void,
+) -> *mut c_void {
+    crate::ffi_catch_unwind(core::ptr::null_mut(), || unsafe { sqlite3_trace_inner(db, callback, argument) })
+}
+
+unsafe fn sqlite3_test_control_inner(
     _op: c_int,
     _a1: usize,
     _a2: usize,
@@ -1211,15 +1388,28 @@ pub unsafe extern "C" fn sqlite3_test_control(
     0
 }
 
-/// Releases a result table from [`sqlite3_get_table`]
-/// (`sqlite3_free_table`).
+/// Test-only control interface (`sqlite3_test_control`).
+///
+/// The real function is variadic and only meaningful for SQLite's own test
+/// suite; this shim accepts four machine words and returns 0.
 ///
 /// # Safety
 ///
-/// `result` must be NULL or the value returned by `sqlite3_get_table`, freed
-/// once.
+/// Arguments follow SQLite's test-control contract; none are interpreted.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_free_table(result: *mut *mut c_char) {
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_test_control(
+    _op: c_int,
+    _a1: usize,
+    _a2: usize,
+    _a3: usize,
+    _a4: usize,
+) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_test_control_inner(_op, _a1, _a2, _a3, _a4) })
+}
+
+unsafe fn sqlite3_free_table_inner(result: *mut *mut c_char) {
     if result.is_null() {
         return;
     }
@@ -1233,4 +1423,18 @@ pub unsafe extern "C" fn sqlite3_free_table(result: *mut *mut c_char) {
         }
     }
     free_raw(result.cast());
+}
+
+/// Releases a result table from [`sqlite3_get_table`]
+/// (`sqlite3_free_table`).
+///
+/// # Safety
+///
+/// `result` must be NULL or the value returned by `sqlite3_get_table`, freed
+/// once.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_free_table(result: *mut *mut c_char) {
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_free_table_inner(result) })
 }

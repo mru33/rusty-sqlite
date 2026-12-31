@@ -113,19 +113,7 @@ fn blob_bytes(value: &Value) -> Option<Vec<u8>> {
     }
 }
 
-/// Opens a blob handle on a column value (`sqlite3_blob_open`).
-///
-/// `flags` is 0 for read/write or 1 for read-only. `i_row` is the rowid of the
-/// row. Returns an error when the row or column does not exist, the value is
-/// not BLOB/TEXT, or the database is read-only for a writable handle.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `z_db`, `z_table` and `z_column`
-/// must be NULL or valid NUL-terminated strings; `pp_blob` must be NULL or
-/// writable for one pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_blob_open(
+unsafe fn sqlite3_blob_open_inner(
     db: *mut sqlite3,
     z_db: *const c_char,
     z_table: *const c_char,
@@ -206,6 +194,32 @@ pub unsafe extern "C" fn sqlite3_blob_open(
     SQLITE_OK
 }
 
+/// Opens a blob handle on a column value (`sqlite3_blob_open`).
+///
+/// `flags` is 0 for read/write or 1 for read-only. `i_row` is the rowid of the
+/// row. Returns an error when the row or column does not exist, the value is
+/// not BLOB/TEXT, or the database is read-only for a writable handle.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `z_db`, `z_table` and `z_column`
+/// must be NULL or valid NUL-terminated strings; `pp_blob` must be NULL or
+/// writable for one pointer.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_blob_open(
+    db: *mut sqlite3,
+    z_db: *const c_char,
+    z_table: *const c_char,
+    z_column: *const c_char,
+    i_row: i64,
+    flags: c_int,
+    pp_blob: *mut *mut sqlite3_blob,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_blob_open_inner(db, z_db, z_table, z_column, i_row, flags, pp_blob) })
+}
+
 /// Looks up a live blob handle, or `None` for NULL.
 ///
 /// # Safety
@@ -220,13 +234,7 @@ unsafe fn blob_mut<'a>(blob: *mut sqlite3_blob) -> Option<&'a mut sqlite3_blob> 
     }
 }
 
-/// Reads bytes from a blob (`sqlite3_blob_read`).
-///
-/// # Safety
-///
-/// `blob` must be a live handle and `buffer` must be writable for `n` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_blob_read(
+unsafe fn sqlite3_blob_read_inner(
     blob: *mut sqlite3_blob,
     buffer: *mut c_void,
     n: c_int,
@@ -261,16 +269,24 @@ pub unsafe extern "C" fn sqlite3_blob_read(
     SQLITE_OK
 }
 
-/// Writes bytes to a blob (`sqlite3_blob_write`).
-///
-/// The write is applied with an `UPDATE ... RETURNING rowid`, so it is visible
-/// immediately and fails cleanly when the row disappeared.
+/// Reads bytes from a blob (`sqlite3_blob_read`).
 ///
 /// # Safety
 ///
-/// `blob` must be a live handle and `buffer` must be readable for `n` bytes.
+/// `blob` must be a live handle and `buffer` must be writable for `n` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_blob_write(
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_blob_read(
+    blob: *mut sqlite3_blob,
+    buffer: *mut c_void,
+    n: c_int,
+    i_offset: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_blob_read_inner(blob, buffer, n, i_offset) })
+}
+
+unsafe fn sqlite3_blob_write_inner(
     blob: *mut sqlite3_blob,
     buffer: *const c_void,
     n: c_int,
@@ -336,13 +352,27 @@ pub unsafe extern "C" fn sqlite3_blob_write(
     }
 }
 
-/// Size in bytes of a blob (`sqlite3_blob_bytes`).
+/// Writes bytes to a blob (`sqlite3_blob_write`).
+///
+/// The write is applied with an `UPDATE ... RETURNING rowid`, so it is visible
+/// immediately and fails cleanly when the row disappeared.
 ///
 /// # Safety
 ///
-/// `blob` must be NULL or a live handle.
+/// `blob` must be a live handle and `buffer` must be readable for `n` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_blob_bytes(blob: *mut sqlite3_blob) -> c_int {
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_blob_write(
+    blob: *mut sqlite3_blob,
+    buffer: *const c_void,
+    n: c_int,
+    i_offset: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_blob_write_inner(blob, buffer, n, i_offset) })
+}
+
+unsafe fn sqlite3_blob_bytes_inner(blob: *mut sqlite3_blob) -> c_int {
     // SAFETY: blob is NULL or valid per the caller contract.
     let Some(blob) = (unsafe { blob_mut(blob) }) else {
         return 0;
@@ -350,16 +380,19 @@ pub unsafe extern "C" fn sqlite3_blob_bytes(blob: *mut sqlite3_blob) -> c_int {
     c_int::try_from(blob.data.len()).unwrap_or(c_int::MAX)
 }
 
-/// Closes a blob handle (`sqlite3_blob_close`).
-///
-/// Returns `SQLITE_OK`; every write has already been applied.
+/// Size in bytes of a blob (`sqlite3_blob_bytes`).
 ///
 /// # Safety
 ///
-/// `blob` must be NULL or a handle from [`sqlite3_blob_open`] that has not been
-/// closed yet.
+/// `blob` must be NULL or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_blob_close(blob: *mut sqlite3_blob) -> c_int {
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_blob_bytes(blob: *mut sqlite3_blob) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_blob_bytes_inner(blob) })
+}
+
+unsafe fn sqlite3_blob_close_inner(blob: *mut sqlite3_blob) -> c_int {
     if blob.is_null() {
         return SQLITE_OK;
     }
@@ -379,13 +412,22 @@ pub unsafe extern "C" fn sqlite3_blob_close(blob: *mut sqlite3_blob) -> c_int {
     SQLITE_OK
 }
 
-/// Moves a blob handle to a different row (`sqlite3_blob_reopen`).
+/// Closes a blob handle (`sqlite3_blob_close`).
+///
+/// Returns `SQLITE_OK`; every write has already been applied.
 ///
 /// # Safety
 ///
-/// `blob` must be a live handle.
+/// `blob` must be NULL or a handle from [`sqlite3_blob_open`] that has not been
+/// closed yet.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_blob_reopen(blob: *mut sqlite3_blob, rowid: i64) -> c_int {
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_blob_close(blob: *mut sqlite3_blob) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_blob_close_inner(blob) })
+}
+
+unsafe fn sqlite3_blob_reopen_inner(blob: *mut sqlite3_blob, rowid: i64) -> c_int {
     // SAFETY: blob is NULL or valid per the caller contract.
     let Some(blob) = (unsafe { blob_mut(blob) }) else {
         return SQLITE_MISUSE;
@@ -394,4 +436,16 @@ pub unsafe extern "C" fn sqlite3_blob_reopen(blob: *mut sqlite3_blob, rowid: i64
     // SAFETY: db outlives the blob per the C API contract.
     let db = unsafe { &mut *blob.db };
     blob.reload(db)
+}
+
+/// Moves a blob handle to a different row (`sqlite3_blob_reopen`).
+///
+/// # Safety
+///
+/// `blob` must be a live handle.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_blob_reopen(blob: *mut sqlite3_blob, rowid: i64) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_blob_reopen_inner(blob, rowid) })
 }

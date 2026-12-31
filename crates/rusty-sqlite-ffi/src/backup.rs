@@ -94,19 +94,7 @@ fn remove_sidecars(path: &Path) {
     }
 }
 
-/// Starts a backup from `source` into `dest` (`sqlite3_backup_init`).
-///
-/// `dest_name` and `source_name` must be NULL/empty or `"main"`.
-///
-/// Returns NULL on error, after storing the reason on the destination
-/// connection. Release the handle with [`sqlite3_backup_finish`].
-///
-/// # Safety
-///
-/// `dest` and `source` must be NULL or live connections; the name pointers
-/// must be NULL or valid NUL-terminated strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_backup_init(
+unsafe fn sqlite3_backup_init_inner(
     dest: *mut sqlite3,
     dest_name: *const c_char,
     source: *mut sqlite3,
@@ -187,6 +175,29 @@ pub unsafe extern "C" fn sqlite3_backup_init(
     dest_ref.backups.push(raw);
     source_ref.backups.push(raw);
     raw
+}
+
+/// Starts a backup from `source` into `dest` (`sqlite3_backup_init`).
+///
+/// `dest_name` and `source_name` must be NULL/empty or `"main"`.
+///
+/// Returns NULL on error, after storing the reason on the destination
+/// connection. Release the handle with [`sqlite3_backup_finish`].
+///
+/// # Safety
+///
+/// `dest` and `source` must be NULL or live connections; the name pointers
+/// must be NULL or valid NUL-terminated strings.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_backup_init(
+    dest: *mut sqlite3,
+    dest_name: *const c_char,
+    source: *mut sqlite3,
+    source_name: *const c_char,
+) -> *mut sqlite3_backup {
+    crate::ffi_catch_unwind(core::ptr::null_mut(), || unsafe { sqlite3_backup_init_inner(dest, dest_name, source, source_name) })
 }
 
 impl sqlite3_backup {
@@ -329,13 +340,7 @@ pub unsafe extern "C" fn sqlite3_backup_step(backup: *mut sqlite3_backup, n_page
     })
 }
 
-/// Number of pages still to copy (`sqlite3_backup_remaining`).
-///
-/// # Safety
-///
-/// `backup` must be NULL or a live backup handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_backup_remaining(backup: *mut sqlite3_backup) -> c_int {
+unsafe fn sqlite3_backup_remaining_inner(backup: *mut sqlite3_backup) -> c_int {
     if backup.is_null() {
         return 0;
     }
@@ -344,13 +349,19 @@ pub unsafe extern "C" fn sqlite3_backup_remaining(backup: *mut sqlite3_backup) -
     c_int::try_from(remaining).unwrap_or(c_int::MAX)
 }
 
-/// Total number of pages in the source (`sqlite3_backup_pagecount`).
+/// Number of pages still to copy (`sqlite3_backup_remaining`).
 ///
 /// # Safety
 ///
 /// `backup` must be NULL or a live backup handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_backup_pagecount(backup: *mut sqlite3_backup) -> c_int {
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_backup_remaining(backup: *mut sqlite3_backup) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_backup_remaining_inner(backup) })
+}
+
+unsafe fn sqlite3_backup_pagecount_inner(backup: *mut sqlite3_backup) -> c_int {
     if backup.is_null() {
         return 0;
     }
@@ -359,18 +370,19 @@ pub unsafe extern "C" fn sqlite3_backup_pagecount(backup: *mut sqlite3_backup) -
     c_int::try_from(count).unwrap_or(c_int::MAX)
 }
 
-/// Releases a backup handle (`sqlite3_backup_finish`).
-///
-/// Returns `SQLITE_OK` when the backup completed or never started, otherwise
-/// the error from the last step. An unfinished backup is abandoned and its
-/// temporary file removed.
+/// Total number of pages in the source (`sqlite3_backup_pagecount`).
 ///
 /// # Safety
 ///
-/// `backup` must be NULL or a handle from [`sqlite3_backup_init`] that has not
-/// been finished yet.
+/// `backup` must be NULL or a live backup handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_backup_finish(backup: *mut sqlite3_backup) -> c_int {
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_backup_pagecount(backup: *mut sqlite3_backup) -> c_int {
+    crate::ffi_catch_unwind(0, || unsafe { sqlite3_backup_pagecount_inner(backup) })
+}
+
+unsafe fn sqlite3_backup_finish_inner(backup: *mut sqlite3_backup) -> c_int {
     if backup.is_null() {
         return SQLITE_OK;
     }
@@ -398,4 +410,21 @@ pub unsafe extern "C" fn sqlite3_backup_finish(backup: *mut sqlite3_backup) -> c
         unsafe { crate::db::finish_zombie(db) };
     }
     code
+}
+
+/// Releases a backup handle (`sqlite3_backup_finish`).
+///
+/// Returns `SQLITE_OK` when the backup completed or never started, otherwise
+/// the error from the last step. An unfinished backup is abandoned and its
+/// temporary file removed.
+///
+/// # Safety
+///
+/// `backup` must be NULL or a handle from [`sqlite3_backup_init`] that has not
+/// been finished yet.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_backup_finish(backup: *mut sqlite3_backup) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_backup_finish_inner(backup) })
 }

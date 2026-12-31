@@ -115,21 +115,7 @@ unsafe fn optional_string(text: *const c_char) -> Option<String> {
     )
 }
 
-/// Builds a filename object (`sqlite3_create_filename`).
-///
-/// `parameters` holds `2 * parameter_count` string pointers: alternating URI
-/// parameter names and values, exactly like SQLite. The returned pointer is
-/// the database name; the journal and WAL names default to `<database>-journal`
-/// and `<database>-wal` when NULL. Free the result with
-/// [`sqlite3_free_filename`]; returns NULL when `database` is NULL.
-///
-/// # Safety
-///
-/// Every string argument must be NULL or NUL-terminated, and `parameters`
-/// must hold `2 * parameter_count` valid string pointers when non-NULL and
-/// `parameter_count` is positive.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_create_filename(
+unsafe fn sqlite3_create_filename_inner(
     database: *const c_char,
     journal: *const c_char,
     wal: *const c_char,
@@ -179,6 +165,40 @@ pub unsafe extern "C" fn sqlite3_create_filename(
     database_pointer.cast_mut()
 }
 
+/// Builds a filename object (`sqlite3_create_filename`).
+///
+/// `parameters` holds `2 * parameter_count` string pointers: alternating URI
+/// parameter names and values, exactly like SQLite. The returned pointer is
+/// the database name; the journal and WAL names default to `<database>-journal`
+/// and `<database>-wal` when NULL. Free the result with
+/// [`sqlite3_free_filename`]; returns NULL when `database` is NULL.
+///
+/// # Safety
+///
+/// Every string argument must be NULL or NUL-terminated, and `parameters`
+/// must hold `2 * parameter_count` valid string pointers when non-NULL and
+/// `parameter_count` is positive.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_create_filename(
+    database: *const c_char,
+    journal: *const c_char,
+    wal: *const c_char,
+    parameter_count: c_int,
+    parameters: *mut *const c_char,
+) -> *mut c_char {
+    crate::ffi_catch_unwind(core::ptr::null_mut(), || unsafe { sqlite3_create_filename_inner(database, journal, wal, parameter_count, parameters) })
+}
+
+unsafe fn sqlite3_free_filename_inner(filename: *const c_char) {
+    let Some(parts) = lookup(filename) else {
+        return;
+    };
+    let mut registry = registry();
+    registry.retain(|_, entry| !Arc::ptr_eq(entry, &parts));
+}
+
 /// Destroys a filename object (`sqlite3_free_filename`).
 ///
 /// A NULL pointer or one that was not returned by
@@ -188,12 +208,20 @@ pub unsafe extern "C" fn sqlite3_create_filename(
 ///
 /// `filename` must be NULL or a live filename object.
 #[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
 pub unsafe extern "C" fn sqlite3_free_filename(filename: *const c_char) {
-    let Some(parts) = lookup(filename) else {
-        return;
-    };
-    let mut registry = registry();
-    registry.retain(|_, entry| !Arc::ptr_eq(entry, &parts));
+    crate::ffi_catch_unwind((), || unsafe { sqlite3_free_filename_inner(filename) })
+}
+
+unsafe fn sqlite3_filename_database_inner(filename: *const c_char) -> *const c_char {
+    if filename.is_null() {
+        return core::ptr::null();
+    }
+    match lookup(filename) {
+        Some(parts) => parts.database.as_ptr(),
+        None => filename,
+    }
 }
 
 /// The database file name of a filename object (`sqlite3_filename_database`).
@@ -205,12 +233,18 @@ pub unsafe extern "C" fn sqlite3_free_filename(filename: *const c_char) {
 ///
 /// `filename` must be NULL or a valid NUL-terminated string.
 #[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
 pub unsafe extern "C" fn sqlite3_filename_database(filename: *const c_char) -> *const c_char {
+    crate::ffi_catch_unwind(core::ptr::null(), || unsafe { sqlite3_filename_database_inner(filename) })
+}
+
+unsafe fn sqlite3_filename_journal_inner(filename: *const c_char) -> *const c_char {
     if filename.is_null() {
         return core::ptr::null();
     }
     match lookup(filename) {
-        Some(parts) => parts.database.as_ptr(),
+        Some(parts) => parts.journal.as_ptr(),
         None => filename,
     }
 }
@@ -222,12 +256,18 @@ pub unsafe extern "C" fn sqlite3_filename_database(filename: *const c_char) -> *
 ///
 /// `filename` must be NULL or a valid NUL-terminated string.
 #[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
 pub unsafe extern "C" fn sqlite3_filename_journal(filename: *const c_char) -> *const c_char {
+    crate::ffi_catch_unwind(core::ptr::null(), || unsafe { sqlite3_filename_journal_inner(filename) })
+}
+
+unsafe fn sqlite3_filename_wal_inner(filename: *const c_char) -> *const c_char {
     if filename.is_null() {
         return core::ptr::null();
     }
     match lookup(filename) {
-        Some(parts) => parts.journal.as_ptr(),
+        Some(parts) => parts.wal.as_ptr(),
         None => filename,
     }
 }
@@ -239,14 +279,10 @@ pub unsafe extern "C" fn sqlite3_filename_journal(filename: *const c_char) -> *c
 ///
 /// `filename` must be NULL or a valid NUL-terminated string.
 #[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
 pub unsafe extern "C" fn sqlite3_filename_wal(filename: *const c_char) -> *const c_char {
-    if filename.is_null() {
-        return core::ptr::null();
-    }
-    match lookup(filename) {
-        Some(parts) => parts.wal.as_ptr(),
-        None => filename,
-    }
+    crate::ffi_catch_unwind(core::ptr::null(), || unsafe { sqlite3_filename_wal_inner(filename) })
 }
 
 /// Builds a NUL-terminated string, replacing embedded NULs with spaces.

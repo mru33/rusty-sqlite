@@ -207,26 +207,7 @@ unsafe fn required_name(text: *const c_char) -> Option<String> {
     )
 }
 
-/// Registers a scalar function, aggregate, or removes one
-/// (`sqlite3_create_function_v2`).
-///
-/// A call with all three implementations NULL removes the registration.
-/// Passing `xFunc` together with `xStep`/`xFinal`, or only one of
-/// `xStep`/`xFinal`, is `SQLITE_MISUSE`. `xDestroy` is called when the entry is
-/// replaced or the connection closes.
-///
-/// Registered scalar functions are callable from SQL immediately.
-/// Aggregates and window functions are stored but not driven by the executor
-/// yet; see the module documentation.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `name` must be NULL or a valid
-/// NUL-terminated string; every callback must be a valid function pointer of
-/// its declared type (or NULL), and `app_data` must be a pointer the
-/// callbacks can use until `xDestroy` runs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_create_function_v2(
+unsafe fn sqlite3_create_function_v2_inner(
     db: *mut sqlite3,
     name: *const c_char,
     n_arg: c_int,
@@ -313,19 +294,42 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
     SQLITE_OK
 }
 
-/// Registers a window function (`sqlite3_create_window_function`).
+/// Registers a scalar function, aggregate, or removes one
+/// (`sqlite3_create_function_v2`).
 ///
-/// Window functions use the aggregate `xStep`/`xFinal` pair plus a value and
-/// an inverse callback. As with aggregate registrations, the callbacks and
-/// their `xDestroy` are stored and released with the connection; the executor
-/// still uses its built-in window functions.
+/// A call with all three implementations NULL removes the registration.
+/// Passing `xFunc` together with `xStep`/`xFinal`, or only one of
+/// `xStep`/`xFinal`, is `SQLITE_MISUSE`. `xDestroy` is called when the entry is
+/// replaced or the connection closes.
+///
+/// Registered scalar functions are callable from SQL immediately.
+/// Aggregates and window functions are stored but not driven by the executor
+/// yet; see the module documentation.
 ///
 /// # Safety
 ///
-/// Follows the callback and argument contract of
-/// [`sqlite3_create_function_v2`].
+/// `db` must be NULL or a live connection; `name` must be NULL or a valid
+/// NUL-terminated string; every callback must be a valid function pointer of
+/// its declared type (or NULL), and `app_data` must be a pointer the
+/// callbacks can use until `xDestroy` runs.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_create_window_function(
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_create_function_v2(
+    db: *mut sqlite3,
+    name: *const c_char,
+    n_arg: c_int,
+    text_rep: c_int,
+    app_data: *mut c_void,
+    x_func: XFunc,
+    x_step: XStep,
+    x_final: XFinal,
+    x_destroy: XDestroy,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_create_function_v2_inner(db, name, n_arg, text_rep, app_data, x_func, x_step, x_final, x_destroy) })
+}
+
+unsafe fn sqlite3_create_window_function_inner(
     db: *mut sqlite3,
     name: *const c_char,
     n_arg: c_int,
@@ -344,6 +348,35 @@ pub unsafe extern "C" fn sqlite3_create_window_function(
             db, name, n_arg, text_rep, app_data, None, x_step, x_final, x_destroy,
         )
     }
+}
+
+/// Registers a window function (`sqlite3_create_window_function`).
+///
+/// Window functions use the aggregate `xStep`/`xFinal` pair plus a value and
+/// an inverse callback. As with aggregate registrations, the callbacks and
+/// their `xDestroy` are stored and released with the connection; the executor
+/// still uses its built-in window functions.
+///
+/// # Safety
+///
+/// Follows the callback and argument contract of
+/// [`sqlite3_create_function_v2`].
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_create_window_function(
+    db: *mut sqlite3,
+    name: *const c_char,
+    n_arg: c_int,
+    text_rep: c_int,
+    app_data: *mut c_void,
+    x_step: XStep,
+    x_final: XFinal,
+    _x_value: Option<unsafe extern "C" fn(*mut sqlite3_context)>,
+    _x_inverse: Option<unsafe extern "C" fn(*mut sqlite3_context, c_int, *mut *mut sqlite3_value)>,
+    x_destroy: XDestroy,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_create_window_function_inner(db, name, n_arg, text_rep, app_data, x_step, x_final, _x_value, _x_inverse, x_destroy) })
 }
 
 /// Reads a NUL-terminated UTF-16 function or collation name.
@@ -369,18 +402,7 @@ unsafe fn utf16_name(name: *const c_void) -> Option<CString> {
     CString::new(String::from_utf16(&units).ok()?).ok()
 }
 
-/// Registers a function using a UTF-16 name (`sqlite3_create_function16`).
-///
-/// The name is converted to UTF-8; everything else matches
-/// [`sqlite3_create_function_v2`].
-///
-/// # Safety
-///
-/// `db` must be NULL or live, `name` must be NULL or a NUL-terminated UTF-16
-/// string, and the callback/app-data contract of `sqlite3_create_function_v2`
-/// applies.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_create_function16(
+unsafe fn sqlite3_create_function16_inner(
     db: *mut sqlite3,
     name: *const c_void,
     n_arg: c_int,
@@ -414,18 +436,33 @@ pub unsafe extern "C" fn sqlite3_create_function16(
     }
 }
 
-/// Registers a collation using a UTF-16 name (`sqlite3_create_collation16`).
+/// Registers a function using a UTF-16 name (`sqlite3_create_function16`).
 ///
 /// The name is converted to UTF-8; everything else matches
-/// [`sqlite3_create_collation_v2`].
+/// [`sqlite3_create_function_v2`].
 ///
 /// # Safety
 ///
 /// `db` must be NULL or live, `name` must be NULL or a NUL-terminated UTF-16
-/// string, and `app_data` must be usable by `x_compare` until the collation is
-/// replaced.
+/// string, and the callback/app-data contract of `sqlite3_create_function_v2`
+/// applies.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_create_collation16(
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_create_function16(
+    db: *mut sqlite3,
+    name: *const c_void,
+    n_arg: c_int,
+    text_rep: c_int,
+    app_data: *mut c_void,
+    x_func: XFunc,
+    x_step: XStep,
+    x_final: XFinal,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_create_function16_inner(db, name, n_arg, text_rep, app_data, x_func, x_step, x_final) })
+}
+
+unsafe fn sqlite3_create_collation16_inner(
     db: *mut sqlite3,
     name: *const c_void,
     text_rep: c_int,
@@ -444,22 +481,30 @@ pub unsafe extern "C" fn sqlite3_create_collation16(
     unsafe { sqlite3_create_collation_v2(db, name.as_ptr(), text_rep, app_data, x_compare, None) }
 }
 
-/// Registers a collation, or removes one when `x_compare` is NULL
-/// (`sqlite3_create_collation_v2`).
+/// Registers a collation using a UTF-16 name (`sqlite3_create_collation16`).
 ///
-/// The engine resolves the name through its collation registry, so a
-/// registered collation is used by `ORDER BY`, comparisons, indexes and
-/// `DISTINCT`/`GROUP BY` immediately. Unregistering makes later statements
-/// that name it fail with `no such collation sequence`.
+/// The name is converted to UTF-8; everything else matches
+/// [`sqlite3_create_collation_v2`].
 ///
 /// # Safety
 ///
-/// `db` must be NULL or a live connection; `name` must be NULL or a valid
-/// NUL-terminated string; `x_compare` must be a valid function pointer of its
-/// declared type (or NULL), and `app_data` must be usable by it until
-/// `x_destroy` runs.
+/// `db` must be NULL or live, `name` must be NULL or a NUL-terminated UTF-16
+/// string, and `app_data` must be usable by `x_compare` until the collation is
+/// replaced.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_create_collation_v2(
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_create_collation16(
+    db: *mut sqlite3,
+    name: *const c_void,
+    text_rep: c_int,
+    app_data: *mut c_void,
+    x_compare: XCompare,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_create_collation16_inner(db, name, text_rep, app_data, x_compare) })
+}
+
+unsafe fn sqlite3_create_collation_v2_inner(
     db: *mut sqlite3,
     name: *const c_char,
     text_rep: c_int,
@@ -512,14 +557,35 @@ pub unsafe extern "C" fn sqlite3_create_collation_v2(
     SQLITE_OK
 }
 
-/// Alias of [`sqlite3_create_function_v2`] without a destructor
-/// (`sqlite3_create_function`).
+/// Registers a collation, or removes one when `x_compare` is NULL
+/// (`sqlite3_create_collation_v2`).
+///
+/// The engine resolves the name through its collation registry, so a
+/// registered collation is used by `ORDER BY`, comparisons, indexes and
+/// `DISTINCT`/`GROUP BY` immediately. Unregistering makes later statements
+/// that name it fail with `no such collation sequence`.
 ///
 /// # Safety
 ///
-/// See [`sqlite3_create_function_v2`]; `x_destroy` is NULL here.
+/// `db` must be NULL or a live connection; `name` must be NULL or a valid
+/// NUL-terminated string; `x_compare` must be a valid function pointer of its
+/// declared type (or NULL), and `app_data` must be usable by it until
+/// `x_destroy` runs.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_create_function(
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_create_collation_v2(
+    db: *mut sqlite3,
+    name: *const c_char,
+    text_rep: c_int,
+    app_data: *mut c_void,
+    x_compare: XCompare,
+    x_destroy: XDestroy,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_create_collation_v2_inner(db, name, text_rep, app_data, x_compare, x_destroy) })
+}
+
+unsafe fn sqlite3_create_function_inner(
     db: *mut sqlite3,
     name: *const c_char,
     n_arg: c_int,
@@ -537,14 +603,29 @@ pub unsafe extern "C" fn sqlite3_create_function(
     }
 }
 
-/// Alias of [`sqlite3_create_collation_v2`] without a destructor
-/// (`sqlite3_create_collation`).
+/// Alias of [`sqlite3_create_function_v2`] without a destructor
+/// (`sqlite3_create_function`).
 ///
 /// # Safety
 ///
-/// See [`sqlite3_create_collation_v2`]; `x_destroy` is NULL here.
+/// See [`sqlite3_create_function_v2`]; `x_destroy` is NULL here.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_create_collation(
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_create_function(
+    db: *mut sqlite3,
+    name: *const c_char,
+    n_arg: c_int,
+    text_rep: c_int,
+    app_data: *mut c_void,
+    x_func: XFunc,
+    x_step: XStep,
+    x_final: XFinal,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_create_function_inner(db, name, n_arg, text_rep, app_data, x_func, x_step, x_final) })
+}
+
+unsafe fn sqlite3_create_collation_inner(
     db: *mut sqlite3,
     name: *const c_char,
     text_rep: c_int,
@@ -553,6 +634,25 @@ pub unsafe extern "C" fn sqlite3_create_collation(
 ) -> c_int {
     // SAFETY: forwarded contract from the caller.
     unsafe { sqlite3_create_collation_v2(db, name, text_rep, app_data, x_compare, None) }
+}
+
+/// Alias of [`sqlite3_create_collation_v2`] without a destructor
+/// (`sqlite3_create_collation`).
+///
+/// # Safety
+///
+/// See [`sqlite3_create_collation_v2`]; `x_destroy` is NULL here.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_create_collation(
+    db: *mut sqlite3,
+    name: *const c_char,
+    text_rep: c_int,
+    app_data: *mut c_void,
+    x_compare: XCompare,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_create_collation_inner(db, name, text_rep, app_data, x_compare) })
 }
 
 /// A collation-needed callback (`sqlite3_collation_needed`).
@@ -610,18 +710,7 @@ pub(crate) fn refresh_collation_needed(db: &mut sqlite3) {
     }
 }
 
-/// Registers a callback for unknown collations (`sqlite3_collation_needed`).
-///
-/// The callback is invoked with the connection, `SQLITE_UTF8` and the unknown
-/// collation name; it is expected to register the collation with
-/// `sqlite3_create_collation`. A NULL callback removes it.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
-/// function pointer and `arg` must stay valid while it is registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_collation_needed(
+unsafe fn sqlite3_collation_needed_inner(
     db: *mut sqlite3,
     arg: *mut c_void,
     callback: Option<CollationNeededCallback>,
@@ -636,14 +725,28 @@ pub unsafe extern "C" fn sqlite3_collation_needed(
     SQLITE_OK
 }
 
-/// Registers a callback for unknown collations, with a UTF-16 name
-/// (`sqlite3_collation_needed16`).
+/// Registers a callback for unknown collations (`sqlite3_collation_needed`).
+///
+/// The callback is invoked with the connection, `SQLITE_UTF8` and the unknown
+/// collation name; it is expected to register the collation with
+/// `sqlite3_create_collation`. A NULL callback removes it.
 ///
 /// # Safety
 ///
-/// See [`sqlite3_collation_needed`].
+/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
+/// function pointer and `arg` must stay valid while it is registered.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_collation_needed16(
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_collation_needed(
+    db: *mut sqlite3,
+    arg: *mut c_void,
+    callback: Option<CollationNeededCallback>,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_collation_needed_inner(db, arg, callback) })
+}
+
+unsafe fn sqlite3_collation_needed16_inner(
     db: *mut sqlite3,
     arg: *mut c_void,
     callback: Option<CollationNeededCallback>,
@@ -656,6 +759,23 @@ pub unsafe extern "C" fn sqlite3_collation_needed16(
     db.collation_needed = callback.map(|callback| (callback, arg, true));
     refresh_collation_needed(db);
     SQLITE_OK
+}
+
+/// Registers a callback for unknown collations, with a UTF-16 name
+/// (`sqlite3_collation_needed16`).
+///
+/// # Safety
+///
+/// See [`sqlite3_collation_needed`].
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_collation_needed16(
+    db: *mut sqlite3,
+    arg: *mut c_void,
+    callback: Option<CollationNeededCallback>,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_collation_needed16_inner(db, arg, callback) })
 }
 
 /// Callback installed by [`sqlite3_overload_function`]: calling it is an
@@ -684,20 +804,7 @@ unsafe extern "C" fn invalid_function(
     unsafe { crate::sqlite3_result_error(context, message.as_ptr(), -1) };
 }
 
-/// Declares a function that may be overloaded for index use
-/// (`sqlite3_overload_function`).
-///
-/// If a function with this name and argument count already exists, nothing
-/// happens. Otherwise a placeholder is registered that raises
-/// `unable to use function ... in the requested context` when called, so
-/// expressions like `CREATE INDEX i ON t(f(x))` can prepare.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection and `name` must be NULL or a valid
-/// NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_overload_function(
+unsafe fn sqlite3_overload_function_inner(
     db: *mut sqlite3,
     name: *const c_char,
     n_arg: c_int,
@@ -747,4 +854,27 @@ pub unsafe extern "C" fn sqlite3_overload_function(
             Some(crate::memory::sqlite3_free),
         )
     }
+}
+
+/// Declares a function that may be overloaded for index use
+/// (`sqlite3_overload_function`).
+///
+/// If a function with this name and argument count already exists, nothing
+/// happens. Otherwise a placeholder is registered that raises
+/// `unable to use function ... in the requested context` when called, so
+/// expressions like `CREATE INDEX i ON t(f(x))` can prepare.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection and `name` must be NULL or a valid
+/// NUL-terminated string.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_overload_function(
+    db: *mut sqlite3,
+    name: *const c_char,
+    n_arg: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_overload_function_inner(db, name, n_arg) })
 }

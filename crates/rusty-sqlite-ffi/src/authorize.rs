@@ -103,17 +103,7 @@ pub const SQLITE_SAVEPOINT: c_int = 32;
 /// Action code: recursive common table expression.
 pub const SQLITE_RECURSIVE: c_int = 33;
 
-/// Registers or removes an authorizer (`sqlite3_set_authorizer`).
-///
-/// Passing NULL for `callback` removes the authorizer. Returns `SQLITE_OK`,
-/// or `SQLITE_MISUSE` for a NULL connection.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
-/// function pointer and `arg` must remain valid while it is registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_set_authorizer(
+unsafe fn sqlite3_set_authorizer_inner(
     db: *mut sqlite3,
     callback: AuthorizerCallback,
     arg: *mut c_void,
@@ -125,6 +115,26 @@ pub unsafe extern "C" fn sqlite3_set_authorizer(
     let db = unsafe { &mut *db };
     db.authorizer = callback.map(|callback| (callback, arg));
     SQLITE_OK
+}
+
+/// Registers or removes an authorizer (`sqlite3_set_authorizer`).
+///
+/// Passing NULL for `callback` removes the authorizer. Returns `SQLITE_OK`,
+/// or `SQLITE_MISUSE` for a NULL connection.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection; `callback` must be NULL or a valid
+/// function pointer and `arg` must remain valid while it is registered.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_set_authorizer(
+    db: *mut sqlite3,
+    callback: AuthorizerCallback,
+    arg: *mut c_void,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_set_authorizer_inner(db, callback, arg) })
 }
 
 fn optional_cstring(text: Option<&str>) -> Option<CString> {

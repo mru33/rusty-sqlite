@@ -55,20 +55,7 @@ fn remove_sidecars(path: &Path) {
     }
 }
 
-/// Returns the database image as a byte buffer (`sqlite3_serialize`).
-///
-/// The buffer is allocated by this crate and released with
-/// [`crate::sqlite3_free`]; `*pi_size` receives its length. Only the `main`
-/// schema is available. `SQLITE_SERIALIZE_NOCOPY` is not supported and
-/// returns NULL, as SQLite allows. Returns NULL on error.
-///
-/// # Safety
-///
-/// `db` must be NULL or a live connection, `z_schema` must be NULL or a valid
-/// NUL-terminated string, and `pi_size` must be NULL or writable for an
-/// `sqlite3_int64`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_serialize(
+unsafe fn sqlite3_serialize_inner(
     db: *mut sqlite3,
     z_schema: *const c_char,
     pi_size: *mut i64,
@@ -120,6 +107,30 @@ pub unsafe extern "C" fn sqlite3_serialize(
         unsafe { *pi_size = i64::try_from(size).unwrap_or(i64::MAX) };
     }
     buffer.cast::<u8>()
+}
+
+/// Returns the database image as a byte buffer (`sqlite3_serialize`).
+///
+/// The buffer is allocated by this crate and released with
+/// [`crate::sqlite3_free`]; `*pi_size` receives its length. Only the `main`
+/// schema is available. `SQLITE_SERIALIZE_NOCOPY` is not supported and
+/// returns NULL, as SQLite allows. Returns NULL on error.
+///
+/// # Safety
+///
+/// `db` must be NULL or a live connection, `z_schema` must be NULL or a valid
+/// NUL-terminated string, and `pi_size` must be NULL or writable for an
+/// `sqlite3_int64`.
+#[unsafe(no_mangle)]
+///
+/// Callers must uphold the inner contract.
+pub unsafe extern "C" fn sqlite3_serialize(
+    db: *mut sqlite3,
+    z_schema: *const c_char,
+    pi_size: *mut i64,
+    m_flags: u32,
+) -> *mut u8 {
+    crate::ffi_catch_unwind(core::ptr::null_mut(), || unsafe { sqlite3_serialize_inner(db, z_schema, pi_size, m_flags) })
 }
 
 /// Replaces the database content with an image (`sqlite3_deserialize`).
