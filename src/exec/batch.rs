@@ -428,7 +428,14 @@ impl Batch {
                     .selection
                     .get(index as usize)
                     .expect("take index out of range");
-                assert!(
+                // INVARIANT: `indexes` must be strictly increasing. All
+                // callers supply them in ascending logical-row order: the
+                // filter `kept` vectors in `vector/filter.rs` are pushed from
+                // ordered `0..len` row scans (order-preserving filtering),
+                // and `executor.rs` passes single-index slices. Debug-only so
+                // this per-row check and its loop-carried `previous` read do
+                // not serialize / block auto-vectorization of the gather.
+                debug_assert!(
                     previous.is_none_or(|previous| index > previous),
                     "take indexes must be strictly increasing"
                 );
