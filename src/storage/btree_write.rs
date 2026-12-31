@@ -449,7 +449,7 @@ impl<'p> BtreeWriter<'p> {
     /// or any ambiguous case).
     fn try_append_table_leaf_from_page(
         &mut self,
-        page: &mut [u8],
+        page: &mut Vec<u8>,
         header: &PageHeader,
         leaf: u32,
         probe: CellKey<'_>,
@@ -526,10 +526,10 @@ impl<'p> BtreeWriter<'p> {
             || parsed.first_freeblock != 0
             || parsed.content_start != new_content_start
         {
-            return Ok(false);
+            return Err(Error::InvalidDatabase("internal b-tree page construction error"));
         }
 
-        self.pager.write_page(leaf, page)?;
+        self.pager.write_page_owned(leaf, std::mem::take(page))?;
         Ok(true)
     }
 

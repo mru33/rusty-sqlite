@@ -329,6 +329,11 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 if replaced.contains(source) {
                     continue;
                 }
+                // Auto-allocated rowids are already fresh (autoinc and non-autoinc),
+                // so the rowid-uniqueness probe cannot conflict.
+                if matches!(source, ConflictSource::Rowid) && explicit_rowid.is_none() {
+                    continue;
+                }
                 if let Some((conflict_rowid, conflict_values)) =
                     source_conflict(pager, root, *source, &indexes, &resolved, rowid, &def)?
                 {
@@ -339,6 +344,9 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             let Some((source, conflict_rowid, conflict_values)) = hit else {
                 if !replaced.is_empty() && replace_recheck {
                     for source in &sources {
+                        if matches!(source, ConflictSource::Rowid) && explicit_rowid.is_none() {
+                            continue;
+                        }
                         if let Some(_conflict) =
                             source_conflict(pager, root, *source, &indexes, &resolved, rowid, &def)?
                         {

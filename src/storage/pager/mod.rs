@@ -1003,6 +1003,11 @@ impl Pager {
 
     /// Stages a page write. The page reaches the file at commit.
     pub fn write_page(&mut self, page_number: u32, data: &[u8]) -> Result<()> {
+        self.write_page_owned(page_number, data.to_vec())
+    }
+
+    /// Stages an owned page write, avoiding an extra copy by the caller.
+    pub fn write_page_owned(&mut self, page_number: u32, data: Vec<u8>) -> Result<()> {
         if self.settings.query_only {
             return Err(Error::Message(
                 "attempt to write a readonly database".to_owned(),
@@ -1028,7 +1033,7 @@ impl Pager {
         // never drop the just-written page.
         self.cache_writes += 1;
         self.dirty.insert(page_number);
-        self.insert_cached(page_number, PageData::from_owned(data.to_vec()));
+        self.insert_cached(page_number, PageData::from_owned(data));
         Ok(())
     }
 
