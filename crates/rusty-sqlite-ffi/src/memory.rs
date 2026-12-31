@@ -196,9 +196,9 @@ pub(crate) fn free_raw(pointer: *mut c_void) {
 /// family.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_free(pointer: *mut c_void) {
-    crate::ffi_catch_unwind(std::ptr::null_mut(), || unsafe {
-        free_raw(pointer)
-    })
+    crate::ffi_catch_unwind((), || unsafe {
+        free_raw(pointer);
+    });
 }
 
 /// Allocates `n` bytes (`sqlite3_malloc`).

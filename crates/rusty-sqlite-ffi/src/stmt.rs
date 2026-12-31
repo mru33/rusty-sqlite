@@ -1261,7 +1261,7 @@ unsafe fn sqlite3_reset_inner(stmt: *mut sqlite3_stmt) -> c_int {
     stmt.blob_cache.clear();
     stmt.value_cache.clear();
     stmt.scan_cache.clear();
-    stmt.reset()
+    code
 }
 
 /// Panic-guarded `sqlite3_reset` entry point. A Rust panic from the engine is
@@ -2193,6 +2193,23 @@ unsafe fn sqlite3_bind_double_inner(
         Some(stmt) => bind_value(stmt, index, Value::Real(value)),
         None => SQLITE_MISUSE,
     }
+}
+
+/// Panic-guarded `sqlite3_bind_double` entry point. A Rust panic from the engine is
+/// converted to `SQLITE_MISUSE` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_bind_double(
+    stmt: *mut sqlite3_stmt,
+    index: c_int,
+    value: f64,
+) -> c_int {
+    crate::ffi_catch_unwind(SQLITE_MISUSE, || unsafe {
+        sqlite3_bind_double_inner(stmt, index, value)
+    })
 }
 
 /// Binds UTF-8 text (`sqlite3_bind_text`).
@@ -3186,127 +3203,6 @@ pub unsafe extern "C" fn sqlite3_stmt_scanstatus_reset(stmt: *mut sqlite3_stmt) 
 
 /// Panic-guarded `sqlite3_bind_null` entry point. A Rust panic from the engine
 /// is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_bind_null(
-    stmt: *mut sqlite3_stmt,
-    index: c_int,
-) -> c_int {
-    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
-        sqlite3_bind_null_inner(stmt, index)
-    })
-}
-
-/// Panic-guarded `sqlite3_bind_int` entry point. A Rust panic from the engine
-/// is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
-///
-/// # Safety
-///
-/// Callers must uphold the same contract as the corresponding `_inner`
-/// function: `stmt` must be NULL or a live prepared statement, the bind
-/// index must be valid, and any pointer/length/destructor arguments must
-/// satisfy that function's documented requirements.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_bind_int(
-    stmt: *mut sqlite3_stmt,
-    index: c_int,
-    value: c_int,
-) -> c_int {
-    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
-        sqlite3_bind_int_inner(stmt, index, value)
-    })
-}
-
-/// Panic-guarded `sqlite3_bind_int64` entry point. A Rust panic from the
-/// engine is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
-///
-/// # Safety
-///
-/// Callers must uphold the same contract as the corresponding `_inner`
-/// function: `stmt` must be NULL or a live prepared statement, the bind
-/// index must be valid, and any pointer/length/destructor arguments must
-/// satisfy that function's documented requirements.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_bind_int64(
-    stmt: *mut sqlite3_stmt,
-    index: c_int,
-    value: i64,
-) -> c_int {
-    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
-        sqlite3_bind_int64_inner(stmt, index, value)
-    })
-}
-
-/// Panic-guarded `sqlite3_bind_double` entry point. A Rust panic from the
-/// engine is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
-///
-/// # Safety
-///
-/// Callers must uphold the same contract as the corresponding `_inner`
-/// function: `stmt` must be NULL or a live prepared statement, the bind
-/// index must be valid, and any pointer/length/destructor arguments must
-/// satisfy that function's documented requirements.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_bind_double(
-    stmt: *mut sqlite3_stmt,
-    index: c_int,
-    value: f64,
-) -> c_int {
-    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
-        sqlite3_bind_double_inner(stmt, index, value)
-    })
-}
-
-/// Panic-guarded `sqlite3_bind_text` entry point. A Rust panic from the engine
-/// is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
-///
-/// # Safety
-///
-/// Callers must uphold the same contract as the corresponding `_inner`
-/// function: `stmt` must be NULL or a live prepared statement, the bind
-/// index must be valid, and any pointer/length/destructor arguments must
-/// satisfy that function's documented requirements.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_bind_text(
-    stmt: *mut sqlite3_stmt,
-    index: c_int,
-    text: *const c_char,
-    n: c_int,
-    destructor: sqlite3_destructor_type,
-) -> c_int {
-    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
-        sqlite3_bind_text_inner(stmt, index, text, n, destructor)
-    })
-}
-
-/// Panic-guarded `sqlite3_bind_blob` entry point. A Rust panic from the engine
-/// is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
-///
-/// # Safety
-///
-/// Callers must uphold the same contract as the corresponding `_inner`
-/// function: `stmt` must be NULL or a live prepared statement, the bind
-/// index must be valid, and any pointer/length/destructor arguments must
-/// satisfy that function's documented requirements.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_bind_blob(
-    stmt: *mut sqlite3_stmt,
-    index: c_int,
-    blob: *const c_void,
-    n: c_int,
-    destructor: sqlite3_destructor_type,
-) -> c_int {
-    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
-        sqlite3_bind_blob_inner(stmt, index, blob, n, destructor)
-    })
-}
-
-/// Panic-guarded `sqlite3_bind_value` entry point. A Rust panic from the engine
-/// is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
-///
-/// # Safety
-///
-/// Callers must uphold the inner contract: `stmt` must be NULL or a live
-/// prepared statement, and `value` must be NULL or a live `sqlite3_value`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_value(
     stmt: *mut sqlite3_stmt,
