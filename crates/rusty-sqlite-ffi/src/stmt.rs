@@ -1277,20 +1277,25 @@ pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     })
 }
 
-/// Number of result columns (`sqlite3_column_count`).
-///
-/// Returns 0 before the first successful [`sqlite3_step`].
+unsafe fn sqlite3_column_count_inner(stmt: *mut sqlite3_stmt) -> c_int {
+    // SAFETY: stmt is NULL or valid per the caller contract.
+    let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
+        return 0;
+    };
+    c_int::try_from(stmt.column_names.len()).unwrap_or(c_int::MAX)
+}
+
+/// Panic-guarded `sqlite3_column_count` entry point. A Rust panic from the engine is
+/// converted to 0 instead of unwinding across the C ABI.
 ///
 /// # Safety
 ///
 /// `stmt` must be NULL or a live prepared statement.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int {
-    // SAFETY: stmt is NULL or valid per the caller contract.
-    let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
-        return 0;
-    };
-    c_int::try_from(stmt.column_names.len()).unwrap_or(c_int::MAX)
+    crate::ffi_catch_unwind(0, || unsafe {
+        sqlite3_column_count_inner(stmt)
+    })
 }
 
 /// Name of result column `index` (`sqlite3_column_name`).
