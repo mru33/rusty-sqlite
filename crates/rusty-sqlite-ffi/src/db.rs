@@ -449,8 +449,7 @@ unsafe fn filename_str(filename: *const c_char) -> Result<Option<String>, ()> {
 ///
 /// `filename` must be NULL or a valid NUL-terminated C string, and `pp_db`
 /// must be NULL or point to writable storage for one pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut sqlite3) -> c_int {
+unsafe fn sqlite3_open_inner(filename: *const c_char, pp_db: *mut *mut sqlite3) -> c_int {
     // SAFETY: forwarded contract from the caller.
     unsafe {
         sqlite3_open_v2(
@@ -460,6 +459,21 @@ pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut 
             std::ptr::null(),
         )
     }
+}
+
+/// Panic-guarded `sqlite3_open` entry point. A Rust panic from the engine is
+/// converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same contract as `sqlite3_open_inner`:
+/// `filename` must be NULL or a valid NUL-terminated C string, and `pp_db`
+/// must be NULL or point to writable storage for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut sqlite3) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        sqlite3_open_inner(filename, pp_db)
+    })
 }
 
 /// Opens a database connection with flags (`sqlite3_open_v2`).
@@ -621,8 +635,7 @@ pub(crate) unsafe fn finish_zombie(db: *mut sqlite3) {
 ///
 /// `db` must be NULL or a pointer returned by `sqlite3_open*` that has not
 /// been closed yet.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
+unsafe fn sqlite3_close_inner(db: *mut sqlite3) -> c_int {
     if db.is_null() {
         return SQLITE_OK;
     }
@@ -644,6 +657,21 @@ pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
     // closed once per contract.
     drop(unsafe { Box::from_raw(db) });
     SQLITE_OK
+}
+
+/// Panic-guarded `sqlite3_close` entry point. A Rust panic from the engine is
+/// converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same contract as `sqlite3_close_inner`:
+/// `db` must be NULL or a pointer returned by `sqlite3_open*` that has not
+/// been closed yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        sqlite3_close_inner(db)
+    })
 }
 
 /// Closes a connection, deferring the actual free until all statements,

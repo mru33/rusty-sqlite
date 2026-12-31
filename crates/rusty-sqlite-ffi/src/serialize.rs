@@ -136,8 +136,7 @@ pub unsafe extern "C" fn sqlite3_serialize(
 /// `db` must be NULL or a live connection, `z_schema` must be NULL or a valid
 /// NUL-terminated string, and `p_data` must point to at least `sz_db` readable
 /// bytes (or be NULL when `sz_db` is 0).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_deserialize(
+unsafe fn sqlite3_deserialize_inner(
     db: *mut sqlite3,
     z_schema: *const c_char,
     p_data: *mut u8,
@@ -157,6 +156,29 @@ pub unsafe extern "C" fn sqlite3_deserialize(
         crate::memory::free_raw(p_data.cast());
     }
     result
+}
+
+/// Panic-guarded `sqlite3_deserialize` entry point. A Rust panic from the
+/// engine is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same contract as `sqlite3_deserialize_inner`:
+/// `db` must be NULL or a live connection, `z_schema` must be NULL or a valid
+/// NUL-terminated string, and `p_data` must point to at least `sz_db` readable
+/// bytes (or be NULL when `sz_db` is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_deserialize(
+    db: *mut sqlite3,
+    z_schema: *const c_char,
+    p_data: *mut u8,
+    sz_db: i64,
+    sz_buf: i64,
+    m_flags: u32,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        sqlite3_deserialize_inner(db, z_schema, p_data, sz_db, sz_buf, m_flags)
+    })
 }
 
 /// Inner implementation of [`sqlite3_deserialize`]; ownership of `p_data` is

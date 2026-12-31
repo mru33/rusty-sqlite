@@ -222,8 +222,7 @@ impl sqlite3_backup {
 ///
 /// `backup` must be NULL or a handle from [`sqlite3_backup_init`] that has not
 /// been finished.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_backup_step(backup: *mut sqlite3_backup, n_page: c_int) -> c_int {
+unsafe fn sqlite3_backup_step_inner(backup: *mut sqlite3_backup, n_page: c_int) -> c_int {
     if backup.is_null() {
         return SQLITE_MISUSE;
     }
@@ -313,6 +312,21 @@ pub unsafe extern "C" fn sqlite3_backup_step(backup: *mut sqlite3_backup, n_page
         return SQLITE_DONE;
     }
     SQLITE_OK
+}
+
+/// Panic-guarded `sqlite3_backup_step` entry point. A Rust panic from the
+/// engine is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same contract as `sqlite3_backup_step_inner`:
+/// `backup` must be NULL or a handle from [`sqlite3_backup_init`] that has not
+/// been finished.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_backup_step(backup: *mut sqlite3_backup, n_page: c_int) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        sqlite3_backup_step_inner(backup, n_page)
+    })
 }
 
 /// Number of pages still to copy (`sqlite3_backup_remaining`).
