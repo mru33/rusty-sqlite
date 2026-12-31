@@ -122,7 +122,7 @@ impl Pager {
             .map(|&page_number| {
                 self.cache
                     .get(&page_number)
-                    .map(|data| (page_number, data.as_ref().clone()))
+                    .map(|data| (page_number, data.to_vec()))
                     .ok_or(Error::InvalidDatabase("dirty page missing from cache"))
             })
             .collect::<Result<_>>()?;

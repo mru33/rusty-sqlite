@@ -41,6 +41,7 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs::File,
     io::{Seek, SeekFrom, Write},
+    ops::Deref,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -57,13 +58,76 @@ use self::{
     journal::{Journal, sync_parent_directory},
 };
 
+/// Shared bytes of one cached page.
+///
+/// A page is a window (`start..start + len`) into an owned allocation, so
+/// readahead can cache a whole multi-page read as several handles onto the
+/// single window buffer instead of copying each page again. Single-page
+/// reads give the window the whole allocation (`start == 0`).
+#[derive(Debug, Clone)]
+pub struct PageData {
+    buffer: Rc<[u8]>,
+    start: usize,
+    len: usize,
+}
+
+impl PageData {
+    /// Wraps an owned single-page buffer without copying it again.
+    pub(crate) fn from_owned(data: Vec<u8>) -> Self {
+        let len = data.len();
+        Self {
+            buffer: Rc::from(data.into_boxed_slice()),
+            start: 0,
+            len,
+        }
+    }
+
+    /// Wraps `len` bytes at `start` of a shared readahead window, copying
+    /// no page bytes.
+    pub(crate) fn from_window(buffer: Rc<[u8]>, start: usize, len: usize) -> Self {
+        debug_assert!(start.checked_add(len).is_some_and(|end| end <= buffer.len()));
+        Self { buffer, start, len }
+    }
+
+    /// The page bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buffer[self.start..self.start + self.len]
+    }
+
+    /// Whether both handles name the same window of the same allocation.
+    ///
+    /// This replaces `Rc::ptr_eq` identity checks on page handles: two
+    /// readahead pages share one allocation, so allocation identity alone
+    /// is not enough — the window must match too.
+    pub(crate) fn is_same_page(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.buffer, &other.buffer)
+            && self.start == other.start
+            && self.len == other.len
+    }
+}
+
+impl Deref for PageData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for PageData {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 /// Reads and writes pages of a database file.
 #[allow(clippy::struct_excessive_bools)]
 pub struct Pager {
     file: File,
     path: Option<PathBuf>,
     header: Header,
-    cache: cache::PageMap<Rc<Vec<u8>>>,
+    cache: cache::PageMap<PageData>,
     /// Clock ring of cached page numbers, used for eviction.
     cache_ring: VecDeque<u32>,
     /// Reference bits for the clock eviction algorithm.
@@ -360,7 +424,7 @@ struct Savepoint {
     started_transaction: bool,
     /// The page cache at savepoint time. Pages are shared through `Rc`, so
     /// taking a snapshot only copies pointers.
-    cache: cache::PageMap<Rc<Vec<u8>>>,
+    cache: cache::PageMap<PageData>,
     dirty: BTreeSet<u32>,
     db_size_pages: u32,
     header: Header,
@@ -669,12 +733,12 @@ mod tests {
         let page = pager.allocate_page().unwrap();
         let original = vec![7u8; page_size];
         pager.write_page(page, &original).unwrap();
-        let shared = Rc::clone(pager.cache.get(&page).unwrap());
+        let shared = pager.cache.get(&page).unwrap().clone();
 
         pager.savepoint("s").unwrap();
         // The snapshot shares the page allocation rather than its bytes.
         let snapshot = &pager.savepoints.last().unwrap().cache;
-        assert!(Rc::ptr_eq(snapshot.get(&page).unwrap(), &shared));
+        assert!(snapshot.get(&page).unwrap().is_same_page(&shared));
 
         let changed = vec![9u8; page_size];
         pager.write_page(page, &changed).unwrap();
@@ -758,13 +822,13 @@ impl Pager {
 
     /// Reads a single page by number (1-based).
     pub fn read_page(&mut self, page_number: u32) -> Result<Vec<u8>> {
-        Ok(self.read_page_shared(page_number)?.as_ref().clone())
+        Ok(self.read_page_shared(page_number)?.to_vec())
     }
 
     /// Reads a single page by number (1-based), returning a shared handle.
     ///
     /// Read-only hot paths can borrow the bytes without cloning page contents.
-    pub fn read_page_shared(&mut self, page_number: u32) -> Result<Rc<Vec<u8>>> {
+    pub fn read_page_shared(&mut self, page_number: u32) -> Result<PageData> {
         self.exec_check()?;
         if page_number == 0 {
             return Err(Error::InvalidDatabase("page numbers are 1-based"));
@@ -772,7 +836,7 @@ impl Pager {
         // Staged or cached pages are newer than the WAL snapshot.
         if let Some(page) = self.cache.get(&page_number) {
             self.cache_hits += 1;
-            let page = Rc::clone(page);
+            let page = page.clone();
             self.touch_cached(page_number);
             return Ok(page);
         }
@@ -786,8 +850,8 @@ impl Pager {
             .and_then(|wal| wal.page(page_number))
             .map(<[u8]>::to_vec);
         if let Some(data) = wal_page {
-            let page = Rc::new(data);
-            self.insert_cached(page_number, Rc::clone(&page));
+            let page = PageData::from_owned(data);
+            self.insert_cached(page_number, page.clone());
             return Ok(page);
         }
         // File-backed pages are read in a window so a sequential scan pays
@@ -800,8 +864,8 @@ impl Pager {
         {
             return self.read_page_with_readahead(page_number, readahead);
         }
-        let page = Rc::new(self.read_file_page(page_number)?);
-        self.insert_cached(page_number, Rc::clone(&page));
+        let page = PageData::from_owned(self.read_file_page(page_number)?);
+        self.insert_cached(page_number, page.clone());
         Ok(page)
     }
 
@@ -880,11 +944,7 @@ impl Pager {
     /// never replaced by older file contents. If the window read fails, the
     /// requested page is read on its own so errors and truncated files behave
     /// exactly like a single-page read.
-    fn read_page_with_readahead(
-        &mut self,
-        page_number: u32,
-        readahead: u32,
-    ) -> Result<Rc<Vec<u8>>> {
+    fn read_page_with_readahead(&mut self, page_number: u32, readahead: u32) -> Result<PageData> {
         let page_size = self.header.page_size as usize;
         let remaining = self.db_size_pages - page_number + 1;
         let window = readahead.min(remaining).max(1) as usize;
@@ -894,20 +954,29 @@ impl Pager {
         let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
         let mut buffer = vec![0u8; total];
         if self.read_page_at(offset, &mut buffer).is_err() {
-            let page = Rc::new(self.read_file_page(page_number)?);
-            self.insert_cached(page_number, Rc::clone(&page));
+            let page = PageData::from_owned(self.read_file_page(page_number)?);
+            self.insert_cached(page_number, page.clone());
             return Ok(page);
         }
-        let mut chunks = buffer.chunks_exact(page_size);
-        let first = chunks
-            .next()
-            .ok_or(Error::InvalidDatabase("page read returned no data"))?;
-        let requested = Rc::new(first.to_vec());
-        self.insert_cached(page_number, Rc::clone(&requested));
-        for (index, chunk) in chunks.enumerate() {
-            let number = page_number + 1 + index as u32;
+        if buffer.is_empty() {
+            return Err(Error::InvalidDatabase("page read returned no data"));
+        }
+        // One shared allocation for the whole window: each cached page is a
+        // window slice of it, so no chunk bytes are copied again.
+        let window_buffer: Rc<[u8]> = Rc::from(buffer.into_boxed_slice());
+        let requested = PageData::from_window(Rc::clone(&window_buffer), 0, page_size);
+        self.insert_cached(page_number, requested.clone());
+        for index in 1..window {
+            let number = page_number + index as u32;
             if !self.cache.contains_key(&number) {
-                self.insert_cached(number, Rc::new(chunk.to_vec()));
+                self.insert_cached(
+                    number,
+                    PageData::from_window(
+                        Rc::clone(&window_buffer),
+                        index * page_size,
+                        page_size,
+                    ),
+                );
             }
         }
         Ok(requested)
@@ -959,7 +1028,7 @@ impl Pager {
         // never drop the just-written page.
         self.cache_writes += 1;
         self.dirty.insert(page_number);
-        self.insert_cached(page_number, Rc::new(data.to_vec()));
+        self.insert_cached(page_number, PageData::from_owned(data.to_vec()));
         Ok(())
     }
 

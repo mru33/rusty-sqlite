@@ -12,7 +12,6 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
-    rc::Rc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -555,7 +554,7 @@ impl Pager {
             || baseline.cache.iter().any(|(page, data)| {
                 self.cache
                     .get(page)
-                    .is_none_or(|current| !Rc::ptr_eq(current, data))
+                    .is_none_or(|current| !current.is_same_page(data))
             })
     }
 

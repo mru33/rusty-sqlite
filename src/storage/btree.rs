@@ -11,7 +11,11 @@ use std::{
 
 use crate::{
     error::{Error, Result},
-    storage::{keyinfo::KeyInfo, pager::Pager, record, varint},
+    storage::{
+        keyinfo::KeyInfo,
+        pager::{PageData, Pager},
+        record, varint,
+    },
 };
 
 /// Interior index b-tree page.
@@ -541,7 +545,7 @@ impl TableCell {
 }
 
 struct ValidatedPage {
-    page: Rc<Vec<u8>>,
+    page: PageData,
     pgno: u32,
     usable: u32,
     cells: Option<Rc<Vec<TableCell>>>,
@@ -586,11 +590,11 @@ fn recycle_validated_entry(entry: ValidatedPage) {
     }
 }
 
-fn validate_page(page: &Rc<Vec<u8>>, pgno: u32, header: PageHeader, usable: u32) -> Result<()> {
+fn validate_page(page: &PageData, pgno: u32, header: PageHeader, usable: u32) -> Result<()> {
     let cached = VALIDATED_PAGES.with(|cache| {
         let mut cache = cache.borrow_mut();
         let Some(position) = cache.iter().position(|entry| {
-            entry.pgno == pgno && entry.usable == usable && Rc::ptr_eq(&entry.page, page)
+            entry.pgno == pgno && entry.usable == usable && entry.page.is_same_page(page)
         }) else {
             return false;
         };
@@ -610,7 +614,7 @@ fn validate_page(page: &Rc<Vec<u8>>, pgno: u32, header: PageHeader, usable: u32)
             recycle_validated_entry(evicted);
         }
         cache.push(ValidatedPage {
-            page: Rc::clone(page),
+            page: page.clone(),
             pgno,
             usable,
             cells: None,
@@ -622,7 +626,7 @@ fn validate_page(page: &Rc<Vec<u8>>, pgno: u32, header: PageHeader, usable: u32)
 /// Validates a table leaf page and returns its parsed cells, reusing the
 /// cached result when the same immutable page buffer is validated again.
 fn validate_table_leaf_page(
-    page: &Rc<Vec<u8>>,
+    page: &PageData,
     pgno: u32,
     header: PageHeader,
     usable: u32,
@@ -630,7 +634,7 @@ fn validate_table_leaf_page(
     let cached_cells = VALIDATED_PAGES.with(|cache| {
         let mut cache = cache.borrow_mut();
         let position = cache.iter().position(|entry| {
-            entry.pgno == pgno && entry.usable == usable && Rc::ptr_eq(&entry.page, page)
+            entry.pgno == pgno && entry.usable == usable && entry.page.is_same_page(page)
         })?;
         // Refresh on use so pages revisited by every batch stay cached.
         let entry = cache.remove(position);
@@ -646,7 +650,7 @@ fn validate_table_leaf_page(
     VALIDATED_PAGES.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(entry) = cache.iter_mut().find(|entry| {
-            entry.pgno == pgno && entry.usable == usable && Rc::ptr_eq(&entry.page, page)
+            entry.pgno == pgno && entry.usable == usable && entry.page.is_same_page(page)
         }) {
             entry.cells = Some(Rc::clone(&cells));
             return;
@@ -656,7 +660,7 @@ fn validate_table_leaf_page(
             recycle_validated_entry(evicted);
         }
         cache.push(ValidatedPage {
-            page: Rc::clone(page),
+            page: page.clone(),
             pgno,
             usable,
             cells: Some(Rc::clone(&cells)),
@@ -1016,12 +1020,12 @@ enum Probe<'a> {
 
 enum Frame {
     Interior {
-        page: Rc<Vec<u8>>,
+        page: PageData,
         header: PageHeader,
         next: usize,
     },
     Leaf {
-        page: Rc<Vec<u8>>,
+        page: PageData,
         header: PageHeader,
         cell: usize,
     },
@@ -1098,7 +1102,7 @@ struct Cursor<'p> {
     kind: CursorKind,
     /// Page and parsed cells of the current table leaf, shared with the
     /// validation cache so they are only decoded once per page.
-    table_page: Option<Rc<Vec<u8>>>,
+    table_page: Option<PageData>,
     table_cells: Option<Rc<Vec<TableCell>>>,
     /// Next cell index in the current table leaf.
     table_index: usize,
@@ -1440,7 +1444,7 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
         };
         let frame = if header.kind == self.kind.leaf() {
             if let Some(cells) = table_cells {
-                self.table_page = Some(Rc::clone(&page));
+                self.table_page = Some(page.clone());
                 self.table_cells = Some(cells);
                 self.table_index = 0;
             }
@@ -1523,7 +1527,7 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
                     )?
                 };
                 if let Some(cells) = table_cells {
-                    self.table_page = Some(Rc::clone(&page));
+                    self.table_page = Some(page.clone());
                     self.table_cells = Some(cells);
                     // The fast table-leaf path starts at the first cell whose
                     // key is not less than the probe, not at cell zero.

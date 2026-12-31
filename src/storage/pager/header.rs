@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-use super::{Pager, cache::PageMap};
+use super::{PageData, Pager, cache::PageMap};
 
 /// The largest memory-mapped size a connection may ask for, 64 GiB.
 ///
@@ -626,7 +626,7 @@ impl Pager {
         if self.is_memory() {
             let (page, header) = super::memory::initial_page(page_size, reserved)?;
             self.header = header;
-            self.cache = PageMap::from_iter([(1u32, Rc::new(page))]);
+            self.cache = PageMap::from_iter([(1u32, PageData::from_owned(page))]);
             self.cache_ring.clear();
             self.cache_ref.clear();
             self.dirty = BTreeSet::from([1u32]);

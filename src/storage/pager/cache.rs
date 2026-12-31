@@ -4,10 +4,9 @@
 use std::{
     collections::hash_map::Entry,
     hash::{BuildHasherDefault, Hasher},
-    rc::Rc,
 };
 
-use super::Pager;
+use super::{PageData, Pager};
 
 /// A small, fast hasher for page numbers.
 ///
@@ -92,7 +91,7 @@ impl Pager {
     }
 
     /// Adds a page to the cache and evicts clean pages beyond the limit.
-    pub(super) fn insert_cached(&mut self, page_number: u32, data: Rc<Vec<u8>>) {
+    pub(super) fn insert_cached(&mut self, page_number: u32, data: PageData) {
         let is_new = self.cache.insert(page_number, data).is_none();
         self.cache_ref.insert(page_number, true);
         if is_new {
@@ -179,7 +178,7 @@ impl Pager {
             if self.dirty.contains(&page_number) {
                 // Never evict an uncommitted page: the journal may not hold
                 // it yet. Clean pages named by a savepoint snapshot are safe
-                // to evict: the snapshot owns its own `Rc` to the bytes.
+                // to evict: the snapshot owns its own handle to the bytes.
                 self.cache_ring.push_back(page_number);
                 continue;
             }
@@ -225,7 +224,7 @@ impl Pager {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, rc::Rc};
+    use std::collections::BTreeMap;
 
     use super::*;
 
@@ -308,7 +307,7 @@ mod tests {
     fn zero_cache_size_keeps_no_clean_pages() {
         let mut pager = empty_pager(0);
         assert_eq!(pager.cache_limit_pages(), 0);
-        pager.insert_cached(2, Rc::new(vec![2]));
+        pager.insert_cached(2, PageData::from_owned(vec![2]));
         assert_eq!(pager.cached_page_count(), 0);
     }
 
@@ -337,7 +336,7 @@ mod tests {
     fn shrinking_the_limit_evicts_clean_pages_immediately() {
         let mut pager = empty_pager(8);
         for page in 1..=8 {
-            pager.insert_cached(page, Rc::new(vec![page as u8]));
+            pager.insert_cached(page, PageData::from_owned(vec![page as u8]));
         }
         assert_eq!(pager.cached_page_count(), 8);
         pager.set_cache_size(3);
@@ -349,7 +348,7 @@ mod tests {
         let mut pager = empty_pager(8);
         for page in 1..=5 {
             pager.dirty.insert(page);
-            pager.insert_cached(page, Rc::new(vec![page as u8]));
+            pager.insert_cached(page, PageData::from_owned(vec![page as u8]));
         }
         pager.set_cache_size(1);
         assert_eq!(pager.cached_page_count(), 5);
@@ -361,8 +360,8 @@ mod tests {
     #[test]
     fn reinserting_a_page_keeps_a_single_ring_entry() {
         let mut pager = empty_pager(8);
-        pager.insert_cached(2, Rc::new(vec![1]));
-        pager.insert_cached(2, Rc::new(vec![2]));
+        pager.insert_cached(2, PageData::from_owned(vec![1]));
+        pager.insert_cached(2, PageData::from_owned(vec![2]));
         assert_eq!(
             pager.cache_ring.iter().filter(|&&page| page == 2).count(),
             1
@@ -375,9 +374,9 @@ mod tests {
     fn dirty_pages_survive_pressure_but_clean_pages_do_not() {
         let mut pager = empty_pager(1);
         pager.dirty.insert(1);
-        pager.insert_cached(1, Rc::new(vec![1]));
+        pager.insert_cached(1, PageData::from_owned(vec![1]));
         for page in 2..=32 {
-            pager.insert_cached(page, Rc::new(vec![page as u8]));
+            pager.insert_cached(page, PageData::from_owned(vec![page as u8]));
         }
         assert!(pager.cache.contains_key(&1));
         assert_eq!(pager.cached_page_count(), 1);
@@ -386,14 +385,14 @@ mod tests {
     #[test]
     fn a_touched_page_gets_a_second_chance() {
         let mut pager = empty_pager(2);
-        pager.insert_cached(1, Rc::new(vec![1]));
-        pager.insert_cached(2, Rc::new(vec![2]));
+        pager.insert_cached(1, PageData::from_owned(vec![1]));
+        pager.insert_cached(2, PageData::from_owned(vec![2]));
         // Both pages already had their reference bit cleared by an earlier
         // clock pass; touching page 1 gives only it a second chance.
         pager.cache_ref.insert(1, false);
         pager.cache_ref.insert(2, false);
         pager.touch_cached(1);
-        pager.insert_cached(3, Rc::new(vec![3]));
+        pager.insert_cached(3, PageData::from_owned(vec![3]));
         assert!(pager.cache.contains_key(&1));
         assert!(pager.cache.contains_key(&3));
         assert!(!pager.cache.contains_key(&2));
@@ -403,14 +402,14 @@ mod tests {
     fn reset_rebuilds_the_ring_from_the_replaced_cache() {
         let mut pager = empty_pager(4);
         for page in [3, 1, 2, 1, 3] {
-            pager.insert_cached(page, Rc::new(vec![page as u8]));
+            pager.insert_cached(page, PageData::from_owned(vec![page as u8]));
         }
         // Wholesale replacement, as a savepoint rollback does.
         pager.cache = pager
             .cache
             .iter()
             .filter(|(page, _)| **page != 2)
-            .map(|(page, data)| (*page, Rc::clone(data)))
+            .map(|(page, data)| (*page, data.clone()))
             .collect();
         pager.reset_cache_ring();
         let mut ring: Vec<u32> = pager.cache_ring.iter().copied().collect();
@@ -452,7 +451,7 @@ mod tests {
                     let page = 1 + rng.below(24) as u32;
                     let data = vec![(rng.next() & 0xff) as u8; 8];
                     contents.insert(page, data.clone());
-                    pager.insert_cached(page, Rc::new(data));
+                    pager.insert_cached(page, PageData::from_owned(data));
                 }
                 // A page write: the page becomes dirty before insertion.
                 6..=7 => {
@@ -460,7 +459,7 @@ mod tests {
                     let data = vec![(rng.next() & 0xff) as u8; 8];
                     contents.insert(page, data.clone());
                     pager.dirty.insert(page);
-                    pager.insert_cached(page, Rc::new(data));
+                    pager.insert_cached(page, PageData::from_owned(data));
                 }
                 // A cache size change, including zero and negative values.
                 8 => {

@@ -28,7 +28,7 @@ use crate::{
     },
 };
 
-use super::{Header, MAGIC, Pager, Savepoint};
+use super::{Header, MAGIC, PageData, Pager, Savepoint};
 
 /// Name of the hidden savepoint that holds the committed state of an
 /// in-memory transaction. The leading NUL can never be part of a SQL
@@ -124,7 +124,7 @@ impl Pager {
             file: null_file()?,
             path: None,
             header,
-            cache: super::cache::PageMap::from_iter([(1u32, Rc::new(page))]),
+            cache: super::cache::PageMap::from_iter([(1u32, PageData::from_owned(page))]),
             cache_ring: VecDeque::from([1u32]),
             cache_ref: super::cache::PageMap::from_iter([(1u32, true)]),
             cache_stamp: None,
@@ -217,7 +217,7 @@ impl Pager {
             let number = index + 1;
             pager
                 .cache
-                .insert(number, Rc::new(image[start..start + page_size].to_vec()));
+                .insert(number, PageData::from_owned(image[start..start + page_size].to_vec()));
             pager.cache_ring.push_back(number);
             pager.cache_ref.insert(number, true);
             dirty.insert(number);
@@ -281,7 +281,7 @@ impl Pager {
             let start = index as usize * page_size;
             let number = index + 1;
             self.cache
-                .insert(number, Rc::new(image[start..start + page_size].to_vec()));
+                .insert(number, PageData::from_owned(image[start..start + page_size].to_vec()));
             self.cache_ring.push_back(number);
             self.cache_ref.insert(number, true);
             dirty.insert(number);

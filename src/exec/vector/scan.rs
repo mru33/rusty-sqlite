@@ -15,7 +15,7 @@ use crate::{
             PageHeader, TableCursor, PAGE_INTERIOR_TABLE, PAGE_LEAF_TABLE, read_be_u16,
             read_be_u32,
         },
-        pager::{Pager, TextEncoding},
+        pager::{PageData, Pager, TextEncoding},
         record::{self, Affinity, FieldTarget, RawField, Value},
         varint,
     },
@@ -560,7 +560,7 @@ fn read_cell_varint_fast(buf: &[u8]) -> Result<(u64, usize)> {
 
 /// One interior frame of the direct table scan.
 struct DirectInterior {
-    page: std::rc::Rc<Vec<u8>>,
+    page: PageData,
     header: PageHeader,
     /// Next child index to visit (`0..=n_cells`).
     next: usize,
