@@ -1276,13 +1276,25 @@ pub(super) fn expire(name: &str, args: &[Value]) -> Result<Value> {
     }
 }
 
+/// Maximum time a single `usleep(X)` call may block the worker thread.
+///
+/// SQL callers control the sleep argument, so the requested duration is
+/// clamped to this bound to prevent an arbitrarily long block (`DoS`).
+const MAX_SLEEP_SECONDS: u64 = 60;
+
 /// `usleep(X)`: sleep for X microseconds and return X.
+///
+/// The actual sleep is clamped to [`MAX_SLEEP_SECONDS`]; the returned value
+/// is still the caller-supplied `X`.
 pub(super) fn usleep(name: &str, args: &[Value]) -> Result<Value> {
     match args {
         [value] => {
             let microseconds = value_i32(value);
             if microseconds > 0 {
+                // Truncate to whole milliseconds as before, then clamp the
+                // duration before blocking the thread.
                 let millis = (microseconds / 1000) as u64;
+                let millis = millis.min(MAX_SLEEP_SECONDS * 1_000);
                 if millis > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(millis));
                 }
