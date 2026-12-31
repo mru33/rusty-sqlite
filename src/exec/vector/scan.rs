@@ -104,6 +104,12 @@ pub struct TableScan {
     real_indices: Vec<usize>,
     next_rowid: Option<i64>,
     done: bool,
+    /// Whether the decode fields above have been built from `spec`.
+    ///
+    /// False only for scans from [`TableScan::new_for_count`], whose callers
+    /// use [`TableScan::count_rows`] (which reads only `spec`/`done`) and
+    /// never build batches; `next_batch` materializes them on demand.
+    decode_initialized: bool,
 }
 
 
@@ -170,19 +176,41 @@ impl TableScan {
         }
     }
 
-    /// Creates a scan.
-    #[must_use]
-    pub fn new(spec: ScanSpec) -> Self {
+    /// Creates a scan with no decode fields built yet.
+    fn empty(spec: ScanSpec) -> Self {
+        Self {
+            spec,
+            targets: Vec::new(),
+            decoded_indices: Vec::new(),
+            column_map: Vec::new(),
+            source_columns: 0,
+            needs_remap: false,
+            prefilter_targets: None,
+            prefilter_column_count: 0,
+            values: Vec::new(),
+            active_defaults: Vec::new(),
+            active_aliases: Vec::new(),
+            real_indices: Vec::new(),
+            next_rowid: None,
+            done: false,
+            decode_initialized: false,
+        }
+    }
+
+    /// Builds the decode targets/maps/values/prefilter targets from `spec`.
+    fn init_decode_fields(&mut self) {
+        let spec = &self.spec;
+        let columns = spec.columns;
         let targets: Vec<FieldTarget> = match &spec.decode_columns {
             Some(indices) => indices
                 .iter()
                 .map(|&field| FieldTarget { field, out: field })
                 .collect(),
-            None => (0..spec.columns)
+            None => (0..columns)
                 .map(|field| FieldTarget { field, out: field })
                 .collect(),
         };
-        let mut decoded = vec![false; spec.columns];
+        let mut decoded = vec![false; columns];
         match &spec.decode_columns {
             Some(indices) => {
                 for &index in indices {
@@ -198,7 +226,7 @@ impl TableScan {
             .enumerate()
             .filter_map(|(index, &is_decoded)| is_decoded.then_some(index))
             .collect();
-        let mut column_map = vec![0usize; spec.columns];
+        let mut column_map = vec![0usize; columns];
         let mut source_columns = 0usize;
         let mut null_source = None;
         for (index, &is_decoded) in decoded.iter().enumerate() {
@@ -238,28 +266,50 @@ impl TableScan {
                     .then_some(index)
             })
             .collect();
-        let values = vec![Value::Null; spec.columns];
-        let prefilter_targets = build_prefilter_targets(&spec, &targets, &decoded);
+        let values = vec![Value::Null; columns];
+        let prefilter_targets = build_prefilter_targets(spec, &targets, &decoded);
         let prefilter_column_count = spec
             .prefilter
             .as_ref()
             .map_or(0, |prefilter| prefilter.columns().count());
-        Self {
-            spec,
-            targets,
-            decoded_indices,
-            column_map,
-            source_columns,
-            needs_remap,
-            prefilter_targets,
-            prefilter_column_count,
-            values,
-            active_defaults,
-            active_aliases,
-            real_indices,
-            next_rowid: None,
-            done: false,
+        self.targets = targets;
+        self.decoded_indices = decoded_indices;
+        self.column_map = column_map;
+        self.source_columns = source_columns;
+        self.needs_remap = needs_remap;
+        self.prefilter_targets = prefilter_targets;
+        self.prefilter_column_count = prefilter_column_count;
+        self.values = values;
+        self.active_defaults = active_defaults;
+        self.active_aliases = active_aliases;
+        self.real_indices = real_indices;
+        self.decode_initialized = true;
+    }
+
+    /// Builds the decode fields if [`TableScan::new_for_count`] skipped them.
+    fn ensure_decode_initialized(&mut self) {
+        if !self.decode_initialized {
+            self.init_decode_fields();
         }
+    }
+
+    /// Creates a scan with decode fields built, ready for batches.
+    #[must_use]
+    pub fn new(spec: ScanSpec) -> Self {
+        let mut scan = Self::empty(spec);
+        scan.init_decode_fields();
+        scan
+    }
+
+    /// Creates a scan for [`TableScan::count_rows`] only.
+    ///
+    /// `count_rows` (and its callees) read only `spec` and `done` and build
+    /// their own prefilter targets locally, so the decode targets/maps/
+    /// values are not built. If the scan is unexpectedly used for batches
+    /// anyway, `next_batch` builds them on demand.
+    #[must_use]
+    pub(crate) fn new_for_count(spec: ScanSpec) -> Self {
+        Self::empty(spec)
     }
 
     /// Whether this scan has no row filter beyond an exact raw prefilter.
@@ -863,6 +913,7 @@ impl BatchSource for TableScan {
             record_visited_scan(pager, &self.spec.name, 0);
             return Ok(None);
         }
+        self.ensure_decode_initialized();
 
         let encoding = pager.header().text_encoding;
         let seek_to = self.next_rowid.or(self.spec.start);
@@ -2729,6 +2780,37 @@ mod tests {
         assert!(
             matches!(error, Error::Unsupported("non-UTF-8 text")),
             "{error:?}"
+        );
+    }
+
+    #[test]
+    fn count_scan_counts_and_materializes_for_batches() {
+        let db = temp_db("count-scan");
+        let mut pager = Pager::open_or_create(&db).unwrap();
+        executor::execute_all(
+            &mut pager,
+            "CREATE TABLE t(a INTEGER, b TEXT); \
+             INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z');",
+        )
+        .unwrap();
+        let root = root_of(&mut pager, "t");
+        let mut spec = ScanSpec::new(root, 2);
+        spec.name = "t".to_owned();
+        assert_eq!(
+            TableScan::new_for_count(spec.clone())
+                .count_rows(&mut pager)
+                .unwrap(),
+            3
+        );
+        // A count-built scan used for batches builds its decode fields then.
+        let rows = drain(&mut TableScan::new_for_count(spec), &mut pager).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Integer(1), Value::Text("x".to_owned())],
+                vec![Value::Integer(2), Value::Text("y".to_owned())],
+                vec![Value::Integer(3), Value::Text("z".to_owned())],
+            ]
         );
     }
 }

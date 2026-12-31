@@ -1756,6 +1756,32 @@ pub(in crate::exec) fn vector_input_with_exact(
     decode_columns: Option<&[usize]>,
     exact_prefilter: Option<&RecordPrefilter>,
 ) -> Result<VectorInput> {
+    vector_input_with_exact_inner(
+        info,
+        layout,
+        filter,
+        bounds,
+        decode_columns,
+        exact_prefilter,
+        false,
+    )
+}
+
+/// Like [`vector_input_with_exact`], but when `for_count` is set the scan is
+/// built with [`TableScan::new_for_count`], skipping the decode fields that
+/// `count_rows` never reads. `for_count` is only an optimization hint: the
+/// caller still checks the count conditions afterwards, and batch scans
+/// materialize the decode fields on demand, so a scan built this way stays
+/// correct if the count path is not taken.
+fn vector_input_with_exact_inner(
+    info: &TableInfo,
+    layout: &ColumnLayout,
+    filter: Option<&Expr>,
+    bounds: Option<(Option<i64>, Option<i64>)>,
+    decode_columns: Option<&[usize]>,
+    exact_prefilter: Option<&RecordPrefilter>,
+    for_count: bool,
+) -> Result<VectorInput> {
     // When the rowid scan bounds exactly enforce the whole WHERE clause, the
     // residual filter (and any prefilter) is redundant.
     let filter = match filter {
@@ -1801,7 +1827,11 @@ pub(in crate::exec) fn vector_input_with_exact(
         compiled_filter = Some(filter);
     }
     Ok(VectorInput {
-        scan: TableScan::new(spec),
+        scan: if for_count {
+            TableScan::new_for_count(spec)
+        } else {
+            TableScan::new(spec)
+        },
         filter: if exact_authoritative {
             None
         } else {
@@ -2079,13 +2109,28 @@ pub(in crate::exec) fn vector_aggregate(
 
     // A keyless `SELECT count(*)` needs no aggregate machinery beyond the
     // direct count scan, so answer it before building accumulator layouts.
-    let mut input = vector_input_with_exact(
+    // Every count condition that does not depend on the built input is
+    // checked up front; when they all hold, the scan can skip building the
+    // decode fields `count_rows` never reads. The remaining conditions
+    // (`input.filter`, exact prefilter) are still checked below, and batch
+    // scans materialize the decode fields on demand if the count path is
+    // not taken.
+    let count_candidate = pager.header().text_encoding == TextEncoding::Utf8
+        && select.group_by.is_empty()
+        && having.is_none()
+        && select.order_by.is_empty()
+        && !select.distinct
+        && select.window_defs.is_empty()
+        && select.items.len() == 1
+        && matches!(&select.items[0], SelectItem::Expr { expr, .. } if is_count_star_call(expr));
+    let mut input = vector_input_with_exact_inner(
         info,
         layout,
         select.filter.as_ref(),
         bounds,
         decode_columns,
         exact_prefilter,
+        count_candidate,
     )?;
     if pager.header().text_encoding == TextEncoding::Utf8
         && select.group_by.is_empty()
