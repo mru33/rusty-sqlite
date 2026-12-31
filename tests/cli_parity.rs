@@ -767,6 +767,46 @@ fn safe_mode_blocks_attach_and_host_sql_functions() {
 }
 
 #[test]
+fn safe_mode_blocks_trace_file() {
+    let dir = temp_dir("safe_trace");
+    let db = dir.join("safe-trace.db");
+
+    // `.trace PATH` only records the destination; the file is created lazily
+    // while tracing the next statement. Safe mode must refuse the dot-command
+    // before either happens.
+    let trace_path = std::env::temp_dir().join(format!(
+        "rusty_trace_{}_{}.sql",
+        std::process::id(),
+        line!()
+    ));
+    let _ = std::fs::remove_file(&trace_path);
+
+    let script = format!(".safe\n.trace {}\nSELECT 1;\n", trace_path.display());
+    let (success, _stdout, stderr) = run_cli(&db, &script);
+    assert!(!success, ".trace in safe mode should fail");
+    let lower = stderr.to_ascii_lowercase();
+    assert!(
+        lower.contains("trace") && lower.contains("safe"),
+        "expected a safe-mode .trace error, got: {stderr}"
+    );
+    assert!(
+        !trace_path.exists(),
+        ".trace created {} despite the safe-mode block",
+        trace_path.display()
+    );
+    let _ = std::fs::remove_file(&trace_path);
+
+    // The blocked `.trace` is fatal to that stdin session, so the trailing
+    // SELECT never runs there; a fresh safe session still runs queries.
+    let (success, stdout, stderr) = run_cli(&db, ".safe\nSELECT 1;\n");
+    assert!(success, "benign SELECT failed in safe mode: {stderr}");
+    assert!(
+        stdout.split_whitespace().any(|token| token == "1"),
+        "expected SELECT 1 output, got: {stdout}"
+    );
+}
+
+#[test]
 fn expert_reports_match_reference() {
     let dir = temp_dir("expert");
     let db = dir.join("expert.db");
