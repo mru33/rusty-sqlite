@@ -2110,6 +2110,9 @@ pub(super) fn shell_temp_filename(name: &str, args: &[Value]) -> Result<Value> {
 /// `edit(VALUE[,EDITOR])`.
 #[allow(clippy::too_many_lines)]
 pub(super) fn edit(name: &str, args: &[Value]) -> Result<Value> {
+    if !crate::host_functions_enabled() {
+        return Err(Error::Message("host function is disabled in this context".to_owned()));
+    }
     if args.is_empty() || args.len() > 2 {
         return Err(Error::Function(name.to_owned()));
     }

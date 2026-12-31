@@ -398,16 +398,19 @@ fn ieee754_and_decimal_functions_match_reference() {
 
 #[test]
 fn shell_helper_functions_match_reference() {
+    rusty_sqlite::set_host_functions_enabled(true);
     check_queries("helpers", STRING_AND_HELPER_QUERIES);
 }
 
 #[test]
 fn shell_function_errors_match_reference() {
+    rusty_sqlite::set_host_functions_enabled(true);
     check_queries("errors", ERROR_QUERIES);
 }
 
 #[test]
 fn edit_function_matches_reference() {
+    rusty_sqlite::set_host_functions_enabled(true);
     check_queries(
         "edit",
         &[
@@ -579,6 +582,7 @@ fn sqlar_compress_round_trips_through_the_oracle() {
 
 #[test]
 fn writefile_and_readfile_match_reference() {
+    rusty_sqlite::set_host_functions_enabled(true);
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
         return;

@@ -78,6 +78,7 @@ fn hex_blob(bytes: &[u8]) -> String {
 
 #[test]
 fn readfile_writefile_accept_non_utf8_blob_path() {
+    rusty_sqlite::set_host_functions_enabled(true);
     assert!(oracle_available(), "reference sqlite3 not found");
     let dir = temp_dir("rw");
     // File name contains a raw 0x80 byte, which is not valid UTF-8.

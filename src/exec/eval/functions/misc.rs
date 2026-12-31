@@ -306,5 +306,8 @@ pub(super) fn last_insert_rowid(name: &str, args: &[Value]) -> Result<Value> {
 
 /// `load_extension()`: shared-library loading is not supported.
 pub(super) fn load_extension(_name: &str, _args: &[Value]) -> Result<Value> {
+    if !crate::host_functions_enabled() {
+        return Err(Error::Message("host function is disabled in this context".to_owned()));
+    }
     Err(Error::Unsupported("load_extension()"))
 }

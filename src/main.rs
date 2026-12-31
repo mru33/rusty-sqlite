@@ -220,6 +220,7 @@ macro_rules! outln {
 }
 
 fn main() -> ExitCode {
+    rusty_sqlite::set_host_functions_enabled(true);
     let mut arg_iter = std::env::args();
     let program = arg_iter
         .next()

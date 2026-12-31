@@ -66,6 +66,7 @@ fn write_blob(name: &str, bytes: &[u8]) -> PathBuf {
 
 #[test]
 fn geopoly_blob_json_parity() {
+    rusty_sqlite::set_host_functions_enabled(true);
     if !oracle_available() {
         eprintln!("skipping: oracle sqlite3 not found at {SQLITE3}");
         return;

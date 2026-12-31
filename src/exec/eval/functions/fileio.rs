@@ -59,6 +59,9 @@ fn data_bytes(value: &Value) -> Vec<u8> {
 /// `readfile(X)`: the file contents as a BLOB, or NULL when it cannot be
 /// opened. Once opened, a read failure is reported as an I/O error.
 pub(super) fn readfile(name: &str, args: &[Value]) -> Result<Value> {
+    if !crate::host_functions_enabled() {
+        return Err(Error::Message("host function is disabled in this context".to_owned()));
+    }
     match args {
         [value] => {
             let Some(raw) = value_path_bytes(value) else {
@@ -220,6 +223,9 @@ fn make_parent_directory(path: &Path) -> bool {
 
 /// `writefile(FILE, DATA[,MODE[,MTIME]])`.
 pub(super) fn writefile(_name: &str, args: &[Value]) -> Result<Value> {
+    if !crate::host_functions_enabled() {
+        return Err(Error::Message("host function is disabled in this context".to_owned()));
+    }
     if args.len() < 2 || args.len() > 4 {
         return Err(Error::Message(
             "wrong number of arguments to function writefile()".to_owned(),
