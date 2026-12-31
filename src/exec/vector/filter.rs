@@ -23,7 +23,10 @@ use crate::{
         },
     },
     sql::ast::{BinaryOp, Expr, UnaryOp},
-    storage::record::{Affinity, Collation, Value, current_text_encoding},
+    storage::{
+        pager::TextEncoding,
+        record::{Affinity, Collation, Value, current_text_encoding},
+    },
 };
 
 /// Borrowed placeholder for a missing batch cell.
@@ -585,6 +588,10 @@ impl Predicate {
     where
         F: FnMut(usize, Truth),
     {
+        // The text encoding is fixed for the whole statement; resolve the
+        // thread-local once per leaf/batch instead of on every generic
+        // value comparison in the row loops below.
+        let encoding = current_text_encoding();
         match self {
             Self::Constant(truth) => {
                 for_rows!(rows, |row| {
@@ -612,9 +619,9 @@ impl Predicate {
                         _ => raw,
                     };
                     let ordering = if *reversed {
-                        compare_values(constant, value, *collation)
+                        compare_values(constant, value, *collation, encoding)
                     } else {
-                        compare_values(value, constant, *collation)
+                        compare_values(value, constant, *collation, encoding)
                     };
                     emit(
                         row,
@@ -637,7 +644,8 @@ impl Predicate {
                     let equal = match (value, constant) {
                         (Value::Null, Value::Null) => true,
                         (Value::Null, _) | (_, Value::Null) => false,
-                        _ => compare_values(value, constant, *collation) == Some(Ordering::Equal),
+                        _ => compare_values(value, constant, *collation, encoding)
+                            == Some(Ordering::Equal),
                     };
                     emit(row, Truth::from_bool(equal != *not));
                 });
@@ -666,9 +674,17 @@ impl Predicate {
                                 Value::Integer(value) => {
                                     Truth::from_bool(*value >= *low_bound && *value <= *high_bound)
                                 }
-                                value => {
-                                    between_slow(value, low, high, *low_collation, *high_collation)
-                                }
+                                // NULL AND NULL is NULL; skip the two generic
+                                // comparisons `between_slow` would perform.
+                                Value::Null => Truth::Null,
+                                value => between_slow(
+                                    value,
+                                    low,
+                                    high,
+                                    *low_collation,
+                                    *high_collation,
+                                    encoding,
+                                ),
                             };
                             emit(row, if *not { result.not() } else { result });
                         });
@@ -681,6 +697,7 @@ impl Predicate {
                                 high,
                                 *low_collation,
                                 *high_collation,
+                                encoding,
                             );
                             emit(row, if *not { result.not() } else { result });
                         });
@@ -704,15 +721,17 @@ impl Predicate {
                 } else {
                     for_rows!(rows, |row| {
                         let value = view.get(row);
-                        let mut saw_null = value.is_null();
+                        let is_null = value.is_null();
+                        let mut saw_null = is_null;
                         let mut found = false;
-                        if !value.is_null() {
+                        if !is_null {
                             for item in values {
                                 if item.is_null() {
                                     saw_null = true;
                                     continue;
                                 }
-                                if compare_values(value, item, *collation) == Some(Ordering::Equal)
+                                if compare_values(value, item, *collation, encoding)
+                                    == Some(Ordering::Equal)
                                 {
                                     found = true;
                                     break;
@@ -771,7 +790,6 @@ impl Predicate {
                 }
             }
             Self::General(expr) => {
-                let encoding = current_text_encoding();
                 let mut values = Vec::with_capacity(batch.width());
                 for_rows!(rows, |row| {
                     batch_row_values_into(batch, row, &mut values);
@@ -1168,9 +1186,10 @@ fn between_slow(
     high: &Value,
     low_collation: Collation,
     high_collation: Collation,
+    encoding: TextEncoding,
 ) -> Truth {
-    let at_least_low = compare_truth(value, low, BinaryOp::GtEq, low_collation);
-    let at_most_high = compare_truth(value, high, BinaryOp::LtEq, high_collation);
+    let at_least_low = compare_truth(value, low, BinaryOp::GtEq, low_collation, encoding);
+    let at_most_high = compare_truth(value, high, BinaryOp::LtEq, high_collation, encoding);
     and_truth(at_least_low, at_most_high)
 }
 
@@ -1304,7 +1323,12 @@ fn converts_value(affinity: Affinity, value: &Value) -> bool {
 /// Compares two values with the same result as [`Value::compare_with`],
 /// shortcutting the common integer case and NULL.
 #[inline]
-fn compare_values(left: &Value, right: &Value, collation: Collation) -> Option<Ordering> {
+fn compare_values(
+    left: &Value,
+    right: &Value,
+    collation: Collation,
+    encoding: TextEncoding,
+) -> Option<Ordering> {
     match (left, right) {
         (Value::Null, _) | (_, Value::Null) => None,
         (Value::Integer(left), Value::Integer(right)) => Some(left.cmp(right)),
@@ -1315,7 +1339,7 @@ fn compare_values(left: &Value, right: &Value, collation: Collation) -> Option<O
                 Some(left.partial_cmp(right).unwrap_or(Ordering::Equal))
             }
         }
-        _ => left.compare_with(right, collation),
+        _ => left.compare_with_encoding(right, collation, encoding),
     }
 }
 
@@ -1438,8 +1462,14 @@ fn compare_op(op: BinaryOp, ordering: Ordering) -> bool {
     }
 }
 
-fn compare_truth(left: &Value, right: &Value, op: BinaryOp, collation: Collation) -> Truth {
-    match compare_values(left, right, collation) {
+fn compare_truth(
+    left: &Value,
+    right: &Value,
+    op: BinaryOp,
+    collation: Collation,
+    encoding: TextEncoding,
+) -> Truth {
+    match compare_values(left, right, collation, encoding) {
         None => Truth::Null,
         Some(ordering) => Truth::from_bool(compare_op(op, ordering)),
     }

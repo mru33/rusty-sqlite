@@ -628,12 +628,10 @@ const SAFE_BLOCKED_SQL_FUNCTIONS: &[&str] =
 /// Returns the canonical blocked name when `name` identifies a host function
 /// that safe mode forbids.
 fn safe_blocked_function_name(name: &str) -> Option<&'static str> {
-    for &blocked in SAFE_BLOCKED_SQL_FUNCTIONS {
-        if name.eq_ignore_ascii_case(blocked) {
-            return Some(blocked);
-        }
-    }
-    None
+    SAFE_BLOCKED_SQL_FUNCTIONS
+        .iter()
+        .copied()
+        .find(|blocked| name.eq_ignore_ascii_case(blocked))
 }
 
 /// Finds a blocked function call anywhere in an expression tree, returning
@@ -987,6 +985,22 @@ fn safe_sql_check(statements: &[Statement]) -> rusty_sqlite::Result<()> {
     Ok(())
 }
 
+/// Runs the safe-mode SQL restriction check, tagging the failing statement
+/// for error context exactly like the parse/validation paths.
+fn enforce_safe_sql(
+    settings: &mut Settings,
+    statement: &str,
+    parsed: &[Statement],
+) -> rusty_sqlite::Result<()> {
+    if settings.safe
+        && let Err(err) = safe_sql_check(parsed)
+    {
+        settings.error_context_sql = Some(statement.to_owned());
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn run_statement_inner(
     pager: &mut Pager,
     sql: &str,
@@ -1048,12 +1062,7 @@ fn run_statement_inner(
                 return Err(err);
             }
         };
-        if settings.safe {
-            if let Err(err) = safe_sql_check(&parsed) {
-                settings.error_context_sql = Some(statement.to_owned());
-                return Err(err);
-            }
-        }
+        enforce_safe_sql(settings, statement, &parsed)?;
         for item in &parsed {
             if let Statement::Select(select) = item
                 && let Err(err) = cli::validate_select(pager, select)
