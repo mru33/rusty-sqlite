@@ -530,8 +530,7 @@ fn table_has_rowid(db: &mut sqlite3, name: &str) -> bool {
 /// readable bytes (or be NUL-terminated when `n_byte` is negative),
 /// `pp_stmt` must be NULL or writable, and `pz_tail` must be NULL or
 /// writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_prepare_v2(
+unsafe fn sqlite3_prepare_v2_inner(
     db: *mut sqlite3,
     z_sql: *const c_char,
     n_byte: c_int,
@@ -711,6 +710,21 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
     SQLITE_OK
 }
 
+/// Panic-guarded `sqlite3_prepare_v2` entry point. A Rust panic from the
+/// engine is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare_v2(
+    db: *mut sqlite3,
+    z_sql: *const c_char,
+    n_byte: c_int,
+    pp_stmt: *mut *mut sqlite3_stmt,
+    pz_tail: *mut *const c_char,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        sqlite3_prepare_v2_inner(db, z_sql, n_byte, pp_stmt, pz_tail)
+    })
+}
+
 /// Prepares a statement (`sqlite3_prepare`), an alias of
 /// [`sqlite3_prepare_v2`].
 ///
@@ -888,8 +902,7 @@ pub unsafe extern "C" fn sqlite3_prepare16_v3(
 /// # Safety
 ///
 /// `stmt` must be NULL or a live prepared statement.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
+unsafe fn sqlite3_step_inner(stmt: *mut sqlite3_stmt) -> c_int {
     // SAFETY: stmt is NULL or valid per the caller contract.
     let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
         return SQLITE_MISUSE;
@@ -1078,6 +1091,15 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         stmt.current = None;
         SQLITE_DONE
     }
+}
+
+/// Panic-guarded `sqlite3_step` entry point. A Rust panic from the engine is
+/// converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        sqlite3_step_inner(stmt)
+    })
 }
 
 /// Destroys a prepared statement (`sqlite3_finalize`).
