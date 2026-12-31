@@ -2430,32 +2430,81 @@ fn like_match_ascii(pattern: &[u8], text: &[u8], escape: Option<u8>) -> bool {
     true
 }
 
+/// [`like_match_ascii`] over Unicode scalar values.
+///
+/// This is the same iterative wildcard-backtracking algorithm as the ASCII
+/// fast path, but indexed by `char` so that `_` consumes exactly one Unicode
+/// character (not one byte) and non-ASCII literals compare with the same
+/// ASCII-only case folding. Remembering only the most recent `%` backtrack
+/// point avoids the exponential split enumeration and the per-character
+/// recursion depth of the old implementation.
 fn like_match(pattern: &[char], text: &[char], escape: Option<char>) -> bool {
-    match pattern.split_first() {
-        None => text.is_empty(),
-        Some((character, rest)) if Some(*character) == escape => match rest.split_first() {
-            // A trailing escape character never matches.
-            None => false,
-            Some((escaped, rest)) => {
-                text.first()
-                    .is_some_and(|actual| actual.eq_ignore_ascii_case(escaped))
-                    && like_match(rest, &text[1..], escape)
+    let mut pattern_index = 0usize;
+    let mut text_index = 0usize;
+    // `(pattern position just after the collapsed '%' run, current retry
+    // position in the text)` for the most recent wildcard.
+    let mut star: Option<(usize, usize)> = None;
+    while text_index < text.len() {
+        let current = pattern.get(pattern_index).copied();
+        match current {
+            Some(character) if Some(character) == escape => {
+                let Some(&escaped) = pattern.get(pattern_index + 1) else {
+                    // A trailing escape character never matches.
+                    return false;
+                };
+                if text[text_index].eq_ignore_ascii_case(&escaped) {
+                    pattern_index += 2;
+                    text_index += 1;
+                    continue;
+                }
             }
-        },
-        Some(('%', rest)) => {
-            let mut rest = rest;
-            while rest.first() == Some(&'%') {
-                rest = &rest[1..];
+            Some('%') => {
+                while pattern.get(pattern_index) == Some(&'%') {
+                    pattern_index += 1;
+                }
+                if pattern_index == pattern.len() {
+                    return true;
+                }
+                star = Some((pattern_index, text_index));
+                continue;
             }
-            (0..=text.len()).any(|skip| like_match(rest, &text[skip..], escape))
+            Some('_') => {
+                pattern_index += 1;
+                text_index += 1;
+                continue;
+            }
+            Some(expected) if text[text_index].eq_ignore_ascii_case(&expected) => {
+                pattern_index += 1;
+                text_index += 1;
+                continue;
+            }
+            _ => {}
         }
-        Some(('_', rest)) => !text.is_empty() && like_match(rest, &text[1..], escape),
-        Some((expected, rest)) => {
-            text.first()
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-                && like_match(rest, &text[1..], escape)
+        let Some((star_pattern, star_text)) = star else {
+            return false;
+        };
+        let next_text = star_text + 1;
+        if next_text > text.len() {
+            return false;
         }
+        star = Some((star_pattern, next_text));
+        pattern_index = star_pattern;
+        text_index = next_text;
     }
+    // The text is exhausted: only trailing '%' wildcards can remain. An
+    // escape character here is always a dangling escape (it must quote a
+    // following literal), so it never matches.
+    while pattern_index < pattern.len() {
+        let character = pattern[pattern_index];
+        if Some(character) == escape {
+            return false;
+        }
+        if character != '%' {
+            return false;
+        }
+        pattern_index += 1;
+    }
+    true
 }
 
 /// SQLite's `GLOB`: a case-sensitive match with `*`, `?` and `[...]`.
@@ -2975,5 +3024,55 @@ mod tests {
             Value::Text("a".into()).sort_cmp(&Value::Text("b".into())),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn like_match_unicode_iterative_backtracking() {
+        // `like_match` works on `&[char]`; this keeps the assertions readable.
+        fn m(pattern: &str, text: &str, escape: Option<char>) -> bool {
+            let pattern: Vec<char> = pattern.chars().collect();
+            let text: Vec<char> = text.chars().collect();
+            like_match(&pattern, &text, escape)
+        }
+
+        // Basic Unicode LIKE semantics.
+        assert!(m("é", "é", None));
+        assert!(m("_", "é", None));
+        assert!(m("%", "é", None));
+        assert!(m("caf_", "café", None));
+        assert!(m("caf%", "café", None));
+        // `_` counts the non-ASCII `é` as exactly one character, not two bytes.
+        assert!(!m("caf__", "café", None));
+
+        // ASCII case folding still applies inside otherwise-Unicode strings,
+        // but non-ASCII letters are not folded (matching SQLite's ASCII-only
+        // LIKE case folding).
+        assert!(m("café", "CAFé", None));
+        assert!(!m("é", "É", None));
+
+        // ESCAPE makes the following wildcard/escape character literal.
+        let backslash = Some('\\');
+        assert!(m(r"100\%", "100%", backslash));
+        assert!(!m(r"100\%", "100x", backslash));
+        assert!(m(r"a\_b", "a_b", backslash));
+        assert!(!m(r"a\_b", "axb", backslash));
+        assert!(m(r"a\\b", r"a\b", backslash));
+        assert!(!m("abc\\", "abc", backslash)); // dangling escape never matches
+
+        // Regression for the recursive matcher: many `%é` splits followed by a
+        // suffix that cannot match made the old implementation enumerate every
+        // split of every '%' (exponential time) and recurse one frame per text
+        // character (~50k frames). The iterative backtracker resolves this in
+        // a single bounded pass. No timing assertions: it must simply return.
+        let all_acute = "é".repeat(50_000);
+        let acute_then_z = format!("{}z", "é".repeat(49_999));
+        assert_eq!(acute_then_z.chars().count(), 50_000);
+
+        let repeated_acute = format!("{}%z", "%é".repeat(200));
+        assert!(!m(&repeated_acute, &all_acute, None)); // no 'z' in the text
+        assert!(m(&repeated_acute, &acute_then_z, None)); // trailing 'z' matches
+
+        let impossible_suffix = format!("{}%q", "%é".repeat(200));
+        assert!(!m(&impossible_suffix, &acute_then_z, None)); // 'q' absent
     }
 }
