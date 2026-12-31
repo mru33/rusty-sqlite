@@ -697,6 +697,76 @@ fn safe_mode_matches_reference() {
 }
 
 #[test]
+fn safe_mode_blocks_attach_and_host_sql_functions() {
+    let dir = temp_dir("safe_sql");
+    let db = dir.join("safe-sql.db");
+
+    // ATTACH DATABASE is rejected before execution, so its file is never made.
+    let attach_path = dir.join("safe-sql-attached.db");
+    let _ = std::fs::remove_file(&attach_path);
+    let script = format!(
+        ".safe\nATTACH DATABASE '{}' AS aux;\n",
+        attach_path.display()
+    );
+    let (success, _stdout, stderr) = run_cli(&db, &script);
+    assert!(!success, "ATTACH in safe mode should fail");
+    let lower = stderr.to_ascii_lowercase();
+    assert!(
+        lower.contains("attach") && lower.contains("safe"),
+        "expected a safe-mode ATTACH error, got: {stderr}"
+    );
+    assert!(
+        !attach_path.exists(),
+        "ATTACH created {} despite the safe-mode block",
+        attach_path.display()
+    );
+    let _ = std::fs::remove_file(&attach_path);
+
+    // The host-OS functions are blocked by exact name, case-insensitively.
+    let write_path = dir.join("safe-sql-writefile.txt");
+    let extension_path = dir.join("safe-sql-extension.so");
+    let blocked: [(&str, String); 4] = [
+        ("readfile", "ReAdFiLe('/etc/hostname')".to_owned()),
+        (
+            "writefile",
+            format!("WRITEFILE('{}', 'x')", write_path.display()),
+        ),
+        ("edit", "EDIT('/etc/hostname')".to_owned()),
+        (
+            "load_extension",
+            format!("Load_Extension('{}')", extension_path.display()),
+        ),
+    ];
+    for (name, call) in blocked {
+        let (success, _stdout, stderr) =
+            run_cli(&db, &format!(".safe\nSELECT {call};\n"));
+        assert!(!success, "{name} should be blocked in safe mode");
+        let lower = stderr.to_ascii_lowercase();
+        assert!(
+            lower.contains("blocked") && lower.contains("safe"),
+            "expected a safe-mode block for {name}, got: {stderr}"
+        );
+        assert!(
+            lower.contains(name),
+            "error should name {name}, got: {stderr}"
+        );
+    }
+    assert!(!write_path.exists(), "writefile ran despite the block");
+    assert!(
+        !extension_path.exists(),
+        "load_extension ran despite the block"
+    );
+
+    // A benign query still succeeds and prints its result.
+    let (success, stdout, stderr) = run_cli(&db, ".safe\nSELECT 1;\n");
+    assert!(success, "benign SELECT failed in safe mode: {stderr}");
+    assert!(
+        stdout.split_whitespace().any(|token| token == "1"),
+        "expected SELECT 1 output, got: {stdout}"
+    );
+}
+
+#[test]
 fn expert_reports_match_reference() {
     let dir = temp_dir("expert");
     let db = dir.join("expert.db");

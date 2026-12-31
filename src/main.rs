@@ -28,7 +28,10 @@ use cli::modes::{Mode, ModeState, Titles};
 use rusty_sqlite::{
     exec::{eval::functions, executor, params::Params},
     sql::{
-        ast::{Statement, TableDef},
+        ast::{
+            Compound, Expr, FrameBound, InsertSource, Query, Select, SelectItem, Statement,
+            TableDef, TableRef, TableSource, UpsertAction, With,
+        },
         lexer::{Keyword, Punct, TokenKind},
         parser,
     },
@@ -617,6 +620,373 @@ fn stream_list_enabled(settings: &Settings, explain: bool) -> bool {
         && !settings.mode.row_count
 }
 
+/// Host-OS SQL functions refused by `.safe`, matched by exact function name
+/// (ASCII case-insensitive).
+const SAFE_BLOCKED_SQL_FUNCTIONS: &[&str] =
+    &["readfile", "writefile", "edit", "load_extension"];
+
+/// Returns the canonical blocked name when `name` identifies a host function
+/// that safe mode forbids.
+fn safe_blocked_function_name(name: &str) -> Option<&'static str> {
+    for &blocked in SAFE_BLOCKED_SQL_FUNCTIONS {
+        if name.eq_ignore_ascii_case(blocked) {
+            return Some(blocked);
+        }
+    }
+    None
+}
+
+/// Finds a blocked function call anywhere in an expression tree, returning
+/// its canonical name.
+fn safe_blocked_in_expr(expr: &Expr) -> Option<&'static str> {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Parameter(_)
+        | Expr::TriggerValue { .. }
+        | Expr::Column { .. } => None,
+        Expr::Function {
+            name,
+            args,
+            order_by,
+            ..
+        } => {
+            if let Some(blocked) = safe_blocked_function_name(name) {
+                return Some(blocked);
+            }
+            for arg in args {
+                if let Some(found) = safe_blocked_in_expr(arg) {
+                    return Some(found);
+                }
+            }
+            for term in order_by {
+                if let Some(found) = safe_blocked_in_expr(&term.expr) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Parenthesized(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. } => safe_blocked_in_expr(expr),
+        Expr::Binary { left, right, .. } => safe_blocked_in_expr(left)
+            .or_else(|| safe_blocked_in_expr(right)),
+        Expr::Between {
+            expr, low, high, ..
+        } => safe_blocked_in_expr(expr)
+            .or_else(|| safe_blocked_in_expr(low))
+            .or_else(|| safe_blocked_in_expr(high)),
+        Expr::InList { expr, list, .. } => {
+            safe_blocked_in_expr(expr).or_else(|| safe_blocked_in_exprs(list))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => safe_blocked_in_expr(expr)
+            .or_else(|| safe_blocked_in_expr(pattern))
+            .or_else(|| escape.as_deref().and_then(safe_blocked_in_expr)),
+        Expr::Row(items) => safe_blocked_in_exprs(items),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => base
+            .as_deref()
+            .and_then(safe_blocked_in_expr)
+            .or_else(|| {
+                whens.iter().find_map(|(when, then)| {
+                    safe_blocked_in_expr(when).or_else(|| safe_blocked_in_expr(then))
+                })
+            })
+            .or_else(|| else_expr.as_deref().and_then(safe_blocked_in_expr)),
+        Expr::Raise { message, .. } => message.as_deref().and_then(safe_blocked_in_expr),
+        Expr::Filter { function, filter } => safe_blocked_in_expr(function)
+            .or_else(|| safe_blocked_in_expr(filter)),
+        Expr::Window {
+            function,
+            filter,
+            window,
+        } => safe_blocked_in_expr(function)
+            .or_else(|| filter.as_deref().and_then(safe_blocked_in_expr))
+            .or_else(|| safe_blocked_in_exprs(&window.partition_by))
+            .or_else(|| {
+                window
+                    .order_by
+                    .iter()
+                    .find_map(|term| safe_blocked_in_expr(&term.expr))
+            })
+            .or_else(|| {
+                window.frame.as_ref().and_then(|frame| {
+                    safe_blocked_in_frame_bound(&frame.start)
+                        .or_else(|| safe_blocked_in_frame_bound(&frame.end))
+                })
+            }),
+        Expr::InTable {
+            expr,
+            function_args,
+            ..
+        } => safe_blocked_in_expr(expr)
+            .or_else(|| safe_blocked_in_exprs(function_args.iter().flatten())),
+        Expr::Subquery(query) => safe_blocked_in_query(query),
+        Expr::Exists { subquery, .. } => safe_blocked_in_query(subquery),
+        Expr::InSubquery {
+            expr, subquery, ..
+        } => safe_blocked_in_expr(expr).or_else(|| safe_blocked_in_query(subquery)),
+    }
+}
+
+/// Applies [`safe_blocked_in_expr`] to every expression in an iterator.
+fn safe_blocked_in_exprs<'a>(
+    exprs: impl IntoIterator<Item = &'a Expr>,
+) -> Option<&'static str> {
+    exprs.into_iter().find_map(safe_blocked_in_expr)
+}
+
+/// Walks a window frame bound for nested expressions.
+fn safe_blocked_in_frame_bound(bound: &FrameBound) -> Option<&'static str> {
+    match bound {
+        FrameBound::Preceding(expr) | FrameBound::Following(expr) => safe_blocked_in_expr(expr),
+        FrameBound::UnboundedPreceding
+        | FrameBound::CurrentRow
+        | FrameBound::UnboundedFollowing => None,
+    }
+}
+
+/// Walks a parsed query (plain or compound SELECT).
+fn safe_blocked_in_query(query: &Query) -> Option<&'static str> {
+    match query {
+        Query::Select(select) => safe_blocked_in_select(select),
+        Query::Compound(compound) => safe_blocked_in_compound(compound),
+    }
+}
+
+/// Walks the CTE bodies of a `WITH` clause.
+fn safe_blocked_in_with(with: &With) -> Option<&'static str> {
+    with.ctes
+        .iter()
+        .find_map(|cte| safe_blocked_in_query(&cte.body))
+}
+
+/// Walks SELECT-list expressions.
+fn safe_blocked_in_select_items(items: &[SelectItem]) -> Option<&'static str> {
+    items.iter().find_map(|item| match item {
+        SelectItem::Expr { expr, .. } => safe_blocked_in_expr(expr),
+        SelectItem::Wildcard(_) => None,
+    })
+}
+
+/// Walks one FROM item, including joins and derived/table-valued sources.
+fn safe_blocked_in_table_ref(table: &TableRef) -> Option<&'static str> {
+    if let Some(on) = &table.on
+        && let Some(found) = safe_blocked_in_expr(on)
+    {
+        return Some(found);
+    }
+    safe_blocked_in_table_source(&table.source)
+}
+
+/// Walks a FROM source.
+fn safe_blocked_in_table_source(source: &TableSource) -> Option<&'static str> {
+    match source {
+        TableSource::Table(_) | TableSource::CteRef(_) => None,
+        TableSource::Subquery(query) => safe_blocked_in_query(query),
+        TableSource::RecursiveCte(cte) => safe_blocked_in_query(&cte.initial)
+            .or_else(|| safe_blocked_in_query(&cte.term))
+            .or_else(|| {
+                cte.order_by
+                    .iter()
+                    .find_map(|term| safe_blocked_in_expr(&term.expr))
+            })
+            .or_else(|| cte.limit.as_ref().and_then(safe_blocked_in_expr))
+            .or_else(|| cte.offset.as_ref().and_then(safe_blocked_in_expr)),
+        TableSource::Function { name, args, .. }
+        | TableSource::TableValuedFunction { name, args, .. } => {
+            safe_blocked_function_name(name).or_else(|| safe_blocked_in_exprs(args))
+        }
+        TableSource::Join(tables) => tables.iter().find_map(safe_blocked_in_table_ref),
+    }
+}
+
+/// Walks a plain SELECT.
+fn safe_blocked_in_select(select: &Select) -> Option<&'static str> {
+    select
+        .with
+        .as_ref()
+        .and_then(safe_blocked_in_with)
+        .or_else(|| safe_blocked_in_select_items(&select.items))
+        .or_else(|| select.from.iter().find_map(safe_blocked_in_table_ref))
+        .or_else(|| select.filter.as_ref().and_then(safe_blocked_in_expr))
+        .or_else(|| safe_blocked_in_exprs(&select.group_by))
+        .or_else(|| select.having.as_ref().and_then(safe_blocked_in_expr))
+        .or_else(|| {
+            select.window_defs.iter().find_map(|window_def| {
+                safe_blocked_in_exprs(&window_def.spec.partition_by)
+                    .or_else(|| {
+                        window_def
+                            .spec
+                            .order_by
+                            .iter()
+                            .find_map(|term| safe_blocked_in_expr(&term.expr))
+                    })
+                    .or_else(|| {
+                        window_def.spec.frame.as_ref().and_then(|frame| {
+                            safe_blocked_in_frame_bound(&frame.start)
+                                .or_else(|| safe_blocked_in_frame_bound(&frame.end))
+                        })
+                    })
+            })
+        })
+        .or_else(|| {
+            select
+                .order_by
+                .iter()
+                .find_map(|term| safe_blocked_in_expr(&term.expr))
+        })
+        .or_else(|| select.limit.as_ref().and_then(safe_blocked_in_expr))
+        .or_else(|| select.offset.as_ref().and_then(safe_blocked_in_expr))
+        .or_else(|| {
+            select.values.as_ref().and_then(|rows| {
+                rows.iter()
+                    .find_map(|row| safe_blocked_in_exprs(row))
+            })
+        })
+}
+
+/// Walks a compound SELECT.
+fn safe_blocked_in_compound(compound: &Compound) -> Option<&'static str> {
+    compound
+        .with
+        .as_ref()
+        .and_then(safe_blocked_in_with)
+        .or_else(|| compound.parts.iter().find_map(safe_blocked_in_select))
+        .or_else(|| {
+            compound
+                .order_by
+                .iter()
+                .find_map(|term| safe_blocked_in_expr(&term.expr))
+        })
+        .or_else(|| compound.limit.as_ref().and_then(safe_blocked_in_expr))
+        .or_else(|| compound.offset.as_ref().and_then(safe_blocked_in_expr))
+}
+
+/// Walks every expression-bearing part of a parsed statement. DDL variants
+/// whose only dynamic content is stored as raw SQL text have no parsed
+/// expressions and need no handling here.
+fn safe_blocked_in_statement(statement: &Statement) -> Option<&'static str> {
+    match statement {
+        Statement::Select(select) => safe_blocked_in_select(select),
+        Statement::Compound(compound) => safe_blocked_in_compound(compound),
+        Statement::Values(values) => safe_blocked_in_exprs(values.rows.iter().flatten()),
+        Statement::Insert(insert) => insert
+            .with
+            .as_ref()
+            .and_then(safe_blocked_in_with)
+            .or_else(|| match &insert.source {
+                InsertSource::Values(rows) => {
+                    rows.iter().find_map(|row| safe_blocked_in_exprs(row))
+                }
+                InsertSource::Select(query) => safe_blocked_in_query(query),
+                InsertSource::DefaultValues => None,
+            })
+            .or_else(|| {
+                insert.upserts.iter().find_map(|upsert| {
+                    upsert
+                        .target
+                        .as_ref()
+                        .and_then(|target| {
+                            target.filter.as_ref().and_then(safe_blocked_in_expr)
+                        })
+                        .or_else(|| match &upsert.action {
+                            UpsertAction::DoNothing => None,
+                            UpsertAction::DoUpdate {
+                                assignments,
+                                filter,
+                            } => assignments
+                                .iter()
+                                .find_map(|(_, expr)| safe_blocked_in_expr(expr))
+                                .or_else(|| filter.as_ref().and_then(safe_blocked_in_expr)),
+                        })
+                })
+            })
+            .or_else(|| safe_blocked_in_select_items(&insert.returning)),
+        Statement::Update(update) => update
+            .with
+            .as_ref()
+            .and_then(safe_blocked_in_with)
+            .or_else(|| update.from.iter().find_map(safe_blocked_in_table_ref))
+            .or_else(|| {
+                update
+                    .assignments
+                    .iter()
+                    .find_map(|assignment| safe_blocked_in_expr(&assignment.value))
+            })
+            .or_else(|| update.filter.as_ref().and_then(safe_blocked_in_expr))
+            .or_else(|| safe_blocked_in_select_items(&update.returning)),
+        Statement::Delete(delete) => delete
+            .with
+            .as_ref()
+            .and_then(safe_blocked_in_with)
+            .or_else(|| delete.filter.as_ref().and_then(safe_blocked_in_expr))
+            .or_else(|| safe_blocked_in_select_items(&delete.returning)),
+        Statement::CreateTable(table) => safe_blocked_in_exprs(
+            table.def.defaults.iter().map(|(_, expr)| expr),
+        )
+        .or_else(|| {
+            safe_blocked_in_exprs(table.def.checks.iter().map(|check| &check.expr))
+        })
+        .or_else(|| {
+            safe_blocked_in_exprs(table.def.columns.iter().filter_map(|column| {
+                column
+                    .generated
+                    .as_ref()
+                    .map(|generated| &generated.expr)
+            }))
+        }),
+        Statement::CreateTableAs(create) => safe_blocked_in_query(create.select.as_ref()),
+        Statement::CreateView(view) => safe_blocked_in_query(view.select.as_ref()),
+        Statement::CreateIndex(index) => index.filter.as_ref().and_then(safe_blocked_in_expr),
+        Statement::CreateTrigger(trigger) => trigger
+            .when
+            .as_ref()
+            .and_then(safe_blocked_in_expr)
+            .or_else(|| trigger.body.iter().find_map(safe_blocked_in_statement)),
+        Statement::Vacuum(vacuum) => vacuum.into.as_ref().and_then(safe_blocked_in_expr),
+        Statement::Explain { statement, .. } => safe_blocked_in_statement(statement),
+        _ => None,
+    }
+}
+
+/// Whether the statement is `ATTACH`, unwrapping an `EXPLAIN` wrapper.
+fn safe_statement_is_attach(statement: &Statement) -> bool {
+    match statement {
+        Statement::Attach(_) => true,
+        Statement::Explain { statement, .. } => safe_statement_is_attach(statement),
+        _ => false,
+    }
+}
+
+/// Validates parsed SQL against `.safe` restrictions before execution.
+///
+/// Safe mode forbids `ATTACH DATABASE` and calls to host-OS functions that
+/// read or write files or load extensions. Returns an error naming the first
+/// forbidden construct; nothing has been executed at this point.
+fn safe_sql_check(statements: &[Statement]) -> rusty_sqlite::Result<()> {
+    for statement in statements {
+        if safe_statement_is_attach(statement) {
+            return Err(rusty_sqlite::Error::Message(
+                "ATTACH DATABASE is blocked in safe mode".to_owned(),
+            ));
+        }
+        if let Some(function) = safe_blocked_in_statement(statement) {
+            return Err(rusty_sqlite::Error::Message(format!(
+                "SQL function {function}() is blocked in safe mode"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn run_statement_inner(
     pager: &mut Pager,
     sql: &str,
@@ -678,6 +1048,12 @@ fn run_statement_inner(
                 return Err(err);
             }
         };
+        if settings.safe {
+            if let Err(err) = safe_sql_check(&parsed) {
+                settings.error_context_sql = Some(statement.to_owned());
+                return Err(err);
+            }
+        }
         for item in &parsed {
             if let Statement::Select(select) = item
                 && let Err(err) = cli::validate_select(pager, select)
