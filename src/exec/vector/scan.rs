@@ -553,15 +553,13 @@ where
                     }
                     let page_bytes = page.as_slice();
                     if usable_len > page_bytes.len() || usable_len < 4 { return Ok(None); }
-                    let header_offset = header.header_offset;
-                    let first_freeblock =
-                        usize::from(read_be_u16(page_bytes, header_offset + 1)?);
-                    let content_start = match read_be_u16(page_bytes, header_offset + 5)? {
-                        0 => 65536,
-                        offset => usize::from(offset),
-                    };
-                    let cell_pointers = header_offset + 8;
-                    let cell_first = cell_pointers + header.n_cells * 2;
+                    // `PageHeader::parse` already decoded and range-checked
+                    // these from the same page bytes; reuse them rather than
+                    // re-reading the leaf header on every page.
+                    let first_freeblock = header.first_freeblock;
+                    let content_start = header.content_start;
+                    let cell_pointers = header.cell_pointers;
+                    let cell_first = header.cell_first;
                     if !direct_freeblocks_ok(
                         page_bytes,
                         first_freeblock,

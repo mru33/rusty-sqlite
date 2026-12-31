@@ -83,13 +83,13 @@ pub struct PageHeader {
     /// Offset of the header within the page (100 on page 1).
     pub header_offset: usize,
     /// Offset of the first slot in the cell pointer array.
-    cell_pointers: usize,
+    pub(crate) cell_pointers: usize,
     /// Offset just past the cell pointer array (the first legal cell offset).
-    cell_first: usize,
+    pub(crate) cell_first: usize,
     /// Start of the cell content area, with the 64 KiB zero encoding resolved.
-    content_start: usize,
+    pub(crate) content_start: usize,
     /// Offset of the first freeblock, or 0 when there is none.
-    first_freeblock: usize,
+    pub(crate) first_freeblock: usize,
 }
 
 impl PageHeader {
