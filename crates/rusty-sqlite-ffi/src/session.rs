@@ -1153,6 +1153,11 @@ unsafe fn sqlite3changeset_start_inner(
 /// Panic-guarded `sqlite3changeset_start` entry point. A Rust panic while
 /// parsing untrusted changeset bytes is converted to `SQLITE_ERROR` instead
 /// of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same pointer, length, and lifetime contract
+/// as `sqlite3changeset_start_inner`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3changeset_start(
     pp: *mut *mut sqlite3_changeset_iter,
@@ -1222,6 +1227,11 @@ unsafe fn sqlite3changeset_start_v2_inner(
 /// Panic-guarded `sqlite3changeset_start_v2` entry point. A Rust panic while
 /// parsing untrusted changeset bytes is converted to `SQLITE_ERROR` instead
 /// of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// The caller must uphold the same pointer, length, and lifetime contract
+/// as `sqlite3changeset_start_v2_inner`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3changeset_start_v2(
     pp: *mut *mut sqlite3_changeset_iter,
