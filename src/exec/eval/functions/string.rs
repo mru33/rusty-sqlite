@@ -115,7 +115,9 @@ pub(super) fn replace(name: &str, args: &[Value]) -> Result<Value> {
             if from.is_empty() {
                 Value::Text(text)
             } else {
-                Value::Text(text.replace(&from, &to.to_cli_string()))
+                let replaced = text.replace(&from, &to.to_cli_string());
+                crate::exec::executor::check_length(replaced.len())?;
+                Value::Text(replaced)
             }
         }),
         _ => Err(Error::Function(name.to_owned())),
@@ -672,7 +674,7 @@ fn format_conversion(
                 }
                 None => String::new(),
             };
-            Ok(pad_text(body, flags, width, true))
+            pad_text(body, flags, width, true)
         }
         'q' | 'Q' | 'w' => {
             let raw = match value {
@@ -696,16 +698,16 @@ fn format_conversion(
                 'Q' if !matches!(value, Value::Null) => quote_field(&text, true),
                 _ => quote_field(&text, false),
             };
-            Ok(pad_text(body, flags, width, flags.alternate2))
+            pad_text(body, flags, width, flags.alternate2)
         }
         // `%b` renders nothing in SQLite 3.55 for ordinary values.
-        'b' => Ok(pad_text(String::new(), flags, width, flags.alternate2)),
+        'b' => pad_text(String::new(), flags, width, flags.alternate2),
         // `%s`, `%z` and anything unknown render as text.
         _ => {
             let raw = value.to_cli_string();
             let text = raw.split('\0').next().unwrap_or("");
             let text = truncate_text(text, precision, flags.alternate2);
-            Ok(pad_text(text, flags, width, flags.alternate2))
+            pad_text(text, flags, width, flags.alternate2)
         }
     }
 }
@@ -723,21 +725,30 @@ fn quote_json(text: &str) -> String {
     text.replace('"', "\"\"")
 }
 
-fn pad_text(body: String, flags: FormatFlags, width: Option<usize>, count_chars: bool) -> String {
+fn pad_text(
+    body: String,
+    flags: FormatFlags,
+    width: Option<usize>,
+    count_chars: bool,
+) -> Result<String> {
     let length = if count_chars {
         body.chars().count()
     } else {
         body.len()
     };
     let Some(width) = width.filter(|width| *width > length) else {
-        return body;
+        return Ok(body);
     };
-    let padding = " ".repeat(width - length);
-    if flags.left {
+    let padding_len = width - length;
+    // Padding is ASCII spaces, so the final byte length is `body.len() + padding_len`.
+    // Enforce the SQL length cap before allocating the padding.
+    crate::exec::executor::check_length(body.len().saturating_add(padding_len))?;
+    let padding = " ".repeat(padding_len);
+    Ok(if flags.left {
         body + &padding
     } else {
         padding + &body
-    }
+    })
 }
 
 fn to_digits(mut value: u64, base: u32, upper: bool) -> String {

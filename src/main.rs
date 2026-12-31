@@ -2353,6 +2353,7 @@ fn safe_guard(settings: &Settings, command: &str) -> Option<DotResult> {
             | "www"
             | "archive"
             | "load"
+            | "trace"
     );
     if guarded {
         safe_block(settings, command)

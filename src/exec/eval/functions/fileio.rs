@@ -65,12 +65,17 @@ pub(super) fn readfile(name: &str, args: &[Value]) -> Result<Value> {
                 return Ok(Value::Null);
             };
             let path = os_path(c_bytes(&raw));
-            let Ok(mut file) = File::open(&path) else {
+            let Ok(file) = File::open(&path) else {
                 return Ok(Value::Null);
             };
             let mut bytes = Vec::new();
-            if file.read_to_end(&mut bytes).is_err() {
+            // Bound reads at SQLITE_MAX_LENGTH (+1 to detect overflow) so a
+            // special file or huge input cannot grow memory without limit.
+            if file.take(1_000_000_001).read_to_end(&mut bytes).is_err() {
                 return Err(Error::Message("disk I/O error".to_owned()));
+            }
+            if bytes.len() > 1_000_000_000 {
+                return Err(Error::Message("string or blob too big".to_owned()));
             }
             Ok(Value::Blob(bytes))
         }
