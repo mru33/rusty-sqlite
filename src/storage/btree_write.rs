@@ -396,14 +396,20 @@ impl<'p> BtreeWriter<'p> {
 
     fn insert_cell(&mut self, cell: Vec<u8>) -> Result<()> {
         let usable = self.pager.header().usable_size();
-        let path = self.find_leaf_for(cell_key(self.kind, &cell, false, usable)?)?;
+        let probe = cell_key(self.kind, &cell, false, usable)?;
+        let path = self.find_leaf_for(probe)?;
+
+        if self.kind == TreeKind::Table
+            && self.try_append_table_leaf(path.leaf, probe, &cell, usable)?
+        {
+            return Ok(());
+        }
 
         let (kind, mut cells, _) = self.read_cells(path.leaf)?;
         if kind != self.kind.leaf() {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
 
-        let probe = cell_key(self.kind, &cell, false, usable)?;
         let mut low = 0;
         let mut high = cells.len();
         while low < high {
@@ -433,6 +439,114 @@ impl<'p> BtreeWriter<'p> {
         }
         cells.insert(low, cell);
         self.finish_insert(&path, &cells)
+    }
+
+    /// Fast append for sequential rowid inserts into a table leaf.
+    ///
+    /// Returns `Ok(true)` when the cell was appended directly to the page
+    /// without rebuilding all cells. Returns `Ok(false)` when the caller must
+    /// use the normal path (non-append position, no space, fragmented page,
+    /// or any ambiguous case).
+    fn try_append_table_leaf(
+        &mut self,
+        leaf: u32,
+        probe: CellKey<'_>,
+        new_cell: &[u8],
+        usable: u32,
+    ) -> Result<bool> {
+        let CellKey::Rowid(new_rowid) = probe else {
+            return Ok(false);
+        };
+
+        let page = self.pager.read_page(leaf)?;
+        let header = PageHeader::parse(&page, leaf)?;
+        if header.kind != PAGE_LEAF_TABLE {
+            return Ok(false);
+        }
+        // Fragmented pages need full rebuild; don't guess.
+        if header.first_freeblock != 0 {
+            return Ok(false);
+        }
+
+        let usable_usize = usable as usize;
+        let header_size = 8usize;
+        let n_cells = header.n_cells;
+
+        // Verify append-at-end: new rowid must be greater than the last rowid.
+        if n_cells > 0 {
+            let last_ptr = header.cell_pointer(&page, n_cells - 1)?;
+            let last_key = cell_key(self.kind, &page[last_ptr..], false, usable)?;
+            let CellKey::Rowid(last_rowid) = last_key else {
+                return Ok(false);
+            };
+            if new_rowid <= last_rowid {
+                // Not append (or duplicate) - use normal path for correct behavior.
+                return Ok(false);
+            }
+        }
+
+        let new_space = cell_space(new_cell);
+        let new_ptr_array_end = header.header_offset + header_size + (n_cells + 1) * 2;
+        if new_ptr_array_end > header.content_start {
+            return Ok(false);
+        }
+        let new_content_start = header.content_start.saturating_sub(new_space);
+        if new_content_start < new_ptr_array_end {
+            return Ok(false);
+        }
+        // Also ensure the content start doesn't go below the cell pointer area.
+        if new_content_start < header.cell_first + 2 {
+            return Ok(false);
+        }
+        if new_content_start > usable_usize {
+            return Ok(false);
+        }
+
+        // Build updated page: preserve header/reserved bytes, then patch.
+        let mut out = page;
+        // zero any stale bytes only where needed? no - we copy full existing page.
+        // Update cell count.
+        let new_n_cells = u16::try_from(n_cells + 1)
+            .map_err(|_| Error::InvalidDatabase("cell count overflow"))?;
+        out[header.header_offset + 3..header.header_offset + 5]
+            .copy_from_slice(&new_n_cells.to_be_bytes());
+        // Update content start.
+        let encoded_start = if new_content_start == 65536 {
+            0u16
+        } else {
+            u16::try_from(new_content_start)
+                .map_err(|_| Error::InvalidDatabase("content start overflow"))?
+        };
+        out[header.header_offset + 5..header.header_offset + 7]
+            .copy_from_slice(&encoded_start.to_be_bytes());
+        // Write new cell content.
+        let cell_end = new_content_start + new_space;
+        if cell_end > usable_usize {
+            return Ok(false);
+        }
+        out[new_content_start..new_content_start + new_cell.len()].copy_from_slice(new_cell);
+        // Pad bytes (if any) are already whatever was in page; for safety zero them.
+        for b in &mut out[new_content_start + new_cell.len()..cell_end] {
+            *b = 0;
+        }
+        // Append pointer.
+        let pointer = u16::try_from(new_content_start)
+            .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
+        let pointer_offset = header.header_offset + header_size + n_cells * 2;
+        out[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
+
+        // Defensive: ensure the page still parses as valid after our edit.
+        // (Keeps us from silently producing corrupt pages.)
+        let parsed = PageHeader::parse(&out, leaf)?;
+        if parsed.n_cells != n_cells + 1
+            || parsed.first_freeblock != 0
+            || parsed.content_start != new_content_start
+        {
+            return Ok(false);
+        }
+
+        self.pager.write_page(leaf, &out)?;
+        Ok(true)
     }
 
     /// Grows the tree by appending a cell to its rightmost leaf.
