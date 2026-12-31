@@ -1236,7 +1236,7 @@ unsafe fn sqlite3_finalize_inner(stmt: *mut sqlite3_stmt) -> c_int {
 ///
 /// `stmt` must be NULL or a live prepared statement.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
+unsafe fn sqlite3_reset_inner(stmt: *mut sqlite3_stmt) -> c_int {
     // SAFETY: stmt is NULL or valid per the caller contract.
     let Some(stmt) = (unsafe { stmt_mut(stmt) }) else {
         return SQLITE_OK;
@@ -1261,7 +1261,20 @@ pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     stmt.blob_cache.clear();
     stmt.value_cache.clear();
     stmt.scan_cache.clear();
-    code
+    stmt.reset()
+}
+
+/// Panic-guarded `sqlite3_reset` entry point. A Rust panic from the engine is
+/// converted to `SQLITE_OK` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// `stmt` must be NULL or a live prepared statement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
+    crate::ffi_catch_unwind(SQLITE_OK, || unsafe {
+        sqlite3_reset_inner(stmt)
+    })
 }
 
 /// Number of result columns (`sqlite3_column_count`).
