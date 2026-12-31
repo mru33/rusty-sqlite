@@ -1,4 +1,4 @@
-Notes from the Author: I am simply a father, building interesting project in his free time. I would be grateful for your support on [https://www.patreon.com/cw/ControlledIntelligence] if you enjoy this and other upcoming projects, which I am developing in my free time. Thank you!
+Notes from the Author: I'm just a dad trying to provide for my family and build interesting projects in my spare time. If you enjoy this and want to see what I make next, I'd really appreciate your support on Patreon: [https://www.patreon.com/cw/ControlledIntelligence]. Thank you!
 
 # rusty-sqlite
 
