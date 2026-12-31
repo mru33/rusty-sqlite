@@ -731,8 +731,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
 /// # Safety
 ///
 /// See [`sqlite3_prepare_v2`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_prepare(
+unsafe fn sqlite3_prepare_inner(
     db: *mut sqlite3,
     z_sql: *const c_char,
     n_byte: c_int,
@@ -743,6 +742,25 @@ pub unsafe extern "C" fn sqlite3_prepare(
     unsafe { sqlite3_prepare_v2(db, z_sql, n_byte, pp_stmt, pz_tail) }
 }
 
+/// Panic-guarded `sqlite3_prepare` entry point. A Rust panic from the
+/// engine is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract; see [`sqlite3_prepare_v2`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare(
+    db: *mut sqlite3,
+    z_sql: *const c_char,
+    n_byte: c_int,
+    pp_stmt: *mut *mut sqlite3_stmt,
+    pz_tail: *mut *const c_char,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        sqlite3_prepare_inner(db, z_sql, n_byte, pp_stmt, pz_tail)
+    })
+}
+
 /// Prepares a statement with flags (`sqlite3_prepare_v3`).
 ///
 /// The flags select statement caching and size hints, which are accepted and
@@ -751,8 +769,7 @@ pub unsafe extern "C" fn sqlite3_prepare(
 /// # Safety
 ///
 /// See [`sqlite3_prepare_v2`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_prepare_v3(
+unsafe fn sqlite3_prepare_v3_inner(
     db: *mut sqlite3,
     z_sql: *const c_char,
     n_byte: c_int,
@@ -762,6 +779,26 @@ pub unsafe extern "C" fn sqlite3_prepare_v3(
 ) -> c_int {
     // SAFETY: forwarded contract from the caller.
     unsafe { sqlite3_prepare_v2(db, z_sql, n_byte, pp_stmt, pz_tail) }
+}
+
+/// Panic-guarded `sqlite3_prepare_v3` entry point. A Rust panic from the
+/// engine is converted to `SQLITE_ERROR` instead of unwinding across the C ABI.
+///
+/// # Safety
+///
+/// Callers must uphold the inner contract; see [`sqlite3_prepare_v2`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_prepare_v3(
+    db: *mut sqlite3,
+    z_sql: *const c_char,
+    n_byte: c_int,
+    _flags: u32,
+    pp_stmt: *mut *mut sqlite3_stmt,
+    pz_tail: *mut *const c_char,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        sqlite3_prepare_v3_inner(db, z_sql, n_byte, _flags, pp_stmt, pz_tail)
+    })
 }
 
 /// Shared body of the `sqlite3_prepare16*` family.
