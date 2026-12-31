@@ -1141,8 +1141,7 @@ fn invert_changes(changes: &mut [Change]) -> Result<(), c_int> {
 ///
 /// `pp` must be NULL or writable for one pointer; `changeset` must point to
 /// `n_changeset` readable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_start(
+unsafe fn sqlite3changeset_start_inner(
     pp: *mut *mut sqlite3_changeset_iter,
     n_changeset: c_int,
     changeset: *mut c_void,
@@ -1151,13 +1150,26 @@ pub unsafe extern "C" fn sqlite3changeset_start(
     unsafe { sqlite3changeset_start_v2(pp, n_changeset, changeset, 0) }
 }
 
+/// Panic-guarded `sqlite3changeset_start` entry point. A Rust panic while
+/// parsing untrusted changeset bytes is converted to `SQLITE_ERROR` instead
+/// of unwinding across the C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changeset_start(
+    pp: *mut *mut sqlite3_changeset_iter,
+    n_changeset: c_int,
+    changeset: *mut c_void,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        sqlite3changeset_start_inner(pp, n_changeset, changeset)
+    })
+}
+
 /// Creates a changeset iterator with flags (`sqlite3changeset_start_v2`).
 ///
 /// # Safety
 ///
 /// See [`sqlite3changeset_start`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3changeset_start_v2(
+unsafe fn sqlite3changeset_start_v2_inner(
     pp: *mut *mut sqlite3_changeset_iter,
     n_changeset: c_int,
     changeset: *mut c_void,
@@ -1205,6 +1217,21 @@ pub unsafe extern "C" fn sqlite3changeset_start_v2(
     // SAFETY: pp is writable per caller contract.
     unsafe { *pp = Box::into_raw(iterator) };
     SQLITE_OK
+}
+
+/// Panic-guarded `sqlite3changeset_start_v2` entry point. A Rust panic while
+/// parsing untrusted changeset bytes is converted to `SQLITE_ERROR` instead
+/// of unwinding across the C ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3changeset_start_v2(
+    pp: *mut *mut sqlite3_changeset_iter,
+    n_changeset: c_int,
+    changeset: *mut c_void,
+    flags: c_int,
+) -> c_int {
+    crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe {
+        sqlite3changeset_start_v2_inner(pp, n_changeset, changeset, flags)
+    })
 }
 
 /// Advances a changeset iterator (`sqlite3changeset_next`).
