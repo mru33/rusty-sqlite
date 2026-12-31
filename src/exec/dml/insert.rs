@@ -175,6 +175,9 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     // Pre-compute default values once; they are table-level and do not change per row.
     let precomputed_defaults = default_values(&def)?;
 
+    // Pre-allocate assigned vector; reset with fill(false) each row instead of reallocating.
+    let mut assigned = vec![false; def.columns.len()];
+
     let event = TriggerEvent::Insert;
     trigger::ensure_autoinc_counters(pager, &table_name, &trigger::Event::Insert)?;
     let before = trigger::has(pager, &table_name, TriggerTiming::Before, &event)?;
@@ -195,7 +198,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         let mut explicit_rowid = None;
         // A column named twice keeps its first value; the rowid (or its
         // alias) keeps the last.
-        let mut assigned = vec![false; def.columns.len()];
+        assigned.fill(false);
         for (value, target) in row.iter().zip(&target_indices) {
             let index = match *target {
                 InsertTarget::Rowid => {
