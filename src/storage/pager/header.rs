@@ -323,6 +323,9 @@ pub(super) fn initialize_database(
 ) -> Result<()> {
     let page_size = usize::try_from(page_size)
         .map_err(|_| Error::InvalidDatabase("page size does not fit in memory"))?;
+    if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Err(Error::InvalidDatabase("page size is not a power of two"));
+    }
     let usable =
         page_size
             .checked_sub(usize::from(reserved_space))
@@ -574,6 +577,9 @@ impl Pager {
         self.header.largest_root_btree = largest_root;
         self.header.incremental_vacuum = incremental;
         let mut page = self.read_page(1)?;
+        if page.len() < 68 {
+            return Err(Error::InvalidDatabase("page 1 is too small for header field"));
+        }
         page[52..56].copy_from_slice(&largest_root.to_be_bytes());
         page[64..68].copy_from_slice(&incremental.to_be_bytes());
         self.write_page(1, &page)
@@ -726,6 +732,9 @@ impl Pager {
         self.header.write_version = 2;
         self.header.read_version = 2;
         let mut page = self.read_page(1)?;
+        if page.len() < 20 {
+            return Err(Error::InvalidDatabase("page 1 is too small for header field"));
+        }
         page[18] = 2;
         page[19] = 2;
         self.write_page(1, &page)?;
@@ -766,6 +775,9 @@ impl Pager {
         self.header.write_version = 1;
         self.header.read_version = 1;
         let mut page = self.read_page(1)?;
+        if page.len() < 20 {
+            return Err(Error::InvalidDatabase("page 1 is too small for header field"));
+        }
         page[18] = 1;
         page[19] = 1;
         self.write_page(1, &page)?;
@@ -801,7 +813,11 @@ impl Pager {
             ));
         }
         let mut page = self.read_page(1)?;
-        page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        let end = offset
+            .checked_add(4)
+            .filter(|&end| end <= page.len())
+            .ok_or(Error::InvalidDatabase("page 1 is too small for header field"))?;
+        page[offset..end].copy_from_slice(&value.to_be_bytes());
         self.write_page(1, &page)
     }
 }
