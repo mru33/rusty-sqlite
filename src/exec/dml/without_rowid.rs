@@ -578,8 +578,30 @@ pub(in crate::exec) fn without_rowid_upsert_update(
             return Err(without_rowid_source_error(source, table, def, indexes));
         }
     }
-    delete_without_rowid_row(pager, root, def, indexes, existing_values)?;
-    insert_without_rowid_row(pager, root, def, indexes, &new_values)?;
+    let text_encoding = pager.header().text_encoding;
+    let layout = stored_layout(def);
+    let mut payload_buf = Vec::new();
+    let mut serial_scratch: Vec<u64> = Vec::new();
+    delete_index_entries(pager, indexes, existing_values, None, def)?;
+    encode_stored_into(
+        existing_values,
+        &layout,
+        text_encoding,
+        &mut serial_scratch,
+        &mut payload_buf,
+    );
+    if !BtreeWriter::index_with_key_info(pager, root, key_info.clone()).delete_entry(&payload_buf)? {
+        return Err(Error::InvalidDatabase("row not found"));
+    }
+    encode_stored_into(
+        &new_values,
+        &layout,
+        text_encoding,
+        &mut serial_scratch,
+        &mut payload_buf,
+    );
+    BtreeWriter::index_with_key_info(pager, root, key_info).insert_entry(&payload_buf)?;
+    insert_index_entries(pager, indexes, &new_values, None, def)?;
     eval::record_row_change();
     check_child_foreign_keys(pager, table, def, &new_values, Some(&assigned_indices))?;
     parent_foreign_key_actions(pager, table, def, existing_values, Some(&new_values))?;
@@ -708,6 +730,10 @@ pub(in crate::exec) fn execute_insert_without_rowid(
     let event = TriggerEvent::Insert;
     let before = trigger::has(pager, table_name, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, table_name, TriggerTiming::After, &event)?;
+    let precomputed_defaults = default_values(def)?;
+    let insert_layout = stored_layout(def);
+    let mut payload_buf = Vec::new();
+    let mut serial_scratch: Vec<u64> = Vec::new();
     let mut returned = Vec::new();
 
     for row in &input_rows {
@@ -723,7 +749,7 @@ pub(in crate::exec) fn execute_insert_without_rowid(
             }));
         }
 
-        let mut values = default_values(def)?;
+        let mut values = precomputed_defaults.clone();
         for (value, &index) in row.iter().zip(&target_indices) {
             values[index] = value.clone();
         }
@@ -782,9 +808,15 @@ pub(in crate::exec) fn execute_insert_without_rowid(
                     None,
                     Some(&values),
                 );
-                let payload = without_rowid_payload(def, &values, pager.header().text_encoding);
+                encode_stored_into(
+                    &values,
+                    &insert_layout,
+                    pager.header().text_encoding,
+                    &mut serial_scratch,
+                    &mut payload_buf,
+                );
                 BtreeWriter::index_with_key_info(pager, root, table_key.clone())
-                    .insert_entry(&payload)?;
+                    .insert_entry(&payload_buf)?;
                 insert_index_entries(pager, &indexes, &values, None, def)?;
                 inserted = true;
                 break;

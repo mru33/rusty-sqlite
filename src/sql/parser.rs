@@ -5131,7 +5131,7 @@ fn parse_references(
         match token_word(&tokens[index]).as_deref() {
             Some("ON") => {
                 let target = tokens.get(index + 1).and_then(token_word);
-                let (action, used) = parse_fk_action(&tokens[index + 2..]);
+                let (action, used) = parse_fk_action(tokens.get(index + 2..).unwrap_or(&[]));
                 match target.as_deref() {
                     Some("DELETE") => foreign.on_delete = action,
                     Some("UPDATE") => foreign.on_update = action,
