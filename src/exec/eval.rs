@@ -325,7 +325,11 @@ pub fn eval_with(
     Ok(match expr {
         Expr::Literal(literal) | Expr::TriggerValue { literal, .. } => literal_value(literal),
         Expr::Parameter(_) => Value::Null,
-        Expr::Parenthesized(_) => unreachable!("handled above"),
+        Expr::Parenthesized(_) => {
+            return Err(Error::Message(
+                "internal error: unexpected parenthesized expression".to_owned(),
+            ));
+        }
         Expr::Column { table, name } => resolve_column(table.as_deref(), name, context)?,
         Expr::Unary { op, expr } => {
             let value = eval_with(expr, context, hooks)?;
@@ -1029,7 +1033,11 @@ fn eval_complex(
                 "misuse of window function {name}()"
             )));
         }
-        other => unreachable!("not a complex expression: {other:?}"),
+        other => {
+            return Err(Error::Message(format!(
+                "internal error: unsupported complex expression: {other:?}"
+            )));
+        }
     })
 }
 
@@ -2854,12 +2862,16 @@ fn cast_value(value: &Value, type_name: &str, encoding: TextEncoding) -> Value {
         },
         Affinity::Numeric => match value {
             Value::Null => Value::Null,
-            Value::Text(_) | Value::Blob(_) => {
-                let text = match value {
-                    Value::Text(text) => text.clone(),
-                    Value::Blob(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-                    _ => unreachable!("only text and blobs reach here"),
+            Value::Text(text) => {
+                let number = text_to_num(text);
+                let value = match number {
+                    Num::Int(value) => Value::Integer(value),
+                    Num::Real(value) => Value::Real(value),
                 };
+                crate::storage::record::normalize_cast_number(value)
+            }
+            Value::Blob(bytes) => {
+                let text = String::from_utf8_lossy(bytes);
                 let number = text_to_num(&text);
                 let value = match number {
                     Num::Int(value) => Value::Integer(value),
