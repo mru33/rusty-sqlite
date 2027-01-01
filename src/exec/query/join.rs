@@ -148,7 +148,10 @@ pub(in crate::exec) fn join_with_lookup(
             };
             right_values.resize(right_width, Value::Null);
             for &index in &info.alias_indices {
-                right_values[index] = Value::Integer(rowid);
+                let Some(slot) = right_values.get_mut(index) else {
+                    return Err(Error::InvalidDatabase("rowid alias index out of range"));
+                };
+                *slot = Value::Integer(rowid);
             }
             let mut values = left_row.values.clone();
             values.extend(right_values);
@@ -354,21 +357,21 @@ pub(in crate::exec) fn using_pairs_multi(
 ) -> Result<Vec<UsingPair>> {
     let mut pairs = Vec::new();
     let check_ambiguous = matches!(table_ref.join, JoinKind::Right | JoinKind::Full);
-    let mut push = |left: usize, right: usize| {
+    let mut push = |left: usize, right: usize| -> Result<()> {
         let (table, column) = locate_column(left_tables, left);
         // A `USING` comparison uses the left column's declared rules, even
         // when that column's visible value was merged from a previous RIGHT
         // join (whose output has its own collation).
-        let collation = left_tables[table]
-            .collations
-            .get(column)
-            .copied()
-            .unwrap_or_default();
+        let source = left_tables
+            .get(table)
+            .ok_or(Error::InvalidDatabase("join column table index out of range"))?;
+        let collation = source.collations.get(column).copied().unwrap_or_default();
         pairs.push(UsingPair {
             left,
             right,
             collation,
         });
+        Ok(())
     };
 
     match (&table_ref.constraint, table_ref.natural) {
@@ -402,7 +405,7 @@ pub(in crate::exec) fn using_pairs_multi(
                             )));
                         }
                         used_right[right] = true;
-                        push(offset + index, right_offset + right);
+                        push(offset + index, right_offset + right)?;
                     }
                 }
                 offset += table.columns.len();
@@ -436,7 +439,7 @@ pub(in crate::exec) fn using_pairs_multi(
                         "ambiguous reference to {name} in USING()"
                     )));
                 }
-                push(left, right_offset + right);
+                push(left, right_offset + right)?;
             }
         }
         (JoinConstraint::None | JoinConstraint::On(_), false) => {}
@@ -453,6 +456,14 @@ pub(in crate::exec) fn apply_merges(
     for pair in pairs {
         let (left_table, left_column) = locate_column(tables, pair.left);
         let (right_table, right_column) = locate_column(tables, pair.right);
+        if right_table >= tables.len() || left_table >= tables.len() {
+            continue;
+        }
+        if right_column >= tables[right_table].hidden.len()
+            || left_column >= tables[left_table].merged.len()
+        {
+            continue;
+        }
         tables[right_table].hidden[right_column] = true;
         let existing = tables[left_table].merged[left_column].clone();
         let left_collation = tables[left_table].collations.get(left_column).copied();
@@ -497,12 +508,18 @@ pub(in crate::exec) fn pairs_match(
     pairs.iter().all(|pair| {
         let (left_table, left_column) = locate_column(tables, pair.left);
         let (right_table, right_column) = locate_column(tables, pair.right);
+        let Some(left_source) = tables.get(left_table) else {
+            return false;
+        };
+        let Some(right_source) = tables.get(right_table) else {
+            return false;
+        };
         // Like the collation, `USING` affinity comes from the left column
         // itself rather than from a value merged into it. Both operands also
         // keep their own affinity: a value merged in from a RIGHT join may
         // not conform to the left column's declared affinity yet.
-        let declared_left = tables[left_table].affinities.get(left_column).copied();
-        let declared_right = tables[right_table].affinities.get(right_column).copied();
+        let declared_left = left_source.affinities.get(left_column).copied();
+        let declared_right = right_source.affinities.get(right_column).copied();
         let (left_cross, right_cross) = eval::affinity_pair(declared_left, declared_right);
         let left = eval::apply_optional_affinity(
             visible_value(tables, values, pair.left),
@@ -570,9 +587,9 @@ pub(in crate::exec) fn probe_for_join(
         && let [pair] = pairs
     {
         let (table, column) = locate_column(tables, pair.left);
-        let source = &tables[table];
+        let source = tables.get(table)?;
         let usable = source.is_visible(column)
-            && source.merged[column].is_none()
+            && matches!(source.merged.get(column), Some(None))
             && !source.name.is_empty()
             && pair.collation == Collation::Binary;
         let right = pair.right.checked_sub(left_width);
@@ -581,11 +598,13 @@ pub(in crate::exec) fn probe_for_join(
                 source.affinities.get(column).copied(),
                 info.affinities.get(right).copied(),
             );
-            if right_conversion.is_none() {
+            if right_conversion.is_none()
+                && let Some(name) = source.columns.get(column).cloned()
+            {
                 candidates.push((
                     Expr::Column {
                         table: Some(source.name.clone()),
-                        name: source.columns[column].clone(),
+                        name,
                     },
                     right,
                 ));
@@ -1063,7 +1082,8 @@ fn plan_hash_join(
             if right_local >= right_table.columns.len() {
                 return None;
             }
-            let declared_left = left_tables[left_table].affinities.get(left_column).copied();
+            let left_source = left_tables.get(left_table)?;
+            let declared_left = left_source.affinities.get(left_column).copied();
             let declared_right = right_table.affinities.get(right_local).copied();
             let (left_cross, right_cross) = eval::affinity_pair(declared_left, declared_right);
             if !is_hashable_collation(pair.collation) {
