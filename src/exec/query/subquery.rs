@@ -459,6 +459,11 @@ pub(in crate::exec) fn build_cte_expansion(
     if n < 2 {
         return Err(circular_reference(name));
     }
+    if ops.len() != n - 1 {
+        return Err(Error::Message(
+            "malformed compound query: operator/part count mismatch".to_owned(),
+        ));
+    }
     let suffix_op = ops[n - 2];
     if !matches!(suffix_op, CompoundOp::Union | CompoundOp::UnionAll) {
         return Err(circular_reference(name));
