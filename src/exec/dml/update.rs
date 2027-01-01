@@ -103,7 +103,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         // We avoid the full decoded-row preload (load_rows_with_alias) used by the
         // general path. Cursor borrow prevents interleaving scan+mutation, so we
         // do one btree scan to collect raw payloads, then decode/evaluate/apply
-        // one row at a time without building an intermediate Vec of decoded rows.
+        // one row at a time without building an intermediate decoded-row Vec.
         // Safe because no triggers/FK/REPLACE/RETURNING/indexes can observe or
         // mutate later rows, and rowid is not assigned.
         crate::storage::table::check_root_page(pager, root)?;
@@ -113,7 +113,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             let mut cursor = crate::storage::btree::TableCursor::new(pager, root)?;
             while let Some(row) = cursor.next_row_ref() {
                 let (rowid, payload) = row?;
-                raw_rows.push((rowid, payload.as_ref().to_vec()));
+                raw_rows.push((rowid, payload.into_owned()));
             }
         }
 
@@ -124,16 +124,25 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         let mut hint_page_valid = false;
         let mut deferred_dirty = false;
         let mut page_buf: Vec<u8> = Vec::new();
+        let needed_all = vec![true; def.columns.len()];
+        let decode_scratch = super::ProjectedDecodeScratch::new(&def, &needed_all);
+        let mut values_buf = vec![Value::Null; def.columns.len()];
         for (rowid, payload) in raw_rows {
-            let values = decode_row(
+            values_buf.fill(Value::Null);
+            decode_scratch.decode_row_projected_into(
                 &def,
-                &crate::storage::record::parse_with(&payload, encoding)?,
+                &payload,
+                encoding,
                 Some(rowid),
+                &needed_all,
+                &mut values_buf,
             )?;
+            compute_generated(&def, &mut values_buf, Some(rowid), true)?;
+
             let scope = [TableRow {
                 name: target_name,
                 columns: &columns,
-                values: &values,
+                values: &values_buf,
                 collations: &collations,
                 affinities: &affinities,
                 rowid: Some(rowid),
@@ -154,10 +163,18 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 continue;
             }
 
-            new_values_buf.clone_from(&values);
+            new_values_buf.clone_from(&values_buf);
             let mut new_rowid = rowid;
             for assignment in &update.assignments {
-                let assigned = evaluate_assignment(pager, assignment, &context)?;
+                let assigned = if assignment.columns.len() == 1 {
+                    if let Some(value) = simple_literal_value(&assignment.value) {
+                        vec![value]
+                    } else {
+                        evaluate_assignment(pager, assignment, &context)?
+                    }
+                } else {
+                    evaluate_assignment(pager, assignment, &context)?
+                };
                 if assigned.len() != assignment.columns.len() {
                     return Err(Error::Message("row value misused".to_owned()));
                 }
@@ -221,7 +238,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     &update.table,
                     rowid,
                     new_rowid,
-                    Some(&values),
+                    Some(&values_buf),
                     Some(&new_values_buf),
                 );
             }
@@ -234,7 +251,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             encode_stored_into(
                 &new_values_buf,
                 layout,
-                pager.header().text_encoding,
+                encoding,
                 &mut encode_serials,
                 &mut encode_out,
             );
@@ -1241,6 +1258,17 @@ pub(in crate::exec) fn execute_update_view(
         columns: returning_columns(&update.returning, &columns),
         rows: returned,
     })
+}
+
+fn simple_literal_value(expr: &Expr) -> Option<Value> {
+    match expr {
+        Expr::Literal(crate::sql::ast::Literal::Null) => Some(Value::Null),
+        Expr::Literal(crate::sql::ast::Literal::Integer(v)) => Some(Value::Integer(*v)),
+        Expr::Literal(crate::sql::ast::Literal::Real(v)) => Some(Value::Real(*v)),
+        Expr::Literal(crate::sql::ast::Literal::Text(v)) => Some(Value::Text(v.clone())),
+        Expr::Literal(crate::sql::ast::Literal::Blob(v)) => Some(Value::Blob(v.clone())),
+        _ => None,
+    }
 }
 
 /// Evaluates one `SET` assignment, returning one value per assigned column.
