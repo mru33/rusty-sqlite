@@ -1853,41 +1853,70 @@ impl Pager {
 
     fn write_dirty_pages(&mut self, order: &[u32]) -> Result<()> {
         let page_size = u64::from(self.header.page_size);
-        for &page_number in order {
-            let data = self
-                .cache
-                .get(&page_number)
-                .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
-            let offset = u64::from(page_number - 1) * page_size;
-            let buf = data.as_slice();
-            #[cfg(unix)]
+        let page_len = self.header.page_size as usize;
+        let mut i = 0;
+        while i < order.len() {
+            let mut run_end = i + 1;
+            while run_end < order.len()
+                && run_end - i < 64
+                && order[run_end] == order[run_end - 1] + 1
             {
-                use std::os::unix::fs::FileExt;
-                let mut written = 0;
-                while written < buf.len() {
-                    match self.file.write_at(&buf[written..], offset + written as u64) {
-                        Ok(0) => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::WriteZero,
-                                "failed to write whole page",
-                            )
-                            .into());
-                        }
-                        Ok(n) => written += n,
-                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(err) => return Err(err.into()),
-                    }
+                run_end += 1;
+            }
+
+            let start_page = order[i];
+            let offset = u64::from(start_page - 1) * page_size;
+            if run_end == i + 1 {
+                let data = self
+                    .cache
+                    .get(&start_page)
+                    .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
+                Self::write_file_at(&mut self.file, offset, data.as_slice())?;
+            } else {
+                let mut buf = Vec::with_capacity((run_end - i) * page_len);
+                for &page_number in &order[i..run_end] {
+                    let data = self
+                        .cache
+                        .get(&page_number)
+                        .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
+                    buf.extend_from_slice(data.as_slice());
                 }
+                Self::write_file_at(&mut self.file, offset, &buf)?;
             }
-            #[cfg(not(unix))]
-            {
-                use std::io::Write;
-                self.file.seek(SeekFrom::Start(offset))?;
-                self.file.write_all(buf)?;
-            }
+            i = run_end;
         }
         self.file.sync_all()?;
         Ok(())
+    }
+
+    fn write_file_at(file: &mut File, offset: u64, buf: &[u8]) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let mut written = 0;
+            while written < buf.len() {
+                match file.write_at(&buf[written..], offset + written as u64) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "failed to write whole page",
+                        )
+                        .into());
+                    }
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write;
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(buf)?;
+            Ok(())
+        }
     }
 
     /// Patches the header page with the current header state.

@@ -110,7 +110,9 @@ pub(crate) fn format(fmt: &[u8], args: &[usize]) -> Vec<u8> {
             index += 1;
         } else {
             while index < fmt.len() && fmt[index].is_ascii_digit() {
-                width = width.saturating_mul(10) + usize::from(fmt[index] - b'0');
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(fmt[index] - b'0'));
                 index += 1;
             }
         }
@@ -125,7 +127,9 @@ pub(crate) fn format(fmt: &[u8], args: &[usize]) -> Vec<u8> {
                 index += 1;
             } else {
                 while index < fmt.len() && fmt[index].is_ascii_digit() {
-                    value = value.saturating_mul(10) + usize::from(fmt[index] - b'0');
+                    value = value
+                        .saturating_mul(10)
+                        .saturating_add(usize::from(fmt[index] - b'0'));
                     index += 1;
                 }
             }

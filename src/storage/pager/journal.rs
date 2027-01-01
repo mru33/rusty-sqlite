@@ -465,9 +465,11 @@ impl Pager {
             return Ok(());
         }
 
+        let page_size = self.header.page_size as usize;
+        let mut record = vec![0u8; 4 + page_size + 4];
+        record[0..4].copy_from_slice(&page_number.to_be_bytes());
         let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
-        let mut original = vec![0u8; self.header.page_size as usize];
-        match self.read_page_at(offset, &mut original) {
+        match self.read_page_at(offset, &mut record[4..4 + page_size]) {
             Ok(()) => {}
             // The page is not present on disk (e.g. the file is shorter than
             // the header implies): there is no original content to preserve.
@@ -479,12 +481,10 @@ impl Pager {
         if !journal.pages.insert(page_number) {
             return Ok(());
         }
+        let csum = checksum(journal.nonce, &record[4..4 + page_size]);
+        record[4 + page_size..].copy_from_slice(&csum.to_be_bytes());
         journal.file.seek(SeekFrom::End(0))?;
-        journal.file.write_all(&page_number.to_be_bytes())?;
-        journal.file.write_all(&original)?;
-        journal
-            .file
-            .write_all(&checksum(journal.nonce, &original).to_be_bytes())?;
+        journal.file.write_all(&record)?;
         journal.count += 1;
         Ok(())
     }

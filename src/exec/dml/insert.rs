@@ -209,6 +209,9 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     } else {
         Vec::new()
     };
+    let text_encoding = pager.header().text_encoding;
+    let has_change_hooks = pager.has_change_hooks();
+    let mut last_inserted_rowid: Option<i64> = None;
 
     for row in &input_rows {
         if row.len() != target_indices.len() {
@@ -258,7 +261,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
         if simple_insert_fast_path && explicit_rowid.is_none() {
             let rowid = allocator.candidate(pager, root)?;
-            if pager.has_change_hooks() {
+            if has_change_hooks {
                 if let Some(index) = alias_index {
                     let mut resolved = values.clone();
                     if let Some(slot) = resolved.get_mut(index) {
@@ -286,7 +289,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             encode_stored_into(
                 &values,
                 &insert_layout,
-                pager.header().text_encoding,
+                text_encoding,
                 &mut insert_serial_scratch,
                 &mut insert_record_buf,
             );
@@ -299,12 +302,16 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 &mut append_cell_buf,
                 &mut append_page_buf,
             )?;
-            if !allocator.auto {
+            // AUTOINCREMENT counters are advanced by candidate(); plain rowid
+            // allocators need commit() to advance the local base.
+            if !def.autoincrement {
                 allocator.commit(rowid);
             }
             eval::record_row_change();
-            pager.notify_update(crate::storage::pager::ChangeOp::Insert, &table_name, rowid);
-            eval::record_last_insert(rowid);
+            if has_change_hooks {
+                pager.notify_update(crate::storage::pager::ChangeOp::Insert, &table_name, rowid);
+            }
+            last_inserted_rowid = Some(rowid);
             continue;
         }
 
@@ -525,7 +532,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         if inserted {
             eval::record_row_change();
             pager.notify_update(crate::storage::pager::ChangeOp::Insert, &table_name, rowid);
-            eval::record_last_insert(rowid);
+            last_inserted_rowid = Some(rowid);
             check_child_foreign_keys(pager, &table_name, &def, &resolved, None)?;
             if !insert.returning.is_empty() {
                 returned.push(eval_returning(
