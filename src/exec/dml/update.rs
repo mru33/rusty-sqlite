@@ -259,7 +259,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             {
                 let mut writer = BtreeWriter::table(pager, root);
                 if !writer.update_row_in_place_with_hint(rowid, &encode_out, &mut rowid_hint)? {
-                    writer.delete_row(rowid)?;
+                    writer.delete_row_with_hint(rowid, &mut rowid_hint)?;
                     writer.insert_row(new_rowid, &encode_out)?;
                 }
             }
@@ -566,12 +566,12 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         if new_rowid == rowid {
             let mut writer = BtreeWriter::table(pager, root);
             if !writer.update_row_in_place_with_hint(rowid, &encode_out, &mut rowid_hint)? {
-                writer.delete_row(rowid)?;
+                writer.delete_row_with_hint(rowid, &mut rowid_hint)?;
                 writer.insert_row(new_rowid, &encode_out)?;
             }
         } else {
             let mut writer = BtreeWriter::table(pager, root);
-            writer.delete_row(rowid)?;
+            writer.delete_row_with_hint(rowid, &mut rowid_hint)?;
             writer.insert_row(new_rowid, &encode_out)?;
         }
         eval::record_row_change();
