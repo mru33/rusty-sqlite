@@ -66,6 +66,10 @@ pub(in crate::exec) fn execute_compound_output(
     normalize_compound(pager, &mut compound)?;
     let compound = &compound;
 
+    if compound.parts.is_empty() {
+        return Err(Error::Message("compound query has no SELECT terms".to_owned()));
+    }
+
     // SQLite rejects HAVING without GROUP BY in compound SELECTs.
     for part in &compound.parts {
         if part.having.is_some() && part.group_by.is_empty() {
