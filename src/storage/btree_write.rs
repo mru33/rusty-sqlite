@@ -87,6 +87,34 @@ enum CellKey<'a> {
     Record(IndexKey<'a>),
 }
 
+#[inline]
+fn read_varint_fast(buf: &[u8]) -> Result<(u64, usize)> {
+    let Some(&first) = buf.first() else {
+        return varint::read(buf);
+    };
+    if first < 0x80 {
+        return Ok((u64::from(first), 1));
+    }
+    let Some(&second) = buf.get(1) else {
+        return varint::read(buf);
+    };
+    if second < 0x80 {
+        return Ok(((u64::from(first & 0x7f) << 7) | u64::from(second), 2));
+    }
+    let Some(&third) = buf.get(2) else {
+        return varint::read(buf);
+    };
+    if third < 0x80 {
+        return Ok((
+            (u64::from(first & 0x7f) << 14)
+                | (u64::from(second & 0x7f) << 7)
+                | u64::from(third),
+            3,
+        ));
+    }
+    varint::read(buf)
+}
+
 /// Extracts the ordering key of a cell.
 ///
 /// Index keys keep the local payload prefix, the overflow page number and
@@ -347,6 +375,33 @@ fn write_overflow_pages(pager: &mut Pager, rest: &[u8]) -> Result<u32> {
         .ok_or(Error::InvalidDatabase("empty overflow chain"))
 }
 
+#[inline]
+fn encode_varint_to_array(value: u64, buf: &mut [u8; 9]) -> usize {
+    if value <= 0x7f {
+        buf[0] = value as u8;
+        return 1;
+    }
+    if value > 0x00ff_ffff_ffff_ffff {
+        let low = (value & 0xff) as u8;
+        let v = value >> 8;
+        for shift in (0..8).rev() {
+            buf[7 - shift] = (((v >> (shift * 7)) & 0x7f) as u8) | 0x80;
+        }
+        buf[8] = low;
+        return 9;
+    }
+    let bits = 64 - value.leading_zeros() as usize;
+    let len = bits.div_ceil(7);
+    for index in (0..len).rev() {
+        let mut byte = ((value >> (index * 7)) & 0x7f) as u8;
+        if index != 0 {
+            byte |= 0x80;
+        }
+        buf[len - 1 - index] = byte;
+    }
+    len
+}
+
 fn build_table_leaf_cell_into(
     pager: &mut Pager,
     rowid: i64,
@@ -355,12 +410,28 @@ fn build_table_leaf_cell_into(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let local = local_payload_size(usable, payload.len());
+    let overflow = local < payload.len();
     out.clear();
-    out.reserve(local + 20);
-    varint::encode_into(payload.len() as u64, out);
-    varint::encode_into(rowid.cast_unsigned(), out);
+    let needed = local + 18 + usize::from(overflow) * 4;
+    if out.capacity() < needed {
+        out.reserve(needed);
+    }
+
+    let mut hdr = [0u8; 18];
+    let (h1, h2) = hdr.split_at_mut(9);
+    let h1: &mut [u8; 9] = h1.try_into().expect("split varint buffer");
+    let n1 = encode_varint_to_array(payload.len() as u64, h1);
+    let h2: &mut [u8; 9] = (&mut h2[..9]).try_into().expect("split varint buffer");
+    let n2 = encode_varint_to_array(rowid.cast_unsigned(), h2);
+    let hdr_len = n1 + n2;
+    // hdr is contiguous: [h1(9)][h2(9)] so first n1+n2 bytes are valid when
+    // we copy the second varint right after the first.
+    if n1 != 9 {
+        hdr.copy_within(9..9 + n2, n1);
+    }
+    out.extend_from_slice(&hdr[..hdr_len]);
     out.extend_from_slice(&payload[..local]);
-    if local < payload.len() {
+    if overflow {
         let first_overflow = write_overflow_pages(pager, &payload[local..])?;
         out.extend_from_slice(&first_overflow.to_be_bytes());
     }
@@ -448,34 +519,34 @@ fn patch_append_table_leaf_page_trusted_with_state(
 
     let new_space = cell_space(new_cell);
     let new_ptr_array_end = header_offset + header_size + (n_cells + 1) * 2;
-    if new_ptr_array_end > content_start {
+    if new_ptr_array_end > content_start || content_start > usable_usize {
         return Ok(false);
     }
-    let new_content_start = content_start.saturating_sub(new_space);
-    if new_content_start < new_ptr_array_end || new_content_start > usable_usize {
+    let Some(new_content_start) = content_start.checked_sub(new_space) else {
+        return Ok(false);
+    };
+    if new_content_start < new_ptr_array_end {
         return Ok(false);
     }
 
     let new_n_cells = u16::try_from(n_cells + 1)
         .map_err(|_| Error::InvalidDatabase("cell count overflow"))?;
     page[header_offset + 3..header_offset + 5].copy_from_slice(&new_n_cells.to_be_bytes());
-    let encoded_start = if new_content_start == 65536 {
-        0u16
-    } else {
-        u16::try_from(new_content_start)
-            .map_err(|_| Error::InvalidDatabase("content start overflow"))?
-    };
+    let encoded_start = u16::try_from(new_content_start)
+        .map_err(|_| Error::InvalidDatabase("content start overflow"))?;
     page[header_offset + 5..header_offset + 7].copy_from_slice(&encoded_start.to_be_bytes());
-    let cell_end = new_content_start + new_space;
-    if cell_end > usable_usize {
-        return Ok(false);
+    // cell_end == content_start by construction.
+    let cell_end = content_start;
+    let cell_start = new_content_start;
+    page[cell_start..cell_start + new_cell.len()].copy_from_slice(new_cell);
+    let pad_end = cell_start + new_space;
+    if pad_end > cell_start + new_cell.len() {
+        // Tiny-cell padding (rare for table leaf rows).
+        for b in &mut page[cell_start + new_cell.len()..pad_end.min(cell_end)] {
+            *b = 0;
+        }
     }
-    page[new_content_start..new_content_start + new_cell.len()].copy_from_slice(new_cell);
-    for b in &mut page[new_content_start + new_cell.len()..cell_end] {
-        *b = 0;
-    }
-    let pointer = u16::try_from(new_content_start)
-        .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
+    let pointer = encoded_start;
     let pointer_offset = header_offset + header_size + n_cells * 2;
     page[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
 
@@ -614,19 +685,22 @@ impl<'p> BtreeWriter<'p> {
             let cell = page
                 .get(pointer..)
                 .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            let old_len = cell_len(self.kind, cell, false, usable)?;
-            let (payload_len, payload_len_len) = varint::read(cell)?;
-            let (cell_rowid, _) = varint::read(
+            let (payload_len, payload_len_len) = read_varint_fast(cell)?;
+            let (cell_rowid, rowid_len) = read_varint_fast(
                 cell.get(payload_len_len..)
                     .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
             )?;
             let cell_rowid = cell_rowid.cast_signed();
+            let old_payload_len = usize::try_from(payload_len)
+                .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+            let old_local = local_payload_size(usable, old_payload_len);
+            let old_len = payload_len_len
+                + rowid_len
+                + old_local
+                + usize::from(old_local < old_payload_len) * 4;
             match cell_rowid.cmp(&rowid) {
                 Ordering::Less => {}
                 Ordering::Equal => {
-                    let old_payload_len = usize::try_from(payload_len)
-                        .map_err(|_| Error::InvalidDatabase("payload too large"))?;
-                    let old_local = local_payload_size(usable, old_payload_len);
                     let new_local = local_payload_size(usable, payload.len());
                     // Conservative: no overflow creation/reclamation complexity.
                     if old_local < old_payload_len || new_local < payload.len() {
@@ -652,11 +726,16 @@ impl<'p> BtreeWriter<'p> {
             return Ok(false);
         }
 
-        let mut new_cell = Vec::with_capacity(new_len);
-        varint::encode_into(payload.len() as u64, &mut new_cell);
-        varint::encode_into(rowid.cast_unsigned(), &mut new_cell);
-        new_cell.extend_from_slice(payload);
-        debug_assert_eq!(new_cell.len(), new_len);
+        let mut hdr = [0u8; 18];
+        let (h1, h2) = hdr.split_at_mut(9);
+        let h1: &mut [u8; 9] = h1.try_into().expect("split varint buffer");
+        let n1 = encode_varint_to_array(payload.len() as u64, h1);
+        let h2: &mut [u8; 9] = (&mut h2[..9]).try_into().expect("split varint buffer");
+        let n2 = encode_varint_to_array(rowid.cast_unsigned(), h2);
+        if n1 != 9 {
+            hdr.copy_within(9..9 + n2, n1);
+        }
+        let hdr_len = n1 + n2;
 
         let end = pointer
             .checked_add(old_len)
@@ -664,7 +743,9 @@ impl<'p> BtreeWriter<'p> {
         let slot = page
             .get_mut(pointer..end)
             .ok_or(Error::InvalidDatabase("cell out of range"))?;
-        slot.copy_from_slice(&new_cell);
+        slot[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
+        slot[hdr_len..hdr_len + payload.len()].copy_from_slice(payload);
+        debug_assert_eq!(hdr_len + payload.len(), new_len);
 
         // Defensive: page structure must still parse after the overwrite.
         let parsed = PageHeader::parse(&page, path.leaf)?;
@@ -763,19 +844,22 @@ impl<'p> BtreeWriter<'p> {
             let cell = page
                 .get(pointer..)
                 .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            let old_len = cell_len(self.kind, cell, false, usable)?;
-            let (payload_len, payload_len_len) = varint::read(cell)?;
-            let (cell_rowid, _) = varint::read(
+            let (payload_len, payload_len_len) = read_varint_fast(cell)?;
+            let (cell_rowid, rowid_len) = read_varint_fast(
                 cell.get(payload_len_len..)
                     .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
             )?;
             let cell_rowid = cell_rowid.cast_signed();
+            let old_payload_len = usize::try_from(payload_len)
+                .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+            let old_local = local_payload_size(usable, old_payload_len);
+            let old_len = payload_len_len
+                + rowid_len
+                + old_local
+                + usize::from(old_local < old_payload_len) * 4;
             match cell_rowid.cmp(&rowid) {
                 Ordering::Less => {}
                 Ordering::Equal => {
-                    let old_payload_len = usize::try_from(payload_len)
-                        .map_err(|_| Error::InvalidDatabase("payload too large"))?;
-                    let old_local = local_payload_size(usable, old_payload_len);
                     let new_local = local_payload_size(usable, payload.len());
                     // Conservative: no overflow creation/reclamation complexity.
                     if old_local < old_payload_len || new_local < payload.len() {
@@ -800,11 +884,16 @@ impl<'p> BtreeWriter<'p> {
             return Ok(LeafRowidUpdateOutcome::FoundNotInPlace);
         }
 
-        let mut new_cell = Vec::with_capacity(new_len);
-        varint::encode_into(payload.len() as u64, &mut new_cell);
-        varint::encode_into(rowid.cast_unsigned(), &mut new_cell);
-        new_cell.extend_from_slice(payload);
-        debug_assert_eq!(new_cell.len(), new_len);
+        let mut hdr = [0u8; 18];
+        let (h1, h2) = hdr.split_at_mut(9);
+        let h1: &mut [u8; 9] = h1.try_into().expect("split varint buffer");
+        let n1 = encode_varint_to_array(payload.len() as u64, h1);
+        let h2: &mut [u8; 9] = (&mut h2[..9]).try_into().expect("split varint buffer");
+        let n2 = encode_varint_to_array(rowid.cast_unsigned(), h2);
+        if n1 != 9 {
+            hdr.copy_within(9..9 + n2, n1);
+        }
+        let hdr_len = n1 + n2;
 
         let end = pointer
             .checked_add(old_len)
@@ -812,7 +901,9 @@ impl<'p> BtreeWriter<'p> {
         let slot = page
             .get_mut(pointer..end)
             .ok_or(Error::InvalidDatabase("cell out of range"))?;
-        slot.copy_from_slice(&new_cell);
+        slot[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
+        slot[hdr_len..hdr_len + payload.len()].copy_from_slice(payload);
+        debug_assert_eq!(hdr_len + payload.len(), new_len);
 
         // Defensive: page structure must still parse after the overwrite.
         let parsed = PageHeader::parse(page, leaf)?;
@@ -1053,19 +1144,22 @@ impl<'p> BtreeWriter<'p> {
             let cell = page
                 .get(pointer..)
                 .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            let old_len = cell_len(TreeKind::Table, cell, false, usable)?;
-            let (payload_len, payload_len_len) = varint::read(cell)?;
-            let (cell_rowid, _) = varint::read(
+            let (payload_len, payload_len_len) = read_varint_fast(cell)?;
+            let (cell_rowid, rowid_len) = read_varint_fast(
                 cell.get(payload_len_len..)
                     .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
             )?;
             let cell_rowid = cell_rowid.cast_signed();
+            let old_payload_len = usize::try_from(payload_len)
+                .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+            let old_local = local_payload_size(usable, old_payload_len);
+            let old_len = payload_len_len
+                + rowid_len
+                + old_local
+                + usize::from(old_local < old_payload_len) * 4;
             match cell_rowid.cmp(&rowid) {
                 Ordering::Less => {}
                 Ordering::Equal => {
-                    let old_payload_len = usize::try_from(payload_len)
-                        .map_err(|_| Error::InvalidDatabase("payload too large"))?;
-                    let old_local = local_payload_size(usable, old_payload_len);
                     let new_local = local_payload_size(usable, payload.len());
                     if old_local < old_payload_len || new_local < payload.len() {
                         return Ok(LeafRowidUpdateOutcome::FoundNotInPlace);
@@ -1088,11 +1182,16 @@ impl<'p> BtreeWriter<'p> {
             return Ok(LeafRowidUpdateOutcome::FoundNotInPlace);
         }
 
-        let mut new_cell = Vec::with_capacity(new_len);
-        varint::encode_into(payload.len() as u64, &mut new_cell);
-        varint::encode_into(rowid.cast_unsigned(), &mut new_cell);
-        new_cell.extend_from_slice(payload);
-        debug_assert_eq!(new_cell.len(), new_len);
+        let mut hdr = [0u8; 18];
+        let (h1, h2) = hdr.split_at_mut(9);
+        let h1: &mut [u8; 9] = h1.try_into().expect("split varint buffer");
+        let n1 = encode_varint_to_array(payload.len() as u64, h1);
+        let h2: &mut [u8; 9] = (&mut h2[..9]).try_into().expect("split varint buffer");
+        let n2 = encode_varint_to_array(rowid.cast_unsigned(), h2);
+        if n1 != 9 {
+            hdr.copy_within(9..9 + n2, n1);
+        }
+        let hdr_len = n1 + n2;
 
         let end = pointer
             .checked_add(old_len)
@@ -1100,7 +1199,9 @@ impl<'p> BtreeWriter<'p> {
         let slot = page
             .get_mut(pointer..end)
             .ok_or(Error::InvalidDatabase("cell out of range"))?;
-        slot.copy_from_slice(&new_cell);
+        slot[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
+        slot[hdr_len..hdr_len + payload.len()].copy_from_slice(payload);
+        debug_assert_eq!(hdr_len + payload.len(), new_len);
 
         let parsed = PageHeader::parse(page, leaf)?;
         if parsed.kind != PAGE_LEAF_TABLE || parsed.n_cells != header.n_cells {

@@ -42,6 +42,16 @@ fn width_error(table: &str, expected: usize, found: usize, named_columns: bool) 
     }
 }
 
+#[inline]
+fn affinity_needs_apply(value: &Value, affinity: Affinity) -> bool {
+    match affinity {
+        Affinity::Blob => false,
+        Affinity::Text => !matches!(value, Value::Text(_) | Value::Null | Value::Blob(_)),
+        Affinity::Integer | Affinity::Numeric => matches!(value, Value::Text(_) | Value::Real(_)),
+        Affinity::Real => matches!(value, Value::Text(_) | Value::Integer(_)),
+    }
+}
+
 /// Materializes the rows an INSERT consumes.
 ///
 /// A SELECT's width is checked here, as SQLite does when it prepares the
@@ -228,9 +238,70 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let text_encoding = pager.header().text_encoding;
     let has_change_hooks = pager.has_change_hooks();
     let autoincrement = def.autoincrement;
+    let skip_row_width_check = matches!(insert.source, InsertSource::Select(_));
+    let any_non_blob_affinity = affinities.iter().any(|a| *a != Affinity::Blob);
+
+    if simple_insert_fast_path && direct_map && alias_index.is_none() && !has_change_hooks {
+        for row in input_rows {
+            if !skip_row_width_check && row.len() != target_indices.len() {
+                return Err(width_error(
+                    &insert_target_name(insert),
+                    target_indices.len(),
+                    row.len(),
+                    !insert.columns.is_empty(),
+                ));
+            }
+            let mut values = row;
+            if any_non_blob_affinity {
+                for (index, value) in values.iter_mut().enumerate() {
+                    let affinity = affinities[index];
+                    if affinity_needs_apply(value, affinity) {
+                        *value = value.apply_affinity(affinity);
+                    }
+                }
+            }
+            let rowid = allocator.candidate(pager, root)?;
+            encode_stored_into(
+                &values,
+                &insert_layout,
+                text_encoding,
+                &mut insert_serial_scratch,
+                &mut insert_record_buf,
+            );
+            BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                pager,
+                root,
+                rowid,
+                &insert_record_buf,
+                &mut append_hint,
+                &mut append_hint_page_valid,
+                &mut append_hint_dirty,
+                &mut append_leaf_state,
+                &mut append_cell_buf,
+                &mut append_page_buf,
+            )?;
+            if !autoincrement {
+                allocator.commit(rowid);
+            }
+            eval::record_row_change();
+            eval::record_last_insert(rowid);
+        }
+        BtreeWriter::flush_deferred_append_hint_page(
+            pager,
+            &append_hint,
+            append_hint_page_valid,
+            &mut append_hint_dirty,
+            &append_page_buf,
+        )?;
+        finish(pager)?;
+        return Ok(QueryResult {
+            columns: returning_columns(&insert.returning, &columns),
+            rows: returned,
+        });
+    }
 
     for row in input_rows {
-        if row.len() != target_indices.len() {
+        if !skip_row_width_check && row.len() != target_indices.len() {
             return Err(width_error(
                 &insert_target_name(insert),
                 target_indices.len(),
@@ -314,9 +385,14 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             values
         };
 
-        for (index, value) in values.iter_mut().enumerate() {
-            if Some(index) != alias_index {
-                *value = value.apply_affinity(affinities[index]);
+        if any_non_blob_affinity {
+            for (index, value) in values.iter_mut().enumerate() {
+                if Some(index) != alias_index {
+                    let affinity = affinities[index];
+                    if affinity_needs_apply(value, affinity) {
+                        *value = value.apply_affinity(affinity);
+                    }
+                }
             }
         }
 
