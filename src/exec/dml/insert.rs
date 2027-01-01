@@ -249,28 +249,30 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
         if simple_insert_fast_path && explicit_rowid.is_none() {
             let rowid = allocator.candidate(pager, root)?;
-            if let Some(index) = alias_index {
-                let mut resolved = values.clone();
-                if let Some(slot) = resolved.get_mut(index) {
-                    *slot = Value::Integer(rowid);
+            if pager.has_change_hooks() {
+                if let Some(index) = alias_index {
+                    let mut resolved = values.clone();
+                    if let Some(slot) = resolved.get_mut(index) {
+                        *slot = Value::Integer(rowid);
+                    }
+                    pager.notify_preupdate(
+                        crate::storage::pager::ChangeOp::Insert,
+                        &table_name,
+                        rowid,
+                        rowid,
+                        None,
+                        Some(&resolved),
+                    );
+                } else {
+                    pager.notify_preupdate(
+                        crate::storage::pager::ChangeOp::Insert,
+                        &table_name,
+                        rowid,
+                        rowid,
+                        None,
+                        Some(&values),
+                    );
                 }
-                pager.notify_preupdate(
-                    crate::storage::pager::ChangeOp::Insert,
-                    &table_name,
-                    rowid,
-                    rowid,
-                    None,
-                    Some(&resolved),
-                );
-            } else {
-                pager.notify_preupdate(
-                    crate::storage::pager::ChangeOp::Insert,
-                    &table_name,
-                    rowid,
-                    rowid,
-                    None,
-                    Some(&values),
-                );
             }
             let payload = encode_stored(&def, &values, pager.header().text_encoding);
             BtreeWriter::append_row_with_hint(pager, root, rowid, &payload, &mut append_hint)?;

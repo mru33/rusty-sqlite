@@ -1274,6 +1274,12 @@ impl Pager {
         self.change_hooks = hooks;
     }
 
+    /// Whether change/preupdate hooks are installed.
+    #[must_use]
+    pub fn has_change_hooks(&self) -> bool {
+        self.change_hooks.is_some()
+    }
+
     /// Installs (or removes) the host-registered SQL functions.
     pub fn set_dynamic_functions(&mut self, functions: Option<Box<dyn DynamicFunctions>>) {
         self.dynamic_functions = functions;
