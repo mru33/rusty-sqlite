@@ -1664,11 +1664,7 @@ pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
     let mut out = Vec::with_capacity(header_size + body_len);
     varint::encode_into(header_size as u64, &mut out);
     for &st in &serials {
-        if st <= 0x7f {
-            out.push(st as u8);
-        } else {
-            varint::encode_into(st, &mut out);
-        }
+        varint::encode_into(st, &mut out);
     }
     for (value, &st) in values.iter().zip(&serials) {
         encode_body(value, st, encoding, &mut out);
@@ -1741,11 +1737,7 @@ pub fn encode_projected_into(
     out.reserve(header_size + body_len);
     varint::encode_into(header_size as u64, out);
     for &st in serials.iter() {
-        if st <= 0x7f {
-            out.push(st as u8);
-        } else {
-            varint::encode_into(st, out);
-        }
+        varint::encode_into(st, out);
     }
     for (&index, &st) in indices.iter().zip(serials.iter()) {
         let value = if index < values_len {
@@ -1936,7 +1928,9 @@ fn serial_size(serial_type: u64) -> usize {
 fn decode(serial_type: u64, body: &[u8], encoding: TextEncoding) -> Result<Value> {
     Ok(match serial_type {
         0 | 10 | 11 => Value::Null,
-        1..=6 => Value::Integer(read_signed_be(body)),
+        1 => Value::Integer(i64::from(body[0] as i8)),
+        2 => Value::Integer(i64::from(i16::from_be_bytes([body[0], body[1]]))),
+        3..=6 => Value::Integer(read_signed_be(body)),
         7 => {
             let real = f64::from_be_bytes(
                 body.try_into()
