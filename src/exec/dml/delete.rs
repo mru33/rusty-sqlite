@@ -209,6 +209,9 @@ pub(in crate::exec) fn execute_delete_without_rowid(
     trigger::ensure_autoinc_counters(pager, &delete.table, &trigger::Event::Delete)?;
     let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &delete.table, TriggerTiming::After, &event)?;
+    let delete_layout = stored_layout(def);
+    let mut delete_serial_scratch: Vec<u64> = Vec::new();
+    let mut delete_payload_buf = Vec::new();
     let mut returned = Vec::new();
     for snapshot in doomed {
         // A trigger on an earlier row may have deleted this one or changed
@@ -245,7 +248,16 @@ pub(in crate::exec) fn execute_delete_without_rowid(
             Some(&current),
             None,
         );
-        delete_without_rowid_row(pager, root, def, &indexes, &current)?;
+        delete_without_rowid_row_into(
+            pager,
+            root,
+            def,
+            &indexes,
+            &current,
+            &delete_layout,
+            &mut delete_serial_scratch,
+            &mut delete_payload_buf,
+        )?;
         eval::record_row_change();
         parent_foreign_key_actions(pager, &delete.table, def, &current, None)?;
         if !delete.returning.is_empty() {

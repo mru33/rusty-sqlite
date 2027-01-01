@@ -255,8 +255,11 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 &mut encode_serials,
                 &mut encode_out,
             );
-            BtreeWriter::table(pager, root).delete_row(rowid)?;
-            BtreeWriter::table(pager, root).insert_row(new_rowid, &encode_out)?;
+            {
+                let mut writer = BtreeWriter::table(pager, root);
+                writer.delete_row(rowid)?;
+                writer.insert_row(new_rowid, &encode_out)?;
+            }
             eval::record_row_change();
             pager.notify_update(
                 crate::storage::pager::ChangeOp::Update,

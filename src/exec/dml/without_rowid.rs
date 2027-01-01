@@ -119,10 +119,44 @@ pub(in crate::exec) fn delete_without_rowid_row(
     indexes: &[IndexInfo],
     values: &[Value],
 ) -> Result<()> {
+    let layout = stored_layout(def);
+    let mut serial_scratch = Vec::new();
+    let mut payload_buf = Vec::new();
+    delete_without_rowid_row_into(
+        pager,
+        root,
+        def,
+        indexes,
+        values,
+        &layout,
+        &mut serial_scratch,
+        &mut payload_buf,
+    )
+}
+
+/// Deletes one row from a WITHOUT ROWID table and its secondary indexes,
+/// reusing caller-provided encoding scratch buffers.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::exec) fn delete_without_rowid_row_into(
+    pager: &mut Pager,
+    root: u32,
+    def: &TableDef,
+    indexes: &[IndexInfo],
+    values: &[Value],
+    layout: &[usize],
+    serial_scratch: &mut Vec<u64>,
+    payload_buf: &mut Vec<u8>,
+) -> Result<()> {
     delete_index_entries(pager, indexes, values, None, def)?;
-    let payload = without_rowid_payload(def, values, pager.header().text_encoding);
+    encode_stored_into(
+        values,
+        layout,
+        pager.header().text_encoding,
+        serial_scratch,
+        payload_buf,
+    );
     let key_info = without_rowid_key_info(def, pager.header().text_encoding)?;
-    if !BtreeWriter::index_with_key_info(pager, root, key_info).delete_entry(&payload)? {
+    if !BtreeWriter::index_with_key_info(pager, root, key_info).delete_entry(payload_buf)? {
         return Err(Error::InvalidDatabase("row not found"));
     }
     Ok(())
