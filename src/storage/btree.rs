@@ -157,8 +157,7 @@ impl PageHeader {
         if index >= self.n_cells {
             return Err(Error::InvalidDatabase("cell index out of range"));
         }
-        let offset = self.cell_pointers + index * 2;
-        let pointer = usize::from(read_be_u16(page, offset)?);
+        let pointer = self.cell_pointer_raw(page, index)?;
         if pointer < self.cell_first {
             return Err(Error::InvalidDatabase(
                 "cell pointer overlaps the page header",
@@ -168,6 +167,17 @@ impl PageHeader {
             return Err(Error::InvalidDatabase("cell pointer out of range"));
         }
         Ok(pointer)
+    }
+
+    /// Reads a cell pointer without structural validation.
+    ///
+    /// The caller must ensure `index < n_cells` and that the page has been
+    /// validated; bounds checks on the 2-byte pointer read still apply.
+    #[inline]
+    fn cell_pointer_raw(self, page: &[u8], index: usize) -> Result<usize> {
+        debug_assert!(index < self.n_cells);
+        let offset = self.cell_pointers + index * 2;
+        Ok(usize::from(read_be_u16(page, offset)?))
     }
 
     /// Checks the freeblock chain and that no two cells overlap.
@@ -715,7 +725,7 @@ fn mark_occupied(occupied: &mut [u64], start: usize, end: usize) -> bool {
 fn child_at(page: &[u8], header: PageHeader, index: usize) -> Result<u32> {
     match index.cmp(&header.n_cells) {
         Ordering::Less => {
-            let cell = header.cell_pointer(page, index)?;
+            let cell = header.cell_pointer_raw(page, index)?;
             read_be_u32(page, cell)
         }
         Ordering::Equal => read_be_u32(page, header.header_offset + 8),
@@ -931,6 +941,7 @@ fn assemble_payload_ref<'a>(
 fn read_table_leaf_cell_ref<'a>(
     pager: &mut Pager,
     usable: u32,
+    max_local: usize,
     cell: &'a [u8],
 ) -> Result<(i64, Cow<'a, [u8]>)> {
     let (payload_len, len_len) = read_cell_varint(cell)?;
@@ -945,7 +956,7 @@ fn read_table_leaf_cell_ref<'a>(
         .ok_or(Error::InvalidDatabase("truncated cell"))?;
     // The common case is a small record that fits entirely in the cell;
     // skip the overflow-size arithmetic and borrow from the page directly.
-    if payload_len <= usable.saturating_sub(35) as usize {
+    if payload_len <= max_local {
         let payload = data
             .get(..payload_len)
             .ok_or(Error::InvalidDatabase("truncated local payload"))?;
@@ -959,7 +970,8 @@ fn read_table_leaf_cell_ref<'a>(
 /// Reads a table leaf cell: payload length, rowid and record payload.
 #[cfg(test)]
 fn read_table_leaf_cell(pager: &mut Pager, usable: u32, cell: &[u8]) -> Result<(i64, Vec<u8>)> {
-    let (rowid, payload) = read_table_leaf_cell_ref(pager, usable, cell)?;
+    let (rowid, payload) =
+        read_table_leaf_cell_ref(pager, usable, usable.saturating_sub(35) as usize, cell)?;
     Ok((rowid, payload.into_owned()))
 }
 
@@ -1248,6 +1260,7 @@ impl<'p> Cursor<'p> {
                 return Some(read_table_leaf_cell_ref(
                     self.pager,
                     self.usable,
+                    self.max_local,
                     cell_bytes,
                 ));
             }
@@ -1282,9 +1295,8 @@ impl<'p> Cursor<'p> {
                     let index = *cell;
                     *cell += 1;
                     let page_bytes = page.as_slice();
-                    let offset = header.cell_pointers + index * 2;
-                    let pointer = match read_be_u16(page_bytes, offset) {
-                        Ok(pointer) => usize::from(pointer),
+                    let pointer = match header.cell_pointer_raw(page_bytes, index) {
+                        Ok(pointer) => pointer,
                         Err(err) => return Some(Err(err)),
                     };
                     Top::Leaf { pointer }
@@ -1308,6 +1320,7 @@ impl<'p> Cursor<'p> {
                     return Some(read_table_leaf_cell_ref(
                         self.pager,
                         self.usable,
+                        self.max_local,
                         cell_bytes,
                     ));
                 }
@@ -1338,7 +1351,7 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
     } else {
         let cell_index = *next / 2;
         if cell_index < header.n_cells {
-            let pointer = header.cell_pointer(page.as_slice(), cell_index)?;
+            let pointer = header.cell_pointer_raw(page.as_slice(), cell_index)?;
             *next += 1;
             Ok(Step::Emit(pointer))
         } else {
@@ -1411,7 +1424,7 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
                     }
                     let index = *cell;
                     *cell += 1;
-                    match header.cell_pointer(page.as_slice(), index) {
+                    match header.cell_pointer_raw(page.as_slice(), index) {
                         Ok(pointer) => Top::Leaf { pointer },
                         Err(err) => return Some(Err(err)),
                     }
@@ -1593,7 +1606,7 @@ fn find_cell(
     let mut high = header.n_cells;
     while low < high {
         let mid = low + (high - low) / 2;
-        let pointer = header.cell_pointer(page, mid)?;
+        let pointer = header.cell_pointer_raw(page, mid)?;
         if compare_probe(
             pager,
             usable,
