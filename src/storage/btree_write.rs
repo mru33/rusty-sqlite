@@ -294,6 +294,22 @@ struct Split {
     rights: Vec<(u32, Vec<u8>)>,
 }
 
+/// Outcome of an in-place rowid update attempt on a leaf page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeafRowidUpdateOutcome {
+    Updated,
+    NotFound,
+    FoundNotInPlace,
+}
+
+/// Outcome of a hinted rowid delete attempt on a leaf page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeafRowidDeleteOutcome {
+    Deleted,
+    NotFound,
+    NeedsStructuralFallback,
+}
+
 fn write_overflow_pages(pager: &mut Pager, rest: &[u8]) -> Result<u32> {
     let (page_size, per_page) = {
         let h = pager.header();
@@ -603,6 +619,306 @@ impl<'p> BtreeWriter<'p> {
 
         self.pager.write_page(path.leaf, &page)?;
         Ok(true)
+    }
+
+    /// Hinted in-place update for an existing table row (rowid unchanged).
+    ///
+    /// Tries the hinted leaf first when present. On any ambiguity/corruption
+    /// risk in the hinted path, falls back to normal root-to-leaf descent.
+    /// Updates `*hint` to the resolved leaf page on success or fallback
+    /// resolution.
+    pub fn update_row_in_place_with_hint(
+        &mut self,
+        rowid: i64,
+        payload: &[u8],
+        hint: &mut Option<u32>,
+    ) -> Result<bool> {
+        if self.kind != TreeKind::Table {
+            return Err(Error::Unsupported("rowid update in a non-table b-tree"));
+        }
+        let usable = self.pager.header().usable_size();
+
+        if let Some(leaf_pgno) = *hint
+            && let Ok(page) = self.pager.read_page(leaf_pgno)
+        {
+            let mut page = page[..].to_vec();
+            if let Ok(header) = PageHeader::parse(&page, leaf_pgno)
+                && header.kind == PAGE_LEAF_TABLE
+            {
+                match self.try_update_table_leaf_row_in_place(
+                    leaf_pgno,
+                    &mut page,
+                    &header,
+                    rowid,
+                    payload,
+                    usable,
+                ) {
+                    Ok(LeafRowidUpdateOutcome::Updated) => {
+                        *hint = Some(leaf_pgno);
+                        return Ok(true);
+                    }
+                    Ok(LeafRowidUpdateOutcome::FoundNotInPlace) => {
+                        *hint = Some(leaf_pgno);
+                        return Ok(false);
+                    }
+                    Ok(LeafRowidUpdateOutcome::NotFound) | Err(_) => {
+                        // Hint miss or ambiguous/corrupt hinted page: fall back.
+                    }
+                }
+            }
+            // Stale/invalid hint: fall back to normal descent.
+        }
+
+        let (path, mut page) = self.find_leaf_for(CellKey::Rowid(rowid))?;
+        let header = PageHeader::parse(&page, path.leaf)?;
+        if header.kind != PAGE_LEAF_TABLE {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
+        }
+        match self.try_update_table_leaf_row_in_place(
+            path.leaf,
+            &mut page,
+            &header,
+            rowid,
+            payload,
+            usable,
+        )? {
+            LeafRowidUpdateOutcome::Updated => {
+                *hint = Some(path.leaf);
+                Ok(true)
+            }
+            LeafRowidUpdateOutcome::NotFound | LeafRowidUpdateOutcome::FoundNotInPlace => {
+                *hint = Some(path.leaf);
+                Ok(false)
+            }
+        }
+    }
+
+    fn try_update_table_leaf_row_in_place(
+        &mut self,
+        leaf: u32,
+        page: &mut [u8],
+        header: &PageHeader,
+        rowid: i64,
+        payload: &[u8],
+        usable: u32,
+    ) -> Result<LeafRowidUpdateOutcome> {
+        let mut found: Option<(usize, usize)> = None;
+        for index in 0..header.n_cells {
+            let pointer = header.cell_pointer(page, index)?;
+            let cell = page
+                .get(pointer..)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            let old_len = cell_len(self.kind, cell, false, usable)?;
+            let (payload_len, payload_len_len) = varint::read(cell)?;
+            let (cell_rowid, _) = varint::read(
+                cell.get(payload_len_len..)
+                    .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+            )?;
+            let cell_rowid = cell_rowid.cast_signed();
+            match cell_rowid.cmp(&rowid) {
+                Ordering::Less => {}
+                Ordering::Equal => {
+                    let old_payload_len = usize::try_from(payload_len)
+                        .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+                    let old_local = local_payload_size(usable, old_payload_len);
+                    let new_local = local_payload_size(usable, payload.len());
+                    // Conservative: no overflow creation/reclamation complexity.
+                    if old_local < old_payload_len || new_local < payload.len() {
+                        return Ok(LeafRowidUpdateOutcome::FoundNotInPlace);
+                    }
+                    found = Some((pointer, old_len));
+                    break;
+                }
+                Ordering::Greater => break,
+            }
+        }
+
+        let Some((pointer, old_len)) = found else {
+            return Ok(LeafRowidUpdateOutcome::NotFound);
+        };
+
+        let new_len = varint::encoded_len(payload.len() as u64)
+            + varint::encoded_len(rowid.cast_unsigned())
+            + payload.len();
+        // Safest in-place case: exact same encoded cell length.
+        if new_len != old_len {
+            return Ok(LeafRowidUpdateOutcome::FoundNotInPlace);
+        }
+
+        let mut new_cell = Vec::with_capacity(new_len);
+        varint::encode_into(payload.len() as u64, &mut new_cell);
+        varint::encode_into(rowid.cast_unsigned(), &mut new_cell);
+        new_cell.extend_from_slice(payload);
+        debug_assert_eq!(new_cell.len(), new_len);
+
+        let end = pointer
+            .checked_add(old_len)
+            .ok_or(Error::InvalidDatabase("cell too large"))?;
+        let slot = page
+            .get_mut(pointer..end)
+            .ok_or(Error::InvalidDatabase("cell out of range"))?;
+        slot.copy_from_slice(&new_cell);
+
+        // Defensive: page structure must still parse after the overwrite.
+        let parsed = PageHeader::parse(page, leaf)?;
+        if parsed.kind != PAGE_LEAF_TABLE || parsed.n_cells != header.n_cells {
+            return Err(Error::InvalidDatabase(
+                "internal b-tree page corruption after in-place update",
+            ));
+        }
+
+        self.pager.write_page(leaf, page)?;
+        Ok(LeafRowidUpdateOutcome::Updated)
+    }
+
+    /// Hinted delete for an existing table rowid.
+    ///
+    /// Tries the hinted leaf first when present. Only handles conservative
+    /// cases where deletion does not require leaf rebalancing/merge/unlinking
+    /// (or is the root leaf). On any ambiguity/corruption risk or structural
+    /// case, falls back to normal root-to-leaf descent. Updates `*hint` to the
+    /// resolved leaf page when the row is located.
+    pub fn delete_row_with_hint(&mut self, rowid: i64, hint: &mut Option<u32>) -> Result<bool> {
+        if self.kind != TreeKind::Table {
+            return Err(Error::Unsupported("rowid delete from an index b-tree"));
+        }
+        let usable = self.pager.header().usable_size();
+
+        if let Some(leaf_pgno) = *hint
+            && let Ok(page) = self.pager.read_page(leaf_pgno)
+        {
+            let page_vec = page[..].to_vec();
+            if let Ok(header) = PageHeader::parse(&page_vec, leaf_pgno)
+                && header.kind == PAGE_LEAF_TABLE
+            {
+                match self.try_delete_table_leaf_row_without_rebalance(
+                    leaf_pgno,
+                    &page_vec,
+                    &header,
+                    rowid,
+                    usable,
+                ) {
+                    Ok(LeafRowidDeleteOutcome::Deleted) => {
+                        *hint = Some(leaf_pgno);
+                        return Ok(true);
+                    }
+                    Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback) => {
+                        // Correct leaf, but structural change needs full path.
+                        *hint = Some(leaf_pgno);
+                        let deleted = self.delete_key(CellKey::Rowid(rowid))?;
+                        if deleted {
+                            // Tree shape may have changed; clear suspect hint.
+                            *hint = None;
+                        }
+                        return Ok(deleted);
+                    }
+                    Ok(LeafRowidDeleteOutcome::NotFound) | Err(_) => {
+                        // Hint miss or ambiguous/corrupt hinted page: fall back.
+                    }
+                }
+            }
+            // Stale/invalid hint: fall back to normal descent.
+        }
+
+        let (path, page) = self.find_leaf_for(CellKey::Rowid(rowid))?;
+        let header = PageHeader::parse(&page, path.leaf)?;
+        if header.kind != PAGE_LEAF_TABLE {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
+        }
+        match self.try_delete_table_leaf_row_without_rebalance(
+            path.leaf,
+            &page,
+            &header,
+            rowid,
+            usable,
+        ) {
+            Ok(LeafRowidDeleteOutcome::Deleted) => {
+                *hint = Some(path.leaf);
+                Ok(true)
+            }
+            Ok(LeafRowidDeleteOutcome::NotFound) => {
+                *hint = Some(path.leaf);
+                Ok(false)
+            }
+            Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback) | Err(_) => {
+                *hint = Some(path.leaf);
+                let deleted = self.delete_key(CellKey::Rowid(rowid))?;
+                if deleted {
+                    // Tree shape may have changed; clear suspect hint.
+                    *hint = None;
+                }
+                Ok(deleted)
+            }
+        }
+    }
+
+    fn try_delete_table_leaf_row_without_rebalance(
+        &mut self,
+        leaf: u32,
+        page: &[u8],
+        header: &PageHeader,
+        rowid: i64,
+        usable: u32,
+    ) -> Result<LeafRowidDeleteOutcome> {
+        let mut found_index: Option<usize> = None;
+        for index in 0..header.n_cells {
+            let pointer = header.cell_pointer(page, index)?;
+            let cell = page
+                .get(pointer..)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            let len = cell_len(self.kind, cell, false, usable)?;
+            let cell_bytes = cell
+                .get(..len)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            let (_payload_len, payload_len_len) = varint::read(cell_bytes)?;
+            let (cell_rowid, _) = varint::read(
+                cell_bytes
+                    .get(payload_len_len..)
+                    .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+            )?;
+            match cell_rowid.cast_signed().cmp(&rowid) {
+                Ordering::Less => {}
+                Ordering::Equal => {
+                    found_index = Some(index);
+                    break;
+                }
+                Ordering::Greater => return Ok(LeafRowidDeleteOutcome::NotFound),
+            }
+        }
+
+        let Some(found_index) = found_index else {
+            return Ok(LeafRowidDeleteOutcome::NotFound);
+        };
+
+        let mut cells = Vec::with_capacity(header.n_cells);
+        for index in 0..header.n_cells {
+            let pointer = header.cell_pointer(page, index)?;
+            let cell = page
+                .get(pointer..)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            let len = cell_len(self.kind, cell, false, usable)?;
+            let end = pointer
+                .checked_add(len)
+                .ok_or(Error::InvalidDatabase("cell too large"))?;
+            let cell_bytes = page
+                .get(pointer..end)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            cells.push(cell_bytes.to_vec());
+        }
+
+        let removed = cells.remove(found_index);
+        if !cells.is_empty() && self.underfull(leaf, self.kind.leaf(), &cells) {
+            // Needs rebalance/merge path (requires interior path context).
+            return Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback);
+        }
+        if cells.is_empty() && leaf != self.root {
+            // Needs unlink/collapse path.
+            return Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback);
+        }
+
+        self.free_cell_overflow(&removed)?;
+        self.write_cells(leaf, self.kind.leaf(), &cells, None)?;
+        Ok(LeafRowidDeleteOutcome::Deleted)
     }
 
     /// Deletes the index entry equal to `payload`.

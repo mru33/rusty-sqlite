@@ -105,6 +105,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         }
     }
     let mut returned = Vec::new();
+    let mut rowid_hint: Option<u32> = None;
     for (rowid, carried) in doomed {
         // Re-read unless the snapshot row was carried through: an earlier
         // row's trigger or FK action may have deleted it.
@@ -165,7 +166,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         if !indexes.is_empty() {
             delete_index_entries(pager, &indexes, current, Some(rowid), &def)?;
         }
-        BtreeWriter::table(pager, root).delete_row(rowid)?;
+        BtreeWriter::table(pager, root).delete_row_with_hint(rowid, &mut rowid_hint)?;
         eval::record_row_change();
         pager.notify_update(
             crate::storage::pager::ChangeOp::Delete,

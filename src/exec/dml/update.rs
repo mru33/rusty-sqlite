@@ -60,6 +60,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
     };
     let reuse_snapshot = !before && !after && action != ConflictAction::Replace && !fk_referenced;
     let mut returned = Vec::new();
+    let mut rowid_hint: Option<u32> = None;
 
     // SQLite evaluates WHERE once, while building the rowid list, and never
     // re-tests it. Triggers may still delete or rewrite a later row, so when
@@ -257,7 +258,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             );
             {
                 let mut writer = BtreeWriter::table(pager, root);
-                if !writer.update_row_in_place(rowid, &encode_out)? {
+                if !writer.update_row_in_place_with_hint(rowid, &encode_out, &mut rowid_hint)? {
                     writer.delete_row(rowid)?;
                     writer.insert_row(new_rowid, &encode_out)?;
                 }
@@ -564,7 +565,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         );
         if new_rowid == rowid {
             let mut writer = BtreeWriter::table(pager, root);
-            if !writer.update_row_in_place(rowid, &encode_out)? {
+            if !writer.update_row_in_place_with_hint(rowid, &encode_out, &mut rowid_hint)? {
                 writer.delete_row(rowid)?;
                 writer.insert_row(new_rowid, &encode_out)?;
             }

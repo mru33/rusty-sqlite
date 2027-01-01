@@ -123,7 +123,7 @@ impl Pager {
     pub fn is_pointer_map_page(&self, pgno: u32) -> bool {
         self.is_auto_vacuum()
             && pgno >= 2
-            && ptrmap_page_number(pgno, self.header.usable_size(), self.header.page_size) == pgno
+            && ptrmap_page_number(pgno, self.ptrmap_usable_size(), self.header.page_size) == pgno
     }
 
     /// Reads the pointer-map entry for `pgno`: its type and parent page.
@@ -134,11 +134,14 @@ impl Pager {
         if !self.is_auto_vacuum() {
             return Ok(None);
         }
-        let map = ptrmap_page_number(pgno, self.header.usable_size(), self.header.page_size);
+        let map = ptrmap_page_number(pgno, self.ptrmap_usable_size(), self.header.page_size);
         if map == 0 || map == pgno || map > self.db_size_pages {
             return Ok(None);
         }
-        let offset = 5 * usize::try_from(pgno - map - 1)
+        let Some(delta) = pgno.checked_sub(map).and_then(|d| d.checked_sub(1)) else {
+            return Ok(None);
+        };
+        let offset = 5 * usize::try_from(delta)
             .map_err(|_| Error::InvalidDatabase("pointer-map offset overflow"))?;
         let page = self.read_page(map)?;
         if offset + 5 > page.len() {
@@ -153,7 +156,7 @@ impl Pager {
 
     /// Writes one pointer-map entry.
     fn ptrmap_put(&mut self, pgno: u32, kind: u8, parent: u32) -> Result<()> {
-        let map = ptrmap_page_number(pgno, self.header.usable_size(), self.header.page_size);
+        let map = ptrmap_page_number(pgno, self.ptrmap_usable_size(), self.header.page_size);
         if map == 0 || map == pgno {
             return Ok(());
         }
@@ -162,7 +165,11 @@ impl Pager {
                 "pointer-map page is outside the database",
             ));
         }
-        let offset = 5 * usize::try_from(pgno - map - 1)
+        let delta = pgno
+            .checked_sub(map)
+            .and_then(|d| d.checked_sub(1))
+            .ok_or(Error::InvalidDatabase("pointer-map entry out of range"))?;
+        let offset = 5 * usize::try_from(delta)
             .map_err(|_| Error::InvalidDatabase("pointer-map offset overflow"))?;
         let mut page = self.read_page(map)?;
         if offset + 5 > page.len() {
@@ -183,7 +190,7 @@ impl Pager {
         if !self.is_auto_vacuum() {
             return Ok(());
         }
-        let usable = self.header.usable_size();
+        let usable = self.ptrmap_usable_size();
         let page_size = self.header.page_size;
         let db_size = self.db_size_pages;
 
@@ -232,7 +239,11 @@ impl Pager {
             let mut page = vec![0u8; page_size as usize];
             if let Some(entries) = by_map.get(&map) {
                 for (pgno, kind, parent) in entries {
-                    let offset = 5 * usize::try_from(*pgno - map - 1)
+                    let delta = (*pgno)
+                        .checked_sub(map)
+                        .and_then(|d| d.checked_sub(1))
+                        .ok_or(Error::InvalidDatabase("pointer-map entry out of range"))?;
+                    let offset = 5 * usize::try_from(delta)
                         .map_err(|_| Error::InvalidDatabase("pointer-map offset overflow"))?;
                     if offset + 5 > page.len() {
                         return Err(Error::InvalidDatabase("pointer-map entry out of range"));
@@ -253,9 +264,20 @@ impl Pager {
         Ok(())
     }
 
+    fn ptrmap_usable_size(&self) -> u32 {
+        self.header
+            .page_size
+            .saturating_sub(u32::from(self.header.reserved_space))
+    }
+
+    fn freelist_max_entries(&self) -> usize {
+        let usable = self.ptrmap_usable_size() as usize;
+        (usable / 4).saturating_sub(2)
+    }
+
     /// Marks every page on the freelist as free.
     fn mark_freelist(&mut self, marks: &mut HashMap<u32, (u8, u32)>) -> Result<()> {
-        let max_entries = self.header.usable_size() as usize / 4 - 2;
+        let max_entries = self.freelist_max_entries();
         let mut trunk = self.header.freelist_trunk;
         let mut visited = 0u32;
         while trunk != 0 {
@@ -295,7 +317,7 @@ impl Pager {
     ///
     /// Returns whether the page was found.
     pub(super) fn take_from_freelist_exact(&mut self, target: u32) -> Result<bool> {
-        let max_entries = self.header.usable_size() as usize / 4 - 2;
+        let max_entries = self.freelist_max_entries();
         let mut previous = 0u32;
         let mut trunk = self.header.freelist_trunk;
         let mut visited = 0u32;
@@ -363,12 +385,16 @@ impl Pager {
 
     /// Picks and removes the highest freelist page below `limit`.
     pub(super) fn find_free_page_below(&mut self, limit: u32) -> Result<Option<u32>> {
+        let max_entries = self.freelist_max_entries();
         let mut best = None;
         let mut trunk = self.header.freelist_trunk;
         let mut visited = 0u32;
         while trunk != 0 {
             let page = self.read_page(trunk)?;
             let count = be_u32(&page, 4) as usize;
+            if count > max_entries {
+                return Err(Error::InvalidDatabase("freelist count out of range"));
+            }
             if trunk < limit && !self.is_pointer_map_page(trunk) {
                 best = Some(best.map_or(trunk, |current: u32| current.max(trunk)));
             }
@@ -487,7 +513,7 @@ impl Pager {
     fn patch_overflow_first(&mut self, parent: u32, from: u32, to: u32) -> Result<()> {
         let mut page = self.read_page(parent)?;
         let header = PageHeader::parse(&page, parent)?;
-        let usable = self.header.usable_size();
+        let usable = self.ptrmap_usable_size();
         let mut patched = false;
         for index in 0..header.n_cells {
             let pointer = header.cell_pointer(&page, index)?;
@@ -530,7 +556,7 @@ impl Pager {
         match kind {
             PTRMAP_BTREE => {
                 let header = PageHeader::parse(data, parent)?;
-                let usable = self.header.usable_size();
+                let usable = self.ptrmap_usable_size();
                 for index in 0..header.n_cells {
                     let pointer = header.cell_pointer(data, index)?;
                     let cell = &data[pointer..];
@@ -572,7 +598,7 @@ fn mark_tree(
     is_root: bool,
     marks: &mut HashMap<u32, (u8, u32)>,
 ) -> Result<()> {
-    let usable = pager.header.usable_size();
+    let usable = pager.ptrmap_usable_size();
     let mut stack = vec![(
         root,
         if is_root {
