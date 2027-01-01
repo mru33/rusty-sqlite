@@ -945,7 +945,11 @@ pub(in crate::exec) fn execute_select_scalar(
     // min()/max() extremum, when there is one.
     let extrema = query_extrema(select, &order_terms);
     let extremum = extrema.last();
-    let mut eval_rows: Vec<EvalRow> = Vec::new();
+    let mut eval_rows: Vec<EvalRow> = Vec::with_capacity(if aggregate_query {
+        0
+    } else {
+        source.rows.len()
+    });
     if aggregate_query {
         for group in group_indices(&source, &group_by, &group_collations, outer, pager)? {
             let group_rows: Vec<&SourceRow> = if extremum.is_some() || having.is_some() {
@@ -1017,130 +1021,151 @@ pub(in crate::exec) fn execute_select_scalar(
     };
 
     let preselected = lazy_limit.is_some();
-    let mut rows: Vec<KeyedRow> = if let Some(boundary) = lazy_limit {
-        // Fast path: rank rows first and project only the rows that survive
-        // ORDER BY/LIMIT/OFFSET (or natural-order LIMIT/OFFSET).
-        if order_terms.is_empty() {
-            // No ORDER BY: keep natural scan order, project only the wanted window.
-            let end = boundary.min(eval_rows.len());
-            let mut out = Vec::with_capacity(end.saturating_sub(offset));
-            for eval_row in eval_rows.iter().take(end).skip(offset) {
-                pager.exec_check()?;
-                let projected = project_lazy_row(select, eval_row, &source, outer, pager)?;
-                out.push((Vec::new(), projected));
+    let simple_projection =
+        !select.distinct && no_windows && order_terms.is_empty() && lazy_limit.is_none();
+    let (mut rows, direct_rows): (Vec<KeyedRow>, Option<Vec<Vec<Value>>>) =
+        if let Some(boundary) = lazy_limit {
+            // Fast path: rank rows first and project only the rows that survive
+            // ORDER BY/LIMIT/OFFSET (or natural-order LIMIT/OFFSET).
+            if order_terms.is_empty() {
+                // No ORDER BY: keep natural scan order, project only the wanted window.
+                let end = boundary.min(eval_rows.len());
+                let mut out = Vec::with_capacity(end.saturating_sub(offset));
+                for eval_row in eval_rows.iter().take(end).skip(offset) {
+                    pager.exec_check()?;
+                    let projected = project_lazy_row(select, eval_row, &source, outer, pager)?;
+                    out.push((Vec::new(), projected));
+                }
+                (out, None)
+            } else {
+                // ORDER BY + LIMIT: select only [offset, offset + limit) in sort
+                // order, then project those rows.
+                let encoding = pager.header().text_encoding;
+                let wanted = limit.unwrap_or(0);
+                let direct_keys: Option<Vec<DirectOrderKey>> = order_terms
+                    .iter()
+                    .map(|(expr, _, _)| resolve_direct_order_key(expr, &source.tables))
+                    .collect();
+                let selected: Vec<usize> =
+                    if !aggregate_query && let Some(direct) = direct_keys.as_deref() {
+                        for (expr, _, _) in &order_terms {
+                            validate_explicit_order_collation(expr, pager)?;
+                        }
+                        select_direct_order_indices(
+                            &source,
+                            &eval_rows,
+                            direct,
+                            &order_terms,
+                            &order_collations,
+                            encoding,
+                            super::order::Pagination {
+                                offset,
+                                limit: wanted,
+                            },
+                        )
+                    } else {
+                        let mut keyed: Vec<(Vec<SortKey>, usize)> =
+                            Vec::with_capacity(eval_rows.len());
+                        for (row_index, eval_row) in eval_rows.iter().enumerate() {
+                            pager.exec_check()?;
+                            let order_keys = order_terms
+                                .iter()
+                                .zip(&order_collations)
+                                .map(|((expr, _, _), collation)| {
+                                    Ok((
+                                        eval_eval_row(expr, eval_row, &source, outer, pager)?,
+                                        *collation,
+                                        encoding,
+                                    ))
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            keyed.push((order_keys, row_index));
+                        }
+                        select_keyed_indices(&keyed, &order_terms, offset, wanted)
+                            .into_iter()
+                            .map(|index| keyed[index].1)
+                            .collect()
+                    };
+                let mut out = Vec::with_capacity(selected.len());
+                for row_index in selected {
+                    pager.exec_check()?;
+                    let eval_row = &eval_rows[row_index];
+                    let projected = project_lazy_row(select, eval_row, &source, outer, pager)?;
+                    out.push((Vec::new(), projected));
+                }
+                (out, None)
             }
-            out
+        } else if simple_projection {
+            // Plain SELECT without ORDER BY/DISTINCT/windows/LIMIT: project rows
+            // directly and avoid per-row sort-key allocations.
+            let mut out = Vec::with_capacity(eval_rows.len().saturating_sub(offset));
+            for eval_row in eval_rows.iter().skip(offset) {
+                pager.exec_check()?;
+                out.push(project_lazy_row(select, eval_row, &source, outer, pager)?);
+            }
+            (Vec::new(), Some(out))
         } else {
-            // ORDER BY + LIMIT: select only [offset, offset + limit) in sort
-            // order, then project those rows.
-            let encoding = pager.header().text_encoding;
-            let wanted = limit.unwrap_or(0);
-            let direct_keys: Option<Vec<DirectOrderKey>> = order_terms
-                .iter()
-                .map(|(expr, _, _)| resolve_direct_order_key(expr, &source.tables))
-                .collect();
-            let selected: Vec<usize> =
-                if !aggregate_query && let Some(direct) = direct_keys.as_deref() {
-                    for (expr, _, _) in &order_terms {
-                        validate_explicit_order_collation(expr, pager)?;
-                    }
-                    select_direct_order_indices(
-                        &source,
-                        &eval_rows,
-                        direct,
-                        &order_terms,
-                        &order_collations,
-                        encoding,
-                        super::order::Pagination {
-                            offset,
-                            limit: wanted,
-                        },
-                    )
-                } else {
-                    let mut keyed: Vec<(Vec<SortKey>, usize)> = Vec::with_capacity(eval_rows.len());
-                    for (row_index, eval_row) in eval_rows.iter().enumerate() {
-                        pager.exec_check()?;
-                        let order_keys = order_terms
-                            .iter()
-                            .zip(&order_collations)
-                            .map(|((expr, _, _), collation)| {
-                                Ok((
-                                    eval_eval_row(expr, eval_row, &source, outer, pager)?,
-                                    *collation,
-                                    encoding,
-                                ))
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        keyed.push((order_keys, row_index));
-                    }
-                    select_keyed_indices(&keyed, &order_terms, offset, wanted)
-                        .into_iter()
-                        .map(|index| keyed[index].1)
-                        .collect()
-                };
-            let mut out = Vec::with_capacity(selected.len());
-            for row_index in selected {
+            let mut rows: Vec<KeyedRow> = Vec::new();
+            for (row_index, eval_row) in eval_rows.iter().enumerate() {
                 pager.exec_check()?;
-                let eval_row = &eval_rows[row_index];
-                let projected = project_lazy_row(select, eval_row, &source, outer, pager)?;
-                out.push((Vec::new(), projected));
-            }
-            out
-        }
-    } else {
-        let mut rows: Vec<KeyedRow> = Vec::new();
-        for (row_index, eval_row) in eval_rows.iter().enumerate() {
-            pager.exec_check()?;
-            let order_keys = order_terms
-                .iter()
-                .zip(&order_collations)
-                .zip(&order_windows)
-                .map(|(((expr, _, _), collation), windows)| {
-                    let mut counter = 0;
-                    let expr = substitute_window_values(expr, windows, &mut counter, row_index);
-                    Ok((
-                        eval_eval_row(&expr, eval_row, &source, outer, pager)?,
-                        *collation,
-                        pager.header().text_encoding,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mut projected = Vec::new();
-            for (item, windows) in select.items.iter().zip(&item_windows) {
-                match item {
-                    SelectItem::Wildcard(qualifier) => {
-                        let qualifier = qualifier.as_deref();
-                        if let Some(group) = &eval_row.group {
-                            if let Some(&index) = group.first() {
+                let order_keys = order_terms
+                    .iter()
+                    .zip(&order_collations)
+                    .zip(&order_windows)
+                    .map(|(((expr, _, _), collation), windows)| {
+                        let mut counter = 0;
+                        let expr = substitute_window_values(expr, windows, &mut counter, row_index);
+                        Ok((
+                            eval_eval_row(&expr, eval_row, &source, outer, pager)?,
+                            *collation,
+                            pager.header().text_encoding,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut projected = Vec::with_capacity(select.items.len());
+                for (item, windows) in select.items.iter().zip(&item_windows) {
+                    match item {
+                        SelectItem::Wildcard(qualifier) => {
+                            let qualifier = qualifier.as_deref();
+                            if let Some(group) = &eval_row.group {
+                                if let Some(&index) = group.first() {
+                                    projected.extend(visible_row_values_for(
+                                        &source,
+                                        &source.rows[index],
+                                        qualifier,
+                                    )?);
+                                } else {
+                                    let width = wildcard_columns(&source.tables, qualifier)?.len();
+                                    projected.extend(std::iter::repeat_n(Value::Null, width));
+                                }
+                            } else {
+                                let index = eval_row.row.expect("plain rows have a source row");
                                 projected.extend(visible_row_values_for(
                                     &source,
                                     &source.rows[index],
                                     qualifier,
                                 )?);
-                            } else {
-                                let width = wildcard_columns(&source.tables, qualifier)?.len();
-                                projected.extend(std::iter::repeat_n(Value::Null, width));
                             }
-                        } else {
-                            let index = eval_row.row.expect("plain rows have a source row");
-                            projected.extend(visible_row_values_for(
-                                &source,
-                                &source.rows[index],
-                                qualifier,
-                            )?);
+                        }
+                        SelectItem::Expr { expr, .. } => {
+                            let mut counter = 0;
+                            let expr =
+                                substitute_window_values(expr, windows, &mut counter, row_index);
+                            projected.push(eval_eval_row(&expr, eval_row, &source, outer, pager)?);
                         }
                     }
-                    SelectItem::Expr { expr, .. } => {
-                        let mut counter = 0;
-                        let expr = substitute_window_values(expr, windows, &mut counter, row_index);
-                        projected.push(eval_eval_row(&expr, eval_row, &source, outer, pager)?);
-                    }
                 }
+                rows.push((order_keys, projected));
             }
-            rows.push((order_keys, projected));
-        }
-        rows
-    };
+            (rows, None)
+        };
+
+    if let Some(rows) = direct_rows {
+        return Ok(SelectOutput {
+            result: QueryResult { columns, rows },
+            columns: column_metas,
+        });
+    }
 
     if !select.distinct
         && let Some(limit) = limit
@@ -1192,7 +1217,7 @@ fn project_lazy_row(
     outer: Option<&RowContext<'_>>,
     pager: &mut Pager,
 ) -> Result<Vec<Value>> {
-    let mut projected = Vec::new();
+    let mut projected = Vec::with_capacity(select.items.len());
     for item in &select.items {
         match item {
             SelectItem::Wildcard(qualifier) => {

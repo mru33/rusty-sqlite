@@ -1217,13 +1217,14 @@ pub fn parse(payload: &[u8]) -> Result<Vec<Value>> {
 
 /// Parses a record payload into its values, decoding TEXT fields from
 /// `encoding` into UTF-8.
+#[inline]
 pub fn parse_with(payload: &[u8], encoding: TextEncoding) -> Result<Vec<Value>> {
     let (header_size, varint_len) = read_header_size(payload)?;
 
     // Walk the header and body with two cursors: no intermediate Vec of
     // serial types, and the values are built in one pass. Each serial type
     // takes at least one header byte, so the header bounds the field count.
-    let mut values = Vec::with_capacity((header_size - varint_len).min(64));
+    let mut values = Vec::with_capacity(header_size - varint_len);
     let mut header = varint_len;
     let mut body = header_size;
     let payload_len = payload.len();
@@ -1363,6 +1364,7 @@ pub fn decode_projected_with(
         let mut header = varint_len;
         let mut body = header_size;
         let mut field = 0usize;
+        let mut found = false;
         while header < header_size {
             let (serial_type, len) = read_serial_type(payload, header, header_size)?;
             header += len;
@@ -1372,8 +1374,9 @@ pub fn decode_projected_with(
             if end > payload_len {
                 return Err(Error::InvalidDatabase("record body truncated"));
             }
-            if field == target_field {
+            if !found && field == target_field {
                 out[target_out] = decode(serial_type, &payload[body..end], encoding)?;
+                found = true;
             }
             body = end;
             field += 1;
@@ -1635,7 +1638,11 @@ pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
     let mut body_len = 0usize;
     for value in values {
         let (st, bsize) = serial_type_and_size(value, encoding);
-        serial_bytes += varint::encoded_len(st);
+        serial_bytes += if st <= 0x7f {
+            1
+        } else {
+            varint::encoded_len(st)
+        };
         body_len += bsize;
         serials.push(st);
     }
@@ -1643,7 +1650,11 @@ pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
     // The header size includes its own varint, so solve for it.
     let mut header_size = serial_bytes + 1;
     loop {
-        let size_len = varint::encoded_len(header_size as u64);
+        let size_len = if (header_size as u64) <= 0x7f {
+            1
+        } else {
+            varint::encoded_len(header_size as u64)
+        };
         if serial_bytes + size_len == header_size {
             break;
         }
@@ -1653,7 +1664,11 @@ pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
     let mut out = Vec::with_capacity(header_size + body_len);
     varint::encode_into(header_size as u64, &mut out);
     for &st in &serials {
-        varint::encode_into(st, &mut out);
+        if st <= 0x7f {
+            out.push(st as u8);
+        } else {
+            varint::encode_into(st, &mut out);
+        }
     }
     for (value, &st) in values.iter().zip(&serials) {
         encode_body(value, st, encoding, &mut out);
@@ -1679,6 +1694,7 @@ pub fn encode_projected(values: &[Value], indices: &[usize], encoding: TextEncod
 /// `out` is cleared before writing. `serials` is cleared and reused to hold the
 /// serial types computed during the header pass, so each value's serial type is
 /// computed only once.
+#[inline]
 pub fn encode_projected_into(
     values: &[Value],
     indices: &[usize],
@@ -1691,17 +1707,30 @@ pub fn encode_projected_into(
 
     let mut serial_bytes = 0usize;
     let mut body_len = 0usize;
+    let values_len = values.len();
     for &index in indices {
-        let value = values.get(index).unwrap_or(&Value::Null);
+        let value = if index < values_len {
+            &values[index]
+        } else {
+            &Value::Null
+        };
         let (st, bsize) = serial_type_and_size(value, encoding);
-        serial_bytes += varint::encoded_len(st);
+        serial_bytes += if st <= 0x7f {
+            1
+        } else {
+            varint::encoded_len(st)
+        };
         body_len += bsize;
         serials.push(st);
     }
 
     let mut header_size = serial_bytes + 1;
     loop {
-        let size_len = varint::encoded_len(header_size as u64);
+        let size_len = if (header_size as u64) <= 0x7f {
+            1
+        } else {
+            varint::encoded_len(header_size as u64)
+        };
         if serial_bytes + size_len == header_size {
             break;
         }
@@ -1712,10 +1741,18 @@ pub fn encode_projected_into(
     out.reserve(header_size + body_len);
     varint::encode_into(header_size as u64, out);
     for &st in serials.iter() {
-        varint::encode_into(st, out);
+        if st <= 0x7f {
+            out.push(st as u8);
+        } else {
+            varint::encode_into(st, out);
+        }
     }
     for (&index, &st) in indices.iter().zip(serials.iter()) {
-        let value = values.get(index).unwrap_or(&Value::Null);
+        let value = if index < values_len {
+            &values[index]
+        } else {
+            &Value::Null
+        };
         encode_body(value, st, encoding, out);
     }
 }
@@ -1899,13 +1936,7 @@ fn serial_size(serial_type: u64) -> usize {
 fn decode(serial_type: u64, body: &[u8], encoding: TextEncoding) -> Result<Value> {
     Ok(match serial_type {
         0 | 10 | 11 => Value::Null,
-        1..=6 => {
-            let width = serial_size(serial_type);
-            if body.len() != width {
-                return Err(Error::InvalidDatabase("bad integer value"));
-            }
-            Value::Integer(read_signed_be(body))
-        }
+        1..=6 => Value::Integer(read_signed_be(body)),
         7 => {
             let real = f64::from_be_bytes(
                 body.try_into()
@@ -1928,25 +1959,21 @@ fn decode(serial_type: u64, body: &[u8], encoding: TextEncoding) -> Result<Value
 /// Reads a big-endian two's-complement integer of 1 to 8 bytes.
 #[inline]
 fn read_signed_be(bytes: &[u8]) -> i64 {
-    match bytes.len() {
-        1 => i64::from(bytes[0] as i8),
-        2 => i64::from(i16::from_be_bytes([bytes[0], bytes[1]])),
-        3 => {
-            let raw = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], 0]);
+    match bytes {
+        [b0] => i64::from(*b0 as i8),
+        [b0, b1] => i64::from(i16::from_be_bytes([*b0, *b1])),
+        [b0, b1, b2] => {
+            let raw = i32::from_be_bytes([*b0, *b1, *b2, 0]);
             i64::from(raw >> 8)
         }
-        4 => i64::from(i32::from_be_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ])),
-        6 => {
-            let raw = u64::from_be_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], 0, 0,
-            ]);
+        [b0, b1, b2, b3] => i64::from(i32::from_be_bytes([*b0, *b1, *b2, *b3])),
+        [b0, b1, b2, b3, b4, b5] => {
+            let raw = u64::from_be_bytes([*b0, *b1, *b2, *b3, *b4, *b5, 0, 0]);
             (raw as i64) >> 16
         }
-        8 => i64::from_be_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]),
+        [b0, b1, b2, b3, b4, b5, b6, b7] => {
+            i64::from_be_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7])
+        }
         _ => {
             let mut value: i64 = 0;
             for &byte in bytes {
@@ -2032,14 +2059,36 @@ where
         if end > payload_len {
             return Err(Error::InvalidDatabase("record body truncated"));
         }
-        let bytes = &payload[body..end];
         if field == first.field {
-            visit(first, RawField { field, serial_type, bytes })?;
+            let bytes = &payload[body..end];
+            visit(
+                first,
+                RawField {
+                    field,
+                    serial_type,
+                    bytes,
+                },
+            )?;
             if second.field == first.field {
-                visit(second, RawField { field, serial_type, bytes })?;
+                visit(
+                    second,
+                    RawField {
+                        field,
+                        serial_type,
+                        bytes,
+                    },
+                )?;
             }
         } else if field == second.field {
-            visit(second, RawField { field, serial_type, bytes })?;
+            let bytes = &payload[body..end];
+            visit(
+                second,
+                RawField {
+                    field,
+                    serial_type,
+                    bytes,
+                },
+            )?;
         }
         body = end;
         field += 1;
