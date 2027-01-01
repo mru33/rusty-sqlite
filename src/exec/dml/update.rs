@@ -283,19 +283,16 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             )
             .with_alias_index(alias_index)
         });
-        let mut new_image = None;
 
         let current = if before {
-            let resolved = image_values(&new_values, alias_index, new_rowid);
-            new_image = Some(
-                RowImage::collated(
-                    columns.clone(),
-                    resolved,
-                    Some(new_rowid),
-                    collations.clone(),
-                )
-                .with_alias_index(alias_index),
-            );
+            let before_resolved = image_values(&new_values, alias_index, new_rowid);
+            let before_new_image = RowImage::collated(
+                columns.clone(),
+                before_resolved,
+                Some(new_rowid),
+                collations.clone(),
+            )
+            .with_alias_index(alias_index);
 
             if matches!(
                 trigger::fire(
@@ -304,7 +301,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     TriggerTiming::Before,
                     &event,
                     old_image.as_ref(),
-                    new_image.as_ref(),
+                    Some(&before_new_image),
                 )?,
                 TriggerOutcome::Ignore
             ) {
@@ -334,17 +331,6 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             values
         };
         let mut resolved = image_values(&new_values, alias_index, new_rowid);
-        if after {
-            new_image = Some(
-                RowImage::collated(
-                    columns.clone(),
-                    resolved.clone(),
-                    Some(new_rowid),
-                    collations.clone(),
-                )
-                .with_alias_index(alias_index),
-            );
-        }
 
         // REPLACE turns a NOT NULL violation into the column's default.
         if action == ConflictAction::Replace
@@ -353,17 +339,6 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             compute_generated(&def, &mut new_values, Some(new_rowid), false)?;
             check_strict_types(&update.table, &def, &new_values)?;
             resolved = image_values(&new_values, alias_index, new_rowid);
-            if after {
-                new_image = Some(
-                    RowImage::collated(
-                        columns.clone(),
-                        resolved.clone(),
-                        Some(new_rowid),
-                        collations.clone(),
-                    )
-                    .with_alias_index(alias_index),
-                );
-            }
         }
 
         // SQLite checks constraints after BEFORE triggers, so RAISE(IGNORE)
@@ -606,13 +581,20 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             )?);
         }
         if after {
+            let new_image = RowImage::collated(
+                columns.clone(),
+                resolved,
+                Some(new_rowid),
+                collations.clone(),
+            )
+            .with_alias_index(alias_index);
             trigger::fire(
                 pager,
                 &update.table,
                 TriggerTiming::After,
                 &event,
                 old_image.as_ref(),
-                new_image.as_ref(),
+                Some(&new_image),
             )?;
         }
     }
