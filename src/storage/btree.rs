@@ -224,9 +224,14 @@ fn check_cell_overlap(
     for cell in cells {
         let start = cell.data_offset() - cell.header_len();
         let payload_len = if cell.payload_len == u32::MAX {
-            let bytes = &page[start..];
+            let bytes = page
+                .get(start..)
+                .ok_or(Error::InvalidDatabase("cell pointer out of range"))?;
             let (length, length_len) = read_cell_varint(bytes)?;
-            let _ = read_cell_varint(&bytes[length_len..])?;
+            let rest = bytes
+                .get(length_len..)
+                .ok_or(Error::InvalidDatabase("truncated cell"))?;
+            let _ = read_cell_varint(rest)?;
             usize::try_from(length)
                 .map_err(|_| Error::InvalidDatabase("payload length does not fit in memory"))?
         } else {
@@ -300,7 +305,12 @@ fn validate_cell_pointer(
         let content_start = self.content_start;
         // `PageHeader::parse` checked that the whole pointer array fits.
         let pointer_start = self.cell_pointers;
-        let pointer_array = &page[pointer_start..pointer_start + self.n_cells * 2];
+        let pointer_end = pointer_start
+            .checked_add(self.n_cells * 2)
+            .ok_or(Error::InvalidDatabase("cell pointer array overflow"))?;
+        let pointer_array = page
+            .get(pointer_start..pointer_end)
+            .ok_or(Error::InvalidDatabase("cell pointer array exceeds the page"))?;
         // Overlap detection tracks whether cells are laid out in monotonic
         // address order as they are walked. Ordinary pages are strictly
         // descending (SQLite appends cells from the end of the page), which
@@ -429,9 +439,9 @@ fn validate_cell_pointer(
         let mut overlap = false;
         for index in 0..self.n_cells {
             // `PageHeader::parse` already checked that the whole cell pointer
-            // array lies within the page, so this read cannot be out of bounds.
+            // array lies within the page, so read it defensively anyway.
             let offset = self.cell_pointers + index * 2;
-            let pointer = usize::from(u16::from_be_bytes([page[offset], page[offset + 1]]));
+            let pointer = usize::from(read_be_u16(page, offset)?);
             if pointer < self.cell_first {
                 return Err(Error::InvalidDatabase(
                     "cell pointer overlaps the page header",
@@ -1215,11 +1225,12 @@ impl<'p> Cursor<'p> {
                 .copied()
             {
                 self.table_index += 1;
-                let page_bytes = self
-                    .table_page
-                    .as_ref()
-                    .expect("table leaf cells require a page")
-                    .as_slice();
+                let Some(table_page) = self.table_page.as_ref() else {
+                    return Some(Err(Error::InvalidDatabase(
+                        "table leaf cursor state is inconsistent",
+                    )));
+                };
+                let page_bytes = table_page.as_slice();
                 let data_offset = cell_info.data_offset();
                 let payload_len = cell_info.payload_len();
                 if payload_len <= self.max_local {
@@ -1272,10 +1283,10 @@ impl<'p> Cursor<'p> {
                     *cell += 1;
                     let page_bytes = page.as_slice();
                     let offset = header.cell_pointers + index * 2;
-                    let pointer = usize::from(u16::from_be_bytes([
-                        page_bytes[offset],
-                        page_bytes[offset + 1],
-                    ]));
+                    let pointer = match read_be_u16(page_bytes, offset) {
+                        Ok(pointer) => usize::from(pointer),
+                        Err(err) => return Some(Err(err)),
+                    };
                     Top::Leaf { pointer }
                 }
             };
