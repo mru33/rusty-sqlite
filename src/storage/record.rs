@@ -1179,7 +1179,9 @@ fn read_header_size(payload: &[u8]) -> Result<(usize, usize)> {
 /// The caller guarantees `header < header_size <= payload.len()`.
 #[inline]
 fn read_serial_type(payload: &[u8], header: usize, header_size: usize) -> Result<(u64, usize)> {
-    let first = payload[header];
+    let first = *payload
+        .get(header)
+        .ok_or(Error::InvalidDatabase("record header truncated"))?;
     if first < 0x80 {
         Ok((u64::from(first), 1))
     } else {
@@ -1310,7 +1312,10 @@ impl RawField<'_> {
     #[inline]
     pub fn integer(&self) -> Option<i64> {
         match self.serial_type {
-            1..=6 => Some(read_signed_be(self.bytes)),
+            1..=6 => {
+                let width = serial_size(self.serial_type);
+                (self.bytes.len() == width).then(|| read_signed_be(self.bytes))
+            }
             8 => Some(0),
             9 => Some(1),
             _ => None,
@@ -1869,7 +1874,13 @@ fn serial_size(serial_type: u64) -> usize {
 fn decode(serial_type: u64, body: &[u8], encoding: TextEncoding) -> Result<Value> {
     Ok(match serial_type {
         0 | 10 | 11 => Value::Null,
-        1..=6 => Value::Integer(read_signed_be(body)),
+        1..=6 => {
+            let width = serial_size(serial_type);
+            if body.len() != width {
+                return Err(Error::InvalidDatabase("bad integer value"));
+            }
+            Value::Integer(read_signed_be(body))
+        }
         7 => {
             let real = f64::from_be_bytes(
                 body.try_into()
