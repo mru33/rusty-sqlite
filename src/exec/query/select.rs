@@ -4808,7 +4808,10 @@ fn decide_borrowed_order_row(
                 .map_err(|_| Error::Unsupported("non-UTF-8 text"))?;
         }
         if heap_full {
-            for &spec_index in &specs_for_column[raw.field] {
+            let Some(spec_indices) = specs_for_column.get(raw.field) else {
+                return Err(Error::InvalidDatabase("record field out of range"));
+            };
+            for &spec_index in spec_indices {
                 let spec = &specs[spec_index];
                 raw_comparisons[spec_index] =
                     RawComparison::Computed(compare_raw_to_order_key(
