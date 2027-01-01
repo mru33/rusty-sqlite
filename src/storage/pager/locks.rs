@@ -111,7 +111,11 @@ impl Pager {
         // keeps the historical fallback to the main database.
         let header_wal = wal.is_none()
             && header_is_wal(&path)
-            && std::fs::metadata(wal::wal_path(&path)).map_or(true, |metadata| metadata.len() == 0);
+            && match std::fs::metadata(wal::wal_path(&path)) {
+                Ok(metadata) => metadata.len() == 0,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(err) => return Err(err.into()),
+            };
         let mut header = match wal.as_ref().and_then(|wal| wal.page(1)) {
             // The WAL's page 1 is authoritative: the main file may be
             // frozen at the last checkpoint.
@@ -225,7 +229,11 @@ impl Pager {
                 return Self::open_plain_with_config(path, LockConfig::default());
             }
             return match spec.mode {
-                super::attach::UriMode::Memory => unreachable!("handled above"),
+                super::attach::UriMode::Memory => {
+                    Err(Error::Message(
+                        "internal error: unexpected memory-mode URI".to_owned(),
+                    ))
+                }
                 super::attach::UriMode::ReadOnly => {
                     Self::open_plain_with_config(path, LockConfig::default())
                 }
@@ -249,8 +257,11 @@ impl Pager {
     ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         // A WAL can hold the whole database, including page 1.
-        let wal_has_data =
-            std::fs::metadata(wal::wal_path(&path)).is_ok_and(|metadata| metadata.len() > 0);
+        let wal_has_data = match std::fs::metadata(wal::wal_path(&path)) {
+            Ok(metadata) => metadata.len() > 0,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
 
         let vfs = StdVfs;
         match vfs.open(&path, OpenFlags::CREATE_NEW) {
@@ -316,7 +327,11 @@ impl Pager {
                 return Self::open_plain_with_config(path, config);
             }
             return match spec.mode {
-                super::attach::UriMode::Memory => unreachable!("handled above"),
+                super::attach::UriMode::Memory => {
+                    Err(Error::Message(
+                        "internal error: unexpected memory-mode URI".to_owned(),
+                    ))
+                }
                 super::attach::UriMode::ReadOnly => Self::open_plain_with_config(path, config),
                 super::attach::UriMode::ReadWrite => Self::open_rw_plain_with_config(path, config),
                 super::attach::UriMode::ReadWriteCreate => {
@@ -334,7 +349,11 @@ impl Pager {
         config: LockConfig,
     ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let has_wal = std::fs::metadata(wal::wal_path(&path)).is_ok() || header_is_wal(&path);
+        let has_wal = match std::fs::metadata(wal::wal_path(&path)) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        } || header_is_wal(&path);
         if has_wal {
             // A valid -shm owned by a foreign SQLite process must not be
             // claimed or written: the real WAL/shm lock protocol uses fcntl
@@ -353,7 +372,9 @@ impl Pager {
                         return Self::open_plain_with_config(&path, config);
                     }
                 }
-                Ok(_) | Err(_) => {}
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
         }
 

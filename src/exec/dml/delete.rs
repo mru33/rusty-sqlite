@@ -46,7 +46,11 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
 
     let indexes = load_indexes(pager, &delete.table, &def)?;
     let collations = column_collations(pager, &def)?;
-    let affinities = column_affinities(&def);
+    let affinities = if filter.is_some() || !delete.returning.is_empty() {
+        column_affinities(&def)
+    } else {
+        Vec::new()
+    };
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let event = TriggerEvent::Delete;
     trigger::ensure_autoinc_counters(pager, &delete.table, &trigger::Event::Delete)?;
@@ -74,36 +78,36 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
     // SQLite evaluates WHERE once, while building the rowid list, and never
     // re-tests it. Triggers may still delete or rewrite a later row, so the
     // list only holds rowids unless the snapshot can be reused safely.
-    let mut doomed: Vec<(i64, Option<Vec<Value>>)> = if filter.is_none() {
-        Vec::with_capacity(rows.len())
-    } else {
-        Vec::new()
-    };
-    for (rowid, values) in rows {
-        let matches = match filter {
-            Some(filter) => {
-                let scope = [TableRow {
-                    name: delete.alias.as_deref().unwrap_or(&delete.table),
-                    columns: &columns,
-                    values: &values,
-                    collations: &collations,
-                    affinities: &affinities,
-                    rowid: Some(rowid),
-                    hidden: &[],
-                    has_rowid: false,
-                    merged: Vec::new(),
-                    aux: None,
-                }];
-                let context = RowContext::new(&scope);
-                let mut hooks = ExecutorHooks { pager: &mut *pager };
-                eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+    let name = delete.alias.as_deref().unwrap_or(&delete.table);
+    let doomed: Vec<(i64, Option<Vec<Value>>)> = if let Some(filter) = filter {
+        let mut doomed = Vec::new();
+        for (rowid, values) in rows {
+            let scope = [TableRow {
+                name,
+                columns: &columns,
+                values: &values,
+                collations: &collations,
+                affinities: &affinities,
+                rowid: Some(rowid),
+                hidden: &[],
+                has_rowid: false,
+                merged: Vec::new(),
+                aux: None,
+            }];
+            let context = RowContext::new(&scope);
+            let mut hooks = ExecutorHooks { pager: &mut *pager };
+            if eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+                doomed.push((rowid, if reuse_snapshot { Some(values) } else { None }));
             }
-            None => true,
-        };
-        if matches {
-            doomed.push((rowid, if reuse_snapshot { Some(values) } else { None }));
         }
-    }
+        doomed
+    } else if reuse_snapshot {
+        rows.into_iter()
+            .map(|(rowid, values)| (rowid, Some(values)))
+            .collect()
+    } else {
+        rows.into_iter().map(|(rowid, _)| (rowid, None)).collect()
+    };
     let mut returned = Vec::new();
     let mut rowid_hint: Option<u32> = None;
     for (rowid, carried) in doomed {
@@ -118,15 +122,33 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         };
         // OLD is loaded before the BEFORE triggers and never reloaded: the
         // AFTER image and RETURNING use these values.
-        let old_image = (before || after).then(|| {
-            RowImage::collated(
-                columns.clone(),
-                values.clone(),
-                Some(rowid),
-                collations.clone(),
-            )
-            .with_alias_index(alias_index)
-        });
+        let keep_values = !before || !delete.returning.is_empty();
+        let (old_image, values) = if before || after {
+            if keep_values {
+                (
+                    Some(
+                        RowImage::collated(
+                            columns.clone(),
+                            values.clone(),
+                            Some(rowid),
+                            collations.clone(),
+                        )
+                        .with_alias_index(alias_index),
+                    ),
+                    Some(values),
+                )
+            } else {
+                (
+                    Some(
+                        RowImage::collated(columns.clone(), values, Some(rowid), collations.clone())
+                            .with_alias_index(alias_index),
+                    ),
+                    None,
+                )
+            }
+        } else {
+            (None, Some(values))
+        };
         if before
             && matches!(
                 trigger::fire(
@@ -153,7 +175,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
             current_owned = current;
             &current_owned
         } else {
-            &values
+            values.as_ref().expect("values retained")
         };
         pager.notify_preupdate(
             crate::storage::pager::ChangeOp::Delete,
@@ -182,7 +204,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                 &delete.returning,
                 &delete.table,
                 &columns,
-                &values,
+                values.as_ref().expect("values retained"),
                 Some(rowid),
                 &collations,
                 &affinities,
@@ -262,8 +284,9 @@ pub(in crate::exec) fn execute_delete_without_rowid(
         let Some(values) = without_rowid_lookup(pager, root, def, &snapshot)? else {
             continue;
         };
-        let old_image =
-            RowImage::collated(columns.clone(), values.clone(), None, collations.clone());
+        let old_image = (before || after).then(|| {
+            RowImage::collated(columns.clone(), values.clone(), None, collations.clone())
+        });
         if before
             && matches!(
                 trigger::fire(
@@ -271,7 +294,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
                     &delete.table,
                     TriggerTiming::Before,
                     &event,
-                    Some(&old_image),
+                    old_image.as_ref(),
                     None,
                 )?,
                 TriggerOutcome::Ignore
@@ -280,15 +303,22 @@ pub(in crate::exec) fn execute_delete_without_rowid(
             continue;
         }
         // A BEFORE trigger may have rewritten the row; delete what is live.
-        let Some(current) = without_rowid_lookup(pager, root, def, &values)? else {
-            continue;
+        let current_owned;
+        let current: &[Value] = if before {
+            let Some(current) = without_rowid_lookup(pager, root, def, &values)? else {
+                continue;
+            };
+            current_owned = current;
+            &current_owned
+        } else {
+            &values
         };
         pager.notify_preupdate(
             crate::storage::pager::ChangeOp::Delete,
             &delete.table,
             0,
             0,
-            Some(&current),
+            Some(current),
             None,
         );
         delete_without_rowid_row_into(
@@ -296,13 +326,13 @@ pub(in crate::exec) fn execute_delete_without_rowid(
             root,
             def,
             &indexes,
-            &current,
+            current,
             &delete_layout,
             &mut delete_serial_scratch,
             &mut delete_payload_buf,
         )?;
         eval::record_row_change();
-        parent_foreign_key_actions(pager, &delete.table, def, &current, None)?;
+        parent_foreign_key_actions(pager, &delete.table, def, current, None)?;
         if !delete.returning.is_empty() {
             returned.push(eval_returning(
                 pager,
@@ -321,7 +351,7 @@ pub(in crate::exec) fn execute_delete_without_rowid(
                 &delete.table,
                 TriggerTiming::After,
                 &event,
-                Some(&old_image),
+                old_image.as_ref(),
                 None,
             )?;
         }
