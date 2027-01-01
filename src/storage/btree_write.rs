@@ -382,13 +382,9 @@ fn patch_append_table_leaf_page(
         return Ok(false);
     }
 
-    let usable_usize = usable as usize;
-    let header_size = 8usize;
-    let n_cells = header.n_cells;
-
     // Verify append-at-end: new rowid must be greater than the last rowid.
-    if n_cells > 0 {
-        let last_ptr = header.cell_pointer(page, n_cells - 1)?;
+    if header.n_cells > 0 {
+        let last_ptr = header.cell_pointer(page, header.n_cells - 1)?;
         let last_cell = page
             .get(last_ptr..)
             .ok_or(Error::InvalidDatabase("cell out of range"))?;
@@ -403,6 +399,25 @@ fn patch_append_table_leaf_page(
             return Ok(false);
         }
     }
+
+    patch_append_table_leaf_page_trusted(page, header, new_cell, usable)
+}
+
+/// Patches a valid, non-fragmented table leaf page to append `new_cell`.
+///
+/// Assumes the caller already verified this is a safe sequential append
+/// (the new rowid is strictly greater than the last rowid on the page, or the
+/// page is empty) and that the page is a non-fragmented table leaf. Performs
+/// only the space/layout checks and the in-place page mutation.
+fn patch_append_table_leaf_page_trusted(
+    page: &mut [u8],
+    header: &PageHeader,
+    new_cell: &[u8],
+    usable: u32,
+) -> Result<bool> {
+    let usable_usize = usable as usize;
+    let header_size = 8usize;
+    let n_cells = header.n_cells;
 
     let new_space = cell_space(new_cell);
     let new_ptr_array_end = header.header_offset + header_size + (n_cells + 1) * 2;
@@ -1186,46 +1201,57 @@ impl<'p> BtreeWriter<'p> {
         if let Some(leaf_pgno) = *hint {
             if *hint_page_valid && page_buf.len() == page_size {
                 // Fast path: reuse cached page buffer (no pager read / memcpy).
+                // The caller contract guarantees sequential strictly increasing rowids,
+                // so we can skip reading/comparing the last rowid on this trusted path.
                 match PageHeader::parse(page_buf, leaf_pgno) {
                     Ok(header) => {
-                        match patch_append_table_leaf_page(
-                            leaf_pgno,
-                            page_buf,
-                            &header,
-                            rowid,
-                            cell_buf,
-                            usable,
-                        ) {
-                            Ok(true) => {
-                                // In-place append succeeded; buffer is current but
-                                // pager write is deferred until flush/fallback.
-                                *deferred_dirty = true;
-                                return Ok(());
-                            }
-                            Ok(false) => {
-                                // Cannot append in place; make pager see current
-                                // buffered state before normal fallback reads.
-                                Self::flush_deferred_append_hint_page(
-                                    pager,
-                                    hint,
-                                    *hint_page_valid,
-                                    deferred_dirty,
-                                    page_buf,
-                                )?;
-                                *hint_page_valid = false;
-                            }
-                            Err(e) => {
-                                // Keep pager consistent with any buffered state
-                                // before surfacing the error.
-                                let _ = Self::flush_deferred_append_hint_page(
-                                    pager,
-                                    hint,
-                                    *hint_page_valid,
-                                    deferred_dirty,
-                                    page_buf,
-                                );
-                                *hint_page_valid = false;
-                                return Err(e);
+                        if header.kind != PAGE_LEAF_TABLE || header.first_freeblock != 0 {
+                            Self::flush_deferred_append_hint_page(
+                                pager,
+                                hint,
+                                *hint_page_valid,
+                                deferred_dirty,
+                                page_buf,
+                            )?;
+                            *hint_page_valid = false;
+                        } else {
+                            match patch_append_table_leaf_page_trusted(
+                                page_buf,
+                                &header,
+                                cell_buf,
+                                usable,
+                            ) {
+                                Ok(true) => {
+                                    // In-place append succeeded; buffer is current but
+                                    // pager write is deferred until flush/fallback.
+                                    *deferred_dirty = true;
+                                    return Ok(());
+                                }
+                                Ok(false) => {
+                                    // Cannot append in place; make pager see current
+                                    // buffered state before normal fallback reads.
+                                    Self::flush_deferred_append_hint_page(
+                                        pager,
+                                        hint,
+                                        *hint_page_valid,
+                                        deferred_dirty,
+                                        page_buf,
+                                    )?;
+                                    *hint_page_valid = false;
+                                }
+                                Err(e) => {
+                                    // Keep pager consistent with any buffered state
+                                    // before surfacing the error.
+                                    let _ = Self::flush_deferred_append_hint_page(
+                                        pager,
+                                        hint,
+                                        *hint_page_valid,
+                                        deferred_dirty,
+                                        page_buf,
+                                    );
+                                    *hint_page_valid = false;
+                                    return Err(e);
+                                }
                             }
                         }
                     }
