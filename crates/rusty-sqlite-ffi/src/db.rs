@@ -880,10 +880,16 @@ pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
     crate::ffi_catch_unwind(crate::SQLITE_ERROR, || unsafe { sqlite3_extended_errcode_inner(db) })
 }
 
+fn sqlite3_errstr_inner(code: c_int) -> *const c_char {
+    errstr_bytes(code).as_ptr().cast::<c_char>()
+}
+
 /// A static English description of a result code (`sqlite3_errstr`).
+///
+/// Safety: Callers must uphold the inner contract.
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_errstr(code: c_int) -> *const c_char {
-    errstr_bytes(code).as_ptr().cast::<c_char>()
+    crate::ffi_catch_unwind(core::ptr::null(), || sqlite3_errstr_inner(code))
 }
 
 unsafe fn sqlite3_changes_inner(db: *mut sqlite3) -> c_int {

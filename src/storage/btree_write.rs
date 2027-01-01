@@ -557,12 +557,32 @@ impl<'p> BtreeWriter<'p> {
     }
 
     /// Grows the tree by appending a cell to its rightmost leaf.
+    /// Appends a table row whose rowid is strictly greater than all existing rowids.
+    pub fn append_row(&mut self, rowid: i64, payload: &[u8]) -> Result<()> {
+        if self.kind != TreeKind::Table {
+            return Err(Error::Unsupported("rowid insert into an index b-tree"));
+        }
+        let cell = self.build_leaf_cell(Some(rowid), payload)?;
+        self.append_cell(cell)
+    }
+
     fn append_cell(&mut self, cell: Vec<u8>) -> Result<()> {
+        let usable = self.pager.header().usable_size();
+        let probe = cell_key(self.kind, &cell, false, usable)?;
         let path = self.find_rightmost_leaf()?;
-        let (kind, mut cells, _) = self.read_cells(path.leaf)?;
-        if kind != self.kind.leaf() {
+        let mut page = self.pager.read_page(path.leaf)?;
+        let header = PageHeader::parse(&page, path.leaf)?;
+        if header.kind != self.kind.leaf() {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
+
+        if self.kind == TreeKind::Table
+            && self.try_append_table_leaf_from_page(&mut page, &header, path.leaf, probe, &cell, usable)?
+        {
+            return Ok(());
+        }
+
+        let mut cells = self.cells_from_page(&page, &header, usable)?;
         cells.push(cell);
         self.finish_insert(&path, &cells)
     }
