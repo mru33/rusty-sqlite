@@ -328,8 +328,8 @@ fn build_table_leaf_cell_into(
     let local = local_payload_size(usable, payload.len());
     out.clear();
     out.reserve(local + 20);
-    out.extend(varint::encode(payload.len() as u64));
-    out.extend(varint::encode(rowid.cast_unsigned()));
+    varint::encode_into(payload.len() as u64, out);
+    varint::encode_into(rowid.cast_unsigned(), out);
     out.extend_from_slice(&payload[..local]);
     if local < payload.len() {
         let first_overflow = write_overflow_pages(pager, &payload[local..])?;
