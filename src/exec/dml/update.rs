@@ -77,6 +77,157 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         Some(load_from(pager, &update.from, None, None, None)?)
     };
     let target_name = update.alias.as_deref().unwrap_or(&update.table);
+    let assigns_rowid = alias_index.is_some_and(|ai| {
+        update.assignments.iter().any(|assignment| {
+            assignment
+                .columns
+                .iter()
+                .any(|column| def.columns[ai].name.eq_ignore_ascii_case(column))
+        })
+    });
+    let simple_fast = from_source.is_none()
+        && !before
+        && !after
+        && action == ConflictAction::Abort
+        && indexes.is_empty()
+        && !fk_referenced
+        && update.returning.is_empty()
+        && !assigns_rowid;
+
+    if simple_fast {
+        // Single-pass: evaluate WHERE once per snapshot row, then apply immediately.
+        // Safe because no triggers/FK/REPLACE/RETURNING/indexes can observe or
+        // mutate later rows, and rowid is not assigned.
+        let mut stored_layout_cache: Option<Vec<usize>> = None;
+        let mut encode_serials: Vec<u64> = Vec::new();
+        let mut encode_out: Vec<u8> = Vec::new();
+        let mut new_values_buf: Vec<Value> = Vec::new();
+        for (rowid, values) in rows {
+            let scope = [TableRow {
+                name: target_name,
+                columns: &columns,
+                values: &values,
+                collations: &collations,
+                affinities: &affinities,
+                rowid: Some(rowid),
+                has_rowid: false,
+                hidden: &[],
+                merged: Vec::new(),
+                aux: None,
+            }];
+            let context = RowContext::new(&scope);
+            let matched = match filter {
+                Some(filter) => {
+                    let mut hooks = ExecutorHooks { pager: &mut *pager };
+                    eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+                }
+                None => true,
+            };
+            if !matched {
+                continue;
+            }
+
+            new_values_buf.clone_from(&values);
+            let mut new_rowid = rowid;
+            for assignment in &update.assignments {
+                let assigned = evaluate_assignment(pager, assignment, &context)?;
+                if assigned.len() != assignment.columns.len() {
+                    return Err(Error::Message("row value misused".to_owned()));
+                }
+                for (column, value) in assignment.columns.iter().zip(assigned) {
+                    let index = def
+                        .columns
+                        .iter()
+                        .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+                        .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
+                    if def.is_generated(index) {
+                        return Err(Error::Message(format!(
+                            "cannot UPDATE generated column \"{}\"",
+                            def.columns[index].name
+                        )));
+                    }
+                    if Some(index) == alias_index {
+                        match value.apply_affinity(Affinity::Integer) {
+                            Value::Integer(rid) => new_rowid = rid,
+                            _ => return Err(Error::Message("datatype mismatch".to_owned())),
+                        }
+                    } else {
+                        new_values_buf[index] = value.apply_affinity(affinities[index]);
+                    }
+                }
+            }
+            if let Some(index) = alias_index {
+                new_values_buf[index] = Value::Null;
+            }
+            compute_generated(&def, &mut new_values_buf, Some(new_rowid), false)?;
+            check_strict_types(&update.table, &def, &new_values_buf)?;
+
+            debug_assert_eq!(new_rowid, rowid);
+
+            let check_result = if let Some(index) = alias_index {
+                let saved =
+                    std::mem::replace(&mut new_values_buf[index], Value::Integer(new_rowid));
+                let result =
+                    check_constraints(&update.table, &def, &new_values_buf, Some(new_rowid));
+                new_values_buf[index] = saved;
+                result
+            } else {
+                check_constraints(&update.table, &def, &new_values_buf, Some(new_rowid))
+            };
+            if let Err(err) = check_result {
+                return Err(as_conflict(err, action));
+            }
+
+            if let Some(index) = alias_index {
+                new_values_buf[index] = Value::Integer(new_rowid);
+            }
+            if has_change_hooks {
+                pager.notify_preupdate(
+                    crate::storage::pager::ChangeOp::Update,
+                    &update.table,
+                    rowid,
+                    new_rowid,
+                    Some(&values),
+                    Some(&new_values_buf),
+                );
+            }
+            if let Some(index) = alias_index {
+                new_values_buf[index] = Value::Null;
+            }
+
+            let layout = stored_layout_cache.get_or_insert_with(|| stored_layout(&def));
+            encode_out.clear();
+            encode_stored_into(
+                &new_values_buf,
+                layout,
+                pager.header().text_encoding,
+                &mut encode_serials,
+                &mut encode_out,
+            );
+            {
+                let mut writer = BtreeWriter::table(pager, root);
+                if !writer.update_row_in_place_with_hint(rowid, &encode_out, &mut rowid_hint)? {
+                    writer.delete_row_with_hint(rowid, &mut rowid_hint)?;
+                    writer.insert_row(new_rowid, &encode_out)?;
+                }
+            }
+            eval::record_row_change();
+            if has_change_hooks {
+                pager.notify_update(
+                    crate::storage::pager::ChangeOp::Update,
+                    &update.table,
+                    new_rowid,
+                );
+            }
+        }
+
+        finish(pager)?;
+        return Ok(QueryResult {
+            columns: returning_columns(&update.returning, &columns),
+            rows: returned,
+        });
+    }
+
     let mut doomed: Vec<(i64, Option<usize>, Option<Vec<Value>>)> = Vec::new();
     for (rowid, values) in rows {
         let mut matched = false;

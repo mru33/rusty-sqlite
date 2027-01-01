@@ -73,7 +73,8 @@ fn insert_input_rows(
                     !insert.columns.is_empty(),
                 ));
             }
-            Ok(result.rows)
+            let QueryResult { rows, .. } = result;
+            Ok(rows)
         }
         InsertSource::DefaultValues => Ok(vec![Vec::new()]),
     }
@@ -172,12 +173,28 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
     let input_rows = insert_input_rows(pager, insert, target_indices.len())?;
 
+    let direct_map = target_indices.len() == def.columns.len()
+        && target_indices
+            .iter()
+            .enumerate()
+            .all(|(i, t)| matches!(*t, InsertTarget::Column(j) if j == i));
+
     // Pre-compute default values once; they are table-level and do not change per row.
-    let precomputed_defaults = default_values(&def)?;
+    // Not needed when the input maps directly to all columns in order.
+    let precomputed_defaults = if direct_map {
+        Vec::new()
+    } else {
+        default_values(&def)?
+    };
     let has_generated = def.columns.iter().any(|column| column.generated.is_some());
 
     // Pre-allocate assigned vector; reset with fill(false) each row instead of reallocating.
-    let mut assigned = vec![false; def.columns.len()];
+    // Not needed on the direct-map path.
+    let mut assigned = if direct_map {
+        Vec::new()
+    } else {
+        vec![false; def.columns.len()]
+    };
 
     let event = TriggerEvent::Insert;
     trigger::ensure_autoinc_counters(pager, &table_name, &trigger::Event::Insert)?;
@@ -211,12 +228,6 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let text_encoding = pager.header().text_encoding;
     let has_change_hooks = pager.has_change_hooks();
     let autoincrement = def.autoincrement;
-
-    let direct_map = target_indices.len() == def.columns.len()
-        && target_indices
-            .iter()
-            .enumerate()
-            .all(|(i, t)| matches!(*t, InsertTarget::Column(j) if j == i));
 
     for row in input_rows {
         if row.len() != target_indices.len() {
@@ -784,7 +795,7 @@ pub(in crate::exec) fn execute_insert_view(
     let input_rows = insert_input_rows(pager, insert, target_indices.len())?;
 
     let mut returned = Vec::new();
-    for row in &input_rows {
+    for row in input_rows {
         if row.len() != target_indices.len() {
             return Err(width_error(
                 &insert_target_name(insert),
@@ -796,7 +807,7 @@ pub(in crate::exec) fn execute_insert_view(
         let mut values = vec![Value::Null; columns.len()];
         // A column named twice keeps its first value, like a table insert.
         let mut assigned = vec![false; columns.len()];
-        for (value, target) in row.iter().zip(&target_indices) {
+        for (value, target) in row.into_iter().zip(&target_indices) {
             match *target {
                 InsertTarget::Rowid => match value.apply_affinity(Affinity::Integer) {
                     Value::Null | Value::Integer(_) => {}
@@ -804,13 +815,14 @@ pub(in crate::exec) fn execute_insert_view(
                 },
                 InsertTarget::Column(index) if !assigned[index] => {
                     assigned[index] = true;
-                    values[index] = value.clone();
+                    values[index] = value;
                 }
                 InsertTarget::Column(_) => {}
             }
         }
+        let image_values = values.clone();
         let new_image =
-            RowImage::collated(columns.clone(), values.clone(), None, collations.clone());
+            RowImage::collated(columns.clone(), image_values, None, collations.clone());
         trigger::fire(
             pager,
             &insert.table,

@@ -130,6 +130,22 @@ impl PageData {
         }
         *self = Self::from_owned(data);
     }
+
+    /// Swaps this page's owned full buffer with `data` when uniquely owned.
+    ///
+    /// Returns `true` when swapped without copying bytes. `data` must have
+    /// the same length as the page. On success, `data` contains the previous
+    /// page buffer contents and can be reused by the caller.
+    fn swap_full_buffer(&mut self, data: &mut Vec<u8>) -> bool {
+        if self.start != 0 || self.len != data.len() {
+            return false;
+        }
+        if let Some(buf) = Rc::get_mut(&mut self.buffer) {
+            std::mem::swap(buf, data);
+            return true;
+        }
+        false
+    }
 }
 
 impl Deref for PageData {
@@ -850,6 +866,17 @@ impl Pager {
         Ok(self.read_page_shared(page_number)?.to_vec())
     }
 
+    /// Reads a single page into `out`, reusing `out`'s allocation.
+    ///
+    /// This avoids allocating a new Vec like [`Self::read_page`] and lets
+    /// callers reuse a scratch buffer across page reads.
+    pub fn read_page_into(&mut self, page_number: u32, out: &mut Vec<u8>) -> Result<()> {
+        let page = self.read_page_shared(page_number)?;
+        out.resize(page.as_slice().len(), 0);
+        out.copy_from_slice(page.as_slice());
+        Ok(())
+    }
+
     /// Reads a single page by number (1-based), returning a shared handle.
     ///
     /// Read-only hot paths can borrow the bytes without cloning page contents.
@@ -1078,6 +1105,42 @@ impl Pager {
         self.cache_writes += 1;
         self.dirty.insert(page_number);
         self.insert_cached(page_number, PageData::from_owned(data));
+        Ok(())
+    }
+
+    /// Stages a page write, swapping buffers to avoid copying bytes when the
+    /// target page is already dirty and uniquely owned by this pager.
+    ///
+    /// On a successful swap, `data` is replaced with the previous cached
+    /// buffer and can be reused by the caller. If the page cannot be swapped
+    /// in place (for example because a savepoint snapshot still shares it),
+    /// this falls back to copying semantics and leaves `data` usable.
+    pub fn write_page_swap(&mut self, page_number: u32, data: &mut Vec<u8>) -> Result<()> {
+        self.validate_write(page_number, data.len())?;
+
+        if self.dirty.contains(&page_number) {
+            self.cache_writes += 1;
+            if let Some(slot) = self.cache.get_mut(&page_number) {
+                if !slot.swap_full_buffer(data) {
+                    // Shared by a savepoint snapshot or not a full owned buffer:
+                    // keep the snapshot bytes intact and copy the new contents.
+                    slot.replace_owned(data.clone());
+                }
+                // Dirty pages are never evicted, so touching the clock ref is
+                // unnecessary work on this hot path.
+            } else {
+                // Defensive: dirty pages are not evictable, but keep maps in step.
+                let owned = std::mem::take(data);
+                self.insert_cached(page_number, PageData::from_owned(owned));
+            }
+            return Ok(());
+        }
+
+        self.journal_new_dirty_page(page_number)?;
+        self.cache_writes += 1;
+        self.dirty.insert(page_number);
+        let owned = std::mem::take(data);
+        self.insert_cached(page_number, PageData::from_owned(owned));
         Ok(())
     }
 

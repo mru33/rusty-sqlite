@@ -338,7 +338,7 @@ fn write_overflow_pages(pager: &mut Pager, rest: &[u8]) -> Result<u32> {
         let mut page = vec![0u8; page_size];
         page[0..4].copy_from_slice(&next.to_be_bytes());
         page[4..4 + chunk.len()].copy_from_slice(chunk);
-        pager.write_page(overflow_pages[index], &page)?;
+        pager.write_page_swap(overflow_pages[index], &mut page)?;
     }
 
     overflow_pages
@@ -496,6 +496,7 @@ fn try_append_table_leaf_page(
     if !patch_append_table_leaf_page(leaf, page, header, new_rowid, new_cell, usable)? {
         return Ok(false);
     }
+    // Keep page contents intact for callers that reuse the buffer.
     pager.write_page(leaf, page)?;
     Ok(true)
 }
@@ -673,7 +674,7 @@ impl<'p> BtreeWriter<'p> {
             ));
         }
 
-        self.pager.write_page(path.leaf, &page)?;
+        self.pager.write_page_swap(path.leaf, &mut page)?;
         Ok(true)
     }
 
@@ -695,31 +696,28 @@ impl<'p> BtreeWriter<'p> {
         let usable = self.pager.header().usable_size();
 
         if let Some(leaf_pgno) = *hint
-            && let Ok(page) = self.pager.read_page(leaf_pgno)
+            && let Ok(mut page) = self.pager.read_page(leaf_pgno)
+            && let Ok(header) = PageHeader::parse(&page, leaf_pgno)
+            && header.kind == PAGE_LEAF_TABLE
         {
-            let mut page = page[..].to_vec();
-            if let Ok(header) = PageHeader::parse(&page, leaf_pgno)
-                && header.kind == PAGE_LEAF_TABLE
-            {
-                match self.try_update_table_leaf_row_in_place(
-                    leaf_pgno,
-                    &mut page,
-                    &header,
-                    rowid,
-                    payload,
-                    usable,
-                ) {
-                    Ok(LeafRowidUpdateOutcome::Updated) => {
-                        *hint = Some(leaf_pgno);
-                        return Ok(true);
-                    }
-                    Ok(LeafRowidUpdateOutcome::FoundNotInPlace) => {
-                        *hint = Some(leaf_pgno);
-                        return Ok(false);
-                    }
-                    Ok(LeafRowidUpdateOutcome::NotFound) | Err(_) => {
-                        // Hint miss or ambiguous/corrupt hinted page: fall back.
-                    }
+            match self.try_update_table_leaf_row_in_place(
+                leaf_pgno,
+                &mut page,
+                &header,
+                rowid,
+                payload,
+                usable,
+            ) {
+                Ok(LeafRowidUpdateOutcome::Updated) => {
+                    *hint = Some(leaf_pgno);
+                    return Ok(true);
+                }
+                Ok(LeafRowidUpdateOutcome::FoundNotInPlace) => {
+                    *hint = Some(leaf_pgno);
+                    return Ok(false);
+                }
+                Ok(LeafRowidUpdateOutcome::NotFound) | Err(_) => {
+                    // Hint miss or ambiguous/corrupt hinted page: fall back.
                 }
             }
             // Stale/invalid hint: fall back to normal descent.
@@ -749,10 +747,11 @@ impl<'p> BtreeWriter<'p> {
         }
     }
 
+    #[allow(clippy::ptr_arg)]
     fn try_update_table_leaf_row_in_place(
         &mut self,
         leaf: u32,
-        page: &mut [u8],
+        page: &mut Vec<u8>,
         header: &PageHeader,
         rowid: i64,
         payload: &[u8],
@@ -823,7 +822,7 @@ impl<'p> BtreeWriter<'p> {
             ));
         }
 
-        self.pager.write_page(leaf, page)?;
+        self.pager.write_page_swap(leaf, page)?;
         Ok(LeafRowidUpdateOutcome::Updated)
     }
 
@@ -841,36 +840,33 @@ impl<'p> BtreeWriter<'p> {
         let usable = self.pager.header().usable_size();
 
         if let Some(leaf_pgno) = *hint
-            && let Ok(page) = self.pager.read_page(leaf_pgno)
+            && let Ok(page_vec) = self.pager.read_page(leaf_pgno)
+            && let Ok(header) = PageHeader::parse(&page_vec, leaf_pgno)
+            && header.kind == PAGE_LEAF_TABLE
         {
-            let page_vec = page[..].to_vec();
-            if let Ok(header) = PageHeader::parse(&page_vec, leaf_pgno)
-                && header.kind == PAGE_LEAF_TABLE
-            {
-                match self.try_delete_table_leaf_row_without_rebalance(
-                    leaf_pgno,
-                    &page_vec,
-                    &header,
-                    rowid,
-                    usable,
-                ) {
-                    Ok(LeafRowidDeleteOutcome::Deleted) => {
-                        *hint = Some(leaf_pgno);
-                        return Ok(true);
+            match self.try_delete_table_leaf_row_without_rebalance(
+                leaf_pgno,
+                &page_vec,
+                &header,
+                rowid,
+                usable,
+            ) {
+                Ok(LeafRowidDeleteOutcome::Deleted) => {
+                    *hint = Some(leaf_pgno);
+                    return Ok(true);
+                }
+                Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback) => {
+                    // Correct leaf, but structural change needs full path.
+                    *hint = Some(leaf_pgno);
+                    let deleted = self.delete_key(CellKey::Rowid(rowid))?;
+                    if deleted {
+                        // Tree shape may have changed; clear suspect hint.
+                        *hint = None;
                     }
-                    Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback) => {
-                        // Correct leaf, but structural change needs full path.
-                        *hint = Some(leaf_pgno);
-                        let deleted = self.delete_key(CellKey::Rowid(rowid))?;
-                        if deleted {
-                            // Tree shape may have changed; clear suspect hint.
-                            *hint = None;
-                        }
-                        return Ok(deleted);
-                    }
-                    Ok(LeafRowidDeleteOutcome::NotFound) | Err(_) => {
-                        // Hint miss or ambiguous/corrupt hinted page: fall back.
-                    }
+                    return Ok(deleted);
+                }
+                Ok(LeafRowidDeleteOutcome::NotFound) | Err(_) => {
+                    // Hint miss or ambiguous/corrupt hinted page: fall back.
                 }
             }
             // Stale/invalid hint: fall back to normal descent.
@@ -1339,9 +1335,7 @@ impl<'p> BtreeWriter<'p> {
                 )?;
                 *hint_page_valid = false;
                 *leaf_state = None;
-                if let Ok(page) = pager.read_page(leaf_pgno) {
-                    page_buf.clear();
-                    page_buf.extend_from_slice(&page);
+                if pager.read_page_into(leaf_pgno, page_buf).is_ok() {
                     match PageHeader::parse(page_buf, leaf_pgno) {
                         Ok(header) => {
                             match patch_append_table_leaf_page(
@@ -1419,8 +1413,8 @@ impl<'p> BtreeWriter<'p> {
             usable,
         )? {
             *hint = Some(path.leaf);
-            page_buf.clear();
-            page_buf.extend_from_slice(&page);
+            // Reuse buffers: keep the mutated page as the cached hint buffer.
+            std::mem::swap(page_buf, &mut page);
             *hint_page_valid = true;
             *deferred_dirty = false;
             if let Ok(h2) = PageHeader::parse(page_buf, path.leaf) {
@@ -2156,7 +2150,7 @@ impl<'p> BtreeWriter<'p> {
                         leaf: pgno,
                         interior,
                     },
-                    page[..].to_vec(),
+                    page,
                 ));
             }
             if header.kind != self.kind.interior() {
@@ -2201,7 +2195,7 @@ impl<'p> BtreeWriter<'p> {
                         leaf: pgno,
                         interior,
                     },
-                    page[..].to_vec(),
+                    page,
                 ));
             }
             if header.kind != self.kind.interior() {
@@ -2316,7 +2310,7 @@ impl<'p> BtreeWriter<'p> {
             page[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
         }
 
-        self.pager.write_page(pgno, &page)
+        self.pager.write_page_swap(pgno, &mut page)
     }
 
     fn build_leaf_cell(&mut self, rowid: Option<i64>, payload: &[u8]) -> Result<Vec<u8>> {
@@ -2354,7 +2348,7 @@ impl<'p> BtreeWriter<'p> {
             let mut page = vec![0u8; page_size];
             page[0..4].copy_from_slice(&next.to_be_bytes());
             page[4..4 + chunk.len()].copy_from_slice(chunk);
-            self.pager.write_page(pages[index], &page)?;
+            self.pager.write_page_swap(pages[index], &mut page)?;
         }
 
         pages

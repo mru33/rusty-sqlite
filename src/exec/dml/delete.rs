@@ -51,7 +51,6 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
     } else {
         Vec::new()
     };
-    let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let event = TriggerEvent::Delete;
     trigger::ensure_autoinc_counters(pager, &delete.table, &trigger::Event::Delete)?;
     let before = trigger::has(pager, &delete.table, TriggerTiming::Before, &event)?;
@@ -87,66 +86,83 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         // building a separate doomed list.
         let has_returning = !delete.returning.is_empty();
         let has_change_hooks = pager.has_change_hooks();
-        let mut delete_one = |pager: &mut Pager, rowid: i64, values: &[Value], rowid_hint: &mut Option<u32>| -> Result<()> {
-            if has_change_hooks {
-                pager.notify_preupdate(
-                    crate::storage::pager::ChangeOp::Delete,
-                    &delete.table,
-                    rowid,
-                    0,
-                    Some(values),
-                    None,
-                );
+        if filter.is_none() && !has_returning && !has_change_hooks && indexes.is_empty() {
+            // Simplest bulk delete: no WHERE, no RETURNING, no hooks, no indexes.
+            for (rowid, _) in rows {
+                BtreeWriter::table(pager, root).delete_row_with_hint(rowid, &mut rowid_hint)?;
+                eval::record_row_change();
             }
-            if !indexes.is_empty() {
-                delete_index_entries(pager, &indexes, values, Some(rowid), &def)?;
-            }
-            BtreeWriter::table(pager, root).delete_row_with_hint(rowid, rowid_hint)?;
-            eval::record_row_change();
-            if has_change_hooks {
-                pager.notify_update(crate::storage::pager::ChangeOp::Delete, &delete.table, rowid);
-            }
-            if has_returning {
-                returned.push(eval_returning(
-                    pager,
-                    &delete.returning,
-                    &delete.table,
-                    &columns,
-                    values,
-                    Some(rowid),
-                    &collations,
-                    &affinities,
-                )?);
-            }
-            Ok(())
-        };
-        if let Some(filter) = filter {
-            for (rowid, values) in rows {
-                let scope = [TableRow {
-                    name,
-                    columns: &columns,
-                    values: &values,
-                    collations: &collations,
-                    affinities: &affinities,
-                    rowid: Some(rowid),
-                    hidden: &[],
-                    has_rowid: false,
-                    merged: Vec::new(),
-                    aux: None,
-                }];
-                let context = RowContext::new(&scope);
-                let mut hooks = ExecutorHooks { pager: &mut *pager };
-                if eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+        } else {
+            let mut delete_one = |pager: &mut Pager,
+                                   rowid: i64,
+                                   values: &[Value],
+                                   rowid_hint: &mut Option<u32>|
+             -> Result<()> {
+                if has_change_hooks {
+                    pager.notify_preupdate(
+                        crate::storage::pager::ChangeOp::Delete,
+                        &delete.table,
+                        rowid,
+                        0,
+                        Some(values),
+                        None,
+                    );
+                }
+                if !indexes.is_empty() {
+                    delete_index_entries(pager, &indexes, values, Some(rowid), &def)?;
+                }
+                BtreeWriter::table(pager, root).delete_row_with_hint(rowid, rowid_hint)?;
+                eval::record_row_change();
+                if has_change_hooks {
+                    pager.notify_update(
+                        crate::storage::pager::ChangeOp::Delete,
+                        &delete.table,
+                        rowid,
+                    );
+                }
+                if has_returning {
+                    returned.push(eval_returning(
+                        pager,
+                        &delete.returning,
+                        &delete.table,
+                        &columns,
+                        values,
+                        Some(rowid),
+                        &collations,
+                        &affinities,
+                    )?);
+                }
+                Ok(())
+            };
+            if let Some(filter) = filter {
+                for (rowid, values) in rows {
+                    let scope = [TableRow {
+                        name,
+                        columns: &columns,
+                        values: &values,
+                        collations: &collations,
+                        affinities: &affinities,
+                        rowid: Some(rowid),
+                        hidden: &[],
+                        has_rowid: false,
+                        merged: Vec::new(),
+                        aux: None,
+                    }];
+                    let context = RowContext::new(&scope);
+                    let mut hooks = ExecutorHooks { pager: &mut *pager };
+                    if eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+                        delete_one(pager, rowid, &values, &mut rowid_hint)?;
+                    }
+                }
+            } else {
+                for (rowid, values) in rows {
                     delete_one(pager, rowid, &values, &mut rowid_hint)?;
                 }
             }
-        } else {
-            for (rowid, values) in rows {
-                delete_one(pager, rowid, &values, &mut rowid_hint)?;
-            }
         }
     } else {
-        let doomed: Vec<(i64, Option<Vec<Value>>)> = if let Some(filter) = filter {
+        let alias_index = def.columns.iter().position(|column| column.rowid_alias);
+        let doomed: Vec<i64> = if let Some(filter) = filter {
             let mut doomed = Vec::new();
             for (rowid, values) in rows {
                 let scope = [TableRow {
@@ -164,21 +180,18 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                 let context = RowContext::new(&scope);
                 let mut hooks = ExecutorHooks { pager: &mut *pager };
                 if eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
-                    doomed.push((rowid, None));
+                    doomed.push(rowid);
                 }
             }
             doomed
         } else {
-            rows.into_iter().map(|(rowid, _)| (rowid, None)).collect()
+            rows.into_iter().map(|(rowid, _)| rowid).collect()
         };
-        for (rowid, carried) in doomed {
-            // Re-read unless the snapshot row was carried through: an earlier
-            // row's trigger or FK action may have deleted it.
-            let Some(values) = (if let Some(values) = carried {
-                Some(values)
-            } else {
-                lookup_aliased(pager, root, &columns, alias_index, rowid, &def)?
-            }) else {
+        for rowid in doomed {
+            // Re-read from the live table: an earlier row's trigger or FK
+            // action may have deleted or changed it.
+            let Some(values) = lookup_aliased(pager, root, &columns, alias_index, rowid, &def)?
+            else {
                 continue;
             };
             // OLD is loaded before the BEFORE triggers and never reloaded: the
