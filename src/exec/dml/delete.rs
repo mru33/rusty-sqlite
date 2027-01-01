@@ -86,21 +86,26 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         // The snapshot is stable, so delete rows directly without building a
         // separate doomed list.
         let has_returning = !delete.returning.is_empty();
+        let has_change_hooks = pager.has_change_hooks();
         for (rowid, values) in rows {
-            pager.notify_preupdate(
-                crate::storage::pager::ChangeOp::Delete,
-                &delete.table,
-                rowid,
-                0,
-                Some(&values),
-                None,
-            );
+            if has_change_hooks {
+                pager.notify_preupdate(
+                    crate::storage::pager::ChangeOp::Delete,
+                    &delete.table,
+                    rowid,
+                    0,
+                    Some(&values),
+                    None,
+                );
+            }
             if !indexes.is_empty() {
                 delete_index_entries(pager, &indexes, &values, Some(rowid), &def)?;
             }
             BtreeWriter::table(pager, root).delete_row_with_hint(rowid, &mut rowid_hint)?;
             eval::record_row_change();
-            pager.notify_update(crate::storage::pager::ChangeOp::Delete, &delete.table, rowid);
+            if has_change_hooks {
+                pager.notify_update(crate::storage::pager::ChangeOp::Delete, &delete.table, rowid);
+            }
             if has_returning {
                 returned.push(eval_returning(
                     pager,
