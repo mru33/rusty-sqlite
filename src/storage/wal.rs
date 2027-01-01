@@ -518,6 +518,11 @@ impl WalIndex {
             let base = block_number as usize * WALINDEX_PAGE_SIZE;
             if base + WALINDEX_PAGE_SIZE <= self.data.len() {
                 let (pgno_offset, hash_offset, zero) = block_layout(block_number);
+                let max_value = if block_number == 0 {
+                    HASHTABLE_NPAGE_ONE
+                } else {
+                    HASHTABLE_NPAGE
+                };
                 let mut slot = hash_slot(pgno);
                 for _ in 0..HASHTABLE_NSLOT {
                     let at = base + hash_offset + slot * 2;
@@ -525,7 +530,13 @@ impl WalIndex {
                     if value == 0 {
                         break;
                     }
-                    let frame = zero + value;
+                    // A corrupted slot can point outside the block's page array.
+                    if value > max_value {
+                        break;
+                    }
+                    let Some(frame) = zero.checked_add(value) else {
+                        break;
+                    };
                     let stored = ne_u32(&self.data, base + pgno_offset + (value as usize - 1) * 4);
                     if frame <= header.mx_frame && frame > best && stored == pgno {
                         best = frame;
@@ -546,7 +557,18 @@ impl WalIndex {
         }
         let block = hash_page(frame);
         let (pgno_offset, _, zero) = block_layout(block);
+        if frame <= zero {
+            return None;
+        }
         let index = frame - zero;
+        let max = if block == 0 {
+            HASHTABLE_NPAGE_ONE
+        } else {
+            HASHTABLE_NPAGE
+        };
+        if index > max {
+            return None;
+        }
         let at = block as usize * WALINDEX_PAGE_SIZE + pgno_offset + (index as usize - 1) * 4;
         if at + 4 > self.data.len() {
             return None;

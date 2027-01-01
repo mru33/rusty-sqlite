@@ -515,6 +515,96 @@ impl<'p> BtreeWriter<'p> {
         self.delete_key(CellKey::Rowid(rowid))
     }
 
+    /// Updates an existing table row in place when the encoded leaf cell keeps
+    /// the same byte length.
+    ///
+    /// Returns `Ok(true)` when the row was found and overwritten on its leaf
+    /// page. Returns `Ok(false)` when the caller should fall back to the normal
+    /// delete+insert path (for example: row missing, non-table btree, overflow
+    /// payload, or a size-changing replacement that would need page
+    /// rebalancing/defragmentation). Returns `Err(...)` only for corruption or
+    /// pager I/O errors.
+    pub fn update_row_in_place(&mut self, rowid: i64, payload: &[u8]) -> Result<bool> {
+        if self.kind != TreeKind::Table {
+            return Err(Error::Unsupported("rowid update in a non-table b-tree"));
+        }
+        let usable = self.pager.header().usable_size();
+        let (path, mut page) = self.find_leaf_for(CellKey::Rowid(rowid))?;
+        let header = PageHeader::parse(&page, path.leaf)?;
+        if header.kind != PAGE_LEAF_TABLE {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
+        }
+
+        let mut found: Option<(usize, usize)> = None;
+        for index in 0..header.n_cells {
+            let pointer = header.cell_pointer(&page, index)?;
+            let cell = page
+                .get(pointer..)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            let old_len = cell_len(self.kind, cell, false, usable)?;
+            let (payload_len, payload_len_len) = varint::read(cell)?;
+            let (cell_rowid, _) = varint::read(
+                cell.get(payload_len_len..)
+                    .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+            )?;
+            let cell_rowid = cell_rowid.cast_signed();
+            match cell_rowid.cmp(&rowid) {
+                Ordering::Less => {}
+                Ordering::Equal => {
+                    let old_payload_len = usize::try_from(payload_len)
+                        .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+                    let old_local = local_payload_size(usable, old_payload_len);
+                    let new_local = local_payload_size(usable, payload.len());
+                    // Conservative: no overflow creation/reclamation complexity.
+                    if old_local < old_payload_len || new_local < payload.len() {
+                        return Ok(false);
+                    }
+                    found = Some((pointer, old_len));
+                    break;
+                }
+                Ordering::Greater => break,
+            }
+        }
+
+        let Some((pointer, old_len)) = found else {
+            return Ok(false);
+        };
+
+        let new_len = varint::encoded_len(payload.len() as u64)
+            + varint::encoded_len(rowid.cast_unsigned())
+            + payload.len();
+        // Safest in-place case: exact same encoded cell length, so cell
+        // pointers, content boundaries, and free space layout remain unchanged.
+        if new_len != old_len {
+            return Ok(false);
+        }
+
+        let mut new_cell = Vec::with_capacity(new_len);
+        varint::encode_into(payload.len() as u64, &mut new_cell);
+        varint::encode_into(rowid.cast_unsigned(), &mut new_cell);
+        new_cell.extend_from_slice(payload);
+        debug_assert_eq!(new_cell.len(), new_len);
+
+        let end = pointer
+            .checked_add(old_len)
+            .ok_or(Error::InvalidDatabase("cell too large"))?;
+        let slot = page
+            .get_mut(pointer..end)
+            .ok_or(Error::InvalidDatabase("cell out of range"))?;
+        slot.copy_from_slice(&new_cell);
+
+        // Defensive: page structure must still parse after the overwrite.
+        let parsed = PageHeader::parse(&page, path.leaf)?;
+        if parsed.kind != PAGE_LEAF_TABLE || parsed.n_cells != header.n_cells {
+            return Err(Error::InvalidDatabase(
+                "internal b-tree page corruption after in-place update",
+            ));
+        }
+
+        self.pager.write_page(path.leaf, &page)?;
+        Ok(true)
+    }
+
     /// Deletes the index entry equal to `payload`.
     pub fn delete_entry(&mut self, payload: &[u8]) -> Result<bool> {
         if self.kind != TreeKind::Index {
