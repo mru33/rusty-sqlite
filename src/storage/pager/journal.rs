@@ -222,7 +222,10 @@ fn read_super_journal_name(
     }
 
     journal.seek(SeekFrom::Start(journal_len - 16 - name_len))?;
-    let mut name = vec![0u8; usize::try_from(name_len).unwrap_or(0)];
+    let Ok(name_len_usize) = usize::try_from(name_len) else {
+        return Ok(None);
+    };
+    let mut name = vec![0u8; name_len_usize];
     if journal.read_exact(&mut name).is_err() {
         return Ok(None);
     }
@@ -364,11 +367,15 @@ fn playback_journal(file: &mut File, journal_path: &Path, page_size_hint: u32) -
     // SQLite reserves this page number for its lock byte.
     let lock_page = PENDING_BYTE / header.page_size + 1;
 
-    let record_size = page_size + 8;
+    let Some(record_size) = page_size.checked_add(8) else {
+        discard_journal(journal_path);
+        return Ok(());
+    };
     let mut offset = u64::from(header.sector_size);
     let mut records_left = if header.n_rec == u32::MAX {
         // No-sync journal: every remaining byte is a page record.
-        (journal_len - offset) / record_size
+        let available = journal_len.saturating_sub(offset);
+        available / record_size
     } else {
         u64::from(header.n_rec)
     };
@@ -376,7 +383,10 @@ fn playback_journal(file: &mut File, journal_path: &Path, page_size_hint: u32) -
     'chunks: loop {
         for _ in 0..records_left {
             // A torn record ends the journal: abandon the rest.
-            if offset + record_size > journal_len {
+            let Some(record_end) = offset.checked_add(record_size) else {
+                break 'chunks;
+            };
+            if record_end > journal_len {
                 break 'chunks;
             }
             journal.seek(SeekFrom::Start(offset))?;
@@ -387,7 +397,7 @@ fn playback_journal(file: &mut File, journal_path: &Path, page_size_hint: u32) -
             journal.read_exact(&mut page)?;
             let mut record = [0u8; 4];
             journal.read_exact(&mut record)?;
-            offset += record_size;
+            offset = record_end;
 
             // A page number of 0 or the lock page means the journal is
             // corrupt from here on.
@@ -407,8 +417,17 @@ fn playback_journal(file: &mut File, journal_path: &Path, page_size_hint: u32) -
 
         // A spill writes another header at the next sector boundary.
         let sector_size = u64::from(header.sector_size);
-        let next_header = offset.div_ceil(sector_size) * sector_size;
-        if next_header + sector_size > journal_len {
+        let Some(next_header) = offset
+            .checked_add(sector_size.saturating_sub(1))
+            .and_then(|v| v.checked_div(sector_size))
+            .and_then(|v| v.checked_mul(sector_size))
+        else {
+            break;
+        };
+        let Some(next_end) = next_header.checked_add(sector_size) else {
+            break;
+        };
+        if next_end > journal_len {
             break;
         }
         let Some(next) =
@@ -421,7 +440,7 @@ fn playback_journal(file: &mut File, journal_path: &Path, page_size_hint: u32) -
         }
         header = next;
         records_left = u64::from(header.n_rec);
-        offset = next_header + sector_size;
+        offset = next_end;
     }
 
     file.set_len(u64::from(original_pages) * page_size)?;
@@ -451,6 +470,9 @@ impl Pager {
         // point is still exact: it discards the page cache.
         if matches!(self.journal_mode.as_deref(), Some("memory" | "off")) {
             return Ok(());
+        }
+        if page_number == 0 {
+            return Err(Error::InvalidDatabase("journal page number is zero"));
         }
         // Pages past the original end of file are recreated by truncation
         // during recovery, so they do not need a journal record.
