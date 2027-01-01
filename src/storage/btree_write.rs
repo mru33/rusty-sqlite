@@ -1064,32 +1064,133 @@ impl<'p> BtreeWriter<'p> {
         cell_buf: &mut Vec<u8>,
         page_buf: &mut Vec<u8>,
     ) -> Result<()> {
+        let mut hint_page_valid = false;
+        Self::append_row_with_hint_buf_cached(
+            pager,
+            root,
+            rowid,
+            payload,
+            hint,
+            &mut hint_page_valid,
+            cell_buf,
+            page_buf,
+        )
+    }
+
+    /// Like [`Self::append_row_with_hint_buf`], but also tracks whether
+    /// `page_buf` already contains the current content of the hinted leaf.
+    ///
+    /// This avoids a 4KB pager-cache read + memcpy on the common sequential
+    /// insert case where consecutive rows append to the same hinted leaf.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_row_with_hint_buf_cached(
+        pager: &mut Pager,
+        root: u32,
+        rowid: i64,
+        payload: &[u8],
+        hint: &mut Option<u32>,
+        hint_page_valid: &mut bool,
+        cell_buf: &mut Vec<u8>,
+        page_buf: &mut Vec<u8>,
+    ) -> Result<()> {
         let usable = pager.header().usable_size();
+        let page_size = pager.header().page_size as usize;
         build_table_leaf_cell_into(pager, rowid, payload, usable, cell_buf)?;
 
-        if let Some(leaf_pgno) = *hint
-            && let Ok(page) = pager.read_page(leaf_pgno)
-        {
-            page_buf.clear();
-            page_buf.extend_from_slice(&page);
-            if let Ok(header) = PageHeader::parse(page_buf, leaf_pgno)
-                && try_append_table_leaf_page(pager, leaf_pgno, page_buf, &header, rowid, cell_buf, usable)?
-            {
-                // In-place append succeeded; hinted leaf is still rightmost.
-                return Ok(());
+        if let Some(leaf_pgno) = *hint {
+            if *hint_page_valid && page_buf.len() == page_size {
+                // Fast path: reuse cached page buffer (no pager read / memcpy).
+                match PageHeader::parse(page_buf, leaf_pgno) {
+                    Ok(header) => {
+                        match try_append_table_leaf_page(
+                            pager,
+                            leaf_pgno,
+                            page_buf,
+                            &header,
+                            rowid,
+                            cell_buf,
+                            usable,
+                        ) {
+                            Ok(true) => {
+                                // In-place append succeeded; buffer remains current.
+                                return Ok(());
+                            }
+                            Ok(false) => {
+                                // Cannot append in place; fall back to normal path.
+                                *hint_page_valid = false;
+                            }
+                            Err(e) => {
+                                *hint_page_valid = false;
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        *hint_page_valid = false;
+                    }
+                }
+            } else {
+                *hint_page_valid = false;
+                if let Ok(page) = pager.read_page(leaf_pgno) {
+                    page_buf.clear();
+                    page_buf.extend_from_slice(&page);
+                    match PageHeader::parse(page_buf, leaf_pgno) {
+                        Ok(header) => {
+                            match try_append_table_leaf_page(
+                                pager,
+                                leaf_pgno,
+                                page_buf,
+                                &header,
+                                rowid,
+                                cell_buf,
+                                usable,
+                            ) {
+                                Ok(true) => {
+                                    *hint_page_valid = true;
+                                    return Ok(());
+                                }
+                                Ok(false) => {
+                                    // Read page but cannot append in place; fall back.
+                                    *hint_page_valid = false;
+                                }
+                                Err(e) => {
+                                    *hint_page_valid = false;
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            *hint_page_valid = false;
+                        }
+                    }
+                }
+                // Stale/unreadable hint: fall back to normal append path below.
             }
-            // Hint was stale or page could not take the in-place append.
-            // Fall back to the normal append path below.
+        } else {
+            *hint_page_valid = false;
         }
 
+        // Normal append path.
+        *hint_page_valid = false;
         let mut writer = BtreeWriter::table(pager, root);
         let (path, mut page) = writer.find_rightmost_leaf()?;
         let header = PageHeader::parse(&page, path.leaf)?;
         if header.kind != writer.kind.leaf() {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
-        if try_append_table_leaf_page(writer.pager, path.leaf, &mut page, &header, rowid, cell_buf, usable)? {
+        if try_append_table_leaf_page(
+            writer.pager,
+            path.leaf,
+            &mut page,
+            &header,
+            rowid,
+            cell_buf,
+            usable,
+        )? {
             *hint = Some(path.leaf);
+            page_buf.clear();
+            page_buf.extend_from_slice(&page);
+            *hint_page_valid = true;
             return Ok(());
         }
 
@@ -1099,6 +1200,8 @@ impl<'p> BtreeWriter<'p> {
         writer.finish_insert(&path, &cells)?;
         let (new_path, _) = writer.find_rightmost_leaf()?;
         *hint = Some(new_path.leaf);
+        // finish_insert may have split/rebalanced; cached leaf buffer is not valid.
+        *hint_page_valid = false;
         Ok(())
     }
 

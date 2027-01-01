@@ -3088,28 +3088,23 @@ impl ConflictSource {
 /// AUTOINCREMENT counters live on the pager for the whole statement (see
 /// [`sequence`]), so nested trigger programs share one counter and only the
 /// outermost statement writes it back.
-pub(in crate::exec) struct RowidAllocator {
-    auto: bool,
-    /// Highest rowid used so far, for plain rowid tables.
-    base: i64,
-    /// AUTOINCREMENT table whose counter this allocator uses.
-    table: Option<String>,
+pub(in crate::exec) enum RowidAllocator {
+    /// Plain rowid table: highest rowid used so far.
+    Plain { base: i64 },
+    /// AUTOINCREMENT table whose counter lives on the pager.
+    Auto { table: String },
 }
 
 impl RowidAllocator {
     fn new(pager: &mut Pager, root: u32, def: &TableDef, table_name: &str) -> Result<Self> {
         if def.autoincrement {
             sequence::begin(pager, table_name)?;
-            Ok(Self {
-                auto: true,
-                base: 0,
-                table: Some(table_name.to_owned()),
+            Ok(Self::Auto {
+                table: table_name.to_owned(),
             })
         } else {
-            Ok(Self {
-                auto: false,
+            Ok(Self::Plain {
                 base: max_rowid(pager, root)?,
-                table: None,
             })
         }
     }
@@ -3120,20 +3115,17 @@ impl RowidAllocator {
     /// AUTOINCREMENT tables need no refresh: every nested insert raises the
     /// shared counter itself.
     fn refresh(&mut self, pager: &mut Pager, root: u32) -> Result<()> {
-        if !self.auto {
-            self.base = self.base.max(max_rowid(pager, root)?);
+        if let Self::Plain { base } = self {
+            *base = (*base).max(max_rowid(pager, root)?);
         }
         Ok(())
     }
 
     /// Accounts for an explicit rowid.
     fn explicit(&mut self, pager: &mut Pager, rowid: i64) {
-        if self.auto {
-            if let Some(table_name) = &self.table {
-                sequence::step(pager, table_name, rowid);
-            }
-        } else {
-            self.base = self.base.max(rowid);
+        match self {
+            Self::Plain { base } => *base = (*base).max(rowid),
+            Self::Auto { table } => sequence::step(pager, table, rowid),
         }
     }
 
@@ -3141,22 +3133,24 @@ impl RowidAllocator {
     ///
     /// AUTOINCREMENT allocators consume it here, like SQLite's `OP_NewRowid`,
     /// even when the row is later skipped by a conflict.
+    #[inline]
     fn candidate(&mut self, pager: &mut Pager, root: u32) -> Result<i64> {
-        if self.auto {
-            let max = max_rowid(pager, root)?;
-            let table_name = self.table.as_deref().unwrap_or_default();
-            return sequence::next(pager, table_name, max);
+        match self {
+            Self::Plain { base } => base
+                .checked_add(1)
+                .ok_or_else(|| Error::Constraint("rowid overflow".to_owned())),
+            Self::Auto { table } => {
+                let max = max_rowid(pager, root)?;
+                sequence::next(pager, table, max)
+            }
         }
-        if self.base == i64::MAX {
-            return Err(Error::Constraint("rowid overflow".to_owned()));
-        }
-        Ok(self.base + 1)
     }
 
     /// Consumes a rowid produced by [`Self::candidate`].
+    #[inline]
     fn commit(&mut self, rowid: i64) {
-        if !self.auto {
-            self.base = self.base.max(rowid);
+        if let Self::Plain { base } = self {
+            *base = (*base).max(rowid);
         }
     }
 }

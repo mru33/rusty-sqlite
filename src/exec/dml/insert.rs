@@ -200,6 +200,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         && !pager.foreign_keys();
     let mut returned = Vec::new();
     let mut append_hint: Option<u32> = None;
+    let mut append_hint_page_valid = false;
     let mut append_cell_buf = Vec::new();
     let mut append_page_buf = Vec::new();
     let mut insert_record_buf = Vec::new();
@@ -310,12 +311,13 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 &mut insert_serial_scratch,
                 &mut insert_record_buf,
             );
-            BtreeWriter::append_row_with_hint_buf(
+            BtreeWriter::append_row_with_hint_buf_cached(
                 pager,
                 root,
                 rowid,
                 &insert_record_buf,
                 &mut append_hint,
+                &mut append_hint_page_valid,
                 &mut append_cell_buf,
                 &mut append_page_buf,
             )?;
@@ -477,7 +479,9 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     BtreeWriter::table(pager, root).insert_row(rowid, &insert_record_buf)?;
                 }
                 insert_index_entries(pager, &indexes, &resolved, Some(rowid), &def)?;
-                if explicit_rowid.is_none() && !allocator.auto {
+                // AUTOINCREMENT counters are advanced by candidate(); plain rowid
+                // allocators need commit() to advance the local base.
+                if explicit_rowid.is_none() && !def.autoincrement {
                     allocator.commit(rowid);
                 }
                 inserted = true;
