@@ -52,7 +52,9 @@ pub(in crate::exec) fn check_like_pattern(pattern: &str) -> Result<()> {
 
 /// Enforces the join bitmask width (`at most 64 tables in a join`).
 pub(in crate::exec) fn check_join_tables(from: &[TableRef]) -> Result<()> {
-    let count: usize = from.iter().map(table_ref_count).sum();
+    let count: usize = from
+        .iter()
+        .fold(0usize, |acc, t| acc.saturating_add(table_ref_count(t)));
     if count > MAX_JOIN_TABLES {
         return Err(Error::Message(format!(
             "at most {MAX_JOIN_TABLES} tables in a join"
@@ -63,7 +65,9 @@ pub(in crate::exec) fn check_join_tables(from: &[TableRef]) -> Result<()> {
 
 fn table_ref_count(table: &TableRef) -> usize {
     match &table.source {
-        TableSource::Join(tables) => tables.iter().map(table_ref_count).sum(),
+        TableSource::Join(tables) => tables
+            .iter()
+            .fold(0usize, |acc, t| acc.saturating_add(table_ref_count(t))),
         _ => 1,
     }
 }
