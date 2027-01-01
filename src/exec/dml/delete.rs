@@ -24,7 +24,23 @@ fn reject_schema_table_delete(schema: Option<&str>, table: &str) -> Result<()> {
     Ok(())
 }
 
+fn load_rowids(pager: &mut Pager, root: u32) -> Result<Vec<i64>> {
+    crate::storage::table::check_root_page(pager, root)?;
+    let mut rowids = Vec::new();
+    let mut cursor = crate::storage::btree::TableCursor::new(pager, root)?;
+    while let Some(row) = cursor.next_row_ref() {
+        let (rowid, _) = row?;
+        rowids.push(rowid);
+    }
+    Ok(rowids)
+}
+
+fn table_columns(def: &TableDef) -> Vec<String> {
+    def.columns.iter().map(|column| column.name.clone()).collect()
+}
+
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::redundant_else)]
 pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
     if delete.with.is_some() {
         let mut resolved = delete.clone();
@@ -41,7 +57,6 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
     if def.without_rowid {
         return execute_delete_without_rowid(pager, delete, root, &def);
     }
-    let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
     let filter = delete.filter.as_ref();
 
     let indexes = load_indexes(pager, &delete.table, &def)?;
@@ -80,6 +95,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
     let name = delete.alias.as_deref().unwrap_or(&delete.table);
     let mut returned = Vec::new();
     let mut rowid_hint: Option<u32> = None;
+    let columns = table_columns(&def);
     if reuse_snapshot {
         // Hot path: no BEFORE/AFTER triggers, no FK parent refs. The snapshot
         // is stable, so evaluate WHERE (if any) and delete in one pass without
@@ -88,10 +104,11 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         let has_change_hooks = pager.has_change_hooks();
         if filter.is_none() && !has_returning && !has_change_hooks && indexes.is_empty() {
             // Simplest bulk delete: no WHERE, no RETURNING, no hooks, no indexes.
+            let rowids = load_rowids(pager, root)?;
             let mut hint_page_valid = false;
             let mut deferred_dirty = false;
             let mut page_buf: Vec<u8> = Vec::new();
-            for (rowid, _) in rows {
+            for rowid in rowids {
                 let mut writer = BtreeWriter::table(pager, root);
                 writer.delete_row_with_hint_buf(
                     rowid,
@@ -109,7 +126,13 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                 &mut deferred_dirty,
                 &page_buf,
             )?;
+            finish(pager)?;
+            return Ok(QueryResult {
+                columns: returning_columns(&delete.returning, &columns),
+                rows: returned,
+            });
         } else {
+            let (_, rows) = load_rows_with_alias(pager, root, &def)?;
             let mut hint_page_valid = false;
             let mut deferred_dirty = false;
             let mut page_buf: Vec<u8> = Vec::new();
@@ -225,6 +248,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
     } else {
         let alias_index = def.columns.iter().position(|column| column.rowid_alias);
         let doomed: Vec<i64> = if let Some(filter) = filter {
+            let (_, rows) = load_rows_with_alias(pager, root, &def)?;
             let mut doomed = Vec::new();
             for (rowid, values) in rows {
                 let scope = [TableRow {
@@ -247,7 +271,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
             }
             doomed
         } else {
-            rows.into_iter().map(|(rowid, _)| rowid).collect()
+            load_rowids(pager, root)?
         };
         for rowid in doomed {
             // Re-read from the live table: an earlier row's trigger or FK

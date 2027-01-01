@@ -19,7 +19,11 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
     if def.without_rowid {
         return execute_update_without_rowid(pager, update, root, &def);
     }
-    let (columns, rows) = load_rows_with_alias(pager, root, &def)?;
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
     let alias_index = def.columns.iter().position(|column| column.rowid_alias);
     let filter = update.filter.as_ref();
 
@@ -95,9 +99,24 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         && !assigns_rowid;
 
     if simple_fast {
-        // Single-pass: evaluate WHERE once per snapshot row, then apply immediately.
+        // Single-pass: scan the table btree directly and evaluate/apply per row.
+        // We avoid the full decoded-row preload (load_rows_with_alias) used by the
+        // general path. Cursor borrow prevents interleaving scan+mutation, so we
+        // do one btree scan to collect raw payloads, then decode/evaluate/apply
+        // one row at a time without building an intermediate Vec of decoded rows.
         // Safe because no triggers/FK/REPLACE/RETURNING/indexes can observe or
         // mutate later rows, and rowid is not assigned.
+        crate::storage::table::check_root_page(pager, root)?;
+        let encoding = pager.header().text_encoding;
+        let mut raw_rows: Vec<(i64, Vec<u8>)> = Vec::new();
+        {
+            let mut cursor = crate::storage::btree::TableCursor::new(pager, root)?;
+            while let Some(row) = cursor.next_row_ref() {
+                let (rowid, payload) = row?;
+                raw_rows.push((rowid, payload.as_ref().to_vec()));
+            }
+        }
+
         let mut stored_layout_cache: Option<Vec<usize>> = None;
         let mut encode_serials: Vec<u64> = Vec::new();
         let mut encode_out: Vec<u8> = Vec::new();
@@ -105,7 +124,12 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         let mut hint_page_valid = false;
         let mut deferred_dirty = false;
         let mut page_buf: Vec<u8> = Vec::new();
-        for (rowid, values) in rows {
+        for (rowid, payload) in raw_rows {
+            let values = decode_row(
+                &def,
+                &crate::storage::record::parse_with(&payload, encoding)?,
+                Some(rowid),
+            )?;
             let scope = [TableRow {
                 name: target_name,
                 columns: &columns,
@@ -254,6 +278,11 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             columns: returning_columns(&update.returning, &columns),
             rows: returned,
         });
+    }
+
+    let mut rows: Vec<(i64, Vec<Value>)> = Vec::new();
+    for (rowid, fields) in crate::storage::table::scan(pager, root)? {
+        rows.push((rowid, decode_row(&def, &fields, Some(rowid))?));
     }
 
     let mut doomed: Vec<(i64, Option<usize>, Option<Vec<Value>>)> = Vec::new();
