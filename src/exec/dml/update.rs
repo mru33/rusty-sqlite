@@ -266,16 +266,8 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 &update.table,
                 new_rowid,
             );
-            if let Some(index) = alias_index {
-                new_values[index] = Value::Integer(new_rowid);
-            }
-            check_child_foreign_keys(
-                pager,
-                &update.table,
-                &def,
-                &new_values,
-                Some(&assigned_indices),
-            )?;
+            // Fast path requires !fk_referenced, so no child/parent FK actions apply.
+            let _ = (&new_values, &assigned_indices);
             continue;
         }
 
@@ -576,13 +568,15 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             &update.table,
             new_rowid,
         );
-        check_child_foreign_keys(
-            pager,
-            &update.table,
-            &def,
-            &resolved,
-            Some(&assigned_indices),
-        )?;
+        if fk_referenced {
+            check_child_foreign_keys(
+                pager,
+                &update.table,
+                &def,
+                &resolved,
+                Some(&assigned_indices),
+            )?;
+        }
         if fk_referenced {
             parent_foreign_key_actions(pager, &update.table, &def, &current, Some(&resolved))?;
         }
