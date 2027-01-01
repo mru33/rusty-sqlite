@@ -993,10 +993,10 @@ impl<'p> BtreeWriter<'p> {
                         Ok(LeafRowidUpdateOutcome::FoundNotInPlace) => {
                             // Preserve any deferred updates already in buffer before
                             // caller falls back to structural delete/insert paths.
-                            Self::flush_deferred_append_hint_page(
+                            Self::flush_deferred_append_hint_page_buf(
                                 self.pager,
                                 hint,
-                                *hint_page_valid,
+                                hint_page_valid,
                                 deferred_dirty,
                                 page_buf,
                             )?;
@@ -1009,19 +1009,19 @@ impl<'p> BtreeWriter<'p> {
                     }
                 }
                 // Buffer was valid but unusable for this operation; keep pager in sync.
-                Self::flush_deferred_append_hint_page(
+                Self::flush_deferred_append_hint_page_buf(
                     self.pager,
                     hint,
-                    *hint_page_valid,
+                    hint_page_valid,
                     deferred_dirty,
                     page_buf,
                 )?;
                 *hint_page_valid = false;
             } else {
-                Self::flush_deferred_append_hint_page(
+                Self::flush_deferred_append_hint_page_buf(
                     self.pager,
                     hint,
-                    *hint_page_valid,
+                    hint_page_valid,
                     deferred_dirty,
                     page_buf,
                 )?;
@@ -1063,10 +1063,10 @@ impl<'p> BtreeWriter<'p> {
         }
 
         // Normal descent fallback. Ensure any deferred hinted page is flushed first.
-        Self::flush_deferred_append_hint_page(
+        Self::flush_deferred_append_hint_page_buf(
             self.pager,
             hint,
-            *hint_page_valid,
+            hint_page_valid,
             deferred_dirty,
             page_buf,
         )?;
@@ -1232,12 +1232,12 @@ impl<'p> BtreeWriter<'p> {
             &mut page_buf,
         );
         // No deferred writes are produced by delete, but keep the invariant explicit.
-        let _ = Self::flush_deferred_append_hint_page(
+        let _ = Self::flush_deferred_append_hint_page_buf(
             self.pager,
             hint,
-            hint_page_valid,
+            &mut hint_page_valid,
             &mut deferred_dirty,
-            &page_buf,
+            &mut page_buf,
         );
         res
     }
@@ -1284,10 +1284,10 @@ impl<'p> BtreeWriter<'p> {
                         }
                         Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback) => {
                             // Correct leaf, but structural change needs full path.
-                            Self::flush_deferred_append_hint_page(
+                            Self::flush_deferred_append_hint_page_buf(
                                 self.pager,
                                 hint,
-                                *hint_page_valid,
+                                hint_page_valid,
                                 deferred_dirty,
                                 page_buf,
                             )?;
@@ -1306,20 +1306,20 @@ impl<'p> BtreeWriter<'p> {
                     }
                 }
                 // Buffer invalid for this use; flush any deferred dirty state defensively.
-                Self::flush_deferred_append_hint_page(
+                Self::flush_deferred_append_hint_page_buf(
                     self.pager,
                     hint,
-                    *hint_page_valid,
+                    hint_page_valid,
                     deferred_dirty,
                     page_buf,
                 )?;
                 *hint_page_valid = false;
                 *deferred_dirty = false;
             } else {
-                Self::flush_deferred_append_hint_page(
+                Self::flush_deferred_append_hint_page_buf(
                     self.pager,
                     hint,
-                    *hint_page_valid,
+                    hint_page_valid,
                     deferred_dirty,
                     page_buf,
                 )?;
@@ -1370,10 +1370,10 @@ impl<'p> BtreeWriter<'p> {
             *deferred_dirty = false;
         }
 
-        Self::flush_deferred_append_hint_page(
+        Self::flush_deferred_append_hint_page_buf(
             self.pager,
             hint,
-            *hint_page_valid,
+            hint_page_valid,
             deferred_dirty,
             page_buf,
         )?;
@@ -1671,7 +1671,7 @@ impl<'p> BtreeWriter<'p> {
             cell_buf,
             page_buf,
         )?;
-        Self::flush_deferred_append_hint_page(pager, hint, *hint_page_valid, &mut deferred_dirty, page_buf)
+        Self::flush_deferred_append_hint_page_buf(pager, hint, hint_page_valid, &mut deferred_dirty, page_buf)
     }
 
     /// Flushes a hinted leaf page buffer to the pager if a deferred append
@@ -1697,8 +1697,42 @@ impl<'p> BtreeWriter<'p> {
             *deferred_dirty = false;
             return Ok(());
         }
-        pager.write_page(leaf_pgno, page_buf)?;
+        // Compat slice API: cannot swap without ownership, so copy into a
+        // temporary buffer. Hot paths should use `flush_deferred_append_hint_page_buf`.
+        let mut buf = page_buf.to_vec();
+        pager.write_page_from_buf(leaf_pgno, &mut buf)?;
         *deferred_dirty = false;
+        Ok(())
+    }
+
+    /// Flushes a hinted leaf page buffer to the pager if a deferred append
+    /// left it dirty, swapping buffers when possible to avoid a 4KB copy.
+    ///
+    /// On a successful flush the page buffer contents become stale and
+    /// `hint_page_valid` is cleared.
+    pub fn flush_deferred_append_hint_page_buf(
+        pager: &mut Pager,
+        hint: &Option<u32>,
+        hint_page_valid: &mut bool,
+        deferred_dirty: &mut bool,
+        page_buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        if !*deferred_dirty {
+            return Ok(());
+        }
+        let Some(leaf_pgno) = *hint else {
+            *deferred_dirty = false;
+            *hint_page_valid = false;
+            return Ok(());
+        };
+        if !*hint_page_valid || page_buf.len() != pager.header().page_size as usize {
+            *deferred_dirty = false;
+            *hint_page_valid = false;
+            return Ok(());
+        }
+        pager.write_page_from_buf(leaf_pgno, page_buf)?;
+        *deferred_dirty = false;
+        *hint_page_valid = false;
         Ok(())
     }
 
@@ -1801,10 +1835,10 @@ impl<'p> BtreeWriter<'p> {
                         Ok(false) => {
                             // Cannot append in place; make pager see current
                             // buffered state before normal fallback reads.
-                            Self::flush_deferred_append_hint_page(
+                            Self::flush_deferred_append_hint_page_buf(
                                 pager,
                                 hint,
-                                *hint_page_valid,
+                                hint_page_valid,
                                 deferred_dirty,
                                 page_buf,
                             )?;
@@ -1814,10 +1848,10 @@ impl<'p> BtreeWriter<'p> {
                         Err(e) => {
                             // Keep pager consistent with any buffered state
                             // before surfacing the error.
-                            let _ = Self::flush_deferred_append_hint_page(
+                            let _ = Self::flush_deferred_append_hint_page_buf(
                                 pager,
                                 hint,
-                                *hint_page_valid,
+                                hint_page_valid,
                                 deferred_dirty,
                                 page_buf,
                             );
@@ -1827,10 +1861,10 @@ impl<'p> BtreeWriter<'p> {
                         }
                     }
                 } else {
-                    Self::flush_deferred_append_hint_page(
+                    Self::flush_deferred_append_hint_page_buf(
                         pager,
                         hint,
-                        *hint_page_valid,
+                        hint_page_valid,
                         deferred_dirty,
                         page_buf,
                     )?;
@@ -1840,10 +1874,10 @@ impl<'p> BtreeWriter<'p> {
             } else {
                 // Buffer is not valid for this hint; flush any stale deferred
                 // state defensively, then reload.
-                Self::flush_deferred_append_hint_page(
+                Self::flush_deferred_append_hint_page_buf(
                     pager,
                     hint,
-                    *hint_page_valid,
+                    hint_page_valid,
                     deferred_dirty,
                     page_buf,
                 )?;
@@ -1896,10 +1930,10 @@ impl<'p> BtreeWriter<'p> {
                 // Stale/unreadable hint: fall back to normal append path below.
             }
         } else {
-            Self::flush_deferred_append_hint_page(
+            Self::flush_deferred_append_hint_page_buf(
                 pager,
                 hint,
-                *hint_page_valid,
+                hint_page_valid,
                 deferred_dirty,
                 page_buf,
             )?;
@@ -1908,7 +1942,7 @@ impl<'p> BtreeWriter<'p> {
         }
 
         // Normal append path. Ensure any deferred hinted page is visible first.
-        Self::flush_deferred_append_hint_page(pager, hint, *hint_page_valid, deferred_dirty, page_buf)?;
+        Self::flush_deferred_append_hint_page_buf(pager, hint, hint_page_valid, deferred_dirty, page_buf)?;
         *hint_page_valid = false;
         *leaf_state = None;
         let mut writer = BtreeWriter::table(pager, root);

@@ -71,6 +71,16 @@ fn insert_input_rows(
                 }
                 out.push(values);
             }
+            if let Some(first) = out.first()
+                && first.len() != expected
+            {
+                return Err(width_error(
+                    &insert_target_name(insert),
+                    expected,
+                    first.len(),
+                    !insert.columns.is_empty(),
+                ));
+            }
             Ok(out)
         }
         InsertSource::Select(query) => {
@@ -83,8 +93,7 @@ fn insert_input_rows(
                     !insert.columns.is_empty(),
                 ));
             }
-            let QueryResult { rows, .. } = result;
-            Ok(rows)
+            Ok(result.rows)
         }
         InsertSource::DefaultValues => Ok(vec![Vec::new()]),
     }
@@ -161,12 +170,6 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     }
     let affinities = column_affinities(&def);
     let collations = column_collations(pager, &def)?;
-    let columns: Vec<String> = def
-        .columns
-        .iter()
-        .map(|column| column.name.clone())
-        .collect();
-
     let mut allocator = RowidAllocator::new(pager, root, &def, &table_name)?;
     let indexes = load_indexes(pager, &table_name, &def)?;
 
@@ -225,7 +228,6 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         && def.foreign_keys.is_empty()
         && !def.strict
         && !pager.foreign_keys();
-    let mut returned = Vec::new();
     let mut append_hint: Option<u32> = None;
     let mut append_hint_page_valid = false;
     let mut append_hint_dirty = false;
@@ -238,19 +240,10 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let text_encoding = pager.header().text_encoding;
     let has_change_hooks = pager.has_change_hooks();
     let autoincrement = def.autoincrement;
-    let skip_row_width_check = matches!(insert.source, InsertSource::Select(_));
     let any_non_blob_affinity = affinities.iter().any(|a| *a != Affinity::Blob);
 
     if simple_insert_fast_path && direct_map && alias_index.is_none() && !has_change_hooks {
         for row in input_rows {
-            if !skip_row_width_check && row.len() != target_indices.len() {
-                return Err(width_error(
-                    &insert_target_name(insert),
-                    target_indices.len(),
-                    row.len(),
-                    !insert.columns.is_empty(),
-                ));
-            }
             let mut values = row;
             if any_non_blob_affinity {
                 for (index, value) in values.iter_mut().enumerate() {
@@ -295,20 +288,19 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         )?;
         finish(pager)?;
         return Ok(QueryResult {
-            columns: returning_columns(&insert.returning, &columns),
-            rows: returned,
+            columns: Vec::new(),
+            rows: Vec::new(),
         });
     }
 
+    let columns: Vec<String> = def
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    let mut returned = Vec::new();
+
     for row in input_rows {
-        if !skip_row_width_check && row.len() != target_indices.len() {
-            return Err(width_error(
-                &insert_target_name(insert),
-                target_indices.len(),
-                row.len(),
-                !insert.columns.is_empty(),
-            ));
-        }
 
         let mut explicit_rowid = None;
         let mut values = if direct_map {
@@ -872,14 +864,6 @@ pub(in crate::exec) fn execute_insert_view(
 
     let mut returned = Vec::new();
     for row in input_rows {
-        if row.len() != target_indices.len() {
-            return Err(width_error(
-                &insert_target_name(insert),
-                target_indices.len(),
-                row.len(),
-                !insert.columns.is_empty(),
-            ));
-        }
         let mut values = vec![Value::Null; columns.len()];
         // A column named twice keeps its first value, like a table insert.
         let mut assigned = vec![false; columns.len()];

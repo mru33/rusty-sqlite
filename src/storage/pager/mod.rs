@@ -1116,6 +1116,24 @@ impl Pager {
     /// in place (for example because a savepoint snapshot still shares it),
     /// this falls back to copying semantics and leaves `data` usable.
     pub fn write_page_swap(&mut self, page_number: u32, data: &mut Vec<u8>) -> Result<()> {
+        self.write_page_from_buf(page_number, data)
+    }
+
+    /// Stages a page write from a mutable owned buffer.
+    ///
+    /// When the target page is already dirty and uniquely owned by this pager,
+    /// the buffers are swapped so no page bytes are copied. On swap, `data` is
+    /// left with the previous cached buffer contents (stale but reusable).
+    ///
+    /// If the page is cached but cannot be swapped in place (for example
+    /// because a savepoint snapshot still shares it), this copies the new
+    /// bytes into the cache and leaves `data` unchanged.
+    ///
+    /// For a non-dirty page, the original is journaled first. If that page is
+    /// already cached and uniquely owned, the buffers are swapped; otherwise
+    /// the owned buffer is installed and `data` is replaced with an empty
+    /// buffer.
+    pub fn write_page_from_buf(&mut self, page_number: u32, data: &mut Vec<u8>) -> Result<()> {
         self.validate_write(page_number, data.len())?;
 
         if self.dirty.contains(&page_number) {
@@ -1139,8 +1157,14 @@ impl Pager {
         self.journal_new_dirty_page(page_number)?;
         self.cache_writes += 1;
         self.dirty.insert(page_number);
-        let owned = std::mem::take(data);
-        self.insert_cached(page_number, PageData::from_owned(owned));
+        if let Some(slot) = self.cache.get_mut(&page_number) {
+            if !slot.swap_full_buffer(data) {
+                slot.replace_owned(data.clone());
+            }
+        } else {
+            let owned = std::mem::take(data);
+            self.insert_cached(page_number, PageData::from_owned(owned));
+        }
         Ok(())
     }
 
