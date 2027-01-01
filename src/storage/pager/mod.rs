@@ -1040,7 +1040,8 @@ impl Pager {
                 if !slot.update_in_place(data) {
                     slot.replace_owned(data.to_vec());
                 }
-                self.touch_cached(page_number);
+                // Dirty pages are never evicted, so touching the clock ref is
+                // unnecessary work on this hot path.
             } else {
                 // Defensive: dirty pages are not evictable, but keep maps in step.
                 self.insert_cached(page_number, PageData::from_owned(data.to_vec()));
@@ -1048,8 +1049,8 @@ impl Pager {
             return Ok(());
         }
 
-        let data = data.to_vec();
         self.journal_new_dirty_page(page_number)?;
+        let data = data.to_vec();
         self.cache_writes += 1;
         self.dirty.insert(page_number);
         self.insert_cached(page_number, PageData::from_owned(data));
@@ -1064,7 +1065,8 @@ impl Pager {
             self.cache_writes += 1;
             if let Some(slot) = self.cache.get_mut(&page_number) {
                 slot.replace_owned(data);
-                self.touch_cached(page_number);
+                // Dirty pages are never evicted, so touching the clock ref is
+                // unnecessary work on this hot path.
             } else {
                 // Defensive: dirty pages are not evictable, but keep maps in step.
                 self.insert_cached(page_number, PageData::from_owned(data));
@@ -1129,7 +1131,7 @@ impl Pager {
                 ));
             }
             // Reused pages may still hold old rows; never expose them.
-            self.write_page(page, &vec![0u8; self.header.page_size as usize])?;
+            self.write_page_owned(page, vec![0u8; self.header.page_size as usize])?;
             return Ok(page);
         }
         let mut page_number = self
@@ -1140,7 +1142,7 @@ impl Pager {
             // The new page is where a pointer-map page belongs: materialize
             // it and hand out the page after it.
             self.db_size_pages = page_number;
-            self.write_page(page_number, &vec![0u8; self.header.page_size as usize])?;
+            self.write_page_owned(page_number, vec![0u8; self.header.page_size as usize])?;
             page_number = self
                 .db_size_pages
                 .checked_add(1)
@@ -1153,7 +1155,7 @@ impl Pager {
         if page_number == 1 {
             return Err(Error::InvalidDatabase("cannot allocate page 1"));
         }
-        self.write_page(page_number, &vec![0u8; self.header.page_size as usize])?;
+        self.write_page_owned(page_number, vec![0u8; self.header.page_size as usize])?;
         Ok(page_number)
     }
 
@@ -1176,7 +1178,7 @@ impl Pager {
         if count > 0 {
             let leaf = be_u32(&trunk, 8 + (count - 1) * 4);
             trunk[4..8].copy_from_slice(&(count as u32 - 1).to_be_bytes());
-            self.write_page(trunk_number, &trunk)?;
+            self.write_page_owned(trunk_number, trunk)?;
             self.header.freelist_pages -= 1;
             Ok(Some(leaf))
         } else {
@@ -1242,7 +1244,7 @@ impl Pager {
         // cannot be read back from the file. The freelist metadata that may
         // be written into it below is not secret.
         if self.settings.secure_delete != 0 {
-            self.write_page(page_number, &vec![0u8; self.header.page_size as usize])?;
+            self.write_page_owned(page_number, vec![0u8; self.header.page_size as usize])?;
         }
         let max_entries = self.header.usable_size() as usize / 4 - 2;
 
@@ -1254,7 +1256,7 @@ impl Pager {
                 let offset = 8 + count * 4;
                 trunk[offset..offset + 4].copy_from_slice(&page_number.to_be_bytes());
                 trunk[4..8].copy_from_slice(&(count as u32 + 1).to_be_bytes());
-                self.write_page(trunk_number, &trunk)?;
+                self.write_page_owned(trunk_number, trunk)?;
                 self.header.freelist_pages += 1;
                 return Ok(());
             }
@@ -1264,7 +1266,7 @@ impl Pager {
         let mut page = vec![0u8; self.header.page_size as usize];
         page[0..4].copy_from_slice(&self.header.freelist_trunk.to_be_bytes());
         page[4..8].copy_from_slice(&0u32.to_be_bytes());
-        self.write_page(page_number, &page)?;
+        self.write_page_owned(page_number, page)?;
         self.header.freelist_trunk = page_number;
         self.header.freelist_pages += 1;
         Ok(())

@@ -30,6 +30,17 @@ pub enum TreeKind {
     Index,
 }
 
+/// Cached mutable state for a hinted append leaf page.
+///
+/// Used by the sequential bulk-insert fast path to avoid reparsing the page
+/// header on every row when appending to the same non-fragmented leaf.
+#[derive(Debug, Clone, Copy)]
+pub struct AppendLeafState {
+    pub n_cells: usize,
+    pub content_start: usize,
+    pub header_offset: usize,
+}
+
 impl TreeKind {
     fn leaf(self) -> u8 {
         match self {
@@ -415,33 +426,46 @@ fn patch_append_table_leaf_page_trusted(
     new_cell: &[u8],
     usable: u32,
 ) -> Result<bool> {
+    let mut state = AppendLeafState {
+        n_cells: header.n_cells,
+        content_start: header.content_start,
+        header_offset: header.header_offset,
+    };
+    patch_append_table_leaf_page_trusted_with_state(page, &mut state, new_cell, usable)
+}
+
+fn patch_append_table_leaf_page_trusted_with_state(
+    page: &mut [u8],
+    state: &mut AppendLeafState,
+    new_cell: &[u8],
+    usable: u32,
+) -> Result<bool> {
     let usable_usize = usable as usize;
     let header_size = 8usize;
-    let n_cells = header.n_cells;
+    let n_cells = state.n_cells;
+    let header_offset = state.header_offset;
+    let content_start = state.content_start;
 
     let new_space = cell_space(new_cell);
-    let new_ptr_array_end = header.header_offset + header_size + (n_cells + 1) * 2;
-    if new_ptr_array_end > header.content_start {
+    let new_ptr_array_end = header_offset + header_size + (n_cells + 1) * 2;
+    if new_ptr_array_end > content_start {
         return Ok(false);
     }
-    let new_content_start = header.content_start.saturating_sub(new_space);
+    let new_content_start = content_start.saturating_sub(new_space);
     if new_content_start < new_ptr_array_end || new_content_start > usable_usize {
         return Ok(false);
     }
 
-    // All eligibility checks passed: patch the page in place.
     let new_n_cells = u16::try_from(n_cells + 1)
         .map_err(|_| Error::InvalidDatabase("cell count overflow"))?;
-    page[header.header_offset + 3..header.header_offset + 5]
-        .copy_from_slice(&new_n_cells.to_be_bytes());
+    page[header_offset + 3..header_offset + 5].copy_from_slice(&new_n_cells.to_be_bytes());
     let encoded_start = if new_content_start == 65536 {
         0u16
     } else {
         u16::try_from(new_content_start)
             .map_err(|_| Error::InvalidDatabase("content start overflow"))?
     };
-    page[header.header_offset + 5..header.header_offset + 7]
-        .copy_from_slice(&encoded_start.to_be_bytes());
+    page[header_offset + 5..header_offset + 7].copy_from_slice(&encoded_start.to_be_bytes());
     let cell_end = new_content_start + new_space;
     if cell_end > usable_usize {
         return Ok(false);
@@ -452,8 +476,11 @@ fn patch_append_table_leaf_page_trusted(
     }
     let pointer = u16::try_from(new_content_start)
         .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
-    let pointer_offset = header.header_offset + header_size + n_cells * 2;
+    let pointer_offset = header_offset + header_size + n_cells * 2;
     page[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
+
+    state.n_cells = n_cells + 1;
+    state.content_start = new_content_start;
     Ok(true)
 }
 
@@ -1194,6 +1221,37 @@ impl<'p> BtreeWriter<'p> {
         cell_buf: &mut Vec<u8>,
         page_buf: &mut Vec<u8>,
     ) -> Result<()> {
+        let mut leaf_state = None;
+        Self::append_row_with_hint_buf_cached_deferred_with_state(
+            pager,
+            root,
+            rowid,
+            payload,
+            hint,
+            hint_page_valid,
+            deferred_dirty,
+            &mut leaf_state,
+            cell_buf,
+            page_buf,
+        )
+    }
+
+    /// Like [`Self::append_row_with_hint_buf_cached_deferred`], but keeps
+    /// parsed append-leaf state across rows to avoid reparsing the hinted leaf
+    /// page header on the trusted sequential fast path.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::single_match_else)]
+    pub fn append_row_with_hint_buf_cached_deferred_with_state(
+        pager: &mut Pager,
+        root: u32,
+        rowid: i64,
+        payload: &[u8],
+        hint: &mut Option<u32>,
+        hint_page_valid: &mut bool,
+        deferred_dirty: &mut bool,
+        leaf_state: &mut Option<AppendLeafState>,
+        cell_buf: &mut Vec<u8>,
+        page_buf: &mut Vec<u8>,
+    ) -> Result<()> {
         let usable = pager.header().usable_size();
         let page_size = pager.header().page_size as usize;
         build_table_leaf_cell_into(pager, rowid, payload, usable, cell_buf)?;
@@ -1203,9 +1261,36 @@ impl<'p> BtreeWriter<'p> {
                 // Fast path: reuse cached page buffer (no pager read / memcpy).
                 // The caller contract guarantees sequential strictly increasing rowids,
                 // so we can skip reading/comparing the last rowid on this trusted path.
-                match PageHeader::parse(page_buf, leaf_pgno) {
-                    Ok(header) => {
-                        if header.kind != PAGE_LEAF_TABLE || header.first_freeblock != 0 {
+                if leaf_state.is_none() {
+                    match PageHeader::parse(page_buf, leaf_pgno) {
+                        Ok(header)
+                            if header.kind == PAGE_LEAF_TABLE && header.first_freeblock == 0 =>
+                        {
+                            *leaf_state = Some(AppendLeafState {
+                                n_cells: header.n_cells,
+                                content_start: header.content_start,
+                                header_offset: header.header_offset,
+                            });
+                        }
+                        Ok(_) | Err(_) => {
+                            *leaf_state = None;
+                        }
+                    }
+                }
+
+                if let Some(state) = leaf_state.as_mut() {
+                    match patch_append_table_leaf_page_trusted_with_state(
+                        page_buf, state, cell_buf, usable,
+                    ) {
+                        Ok(true) => {
+                            // In-place append succeeded; buffer is current but
+                            // pager write is deferred until flush/fallback.
+                            *deferred_dirty = true;
+                            return Ok(());
+                        }
+                        Ok(false) => {
+                            // Cannot append in place; make pager see current
+                            // buffered state before normal fallback reads.
                             Self::flush_deferred_append_hint_page(
                                 pager,
                                 hint,
@@ -1214,57 +1299,33 @@ impl<'p> BtreeWriter<'p> {
                                 page_buf,
                             )?;
                             *hint_page_valid = false;
-                        } else {
-                            match patch_append_table_leaf_page_trusted(
+                            *leaf_state = None;
+                        }
+                        Err(e) => {
+                            // Keep pager consistent with any buffered state
+                            // before surfacing the error.
+                            let _ = Self::flush_deferred_append_hint_page(
+                                pager,
+                                hint,
+                                *hint_page_valid,
+                                deferred_dirty,
                                 page_buf,
-                                &header,
-                                cell_buf,
-                                usable,
-                            ) {
-                                Ok(true) => {
-                                    // In-place append succeeded; buffer is current but
-                                    // pager write is deferred until flush/fallback.
-                                    *deferred_dirty = true;
-                                    return Ok(());
-                                }
-                                Ok(false) => {
-                                    // Cannot append in place; make pager see current
-                                    // buffered state before normal fallback reads.
-                                    Self::flush_deferred_append_hint_page(
-                                        pager,
-                                        hint,
-                                        *hint_page_valid,
-                                        deferred_dirty,
-                                        page_buf,
-                                    )?;
-                                    *hint_page_valid = false;
-                                }
-                                Err(e) => {
-                                    // Keep pager consistent with any buffered state
-                                    // before surfacing the error.
-                                    let _ = Self::flush_deferred_append_hint_page(
-                                        pager,
-                                        hint,
-                                        *hint_page_valid,
-                                        deferred_dirty,
-                                        page_buf,
-                                    );
-                                    *hint_page_valid = false;
-                                    return Err(e);
-                                }
-                            }
+                            );
+                            *hint_page_valid = false;
+                            *leaf_state = None;
+                            return Err(e);
                         }
                     }
-                    Err(_) => {
-                        Self::flush_deferred_append_hint_page(
-                            pager,
-                            hint,
-                            *hint_page_valid,
-                            deferred_dirty,
-                            page_buf,
-                        )?;
-                        *hint_page_valid = false;
-                    }
+                } else {
+                    Self::flush_deferred_append_hint_page(
+                        pager,
+                        hint,
+                        *hint_page_valid,
+                        deferred_dirty,
+                        page_buf,
+                    )?;
+                    *hint_page_valid = false;
+                    *leaf_state = None;
                 }
             } else {
                 // Buffer is not valid for this hint; flush any stale deferred
@@ -1277,6 +1338,7 @@ impl<'p> BtreeWriter<'p> {
                     page_buf,
                 )?;
                 *hint_page_valid = false;
+                *leaf_state = None;
                 if let Ok(page) = pager.read_page(leaf_pgno) {
                     page_buf.clear();
                     page_buf.extend_from_slice(&page);
@@ -1293,19 +1355,33 @@ impl<'p> BtreeWriter<'p> {
                                 Ok(true) => {
                                     *hint_page_valid = true;
                                     *deferred_dirty = true;
+                                    *leaf_state = PageHeader::parse(page_buf, leaf_pgno)
+                                        .ok()
+                                        .and_then(|h2| {
+                                            (h2.kind == PAGE_LEAF_TABLE
+                                                && h2.first_freeblock == 0)
+                                                .then_some(AppendLeafState {
+                                                    n_cells: h2.n_cells,
+                                                    content_start: h2.content_start,
+                                                    header_offset: h2.header_offset,
+                                                })
+                                        });
                                     return Ok(());
                                 }
                                 Ok(false) => {
                                     *hint_page_valid = false;
+                                    *leaf_state = None;
                                 }
                                 Err(e) => {
                                     *hint_page_valid = false;
+                                    *leaf_state = None;
                                     return Err(e);
                                 }
                             }
                         }
                         Err(_) => {
                             *hint_page_valid = false;
+                            *leaf_state = None;
                         }
                     }
                 }
@@ -1320,11 +1396,13 @@ impl<'p> BtreeWriter<'p> {
                 page_buf,
             )?;
             *hint_page_valid = false;
+            *leaf_state = None;
         }
 
         // Normal append path. Ensure any deferred hinted page is visible first.
         Self::flush_deferred_append_hint_page(pager, hint, *hint_page_valid, deferred_dirty, page_buf)?;
         *hint_page_valid = false;
+        *leaf_state = None;
         let mut writer = BtreeWriter::table(pager, root);
         let (path, mut page) = writer.find_rightmost_leaf()?;
         let header = PageHeader::parse(&page, path.leaf)?;
@@ -1345,6 +1423,15 @@ impl<'p> BtreeWriter<'p> {
             page_buf.extend_from_slice(&page);
             *hint_page_valid = true;
             *deferred_dirty = false;
+            if let Ok(h2) = PageHeader::parse(page_buf, path.leaf) {
+                *leaf_state = Some(AppendLeafState {
+                    n_cells: h2.n_cells,
+                    content_start: h2.content_start,
+                    header_offset: h2.header_offset,
+                });
+            } else {
+                *leaf_state = None;
+            }
             return Ok(());
         }
 
@@ -1357,6 +1444,7 @@ impl<'p> BtreeWriter<'p> {
         // finish_insert may have split/rebalanced; cached leaf buffer is not valid.
         *hint_page_valid = false;
         *deferred_dirty = false;
+        *leaf_state = None;
         page_buf.clear();
         Ok(())
     }

@@ -202,6 +202,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let mut append_hint: Option<u32> = None;
     let mut append_hint_page_valid = false;
     let mut append_hint_dirty = false;
+    let mut append_leaf_state: Option<crate::storage::btree_write::AppendLeafState> = None;
     let mut append_cell_buf = Vec::new();
     let mut append_page_buf = Vec::new();
     let mut insert_record_buf = Vec::new();
@@ -209,6 +210,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let insert_layout = stored_layout(&def);
     let text_encoding = pager.header().text_encoding;
     let has_change_hooks = pager.has_change_hooks();
+    let autoincrement = def.autoincrement;
 
     let direct_map = target_indices.len() == def.columns.len()
         && target_indices
@@ -309,28 +311,57 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
         if simple_insert_fast_path && explicit_rowid.is_none() {
             let rowid = allocator.candidate(pager, root)?;
-            if has_change_hooks {
-                if let Some(index) = alias_index {
-                    let prev = std::mem::replace(&mut values[index], Value::Integer(rowid));
-                    pager.notify_preupdate(
-                        crate::storage::pager::ChangeOp::Insert,
-                        &table_name,
-                        rowid,
-                        rowid,
-                        None,
-                        Some(&values),
-                    );
-                    values[index] = prev;
-                } else {
-                    pager.notify_preupdate(
-                        crate::storage::pager::ChangeOp::Insert,
-                        &table_name,
-                        rowid,
-                        rowid,
-                        None,
-                        Some(&values),
-                    );
+            if !has_change_hooks {
+                // Common bulk-insert case (no hooks): keep the hot path tight.
+                encode_stored_into(
+                    &values,
+                    &insert_layout,
+                    text_encoding,
+                    &mut insert_serial_scratch,
+                    &mut insert_record_buf,
+                );
+                BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                    pager,
+                    root,
+                    rowid,
+                    &insert_record_buf,
+                    &mut append_hint,
+                    &mut append_hint_page_valid,
+                    &mut append_hint_dirty,
+                    &mut append_leaf_state,
+                    &mut append_cell_buf,
+                    &mut append_page_buf,
+                )?;
+                // AUTOINCREMENT counters are advanced by candidate(); plain rowid
+                // allocators need commit() to advance the local base.
+                if !autoincrement {
+                    allocator.commit(rowid);
                 }
+                eval::record_row_change();
+                eval::record_last_insert(rowid);
+                continue;
+            }
+
+            if let Some(index) = alias_index {
+                let prev = std::mem::replace(&mut values[index], Value::Integer(rowid));
+                pager.notify_preupdate(
+                    crate::storage::pager::ChangeOp::Insert,
+                    &table_name,
+                    rowid,
+                    rowid,
+                    None,
+                    Some(&values),
+                );
+                values[index] = prev;
+            } else {
+                pager.notify_preupdate(
+                    crate::storage::pager::ChangeOp::Insert,
+                    &table_name,
+                    rowid,
+                    rowid,
+                    None,
+                    Some(&values),
+                );
             }
             encode_stored_into(
                 &values,
@@ -339,7 +370,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 &mut insert_serial_scratch,
                 &mut insert_record_buf,
             );
-            BtreeWriter::append_row_with_hint_buf_cached_deferred(
+            BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
                 pager,
                 root,
                 rowid,
@@ -347,18 +378,15 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 &mut append_hint,
                 &mut append_hint_page_valid,
                 &mut append_hint_dirty,
+                &mut append_leaf_state,
                 &mut append_cell_buf,
                 &mut append_page_buf,
             )?;
-            // AUTOINCREMENT counters are advanced by candidate(); plain rowid
-            // allocators need commit() to advance the local base.
-            if !def.autoincrement {
+            if !autoincrement {
                 allocator.commit(rowid);
             }
             eval::record_row_change();
-            if has_change_hooks {
-                pager.notify_update(crate::storage::pager::ChangeOp::Insert, &table_name, rowid);
-            }
+            pager.notify_update(crate::storage::pager::ChangeOp::Insert, &table_name, rowid);
             eval::record_last_insert(rowid);
             continue;
         }

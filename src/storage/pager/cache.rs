@@ -69,7 +69,9 @@ const READAHEAD_PAGES: usize = 64;
 impl Pager {
     /// Marks a cached page as recently used.
     pub(super) fn touch_cached(&mut self, page_number: u32) {
-        if let Some(referenced) = self.cache_ref.get_mut(&page_number) {
+        if let Some(referenced) = self.cache_ref.get_mut(&page_number)
+            && !*referenced
+        {
             *referenced = true;
         }
     }
