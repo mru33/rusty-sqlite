@@ -1853,21 +1853,57 @@ impl KeylessRawFold {
         let ops = &aggregate.agg_ops;
         let accumulators = &mut aggregate.accumulators;
         for (agg_index, op) in ops.iter().enumerate() {
+            let Some(column) = accumulators.get_mut(agg_index) else {
+                return Err(Error::Message(
+                    "keyless raw fold aggregate mismatch".to_owned(),
+                ));
+            };
             match op {
-                ValueExpr::Star => match &mut accumulators[agg_index] {
-                    AccumulatorColumn::Count(counts) => counts[0] = self.rows,
-                    _ => unreachable!("keyless raw plan only has count(*) stars"),
+                ValueExpr::Star => match column {
+                    AccumulatorColumn::Count(counts) => {
+                        let Some(count) = counts.get_mut(0) else {
+                            return Err(Error::Message(
+                                "keyless raw fold missing group".to_owned(),
+                            ));
+                        };
+                        *count = self.rows;
+                    }
+                    _ => {
+                        return Err(Error::Message(
+                            "keyless raw fold aggregate mismatch".to_owned(),
+                        ));
+                    }
                 },
-                ValueExpr::Column(_) => match &mut accumulators[agg_index] {
-                    AccumulatorColumn::Count(counts) => counts[0] = self.non_null,
+                ValueExpr::Column(_) => match column {
+                    AccumulatorColumn::Count(counts) => {
+                        let Some(count) = counts.get_mut(0) else {
+                            return Err(Error::Message(
+                                "keyless raw fold missing group".to_owned(),
+                            ));
+                        };
+                        *count = self.non_null;
+                    }
                     AccumulatorColumn::Sum(states)
                     | AccumulatorColumn::Avg(states)
                     | AccumulatorColumn::Total(states) => {
-                        states[0] = self.sum.clone();
+                        let Some(state) = states.get_mut(0) else {
+                            return Err(Error::Message(
+                                "keyless raw fold missing group".to_owned(),
+                            ));
+                        };
+                        *state = self.sum.clone();
                     }
-                    _ => unreachable!("keyless raw plan only has count/sum/avg/total"),
+                    _ => {
+                        return Err(Error::Message(
+                            "keyless raw fold aggregate mismatch".to_owned(),
+                        ));
+                    }
                 },
-                _ => unreachable!("keyless raw plan only has star or direct column ops"),
+                _ => {
+                    return Err(Error::Message(
+                        "keyless raw fold aggregate mismatch".to_owned(),
+                    ));
+                }
             }
         }
         Ok(())
