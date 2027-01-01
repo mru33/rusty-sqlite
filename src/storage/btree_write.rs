@@ -356,8 +356,16 @@ fn build_table_leaf_cell_into(
     Ok(())
 }
 
-fn try_append_table_leaf_page(
-    pager: &mut Pager,
+/// Patches a table leaf page buffer to append `new_cell` for `new_rowid`.
+///
+/// On success, `page` is updated in place but is NOT written to the pager.
+/// The caller is responsible for persisting the page via the pager when
+/// appropriate. This allows batching multiple sequential appends into the
+/// same leaf buffer before a single pager write.
+///
+/// Returns `Ok(true)` when the append was applied, or `Ok(false)` when the
+/// caller must use the normal structural insert path.
+fn patch_append_table_leaf_page(
     leaf: u32,
     page: &mut [u8],
     header: &PageHeader,
@@ -365,6 +373,7 @@ fn try_append_table_leaf_page(
     new_cell: &[u8],
     usable: u32,
 ) -> Result<bool> {
+    let _ = leaf;
     if header.kind != PAGE_LEAF_TABLE {
         return Ok(false);
     }
@@ -430,16 +439,21 @@ fn try_append_table_leaf_page(
         .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
     let pointer_offset = header.header_offset + header_size + n_cells * 2;
     page[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
+    Ok(true)
+}
 
-    // Defensive: ensure the page still parses as valid after our edit.
-    let parsed = PageHeader::parse(page, leaf)?;
-    if parsed.n_cells != n_cells + 1
-        || parsed.first_freeblock != 0
-        || parsed.content_start != new_content_start
-    {
-        return Err(Error::InvalidDatabase("internal b-tree page construction error"));
+fn try_append_table_leaf_page(
+    pager: &mut Pager,
+    leaf: u32,
+    page: &mut [u8],
+    header: &PageHeader,
+    new_rowid: i64,
+    new_cell: &[u8],
+    usable: u32,
+) -> Result<bool> {
+    if !patch_append_table_leaf_page(leaf, page, header, new_rowid, new_cell, usable)? {
+        return Ok(false);
     }
-
     pager.write_page(leaf, page)?;
     Ok(true)
 }
@@ -1093,6 +1107,78 @@ impl<'p> BtreeWriter<'p> {
         cell_buf: &mut Vec<u8>,
         page_buf: &mut Vec<u8>,
     ) -> Result<()> {
+        let mut deferred_dirty = false;
+        Self::append_row_with_hint_buf_cached_deferred(
+            pager,
+            root,
+            rowid,
+            payload,
+            hint,
+            hint_page_valid,
+            &mut deferred_dirty,
+            cell_buf,
+            page_buf,
+        )?;
+        Self::flush_deferred_append_hint_page(pager, hint, *hint_page_valid, &mut deferred_dirty, page_buf)
+    }
+
+    /// Flushes a hinted leaf page buffer to the pager if a deferred append
+    /// left it dirty.
+    ///
+    /// This is a no-op unless `deferred_dirty` is true and `hint_page_valid`
+    /// is true for the current `page_buf`.
+    pub fn flush_deferred_append_hint_page(
+        pager: &mut Pager,
+        hint: &Option<u32>,
+        hint_page_valid: bool,
+        deferred_dirty: &mut bool,
+        page_buf: &[u8],
+    ) -> Result<()> {
+        if !*deferred_dirty {
+            return Ok(());
+        }
+        let Some(leaf_pgno) = *hint else {
+            *deferred_dirty = false;
+            return Ok(());
+        };
+        if !hint_page_valid || page_buf.len() != pager.header().page_size as usize {
+            *deferred_dirty = false;
+            return Ok(());
+        }
+        pager.write_page(leaf_pgno, page_buf)?;
+        *deferred_dirty = false;
+        Ok(())
+    }
+
+    /// Like [`Self::append_row_with_hint_buf_cached`], but defers writing the
+    /// mutated hinted leaf page back to the pager while sequential same-leaf
+    /// appends continue.
+    ///
+    /// This reduces per-row pager work on the hot path by patching `page_buf`
+    /// in place and only calling [`Pager::write_page`] when the deferred page
+    /// must be made visible (leaf change/full-page fallback, invalidation, or
+    /// explicit flush).
+    ///
+    /// Safety/consistency contract:
+    /// - Call [`Self::flush_deferred_append_hint_page`] before commit or before
+    ///   any operation that may read this hinted page from the pager outside
+    ///   this deferred-append protocol.
+    /// - This function flushes automatically before falling back to normal
+    ///   append paths that read pages through the pager.
+    /// - On error, the deferred page may have been flushed; `deferred_dirty`
+    ///   reflects whether a flush is still pending.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::single_match_else)]
+    pub fn append_row_with_hint_buf_cached_deferred(
+        pager: &mut Pager,
+        root: u32,
+        rowid: i64,
+        payload: &[u8],
+        hint: &mut Option<u32>,
+        hint_page_valid: &mut bool,
+        deferred_dirty: &mut bool,
+        cell_buf: &mut Vec<u8>,
+        page_buf: &mut Vec<u8>,
+    ) -> Result<()> {
         let usable = pager.header().usable_size();
         let page_size = pager.header().page_size as usize;
         build_table_leaf_cell_into(pager, rowid, payload, usable, cell_buf)?;
@@ -1102,8 +1188,7 @@ impl<'p> BtreeWriter<'p> {
                 // Fast path: reuse cached page buffer (no pager read / memcpy).
                 match PageHeader::parse(page_buf, leaf_pgno) {
                     Ok(header) => {
-                        match try_append_table_leaf_page(
-                            pager,
+                        match patch_append_table_leaf_page(
                             leaf_pgno,
                             page_buf,
                             &header,
@@ -1112,32 +1197,66 @@ impl<'p> BtreeWriter<'p> {
                             usable,
                         ) {
                             Ok(true) => {
-                                // In-place append succeeded; buffer remains current.
+                                // In-place append succeeded; buffer is current but
+                                // pager write is deferred until flush/fallback.
+                                *deferred_dirty = true;
                                 return Ok(());
                             }
                             Ok(false) => {
-                                // Cannot append in place; fall back to normal path.
+                                // Cannot append in place; make pager see current
+                                // buffered state before normal fallback reads.
+                                Self::flush_deferred_append_hint_page(
+                                    pager,
+                                    hint,
+                                    *hint_page_valid,
+                                    deferred_dirty,
+                                    page_buf,
+                                )?;
                                 *hint_page_valid = false;
                             }
                             Err(e) => {
+                                // Keep pager consistent with any buffered state
+                                // before surfacing the error.
+                                let _ = Self::flush_deferred_append_hint_page(
+                                    pager,
+                                    hint,
+                                    *hint_page_valid,
+                                    deferred_dirty,
+                                    page_buf,
+                                );
                                 *hint_page_valid = false;
                                 return Err(e);
                             }
                         }
                     }
                     Err(_) => {
+                        Self::flush_deferred_append_hint_page(
+                            pager,
+                            hint,
+                            *hint_page_valid,
+                            deferred_dirty,
+                            page_buf,
+                        )?;
                         *hint_page_valid = false;
                     }
                 }
             } else {
+                // Buffer is not valid for this hint; flush any stale deferred
+                // state defensively, then reload.
+                Self::flush_deferred_append_hint_page(
+                    pager,
+                    hint,
+                    *hint_page_valid,
+                    deferred_dirty,
+                    page_buf,
+                )?;
                 *hint_page_valid = false;
                 if let Ok(page) = pager.read_page(leaf_pgno) {
                     page_buf.clear();
                     page_buf.extend_from_slice(&page);
                     match PageHeader::parse(page_buf, leaf_pgno) {
                         Ok(header) => {
-                            match try_append_table_leaf_page(
-                                pager,
+                            match patch_append_table_leaf_page(
                                 leaf_pgno,
                                 page_buf,
                                 &header,
@@ -1147,10 +1266,10 @@ impl<'p> BtreeWriter<'p> {
                             ) {
                                 Ok(true) => {
                                     *hint_page_valid = true;
+                                    *deferred_dirty = true;
                                     return Ok(());
                                 }
                                 Ok(false) => {
-                                    // Read page but cannot append in place; fall back.
                                     *hint_page_valid = false;
                                 }
                                 Err(e) => {
@@ -1167,10 +1286,18 @@ impl<'p> BtreeWriter<'p> {
                 // Stale/unreadable hint: fall back to normal append path below.
             }
         } else {
+            Self::flush_deferred_append_hint_page(
+                pager,
+                hint,
+                *hint_page_valid,
+                deferred_dirty,
+                page_buf,
+            )?;
             *hint_page_valid = false;
         }
 
-        // Normal append path.
+        // Normal append path. Ensure any deferred hinted page is visible first.
+        Self::flush_deferred_append_hint_page(pager, hint, *hint_page_valid, deferred_dirty, page_buf)?;
         *hint_page_valid = false;
         let mut writer = BtreeWriter::table(pager, root);
         let (path, mut page) = writer.find_rightmost_leaf()?;
@@ -1191,6 +1318,7 @@ impl<'p> BtreeWriter<'p> {
             page_buf.clear();
             page_buf.extend_from_slice(&page);
             *hint_page_valid = true;
+            *deferred_dirty = false;
             return Ok(());
         }
 
@@ -1202,6 +1330,8 @@ impl<'p> BtreeWriter<'p> {
         *hint = Some(new_path.leaf);
         // finish_insert may have split/rebalanced; cached leaf buffer is not valid.
         *hint_page_valid = false;
+        *deferred_dirty = false;
+        page_buf.clear();
         Ok(())
     }
 

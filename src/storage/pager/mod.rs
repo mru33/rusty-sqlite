@@ -66,7 +66,7 @@ use self::{
 /// reads give the window the whole allocation (`start == 0`).
 #[derive(Debug, Clone)]
 pub struct PageData {
-    buffer: Rc<[u8]>,
+    buffer: Rc<Vec<u8>>,
     start: usize,
     len: usize,
 }
@@ -76,7 +76,7 @@ impl PageData {
     pub(crate) fn from_owned(data: Vec<u8>) -> Self {
         let len = data.len();
         Self {
-            buffer: Rc::from(data.into_boxed_slice()),
+            buffer: Rc::new(data),
             start: 0,
             len,
         }
@@ -84,7 +84,7 @@ impl PageData {
 
     /// Wraps `len` bytes at `start` of a shared readahead window, copying
     /// no page bytes.
-    pub(crate) fn from_window(buffer: Rc<[u8]>, start: usize, len: usize) -> Self {
+    pub(crate) fn from_window(buffer: Rc<Vec<u8>>, start: usize, len: usize) -> Self {
         debug_assert!(start.checked_add(len).is_some_and(|end| end <= buffer.len()));
         Self { buffer, start, len }
     }
@@ -104,6 +104,31 @@ impl PageData {
         Rc::ptr_eq(&self.buffer, &other.buffer)
             && self.start == other.start
             && self.len == other.len
+    }
+
+    /// Replaces page bytes in place when this page owns its full buffer
+    /// exclusively. Returns `true` when updated without allocation.
+    fn update_in_place(&mut self, data: &[u8]) -> bool {
+        if self.start != 0 || self.len != data.len() {
+            return false;
+        }
+        if let Some(buf) = Rc::get_mut(&mut self.buffer) {
+            buf.copy_from_slice(data);
+            return true;
+        }
+        false
+    }
+
+    /// Replaces page bytes with an owned buffer, reusing the existing
+    /// allocation when this page owns its full buffer exclusively.
+    fn replace_owned(&mut self, data: Vec<u8>) {
+        if self.start == 0 && self.len == data.len()
+            && let Some(buf) = Rc::get_mut(&mut self.buffer)
+        {
+            *buf = data;
+            return;
+        }
+        *self = Self::from_owned(data);
     }
 }
 
@@ -963,7 +988,7 @@ impl Pager {
         }
         // One shared allocation for the whole window: each cached page is a
         // window slice of it, so no chunk bytes are copied again.
-        let window_buffer: Rc<[u8]> = Rc::from(buffer.into_boxed_slice());
+        let window_buffer: Rc<Vec<u8>> = Rc::new(buffer);
         let requested = PageData::from_window(Rc::clone(&window_buffer), 0, page_size);
         self.insert_cached(page_number, requested.clone());
         for index in 1..window {
@@ -1003,11 +1028,58 @@ impl Pager {
 
     /// Stages a page write. The page reaches the file at commit.
     pub fn write_page(&mut self, page_number: u32, data: &[u8]) -> Result<()> {
-        self.write_page_owned(page_number, data.to_vec())
+        self.validate_write(page_number, data.len())?;
+
+        // Fast path: a page already dirty in this transaction has already been
+        // journaled, and a dirty page is never evicted. Update the cached bytes
+        // in place to avoid redundant journal/dirty-set work and per-row
+        // allocation/copy for bulk inserts into the same page.
+        if self.dirty.contains(&page_number) {
+            self.cache_writes += 1;
+            if let Some(slot) = self.cache.get_mut(&page_number) {
+                if !slot.update_in_place(data) {
+                    slot.replace_owned(data.to_vec());
+                }
+                self.touch_cached(page_number);
+            } else {
+                // Defensive: dirty pages are not evictable, but keep maps in step.
+                self.insert_cached(page_number, PageData::from_owned(data.to_vec()));
+            }
+            return Ok(());
+        }
+
+        let data = data.to_vec();
+        self.journal_new_dirty_page(page_number)?;
+        self.cache_writes += 1;
+        self.dirty.insert(page_number);
+        self.insert_cached(page_number, PageData::from_owned(data));
+        Ok(())
     }
 
     /// Stages an owned page write, avoiding an extra copy by the caller.
     pub fn write_page_owned(&mut self, page_number: u32, data: Vec<u8>) -> Result<()> {
+        self.validate_write(page_number, data.len())?;
+
+        if self.dirty.contains(&page_number) {
+            self.cache_writes += 1;
+            if let Some(slot) = self.cache.get_mut(&page_number) {
+                slot.replace_owned(data);
+                self.touch_cached(page_number);
+            } else {
+                // Defensive: dirty pages are not evictable, but keep maps in step.
+                self.insert_cached(page_number, PageData::from_owned(data));
+            }
+            return Ok(());
+        }
+
+        self.journal_new_dirty_page(page_number)?;
+        self.cache_writes += 1;
+        self.dirty.insert(page_number);
+        self.insert_cached(page_number, PageData::from_owned(data));
+        Ok(())
+    }
+
+    fn validate_write(&self, page_number: u32, len: usize) -> Result<()> {
         if self.settings.query_only {
             return Err(Error::Message(
                 "attempt to write a readonly database".to_owned(),
@@ -1021,37 +1093,18 @@ impl Pager {
         if page_number == 0 {
             return Err(Error::InvalidDatabase("page numbers are 1-based"));
         }
-        if data.len() != self.header.page_size as usize {
+        if len != self.header.page_size as usize {
             return Err(Error::InvalidDatabase("page has the wrong size"));
         }
+        Ok(())
+    }
 
-        // Fast path: a page already dirty in this transaction has already been
-        // journaled, and a dirty page is never evicted. Update the cached bytes
-        // in place to avoid redundant journal/dirty-set/cache-ring/eviction work.
-        if self.dirty.contains(&page_number) {
-            self.cache_writes += 1;
-            if let Some(slot) = self.cache.get_mut(&page_number) {
-                *slot = PageData::from_owned(data);
-                if let Some(referenced) = self.cache_ref.get_mut(&page_number) {
-                    *referenced = true;
-                }
-            } else {
-                // Defensive: dirty pages are not evictable, but keep maps in step.
-                self.insert_cached(page_number, PageData::from_owned(data));
-            }
-            return Ok(());
-        }
-
+    fn journal_new_dirty_page(&mut self, page_number: u32) -> Result<()> {
         // An in-memory database has no journal: the page cache is the only
         // copy and transactions roll back from savepoint snapshots.
         if !self.is_memory() {
             self.journal_page(page_number)?;
         }
-        // Mark the page dirty before it enters the cache so eviction can
-        // never drop the just-written page.
-        self.cache_writes += 1;
-        self.dirty.insert(page_number);
-        self.insert_cached(page_number, PageData::from_owned(data));
         Ok(())
     }
 

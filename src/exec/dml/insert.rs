@@ -201,6 +201,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let mut returned = Vec::new();
     let mut append_hint: Option<u32> = None;
     let mut append_hint_page_valid = false;
+    let mut append_hint_dirty = false;
     let mut append_cell_buf = Vec::new();
     let mut append_page_buf = Vec::new();
     let mut insert_record_buf = Vec::new();
@@ -237,7 +238,16 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                         explicit_rowid = Some(rowid);
                         values[index] = Value::Null;
                     }
-                    _ => return Err(Error::Message("datatype mismatch".to_owned())),
+                    _ => {
+                        BtreeWriter::flush_deferred_append_hint_page(
+                            pager,
+                            &append_hint,
+                            append_hint_page_valid,
+                            &mut append_hint_dirty,
+                            &append_page_buf,
+                        )?;
+                        return Err(Error::Message("datatype mismatch".to_owned()));
+                    }
                 }
             }
             values
@@ -252,7 +262,16 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                         match value.apply_affinity(Affinity::Integer) {
                             Value::Null => {}
                             Value::Integer(rowid) => explicit_rowid = Some(rowid),
-                            _ => return Err(Error::Message("datatype mismatch".to_owned())),
+                            _ => {
+                                BtreeWriter::flush_deferred_append_hint_page(
+                                    pager,
+                                    &append_hint,
+                                    append_hint_page_valid,
+                                    &mut append_hint_dirty,
+                                    &append_page_buf,
+                                )?;
+                                return Err(Error::Message("datatype mismatch".to_owned()));
+                            }
                         }
                         continue;
                     }
@@ -262,7 +281,16 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     match value.apply_affinity(Affinity::Integer) {
                         Value::Null => {}
                         Value::Integer(rowid) => explicit_rowid = Some(rowid),
-                        _ => return Err(Error::Message("datatype mismatch".to_owned())),
+                        _ => {
+                            BtreeWriter::flush_deferred_append_hint_page(
+                                pager,
+                                &append_hint,
+                                append_hint_page_valid,
+                                &mut append_hint_dirty,
+                                &append_page_buf,
+                            )?;
+                            return Err(Error::Message("datatype mismatch".to_owned()));
+                        }
                     }
                     // The rowid alias is stored as NULL in the record.
                 } else if !assigned[index] {
@@ -311,13 +339,14 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 &mut insert_serial_scratch,
                 &mut insert_record_buf,
             );
-            BtreeWriter::append_row_with_hint_buf_cached(
+            BtreeWriter::append_row_with_hint_buf_cached_deferred(
                 pager,
                 root,
                 rowid,
                 &insert_record_buf,
                 &mut append_hint,
                 &mut append_hint_page_valid,
+                &mut append_hint_dirty,
                 &mut append_cell_buf,
                 &mut append_page_buf,
             )?;
@@ -333,6 +362,15 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             eval::record_last_insert(rowid);
             continue;
         }
+
+        BtreeWriter::flush_deferred_append_hint_page(
+            pager,
+            &append_hint,
+            append_hint_page_valid,
+            &mut append_hint_dirty,
+            &append_page_buf,
+        )?;
+        append_hint_dirty = false;
 
         // A BEFORE trigger sees -1 when the rowid is not known yet.
         let provisional = explicit_rowid.unwrap_or(-1);
@@ -590,6 +628,13 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             }
         }
     }
+    BtreeWriter::flush_deferred_append_hint_page(
+        pager,
+        &append_hint,
+        append_hint_page_valid,
+        &mut append_hint_dirty,
+        &append_page_buf,
+    )?;
     finish(pager)?;
     Ok(QueryResult {
         columns: returning_columns(&insert.returning, &columns),
