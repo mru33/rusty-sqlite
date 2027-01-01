@@ -208,7 +208,13 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let text_encoding = pager.header().text_encoding;
     let has_change_hooks = pager.has_change_hooks();
 
-    for row in &input_rows {
+    let direct_map = target_indices.len() == def.columns.len()
+        && target_indices
+            .iter()
+            .enumerate()
+            .all(|(i, t)| matches!(*t, InsertTarget::Column(j) if j == i));
+
+    for row in input_rows {
         if row.len() != target_indices.len() {
             return Err(width_error(
                 &insert_target_name(insert),
@@ -218,35 +224,53 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             ));
         }
 
-        let mut values = precomputed_defaults.clone();
         let mut explicit_rowid = None;
-        // A column named twice keeps its first value; the rowid (or its
-        // alias) keeps the last.
-        assigned.fill(false);
-        for (value, target) in row.iter().zip(&target_indices) {
-            let index = match *target {
-                InsertTarget::Rowid => {
+        let mut values = if direct_map {
+            let mut values = row;
+            if let Some(index) = alias_index {
+                match values[index].apply_affinity(Affinity::Integer) {
+                    Value::Null => {
+                        values[index] = Value::Null;
+                    }
+                    Value::Integer(rowid) => {
+                        explicit_rowid = Some(rowid);
+                        values[index] = Value::Null;
+                    }
+                    _ => return Err(Error::Message("datatype mismatch".to_owned())),
+                }
+            }
+            values
+        } else {
+            let mut values = precomputed_defaults.clone();
+            // A column named twice keeps its first value; the rowid (or its
+            // alias) keeps the last.
+            assigned.fill(false);
+            for (value, target) in row.into_iter().zip(&target_indices) {
+                let index = match *target {
+                    InsertTarget::Rowid => {
+                        match value.apply_affinity(Affinity::Integer) {
+                            Value::Null => {}
+                            Value::Integer(rowid) => explicit_rowid = Some(rowid),
+                            _ => return Err(Error::Message("datatype mismatch".to_owned())),
+                        }
+                        continue;
+                    }
+                    InsertTarget::Column(index) => index,
+                };
+                if Some(index) == alias_index {
                     match value.apply_affinity(Affinity::Integer) {
                         Value::Null => {}
                         Value::Integer(rowid) => explicit_rowid = Some(rowid),
                         _ => return Err(Error::Message("datatype mismatch".to_owned())),
                     }
-                    continue;
+                    // The rowid alias is stored as NULL in the record.
+                } else if !assigned[index] {
+                    assigned[index] = true;
+                    values[index] = value;
                 }
-                InsertTarget::Column(index) => index,
-            };
-            if Some(index) == alias_index {
-                match value.apply_affinity(Affinity::Integer) {
-                    Value::Null => {}
-                    Value::Integer(rowid) => explicit_rowid = Some(rowid),
-                    _ => return Err(Error::Message("datatype mismatch".to_owned())),
-                }
-                // The rowid alias is stored as NULL in the record.
-            } else if !assigned[index] {
-                assigned[index] = true;
-                values[index] = value.clone();
             }
-        }
+            values
+        };
 
         for (index, value) in values.iter_mut().enumerate() {
             if Some(index) != alias_index {
@@ -258,18 +282,16 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             let rowid = allocator.candidate(pager, root)?;
             if has_change_hooks {
                 if let Some(index) = alias_index {
-                    let mut resolved = values.clone();
-                    if let Some(slot) = resolved.get_mut(index) {
-                        *slot = Value::Integer(rowid);
-                    }
+                    let prev = std::mem::replace(&mut values[index], Value::Integer(rowid));
                     pager.notify_preupdate(
                         crate::storage::pager::ChangeOp::Insert,
                         &table_name,
                         rowid,
                         rowid,
                         None,
-                        Some(&resolved),
+                        Some(&values),
                     );
+                    values[index] = prev;
                 } else {
                     pager.notify_preupdate(
                         crate::storage::pager::ChangeOp::Insert,
