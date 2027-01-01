@@ -348,7 +348,9 @@ impl Pager {
         let Some(index) = self.attached_index(name) else {
             return Err(Error::Message(format!("no such database: {name}")));
         };
-        let database = &mut self.attached[index];
+        let Some(database) = self.attached.get_mut(index) else {
+            return Err(Error::Message(format!("no such database: {name}")));
+        };
         if database.pager.has_uncommitted_changes() || database.pager.accessed_in_transaction {
             return Err(Error::Message(format!("database {name} is locked")));
         }
