@@ -161,7 +161,12 @@ pub(in crate::exec) fn resolve_window_spec(
 
 /// Resolves one named definition, which only sees earlier definitions.
 pub(in crate::exec) fn resolve_window_def(index: usize, defs: &[WindowDef]) -> Result<WindowSpec> {
-    let mut spec = defs[index].spec.clone();
+    let Some(def) = defs.get(index) else {
+        return Err(Error::Message(format!(
+            "no such window definition: {index}"
+        )));
+    };
+    let mut spec = def.spec.clone();
     let Some(base) = spec.base.clone() else {
         return Ok(spec);
     };
