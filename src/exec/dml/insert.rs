@@ -211,7 +211,6 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     };
     let text_encoding = pager.header().text_encoding;
     let has_change_hooks = pager.has_change_hooks();
-    let mut last_inserted_rowid: Option<i64> = None;
 
     for row in &input_rows {
         if row.len() != target_indices.len() {
@@ -311,7 +310,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             if has_change_hooks {
                 pager.notify_update(crate::storage::pager::ChangeOp::Insert, &table_name, rowid);
             }
-            last_inserted_rowid = Some(rowid);
+            eval::record_last_insert(rowid);
             continue;
         }
 
@@ -532,7 +531,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         if inserted {
             eval::record_row_change();
             pager.notify_update(crate::storage::pager::ChangeOp::Insert, &table_name, rowid);
-            last_inserted_rowid = Some(rowid);
+            eval::record_last_insert(rowid);
             check_child_foreign_keys(pager, &table_name, &def, &resolved, None)?;
             if !insert.returning.is_empty() {
                 returned.push(eval_returning(

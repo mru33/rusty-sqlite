@@ -295,8 +295,10 @@ struct Split {
 }
 
 fn write_overflow_pages(pager: &mut Pager, rest: &[u8]) -> Result<u32> {
-    let page_size = pager.header().page_size as usize;
-    let per_page = pager.header().usable_size() as usize - 4;
+    let (page_size, per_page) = {
+        let h = pager.header();
+        (h.page_size as usize, h.usable_size() as usize - 4)
+    };
     let chunks = rest.chunks(per_page).collect::<Vec<_>>();
 
     let mut overflow_pages = Vec::with_capacity(chunks.len());
@@ -322,9 +324,9 @@ fn build_table_leaf_cell_into(
     pager: &mut Pager,
     rowid: i64,
     payload: &[u8],
+    usable: u32,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let usable = pager.header().usable_size();
     let local = local_payload_size(usable, payload.len());
     out.clear();
     out.reserve(local + 20);
@@ -656,8 +658,8 @@ impl<'p> BtreeWriter<'p> {
         cell_buf: &mut Vec<u8>,
         page_buf: &mut Vec<u8>,
     ) -> Result<()> {
-        build_table_leaf_cell_into(pager, rowid, payload, cell_buf)?;
         let usable = pager.header().usable_size();
+        build_table_leaf_cell_into(pager, rowid, payload, usable, cell_buf)?;
 
         if let Some(leaf_pgno) = *hint
             && let Ok(page) = pager.read_page(leaf_pgno)
