@@ -204,11 +204,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let mut append_page_buf = Vec::new();
     let mut insert_record_buf = Vec::new();
     let mut insert_serial_scratch: Vec<u64> = Vec::new();
-    let insert_layout = if simple_insert_fast_path {
-        stored_layout(&def)
-    } else {
-        Vec::new()
-    };
+    let insert_layout = stored_layout(&def);
     let text_encoding = pager.header().text_encoding;
     let has_change_hooks = pager.has_change_hooks();
 
@@ -446,11 +442,17 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     None,
                     Some(&resolved),
                 );
-                let payload = encode_stored(&def, &values, pager.header().text_encoding);
+                encode_stored_into(
+                    &values,
+                    &insert_layout,
+                    text_encoding,
+                    &mut insert_serial_scratch,
+                    &mut insert_record_buf,
+                );
                 if explicit_rowid.is_none() {
-                    BtreeWriter::table(pager, root).append_row(rowid, &payload)?;
+                    BtreeWriter::table(pager, root).append_row(rowid, &insert_record_buf)?;
                 } else {
-                    BtreeWriter::table(pager, root).insert_row(rowid, &payload)?;
+                    BtreeWriter::table(pager, root).insert_row(rowid, &insert_record_buf)?;
                 }
                 insert_index_entries(pager, &indexes, &resolved, Some(rowid), &def)?;
                 if explicit_rowid.is_none() && !allocator.auto {
