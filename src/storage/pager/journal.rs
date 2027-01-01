@@ -466,13 +466,14 @@ impl Pager {
         }
 
         let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
-        let file_len = self.file.metadata()?.len();
-        if offset + u64::from(self.header.page_size) > file_len {
-            return Ok(());
-        }
-        self.file.seek(SeekFrom::Start(offset))?;
         let mut original = vec![0u8; self.header.page_size as usize];
-        self.file.read_exact(&mut original)?;
+        match self.read_page_at(offset, &mut original) {
+            Ok(()) => {}
+            // The page is not present on disk (e.g. the file is shorter than
+            // the header implies): there is no original content to preserve.
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
 
         let journal = self.ensure_journal()?;
         if !journal.pages.insert(page_number) {

@@ -202,6 +202,13 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let mut append_hint: Option<u32> = None;
     let mut append_cell_buf = Vec::new();
     let mut append_page_buf = Vec::new();
+    let mut insert_record_buf = Vec::new();
+    let mut insert_serial_scratch: Vec<u64> = Vec::new();
+    let insert_layout = if simple_insert_fast_path {
+        stored_layout(&def)
+    } else {
+        Vec::new()
+    };
 
     for row in &input_rows {
         if row.len() != target_indices.len() {
@@ -276,12 +283,18 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     );
                 }
             }
-            let payload = encode_stored(&def, &values, pager.header().text_encoding);
+            encode_stored_into(
+                &values,
+                &insert_layout,
+                pager.header().text_encoding,
+                &mut insert_serial_scratch,
+                &mut insert_record_buf,
+            );
             BtreeWriter::append_row_with_hint_buf(
                 pager,
                 root,
                 rowid,
-                &payload,
+                &insert_record_buf,
                 &mut append_hint,
                 &mut append_cell_buf,
                 &mut append_page_buf,

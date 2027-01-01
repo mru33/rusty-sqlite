@@ -1650,7 +1650,7 @@ pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
         varint::encode_into(serial_type(value, encoding), &mut out);
     }
     for value in values {
-        encode_body(value, encoding, &mut out);
+        encode_body(value, serial_type(value, encoding), encoding, &mut out);
     }
     out
 }
@@ -1661,13 +1661,36 @@ pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
 /// index is out of bounds. This avoids cloning values into an intermediate
 /// record vector on hot paths such as INSERT.
 pub fn encode_projected(values: &[Value], indices: &[usize], encoding: TextEncoding) -> Vec<u8> {
+    let mut serials = Vec::with_capacity(indices.len());
+    let mut out = Vec::new();
+    encode_projected_into(values, indices, encoding, &mut serials, &mut out);
+    out
+}
+
+/// Encodes selected columns from `values` into `out`, reusing `out` and the
+/// `serials` scratch buffer to avoid per-row allocations on hot paths.
+///
+/// `out` is cleared before writing. `serials` is cleared and reused to hold the
+/// serial types computed during the header pass, so each value's serial type is
+/// computed only once.
+pub fn encode_projected_into(
+    values: &[Value],
+    indices: &[usize],
+    encoding: TextEncoding,
+    serials: &mut Vec<u64>,
+    out: &mut Vec<u8>,
+) {
+    serials.clear();
+    serials.reserve(indices.len());
+
     let mut serial_bytes = 0usize;
     let mut body_len = 0usize;
     for &index in indices {
         let value = values.get(index).unwrap_or(&Value::Null);
-        let serial_type = serial_type(value, encoding);
-        serial_bytes += varint::encoded_len(serial_type);
-        body_len += serial_size(serial_type);
+        let st = serial_type(value, encoding);
+        serial_bytes += varint::encoded_len(st);
+        body_len += serial_size(st);
+        serials.push(st);
     }
 
     let mut header_size = serial_bytes + 1;
@@ -1679,17 +1702,16 @@ pub fn encode_projected(values: &[Value], indices: &[usize], encoding: TextEncod
         header_size = serial_bytes + size_len;
     }
 
-    let mut out = Vec::with_capacity(header_size + body_len);
-    varint::encode_into(header_size as u64, &mut out);
-    for &index in indices {
-        let value = values.get(index).unwrap_or(&Value::Null);
-        varint::encode_into(serial_type(value, encoding), &mut out);
+    out.clear();
+    out.reserve(header_size + body_len);
+    varint::encode_into(header_size as u64, out);
+    for &st in serials.iter() {
+        varint::encode_into(st, out);
     }
-    for &index in indices {
+    for (&index, &st) in indices.iter().zip(serials.iter()) {
         let value = values.get(index).unwrap_or(&Value::Null);
-        encode_body(value, encoding, &mut out);
+        encode_body(value, st, encoding, out);
     }
-    out
 }
 
 fn integer_serial(value: i64) -> u64 {
@@ -1727,11 +1749,11 @@ fn serial_type(value: &Value, encoding: TextEncoding) -> u64 {
     }
 }
 
-fn encode_body(value: &Value, encoding: TextEncoding, body: &mut Vec<u8>) {
+fn encode_body(value: &Value, st: u64, encoding: TextEncoding, body: &mut Vec<u8>) {
     match value {
         Value::Null => {}
         Value::Integer(value) => {
-            let width = integer_width(integer_serial(*value));
+            let width = integer_width(st);
             let bytes = value.to_be_bytes();
             body.extend_from_slice(&bytes[8 - width..]);
         }

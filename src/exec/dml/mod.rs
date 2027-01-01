@@ -131,6 +131,21 @@ pub(in crate::exec) fn encode_stored(
     record::encode_projected(values, &layout, encoding)
 }
 
+/// Encodes the stored columns of a row into a reusable output buffer.
+///
+/// `layout` should be the table's stored-column layout (e.g. from
+/// [`stored_layout`]). `serials` is a scratch buffer reused across rows to
+/// avoid per-row allocations and repeated serial-type computation.
+pub(in crate::exec) fn encode_stored_into(
+    values: &[Value],
+    layout: &[usize],
+    encoding: TextEncoding,
+    serials: &mut Vec<u64>,
+    out: &mut Vec<u8>,
+) {
+    record::encode_projected_into(values, layout, encoding, serials, out);
+}
+
 /// Rebuilds a full row (all declared columns) from a stored record.
 pub(in crate::exec) fn decode_row(
     def: &TableDef,
