@@ -125,14 +125,14 @@ fn ensure_not_on_freelist(pager: &mut Pager, candidates: impl Iterator<Item = u3
             return Err(Error::InvalidDatabase("page is already on the freelist"));
         }
         let page = pager.read_page(trunk)?;
-        let next = u32::from_be_bytes([page[0], page[1], page[2], page[3]]);
-        let count = u32::from_be_bytes([page[4], page[5], page[6], page[7]]) as usize;
+        let next = read_be_u32(&page, 0)?;
+        let count = read_be_u32(&page, 4)? as usize;
         if count > max_entries {
             return Ok(());
         }
         for index in 0..count {
             let at = 8 + index * 4;
-            let leaf = u32::from_be_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]]);
+            let leaf = read_be_u32(&page, at)?;
             if wanted.contains(&leaf) {
                 return Err(Error::InvalidDatabase("page is already on the freelist"));
             }
