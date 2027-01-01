@@ -95,11 +95,9 @@ impl Pager {
         match self.cache.entry(page_number) {
             Entry::Occupied(mut e) => {
                 e.insert(data);
-                if let Some(referenced) = self.cache_ref.get_mut(&page_number) {
-                    *referenced = true;
-                } else {
-                    self.cache_ref.insert(page_number, true);
-                }
+                // Invariant: cache and cache_ref stay in step. Keep a single
+                // lookup on this hot path.
+                self.cache_ref.insert(page_number, true);
                 // Existing cached page: size/peak/ring unchanged, so no eviction.
             }
             Entry::Vacant(e) => {
