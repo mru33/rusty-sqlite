@@ -530,7 +530,7 @@ pub(in crate::exec) fn group_indices(
                 && abs <= 1024
                 && source.rows.len() >= abs
             {
-                return Ok(group_indices_mod_dense(source, value, divisor, abs));
+                return group_indices_mod_dense(source, value, divisor, abs);
             }
         }
         let mut groups: GroupMap<SingleGroupKey> = GroupMap::default();
@@ -607,7 +607,7 @@ fn group_indices_mod_dense(
     value: DirectValue,
     divisor: i64,
     abs_divisor: usize,
-) -> Vec<Vec<usize>> {
+) -> Result<Vec<Vec<usize>>> {
     let offset = abs_divisor as i64;
     let mut groups: Vec<Vec<usize>> = vec![Vec::new(); abs_divisor * 2];
     for (index, row) in source.rows.iter().enumerate() {
@@ -619,18 +619,21 @@ fn group_indices_mod_dense(
             ),
             DirectValue::RowId(table) => match row.rowids.get(table).copied().flatten() {
                 Some(rowid) => {
-                    let slot = rowid.wrapping_rem(divisor) + offset;
-                    slot as usize
+                    let slot = rowid.wrapping_rem(divisor).wrapping_add(offset);
+                    usize::try_from(slot).unwrap_or(groups.len())
                 }
                 None => 0,
             },
         };
-        groups[slot].push(index);
+        let bucket = groups
+            .get_mut(slot)
+            .ok_or_else(|| Error::Message("group index out of range".to_owned()))?;
+        bucket.push(index);
     }
-    groups
+    Ok(groups
         .into_iter()
         .filter(|indices| !indices.is_empty())
-        .collect()
+        .collect())
 }
 
 /// The dense group slot for one `value % divisor` result: 0 for NULL and
@@ -638,10 +641,19 @@ fn group_indices_mod_dense(
 fn dense_mod_slot(value: &Value, divisor: i64, offset: i64) -> usize {
     match value {
         Value::Null => 0,
-        Value::Integer(integer) => (integer.wrapping_rem(divisor) + offset) as usize,
+        Value::Integer(integer) => {
+            let slot = integer.wrapping_rem(divisor).wrapping_add(offset);
+            usize::try_from(slot).unwrap_or(usize::MAX)
+        }
         _ => match eval_mod(value, divisor) {
-            Value::Integer(result) => (result + offset) as usize,
-            Value::Real(result) => (result as i64 + offset) as usize,
+            Value::Integer(result) => {
+                let slot = result.wrapping_add(offset);
+                usize::try_from(slot).unwrap_or(usize::MAX)
+            }
+            Value::Real(result) => {
+                let slot = (result as i64).wrapping_add(offset);
+                usize::try_from(slot).unwrap_or(usize::MAX)
+            }
             _ => 0,
         },
     }
@@ -1550,14 +1562,18 @@ pub(in crate::exec) fn aggregate(
                         .get(index)
                         .is_some_and(|value| !value.is_null())
                     {
-                        count += 1;
+                        count = count
+                            .checked_add(1)
+                            .ok_or_else(|| Error::Message("integer overflow".to_owned()))?;
                     }
                 }
             }
             DirectValue::RowId(table) => {
                 for row in rows {
                     if row.rowids.get(table).copied().flatten().is_some() {
-                        count += 1;
+                        count = count
+                            .checked_add(1)
+                            .ok_or_else(|| Error::Message("integer overflow".to_owned()))?;
                     }
                 }
             }
