@@ -295,6 +295,7 @@ impl Batch {
 
     /// Consumes the batch and visits every logical row in order, reusing one
     /// scratch row buffer instead of allocating a `Vec<Value>` per row.
+    #[allow(clippy::too_many_lines)]
     pub fn for_each_row(
         self,
         mut visit: impl FnMut(&[Value]) -> crate::error::Result<()>,
@@ -320,7 +321,10 @@ impl Batch {
                 }
             } else {
                 for physical in selection {
-                    visit(std::slice::from_ref(&column[physical as usize]))?;
+                    let value = column.get(physical as usize).ok_or_else(|| {
+                        crate::error::Error::Message("batch selection out of range".into())
+                    })?;
+                    visit(std::slice::from_ref(value))?;
                 }
             }
             return Ok(());
@@ -349,7 +353,10 @@ impl Batch {
             if identity {
                 for physical in 0..physical_rows {
                     for (slot, column) in row.iter_mut().zip(&mut columns) {
-                        *slot = std::mem::replace(&mut column[physical], Value::Null);
+                        let value = column.get_mut(physical).ok_or_else(|| {
+                            crate::error::Error::Message("batch selection out of range".into())
+                        })?;
+                        *slot = std::mem::replace(value, Value::Null);
                     }
                     visit(&row)?;
                 }
@@ -357,7 +364,10 @@ impl Batch {
                 for physical in selection {
                     let physical = physical as usize;
                     for (slot, column) in row.iter_mut().zip(&mut columns) {
-                        *slot = std::mem::replace(&mut column[physical], Value::Null);
+                        let value = column.get_mut(physical).ok_or_else(|| {
+                            crate::error::Error::Message("batch selection out of range".into())
+                        })?;
+                        *slot = std::mem::replace(value, Value::Null);
                     }
                     visit(&row)?;
                 }
@@ -369,8 +379,18 @@ impl Batch {
             for physical in 0..physical_rows {
                 for (slot, column) in row.iter_mut().zip(&mut columns) {
                     *slot = match column {
-                        Ok(values) => std::mem::replace(&mut values[physical], Value::Null),
-                        Err(values) => values[physical].clone(),
+                        Ok(values) => {
+                            let value = values.get_mut(physical).ok_or_else(|| {
+                                crate::error::Error::Message("batch selection out of range".into())
+                            })?;
+                            std::mem::replace(value, Value::Null)
+                        }
+                        Err(values) => values
+                            .get(physical)
+                            .ok_or_else(|| {
+                                crate::error::Error::Message("batch selection out of range".into())
+                            })?
+                            .clone(),
                     };
                 }
                 visit(&row)?;
@@ -380,8 +400,18 @@ impl Batch {
                 let physical = physical as usize;
                 for (slot, column) in row.iter_mut().zip(&mut columns) {
                     *slot = match column {
-                        Ok(values) => std::mem::replace(&mut values[physical], Value::Null),
-                        Err(values) => values[physical].clone(),
+                        Ok(values) => {
+                            let value = values.get_mut(physical).ok_or_else(|| {
+                                crate::error::Error::Message("batch selection out of range".into())
+                            })?;
+                            std::mem::replace(value, Value::Null)
+                        }
+                        Err(values) => values
+                            .get(physical)
+                            .ok_or_else(|| {
+                                crate::error::Error::Message("batch selection out of range".into())
+                            })?
+                            .clone(),
                     };
                 }
                 visit(&row)?;
