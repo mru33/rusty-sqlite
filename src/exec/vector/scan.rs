@@ -82,7 +82,8 @@ impl ScanSpec {
 pub struct TableScan {
     spec: ScanSpec,
     targets: Vec<FieldTarget>,
-    decoded_indices: Vec<usize>,
+    /// Decoded value index paired with its compact source column.
+    decoded_sources: Vec<(usize, usize)>,
     /// Declared column index -> compact source column index.
     ///
     /// Every undecoded column maps to one shared NULL source column, so a
@@ -153,35 +154,43 @@ fn build_prefilter_targets(
     )
 }
 
-impl TableScan {
-    /// Fills defaulted/alias columns for a decoded row and applies REAL
-    /// affinity to the REAL-typed slots.
-    fn apply_row_defaults_and_affinity(&mut self, rowid: i64, stored: usize) {
-        for (index, default) in &self.active_defaults {
-            if *index >= stored
-                && let Some(slot) = self.values.get_mut(*index)
-            {
-                *slot = default.clone();
-            }
-        }
-        for &index in &self.active_aliases {
-            if let Some(slot) = self.values.get_mut(index) {
-                *slot = Value::Integer(rowid);
-            }
-        }
-        for &index in &self.real_indices {
-            if let Some(value) = self.values.get(index) {
-                self.values[index] = value.apply_affinity(Affinity::Real);
-            }
+/// Fills defaulted/alias columns for a decoded row and applies REAL
+/// affinity to the REAL-typed slots.
+fn apply_row_defaults_and_affinity(
+    values: &mut [Value],
+    active_defaults: &[(usize, Value)],
+    active_aliases: &[usize],
+    real_indices: &[usize],
+    rowid: i64,
+    stored: usize,
+) {
+    for (index, default) in active_defaults {
+        if *index >= stored
+            && let Some(slot) = values.get_mut(*index)
+        {
+            *slot = default.clone();
         }
     }
+    for &index in active_aliases {
+        if let Some(slot) = values.get_mut(index) {
+            *slot = Value::Integer(rowid);
+        }
+    }
+    for &index in real_indices {
+        if let Some(slot) = values.get_mut(index) {
+            *slot = slot.apply_affinity(Affinity::Real);
+        }
+    }
+}
+
+impl TableScan {
 
     /// Creates a scan with no decode fields built yet.
     fn empty(spec: ScanSpec) -> Self {
         Self {
             spec,
             targets: Vec::new(),
-            decoded_indices: Vec::new(),
+            decoded_sources: Vec::new(),
             column_map: Vec::new(),
             source_columns: 0,
             needs_remap: false,
@@ -221,11 +230,6 @@ impl TableScan {
             }
             None => decoded.fill(true),
         }
-        let decoded_indices: Vec<usize> = decoded
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &is_decoded)| is_decoded.then_some(index))
-            .collect();
         let mut column_map = vec![0usize; columns];
         let mut source_columns = 0usize;
         let mut null_source = None;
@@ -241,6 +245,11 @@ impl TableScan {
                 source_columns += 1;
             }
         }
+        let decoded_sources: Vec<(usize, usize)> = decoded
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &is_decoded)| is_decoded.then_some((index, column_map[index])))
+            .collect();
         let needs_remap = column_map
             .iter()
             .enumerate()
@@ -273,7 +282,7 @@ impl TableScan {
             .as_ref()
             .map_or(0, |prefilter| prefilter.columns().count());
         self.targets = targets;
-        self.decoded_indices = decoded_indices;
+        self.decoded_sources = decoded_sources;
         self.column_map = column_map;
         self.source_columns = source_columns;
         self.needs_remap = needs_remap;
@@ -955,6 +964,7 @@ fn validate_and_exact_prefilter(
 }
 
 impl BatchSource for TableScan {
+    #[allow(clippy::too_many_lines)]
     fn next_batch(&mut self, pager: &mut Pager) -> Result<Option<Batch>> {
         if self.done {
             return Ok(None);
@@ -971,17 +981,20 @@ impl BatchSource for TableScan {
         let encoding = pager.header().text_encoding;
         let seek_to = self.next_rowid.or(self.spec.start);
         let batch_rows = self.spec.batch_rows.max(1);
+        let end = self.spec.end;
+        let prefilter = self.spec.prefilter.as_ref();
+        let prefilter_targets = self.prefilter_targets.as_deref();
+        let prefilter_column_count = self.prefilter_column_count;
+        let targets = &self.targets;
+        let has_prefilter = prefilter.is_some();
         let mut cursor = match seek_to {
             Some(rowid) => TableCursor::seek(pager, self.spec.root, rowid)?,
             None => TableCursor::new(pager, self.spec.root)?,
         };
-        let mut columns = init_scan_columns(
-            self.source_columns,
-            &self.decoded_indices,
-            &self.column_map,
-            batch_rows,
-        );
+        let mut columns = init_scan_columns(self.source_columns, &self.decoded_sources, batch_rows);
         let has_defaults = !self.active_defaults.is_empty();
+        let has_row_adjustments =
+            has_defaults || !self.active_aliases.is_empty() || !self.real_indices.is_empty();
         let mut row_count = 0usize;
         let mut visited = 0usize;
         while row_count < batch_rows {
@@ -990,7 +1003,7 @@ impl BatchSource for TableScan {
                 break;
             };
             let (rowid, payload) = row?;
-            if let Some(end) = self.spec.end
+            if let Some(end) = end
                 && rowid > end
             {
                 self.done = true;
@@ -998,16 +1011,16 @@ impl BatchSource for TableScan {
             }
             visited += 1;
             let payload = payload.as_ref();
-            if let Some(prefilter) = &self.spec.prefilter {
+            if let Some(prefilter) = prefilter {
                 // Preserve eager decode's first-error behavior, including
                 // invalid UTF-8 in decoded text columns the prefilter does
                 // not inspect.
                 let kept = row_passes_scan_prefilter(
                     payload,
                     prefilter,
-                    self.prefilter_targets.as_deref(),
-                    self.prefilter_column_count,
-                    &self.targets,
+                    prefilter_targets,
+                    prefilter_column_count,
+                    targets,
                     encoding,
                 )?;
                 if !kept {
@@ -1027,23 +1040,28 @@ impl BatchSource for TableScan {
             };
             // The prefilter walk already validated the complete record, so an
             // empty decode projection has nothing left to check.
-            if !(self.targets.is_empty() && self.spec.prefilter.is_some())
-                && let Err(error) = record::decode_projected_with(
-                    payload,
-                    &self.targets,
-                    &mut self.values,
-                    encoding,
-                )
+            if !(targets.is_empty() && has_prefilter)
+                && let Err(error) =
+                    record::decode_projected_with(payload, targets, &mut self.values, encoding)
             {
-                for &index in &self.decoded_indices {
+                for &(index, _) in &self.decoded_sources {
                     self.values[index] = Value::Null;
                 }
                 return Err(error);
             }
-            self.apply_row_defaults_and_affinity(rowid, stored);
-            for &index in &self.decoded_indices {
+            if has_row_adjustments {
+                apply_row_defaults_and_affinity(
+                    &mut self.values,
+                    &self.active_defaults,
+                    &self.active_aliases,
+                    &self.real_indices,
+                    rowid,
+                    stored,
+                );
+            }
+            for &(index, source) in &self.decoded_sources {
                 let value = std::mem::replace(&mut self.values[index], Value::Null);
-                columns[self.column_map[index]].push(value);
+                columns[source].push(value);
             }
             row_count += 1;
             if let Some(next) = rowid.checked_add(1) {
@@ -1079,13 +1097,12 @@ fn record_visited_scan(pager: &mut Pager, name: &str, visited: usize) {
 /// Allocates one output column per source column, pre-sizing decoded columns.
 fn init_scan_columns(
     source_columns: usize,
-    decoded_indices: &[usize],
-    column_map: &[usize],
+    decoded_sources: &[(usize, usize)],
     batch_rows: usize,
 ) -> Vec<Vec<Value>> {
     let mut columns = vec![Vec::new(); source_columns];
-    for &index in decoded_indices {
-        columns[column_map[index]] = Vec::with_capacity(batch_rows);
+    for &(_, source) in decoded_sources {
+        columns[source] = Vec::with_capacity(batch_rows);
     }
     columns
 }
@@ -1112,18 +1129,19 @@ fn build_scan_prefilter_targets(
     prefilter: Option<&RecordPrefilter>,
     column_count: usize,
 ) -> Result<(Vec<FieldTarget>, usize)> {
+    let Some(prefilter) = prefilter else {
+        return Ok((Vec::new(), 0));
+    };
     let mut prefilter_slots = vec![NO_PREFILTER; column_count];
     let mut target_fields = Vec::new();
-    if let Some(prefilter) = prefilter {
-        for (slot, column) in prefilter.columns().enumerate() {
-            let Some(entry) = prefilter_slots.get_mut(column) else {
-                return Err(Error::Message(
-                    "prefilter column out of range".to_owned(),
-                ));
-            };
-            *entry = slot;
-            target_fields.push(column);
-        }
+    for (slot, column) in prefilter.columns().enumerate() {
+        let Some(entry) = prefilter_slots.get_mut(column) else {
+            return Err(Error::Message(
+                "prefilter column out of range".to_owned(),
+            ));
+        };
+        *entry = slot;
+        target_fields.push(column);
     }
     target_fields.sort_unstable();
     target_fields.dedup();
@@ -1134,8 +1152,7 @@ fn build_scan_prefilter_targets(
             out: prefilter_slots[field],
         })
         .collect();
-    let prefilter_column_count = prefilter.map_or(0, |prefilter| prefilter.columns().count());
-    Ok((targets, prefilter_column_count))
+    Ok((targets, prefilter.columns().count()))
 }
 
 
