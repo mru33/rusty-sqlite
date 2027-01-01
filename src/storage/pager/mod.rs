@@ -1024,6 +1024,24 @@ impl Pager {
         if data.len() != self.header.page_size as usize {
             return Err(Error::InvalidDatabase("page has the wrong size"));
         }
+
+        // Fast path: a page already dirty in this transaction has already been
+        // journaled, and a dirty page is never evicted. Update the cached bytes
+        // in place to avoid redundant journal/dirty-set/cache-ring/eviction work.
+        if self.dirty.contains(&page_number) {
+            self.cache_writes += 1;
+            if let Some(slot) = self.cache.get_mut(&page_number) {
+                *slot = PageData::from_owned(data);
+                if let Some(referenced) = self.cache_ref.get_mut(&page_number) {
+                    *referenced = true;
+                }
+            } else {
+                // Defensive: dirty pages are not evictable, but keep maps in step.
+                self.insert_cached(page_number, PageData::from_owned(data));
+            }
+            return Ok(());
+        }
+
         // An in-memory database has no journal: the page cache is the only
         // copy and transactions roll back from savepoint snapshots.
         if !self.is_memory() {

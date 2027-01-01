@@ -200,6 +200,8 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         && !pager.foreign_keys();
     let mut returned = Vec::new();
     let mut append_hint: Option<u32> = None;
+    let mut append_cell_buf = Vec::new();
+    let mut append_page_buf = Vec::new();
 
     for row in &input_rows {
         if row.len() != target_indices.len() {
@@ -275,7 +277,15 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 }
             }
             let payload = encode_stored(&def, &values, pager.header().text_encoding);
-            BtreeWriter::append_row_with_hint(pager, root, rowid, &payload, &mut append_hint)?;
+            BtreeWriter::append_row_with_hint_buf(
+                pager,
+                root,
+                rowid,
+                &payload,
+                &mut append_hint,
+                &mut append_cell_buf,
+                &mut append_page_buf,
+            )?;
             if !allocator.auto {
                 allocator.commit(rowid);
             }

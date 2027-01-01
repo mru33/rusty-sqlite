@@ -92,13 +92,24 @@ impl Pager {
 
     /// Adds a page to the cache and evicts clean pages beyond the limit.
     pub(super) fn insert_cached(&mut self, page_number: u32, data: PageData) {
-        let is_new = self.cache.insert(page_number, data).is_none();
-        self.cache_ref.insert(page_number, true);
-        if is_new {
-            self.cache_ring.push_back(page_number);
+        match self.cache.entry(page_number) {
+            Entry::Occupied(mut e) => {
+                e.insert(data);
+                if let Some(referenced) = self.cache_ref.get_mut(&page_number) {
+                    *referenced = true;
+                } else {
+                    self.cache_ref.insert(page_number, true);
+                }
+                // Existing cached page: size/peak/ring unchanged, so no eviction.
+            }
+            Entry::Vacant(e) => {
+                e.insert(data);
+                self.cache_ref.insert(page_number, true);
+                self.cache_ring.push_back(page_number);
+                self.cache_peak_pages = self.cache_peak_pages.max(self.cache.len() as i64);
+                self.evict_to_limit();
+            }
         }
-        self.cache_peak_pages = self.cache_peak_pages.max(self.cache.len() as i64);
-        self.evict_to_limit();
     }
 
     /// The page cache limit from `PRAGMA cache_size`.

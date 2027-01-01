@@ -318,24 +318,30 @@ fn write_overflow_pages(pager: &mut Pager, rest: &[u8]) -> Result<u32> {
         .ok_or(Error::InvalidDatabase("empty overflow chain"))
 }
 
-fn build_table_leaf_cell(pager: &mut Pager, rowid: i64, payload: &[u8]) -> Result<Vec<u8>> {
+fn build_table_leaf_cell_into(
+    pager: &mut Pager,
+    rowid: i64,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let usable = pager.header().usable_size();
     let local = local_payload_size(usable, payload.len());
-    let mut cell = Vec::with_capacity(local + 20);
-    cell.extend(varint::encode(payload.len() as u64));
-    cell.extend(varint::encode(rowid.cast_unsigned()));
-    cell.extend_from_slice(&payload[..local]);
+    out.clear();
+    out.reserve(local + 20);
+    out.extend(varint::encode(payload.len() as u64));
+    out.extend(varint::encode(rowid.cast_unsigned()));
+    out.extend_from_slice(&payload[..local]);
     if local < payload.len() {
         let first_overflow = write_overflow_pages(pager, &payload[local..])?;
-        cell.extend_from_slice(&first_overflow.to_be_bytes());
+        out.extend_from_slice(&first_overflow.to_be_bytes());
     }
-    Ok(cell)
+    Ok(())
 }
 
 fn try_append_table_leaf_page(
     pager: &mut Pager,
     leaf: u32,
-    page: &mut Vec<u8>,
+    page: &mut [u8],
     header: &PageHeader,
     new_rowid: i64,
     new_cell: &[u8],
@@ -416,7 +422,7 @@ fn try_append_table_leaf_page(
         return Err(Error::InvalidDatabase("internal b-tree page construction error"));
     }
 
-    pager.write_page_owned(leaf, std::mem::take(page))?;
+    pager.write_page(leaf, page)?;
     Ok(true)
 }
 
@@ -575,7 +581,7 @@ impl<'p> BtreeWriter<'p> {
     /// or any ambiguous case).
     fn try_append_table_leaf_from_page(
         &mut self,
-        page: &mut Vec<u8>,
+        page: &mut [u8],
         header: &PageHeader,
         leaf: u32,
         probe: CellKey<'_>,
@@ -634,15 +640,32 @@ impl<'p> BtreeWriter<'p> {
         payload: &[u8],
         hint: &mut Option<u32>,
     ) -> Result<()> {
-        let cell = build_table_leaf_cell(pager, rowid, payload)?;
+        let mut cell_buf = Vec::new();
+        let mut page_buf = Vec::new();
+        Self::append_row_with_hint_buf(pager, root, rowid, payload, hint, &mut cell_buf, &mut page_buf)
+    }
+
+    /// Like [`Self::append_row_with_hint`], but reuses caller-provided buffers
+    /// to avoid per-row allocations on the hot path.
+    pub fn append_row_with_hint_buf(
+        pager: &mut Pager,
+        root: u32,
+        rowid: i64,
+        payload: &[u8],
+        hint: &mut Option<u32>,
+        cell_buf: &mut Vec<u8>,
+        page_buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        build_table_leaf_cell_into(pager, rowid, payload, cell_buf)?;
         let usable = pager.header().usable_size();
 
         if let Some(leaf_pgno) = *hint
             && let Ok(page) = pager.read_page(leaf_pgno)
         {
-            let mut page = page[..].to_vec();
-            if let Ok(header) = PageHeader::parse(&page, leaf_pgno)
-                && try_append_table_leaf_page(pager, leaf_pgno, &mut page, &header, rowid, &cell, usable)?
+            page_buf.clear();
+            page_buf.extend_from_slice(&page);
+            if let Ok(header) = PageHeader::parse(page_buf, leaf_pgno)
+                && try_append_table_leaf_page(pager, leaf_pgno, page_buf, &header, rowid, cell_buf, usable)?
             {
                 // In-place append succeeded; hinted leaf is still rightmost.
                 return Ok(());
@@ -657,14 +680,14 @@ impl<'p> BtreeWriter<'p> {
         if header.kind != writer.kind.leaf() {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
-        if try_append_table_leaf_page(writer.pager, path.leaf, &mut page, &header, rowid, &cell, usable)? {
+        if try_append_table_leaf_page(writer.pager, path.leaf, &mut page, &header, rowid, cell_buf, usable)? {
             *hint = Some(path.leaf);
             return Ok(());
         }
 
         let mut cells = writer.cells_from_page(&page, &header, usable)?;
         // append_row contract: rowid is strictly greater than all existing rowids.
-        cells.push(cell);
+        cells.push(std::mem::take(cell_buf));
         writer.finish_insert(&path, &cells)?;
         let (new_path, _) = writer.find_rightmost_leaf()?;
         *hint = Some(new_path.leaf);
