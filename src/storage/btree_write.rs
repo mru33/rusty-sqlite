@@ -566,6 +566,65 @@ impl<'p> BtreeWriter<'p> {
         self.append_cell(cell)
     }
 
+    /// Appends a sequential rowid row, reusing a hinted rightmost leaf when possible.
+    ///
+    /// This is a narrow fast path for monotonic rowid inserts. On success it
+    /// leaves `hint` pointing at the current rightmost leaf. On any mismatch or
+    /// uncertain case it falls back to the normal append path and updates `hint`
+    /// to the leaf used by that path.
+    pub fn append_row_with_hint(
+        pager: &mut Pager,
+        root: u32,
+        rowid: i64,
+        payload: &[u8],
+        hint: &mut Option<u32>,
+    ) -> Result<()> {
+        let mut writer = BtreeWriter::table(pager, root);
+        let cell = writer.build_leaf_cell(Some(rowid), payload)?;
+        let usable = writer.pager.header().usable_size();
+        let probe = CellKey::Rowid(rowid);
+
+        if let Some(leaf_pgno) = *hint
+            && let Ok(page) = writer.pager.read_page(leaf_pgno)
+        {
+            let mut page = page[..].to_vec();
+            if let Ok(header) = PageHeader::parse(&page, leaf_pgno)
+                && header.kind == PAGE_LEAF_TABLE
+                && writer.try_append_table_leaf_from_page(
+                    &mut page,
+                    &header,
+                    leaf_pgno,
+                    probe,
+                    &cell,
+                    usable,
+                )?
+            {
+                // In-place append succeeded; hinted leaf is still rightmost.
+                return Ok(());
+            }
+            // Hint was stale or page could not take the in-place append.
+            // Fall back to the normal append path below.
+        }
+
+        let (path, mut page) = writer.find_rightmost_leaf()?;
+        let header = PageHeader::parse(&page, path.leaf)?;
+        if header.kind != writer.kind.leaf() {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
+        }
+        if writer.try_append_table_leaf_from_page(&mut page, &header, path.leaf, probe, &cell, usable)? {
+            *hint = Some(path.leaf);
+            return Ok(());
+        }
+
+        let mut cells = writer.cells_from_page(&page, &header, usable)?;
+        // append_row contract: rowid is strictly greater than all existing rowids.
+        cells.push(cell);
+        writer.finish_insert(&path, &cells)?;
+        let (new_path, _) = writer.find_rightmost_leaf()?;
+        *hint = Some(new_path.leaf);
+        Ok(())
+    }
+
     fn append_cell(&mut self, cell: Vec<u8>) -> Result<()> {
         let usable = self.pager.header().usable_size();
         let probe = cell_key(self.kind, &cell, false, usable)?;

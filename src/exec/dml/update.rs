@@ -42,25 +42,23 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
     // remove the conflicting row), and no foreign-key actions referencing
     // this table (a CASCADE/SET NULL on a self-referencing key rewrites
     // later rows, and through another child table could fire its triggers).
-    let reuse_snapshot = !before
-        && !after
-        && action != ConflictAction::Replace
-        && (!pager.foreign_keys() || {
-            let entries = schema::load(pager)?;
-            let mut referenced = false;
-            for entry in entries.iter().filter(|entry| entry.kind == "table") {
-                if let Some(entry_def) = pager.table_def(&entry.name)?
-                    && entry_def
-                        .foreign_keys
-                        .iter()
-                        .any(|fk| fk.parent_table.eq_ignore_ascii_case(&update.table))
-                {
-                    referenced = true;
-                    break;
-                }
+    let fk_referenced = pager.foreign_keys() && {
+        let entries = schema::load(pager)?;
+        let mut referenced = false;
+        for entry in entries.iter().filter(|entry| entry.kind == "table") {
+            if let Some(entry_def) = pager.table_def(&entry.name)?
+                && entry_def
+                    .foreign_keys
+                    .iter()
+                    .any(|fk| fk.parent_table.eq_ignore_ascii_case(&update.table))
+            {
+                referenced = true;
+                break;
             }
-            !referenced
-        });
+        }
+        referenced
+    };
+    let reuse_snapshot = !before && !after && action != ConflictAction::Replace && !fk_referenced;
     let mut returned = Vec::new();
 
     // SQLite evaluates WHERE once, while building the rowid list, and never
@@ -78,7 +76,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
     };
     let target_name = update.alias.as_deref().unwrap_or(&update.table);
     let mut doomed: Vec<(i64, Option<usize>, Option<Vec<Value>>)> = Vec::new();
-    for (rowid, values) in &rows {
+    for (rowid, values) in rows {
         let mut matched = false;
         let mut matched_from = None;
         if let Some(source) = &from_source {
@@ -86,10 +84,10 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 let mut scope = vec![TableRow {
                     name: target_name,
                     columns: &columns,
-                    values,
+                    values: &values,
                     collations: &collations,
                     affinities: &affinities,
-                    rowid: Some(*rowid),
+                    rowid: Some(rowid),
                     hidden: &[],
                     has_rowid: false,
                     merged: Vec::new(),
@@ -113,10 +111,10 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             let scope = [TableRow {
                 name: target_name,
                 columns: &columns,
-                values,
+                values: &values,
                 collations: &collations,
                 affinities: &affinities,
-                rowid: Some(*rowid),
+                rowid: Some(rowid),
                 has_rowid: false,
                 hidden: &[],
                 merged: Vec::new(),
@@ -132,11 +130,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             };
         }
         if matched {
-            doomed.push((
-                *rowid,
-                matched_from,
-                reuse_snapshot.then(|| values.clone()),
-            ));
+            doomed.push((rowid, matched_from, if reuse_snapshot { Some(values) } else { None }));
         }
     }
 
@@ -174,7 +168,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
 
         let mut new_values = values.clone();
         let mut new_rowid = rowid;
-        let mut assigned_indices = Vec::new();
+        let mut assigned_indices = Vec::with_capacity(update.assignments.len());
         for assignment in &update.assignments {
             let assigned = evaluate_assignment(pager, assignment, &context)?;
             if assigned.len() != assignment.columns.len() {
@@ -209,7 +203,6 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         }
         compute_generated(&def, &mut new_values, Some(new_rowid), false)?;
         check_strict_types(&update.table, &def, &new_values)?;
-        let resolved = image_values(&new_values, alias_index, new_rowid);
         let old_image = (before || after).then(|| {
             RowImage::collated(
                 columns.clone(),
@@ -219,18 +212,21 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             )
             .with_alias_index(alias_index)
         });
-        let mut new_image = before.then(|| {
-            RowImage::collated(
-                columns.clone(),
-                resolved.clone(),
-                Some(new_rowid),
-                collations.clone(),
-            )
-            .with_alias_index(alias_index)
-        });
+        let mut new_image = None;
 
-        if before
-            && matches!(
+        let current = if before {
+            let resolved = image_values(&new_values, alias_index, new_rowid);
+            new_image = Some(
+                RowImage::collated(
+                    columns.clone(),
+                    resolved,
+                    Some(new_rowid),
+                    collations.clone(),
+                )
+                .with_alias_index(alias_index),
+            );
+
+            if matches!(
                 trigger::fire(
                     pager,
                     &update.table,
@@ -240,32 +236,32 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     new_image.as_ref(),
                 )?,
                 TriggerOutcome::Ignore
-            )
-        {
-            continue;
-        }
+            ) {
+                continue;
+            }
 
-        // A BEFORE trigger may have deleted the row or changed columns this
-        // statement did not assign; skip it or reload those columns. Without
-        // one, nothing since the read above can have touched this row, so
-        // the values already in hand are the current row.
-        let current = if before {
-            match lookup_aliased(pager, root, &columns, alias_index, rowid, &def)? {
-                Some(current) => current,
-                None => continue,
+            // A BEFORE trigger may have deleted the row or changed columns this
+            // statement did not assign; skip it or reload those columns. Without
+            // one, nothing since the read above can have touched this row, so
+            // the values already in hand are the current row.
+            let Some(current) =
+                lookup_aliased(pager, root, &columns, alias_index, rowid, &def)?
+            else {
+                continue;
+            };
+            for (index, value) in current.iter().enumerate() {
+                if Some(index) != alias_index && !assigned_indices.contains(&index) {
+                    new_values[index] = value.clone();
+                }
             }
+            if let Some(index) = alias_index {
+                new_values[index] = Value::Null;
+            }
+            compute_generated(&def, &mut new_values, Some(new_rowid), false)?;
+            current
         } else {
-            values.clone()
+            values
         };
-        for (index, value) in current.iter().enumerate() {
-            if Some(index) != alias_index && !assigned_indices.contains(&index) {
-                new_values[index] = value.clone();
-            }
-        }
-        if let Some(index) = alias_index {
-            new_values[index] = Value::Null;
-        }
-        compute_generated(&def, &mut new_values, Some(new_rowid), false)?;
         let mut resolved = image_values(&new_values, alias_index, new_rowid);
         if after {
             new_image = Some(
@@ -301,11 +297,15 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
 
         // SQLite checks constraints after BEFORE triggers, so RAISE(IGNORE)
         // can suppress a violation.
-        let mut check_values = new_values.clone();
-        if let Some(index) = alias_index {
-            check_values[index] = Value::Integer(new_rowid);
-        }
-        if let Err(err) = check_constraints(&update.table, &def, &check_values, Some(new_rowid)) {
+        let check_result = if let Some(index) = alias_index {
+            let saved = std::mem::replace(&mut new_values[index], Value::Integer(new_rowid));
+            let result = check_constraints(&update.table, &def, &new_values, Some(new_rowid));
+            new_values[index] = saved;
+            result
+        } else {
+            check_constraints(&update.table, &def, &new_values, Some(new_rowid))
+        };
+        if let Err(err) = check_result {
             match action {
                 ConflictAction::Ignore => continue,
                 ConflictAction::Replace => return Err(err),
@@ -495,7 +495,9 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             &resolved,
             Some(&assigned_indices),
         )?;
-        parent_foreign_key_actions(pager, &update.table, &def, &current, Some(&resolved))?;
+        if fk_referenced {
+            parent_foreign_key_actions(pager, &update.table, &def, &current, Some(&resolved))?;
+        }
 
         if !update.returning.is_empty() {
             returned.push(eval_returning(
