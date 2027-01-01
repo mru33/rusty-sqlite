@@ -134,6 +134,10 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         }
     }
 
+    let mut assigned_indices: Vec<usize> = Vec::with_capacity(update.assignments.len());
+    let mut stored_layout_cache: Option<Vec<usize>> = None;
+    let mut encode_serials: Vec<u64> = Vec::new();
+    let mut encode_out: Vec<u8> = Vec::new();
     for (rowid, from_index, carried) in doomed {
         // Re-read unless the snapshot row was carried through: an earlier
         // row's trigger may have rewritten or deleted it.
@@ -168,7 +172,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
 
         let mut new_values = values.clone();
         let mut new_rowid = rowid;
-        let mut assigned_indices = Vec::with_capacity(update.assignments.len());
+        assigned_indices.clear();
         for assignment in &update.assignments {
             let assigned = evaluate_assignment(pager, assignment, &context)?;
             if assigned.len() != assignment.columns.len() {
@@ -203,6 +207,75 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         }
         compute_generated(&def, &mut new_values, Some(new_rowid), false)?;
         check_strict_types(&update.table, &def, &new_values)?;
+
+        // Fast path for the common simple UPDATE case: no triggers, no indexes,
+        // no FK parent references, no RETURNING, default conflict action, and
+        // unchanged rowid. This avoids per-row image/clone overhead.
+        if !before
+            && !after
+            && action == ConflictAction::Abort
+            && indexes.is_empty()
+            && !fk_referenced
+            && update.returning.is_empty()
+            && new_rowid == rowid
+        {
+            let check_result = if let Some(index) = alias_index {
+                let saved = std::mem::replace(&mut new_values[index], Value::Integer(new_rowid));
+                let result = check_constraints(&update.table, &def, &new_values, Some(new_rowid));
+                new_values[index] = saved;
+                result
+            } else {
+                check_constraints(&update.table, &def, &new_values, Some(new_rowid))
+            };
+            if let Err(err) = check_result {
+                return Err(as_conflict(err, action));
+            }
+
+            if let Some(index) = alias_index {
+                new_values[index] = Value::Integer(new_rowid);
+            }
+            pager.notify_preupdate(
+                crate::storage::pager::ChangeOp::Update,
+                &update.table,
+                rowid,
+                new_rowid,
+                Some(&values),
+                Some(&new_values),
+            );
+            if let Some(index) = alias_index {
+                new_values[index] = Value::Null;
+            }
+
+            let layout = stored_layout_cache.get_or_insert_with(|| stored_layout(&def));
+            encode_out.clear();
+            encode_stored_into(
+                &new_values,
+                layout,
+                pager.header().text_encoding,
+                &mut encode_serials,
+                &mut encode_out,
+            );
+            BtreeWriter::table(pager, root).delete_row(rowid)?;
+            BtreeWriter::table(pager, root).insert_row(new_rowid, &encode_out)?;
+            eval::record_row_change();
+            pager.notify_update(
+                crate::storage::pager::ChangeOp::Update,
+                &update.table,
+                new_rowid,
+            );
+            if let Some(index) = alias_index {
+                new_values[index] = Value::Integer(new_rowid);
+            }
+            check_child_foreign_keys(
+                pager,
+                &update.table,
+                &def,
+                &new_values,
+                Some(&assigned_indices),
+            )?;
+            continue;
+        }
+
         let old_image = (before || after).then(|| {
             RowImage::collated(
                 columns.clone(),
@@ -378,7 +451,9 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             }
         }
 
-        delete_index_entries(pager, &indexes, &current, Some(rowid), &def)?;
+        if !indexes.is_empty() {
+            delete_index_entries(pager, &indexes, &current, Some(rowid), &def)?;
+        }
         let mut conflicted = false;
         let mut replaced_indexes: Vec<usize> = Vec::new();
         loop {
@@ -478,10 +553,20 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             Some(&current),
             Some(&resolved),
         );
-        insert_index_entries(pager, &indexes, &resolved, Some(new_rowid), &def)?;
+        if !indexes.is_empty() {
+            insert_index_entries(pager, &indexes, &resolved, Some(new_rowid), &def)?;
+        }
         BtreeWriter::table(pager, root).delete_row(rowid)?;
-        let payload = encode_stored(&def, &new_values, pager.header().text_encoding);
-        BtreeWriter::table(pager, root).insert_row(new_rowid, &payload)?;
+        let layout = stored_layout_cache.get_or_insert_with(|| stored_layout(&def));
+        encode_out.clear();
+        encode_stored_into(
+            &new_values,
+            layout,
+            pager.header().text_encoding,
+            &mut encode_serials,
+            &mut encode_out,
+        );
+        BtreeWriter::table(pager, root).insert_row(new_rowid, &encode_out)?;
         eval::record_row_change();
         pager.notify_update(
             crate::storage::pager::ChangeOp::Update,
@@ -623,6 +708,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
         }
     }
 
+    let mut assigned_indices: Vec<usize> = Vec::new();
     for (snapshot, from_index) in doomed {
         // A trigger on an earlier row may have deleted this one or changed
         // its key; re-read it from the live tree.
@@ -630,7 +716,7 @@ pub(in crate::exec) fn execute_update_without_rowid(
             continue;
         };
         let mut new_values = current.clone();
-        let mut assigned_indices = Vec::new();
+        assigned_indices.clear();
         {
             let mut scope = vec![TableRow {
                 name: target_name,
