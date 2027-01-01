@@ -553,7 +553,6 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         if !indexes.is_empty() {
             insert_index_entries(pager, &indexes, &resolved, Some(new_rowid), &def)?;
         }
-        BtreeWriter::table(pager, root).delete_row(rowid)?;
         let layout = stored_layout_cache.get_or_insert_with(|| stored_layout(&def));
         encode_out.clear();
         encode_stored_into(
@@ -563,7 +562,17 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             &mut encode_serials,
             &mut encode_out,
         );
-        BtreeWriter::table(pager, root).insert_row(new_rowid, &encode_out)?;
+        if new_rowid == rowid {
+            let mut writer = BtreeWriter::table(pager, root);
+            if !writer.update_row_in_place(rowid, &encode_out)? {
+                writer.delete_row(rowid)?;
+                writer.insert_row(new_rowid, &encode_out)?;
+            }
+        } else {
+            let mut writer = BtreeWriter::table(pager, root);
+            writer.delete_row(rowid)?;
+            writer.insert_row(new_rowid, &encode_out)?;
+        }
         eval::record_row_change();
         pager.notify_update(
             crate::storage::pager::ChangeOp::Update,

@@ -73,8 +73,14 @@ pub(super) fn sync_wal_index_after_append(
     let mut index = match previous {
         Some(mut index) if index.is_prefix_of(wal) => {
             let start = index.mx_frame();
-            for frame in start + 1..=wal.mx_frame() {
-                index.append(frame, wal.frame_pages()[frame as usize - 1])?;
+            let end = wal.mx_frame();
+            if start < end {
+                for frame in (start + 1)..=end {
+                    let pgno = *wal.frame_pages().get(frame as usize - 1).ok_or(
+                        Error::InvalidDatabase("WAL index frame missing from WAL snapshot"),
+                    )?;
+                    index.append(frame, pgno)?;
+                }
             }
             index
         }
