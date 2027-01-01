@@ -913,6 +913,7 @@ pub(crate) fn assemble_overflow(
 
 /// Returns the record payload borrowing directly from `data` when the whole
 /// payload is stored locally, and only allocates when it spills to overflow.
+#[inline]
 fn assemble_payload_ref<'a>(
     pager: &mut Pager,
     usable: u32,
@@ -920,13 +921,16 @@ fn assemble_payload_ref<'a>(
     payload_len: usize,
     local: usize,
 ) -> Result<Cow<'a, [u8]>> {
-    if local > data.len() {
-        return Err(Error::InvalidDatabase("truncated local payload"));
-    }
     // Almost every payload fits entirely in its cell; borrow it straight
     // from the cached page instead of copying it into a fresh Vec.
     if local == payload_len {
-        return Ok(Cow::Borrowed(&data[..local]));
+        let local_bytes = data
+            .get(..local)
+            .ok_or(Error::InvalidDatabase("truncated local payload"))?;
+        return Ok(Cow::Borrowed(local_bytes));
+    }
+    if local > data.len() {
+        return Err(Error::InvalidDatabase("truncated local payload"));
     }
     let next = if local < payload_len {
         read_be_u32(data, local)?
@@ -976,12 +980,13 @@ fn read_table_leaf_cell(pager: &mut Pager, usable: u32, cell: &[u8]) -> Result<(
 }
 
 /// Reads an index leaf cell: payload length and record payload.
+#[inline]
 fn read_index_leaf_cell_ref<'a>(
     pager: &mut Pager,
     usable: u32,
     cell: &'a [u8],
 ) -> Result<Cow<'a, [u8]>> {
-    let (payload_len, len_len) = varint::read(cell)?;
+    let (payload_len, len_len) = read_cell_varint(cell)?;
     let payload_len =
         usize::try_from(payload_len).map_err(|_| Error::InvalidDatabase("payload too large"))?;
     let data = cell
@@ -994,6 +999,7 @@ fn read_index_leaf_cell_ref<'a>(
 /// Reads an index interior cell: a 4-byte child pointer followed by the
 /// same payload encoding as a leaf cell. Unlike table interior cells, these
 /// carry real index entries.
+#[inline]
 fn read_index_interior_cell_ref<'a>(
     pager: &mut Pager,
     usable: u32,
@@ -1002,7 +1008,7 @@ fn read_index_interior_cell_ref<'a>(
     let rest = cell
         .get(4..)
         .ok_or(Error::InvalidDatabase("truncated interior cell"))?;
-    let (payload_len, len_len) = varint::read(rest)?;
+    let (payload_len, len_len) = read_cell_varint(rest)?;
     let payload_len =
         usize::try_from(payload_len).map_err(|_| Error::InvalidDatabase("payload too large"))?;
     let data = rest
@@ -1225,17 +1231,17 @@ impl<'p> Cursor<'p> {
     /// entirely in the cell, so callers that only decode it avoid a per-row
     /// `Vec` allocation and copy.
     #[inline]
+    #[allow(clippy::too_many_lines)]
     fn next_table_cell_ref(&mut self) -> Option<Result<(i64, Cow<'_, [u8]>)>> {
         loop {
             // Fast path for the current validated table leaf: the cell
             // metadata and its payload offset were computed once when the
             // page was validated.
-            if let Some(cell_info) = self
+            let cell_info = self
                 .table_cells
                 .as_deref()
-                .and_then(|cells| cells.get(self.table_index))
-                .copied()
-            {
+                .and_then(|cells| cells.get(self.table_index).copied());
+            if let Some(cell_info) = cell_info {
                 self.table_index += 1;
                 let Some(table_page) = self.table_page.as_ref() else {
                     return Some(Err(Error::InvalidDatabase(
@@ -1245,24 +1251,37 @@ impl<'p> Cursor<'p> {
                 let page_bytes = table_page.as_slice();
                 let data_offset = cell_info.data_offset();
                 let payload_len = cell_info.payload_len();
-                if payload_len <= self.max_local {
-                    let end = data_offset + payload_len;
-                    if let Some(payload) = page_bytes.get(data_offset..end) {
-                        return Some(Ok((cell_info.rowid, Cow::Borrowed(payload))));
-                    }
+                if payload_len <= self.max_local
+                    && let Some(payload) = page_bytes.get(data_offset..data_offset + payload_len)
+                {
+                    return Some(Ok((cell_info.rowid, Cow::Borrowed(payload))));
                 }
-                let start = data_offset - cell_info.header_len();
-                let Some(cell_bytes) = page_bytes.get(start..) else {
+                // Sentinel means the real length did not fit in u32; fall back to
+                // the header-parsing path which re-reads it.
+                if payload_len == u32::MAX as usize {
+                    let start = data_offset - cell_info.header_len();
+                    let Some(cell_bytes) = page_bytes.get(start..) else {
+                        return Some(Err(Error::InvalidDatabase(
+                            "cell pointer out of range",
+                        )));
+                    };
+                    return Some(read_table_leaf_cell_ref(
+                        self.pager,
+                        self.usable,
+                        self.max_local,
+                        cell_bytes,
+                    ));
+                }
+                let local = local_payload_size(self.usable, payload_len);
+                let Some(data) = page_bytes.get(data_offset..) else {
                     return Some(Err(Error::InvalidDatabase(
                         "cell pointer out of range",
                     )));
                 };
-                return Some(read_table_leaf_cell_ref(
-                    self.pager,
-                    self.usable,
-                    self.max_local,
-                    cell_bytes,
-                ));
+                return Some(
+                    assemble_payload_ref(self.pager, self.usable, data, payload_len, local)
+                        .map(|payload| (cell_info.rowid, payload)),
+                );
             }
             if self.table_cells.is_some() {
                 self.table_page = None;
@@ -1335,6 +1354,7 @@ impl<'p> Cursor<'p> {
 
 
 /// Computes the next walk step for an interior index page frame.
+#[inline]
 fn interior_index_step(frame: &mut Frame) -> Result<Step> {
     let Frame::Interior { page, header, next } = frame else {
         return Ok(Step::None);
@@ -1362,6 +1382,7 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
 
     /// Returns the next index cell's record payload, borrowing from the
     /// cached page when it fits entirely in the cell.
+    #[inline]
     fn next_index_cell_ref(&mut self) -> Option<Result<Cow<'_, [u8]>>> {
         loop {
             // Index interior pages hold real entries between their children,
@@ -1651,7 +1672,7 @@ fn compare_probe(
         }
         (CursorKind::Index, Probe::Record(values)) => {
             let offset = if interior { 4 } else { 0 };
-            let (payload_len, len) = varint::read(
+            let (payload_len, len) = read_cell_varint(
                 cell.get(offset..)
                     .ok_or(Error::InvalidDatabase("truncated index cell"))?,
             )?;

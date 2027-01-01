@@ -88,15 +88,38 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         let has_change_hooks = pager.has_change_hooks();
         if filter.is_none() && !has_returning && !has_change_hooks && indexes.is_empty() {
             // Simplest bulk delete: no WHERE, no RETURNING, no hooks, no indexes.
+            let mut hint_page_valid = false;
+            let mut deferred_dirty = false;
+            let mut page_buf: Vec<u8> = Vec::new();
             for (rowid, _) in rows {
-                BtreeWriter::table(pager, root).delete_row_with_hint(rowid, &mut rowid_hint)?;
+                let mut writer = BtreeWriter::table(pager, root);
+                writer.delete_row_with_hint_buf(
+                    rowid,
+                    &mut rowid_hint,
+                    &mut hint_page_valid,
+                    &mut deferred_dirty,
+                    &mut page_buf,
+                )?;
                 eval::record_row_change();
             }
+            BtreeWriter::flush_deferred_append_hint_page(
+                pager,
+                &rowid_hint,
+                hint_page_valid,
+                &mut deferred_dirty,
+                &page_buf,
+            )?;
         } else {
+            let mut hint_page_valid = false;
+            let mut deferred_dirty = false;
+            let mut page_buf: Vec<u8> = Vec::new();
             let mut delete_one = |pager: &mut Pager,
                                    rowid: i64,
                                    values: &[Value],
-                                   rowid_hint: &mut Option<u32>|
+                                   rowid_hint: &mut Option<u32>,
+                                   hint_page_valid: &mut bool,
+                                   deferred_dirty: &mut bool,
+                                   page_buf: &mut Vec<u8>|
              -> Result<()> {
                 if has_change_hooks {
                     pager.notify_preupdate(
@@ -109,9 +132,25 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                     );
                 }
                 if !indexes.is_empty() {
+                    // Ensure deferred hinted page is visible before index/tree operations.
+                    BtreeWriter::flush_deferred_append_hint_page(
+                        pager,
+                        rowid_hint,
+                        *hint_page_valid,
+                        deferred_dirty,
+                        page_buf,
+                    )?;
+                    *hint_page_valid = false;
                     delete_index_entries(pager, &indexes, values, Some(rowid), &def)?;
                 }
-                BtreeWriter::table(pager, root).delete_row_with_hint(rowid, rowid_hint)?;
+                let mut writer = BtreeWriter::table(pager, root);
+                writer.delete_row_with_hint_buf(
+                    rowid,
+                    rowid_hint,
+                    hint_page_valid,
+                    deferred_dirty,
+                    page_buf,
+                )?;
                 eval::record_row_change();
                 if has_change_hooks {
                     pager.notify_update(
@@ -151,14 +190,37 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                     let context = RowContext::new(&scope);
                     let mut hooks = ExecutorHooks { pager: &mut *pager };
                     if eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
-                        delete_one(pager, rowid, &values, &mut rowid_hint)?;
+                        delete_one(
+                            pager,
+                            rowid,
+                            &values,
+                            &mut rowid_hint,
+                            &mut hint_page_valid,
+                            &mut deferred_dirty,
+                            &mut page_buf,
+                        )?;
                     }
                 }
             } else {
                 for (rowid, values) in rows {
-                    delete_one(pager, rowid, &values, &mut rowid_hint)?;
+                    delete_one(
+                        pager,
+                        rowid,
+                        &values,
+                        &mut rowid_hint,
+                        &mut hint_page_valid,
+                        &mut deferred_dirty,
+                        &mut page_buf,
+                    )?;
                 }
             }
+            BtreeWriter::flush_deferred_append_hint_page(
+                pager,
+                &rowid_hint,
+                hint_page_valid,
+                &mut deferred_dirty,
+                &page_buf,
+            )?;
         }
     } else {
         let alias_index = def.columns.iter().position(|column| column.rowid_alias);

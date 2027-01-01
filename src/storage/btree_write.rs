@@ -826,6 +826,242 @@ impl<'p> BtreeWriter<'p> {
         Ok(LeafRowidUpdateOutcome::Updated)
     }
 
+    /// Like [`Self::update_row_in_place_with_hint`], but reuses a caller-provided
+    /// page buffer and can defer the pager write while sequential updates hit the
+    /// same hinted leaf.
+    ///
+    /// When `*hint_page_valid` is true, `page_buf` must contain the current
+    /// content of `*hint`. On a successful in-place update the buffer is mutated,
+    /// `*deferred_dirty` is set, and no pager write is issued. Call
+    /// [`Self::flush_deferred_append_hint_page`] before commit or before any
+    /// operation that reads this page through the pager outside this protocol.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::collapsible_if)]
+    pub fn update_row_in_place_with_hint_buf(
+        &mut self,
+        rowid: i64,
+        payload: &[u8],
+        hint: &mut Option<u32>,
+        hint_page_valid: &mut bool,
+        deferred_dirty: &mut bool,
+        page_buf: &mut Vec<u8>,
+    ) -> Result<bool> {
+        if self.kind != TreeKind::Table {
+            return Err(Error::Unsupported("rowid update in a non-table b-tree"));
+        }
+        let usable = self.pager.header().usable_size();
+        let page_size = self.pager.header().page_size as usize;
+
+        if let Some(leaf_pgno) = *hint {
+            if *hint_page_valid && page_buf.len() == page_size {
+                if let Ok(header) = PageHeader::parse(page_buf, leaf_pgno)
+                    && header.kind == PAGE_LEAF_TABLE
+                {
+                    match Self::try_update_table_leaf_row_in_place_buf(
+                        leaf_pgno,
+                        page_buf,
+                        &header,
+                        rowid,
+                        payload,
+                        usable,
+                    ) {
+                        Ok(LeafRowidUpdateOutcome::Updated) => {
+                            *hint = Some(leaf_pgno);
+                            *deferred_dirty = true;
+                            return Ok(true);
+                        }
+                        Ok(LeafRowidUpdateOutcome::FoundNotInPlace) => {
+                            // Preserve any deferred updates already in buffer before
+                            // caller falls back to structural delete/insert paths.
+                            Self::flush_deferred_append_hint_page(
+                                self.pager,
+                                hint,
+                                *hint_page_valid,
+                                deferred_dirty,
+                                page_buf,
+                            )?;
+                            *hint = Some(leaf_pgno);
+                            return Ok(false);
+                        }
+                        Ok(LeafRowidUpdateOutcome::NotFound) | Err(_) => {
+                            // Hint miss/corruption: fall back below.
+                        }
+                    }
+                }
+                // Buffer was valid but unusable for this operation; keep pager in sync.
+                Self::flush_deferred_append_hint_page(
+                    self.pager,
+                    hint,
+                    *hint_page_valid,
+                    deferred_dirty,
+                    page_buf,
+                )?;
+                *hint_page_valid = false;
+            } else {
+                Self::flush_deferred_append_hint_page(
+                    self.pager,
+                    hint,
+                    *hint_page_valid,
+                    deferred_dirty,
+                    page_buf,
+                )?;
+                *hint_page_valid = false;
+            }
+
+            if self.pager.read_page_into(leaf_pgno, page_buf).is_ok() {
+                if let Ok(header) = PageHeader::parse(page_buf, leaf_pgno)
+                    && header.kind == PAGE_LEAF_TABLE
+                {
+                    match Self::try_update_table_leaf_row_in_place_buf(
+                        leaf_pgno,
+                        page_buf,
+                        &header,
+                        rowid,
+                        payload,
+                        usable,
+                    ) {
+                        Ok(LeafRowidUpdateOutcome::Updated) => {
+                            *hint = Some(leaf_pgno);
+                            *hint_page_valid = true;
+                            *deferred_dirty = true;
+                            return Ok(true);
+                        }
+                        Ok(LeafRowidUpdateOutcome::FoundNotInPlace) => {
+                            *hint = Some(leaf_pgno);
+                            *hint_page_valid = true;
+                            *deferred_dirty = false;
+                            return Ok(false);
+                        }
+                        Ok(LeafRowidUpdateOutcome::NotFound) | Err(_) => {
+                            // Fall back to descent.
+                        }
+                    }
+                }
+            }
+            *hint_page_valid = false;
+            *deferred_dirty = false;
+        }
+
+        // Normal descent fallback. Ensure any deferred hinted page is flushed first.
+        Self::flush_deferred_append_hint_page(
+            self.pager,
+            hint,
+            *hint_page_valid,
+            deferred_dirty,
+            page_buf,
+        )?;
+        *hint_page_valid = false;
+        *deferred_dirty = false;
+
+        let (path, mut page) = self.find_leaf_for(CellKey::Rowid(rowid))?;
+        let header = PageHeader::parse(&page, path.leaf)?;
+        if header.kind != PAGE_LEAF_TABLE {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
+        }
+        match Self::try_update_table_leaf_row_in_place_buf(
+            path.leaf,
+            &mut page,
+            &header,
+            rowid,
+            payload,
+            usable,
+        )? {
+            LeafRowidUpdateOutcome::Updated => {
+                // Persist the mutated page and keep the local buffer valid so
+                // subsequent sequential updates on the same leaf can defer writes.
+                self.pager.write_page(path.leaf, &page)?;
+                *hint = Some(path.leaf);
+                *page_buf = page;
+                *hint_page_valid = true;
+                *deferred_dirty = false;
+                Ok(true)
+            }
+            LeafRowidUpdateOutcome::NotFound | LeafRowidUpdateOutcome::FoundNotInPlace => {
+                *hint = Some(path.leaf);
+                // Reuse this page as a valid cached buffer for subsequent hinted calls.
+                *page_buf = page;
+                *hint_page_valid = true;
+                *deferred_dirty = false;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Mutates a table leaf page buffer in place for a rowid update.
+    ///
+    /// Does not write to pager. Caller is responsible for persisting the buffer.
+    fn try_update_table_leaf_row_in_place_buf(
+        leaf: u32,
+        page: &mut [u8],
+        header: &PageHeader,
+        rowid: i64,
+        payload: &[u8],
+        usable: u32,
+    ) -> Result<LeafRowidUpdateOutcome> {
+        let mut found: Option<(usize, usize)> = None;
+        for index in 0..header.n_cells {
+            let pointer = header.cell_pointer(page, index)?;
+            let cell = page
+                .get(pointer..)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            let old_len = cell_len(TreeKind::Table, cell, false, usable)?;
+            let (payload_len, payload_len_len) = varint::read(cell)?;
+            let (cell_rowid, _) = varint::read(
+                cell.get(payload_len_len..)
+                    .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+            )?;
+            let cell_rowid = cell_rowid.cast_signed();
+            match cell_rowid.cmp(&rowid) {
+                Ordering::Less => {}
+                Ordering::Equal => {
+                    let old_payload_len = usize::try_from(payload_len)
+                        .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+                    let old_local = local_payload_size(usable, old_payload_len);
+                    let new_local = local_payload_size(usable, payload.len());
+                    if old_local < old_payload_len || new_local < payload.len() {
+                        return Ok(LeafRowidUpdateOutcome::FoundNotInPlace);
+                    }
+                    found = Some((pointer, old_len));
+                    break;
+                }
+                Ordering::Greater => break,
+            }
+        }
+
+        let Some((pointer, old_len)) = found else {
+            return Ok(LeafRowidUpdateOutcome::NotFound);
+        };
+
+        let new_len = varint::encoded_len(payload.len() as u64)
+            + varint::encoded_len(rowid.cast_unsigned())
+            + payload.len();
+        if new_len != old_len {
+            return Ok(LeafRowidUpdateOutcome::FoundNotInPlace);
+        }
+
+        let mut new_cell = Vec::with_capacity(new_len);
+        varint::encode_into(payload.len() as u64, &mut new_cell);
+        varint::encode_into(rowid.cast_unsigned(), &mut new_cell);
+        new_cell.extend_from_slice(payload);
+        debug_assert_eq!(new_cell.len(), new_len);
+
+        let end = pointer
+            .checked_add(old_len)
+            .ok_or(Error::InvalidDatabase("cell too large"))?;
+        let slot = page
+            .get_mut(pointer..end)
+            .ok_or(Error::InvalidDatabase("cell out of range"))?;
+        slot.copy_from_slice(&new_cell);
+
+        let parsed = PageHeader::parse(page, leaf)?;
+        if parsed.kind != PAGE_LEAF_TABLE || parsed.n_cells != header.n_cells {
+            return Err(Error::InvalidDatabase(
+                "internal b-tree page corruption after in-place update",
+            ));
+        }
+
+        Ok(LeafRowidUpdateOutcome::Updated)
+    }
+
     /// Hinted delete for an existing table rowid.
     ///
     /// Tries the hinted leaf first when present. Only handles conservative
@@ -834,43 +1070,164 @@ impl<'p> BtreeWriter<'p> {
     /// case, falls back to normal root-to-leaf descent. Updates `*hint` to the
     /// resolved leaf page when the row is located.
     pub fn delete_row_with_hint(&mut self, rowid: i64, hint: &mut Option<u32>) -> Result<bool> {
+        let mut hint_page_valid = false;
+        let mut deferred_dirty = false;
+        let mut page_buf = Vec::new();
+        let res = self.delete_row_with_hint_buf(
+            rowid,
+            hint,
+            &mut hint_page_valid,
+            &mut deferred_dirty,
+            &mut page_buf,
+        );
+        // No deferred writes are produced by delete, but keep the invariant explicit.
+        let _ = Self::flush_deferred_append_hint_page(
+            self.pager,
+            hint,
+            hint_page_valid,
+            &mut deferred_dirty,
+            &page_buf,
+        );
+        res
+    }
+
+    /// Like [`Self::delete_row_with_hint`], but reuses a caller-provided page
+    /// buffer to avoid per-row page allocations/copies on sequential deletes.
+    ///
+    /// This method does not defer structural page writes (delete rebuilds the
+    /// page). `deferred_dirty` is accepted for API symmetry and is flushed when
+    /// needed; it will normally remain false.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::collapsible_if)]
+    pub fn delete_row_with_hint_buf(
+        &mut self,
+        rowid: i64,
+        hint: &mut Option<u32>,
+        hint_page_valid: &mut bool,
+        deferred_dirty: &mut bool,
+        page_buf: &mut Vec<u8>,
+    ) -> Result<bool> {
         if self.kind != TreeKind::Table {
             return Err(Error::Unsupported("rowid delete from an index b-tree"));
         }
         let usable = self.pager.header().usable_size();
+        let page_size = self.pager.header().page_size as usize;
 
-        if let Some(leaf_pgno) = *hint
-            && let Ok(page_vec) = self.pager.read_page(leaf_pgno)
-            && let Ok(header) = PageHeader::parse(&page_vec, leaf_pgno)
-            && header.kind == PAGE_LEAF_TABLE
-        {
-            match self.try_delete_table_leaf_row_without_rebalance(
-                leaf_pgno,
-                &page_vec,
-                &header,
-                rowid,
-                usable,
-            ) {
-                Ok(LeafRowidDeleteOutcome::Deleted) => {
-                    *hint = Some(leaf_pgno);
-                    return Ok(true);
-                }
-                Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback) => {
-                    // Correct leaf, but structural change needs full path.
-                    *hint = Some(leaf_pgno);
-                    let deleted = self.delete_key(CellKey::Rowid(rowid))?;
-                    if deleted {
-                        // Tree shape may have changed; clear suspect hint.
-                        *hint = None;
+        if let Some(leaf_pgno) = *hint {
+            if *hint_page_valid && page_buf.len() == page_size {
+                if let Ok(header) = PageHeader::parse(page_buf, leaf_pgno)
+                    && header.kind == PAGE_LEAF_TABLE
+                {
+                    match self.try_delete_table_leaf_row_without_rebalance(
+                        leaf_pgno,
+                        page_buf,
+                        &header,
+                        rowid,
+                        usable,
+                    ) {
+                        Ok(LeafRowidDeleteOutcome::Deleted) => {
+                            *hint = Some(leaf_pgno);
+                            // write_cells wrote to pager; local buffer is stale.
+                            *hint_page_valid = false;
+                            *deferred_dirty = false;
+                            return Ok(true);
+                        }
+                        Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback) => {
+                            // Correct leaf, but structural change needs full path.
+                            Self::flush_deferred_append_hint_page(
+                                self.pager,
+                                hint,
+                                *hint_page_valid,
+                                deferred_dirty,
+                                page_buf,
+                            )?;
+                            *hint = Some(leaf_pgno);
+                            *hint_page_valid = false;
+                            *deferred_dirty = false;
+                            let deleted = self.delete_key(CellKey::Rowid(rowid))?;
+                            if deleted {
+                                *hint = None;
+                            }
+                            return Ok(deleted);
+                        }
+                        Ok(LeafRowidDeleteOutcome::NotFound) | Err(_) => {
+                            // Hint miss or ambiguous/corrupt hinted page: fall back.
+                        }
                     }
-                    return Ok(deleted);
                 }
-                Ok(LeafRowidDeleteOutcome::NotFound) | Err(_) => {
-                    // Hint miss or ambiguous/corrupt hinted page: fall back.
+                // Buffer invalid for this use; flush any deferred dirty state defensively.
+                Self::flush_deferred_append_hint_page(
+                    self.pager,
+                    hint,
+                    *hint_page_valid,
+                    deferred_dirty,
+                    page_buf,
+                )?;
+                *hint_page_valid = false;
+                *deferred_dirty = false;
+            } else {
+                Self::flush_deferred_append_hint_page(
+                    self.pager,
+                    hint,
+                    *hint_page_valid,
+                    deferred_dirty,
+                    page_buf,
+                )?;
+                *hint_page_valid = false;
+                *deferred_dirty = false;
+            }
+
+            if self.pager.read_page_into(leaf_pgno, page_buf).is_ok() {
+                if let Ok(header) = PageHeader::parse(page_buf, leaf_pgno)
+                    && header.kind == PAGE_LEAF_TABLE
+                {
+                    match self.try_delete_table_leaf_row_without_rebalance(
+                        leaf_pgno,
+                        page_buf,
+                        &header,
+                        rowid,
+                        usable,
+                    ) {
+                        Ok(LeafRowidDeleteOutcome::Deleted) => {
+                            *hint = Some(leaf_pgno);
+                            *hint_page_valid = false;
+                            *deferred_dirty = false;
+                            return Ok(true);
+                        }
+                        Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback) => {
+                            *hint = Some(leaf_pgno);
+                            *hint_page_valid = false;
+                            *deferred_dirty = false;
+                            let deleted = self.delete_key(CellKey::Rowid(rowid))?;
+                            if deleted {
+                                *hint = None;
+                            }
+                            return Ok(deleted);
+                        }
+                        Ok(LeafRowidDeleteOutcome::NotFound) => {
+                            *hint = Some(leaf_pgno);
+                            *hint_page_valid = true;
+                            *deferred_dirty = false;
+                            return Ok(false);
+                        }
+                        Err(_) => {
+                            // fall back to normal descent
+                        }
+                    }
                 }
             }
-            // Stale/invalid hint: fall back to normal descent.
+            *hint_page_valid = false;
+            *deferred_dirty = false;
         }
+
+        Self::flush_deferred_append_hint_page(
+            self.pager,
+            hint,
+            *hint_page_valid,
+            deferred_dirty,
+            page_buf,
+        )?;
+        *hint_page_valid = false;
+        *deferred_dirty = false;
 
         let (path, page) = self.find_leaf_for(CellKey::Rowid(rowid))?;
         let header = PageHeader::parse(&page, path.leaf)?;
@@ -886,17 +1243,23 @@ impl<'p> BtreeWriter<'p> {
         ) {
             Ok(LeafRowidDeleteOutcome::Deleted) => {
                 *hint = Some(path.leaf);
+                *hint_page_valid = false;
+                *deferred_dirty = false;
                 Ok(true)
             }
             Ok(LeafRowidDeleteOutcome::NotFound) => {
                 *hint = Some(path.leaf);
+                *page_buf = page;
+                *hint_page_valid = true;
+                *deferred_dirty = false;
                 Ok(false)
             }
             Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback) | Err(_) => {
                 *hint = Some(path.leaf);
+                *hint_page_valid = false;
+                *deferred_dirty = false;
                 let deleted = self.delete_key(CellKey::Rowid(rowid))?;
                 if deleted {
-                    // Tree shape may have changed; clear suspect hint.
                     *hint = None;
                 }
                 Ok(deleted)

@@ -102,6 +102,9 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         let mut encode_serials: Vec<u64> = Vec::new();
         let mut encode_out: Vec<u8> = Vec::new();
         let mut new_values_buf: Vec<Value> = Vec::new();
+        let mut hint_page_valid = false;
+        let mut deferred_dirty = false;
+        let mut page_buf: Vec<u8> = Vec::new();
         for (rowid, values) in rows {
             let scope = [TableRow {
                 name: target_name,
@@ -175,6 +178,13 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 check_constraints(&update.table, &def, &new_values_buf, Some(new_rowid))
             };
             if let Err(err) = check_result {
+                BtreeWriter::flush_deferred_append_hint_page(
+                    pager,
+                    &rowid_hint,
+                    hint_page_valid,
+                    &mut deferred_dirty,
+                    &page_buf,
+                )?;
                 return Err(as_conflict(err, action));
             }
 
@@ -206,8 +216,19 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             );
             {
                 let mut writer = BtreeWriter::table(pager, root);
-                if !writer.update_row_in_place_with_hint(rowid, &encode_out, &mut rowid_hint)? {
+                if !writer.update_row_in_place_with_hint_buf(
+                    rowid,
+                    &encode_out,
+                    &mut rowid_hint,
+                    &mut hint_page_valid,
+                    &mut deferred_dirty,
+                    &mut page_buf,
+                )? {
+                    // Deferred state was flushed by update_row_in_place_with_hint_buf
+                    // before returning false.
                     writer.delete_row_with_hint(rowid, &mut rowid_hint)?;
+                    hint_page_valid = false;
+                    deferred_dirty = false;
                     writer.insert_row(new_rowid, &encode_out)?;
                 }
             }
@@ -221,6 +242,13 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             }
         }
 
+        BtreeWriter::flush_deferred_append_hint_page(
+            pager,
+            &rowid_hint,
+            hint_page_valid,
+            &mut deferred_dirty,
+            &page_buf,
+        )?;
         finish(pager)?;
         return Ok(QueryResult {
             columns: returning_columns(&update.returning, &columns),
