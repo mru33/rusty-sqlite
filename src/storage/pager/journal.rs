@@ -455,6 +455,7 @@ pub(super) struct Journal {
     nonce: u32,
     pub(super) count: u32,
     pages: HashSet<u32>,
+    record_buf: Vec<u8>,
 }
 
 impl Pager {
@@ -488,26 +489,45 @@ impl Pager {
         }
 
         let page_size = self.header.page_size as usize;
-        let mut record = vec![0u8; 4 + page_size + 4];
+        let mut record = self
+            .journal
+            .as_mut()
+            .map(|j| std::mem::take(&mut j.record_buf))
+            .unwrap_or_default();
+        let needed = 4 + page_size + 4;
+        if record.len() != needed {
+            record.resize(needed, 0);
+        }
         record[0..4].copy_from_slice(&page_number.to_be_bytes());
         let offset = u64::from(page_number - 1) * u64::from(self.header.page_size);
         match self.read_page_at(offset, &mut record[4..4 + page_size]) {
             Ok(()) => {}
             // The page is not present on disk (e.g. the file is shorter than
             // the header implies): there is no original content to preserve.
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(err) => return Err(err.into()),
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                if let Some(journal) = self.journal.as_mut() {
+                    journal.record_buf = record;
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                if let Some(journal) = self.journal.as_mut() {
+                    journal.record_buf = record;
+                }
+                return Err(err.into());
+            }
         }
 
         let journal = self.ensure_journal()?;
         if !journal.pages.insert(page_number) {
+            journal.record_buf = record;
             return Ok(());
         }
         let csum = checksum(journal.nonce, &record[4..4 + page_size]);
         record[4 + page_size..].copy_from_slice(&csum.to_be_bytes());
-        journal.file.seek(SeekFrom::End(0))?;
         journal.file.write_all(&record)?;
         journal.count += 1;
+        journal.record_buf = record;
         Ok(())
     }
 
@@ -547,6 +567,7 @@ impl Pager {
                 nonce,
                 count: 0,
                 pages: HashSet::new(),
+                record_buf: Vec::new(),
             });
         }
         self.journal
@@ -605,6 +626,9 @@ impl Pager {
         if let Some(journal) = &mut self.journal {
             journal.file.seek(SeekFrom::Start(8))?;
             journal.file.write_all(&journal.count.to_be_bytes())?;
+            // Restore the cursor so subsequent journal appends do not need
+            // an extra seek-to-end syscall.
+            journal.file.seek(SeekFrom::End(0))?;
             journal.file.sync_all()?;
         }
         Ok(())
