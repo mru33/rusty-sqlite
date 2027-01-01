@@ -1144,6 +1144,81 @@ impl Pager {
         Ok(())
     }
 
+    /// Returns `true` when `page_number` is dirty and backed by a uniquely
+    /// owned full-page buffer that can be mutated in place.
+    #[must_use]
+    pub fn page_is_dirty_unique(&self, page_number: u32) -> bool {
+        if !self.dirty.contains(&page_number) {
+            return false;
+        }
+        let Some(page) = self.cache.get(&page_number) else {
+            return false;
+        };
+        page.start == 0
+            && page.len == self.header.page_size as usize
+            && Rc::strong_count(&page.buffer) == 1
+            && Rc::weak_count(&page.buffer) == 0
+    }
+
+    /// Mutates a cached page in place.
+    ///
+    /// The page is loaded into the cache if needed. If the page is not dirty,
+    /// its original content is journaled first (rollback-journal mode) and the
+    /// page is marked dirty before mutation, preserving rollback/savepoint
+    /// semantics. When the cached page is a uniquely owned full buffer, the
+    /// closure receives that buffer directly with no page-byte copy. If the
+    /// page is shared (for example by a savepoint snapshot) or windowed, the
+    /// bytes are cloned into a unique owned buffer before mutation so snapshots
+    /// remain unchanged.
+    pub fn with_dirty_page_mut<T>(
+        &mut self,
+        page_number: u32,
+        f: impl FnOnce(&mut [u8]) -> Result<T>,
+    ) -> Result<T> {
+        self.validate_write(page_number, self.header.page_size as usize)?;
+
+        if !self.cache.contains_key(&page_number) {
+            // Load into cache so we can mutate/journal a real page image.
+            let _ = self.read_page_shared(page_number)?;
+        }
+
+        let page_size = self.header.page_size as usize;
+        if self
+            .cache
+            .get(&page_number)
+            .is_none_or(|p| p.as_slice().len() != page_size)
+        {
+            return Err(Error::InvalidDatabase("page has the wrong size"));
+        }
+
+        if !self.dirty.contains(&page_number) {
+            // Journal original before first mutation.
+            self.journal_new_dirty_page(page_number)?;
+            self.dirty.insert(page_number);
+        }
+
+        let slot = self
+            .cache
+            .get_mut(&page_number)
+            .ok_or(Error::InvalidDatabase("page missing from cache"))?;
+
+        if slot.start == 0
+            && slot.len == page_size
+            && let Some(buf) = Rc::get_mut(&mut slot.buffer)
+        {
+            let result = f(buf.as_mut_slice())?;
+            self.cache_writes += 1;
+            return Ok(result);
+        }
+
+        // Shared (savepoint snapshot) or windowed: clone to a unique buffer.
+        let mut owned = slot.as_slice().to_vec();
+        let result = f(&mut owned)?;
+        *slot = PageData::from_owned(owned);
+        self.cache_writes += 1;
+        Ok(result)
+    }
+
     fn validate_write(&self, page_number: u32, len: usize) -> Result<()> {
         if self.settings.query_only {
             return Err(Error::Message(

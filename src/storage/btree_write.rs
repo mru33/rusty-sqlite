@@ -852,6 +852,36 @@ impl<'p> BtreeWriter<'p> {
         let page_size = self.pager.header().page_size as usize;
 
         if let Some(leaf_pgno) = *hint {
+            // Fast path: mutate the already-dirty uniquely-owned cached page
+            // directly (no page_buf copy, no deferred flush copy).
+            if !*deferred_dirty && self.pager.page_is_dirty_unique(leaf_pgno) {
+                match Self::try_update_table_leaf_row_in_place_direct(
+                    self.pager,
+                    leaf_pgno,
+                    rowid,
+                    payload,
+                    usable,
+                ) {
+                    Ok(LeafRowidUpdateOutcome::Updated) => {
+                        *hint = Some(leaf_pgno);
+                        *hint_page_valid = false;
+                        *deferred_dirty = false;
+                        return Ok(true);
+                    }
+                    Ok(LeafRowidUpdateOutcome::FoundNotInPlace) => {
+                        *hint = Some(leaf_pgno);
+                        *hint_page_valid = false;
+                        *deferred_dirty = false;
+                        return Ok(false);
+                    }
+                    Ok(LeafRowidUpdateOutcome::NotFound) | Err(_) => {
+                        // Fall back to normal descent/buffered path.
+                        *hint_page_valid = false;
+                        *deferred_dirty = false;
+                    }
+                }
+            }
+
             if *hint_page_valid && page_buf.len() == page_size {
                 if let Ok(header) = PageHeader::parse(page_buf, leaf_pgno)
                     && header.kind == PAGE_LEAF_TABLE
@@ -984,6 +1014,26 @@ impl<'p> BtreeWriter<'p> {
                 Ok(false)
             }
         }
+    }
+
+    /// Mutates an already-dirty unique cached leaf page in place for a rowid update.
+    ///
+    /// This avoids the local page buffer copy/flush path when the pager already
+    /// owns a dirty, uniquely-owned full page buffer.
+    fn try_update_table_leaf_row_in_place_direct(
+        pager: &mut Pager,
+        leaf: u32,
+        rowid: i64,
+        payload: &[u8],
+        usable: u32,
+    ) -> Result<LeafRowidUpdateOutcome> {
+        pager.with_dirty_page_mut(leaf, |page| {
+            let header = PageHeader::parse(page, leaf)?;
+            if header.kind != PAGE_LEAF_TABLE {
+                return Ok(LeafRowidUpdateOutcome::NotFound);
+            }
+            Self::try_update_table_leaf_row_in_place_buf(leaf, page, &header, rowid, payload, usable)
+        })
     }
 
     /// Mutates a table leaf page buffer in place for a rowid update.
