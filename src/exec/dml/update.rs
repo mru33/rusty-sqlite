@@ -174,7 +174,10 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
 
         let mut new_values = values.clone();
         let mut new_rowid = rowid;
-        assigned_indices.clear();
+        let track_assigned = before || fk_referenced;
+        if track_assigned {
+            assigned_indices.clear();
+        }
         for assignment in &update.assignments {
             let assigned = evaluate_assignment(pager, assignment, &context)?;
             if assigned.len() != assignment.columns.len() {
@@ -200,7 +203,9 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 } else {
                     new_values[index] = value.apply_affinity(affinities[index]);
                 }
-                assigned_indices.push(index);
+                if track_assigned {
+                    assigned_indices.push(index);
+                }
             }
         }
         if let Some(index) = alias_index {
@@ -712,7 +717,10 @@ pub(in crate::exec) fn execute_update_without_rowid(
             continue;
         };
         let mut new_values = current.clone();
-        assigned_indices.clear();
+        let track_assigned = before || pager.foreign_keys();
+        if track_assigned {
+            assigned_indices.clear();
+        }
         {
             let mut scope = vec![TableRow {
                 name: target_name,
@@ -751,7 +759,9 @@ pub(in crate::exec) fn execute_update_without_rowid(
                 let mut hooks = ExecutorHooks { pager: &mut *pager };
                 new_values[index] =
                     eval::eval_with(expr, &context, &mut hooks)?.apply_affinity(affinities[index]);
-                assigned_indices.push(index);
+                if track_assigned {
+                    assigned_indices.push(index);
+                }
             }
         }
         compute_generated(def, &mut new_values, None, false)?;

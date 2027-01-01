@@ -81,27 +81,27 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
     let name = delete.alias.as_deref().unwrap_or(&delete.table);
     let mut returned = Vec::new();
     let mut rowid_hint: Option<u32> = None;
-    if filter.is_none() && reuse_snapshot {
-        // Hot path: no WHERE, no BEFORE/AFTER triggers, no FK parent refs.
-        // The snapshot is stable, so delete rows directly without building a
-        // separate doomed list.
+    if reuse_snapshot {
+        // Hot path: no BEFORE/AFTER triggers, no FK parent refs. The snapshot
+        // is stable, so evaluate WHERE (if any) and delete in one pass without
+        // building a separate doomed list.
         let has_returning = !delete.returning.is_empty();
         let has_change_hooks = pager.has_change_hooks();
-        for (rowid, values) in rows {
+        let mut delete_one = |pager: &mut Pager, rowid: i64, values: &[Value], rowid_hint: &mut Option<u32>| -> Result<()> {
             if has_change_hooks {
                 pager.notify_preupdate(
                     crate::storage::pager::ChangeOp::Delete,
                     &delete.table,
                     rowid,
                     0,
-                    Some(&values),
+                    Some(values),
                     None,
                 );
             }
             if !indexes.is_empty() {
-                delete_index_entries(pager, &indexes, &values, Some(rowid), &def)?;
+                delete_index_entries(pager, &indexes, values, Some(rowid), &def)?;
             }
-            BtreeWriter::table(pager, root).delete_row_with_hint(rowid, &mut rowid_hint)?;
+            BtreeWriter::table(pager, root).delete_row_with_hint(rowid, rowid_hint)?;
             eval::record_row_change();
             if has_change_hooks {
                 pager.notify_update(crate::storage::pager::ChangeOp::Delete, &delete.table, rowid);
@@ -112,11 +112,37 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                     &delete.returning,
                     &delete.table,
                     &columns,
-                    &values,
+                    values,
                     Some(rowid),
                     &collations,
                     &affinities,
                 )?);
+            }
+            Ok(())
+        };
+        if let Some(filter) = filter {
+            for (rowid, values) in rows {
+                let scope = [TableRow {
+                    name,
+                    columns: &columns,
+                    values: &values,
+                    collations: &collations,
+                    affinities: &affinities,
+                    rowid: Some(rowid),
+                    hidden: &[],
+                    has_rowid: false,
+                    merged: Vec::new(),
+                    aux: None,
+                }];
+                let context = RowContext::new(&scope);
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                if eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+                    delete_one(pager, rowid, &values, &mut rowid_hint)?;
+                }
+            }
+        } else {
+            for (rowid, values) in rows {
+                delete_one(pager, rowid, &values, &mut rowid_hint)?;
             }
         }
     } else {
@@ -138,7 +164,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
                 let context = RowContext::new(&scope);
                 let mut hooks = ExecutorHooks { pager: &mut *pager };
                 if eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
-                    doomed.push((rowid, if reuse_snapshot { Some(values) } else { None }));
+                    doomed.push((rowid, None));
                 }
             }
             doomed

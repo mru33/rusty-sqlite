@@ -1628,15 +1628,16 @@ pub fn encode(values: &[Value]) -> Vec<u8> {
 
 /// Encodes values into a record payload, storing TEXT in `encoding`.
 pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
-    // Size the header and body first so the output is allocated once. The
-    // serial type of a value is cheap to recompute when writing, so no
-    // intermediate vectors are needed.
+    // Size the header and body first so the output is allocated once. Keep
+    // the computed serial types so each value is classified only once.
+    let mut serials: Vec<u64> = Vec::with_capacity(values.len());
     let mut serial_bytes = 0usize;
     let mut body_len = 0usize;
     for value in values {
-        let serial_type = serial_type(value, encoding);
-        serial_bytes += varint::encoded_len(serial_type);
-        body_len += serial_size(serial_type);
+        let (st, bsize) = serial_type_and_size(value, encoding);
+        serial_bytes += varint::encoded_len(st);
+        body_len += bsize;
+        serials.push(st);
     }
 
     // The header size includes its own varint, so solve for it.
@@ -1651,11 +1652,11 @@ pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
 
     let mut out = Vec::with_capacity(header_size + body_len);
     varint::encode_into(header_size as u64, &mut out);
-    for value in values {
-        varint::encode_into(serial_type(value, encoding), &mut out);
+    for &st in &serials {
+        varint::encode_into(st, &mut out);
     }
-    for value in values {
-        encode_body(value, serial_type(value, encoding), encoding, &mut out);
+    for (value, &st) in values.iter().zip(&serials) {
+        encode_body(value, st, encoding, &mut out);
     }
     out
 }
@@ -1692,9 +1693,9 @@ pub fn encode_projected_into(
     let mut body_len = 0usize;
     for &index in indices {
         let value = values.get(index).unwrap_or(&Value::Null);
-        let st = serial_type(value, encoding);
+        let (st, bsize) = serial_type_and_size(value, encoding);
         serial_bytes += varint::encoded_len(st);
-        body_len += serial_size(st);
+        body_len += bsize;
         serials.push(st);
     }
 
@@ -1719,6 +1720,7 @@ pub fn encode_projected_into(
     }
 }
 
+#[inline]
 fn integer_serial(value: i64) -> u64 {
     match value {
         0 => 8,
@@ -1732,6 +1734,7 @@ fn integer_serial(value: i64) -> u64 {
     }
 }
 
+#[inline]
 fn integer_width(serial_type: u64) -> usize {
     match serial_type {
         1 => 1,
@@ -1744,16 +1747,29 @@ fn integer_width(serial_type: u64) -> usize {
     }
 }
 
-fn serial_type(value: &Value, encoding: TextEncoding) -> u64 {
+/// Computes serial type and body size together so encode hot paths avoid
+/// redundant type/size recomputation.
+#[inline]
+fn serial_type_and_size(value: &Value, encoding: TextEncoding) -> (u64, usize) {
     match value {
-        Value::Null => 0,
-        Value::Integer(value) => integer_serial(*value),
-        Value::Real(_) => 7,
-        Value::Text(text) => 13 + 2 * encoded_text_len(text, encoding) as u64,
-        Value::Blob(blob) => 12 + 2 * blob.len() as u64,
+        Value::Null => (0, 0),
+        Value::Integer(value) => {
+            let st = integer_serial(*value);
+            (st, integer_width(st))
+        }
+        Value::Real(_) => (7, 8),
+        Value::Text(text) => {
+            let len = encoded_text_len(text, encoding);
+            (13 + 2 * len as u64, len)
+        }
+        Value::Blob(blob) => {
+            let len = blob.len();
+            (12 + 2 * len as u64, len)
+        }
     }
 }
 
+#[inline]
 fn encode_body(value: &Value, st: u64, encoding: TextEncoding, body: &mut Vec<u8>) {
     match value {
         Value::Null => {}
@@ -1763,12 +1779,13 @@ fn encode_body(value: &Value, st: u64, encoding: TextEncoding, body: &mut Vec<u8
             body.extend_from_slice(&bytes[8 - width..]);
         }
         Value::Real(value) => body.extend_from_slice(&value.to_be_bytes()),
-        Value::Text(text) => body.extend_from_slice(&encode_text(text, encoding)),
+        Value::Text(text) => encode_text_into(text, encoding, body),
         Value::Blob(blob) => body.extend_from_slice(blob),
     }
 }
 
 /// Byte length of `text` once stored in `encoding`.
+#[inline]
 fn encoded_text_len(text: &str, encoding: TextEncoding) -> usize {
     match encoding {
         TextEncoding::Utf8 => text.len(),
@@ -1821,19 +1838,27 @@ fn decode_utf16(bytes: &[u8], unit: impl Fn([u8; 2]) -> u16) -> String {
 pub fn encode_text(text: &str, encoding: TextEncoding) -> Vec<u8> {
     match encoding {
         TextEncoding::Utf8 => text.as_bytes().to_vec(),
-        TextEncoding::Utf16Le => {
+        TextEncoding::Utf16Le | TextEncoding::Utf16Be => {
             let mut out = Vec::with_capacity(text.len() * 2);
+            encode_text_into(text, encoding, &mut out);
+            out
+        }
+    }
+}
+
+#[inline]
+fn encode_text_into(text: &str, encoding: TextEncoding, out: &mut Vec<u8>) {
+    match encoding {
+        TextEncoding::Utf8 => out.extend_from_slice(text.as_bytes()),
+        TextEncoding::Utf16Le => {
             for unit in text.encode_utf16() {
                 out.extend_from_slice(&unit.to_le_bytes());
             }
-            out
         }
         TextEncoding::Utf16Be => {
-            let mut out = Vec::with_capacity(text.len() * 2);
             for unit in text.encode_utf16() {
                 out.extend_from_slice(&unit.to_be_bytes());
             }
-            out
         }
     }
 }
