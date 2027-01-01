@@ -183,6 +183,21 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     trigger::ensure_autoinc_counters(pager, &table_name, &trigger::Event::Insert)?;
     let before = trigger::has(pager, &table_name, TriggerTiming::Before, &event)?;
     let after = trigger::has(pager, &table_name, TriggerTiming::After, &event)?;
+    // Narrow fast path for simple bulk inserts (e.g. INSERT ... SELECT with no
+    // constraints/triggers/hooks-sensitive side work). Conservative: only when
+    // semantics are obviously identical to the general path.
+    let simple_insert_fast_path = indexes.is_empty()
+        && insert.upserts.is_empty()
+        && insert.returning.is_empty()
+        && action == ConflictAction::Abort
+        && !has_generated
+        && !before
+        && !after
+        && def.checks.is_empty()
+        && def.not_null.is_empty()
+        && def.foreign_keys.is_empty()
+        && !def.strict
+        && !pager.foreign_keys();
     let mut returned = Vec::new();
 
     for row in &input_rows {
@@ -229,6 +244,42 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             if Some(index) != alias_index {
                 *value = value.apply_affinity(affinities[index]);
             }
+        }
+
+        if simple_insert_fast_path && explicit_rowid.is_none() {
+            let rowid = allocator.candidate(pager, root)?;
+            if let Some(index) = alias_index {
+                let mut resolved = values.clone();
+                if let Some(slot) = resolved.get_mut(index) {
+                    *slot = Value::Integer(rowid);
+                }
+                pager.notify_preupdate(
+                    crate::storage::pager::ChangeOp::Insert,
+                    &table_name,
+                    rowid,
+                    rowid,
+                    None,
+                    Some(&resolved),
+                );
+            } else {
+                pager.notify_preupdate(
+                    crate::storage::pager::ChangeOp::Insert,
+                    &table_name,
+                    rowid,
+                    rowid,
+                    None,
+                    Some(&values),
+                );
+            }
+            let payload = encode_stored(&def, &values, pager.header().text_encoding);
+            BtreeWriter::table(pager, root).append_row(rowid, &payload)?;
+            if !allocator.auto {
+                allocator.commit(rowid);
+            }
+            eval::record_row_change();
+            pager.notify_update(crate::storage::pager::ChangeOp::Insert, &table_name, rowid);
+            eval::record_last_insert(rowid);
+            continue;
         }
 
         // A BEFORE trigger sees -1 when the rowid is not known yet.

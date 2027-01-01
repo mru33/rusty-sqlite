@@ -569,8 +569,7 @@ impl<'p> BtreeWriter<'p> {
     fn append_cell(&mut self, cell: Vec<u8>) -> Result<()> {
         let usable = self.pager.header().usable_size();
         let probe = cell_key(self.kind, &cell, false, usable)?;
-        let path = self.find_rightmost_leaf()?;
-        let mut page = self.pager.read_page(path.leaf)?;
+        let (path, mut page) = self.find_rightmost_leaf()?;
         let header = PageHeader::parse(&page, path.leaf)?;
         if header.kind != self.kind.leaf() {
             return Err(Error::InvalidDatabase("expected a leaf page"));
@@ -1307,17 +1306,20 @@ impl<'p> BtreeWriter<'p> {
 
     /// Descends to the rightmost leaf, recording each parent and the index
     /// of the child taken (`n_cells` for the rightmost child).
-    fn find_rightmost_leaf(&mut self) -> Result<LeafPath> {
+    fn find_rightmost_leaf(&mut self) -> Result<(LeafPath, Vec<u8>)> {
         let mut pgno = self.root;
         let mut interior = Vec::new();
         loop {
             let page = self.pager.read_page(pgno)?;
             let header = PageHeader::parse(&page, pgno)?;
             if header.kind == self.kind.leaf() {
-                return Ok(LeafPath {
-                    leaf: pgno,
-                    interior,
-                });
+                return Ok((
+                    LeafPath {
+                        leaf: pgno,
+                        interior,
+                    },
+                    page[..].to_vec(),
+                ));
             }
             if header.kind != self.kind.interior() {
                 return Err(Error::InvalidDatabase("mismatched b-tree page kind"));
