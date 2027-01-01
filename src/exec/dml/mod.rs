@@ -127,11 +127,8 @@ pub(in crate::exec) fn encode_stored(
     values: &[Value],
     encoding: TextEncoding,
 ) -> Vec<u8> {
-    let record: Vec<Value> = stored_layout(def)
-        .iter()
-        .map(|&column| values.get(column).cloned().unwrap_or(Value::Null))
-        .collect();
-    record::encode_with(&record, encoding)
+    let layout = stored_layout(def);
+    record::encode_projected(values, &layout, encoding)
 }
 
 /// Rebuilds a full row (all declared columns) from a stored record.

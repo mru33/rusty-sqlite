@@ -1655,6 +1655,43 @@ pub fn encode_with(values: &[Value], encoding: TextEncoding) -> Vec<u8> {
     out
 }
 
+/// Encodes selected columns from `values` into a record payload.
+///
+/// For each index in `indices`, uses `values[*index]` or `NULL` when the
+/// index is out of bounds. This avoids cloning values into an intermediate
+/// record vector on hot paths such as INSERT.
+pub fn encode_projected(values: &[Value], indices: &[usize], encoding: TextEncoding) -> Vec<u8> {
+    let mut serial_bytes = 0usize;
+    let mut body_len = 0usize;
+    for &index in indices {
+        let value = values.get(index).unwrap_or(&Value::Null);
+        let serial_type = serial_type(value, encoding);
+        serial_bytes += varint::encoded_len(serial_type);
+        body_len += serial_size(serial_type);
+    }
+
+    let mut header_size = serial_bytes + 1;
+    loop {
+        let size_len = varint::encoded_len(header_size as u64);
+        if serial_bytes + size_len == header_size {
+            break;
+        }
+        header_size = serial_bytes + size_len;
+    }
+
+    let mut out = Vec::with_capacity(header_size + body_len);
+    varint::encode_into(header_size as u64, &mut out);
+    for &index in indices {
+        let value = values.get(index).unwrap_or(&Value::Null);
+        varint::encode_into(serial_type(value, encoding), &mut out);
+    }
+    for &index in indices {
+        let value = values.get(index).unwrap_or(&Value::Null);
+        encode_body(value, encoding, &mut out);
+    }
+    out
+}
+
 fn integer_serial(value: i64) -> u64 {
     match value {
         0 => 8,

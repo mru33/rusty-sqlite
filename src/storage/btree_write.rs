@@ -294,6 +294,132 @@ struct Split {
     rights: Vec<(u32, Vec<u8>)>,
 }
 
+fn write_overflow_pages(pager: &mut Pager, rest: &[u8]) -> Result<u32> {
+    let page_size = pager.header().page_size as usize;
+    let per_page = pager.header().usable_size() as usize - 4;
+    let chunks = rest.chunks(per_page).collect::<Vec<_>>();
+
+    let mut overflow_pages = Vec::with_capacity(chunks.len());
+    for _ in &chunks {
+        overflow_pages.push(pager.allocate_page()?);
+    }
+
+    for (index, chunk) in chunks.iter().enumerate() {
+        let next = overflow_pages.get(index + 1).copied().unwrap_or(0);
+        let mut page = vec![0u8; page_size];
+        page[0..4].copy_from_slice(&next.to_be_bytes());
+        page[4..4 + chunk.len()].copy_from_slice(chunk);
+        pager.write_page(overflow_pages[index], &page)?;
+    }
+
+    overflow_pages
+        .first()
+        .copied()
+        .ok_or(Error::InvalidDatabase("empty overflow chain"))
+}
+
+fn build_table_leaf_cell(pager: &mut Pager, rowid: i64, payload: &[u8]) -> Result<Vec<u8>> {
+    let usable = pager.header().usable_size();
+    let local = local_payload_size(usable, payload.len());
+    let mut cell = Vec::with_capacity(local + 20);
+    cell.extend(varint::encode(payload.len() as u64));
+    cell.extend(varint::encode(rowid.cast_unsigned()));
+    cell.extend_from_slice(&payload[..local]);
+    if local < payload.len() {
+        let first_overflow = write_overflow_pages(pager, &payload[local..])?;
+        cell.extend_from_slice(&first_overflow.to_be_bytes());
+    }
+    Ok(cell)
+}
+
+fn try_append_table_leaf_page(
+    pager: &mut Pager,
+    leaf: u32,
+    page: &mut Vec<u8>,
+    header: &PageHeader,
+    new_rowid: i64,
+    new_cell: &[u8],
+    usable: u32,
+) -> Result<bool> {
+    if header.kind != PAGE_LEAF_TABLE {
+        return Ok(false);
+    }
+    // Fragmented pages need full rebuild; don't guess.
+    if header.first_freeblock != 0 {
+        return Ok(false);
+    }
+
+    let usable_usize = usable as usize;
+    let header_size = 8usize;
+    let n_cells = header.n_cells;
+
+    // Verify append-at-end: new rowid must be greater than the last rowid.
+    if n_cells > 0 {
+        let last_ptr = header.cell_pointer(page, n_cells - 1)?;
+        let last_cell = page
+            .get(last_ptr..)
+            .ok_or(Error::InvalidDatabase("cell out of range"))?;
+        let (_payload_len, payload_len_len) = varint::read(last_cell)?;
+        let (last_rowid, _) = varint::read(
+            last_cell
+                .get(payload_len_len..)
+                .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+        )?;
+        if new_rowid <= last_rowid.cast_signed() {
+            // Not append (or duplicate) - use normal path for correct behavior.
+            return Ok(false);
+        }
+    }
+
+    let new_space = cell_space(new_cell);
+    let new_ptr_array_end = header.header_offset + header_size + (n_cells + 1) * 2;
+    if new_ptr_array_end > header.content_start {
+        return Ok(false);
+    }
+    let new_content_start = header.content_start.saturating_sub(new_space);
+    if new_content_start < new_ptr_array_end || new_content_start > usable_usize {
+        return Ok(false);
+    }
+
+    // All eligibility checks passed: patch the page in place.
+    let new_n_cells = u16::try_from(n_cells + 1)
+        .map_err(|_| Error::InvalidDatabase("cell count overflow"))?;
+    page[header.header_offset + 3..header.header_offset + 5]
+        .copy_from_slice(&new_n_cells.to_be_bytes());
+    let encoded_start = if new_content_start == 65536 {
+        0u16
+    } else {
+        u16::try_from(new_content_start)
+            .map_err(|_| Error::InvalidDatabase("content start overflow"))?
+    };
+    page[header.header_offset + 5..header.header_offset + 7]
+        .copy_from_slice(&encoded_start.to_be_bytes());
+    let cell_end = new_content_start + new_space;
+    if cell_end > usable_usize {
+        return Ok(false);
+    }
+    page[new_content_start..new_content_start + new_cell.len()].copy_from_slice(new_cell);
+    for b in &mut page[new_content_start + new_cell.len()..cell_end] {
+        *b = 0;
+    }
+    let pointer = u16::try_from(new_content_start)
+        .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
+    let pointer_offset = header.header_offset + header_size + n_cells * 2;
+    page[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
+
+    // Defensive: ensure the page still parses as valid after our edit.
+    let parsed = PageHeader::parse(page, leaf)?;
+    if parsed.n_cells != n_cells + 1
+        || parsed.first_freeblock != 0
+        || parsed.content_start != new_content_start
+    {
+        return Err(Error::InvalidDatabase("internal b-tree page construction error"));
+    }
+
+    pager.write_page_owned(leaf, std::mem::take(page))?;
+    Ok(true)
+}
+
 /// How the cells of a full page are distributed over the pages of a split.
 struct SplitPlan {
     /// Cell range of each page, in order.
@@ -459,78 +585,7 @@ impl<'p> BtreeWriter<'p> {
         let CellKey::Rowid(new_rowid) = probe else {
             return Ok(false);
         };
-        if header.kind != PAGE_LEAF_TABLE {
-            return Ok(false);
-        }
-        // Fragmented pages need full rebuild; don't guess.
-        if header.first_freeblock != 0 {
-            return Ok(false);
-        }
-
-        let usable_usize = usable as usize;
-        let header_size = 8usize;
-        let n_cells = header.n_cells;
-
-        // Verify append-at-end: new rowid must be greater than the last rowid.
-        if n_cells > 0 {
-            let last_ptr = header.cell_pointer(page, n_cells - 1)?;
-            let last_key = cell_key(self.kind, &page[last_ptr..], false, usable)?;
-            let CellKey::Rowid(last_rowid) = last_key else {
-                return Ok(false);
-            };
-            if new_rowid <= last_rowid {
-                // Not append (or duplicate) - use normal path for correct behavior.
-                return Ok(false);
-            }
-        }
-
-        let new_space = cell_space(new_cell);
-        let new_ptr_array_end = header.header_offset + header_size + (n_cells + 1) * 2;
-        if new_ptr_array_end > header.content_start {
-            return Ok(false);
-        }
-        let new_content_start = header.content_start.saturating_sub(new_space);
-        if new_content_start < new_ptr_array_end || new_content_start > usable_usize {
-            return Ok(false);
-        }
-
-        // All eligibility checks passed: patch the page in place.
-        let new_n_cells = u16::try_from(n_cells + 1)
-            .map_err(|_| Error::InvalidDatabase("cell count overflow"))?;
-        page[header.header_offset + 3..header.header_offset + 5]
-            .copy_from_slice(&new_n_cells.to_be_bytes());
-        let encoded_start = if new_content_start == 65536 {
-            0u16
-        } else {
-            u16::try_from(new_content_start)
-                .map_err(|_| Error::InvalidDatabase("content start overflow"))?
-        };
-        page[header.header_offset + 5..header.header_offset + 7]
-            .copy_from_slice(&encoded_start.to_be_bytes());
-        let cell_end = new_content_start + new_space;
-        if cell_end > usable_usize {
-            return Ok(false);
-        }
-        page[new_content_start..new_content_start + new_cell.len()].copy_from_slice(new_cell);
-        for b in &mut page[new_content_start + new_cell.len()..cell_end] {
-            *b = 0;
-        }
-        let pointer = u16::try_from(new_content_start)
-            .map_err(|_| Error::InvalidDatabase("cell offset does not fit in u16"))?;
-        let pointer_offset = header.header_offset + header_size + n_cells * 2;
-        page[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
-
-        // Defensive: ensure the page still parses as valid after our edit.
-        let parsed = PageHeader::parse(page, leaf)?;
-        if parsed.n_cells != n_cells + 1
-            || parsed.first_freeblock != 0
-            || parsed.content_start != new_content_start
-        {
-            return Err(Error::InvalidDatabase("internal b-tree page construction error"));
-        }
-
-        self.pager.write_page_owned(leaf, std::mem::take(page))?;
-        Ok(true)
+        try_append_table_leaf_page(self.pager, leaf, page, header, new_rowid, new_cell, usable)
     }
 
     fn cells_from_page(&self, page: &[u8], header: &PageHeader, usable: u32) -> Result<Vec<Vec<u8>>> {
@@ -579,25 +634,15 @@ impl<'p> BtreeWriter<'p> {
         payload: &[u8],
         hint: &mut Option<u32>,
     ) -> Result<()> {
-        let mut writer = BtreeWriter::table(pager, root);
-        let cell = writer.build_leaf_cell(Some(rowid), payload)?;
-        let usable = writer.pager.header().usable_size();
-        let probe = CellKey::Rowid(rowid);
+        let cell = build_table_leaf_cell(pager, rowid, payload)?;
+        let usable = pager.header().usable_size();
 
         if let Some(leaf_pgno) = *hint
-            && let Ok(page) = writer.pager.read_page(leaf_pgno)
+            && let Ok(page) = pager.read_page(leaf_pgno)
         {
             let mut page = page[..].to_vec();
             if let Ok(header) = PageHeader::parse(&page, leaf_pgno)
-                && header.kind == PAGE_LEAF_TABLE
-                && writer.try_append_table_leaf_from_page(
-                    &mut page,
-                    &header,
-                    leaf_pgno,
-                    probe,
-                    &cell,
-                    usable,
-                )?
+                && try_append_table_leaf_page(pager, leaf_pgno, &mut page, &header, rowid, &cell, usable)?
             {
                 // In-place append succeeded; hinted leaf is still rightmost.
                 return Ok(());
@@ -606,12 +651,13 @@ impl<'p> BtreeWriter<'p> {
             // Fall back to the normal append path below.
         }
 
+        let mut writer = BtreeWriter::table(pager, root);
         let (path, mut page) = writer.find_rightmost_leaf()?;
         let header = PageHeader::parse(&page, path.leaf)?;
         if header.kind != writer.kind.leaf() {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
-        if writer.try_append_table_leaf_from_page(&mut page, &header, path.leaf, probe, &cell, usable)? {
+        if try_append_table_leaf_page(writer.pager, path.leaf, &mut page, &header, rowid, &cell, usable)? {
             *hint = Some(path.leaf);
             return Ok(());
         }
