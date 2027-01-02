@@ -652,7 +652,9 @@ pub(in crate::exec) fn materialize_recursive(
     } else {
         Some(BTreeSet::new())
     };
-    let mut output: Vec<SourceRow> = Vec::new();
+    let initial_len = initial.rows.len();
+    let mut output: Vec<SourceRow> =
+        Vec::with_capacity(row_cap.unwrap_or(initial_len.saturating_add(16)));
     let mut recursive_plan = None;
     let mut recursive_plan_initialized = false;
 
@@ -704,14 +706,13 @@ pub(in crate::exec) fn materialize_recursive(
         {
             break;
         }
-        output.push(SourceRow {
-            values: row,
-            rowids: vec![None],
-        });
-        // The row that reaches LIMIT is not expanded.
-        if limit.is_some_and(|limit| output.len() >= limit)
-            || row_cap.is_some_and(|cap| output.len() >= cap)
-        {
+        let at_limit = limit.is_some_and(|limit| output.len() + 1 >= limit)
+            || row_cap.is_some_and(|cap| output.len() + 1 >= cap);
+        if at_limit {
+            output.push(SourceRow {
+                values: row,
+                rowids: vec![None],
+            });
             break;
         }
         expand_recursive_row(
@@ -720,13 +721,17 @@ pub(in crate::exec) fn materialize_recursive(
             &columns,
             &collations,
             &affinities,
-            &output.last().expect("row was just appended").values,
+            &row,
             outer,
             &mut queue,
             &mut seen,
             &mut recursive_plan,
             &mut recursive_plan_initialized,
         )?;
+        output.push(SourceRow {
+            values: row,
+            rowids: vec![None],
+        });
     }
 
     Ok(Source {
@@ -766,8 +771,25 @@ fn expand_recursive_row(
     }
 
     if let Some(plan) = recursive_plan {
-        let rows = evaluate_recursive_select(pager, plan, row, outer)?;
-        return append_recursive_rows(pager, rows, cte, columns, collations, queue, seen);
+        if let Some(new_row) = evaluate_recursive_select(pager, plan, row, outer)? {
+            if new_row.len() != columns.len() {
+                let op_name = if cte.union_all { "UNION ALL" } else { "UNION" };
+                return Err(Error::Message(format!(
+                    "SELECTs to the left and right of {op_name} do not have the same number of result columns"
+                )));
+            }
+            if let Some(seen) = seen
+                && !seen.insert(RowKey::new(
+                    new_row.clone(),
+                    collations,
+                    pager.header().text_encoding,
+                ))
+            {
+                return Ok(());
+            }
+            queue.push(new_row);
+        }
+        return Ok(());
     }
 
     let guard = push_binding(RecursiveBinding {

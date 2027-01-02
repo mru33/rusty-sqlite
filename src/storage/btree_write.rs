@@ -259,27 +259,36 @@ fn interior_child(cell: &[u8]) -> Result<u32> {
 /// example a one-byte payload with a one-byte rowid) is padded. The reader
 /// still only parses the real bytes, but the padding keeps cell boundaries
 /// from overlapping once SQLite applies its four-byte minimum.
+#[inline]
+fn cell_space_len(len: usize) -> usize {
+    len.max(4)
+}
+
 fn cell_space(cell: &[u8]) -> usize {
-    cell.len().max(4)
+    cell_space_len(cell.len())
+}
+
+/// Length of a table leaf cell in bytes.
+#[inline]
+fn table_leaf_cell_len(cell: &[u8], usable: u32) -> Result<usize> {
+    let (payload_len, payload_len_len) = read_varint_fast(cell)?;
+    let (_rowid, rowid_len) = read_varint_fast(
+        cell.get(payload_len_len..)
+            .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+    )?;
+    let payload_len =
+        usize::try_from(payload_len).map_err(|_| Error::InvalidDatabase("payload too large"))?;
+    let local = local_payload_size(usable, payload_len);
+    let overflow = usize::from(local < payload_len) * 4;
+    Ok(payload_len_len + rowid_len + local + overflow)
 }
 
 /// Length of a cell in bytes.
 fn cell_len(kind: TreeKind, cell: &[u8], interior: bool, usable: u32) -> Result<usize> {
     match (kind, interior) {
-        (TreeKind::Table, false) => {
-            let (payload_len, payload_len_len) = varint::read(cell)?;
-            let (_rowid, rowid_len) = varint::read(
-                cell.get(payload_len_len..)
-                    .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
-            )?;
-            let payload_len = usize::try_from(payload_len)
-                .map_err(|_| Error::InvalidDatabase("payload too large"))?;
-            let local = local_payload_size(usable, payload_len);
-            let overflow = usize::from(local < payload_len) * 4;
-            Ok(payload_len_len + rowid_len + local + overflow)
-        }
+        (TreeKind::Table, false) => table_leaf_cell_len(cell, usable),
         (TreeKind::Table, true) => {
-            let (_key, key_len) = varint::read(
+            let (_key, key_len) = read_varint_fast(
                 cell.get(4..)
                     .ok_or(Error::InvalidDatabase("truncated interior cell"))?,
             )?;
@@ -287,7 +296,7 @@ fn cell_len(kind: TreeKind, cell: &[u8], interior: bool, usable: u32) -> Result<
         }
         (TreeKind::Index, _) => {
             let offset = if interior { 4 } else { 0 };
-            let (payload_len, payload_len_len) = varint::read(
+            let (payload_len, payload_len_len) = read_varint_fast(
                 cell.get(offset..)
                     .ok_or(Error::InvalidDatabase("truncated index cell"))?,
             )?;
@@ -561,19 +570,15 @@ fn patch_append_table_leaf_page_trusted_with_state(
         .map_err(|_| Error::InvalidDatabase("content start overflow"))?;
     page[header_offset + 5..header_offset + 7].copy_from_slice(&encoded_start.to_be_bytes());
     // cell_end == content_start by construction.
-    let cell_end = content_start;
     let cell_start = new_content_start;
     page[cell_start..cell_start + new_cell.len()].copy_from_slice(new_cell);
     let pad_end = cell_start + new_space;
     if pad_end > cell_start + new_cell.len() {
         // Tiny-cell padding (rare for table leaf rows).
-        for b in &mut page[cell_start + new_cell.len()..pad_end.min(cell_end)] {
-            *b = 0;
-        }
+        page[cell_start + new_cell.len()..pad_end].fill(0);
     }
-    let pointer = encoded_start;
     let pointer_offset = header_offset + header_size + n_cells * 2;
-    page[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
+    page[pointer_offset..pointer_offset + 2].copy_from_slice(&encoded_start.to_be_bytes());
 
     state.n_cells = n_cells + 1;
     state.content_start = new_content_start;
@@ -1295,8 +1300,8 @@ impl<'p> BtreeWriter<'p> {
                     ) {
                         Ok(LeafRowidDeleteOutcome::Deleted) => {
                             *hint = Some(leaf_pgno);
-                            // write_cells wrote to pager; local buffer is stale.
-                            *hint_page_valid = false;
+                            // Rebuilt page image is kept in page_buf for sequential deletes.
+                            *hint_page_valid = true;
                             *deferred_dirty = false;
                             return Ok(true);
                         }
@@ -1358,7 +1363,7 @@ impl<'p> BtreeWriter<'p> {
                     ) {
                         Ok(LeafRowidDeleteOutcome::Deleted) => {
                             *hint = Some(leaf_pgno);
-                            *hint_page_valid = false;
+                            *hint_page_valid = true;
                             *deferred_dirty = false;
                             return Ok(true);
                         }
@@ -1392,21 +1397,22 @@ impl<'p> BtreeWriter<'p> {
         *hint_page_valid = false;
         *deferred_dirty = false;
 
-        let (path, page) = self.find_leaf_for(CellKey::Rowid(rowid))?;
+        let (path, mut page) = self.find_leaf_for(CellKey::Rowid(rowid))?;
         let header = PageHeader::parse(&page, path.leaf)?;
         if header.kind != PAGE_LEAF_TABLE {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
         match self.try_delete_table_leaf_row_without_rebalance(
             path.leaf,
-            &page,
+            &mut page,
             &header,
             rowid,
             usable,
         ) {
             Ok(LeafRowidDeleteOutcome::Deleted) => {
                 *hint = Some(path.leaf);
-                *hint_page_valid = false;
+                *page_buf = page;
+                *hint_page_valid = true;
                 *deferred_dirty = false;
                 Ok(true)
             }
@@ -1433,7 +1439,7 @@ impl<'p> BtreeWriter<'p> {
     fn try_delete_table_leaf_row_without_rebalance(
         &mut self,
         leaf: u32,
-        page: &[u8],
+        page_buf: &mut Vec<u8>,
         header: &PageHeader,
         rowid: i64,
         usable: u32,
@@ -1444,62 +1450,93 @@ impl<'p> BtreeWriter<'p> {
         let mut found_index = None;
         while low < high {
             let index = low + (high - low) / 2;
-            let pointer = header.cell_pointer(page, index)?;
-            let cell = page
+            let pointer = header.cell_pointer(page_buf, index)?;
+            let cell = page_buf
                 .get(pointer..)
                 .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            let len = cell_len(self.kind, cell, false, usable)?;
-            let cell_bytes = cell
-                .get(..len)
-                .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            let (_payload_len, payload_len_len) = varint::read(cell_bytes)?;
-            let (cell_rowid, _) = varint::read(
-                cell_bytes
-                    .get(payload_len_len..)
+            let (payload_len, payload_len_len) = read_varint_fast(cell)?;
+            let (cell_rowid, _) = read_varint_fast(
+                cell.get(payload_len_len..)
                     .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
             )?;
             match cell_rowid.cast_signed().cmp(&rowid) {
                 Ordering::Less => low = index + 1,
                 Ordering::Equal => {
-                    found_index = Some(index);
+                    // Compute full cell length only for the located candidate.
+                    let payload_len = usize::try_from(payload_len)
+                        .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+                    let (_rowid2, rowid_len) = read_varint_fast(
+                        cell.get(payload_len_len..)
+                            .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+                    )?;
+                    let local = local_payload_size(usable, payload_len);
+                    let overflow = usize::from(local < payload_len) * 4;
+                    let len = payload_len_len + rowid_len + local + overflow;
+                    found_index = Some((index, pointer, len));
                     break;
                 }
                 Ordering::Greater => high = index,
             }
         }
 
-        let Some(found_index) = found_index else {
+        let Some((found_index, removed_ptr, removed_len)) = found_index else {
             return Ok(LeafRowidDeleteOutcome::NotFound);
         };
 
-        let mut cells = Vec::with_capacity(header.n_cells);
+        // Gather cell extents once. This avoids re-parsing lengths for survivors
+        // and lets us decide structural fallback before freeing overflow.
+        let mut cells: Vec<(usize, usize)> = Vec::with_capacity(header.n_cells);
+        let mut total_content = 0usize;
         for index in 0..header.n_cells {
-            let pointer = header.cell_pointer(page, index)?;
-            let cell = page
-                .get(pointer..)
-                .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            let len = cell_len(self.kind, cell, false, usable)?;
+            let pointer = header.cell_pointer(page_buf, index)?;
+            let len = if index == found_index {
+                removed_len
+            } else {
+                let cell = page_buf
+                    .get(pointer..)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?;
+                table_leaf_cell_len(cell, usable)?
+            };
             let end = pointer
                 .checked_add(len)
                 .ok_or(Error::InvalidDatabase("cell too large"))?;
-            let cell_bytes = page
-                .get(pointer..end)
-                .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            cells.push(cell_bytes);
+            if end > page_buf.len() {
+                return Err(Error::InvalidDatabase("cell out of range"));
+            }
+            total_content += cell_space_len(len);
+            cells.push((pointer, len));
         }
 
-        let removed = cells.remove(found_index);
-        if !cells.is_empty() && self.underfull_cells(leaf, self.kind.leaf(), &cells) {
-            // Needs rebalance/merge path (requires interior path context).
-            return Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback);
-        }
-        if cells.is_empty() && leaf != self.root {
-            // Needs unlink/collapse path.
+        let remaining = header.n_cells - 1;
+        let removed_space = cell_space_len(removed_len);
+        let used_after = (if leaf == 1 { 100 } else { 0 }) + 8 + remaining * 2 + (total_content - removed_space);
+        if leaf != self.root && (remaining == 0 || used_after * 2 < usable as usize) {
+            // Needs rebalance/merge/unlink path (requires interior path context).
             return Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback);
         }
 
+        let removed = page_buf
+            .get(removed_ptr..removed_ptr + removed_len)
+            .ok_or(Error::InvalidDatabase("cell out of range"))?;
         self.free_cell_overflow(removed)?;
-        self.write_cells_impl(leaf, self.kind.leaf(), &cells, None)?;
+
+        // Rebuild page image while source bytes are still in page_buf.
+        let new_page = {
+            let mut survivors: Vec<&[u8]> = Vec::with_capacity(remaining);
+            for (index, (ptr, len)) in cells.iter().copied().enumerate() {
+                if index == found_index {
+                    continue;
+                }
+                survivors.push(
+                    page_buf
+                        .get(ptr..ptr + len)
+                        .ok_or(Error::InvalidDatabase("cell out of range"))?,
+                );
+            }
+            self.rebuild_page_image(leaf, self.kind.leaf(), &survivors, None)?
+        };
+        self.pager.write_page(leaf, &new_page)?;
+        *page_buf = new_page;
         Ok(LeafRowidDeleteOutcome::Deleted)
     }
 
@@ -2840,6 +2877,17 @@ impl<'p> BtreeWriter<'p> {
         cells: &[T],
         rightmost: Option<u32>,
     ) -> Result<()> {
+        let mut page = self.rebuild_page_image(pgno, kind, cells, rightmost)?;
+        self.pager.write_page_swap(pgno, &mut page)
+    }
+
+    fn rebuild_page_image<T: AsRef<[u8]>>(
+        &mut self,
+        pgno: u32,
+        kind: u8,
+        cells: &[T],
+        rightmost: Option<u32>,
+    ) -> Result<Vec<u8>> {
         let page_size = self.pager.header().page_size as usize;
         let usable = self.pager.header().usable_size() as usize;
         let header_offset = if pgno == 1 { 100 } else { 0 };
@@ -2890,7 +2938,7 @@ impl<'p> BtreeWriter<'p> {
             page[pointer_offset..pointer_offset + 2].copy_from_slice(&pointer.to_be_bytes());
         }
 
-        self.pager.write_page_swap(pgno, &mut page)
+        Ok(page)
     }
 
     fn build_leaf_cell(&mut self, rowid: Option<i64>, payload: &[u8]) -> Result<Vec<u8>> {

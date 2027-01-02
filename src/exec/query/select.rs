@@ -941,6 +941,41 @@ pub(in crate::exec) fn execute_select_scalar(
             }
         }
     }
+    // Fast path: plain SELECT projection with no aggregates/windows/order/
+    // distinct/limit. Avoids EvalRow/KeyedRow vectors for common scans and
+    // INSERT ... SELECT shapes.
+    if !aggregate_query
+        && !select.distinct
+        && order_terms.is_empty()
+        && select.limit.is_none()
+        && select.window_defs.is_empty()
+        && select.having.is_none()
+        && !select
+            .items
+            .iter()
+            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if contains_window(expr)))
+        && !select.filter.as_ref().is_some_and(contains_window)
+        && !select.group_by.iter().any(contains_window)
+    {
+        if source.rows.is_empty() {
+            preflight_empty_select_subqueries(pager, select, &source, outer)?;
+        }
+        let start = offset.min(source.rows.len());
+        let mut out = Vec::with_capacity(source.rows.len().saturating_sub(start));
+        for index in start..source.rows.len() {
+            pager.exec_check()?;
+            let eval_row = EvalRow {
+                row: Some(index),
+                group: None,
+                bare_row: None,
+            };
+            out.push(project_lazy_row(select, &eval_row, &source, outer, pager)?);
+        }
+        return Ok(SelectOutput {
+            result: QueryResult { columns, rows: out },
+            columns: column_metas,
+        });
+    }
     // Bare columns in a grouped query follow the row of the query's last
     // min()/max() extremum, when there is one.
     let extrema = query_extrema(select, &order_terms);

@@ -138,17 +138,18 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         && !assigns_rowid;
 
     if simple_fast {
+        let has_generated = def.columns.iter().any(|column| column.generated.is_some());
         let leaf_batch_eligible = !has_change_hooks
             && !pager.has_exec_control()
             && def.foreign_keys.is_empty()
             && def.defaults.is_empty()
+            && !has_generated
             && def.columns.iter().all(|column| {
-                column.generated.is_none()
-                    && column.collation.as_deref().is_none_or(|name| {
-                        ["binary", "nocase", "rtrim"]
-                            .iter()
-                            .any(|builtin| name.eq_ignore_ascii_case(builtin))
-                    })
+                column.collation.as_deref().is_none_or(|name| {
+                    ["binary", "nocase", "rtrim"]
+                        .iter()
+                        .any(|builtin| name.eq_ignore_ascii_case(builtin))
+                })
             })
             && def
                 .checks
@@ -169,18 +170,24 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         // mutate later rows, and rowid is not assigned.
         crate::storage::table::check_root_page(pager, root)?;
         let encoding = pager.header().text_encoding;
-        let mut raw_rows: Vec<(i64, Vec<u8>)> = Vec::new();
+        // Flat storage avoids one allocation per row (rowids + contiguous payload bytes).
+        let mut rowids: Vec<i64> = Vec::new();
+        let mut payload_buf: Vec<u8> = Vec::new();
+        let mut payload_ends: Vec<usize> = Vec::new();
         // Decoding unmatched rows can evaluate defaults or generated
         // expressions, so only skip them when neither can have effects.
         let interval = if !has_change_hooks
             && def.foreign_keys.is_empty()
             && def.defaults.is_empty()
-            && def.columns.iter().all(|column| column.generated.is_none())
+            && !has_generated
         {
             filter.and_then(|expr| super::delete::rowid_interval(expr, &def, target_name))
         } else {
             None
         };
+        // Resolve assignment targets lazily on first matched row to preserve
+        // "no match => no error" semantics for bad column names.
+        let mut assign_targets: Option<Vec<Vec<usize>>> = None;
         {
             let mut cursor = if let Some((low, _, _)) = interval {
                 crate::storage::btree::TableCursor::seek(pager, root, low)?
@@ -192,34 +199,43 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 if interval.is_some_and(|(_, high, _)| rowid > high) {
                     break;
                 }
-                raw_rows.push((rowid, payload.into_owned()));
+                rowids.push(rowid);
+                payload_buf.extend_from_slice(&payload);
+                payload_ends.push(payload_buf.len());
             }
         }
 
         let mut stored_layout_cache: Option<Vec<usize>> = None;
         let mut encode_serials: Vec<u64> = Vec::new();
         let mut encode_out: Vec<u8> = Vec::new();
-        let mut new_values_buf: Vec<Value> = Vec::new();
+        let mut new_values_buf: Vec<Value> = Vec::with_capacity(def.columns.len());
         let mut hint_page_valid = false;
         let mut deferred_dirty = false;
         let mut page_buf: Vec<u8> = Vec::new();
         let needed_all = vec![true; def.columns.len()];
         let decode_scratch = super::ProjectedDecodeScratch::new(&def, &needed_all);
         let mut values_buf = vec![Value::Null; def.columns.len()];
-        for (rowid, payload) in raw_rows {
+        let mut payload_start: usize = 0;
+        for (row_index, &rowid) in rowids.iter().enumerate() {
+            let payload_end = payload_ends[row_index];
+            let payload = &payload_buf[payload_start..payload_end];
+            payload_start = payload_end;
             if interval.is_some() {
+                // Range seek already proved rowid is in range; skip redundant filter eval.
                 pager.exec_check()?;
             }
             values_buf.fill(Value::Null);
             decode_scratch.decode_row_projected_into(
                 &def,
-                &payload,
+                payload,
                 encoding,
                 Some(rowid),
                 &needed_all,
                 &mut values_buf,
             )?;
-            compute_generated(&def, &mut values_buf, Some(rowid), true)?;
+            if has_generated {
+                compute_generated(&def, &mut values_buf, Some(rowid), true)?;
+            }
 
             let scope = [TableRow {
                 name: target_name,
@@ -234,71 +250,114 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 aux: None,
             }];
             let context = RowContext::new(&scope);
-            let matched = match filter {
-                Some(filter) => {
-                    let mut hooks = ExecutorHooks { pager: &mut *pager };
-                    eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+            let matched = if interval.is_some() {
+                true
+            } else {
+                match filter {
+                    Some(filter) => {
+                        let mut hooks = ExecutorHooks { pager: &mut *pager };
+                        eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?)
+                    }
+                    None => true,
                 }
-                None => true,
             };
             if !matched {
                 continue;
             }
 
+            // Evaluate assignments before mutating row values (SQLite uses original values).
+            // simple_fast guarantees no rowid-alias assignment and no generated-column targets.
             new_values_buf.clone_from(&values_buf);
-            let mut new_rowid = rowid;
-            for assignment in &update.assignments {
-                let assigned = if assignment.columns.len() == 1 {
-                    if let Some(value) = simple_literal_value(&assignment.value) {
-                        vec![value]
-                    } else {
-                        evaluate_assignment(pager, assignment, &context)?
+            if assign_targets.is_none() {
+                let mut at = Vec::with_capacity(update.assignments.len());
+                for assignment in &update.assignments {
+                    let mut targets = Vec::with_capacity(assignment.columns.len());
+                    for column in &assignment.columns {
+                        let index = def
+                            .columns
+                            .iter()
+                            .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+                            .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
+                        if def.is_generated(index) {
+                            return Err(Error::Message(format!(
+                                "cannot UPDATE generated column \"{}\"",
+                                def.columns[index].name
+                            )));
+                        }
+                        targets.push(index);
                     }
-                } else {
-                    evaluate_assignment(pager, assignment, &context)?
-                };
-                if assigned.len() != assignment.columns.len() {
-                    return Err(Error::Message("row value misused".to_owned()));
+                    at.push(targets);
                 }
-                for (column, value) in assignment.columns.iter().zip(assigned) {
-                    let index = def
-                        .columns
-                        .iter()
-                        .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
-                        .ok_or_else(|| Error::NoSuchColumn(column.clone()))?;
-                    if def.is_generated(index) {
-                        return Err(Error::Message(format!(
-                            "cannot UPDATE generated column \"{}\"",
-                            def.columns[index].name
-                        )));
-                    }
-                    if Some(index) == alias_index {
-                        match value.apply_affinity(Affinity::Integer) {
-                            Value::Integer(rid) => new_rowid = rid,
-                            _ => return Err(Error::Message("datatype mismatch".to_owned())),
+                assign_targets = Some(at);
+            }
+            let targets = assign_targets.as_ref().expect("resolved");
+            // For the common case (1 assignment, 1 column) avoid temporary Vec allocations.
+            if update.assignments.len() == 1 && update.assignments[0].columns.len() == 1 {
+                let assignment = &update.assignments[0];
+                let index = targets[0][0];
+                let value = if let Some(value) = simple_literal_value(&assignment.value) {
+                    value
+                } else if let Some(delta) =
+                    simple_integer_add_delta(&assignment.value, &def.columns[index].name)
+                {
+                    if let Value::Integer(v) = &values_buf[index] {
+                        if let Some(sum) = v.checked_add(delta) {
+                            Value::Integer(sum)
+                        } else {
+                            let mut hooks = ExecutorHooks { pager: &mut *pager };
+                            eval::eval_with(&assignment.value, &context, &mut hooks)?
                         }
                     } else {
+                        let mut hooks = ExecutorHooks { pager: &mut *pager };
+                        eval::eval_with(&assignment.value, &context, &mut hooks)?
+                    }
+                } else {
+                    let mut hooks = ExecutorHooks { pager: &mut *pager };
+                    eval::eval_with(&assignment.value, &context, &mut hooks)?
+                };
+                new_values_buf[index] = value.apply_affinity(affinities[index]);
+            } else {
+                // General case: evaluate all RHS first, then apply.
+                let mut assigned_values: Vec<Vec<Value>> = Vec::with_capacity(update.assignments.len());
+                for assignment in &update.assignments {
+                    let assigned = if assignment.columns.len() == 1 {
+                        if let Some(value) = simple_literal_value(&assignment.value) {
+                            vec![value]
+                        } else {
+                            let mut hooks = ExecutorHooks { pager: &mut *pager };
+                            vec![eval::eval_with(&assignment.value, &context, &mut hooks)?]
+                        }
+                    } else {
+                        evaluate_assignment(pager, assignment, &context)?
+                    };
+                    if assigned.len() != assignment.columns.len() {
+                        return Err(Error::Message("row value misused".to_owned()));
+                    }
+                    assigned_values.push(assigned);
+                }
+                for (tgt, assigned) in targets.iter().zip(assigned_values) {
+                    for (&index, value) in tgt.iter().zip(assigned) {
                         new_values_buf[index] = value.apply_affinity(affinities[index]);
                     }
                 }
             }
+
             if let Some(index) = alias_index {
+                // Alias column is stored as NULL; rowid carries its value.
                 new_values_buf[index] = Value::Null;
             }
-            compute_generated(&def, &mut new_values_buf, Some(new_rowid), false)?;
+            if has_generated {
+                compute_generated(&def, &mut new_values_buf, Some(rowid), false)?;
+            }
             check_strict_types(&update.table, &def, &new_values_buf)?;
 
-            debug_assert_eq!(new_rowid, rowid);
-
             let check_result = if let Some(index) = alias_index {
-                let saved =
-                    std::mem::replace(&mut new_values_buf[index], Value::Integer(new_rowid));
-                let result =
-                    check_constraints(&update.table, &def, &new_values_buf, Some(new_rowid));
+                let saved = std::mem::replace(&mut new_values_buf[index], Value::Integer(rowid));
+                let result = check_constraints(&update.table, &def, &new_values_buf, Some(rowid));
                 new_values_buf[index] = saved;
                 result
             } else {
-                check_constraints(&update.table, &def, &new_values_buf, Some(new_rowid))
+                check_constraints(&update.table, &def, &new_values_buf, Some(rowid))
             };
             if let Err(err) = check_result {
                 leaf_batch.flush(pager)?;
@@ -313,14 +372,14 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             }
 
             if let Some(index) = alias_index {
-                new_values_buf[index] = Value::Integer(new_rowid);
+                new_values_buf[index] = Value::Integer(rowid);
             }
             if has_change_hooks {
                 pager.notify_preupdate(
                     crate::storage::pager::ChangeOp::Update,
                     &update.table,
                     rowid,
-                    new_rowid,
+                    rowid,
                     Some(&values_buf),
                     Some(&new_values_buf),
                 );
@@ -358,7 +417,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     writer.delete_row_with_hint(rowid, &mut rowid_hint)?;
                     hint_page_valid = false;
                     deferred_dirty = false;
-                    writer.insert_row(new_rowid, &encode_out)?;
+                    writer.insert_row(rowid, &encode_out)?;
                 }
             }
             eval::record_row_change();
@@ -366,7 +425,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 pager.notify_update(
                     crate::storage::pager::ChangeOp::Update,
                     &update.table,
-                    new_rowid,
+                    rowid,
                 );
             }
         }
@@ -1356,6 +1415,25 @@ fn simple_literal_value(expr: &Expr) -> Option<Value> {
         Expr::Literal(crate::sql::ast::Literal::Real(v)) => Some(Value::Real(*v)),
         Expr::Literal(crate::sql::ast::Literal::Text(v)) => Some(Value::Text(v.clone())),
         Expr::Literal(crate::sql::ast::Literal::Blob(v)) => Some(Value::Blob(v.clone())),
+        _ => None,
+    }
+}
+
+// Fast path for `SET col = col + <int>` / `SET col = <int> + col` on integer values.
+fn simple_integer_add_delta(expr: &Expr, col_name: &str) -> Option<i64> {
+    let Expr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    if !matches!(op, BinaryOp::Add) {
+        return None;
+    }
+    match (left.as_ref(), right.as_ref()) {
+        (Expr::Column { name, .. }, Expr::Literal(crate::sql::ast::Literal::Integer(n)))
+        | (Expr::Literal(crate::sql::ast::Literal::Integer(n)), Expr::Column { name, .. })
+            if name.eq_ignore_ascii_case(col_name) =>
+        {
+            Some(*n)
+        }
         _ => None,
     }
 }
