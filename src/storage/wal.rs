@@ -1089,18 +1089,34 @@ impl Wal {
         let start_frame = self.mx_frame;
         let start_offset = WAL_HEADER_SIZE + start_frame as usize * frame_size;
 
-        let mut state = self.commit_checksum;
-        let mut buffer = Vec::with_capacity(frames.len() * frame_size);
-        for (index, (pgno, data)) in frames.iter().enumerate() {
+        // Validate before mutating the in-memory image so a malformed batch
+        // leaves the WAL state unchanged.
+        for (pgno, data) in frames {
             // A zero page number ends the readable chain, so it would hide
             // this very commit from every reader.
             if *pgno == 0 {
                 return Err(Error::InvalidDatabase("WAL frame has page number zero"));
             }
-            let data = data.as_ref();
-            if data.len() != page_size {
+            if data.as_ref().len() != page_size {
                 return Err(Error::InvalidDatabase("WAL frame has the wrong size"));
             }
+        }
+
+        let original_len = self.image.len();
+        if self.image.len() > start_offset {
+            self.image.truncate(start_offset);
+        } else if self.image.len() < start_offset {
+            self.image.resize(start_offset, 0);
+        }
+
+        let total = frames.len() * frame_size;
+        let padded_end = (start_offset + total).div_ceil(WAL_SECTOR_SIZE) * WAL_SECTOR_SIZE;
+        self.image
+            .reserve(padded_end.saturating_sub(self.image.len()));
+
+        let mut state = self.commit_checksum;
+        for (index, (pgno, data)) in frames.iter().enumerate() {
+            let data = data.as_ref();
             let commit_size = if index + 1 == frames.len() {
                 db_size
             } else {
@@ -1117,17 +1133,17 @@ impl Wal {
             put_u32(&mut frame_header, 16, state[0]);
             put_u32(&mut frame_header, 20, state[1]);
 
-            buffer.extend_from_slice(&frame_header);
-            buffer.extend_from_slice(data);
+            self.image.extend_from_slice(&frame_header);
+            self.image.extend_from_slice(data);
         }
 
-        let end_offset = start_offset + buffer.len();
         // Pad the tail to a sector boundary, as SQLite does for a durable
         // commit: readers ignore bytes past the commit frame, and the
         // padding is shorter than a frame, so it is never mistaken for one
         // and the checksum chain is unaffected.
-        let padded_end = end_offset.div_ceil(WAL_SECTOR_SIZE) * WAL_SECTOR_SIZE;
-        buffer.resize(padded_end - start_offset, 0);
+        if padded_end > self.image.len() {
+            self.image.resize(padded_end, 0);
+        }
         let end_offset = padded_end;
         let mut file = OpenOptions::new()
             .read(true)
@@ -1135,7 +1151,7 @@ impl Wal {
             .open(wal_path(database))?;
         file.seek(SeekFrom::Start(start_offset as u64))?;
         let written = file
-            .write_all(&buffer)
+            .write_all(&self.image[start_offset..end_offset])
             .and_then(|()| file.set_len(end_offset as u64))
             .and_then(|()| file.sync_all());
         if let Err(err) = written {
@@ -1144,29 +1160,24 @@ impl Wal {
             let _ = file.sync_all();
             // Mirror the truncation in the in-memory snapshot, so a retry
             // starts from the same commit boundary as the file.
-            if self.image.len() > start_offset {
+            if original_len < start_offset {
+                self.image.truncate(original_len);
+            } else {
                 self.image.truncate(start_offset);
             }
             return Err(err.into());
         }
 
-        // Mirror the file in the in-memory snapshot used for reads.
-        if self.image.len() > start_offset {
-            self.image.truncate(start_offset);
-        } else if self.image.len() < start_offset {
-            self.image.resize(start_offset, 0);
-        }
-        self.image.extend_from_slice(&buffer);
-
+        self.pages.reserve(frames.len());
+        self.frame_pages.reserve(frames.len());
         let mut frame_number = start_frame;
+        let mut data_offset = start_offset + FRAME_HEADER_SIZE;
         for (pgno, _) in frames {
             frame_number += 1;
-            let data_offset =
-                WAL_HEADER_SIZE + (frame_number as usize - 1) * frame_size + FRAME_HEADER_SIZE;
             self.pages.insert(*pgno, data_offset);
+            self.frame_pages.push(*pgno);
+            data_offset += frame_size;
         }
-        self.frame_pages
-            .extend(frames.iter().map(|(pgno, _)| *pgno));
         self.mx_frame = frame_number;
         self.db_size = db_size;
         self.commit_checksum = state;

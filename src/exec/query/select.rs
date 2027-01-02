@@ -962,14 +962,32 @@ pub(in crate::exec) fn execute_select_scalar(
         }
         let start = offset.min(source.rows.len());
         let mut out = Vec::with_capacity(source.rows.len().saturating_sub(start));
-        for index in start..source.rows.len() {
+        let has_merged = source
+            .tables
+            .iter()
+            .any(|table| table.merged.iter().any(Option::is_some));
+        let mut scope: Vec<TableRow<'_>> = Vec::with_capacity(source.tables.len());
+        for row in source.rows.iter().skip(start) {
             pager.exec_check()?;
-            let eval_row = EvalRow {
-                row: Some(index),
-                group: None,
-                bare_row: None,
-            };
-            out.push(project_lazy_row(select, &eval_row, &source, outer, pager)?);
+            fill_filter_scope(&mut scope, &source.tables, row, has_merged);
+            let context = RowContext::nested(&scope, outer);
+            let mut projected = Vec::with_capacity(select.items.len());
+            for item in &select.items {
+                match item {
+                    SelectItem::Wildcard(qualifier) => {
+                        projected.extend(visible_row_values_for(
+                            &source,
+                            row,
+                            qualifier.as_deref(),
+                        )?);
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        let mut hooks = ExecutorHooks { pager: &mut *pager };
+                        projected.push(eval::eval_with(expr, &context, &mut hooks)?);
+                    }
+                }
+            }
+            out.push(projected);
         }
         return Ok(SelectOutput {
             result: QueryResult { columns, rows: out },
@@ -1253,11 +1271,11 @@ fn project_lazy_row(
     pager: &mut Pager,
 ) -> Result<Vec<Value>> {
     let mut projected = Vec::with_capacity(select.items.len());
-    for item in &select.items {
-        match item {
-            SelectItem::Wildcard(qualifier) => {
-                let qualifier = qualifier.as_deref();
-                if let Some(group) = &eval_row.group {
+    if let Some(group) = &eval_row.group {
+        for item in &select.items {
+            match item {
+                SelectItem::Wildcard(qualifier) => {
+                    let qualifier = qualifier.as_deref();
                     if let Some(&index) = group.first() {
                         projected.extend(visible_row_values_for(
                             source,
@@ -1268,17 +1286,36 @@ fn project_lazy_row(
                         let width = wildcard_columns(&source.tables, qualifier)?.len();
                         projected.extend(std::iter::repeat_n(Value::Null, width));
                     }
-                } else {
-                    let index = eval_row.row.expect("plain rows have a source row");
-                    projected.extend(visible_row_values_for(
-                        source,
-                        &source.rows[index],
-                        qualifier,
-                    )?);
+                }
+                SelectItem::Expr { expr, .. } => {
+                    projected.push(eval_eval_row(expr, eval_row, source, outer, pager)?);
                 }
             }
+        }
+        return Ok(projected);
+    }
+
+    let index = eval_row.row.expect("plain rows have a source row");
+    let row = &source.rows[index];
+    let has_merged = source
+        .tables
+        .iter()
+        .any(|table| table.merged.iter().any(Option::is_some));
+    let mut scope: Vec<TableRow<'_>> = Vec::with_capacity(source.tables.len());
+    fill_filter_scope(&mut scope, &source.tables, row, has_merged);
+    let context = RowContext::nested(&scope, outer);
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard(qualifier) => {
+                projected.extend(visible_row_values_for(
+                    source,
+                    row,
+                    qualifier.as_deref(),
+                )?);
+            }
             SelectItem::Expr { expr, .. } => {
-                projected.push(eval_eval_row(expr, eval_row, source, outer, pager)?);
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                projected.push(eval::eval_with(expr, &context, &mut hooks)?);
             }
         }
     }

@@ -2289,6 +2289,22 @@ impl<'p> BtreeWriter<'p> {
                                 let mut writer = BtreeWriter::table(pager, root);
                                 let (path, _stale_leaf_page) = writer.find_rightmost_leaf()?;
                                 if path.leaf == leaf_pgno {
+                                    if leaf_pgno != root {
+                                        let new_leaf = writer
+                                            .split_rightmost_table_leaf_append_from_buffer(
+                                                &path,
+                                                leaf_pgno,
+                                                page_buf,
+                                                cell_buf.as_slice(),
+                                                true,
+                                            )?;
+                                        *hint = Some(new_leaf);
+                                        *hint_page_valid = false;
+                                        *deferred_dirty = false;
+                                        *leaf_state = None;
+                                        page_buf.clear();
+                                        return Ok(());
+                                    }
                                     let header = PageHeader::parse(page_buf, leaf_pgno)?;
                                     let mut cells: Vec<&[u8]> = Vec::with_capacity(header.n_cells + 1);
                                     for index in 0..header.n_cells {
@@ -2402,6 +2418,22 @@ impl<'p> BtreeWriter<'p> {
                             let mut writer = BtreeWriter::table(pager, root);
                             let (path, _stale_leaf_page) = writer.find_rightmost_leaf()?;
                             if path.leaf == leaf_pgno {
+                                if leaf_pgno != root {
+                                    let new_leaf = writer
+                                        .split_rightmost_table_leaf_append_from_buffer(
+                                            &path,
+                                            leaf_pgno,
+                                            page_buf,
+                                            cell_buf.as_slice(),
+                                            true,
+                                        )?;
+                                    *hint = Some(new_leaf);
+                                    *hint_page_valid = false;
+                                    *deferred_dirty = false;
+                                    *leaf_state = None;
+                                    page_buf.clear();
+                                    return Ok(());
+                                }
                                 let header = PageHeader::parse(page_buf, leaf_pgno)?;
                                 let mut cells: Vec<&[u8]> = Vec::with_capacity(header.n_cells + 1);
                                 for index in 0..header.n_cells {
@@ -2557,6 +2589,22 @@ impl<'p> BtreeWriter<'p> {
             return Ok(());
         }
 
+        if path.leaf != root {
+            let new_leaf = writer.split_rightmost_table_leaf_append_from_buffer(
+                &path,
+                path.leaf,
+                &page,
+                cell_buf.as_slice(),
+                false,
+            )?;
+            *hint = Some(new_leaf);
+            *hint_page_valid = false;
+            *deferred_dirty = false;
+            *leaf_state = None;
+            page_buf.clear();
+            return Ok(());
+        }
+
         let mut cells: Vec<&[u8]> = Vec::with_capacity(header.n_cells + 1);
         for index in 0..header.n_cells {
             let pointer = header.cell_pointer(&page, index)?;
@@ -2601,6 +2649,17 @@ impl<'p> BtreeWriter<'p> {
             return Ok(());
         }
 
+        if self.kind == TreeKind::Table && path.leaf != self.root {
+            let _new_rightmost_leaf = self.split_rightmost_table_leaf_append_from_buffer(
+                &path,
+                path.leaf,
+                &page,
+                cell,
+                false,
+            )?;
+            return Ok(());
+        }
+
         let mut cells: Vec<&[u8]> = Vec::with_capacity(header.n_cells + 1);
         for index in 0..header.n_cells {
             let pointer = header.cell_pointer(&page, index)?;
@@ -2635,7 +2694,7 @@ impl<'p> BtreeWriter<'p> {
         } else {
             self.split_page(path.leaf, self.kind.leaf(), cells, None)?
         };
-        self.propagate_split(path, pending)
+        self.propagate_split(path, pending, false)
     }
 
     /// Writes the modified leaf for a rightmost append and propagates any split
@@ -2646,12 +2705,72 @@ impl<'p> BtreeWriter<'p> {
             self.write_cells(path.leaf, self.kind.leaf(), cells, None)?;
             None
         } else {
-            self.split_page(path.leaf, self.kind.leaf(), cells, None)?
+            self.split_page_append(path.leaf, self.kind.leaf(), cells, None)?
         };
-        self.propagate_split(path, pending)
+        self.propagate_split(path, pending, true)
     }
 
-    fn propagate_split(&mut self, path: &LeafPath, mut pending: Option<Split>) -> Result<()> {
+    /// Splits a full rightmost table leaf for a sequential append when the new
+    /// cell is known to be the last/rightmost entry.
+    ///
+    /// The left page buffer already contains all existing leaf cells and is kept
+    /// as-is (no rebuild/copy). A new rightmost leaf page is allocated for the
+    /// appended cell. Returns the new rightmost leaf page number.
+    fn split_rightmost_table_leaf_append_from_buffer(
+        &mut self,
+        path: &LeafPath,
+        leaf: u32,
+        left_page: &[u8],
+        new_cell: &[u8],
+        persist_left: bool,
+    ) -> Result<u32> {
+        if leaf == self.root {
+            // Root splits must keep the root page number stable; fall back to
+            // the generic append split path.
+            let (kind, mut cells, _) = self.read_cells(leaf)?;
+            if kind != self.kind.leaf() {
+                return Err(Error::InvalidDatabase("expected a leaf page"));
+            }
+            cells.push(new_cell.to_vec());
+            let cell_refs: Vec<&[u8]> = cells.iter().map(Vec::as_slice).collect();
+            self.finish_append_insert(path, &cell_refs)?;
+            let (new_path, _) = self.find_rightmost_leaf()?;
+            return Ok(new_path.leaf);
+        }
+
+        let header = PageHeader::parse(left_page, leaf)?;
+        if header.kind != PAGE_LEAF_TABLE || header.n_cells == 0 {
+            return Err(Error::InvalidDatabase("expected a non-empty table leaf"));
+        }
+        let last_ptr = header.cell_pointer(left_page, header.n_cells - 1)?;
+        let last_cell = left_page
+            .get(last_ptr..)
+            .ok_or(Error::InvalidDatabase("cell out of range"))?;
+        let last_len = table_leaf_cell_len(last_cell, self.pager.header().usable_size())?;
+        let last_end = last_ptr
+            .checked_add(last_len)
+            .ok_or(Error::InvalidDatabase("cell too large"))?;
+        let last_cell = left_page
+            .get(last_ptr..last_end)
+            .ok_or(Error::InvalidDatabase("cell out of range"))?;
+        let separator = self.separator_from_leaf(last_cell, leaf)?;
+
+        let right_page = self.pager.allocate_page()?;
+        self.write_cells(right_page, self.kind.leaf(), &[new_cell], None)?;
+        // Left page is already a valid full leaf image; persist it directly
+        // when the caller's buffer has deferred mutations not yet in pager.
+        if persist_left {
+            self.pager.write_page(leaf, left_page)?;
+        }
+
+        let pending = Some(Split {
+            rights: vec![(right_page, separator)],
+        });
+        self.propagate_split(path, pending, true)?;
+        Ok(right_page)
+    }
+
+    fn propagate_split(&mut self, path: &LeafPath, mut pending: Option<Split>, append: bool) -> Result<()> {
         for &(parent, child_index) in path.interior.iter().rev() {
             let Some(split) = pending.take() else {
                 break;
@@ -2682,6 +2801,8 @@ impl<'p> BtreeWriter<'p> {
             pending = if self.fits(parent, self.kind.interior(), &cells) {
                 self.write_cells(parent, self.kind.interior(), &cells, rightmost)?;
                 None
+            } else if append {
+                self.split_page_append(parent, self.kind.interior(), &cells, rightmost)?
             } else {
                 self.split_page(parent, self.kind.interior(), &cells, rightmost)?
             };
@@ -3678,6 +3799,50 @@ impl<'p> BtreeWriter<'p> {
         Ok(SplitPlan { groups, promoted })
     }
 
+    /// Chooses a rightmost-append split: keep the left page full and place only
+    /// the trailing new cell(s) on the right page.
+    ///
+    /// This preserves high fill factor for monotonic inserts (bulk append) and
+    /// avoids repeatedly rebalancing/splitting half-full rightmost pages.
+    fn plan_append_split<T: AsRef<[u8]>>(
+        &self,
+        cells: &[T],
+        kind: u8,
+        header_offset: usize,
+    ) -> Result<SplitPlan> {
+        let promoting = kind != PAGE_LEAF_TABLE;
+        let len = cells.len();
+        if promoting {
+            // Interior/index-leaf: promote the previous last cell so the new
+            // rightmost cell is the only entry on the right side.
+            if len >= 3 {
+                let promoted = len - 2;
+                let right_start = len - 1;
+                if self.fits_cells(header_offset, kind, &cells[..promoted])
+                    && self.fits_cells(header_offset, kind, &cells[right_start..])
+                {
+                    return Ok(SplitPlan {
+                        groups: vec![(0, promoted), (right_start, len)],
+                        promoted: vec![promoted],
+                    });
+                }
+            }
+        } else if len >= 2 {
+            // Table leaf: keep existing cells on the left, append only the new
+            // last cell to a fresh rightmost leaf.
+            let mid = len - 1;
+            if self.fits_cells(header_offset, kind, &cells[..mid])
+                && self.fits_cells(header_offset, kind, &cells[mid..])
+            {
+                return Ok(SplitPlan {
+                    groups: vec![(0, mid), (mid, len)],
+                    promoted: Vec::new(),
+                });
+            }
+        }
+        self.plan_split(cells, kind, header_offset)
+    }
+
     /// Splits a full page. A root split finishes the operation in place.
     fn split_page<T: AsRef<[u8]>>(
         &mut self,
@@ -3686,13 +3851,39 @@ impl<'p> BtreeWriter<'p> {
         cells: &[T],
         rightmost: Option<u32>,
     ) -> Result<Option<Split>> {
+        self.split_page_impl(pgno, kind, cells, rightmost, false)
+    }
+
+    /// Splits a full rightmost page during sequential append.
+    fn split_page_append<T: AsRef<[u8]>>(
+        &mut self,
+        pgno: u32,
+        kind: u8,
+        cells: &[T],
+        rightmost: Option<u32>,
+    ) -> Result<Option<Split>> {
+        self.split_page_impl(pgno, kind, cells, rightmost, true)
+    }
+
+    fn split_page_impl<T: AsRef<[u8]>>(
+        &mut self,
+        pgno: u32,
+        kind: u8,
+        cells: &[T],
+        rightmost: Option<u32>,
+        append: bool,
+    ) -> Result<Option<Split>> {
         if pgno == self.root {
-            self.split_root(pgno, kind, cells, rightmost)?;
+            self.split_root_impl(pgno, kind, cells, rightmost, append)?;
             return Ok(None);
         }
 
         let header_offset = if pgno == 1 { 100 } else { 0 };
-        let SplitPlan { groups, promoted } = self.plan_split(cells, kind, header_offset)?;
+        let SplitPlan { groups, promoted } = if append {
+            self.plan_append_split(cells, kind, header_offset)?
+        } else {
+            self.plan_split(cells, kind, header_offset)?
+        };
         let interior = matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
         let promoting = kind != PAGE_LEAF_TABLE;
 
@@ -3743,10 +3934,25 @@ impl<'p> BtreeWriter<'p> {
         cells: &[T],
         rightmost: Option<u32>,
     ) -> Result<()> {
+        self.split_root_impl(root, kind, cells, rightmost, false)
+    }
+
+    fn split_root_impl<T: AsRef<[u8]>>(
+        &mut self,
+        root: u32,
+        kind: u8,
+        cells: &[T],
+        rightmost: Option<u32>,
+        append: bool,
+    ) -> Result<()> {
         // Every group is written to a freshly allocated page, never to page 1,
         // so the 100-byte database header does not reduce their capacity.
         let header_offset = 0;
-        let SplitPlan { groups, promoted } = self.plan_split(cells, kind, header_offset)?;
+        let SplitPlan { groups, promoted } = if append {
+            self.plan_append_split(cells, kind, header_offset)?
+        } else {
+            self.plan_split(cells, kind, header_offset)?
+        };
         let interior = matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
         let promoting = kind != PAGE_LEAF_TABLE;
 

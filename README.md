@@ -179,23 +179,22 @@ time, so values below 1× mean SQLite was faster.
 
 | Benchmark (100k-row fixture) | sqlite3 3.55.0 | rusty-sqlite (release) | Relative speed |
 |---|---:|---:|---:|
-| aggregate count/sum/avg | 15.063 ms | 12.827 ms | 1.17× |
-| full scan (text column) | 28.634 ms | 23.795 ms | 1.20× |
-| filter (no index) | 10.118 ms | 9.805 ms | 1.03× |
-| primary key range | 3.621 ms | 3.528 ms | 1.03× |
-| group by value % 100 | 39.209 ms | 13.681 ms | 2.87× |
-| order by text limit 10 | 15.445 ms | 12.971 ms | 1.19× |
-| join on rowid | 4.298 ms | 5.658 ms | 0.76× |
-| group by with 4 aggregates | 62.683 ms | 23.555 ms | 2.66× |
-| join + group by | 10.170 ms | 6.642 ms | 1.53× |
-| wide filter + aggregate | 12.334 ms | 11.144 ms | 1.11× |
-| order by with offset | 63.475 ms | 23.952 ms | 2.65× |
-| **Read total** | **265.050 ms** | **147.558 ms** | **1.80×** |
-| bulk insert 10k (transaction) | 7.623 ms | 101.361 ms | 0.08× |
-| update 10k (rollback journal) | 5.985 ms | 15.135 ms | 0.40× |
-| update 10k (WAL) | 6.546 ms | 15.400 ms | 0.43× |
-| delete 10k (rollback journal) | 5.695 ms | 46.126 ms | 0.12× |
-| delete 10k (WAL) | 5.757 ms | 42.523 ms | 0.14× |
+| aggregate count/sum/avg | 8.577 ms | 7.285 ms | 1.18× |
+| full scan (text column) | 15.027 ms | 11.303 ms | 1.33× |
+| filter (no index) | 6.600 ms | 7.129 ms | 0.93× |
+| primary key range | 2.144 ms | 1.891 ms | 1.13× |
+| group by value % 100 | 22.108 ms | 7.926 ms | 2.79× |
+| order by text limit 10 | 8.228 ms | 7.918 ms | 1.04× |
+| join on rowid | 2.301 ms | 2.360 ms | 0.97× |
+| group by with 4 aggregates | 30.028 ms | 12.469 ms | 2.41× |
+| join + group by | 5.559 ms | 3.999 ms | 1.39× |
+| wide filter + aggregate | 8.072 ms | 7.294 ms | 1.11× |
+| order by with offset | 37.467 ms | 16.375 ms | 2.29× |
+| bulk insert 10k (transaction) | 4.864 ms | 28.042 ms | 0.17× |
+| update 10k (rollback journal) | 4.294 ms | 6.576 ms | 0.65× |
+| update 10k (WAL) | 4.142 ms | 6.572 ms | 0.63× |
+| delete 10k (rollback journal) | 3.459 ms | 24.634 ms | 0.14× |
+| delete 10k (WAL) | 3.881 ms | 24.085 ms | 0.16× |
 
 These are a measured snapshot, not a 10× speedup claim. The bulk-write
 benchmarks remain substantially slower than SQLite in this sweep.

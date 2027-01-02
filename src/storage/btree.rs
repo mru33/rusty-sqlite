@@ -1191,7 +1191,8 @@ impl<'p> Cursor<'p> {
     fn count_table_range(&mut self, end: i64) -> Result<i64> {
         let mut count = 0i64;
         loop {
-            if let Some(cells) = self.table_cells.as_deref() {
+            if let Some(cells_rc) = self.table_cells.clone() {
+                let cells = cells_rc.as_slice();
                 let remaining = &cells[self.table_index..];
                 // Fast path: the whole rest of this leaf is within range.
                 match remaining.last() {
@@ -1238,35 +1239,49 @@ impl<'p> Cursor<'p> {
         }
     }
 
-    /// Returns the next table rowid without reading the record payload.
-    #[inline]
-    fn next_table_rowid(&mut self) -> Option<Result<i64>> {
+    /// Collects table rowids at most `end`, starting at the cursor's current
+    /// position, without reading any cell payload.
+    ///
+    /// This batches copies from each leaf's rowid metadata, which is faster
+    /// than per-row `next_rowid()` calls for bulk range scans.
+    fn collect_table_rowids_until(&mut self, end: i64, out: &mut Vec<i64>) -> Result<()> {
         loop {
-            let exhausted = if let Some(cells) = self.table_cells.as_deref() {
-                let idx = self.table_index;
-                if idx < cells.len() {
-                    let rowid = cells[idx].rowid;
-                    self.table_index = idx + 1;
-                    return Some(Ok(rowid));
+            if let Some(cells_rc) = self.table_cells.clone() {
+                let cells = cells_rc.as_slice();
+                let remaining = &cells[self.table_index..];
+                if remaining.is_empty() {
+                    self.table_page = None;
+                    self.table_cells = None;
+                    self.table_index = 0;
+                    continue;
                 }
-                true
-            } else {
-                false
-            };
-            if exhausted {
-                self.table_page = None;
-                self.table_cells = None;
-                self.table_index = 0;
+                // Fast path: the whole rest of this leaf is within range.
+                if remaining.last().is_some_and(|last| last.rowid <= end) {
+                    out.reserve(remaining.len());
+                    for cell in remaining {
+                        out.push(cell.rowid);
+                    }
+                    self.table_page = None;
+                    self.table_cells = None;
+                    self.table_index = 0;
+                    continue;
+                }
+                let matched = remaining.partition_point(|cell| cell.rowid <= end);
+                if matched > 0 {
+                    out.reserve(matched);
+                    for cell in &remaining[..matched] {
+                        out.push(cell.rowid);
+                    }
+                    self.table_index += matched;
+                }
+                return Ok(());
             }
 
             let child = match self.stack.last_mut() {
-                None => return None,
+                None => return Ok(()),
                 Some(Frame::Interior { page, header, next }) => {
                     if *next <= header.n_cells {
-                        let child = match child_at(page.as_slice(), *header, *next) {
-                            Ok(child) => child,
-                            Err(err) => return Some(Err(err)),
-                        };
+                        let child = child_at(page.as_slice(), *header, *next)?;
                         *next += 1;
                         Some(child)
                     } else {
@@ -1279,10 +1294,48 @@ impl<'p> Cursor<'p> {
                     None
                 }
             };
-            if let Some(child) = child
-                && let Err(err) = self.descend(child) {
-                    return Some(Err(err));
+            if let Some(child) = child {
+                self.descend(child)?;
+            }
+        }
+    }
+
+    /// Returns the next table rowid without reading the record payload.
+    #[inline]
+    fn next_table_rowid(&mut self) -> Option<Result<i64>> {
+        loop {
+            if let Some(cells) = self.table_cells.as_deref() {
+                let idx = self.table_index;
+                if idx < cells.len() {
+                    let rowid = cells[idx].rowid;
+                    self.table_index = idx + 1;
+                    return Some(Ok(rowid));
                 }
+                self.table_page = None;
+                self.table_cells = None;
+                self.table_index = 0;
+            }
+
+            match self.stack.last_mut() {
+                None => return None,
+                Some(Frame::Interior { page, header, next }) => {
+                    if *next <= header.n_cells {
+                        let child = match child_at(page.as_slice(), *header, *next) {
+                            Ok(child) => child,
+                            Err(err) => return Some(Err(err)),
+                        };
+                        *next += 1;
+                        if let Err(err) = self.descend(child) {
+                            return Some(Err(err));
+                        }
+                    } else {
+                        self.stack.pop();
+                    }
+                }
+                Some(Frame::Leaf { .. }) => {
+                    self.stack.pop();
+                }
+            }
         }
     }
 
@@ -1951,6 +2004,27 @@ impl<'p> TableCursor<'p> {
     ) -> Result<i64> {
         let mut cursor = Self::seek(pager, root, start)?;
         cursor.inner.count_table_range(end)
+    }
+
+    /// Collects rowids in the inclusive range `start..=end` into `out`.
+    ///
+    /// The cursor is positioned at `start` and then scans rowids only, copying
+    /// matching rowids from each leaf in batches. This is faster than calling
+    /// [`Self::next_rowid`] per row for bulk deletes and range scans.
+    pub fn collect_rowids_in_range(
+        pager: &'p mut Pager,
+        root: u32,
+        start: i64,
+        end: i64,
+        out: &mut Vec<i64>,
+    ) -> Result<()> {
+        let mut cursor = Self::seek(pager, root, start)?;
+        cursor.inner.collect_table_rowids_until(end, out)
+    }
+
+    /// Collects rowids from the current position while rowid <= `end`.
+    pub fn collect_rowids_until(&mut self, end: i64, out: &mut Vec<i64>) -> Result<()> {
+        self.inner.collect_table_rowids_until(end, out)
     }
 }
 
