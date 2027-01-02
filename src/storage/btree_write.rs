@@ -415,6 +415,17 @@ fn encode_varint_to_array(value: u64, buf: &mut [u8; 9]) -> usize {
         buf[0] = value as u8;
         return 1;
     }
+    if value <= 0x3fff {
+        buf[0] = ((value >> 7) as u8) | 0x80;
+        buf[1] = (value as u8) & 0x7f;
+        return 2;
+    }
+    if value <= 0x1f_ffff {
+        buf[0] = ((value >> 14) as u8) | 0x80;
+        buf[1] = (((value >> 7) & 0x7f) as u8) | 0x80;
+        buf[2] = (value as u8) & 0x7f;
+        return 3;
+    }
     if value > 0x00ff_ffff_ffff_ffff {
         let low = (value & 0xff) as u8;
         let v = value >> 8;
@@ -436,6 +447,27 @@ fn encode_varint_to_array(value: u64, buf: &mut [u8; 9]) -> usize {
     len
 }
 
+#[inline]
+fn build_table_leaf_cell_into_no_overflow(rowid: i64, payload: &[u8], local: usize, out: &mut Vec<u8>) {
+    out.clear();
+    let needed = local + 18;
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
+    let mut hdr = [0u8; 18];
+    let (h1, h2) = hdr.split_at_mut(9);
+    let h1: &mut [u8; 9] = h1.try_into().expect("split varint buffer");
+    let n1 = encode_varint_to_array(payload.len() as u64, h1);
+    let h2: &mut [u8; 9] = (&mut h2[..9]).try_into().expect("split varint buffer");
+    let n2 = encode_varint_to_array(rowid.cast_unsigned(), h2);
+    if n1 != 9 {
+        hdr.copy_within(9..9 + n2, n1);
+    }
+    let hdr_len = n1 + n2;
+    out.extend_from_slice(&hdr[..hdr_len]);
+    out.extend_from_slice(&payload[..local]);
+}
+
 fn build_table_leaf_cell_into(
     pager: &mut Pager,
     rowid: i64,
@@ -444,31 +476,29 @@ fn build_table_leaf_cell_into(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let local = local_payload_size(usable, payload.len());
-    let overflow = local < payload.len();
-    out.clear();
-    let needed = local + 18 + usize::from(overflow) * 4;
-    if out.capacity() < needed {
-        out.reserve(needed);
+    if local == payload.len() {
+        build_table_leaf_cell_into_no_overflow(rowid, payload, local, out);
+        return Ok(());
     }
-
+    out.clear();
+    let needed = local + 22;
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
     let mut hdr = [0u8; 18];
     let (h1, h2) = hdr.split_at_mut(9);
     let h1: &mut [u8; 9] = h1.try_into().expect("split varint buffer");
     let n1 = encode_varint_to_array(payload.len() as u64, h1);
     let h2: &mut [u8; 9] = (&mut h2[..9]).try_into().expect("split varint buffer");
     let n2 = encode_varint_to_array(rowid.cast_unsigned(), h2);
-    let hdr_len = n1 + n2;
-    // hdr is contiguous: [h1(9)][h2(9)] so first n1+n2 bytes are valid when
-    // we copy the second varint right after the first.
     if n1 != 9 {
         hdr.copy_within(9..9 + n2, n1);
     }
+    let hdr_len = n1 + n2;
     out.extend_from_slice(&hdr[..hdr_len]);
     out.extend_from_slice(&payload[..local]);
-    if overflow {
-        let first_overflow = write_overflow_pages(pager, &payload[local..])?;
-        out.extend_from_slice(&first_overflow.to_be_bytes());
-    }
+    let first_overflow = write_overflow_pages(pager, &payload[local..])?;
+    out.extend_from_slice(&first_overflow.to_be_bytes());
     Ok(())
 }
 
@@ -479,23 +509,22 @@ fn build_table_leaf_cell_into(
 /// appropriate. This allows batching multiple sequential appends into the
 /// same leaf buffer before a single pager write.
 ///
-/// Returns `Ok(true)` when the append was applied, or `Ok(false)` when the
+/// Returns `Ok(Some(state))` when the append was applied, or `Ok(None)` when the
 /// caller must use the normal structural insert path.
 fn patch_append_table_leaf_page(
-    leaf: u32,
+    _leaf: u32,
     page: &mut [u8],
     header: &PageHeader,
     new_rowid: i64,
     new_cell: &[u8],
     usable: u32,
-) -> Result<bool> {
-    let _ = leaf;
+) -> Result<Option<AppendLeafState>> {
     if header.kind != PAGE_LEAF_TABLE {
-        return Ok(false);
+        return Ok(None);
     }
     // Fragmented pages need full rebuild; don't guess.
     if header.first_freeblock != 0 {
-        return Ok(false);
+        return Ok(None);
     }
 
     // Verify append-at-end: new rowid must be greater than the last rowid.
@@ -512,33 +541,78 @@ fn patch_append_table_leaf_page(
         )?;
         if new_rowid <= last_rowid.cast_signed() {
             // Not append (or duplicate) - use normal path for correct behavior.
-            return Ok(false);
+            return Ok(None);
         }
     }
 
-    patch_append_table_leaf_page_trusted(page, header, new_cell, usable)
-}
-
-/// Patches a valid, non-fragmented table leaf page to append `new_cell`.
-///
-/// Assumes the caller already verified this is a safe sequential append
-/// (the new rowid is strictly greater than the last rowid on the page, or the
-/// page is empty) and that the page is a non-fragmented table leaf. Performs
-/// only the space/layout checks and the in-place page mutation.
-fn patch_append_table_leaf_page_trusted(
-    page: &mut [u8],
-    header: &PageHeader,
-    new_cell: &[u8],
-    usable: u32,
-) -> Result<bool> {
     let mut state = AppendLeafState {
         n_cells: header.n_cells,
         content_start: header.content_start,
         header_offset: header.header_offset,
     };
-    patch_append_table_leaf_page_trusted_with_state(page, &mut state, new_cell, usable)
+    if patch_append_table_leaf_page_trusted_with_state(page, &mut state, new_cell, usable)? {
+        Ok(Some(state))
+    } else {
+        Ok(None)
+    }
 }
 
+#[inline]
+fn append_table_leaf_row_trusted_with_state_no_overflow(
+    page: &mut [u8],
+    state: &mut AppendLeafState,
+    rowid: i64,
+    payload: &[u8],
+    local: usize,
+    usable: u32,
+) -> Result<bool> {
+    let mut hdr = [0u8; 18];
+    let (h1, h2) = hdr.split_at_mut(9);
+    let h1: &mut [u8; 9] = h1.try_into().expect("split varint buffer");
+    let n1 = encode_varint_to_array(payload.len() as u64, h1);
+    let h2: &mut [u8; 9] = (&mut h2[..9]).try_into().expect("split varint buffer");
+    let n2 = encode_varint_to_array(rowid.cast_unsigned(), h2);
+    if n1 != 9 {
+        hdr.copy_within(9..9 + n2, n1);
+    }
+    let hdr_len = n1 + n2;
+    let cell_len = hdr_len + local;
+    let new_space = cell_space_len(cell_len);
+
+    let n_cells = state.n_cells;
+    let header_offset = state.header_offset;
+    let content_start = state.content_start;
+    let pointer_offset = header_offset + 8 + n_cells * 2;
+    let new_ptr_array_end = pointer_offset + 2;
+    if new_ptr_array_end > content_start || content_start > usable as usize || content_start < new_space {
+        return Ok(false);
+    }
+    let new_content_start = content_start - new_space;
+    if new_content_start < new_ptr_array_end {
+        return Ok(false);
+    }
+
+    let new_n_cells = u16::try_from(n_cells + 1)
+        .map_err(|_| Error::InvalidDatabase("cell count overflow"))?;
+    let encoded_start = u16::try_from(new_content_start)
+        .map_err(|_| Error::InvalidDatabase("content start overflow"))?;
+
+    page[header_offset + 3..header_offset + 5].copy_from_slice(&new_n_cells.to_be_bytes());
+    page[header_offset + 5..header_offset + 7].copy_from_slice(&encoded_start.to_be_bytes());
+    page[new_content_start..new_content_start + hdr_len].copy_from_slice(&hdr[..hdr_len]);
+    page[new_content_start + hdr_len..new_content_start + cell_len]
+        .copy_from_slice(&payload[..local]);
+    if new_space > cell_len {
+        page[new_content_start + cell_len..new_content_start + new_space].fill(0);
+    }
+    page[pointer_offset..pointer_offset + 2].copy_from_slice(&encoded_start.to_be_bytes());
+
+    state.n_cells = n_cells + 1;
+    state.content_start = new_content_start;
+    Ok(true)
+}
+
+#[inline]
 fn patch_append_table_leaf_page_trusted_with_state(
     page: &mut [u8],
     state: &mut AppendLeafState,
@@ -546,38 +620,33 @@ fn patch_append_table_leaf_page_trusted_with_state(
     usable: u32,
 ) -> Result<bool> {
     let usable_usize = usable as usize;
-    let header_size = 8usize;
     let n_cells = state.n_cells;
     let header_offset = state.header_offset;
     let content_start = state.content_start;
 
-    let new_space = cell_space(new_cell);
-    let new_ptr_array_end = header_offset + header_size + (n_cells + 1) * 2;
-    if new_ptr_array_end > content_start || content_start > usable_usize {
+    let cell_len = new_cell.len();
+    let new_space = cell_space_len(cell_len);
+    let pointer_offset = header_offset + 8 + n_cells * 2;
+    let new_ptr_array_end = pointer_offset + 2;
+    if new_ptr_array_end > content_start || content_start > usable_usize || content_start < new_space {
         return Ok(false);
     }
-    let Some(new_content_start) = content_start.checked_sub(new_space) else {
-        return Ok(false);
-    };
+    let new_content_start = content_start - new_space;
     if new_content_start < new_ptr_array_end {
         return Ok(false);
     }
 
     let new_n_cells = u16::try_from(n_cells + 1)
         .map_err(|_| Error::InvalidDatabase("cell count overflow"))?;
-    page[header_offset + 3..header_offset + 5].copy_from_slice(&new_n_cells.to_be_bytes());
     let encoded_start = u16::try_from(new_content_start)
         .map_err(|_| Error::InvalidDatabase("content start overflow"))?;
+
+    page[header_offset + 3..header_offset + 5].copy_from_slice(&new_n_cells.to_be_bytes());
     page[header_offset + 5..header_offset + 7].copy_from_slice(&encoded_start.to_be_bytes());
-    // cell_end == content_start by construction.
-    let cell_start = new_content_start;
-    page[cell_start..cell_start + new_cell.len()].copy_from_slice(new_cell);
-    let pad_end = cell_start + new_space;
-    if pad_end > cell_start + new_cell.len() {
-        // Tiny-cell padding (rare for table leaf rows).
-        page[cell_start + new_cell.len()..pad_end].fill(0);
+    page[new_content_start..new_content_start + cell_len].copy_from_slice(new_cell);
+    if new_space > cell_len {
+        page[new_content_start + cell_len..new_content_start + new_space].fill(0);
     }
-    let pointer_offset = header_offset + header_size + n_cells * 2;
     page[pointer_offset..pointer_offset + 2].copy_from_slice(&encoded_start.to_be_bytes());
 
     state.n_cells = n_cells + 1;
@@ -593,13 +662,15 @@ fn try_append_table_leaf_page(
     new_rowid: i64,
     new_cell: &[u8],
     usable: u32,
-) -> Result<bool> {
-    if !patch_append_table_leaf_page(leaf, page, header, new_rowid, new_cell, usable)? {
-        return Ok(false);
-    }
+) -> Result<Option<AppendLeafState>> {
+    let Some(state) =
+        patch_append_table_leaf_page(leaf, page, header, new_rowid, new_cell, usable)?
+    else {
+        return Ok(None);
+    };
     // Keep page contents intact for callers that reuse the buffer.
     pager.write_page(leaf, page)?;
-    Ok(true)
+    Ok(Some(state))
 }
 
 /// How the cells of a full page are distributed over the pages of a split.
@@ -1949,7 +2020,8 @@ impl<'p> BtreeWriter<'p> {
         let CellKey::Rowid(new_rowid) = probe else {
             return Ok(false);
         };
-        try_append_table_leaf_page(self.pager, leaf, page, header, new_rowid, new_cell, usable)
+        Ok(try_append_table_leaf_page(self.pager, leaf, page, header, new_rowid, new_cell, usable)?
+            .is_some())
     }
 
     fn cells_from_page(&self, page: &[u8], header: &PageHeader, usable: u32) -> Result<Vec<Vec<u8>>> {
@@ -2180,10 +2252,77 @@ impl<'p> BtreeWriter<'p> {
         cell_buf: &mut Vec<u8>,
         page_buf: &mut Vec<u8>,
     ) -> Result<()> {
-        let usable = pager.header().usable_size();
-        let page_size = pager.header().page_size as usize;
+        let (usable, page_size) = {
+            let hdr = pager.header();
+            (hdr.usable_size(), hdr.page_size as usize)
+        };
+        let local = local_payload_size(usable, payload.len());
+        let no_overflow = local == payload.len();
 
-        build_table_leaf_cell_into(pager, rowid, payload, usable, cell_buf)?;
+        if no_overflow {
+            if let Some(leaf_pgno) = *hint
+                && *hint_page_valid && page_buf.len() == page_size {
+                    if leaf_state.is_none()
+                        && let Ok(header) = PageHeader::parse(page_buf, leaf_pgno)
+                            && header.kind == PAGE_LEAF_TABLE && header.first_freeblock == 0 {
+                                *leaf_state = Some(AppendLeafState {
+                                    n_cells: header.n_cells,
+                                    content_start: header.content_start,
+                                    header_offset: header.header_offset,
+                                });
+                            }
+                    if let Some(state) = leaf_state.as_mut() {
+                        match append_table_leaf_row_trusted_with_state_no_overflow(
+                            page_buf, state, rowid, payload, local, usable,
+                        ) {
+                            Ok(true) => {
+                                *deferred_dirty = true;
+                                return Ok(());
+                            }
+                            Ok(false) => {
+                                // Page full: make pager see current buffered state before
+                                // normal fallback reads.
+                                Self::flush_deferred_append_hint_page_buf(
+                                    pager,
+                                    hint,
+                                    hint_page_valid,
+                                    deferred_dirty,
+                                    page_buf,
+                                )?;
+                                *hint_page_valid = false;
+                                *leaf_state = None;
+                            }
+                            Err(e) => {
+                                let _ = Self::flush_deferred_append_hint_page_buf(
+                                    pager,
+                                    hint,
+                                    hint_page_valid,
+                                    deferred_dirty,
+                                    page_buf,
+                                );
+                                *hint_page_valid = false;
+                                *leaf_state = None;
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        Self::flush_deferred_append_hint_page_buf(
+                            pager,
+                            hint,
+                            hint_page_valid,
+                            deferred_dirty,
+                            page_buf,
+                        )?;
+                        *hint_page_valid = false;
+                    }
+                }
+                // Buffer not valid for this hint: handled by generic path below.
+
+            // Build cell only for fallback/generic paths.
+            build_table_leaf_cell_into_no_overflow(rowid, payload, local, cell_buf);
+        } else {
+            build_table_leaf_cell_into(pager, rowid, payload, usable, cell_buf)?;
+        }
 
         if let Some(leaf_pgno) = *hint {
             if *hint_page_valid && page_buf.len() == page_size {
@@ -2279,23 +2418,13 @@ impl<'p> BtreeWriter<'p> {
                                 cell_buf,
                                 usable,
                             ) {
-                                Ok(true) => {
+                                Ok(Some(state)) => {
                                     *hint_page_valid = true;
                                     *deferred_dirty = true;
-                                    *leaf_state = PageHeader::parse(page_buf, leaf_pgno)
-                                        .ok()
-                                        .and_then(|h2| {
-                                            (h2.kind == PAGE_LEAF_TABLE
-                                                && h2.first_freeblock == 0)
-                                                .then_some(AppendLeafState {
-                                                    n_cells: h2.n_cells,
-                                                    content_start: h2.content_start,
-                                                    header_offset: h2.header_offset,
-                                                })
-                                        });
+                                    *leaf_state = Some(state);
                                     return Ok(());
                                 }
-                                Ok(false) => {
+                                Ok(None) => {
                                     *hint_page_valid = false;
                                     *leaf_state = None;
                                 }
@@ -2336,7 +2465,7 @@ impl<'p> BtreeWriter<'p> {
         if header.kind != writer.kind.leaf() {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
-        if try_append_table_leaf_page(
+        if let Some(state) = try_append_table_leaf_page(
             writer.pager,
             path.leaf,
             &mut page,
@@ -2350,15 +2479,7 @@ impl<'p> BtreeWriter<'p> {
             std::mem::swap(page_buf, &mut page);
             *hint_page_valid = true;
             *deferred_dirty = false;
-            if let Ok(h2) = PageHeader::parse(page_buf, path.leaf) {
-                *leaf_state = Some(AppendLeafState {
-                    n_cells: h2.n_cells,
-                    content_start: h2.content_start,
-                    header_offset: h2.header_offset,
-                });
-            } else {
-                *leaf_state = None;
-            }
+            *leaf_state = Some(state);
             return Ok(());
         }
 

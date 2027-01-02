@@ -1122,6 +1122,7 @@ impl VisitedPages {
 
 struct Cursor<'p> {
     pager: &'p mut Pager,
+    root: u32,
     usable: u32,
     /// Largest payload that fits in a table leaf cell without spilling to
     /// overflow pages.
@@ -1145,6 +1146,7 @@ impl<'p> Cursor<'p> {
         let usable = pager.header().usable_size();
         let mut cursor = Self {
             pager,
+            root,
             usable,
             max_local: usable.saturating_sub(35) as usize,
             stack: Vec::new(),
@@ -1169,6 +1171,7 @@ impl<'p> Cursor<'p> {
         let usable = pager.header().usable_size();
         let mut cursor = Self {
             pager,
+            root,
             usable,
             max_local: usable.saturating_sub(35) as usize,
             stack: Vec::new(),
@@ -1235,6 +1238,54 @@ impl<'p> Cursor<'p> {
         }
     }
 
+    /// Returns the next table rowid without reading the record payload.
+    #[inline]
+    fn next_table_rowid(&mut self) -> Option<Result<i64>> {
+        loop {
+            let exhausted = if let Some(cells) = self.table_cells.as_deref() {
+                let idx = self.table_index;
+                if idx < cells.len() {
+                    let rowid = cells[idx].rowid;
+                    self.table_index = idx + 1;
+                    return Some(Ok(rowid));
+                }
+                true
+            } else {
+                false
+            };
+            if exhausted {
+                self.table_page = None;
+                self.table_cells = None;
+                self.table_index = 0;
+            }
+
+            let child = match self.stack.last_mut() {
+                None => return None,
+                Some(Frame::Interior { page, header, next }) => {
+                    if *next <= header.n_cells {
+                        let child = match child_at(page.as_slice(), *header, *next) {
+                            Ok(child) => child,
+                            Err(err) => return Some(Err(err)),
+                        };
+                        *next += 1;
+                        Some(child)
+                    } else {
+                        self.stack.pop();
+                        None
+                    }
+                }
+                Some(Frame::Leaf { .. }) => {
+                    self.stack.pop();
+                    None
+                }
+            };
+            if let Some(child) = child
+                && let Err(err) = self.descend(child) {
+                    return Some(Err(err));
+                }
+        }
+    }
+
     /// Returns the next table cell's rowid and record payload.
     ///
     /// The payload borrows directly from the cached page when it fits
@@ -1244,10 +1295,7 @@ impl<'p> Cursor<'p> {
     #[allow(clippy::too_many_lines)]
     fn next_table_cell_ref(&mut self) -> Option<Result<(i64, Cow<'_, [u8]>)>> {
         loop {
-            // Fast path for the current validated table leaf: the cell
-            // metadata and its payload offset were computed once when the
-            // page was validated.
-            if let Some(cells) = self.table_cells.as_deref() {
+            let exhausted = if let Some(cells) = self.table_cells.as_deref() {
                 let idx = self.table_index;
                 if idx < cells.len() {
                     let cell_info = cells[idx];
@@ -1263,11 +1311,9 @@ impl<'p> Cursor<'p> {
                     if payload_len <= self.max_local
                         && let Some(payload) =
                             page_bytes.get(data_offset..data_offset + payload_len)
-                    {
-                        return Some(Ok((cell_info.rowid, Cow::Borrowed(payload))));
-                    }
-                    // Sentinel means the real length did not fit in u32; fall back to
-                    // the header-parsing path which re-reads it.
+                        {
+                            return Some(Ok((cell_info.rowid, Cow::Borrowed(payload))));
+                        }
                     if payload_len == u32::MAX as usize {
                         let start = data_offset - cell_info.header_len();
                         let Some(cell_bytes) = page_bytes.get(start..) else {
@@ -1293,10 +1339,14 @@ impl<'p> Cursor<'p> {
                             .map(|payload| (cell_info.rowid, payload)),
                     );
                 }
+                true
+            } else {
+                false
+            };
+            if exhausted {
                 self.table_page = None;
                 self.table_cells = None;
                 self.table_index = 0;
-                continue;
             }
 
             let top = match self.stack.last_mut() {
@@ -1330,13 +1380,9 @@ impl<'p> Cursor<'p> {
                 }
             };
             match top {
-                Top::Leaf { pointer, .. } => {
+                Top::Leaf { pointer } => {
                     let page_bytes = match self.stack.last() {
                         Some(Frame::Leaf { page, .. }) => page.as_slice(),
-                        // INVARIANT: `Top::Leaf` is constructed only by the
-                        // `Frame::Leaf` arm of the `stack.last_mut()` match
-                        // above (exhausted cells pop and `continue`), and the
-                        // stack is not mutated before this re-borrow.
                         _ => unreachable!("table leaf pointer always has a leaf frame"),
                     };
                     let Some(cell_bytes) = page_bytes.get(pointer..) else {
@@ -1359,7 +1405,6 @@ impl<'p> Cursor<'p> {
             }
         }
     }
-
 
 /// Computes the next walk step for an interior index page frame.
 #[inline]
@@ -1534,6 +1579,111 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
             return Ok(());
         }
         Err(Error::InvalidDatabase("mismatched b-tree page kind"))
+    }
+
+    fn reset_for_seek(&mut self) {
+        self.stack.clear();
+        self.table_page = None;
+        self.table_cells = None;
+        self.table_index = 0;
+        self.visited = VisitedPages::new();
+        self.leaf_depth = None;
+    }
+
+    /// Positions a table cursor at the first row with rowid >= `target`.
+    ///
+    /// For ascending targets this scans forward from the current position.
+    /// Otherwise it restarts from the root.
+    fn seek_table_rowid(&mut self, target: i64) -> Result<()> {
+        if self.kind != CursorKind::Table {
+            self.reset_for_seek();
+            return self.descend_seek(self.root, &Probe::Rowid(target), &KeyInfo::empty());
+        }
+
+        let leaf_state = self.table_cells.as_deref().map(|cells| {
+            let idx = self.table_index;
+            let current = cells.get(idx).map(|cell| cell.rowid);
+            let last = cells.last().map(|cell| cell.rowid);
+            (idx, current, last)
+        });
+
+        if let Some((idx, Some(current), last)) = leaf_state {
+            if target == current {
+                return Ok(());
+            }
+            if target < current {
+                self.reset_for_seek();
+                return self.descend_seek(self.root, &Probe::Rowid(target), &KeyInfo::empty());
+            }
+            // target > current: ascending. Try same leaf first.
+            if let Some(last) = last
+                && target <= last {
+                    let off = self.table_cells.as_deref().expect("table leaf cells present")[idx..]
+                        .partition_point(|cell| cell.rowid < target);
+                    self.table_index = idx + off;
+                    return Ok(());
+                }
+            // target > last in this leaf: scan forward across leaves.
+            self.table_page = None;
+            self.table_cells = None;
+            self.table_index = 0;
+            loop {
+                let child = match self.stack.last_mut() {
+                    None => return Ok(()),
+                    Some(Frame::Interior { page, header, next }) => {
+                        if *next <= header.n_cells {
+                            let child = child_at(page.as_slice(), *header, *next)?;
+                            *next += 1;
+                            Some(child)
+                        } else {
+                            self.stack.pop();
+                            None
+                        }
+                    }
+                    Some(Frame::Leaf { .. }) => {
+                        self.stack.pop();
+                        None
+                    }
+                };
+                if let Some(child) = child {
+                    self.descend(child)?;
+                    let leaf = self.table_cells.as_deref().map(|cells| {
+                        let last = cells.last().map(|cell| cell.rowid);
+                        let empty = cells.is_empty();
+                        (empty, last)
+                    });
+                    match leaf {
+                        Some((true, _)) => {
+                            self.table_page = None;
+                            self.table_cells = None;
+                            self.table_index = 0;
+                        }
+                        Some((false, Some(last))) if target > last => {
+                            self.table_page = None;
+                            self.table_cells = None;
+                            self.table_index = 0;
+                        }
+                        Some((false, Some(_))) => {
+                            let off = self
+                                .table_cells
+                                .as_deref()
+                                .expect("table leaf cells present")
+                                .partition_point(|cell| cell.rowid < target);
+                            self.table_index = off;
+                            return Ok(());
+                        }
+                        Some((false, None)) | None => {
+                            self.reset_for_seek();
+                            return self.descend_seek(self.root, &Probe::Rowid(target), &KeyInfo::empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        // No current cell known (exhausted leaf / EOF / mid-state): restart from root.
+        self.reset_for_seek();
+        self.descend_seek(self.root, &Probe::Rowid(target), &KeyInfo::empty())
     }
 
     /// Descends to the first cell `>= probe`, leaving the stack positioned
@@ -1774,6 +1924,19 @@ impl<'p> TableCursor<'p> {
     #[inline]
     pub fn next_row_ref(&mut self) -> Option<Result<(i64, Cow<'_, [u8]>)>> {
         self.inner.next_table_cell_ref()
+    }
+
+    /// Returns the next rowid without reading the record payload.
+    #[inline]
+    pub fn next_rowid(&mut self) -> Option<Result<i64>> {
+        self.inner.next_table_rowid()
+    }
+
+    /// Positions the cursor at the first row with rowid >= `rowid`.
+    ///
+    /// For ascending rowids this advances forward without restarting from the root.
+    pub fn seek_rowid(&mut self, rowid: i64) -> Result<()> {
+        self.inner.seek_table_rowid(rowid)
     }
 
     /// Counts rows whose rowid is in the inclusive range `start..=end`.

@@ -881,9 +881,8 @@ impl Pager {
     ///
     /// Read-only hot paths can borrow the bytes without cloning page contents.
     pub fn read_page_shared(&mut self, page_number: u32) -> Result<PageData> {
-        self.exec_check()?;
-        if page_number == 0 {
-            return Err(Error::InvalidDatabase("page numbers are 1-based"));
+        if self.exec_control.is_some() {
+            self.exec_check()?;
         }
         // Staged or cached pages are newer than the WAL snapshot.
         if let Some(page) = self.cache.get(&page_number) {
@@ -891,6 +890,9 @@ impl Pager {
             let page = page.clone();
             self.touch_cached(page_number);
             return Ok(page);
+        }
+        if page_number == 0 {
+            return Err(Error::InvalidDatabase("page numbers are 1-based"));
         }
         self.cache_misses += 1;
         // Committed WAL frames take precedence over the main file. Keep the
@@ -1201,18 +1203,22 @@ impl Pager {
     ) -> Result<T> {
         self.validate_write(page_number, self.header.page_size as usize)?;
 
-        if !self.cache.contains_key(&page_number) {
+        let page_size = self.header.page_size as usize;
+        if let Some(len) = self.cache.get(&page_number).map(|p| p.as_slice().len()) {
+            if len != page_size {
+                return Err(Error::InvalidDatabase("page has the wrong size"));
+            }
+        } else {
             // Load into cache so we can mutate/journal a real page image.
             let _ = self.read_page_shared(page_number)?;
-        }
-
-        let page_size = self.header.page_size as usize;
-        if self
-            .cache
-            .get(&page_number)
-            .is_none_or(|p| p.as_slice().len() != page_size)
-        {
-            return Err(Error::InvalidDatabase("page has the wrong size"));
+            let len = self
+                .cache
+                .get(&page_number)
+                .map(|p| p.as_slice().len())
+                .ok_or(Error::InvalidDatabase("page missing from cache"))?;
+            if len != page_size {
+                return Err(Error::InvalidDatabase("page has the wrong size"));
+            }
         }
 
         if !self.dirty.contains(&page_number) {
@@ -1243,6 +1249,7 @@ impl Pager {
         Ok(result)
     }
 
+    #[inline]
     fn validate_write(&self, page_number: u32, len: usize) -> Result<()> {
         if self.settings.query_only {
             return Err(Error::Message(
@@ -1263,6 +1270,7 @@ impl Pager {
         Ok(())
     }
 
+    #[inline]
     fn journal_new_dirty_page(&mut self, page_number: u32) -> Result<()> {
         // An in-memory database has no journal: the page cache is the only
         // copy and transactions roll back from savepoint snapshots.
@@ -2077,6 +2085,7 @@ impl Pager {
     fn write_dirty_pages(&mut self, order: &[u32]) -> Result<()> {
         let page_size = u64::from(self.header.page_size);
         let page_len = self.header.page_size as usize;
+        let mut run_buf: Vec<u8> = Vec::new();
         let mut i = 0;
         while i < order.len() {
             let mut run_end = i + 1;
@@ -2096,15 +2105,19 @@ impl Pager {
                     .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
                 Self::write_file_at(&mut self.file, offset, data.as_slice())?;
             } else {
-                let mut buf = Vec::with_capacity((run_end - i) * page_len);
+                let run_len = (run_end - i) * page_len;
+                run_buf.clear();
+                if run_buf.capacity() < run_len {
+                    run_buf.reserve(run_len - run_buf.capacity());
+                }
                 for &page_number in &order[i..run_end] {
                     let data = self
                         .cache
                         .get(&page_number)
                         .ok_or(Error::InvalidDatabase("dirty page missing from cache"))?;
-                    buf.extend_from_slice(data.as_slice());
+                    run_buf.extend_from_slice(data.as_slice());
                 }
-                Self::write_file_at(&mut self.file, offset, &buf)?;
+                Self::write_file_at(&mut self.file, offset, &run_buf)?;
             }
             i = run_end;
         }
