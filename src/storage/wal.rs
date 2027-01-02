@@ -699,6 +699,7 @@ fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
 }
 
 /// SQLite's cumulative WAL checksum over 32-bit words.
+#[inline]
 pub fn checksum(big_endian: bool, state: [u32; 2], data: &[u8]) -> [u32; 2] {
     let mut s0 = state[0];
     let mut s1 = state[1];
@@ -1105,54 +1106,42 @@ impl Wal {
         let original_len = self.image.len();
         if self.image.len() > start_offset {
             self.image.truncate(start_offset);
-        } else if self.image.len() < start_offset {
-            self.image.resize(start_offset, 0);
         }
 
         let total = frames.len() * frame_size;
         let padded_end = (start_offset + total).div_ceil(WAL_SECTOR_SIZE) * WAL_SECTOR_SIZE;
-        self.image
-            .reserve(padded_end.saturating_sub(self.image.len()));
+        // Resize once to the final size (including sector padding). This avoids
+        // repeated Vec growth and per-frame length updates during the bulk append.
+        self.image.resize(padded_end, 0);
 
         let mut state = self.commit_checksum;
+        let last = frames.len() - 1;
         for (index, (pgno, data)) in frames.iter().enumerate() {
             let data = data.as_ref();
-            let commit_size = if index + 1 == frames.len() {
-                db_size
-            } else {
-                0
-            };
+            let commit_size = if index == last { db_size } else { 0 };
+            let offset = start_offset + index * frame_size;
 
-            let mut frame_header = [0u8; FRAME_HEADER_SIZE];
-            put_u32(&mut frame_header, 0, *pgno);
-            put_u32(&mut frame_header, 4, commit_size);
-            put_u32(&mut frame_header, 8, self.salt[0]);
-            put_u32(&mut frame_header, 12, self.salt[1]);
-            state = checksum(self.big_endian, state, &frame_header[0..8]);
+            put_u32(&mut self.image, offset, *pgno);
+            put_u32(&mut self.image, offset + 4, commit_size);
+            put_u32(&mut self.image, offset + 8, self.salt[0]);
+            put_u32(&mut self.image, offset + 12, self.salt[1]);
+            state = checksum(self.big_endian, state, &self.image[offset..offset + 8]);
             state = checksum(self.big_endian, state, data);
-            put_u32(&mut frame_header, 16, state[0]);
-            put_u32(&mut frame_header, 20, state[1]);
+            put_u32(&mut self.image, offset + 16, state[0]);
+            put_u32(&mut self.image, offset + 20, state[1]);
 
-            self.image.extend_from_slice(&frame_header);
-            self.image.extend_from_slice(data);
+            let data_offset = offset + FRAME_HEADER_SIZE;
+            self.image[data_offset..data_offset + page_size].copy_from_slice(data);
         }
 
-        // Pad the tail to a sector boundary, as SQLite does for a durable
-        // commit: readers ignore bytes past the commit frame, and the
-        // padding is shorter than a frame, so it is never mistaken for one
-        // and the checksum chain is unaffected.
-        if padded_end > self.image.len() {
-            self.image.resize(padded_end, 0);
-        }
-        let end_offset = padded_end;
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(wal_path(database))?;
         file.seek(SeekFrom::Start(start_offset as u64))?;
         let written = file
-            .write_all(&self.image[start_offset..end_offset])
-            .and_then(|()| file.set_len(end_offset as u64))
+            .write_all(&self.image[start_offset..padded_end])
+            .and_then(|()| file.set_len(padded_end as u64))
             .and_then(|()| file.sync_all());
         if let Err(err) = written {
             // Never leave a (possibly committed) frame tail behind.

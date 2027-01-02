@@ -351,18 +351,23 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             if any_non_blob_affinity {
                 for row in input_rows {
                     // Move source values into `full`, skipping the rowid alias slot.
+                    // Fuse copy + affinity application to avoid a second pass over `full`.
                     let mut src = row.into_iter();
-                    for slot in &mut full[..alias_col] {
-                        *slot = src.next().unwrap_or(Value::Null);
-                    }
-                    full[alias_col] = Value::Null;
-                    for slot in &mut full[alias_col + 1..] {
-                        *slot = src.next().unwrap_or(Value::Null);
-                    }
-                    for (value, &affinity) in full.iter_mut().zip(affinities.iter()) {
-                        if affinity_needs_apply(value, affinity) {
-                            *value = value.apply_affinity(affinity);
+                    for (i, slot) in full[..alias_col].iter_mut().enumerate() {
+                        let mut value = src.next().unwrap_or(Value::Null);
+                        let affinity = affinities[i];
+                        if affinity_needs_apply(&value, affinity) {
+                            value = value.apply_affinity(affinity);
                         }
+                        *slot = value;
+                    }
+                    for (j, slot) in full[alias_col + 1..].iter_mut().enumerate() {
+                        let mut value = src.next().unwrap_or(Value::Null);
+                        let affinity = affinities[alias_col + 1 + j];
+                        if affinity_needs_apply(&value, affinity) {
+                            value = value.apply_affinity(affinity);
+                        }
+                        *slot = value;
                     }
                     let rowid = allocator.candidate(pager, root)?;
                     // For rowid-alias tables the alias column is stored as NULL in the record.
@@ -397,7 +402,6 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     for slot in &mut full[..alias_col] {
                         *slot = src.next().unwrap_or(Value::Null);
                     }
-                    full[alias_col] = Value::Null;
                     for slot in &mut full[alias_col + 1..] {
                         *slot = src.next().unwrap_or(Value::Null);
                     }
@@ -543,18 +547,24 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         let mut full = vec![Value::Null; def.columns.len()];
         if any_non_blob_affinity {
             for row in input_rows {
+                // Move source values into `full`, skipping the rowid alias slot.
+                // Fuse copy + affinity application to avoid a second pass over `full`.
                 let mut src = row.into_iter();
-                for slot in &mut full[..alias_col] {
-                    *slot = src.next().unwrap_or(Value::Null);
-                }
-                full[alias_col] = Value::Null;
-                for slot in &mut full[alias_col + 1..] {
-                    *slot = src.next().unwrap_or(Value::Null);
-                }
-                for (value, &affinity) in full.iter_mut().zip(affinities.iter()) {
-                    if affinity_needs_apply(value, affinity) {
-                        *value = value.apply_affinity(affinity);
+                for (i, slot) in full[..alias_col].iter_mut().enumerate() {
+                    let mut value = src.next().unwrap_or(Value::Null);
+                    let affinity = affinities[i];
+                    if affinity_needs_apply(&value, affinity) {
+                        value = value.apply_affinity(affinity);
                     }
+                    *slot = value;
+                }
+                for (j, slot) in full[alias_col + 1..].iter_mut().enumerate() {
+                    let mut value = src.next().unwrap_or(Value::Null);
+                    let affinity = affinities[alias_col + 1 + j];
+                    if affinity_needs_apply(&value, affinity) {
+                        value = value.apply_affinity(affinity);
+                    }
+                    *slot = value;
                 }
                 let rowid = allocator.candidate(pager, root)?;
                 // For rowid-alias tables the alias column is stored as NULL in the record.
@@ -589,7 +599,6 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 for slot in &mut full[..alias_col] {
                     *slot = src.next().unwrap_or(Value::Null);
                 }
-                full[alias_col] = Value::Null;
                 for slot in &mut full[alias_col + 1..] {
                     *slot = src.next().unwrap_or(Value::Null);
                 }

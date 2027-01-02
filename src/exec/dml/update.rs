@@ -188,25 +188,35 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         // Resolve assignment targets lazily on first matched row to preserve
         // "no match => no error" semantics for bad column names.
         let mut assign_targets: Option<Vec<Vec<usize>>> = None;
-        {
-            let mut cursor = if let Some((low, _, _)) = interval {
-                crate::storage::btree::TableCursor::seek(pager, root, low)?
-            } else {
-                crate::storage::btree::TableCursor::new(pager, root)?
-            };
+        if let Some((low, high, _)) = interval {
+            let est = usize::try_from(high.saturating_sub(low).saturating_add(1)).unwrap_or(0);
+            rowids.reserve(est);
+            payload_ends.reserve(est);
+            payload_buf.reserve(est.saturating_mul(def.columns.len().saturating_mul(9).max(8)));
+        }
+        if let Some((low, high, _)) = interval {
+            let mut cursor = crate::storage::btree::TableCursor::seek(pager, root, low)?;
             while let Some(row) = cursor.next_row_ref() {
                 let (rowid, payload) = row?;
-                if interval.is_some_and(|(_, high, _)| rowid > high) {
+                if rowid > high {
                     break;
                 }
                 rowids.push(rowid);
                 payload_buf.extend_from_slice(&payload);
                 payload_ends.push(payload_buf.len());
             }
+        } else {
+            let mut cursor = crate::storage::btree::TableCursor::new(pager, root)?;
+            while let Some(row) = cursor.next_row_ref() {
+                let (rowid, payload) = row?;
+                rowids.push(rowid);
+                payload_buf.extend_from_slice(&payload);
+                payload_ends.push(payload_buf.len());
+            }
         }
 
-        let mut stored_layout_cache: Option<Vec<usize>> = None;
-        let mut encode_serials: Vec<u64> = Vec::new();
+        let stored_layout_cached = stored_layout(&def);
+        let mut encode_serials: Vec<u64> = Vec::with_capacity(def.columns.len());
         let mut encode_out: Vec<u8> = Vec::new();
         let mut hint_page_valid = false;
         let mut deferred_dirty = false;
@@ -223,11 +233,14 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         };
         let mut single_int_delta: Option<i64> = None;
         let mut single_int_delta_ready = false;
+        let no_checks = !def.strict && def.not_null.is_empty() && def.checks.is_empty();
+        let fast_no_side_checks = no_checks && !has_generated && !has_change_hooks;
+        let interval_scan = interval.is_some();
         for (row_index, &rowid) in rowids.iter().enumerate() {
             let payload_end = payload_ends[row_index];
             let payload = &payload_buf[payload_start..payload_end];
             payload_start = payload_end;
-            if interval.is_some() {
+            if interval_scan && row_index.trailing_zeros() >= 10 {
                 // Range seek already proved rowid is in range; skip redundant filter eval.
                 pager.exec_check()?;
             }
@@ -244,7 +257,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 compute_generated(&def, &mut values_buf, Some(rowid), true)?;
             }
 
-            let matched = if interval.is_some() {
+            let matched = if interval_scan {
                 true
             } else {
                 let scope = [TableRow {
@@ -420,50 +433,52 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             if has_generated {
                 compute_generated(&def, &mut values_buf, Some(rowid), false)?;
             }
-            check_strict_types(&update.table, &def, &values_buf)?;
 
-            let check_result = if let Some(index) = alias_index {
-                let saved = std::mem::replace(&mut values_buf[index], Value::Integer(rowid));
-                let result = check_constraints(&update.table, &def, &values_buf, Some(rowid));
-                values_buf[index] = saved;
-                result
-            } else {
-                check_constraints(&update.table, &def, &values_buf, Some(rowid))
-            };
-            if let Err(err) = check_result {
-                leaf_batch.flush(pager)?;
-                BtreeWriter::flush_deferred_append_hint_page(
-                    pager,
-                    &rowid_hint,
-                    hint_page_valid,
-                    &mut deferred_dirty,
-                    &page_buf,
-                )?;
-                return Err(as_conflict(err, action));
+            if !fast_no_side_checks {
+                check_strict_types(&update.table, &def, &values_buf)?;
+
+                let check_result = if let Some(index) = alias_index {
+                    let saved = std::mem::replace(&mut values_buf[index], Value::Integer(rowid));
+                    let result = check_constraints(&update.table, &def, &values_buf, Some(rowid));
+                    values_buf[index] = saved;
+                    result
+                } else {
+                    check_constraints(&update.table, &def, &values_buf, Some(rowid))
+                };
+                if let Err(err) = check_result {
+                    leaf_batch.flush(pager)?;
+                    BtreeWriter::flush_deferred_append_hint_page(
+                        pager,
+                        &rowid_hint,
+                        hint_page_valid,
+                        &mut deferred_dirty,
+                        &page_buf,
+                    )?;
+                    return Err(as_conflict(err, action));
+                }
+
+                if has_change_hooks {
+                    if let Some(index) = alias_index {
+                        values_buf[index] = Value::Integer(rowid);
+                    }
+                    pager.notify_preupdate(
+                        crate::storage::pager::ChangeOp::Update,
+                        &update.table,
+                        rowid,
+                        rowid,
+                        hook_old.as_deref(),
+                        Some(&values_buf),
+                    );
+                    if let Some(index) = alias_index {
+                        values_buf[index] = Value::Null;
+                    }
+                }
             }
 
-            if let Some(index) = alias_index {
-                values_buf[index] = Value::Integer(rowid);
-            }
-            if has_change_hooks {
-                pager.notify_preupdate(
-                    crate::storage::pager::ChangeOp::Update,
-                    &update.table,
-                    rowid,
-                    rowid,
-                    hook_old.as_deref(),
-                    Some(&values_buf),
-                );
-            }
-            if let Some(index) = alias_index {
-                values_buf[index] = Value::Null;
-            }
-
-            let layout = stored_layout_cache.get_or_insert_with(|| stored_layout(&def));
             encode_out.clear();
             encode_stored_into(
                 &values_buf,
-                layout,
+                &stored_layout_cached,
                 encoding,
                 &mut encode_serials,
                 &mut encode_out,

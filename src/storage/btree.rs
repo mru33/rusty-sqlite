@@ -1190,51 +1190,57 @@ impl<'p> Cursor<'p> {
     /// current position, without reading any cell payload.
     fn count_table_range(&mut self, end: i64) -> Result<i64> {
         let mut count = 0i64;
-        loop {
-            if let Some(cells_rc) = self.table_cells.clone() {
-                let cells = cells_rc.as_slice();
-                let remaining = &cells[self.table_index..];
-                // Fast path: the whole rest of this leaf is within range.
-                match remaining.last() {
-                    Some(last) if last.rowid <= end => {
-                        count = count.saturating_add(remaining.len() as i64);
-                        self.table_page = None;
-                        self.table_cells = None;
-                        self.table_index = 0;
-                        continue;
-                    }
-                    None => {
-                        self.table_page = None;
-                        self.table_cells = None;
-                        self.table_index = 0;
-                        continue;
-                    }
-                    Some(_) => {}
-                }
-                let matched = remaining.partition_point(|cell| cell.rowid <= end);
-                count = count.saturating_add(matched as i64);
-                self.table_index += matched;
-                return Ok(count);
-            }
-            let child = match self.stack.last_mut() {
-                None => return Ok(count),
-                Some(Frame::Interior { page, header, next }) => {
-                    if *next <= header.n_cells {
-                        let child = child_at(page.as_slice(), *header, *next)?;
-                        *next += 1;
-                        Some(child)
+        'outer: loop {
+            if self.table_cells.is_some() {
+                let (matched, done) = {
+                    let cells = self.table_cells.as_deref().expect("checked above");
+                    let remaining = &cells[self.table_index..];
+                    if remaining.is_empty() {
+                        (0usize, false)
+                    } else if remaining.last().is_some_and(|last| last.rowid <= end) {
+                        (remaining.len(), false)
+                    } else if remaining[0].rowid > end {
+                        (0usize, true)
                     } else {
-                        self.stack.pop();
-                        None
+                        (remaining.partition_point(|cell| cell.rowid <= end), true)
                     }
+                };
+                if matched > 0 {
+                    count = count.saturating_add(matched as i64);
+                    if done {
+                        self.table_index += matched;
+                        return Ok(count);
+                    }
+                } else if done {
+                    return Ok(count);
                 }
-                Some(Frame::Leaf { .. }) => {
-                    self.stack.pop();
-                    None
-                }
-            };
-            if let Some(child) = child {
+                self.table_page = None;
+                self.table_cells = None;
+                self.table_index = 0;
+            }
+
+            loop {
+                let child = match self.stack.last_mut() {
+                    None => return Ok(count),
+                    Some(Frame::Interior { page, header, next }) => {
+                        if *next <= header.n_cells {
+                            let child = child_at(page.as_slice(), *header, *next)?;
+                            *next += 1;
+                            child
+                        } else {
+                            self.stack.pop();
+                            continue;
+                        }
+                    }
+                    Some(Frame::Leaf { .. }) => {
+                        self.stack.pop();
+                        continue;
+                    }
+                };
                 self.descend(child)?;
+                if self.table_cells.is_some() {
+                    continue 'outer;
+                }
             }
         }
     }
@@ -1245,57 +1251,63 @@ impl<'p> Cursor<'p> {
     /// This batches copies from each leaf's rowid metadata, which is faster
     /// than per-row `next_rowid()` calls for bulk range scans.
     fn collect_table_rowids_until(&mut self, end: i64, out: &mut Vec<i64>) -> Result<()> {
-        loop {
-            if let Some(cells_rc) = self.table_cells.clone() {
-                let cells = cells_rc.as_slice();
-                let remaining = &cells[self.table_index..];
-                if remaining.is_empty() {
-                    self.table_page = None;
-                    self.table_cells = None;
-                    self.table_index = 0;
-                    continue;
-                }
-                // Fast path: the whole rest of this leaf is within range.
-                if remaining.last().is_some_and(|last| last.rowid <= end) {
-                    out.reserve(remaining.len());
-                    for cell in remaining {
-                        out.push(cell.rowid);
+        'outer: loop {
+            if self.table_cells.is_some() {
+                let (matched, done) = {
+                    let cells = self.table_cells.as_deref().expect("checked above");
+                    let remaining = &cells[self.table_index..];
+                    if remaining.is_empty() {
+                        (0usize, false)
+                    } else if remaining.last().is_some_and(|last| last.rowid <= end) {
+                        (remaining.len(), false)
+                    } else if remaining[0].rowid > end {
+                        (0usize, true)
+                    } else {
+                        (remaining.partition_point(|cell| cell.rowid <= end), true)
                     }
-                    self.table_page = None;
-                    self.table_cells = None;
-                    self.table_index = 0;
-                    continue;
-                }
-                let matched = remaining.partition_point(|cell| cell.rowid <= end);
+                };
                 if matched > 0 {
+                    let start = self.table_index;
+                    let end_idx = start + matched;
+                    let cells = self.table_cells.as_deref().expect("checked above");
                     out.reserve(matched);
-                    for cell in &remaining[..matched] {
+                    for cell in &cells[start..end_idx] {
                         out.push(cell.rowid);
                     }
-                    self.table_index += matched;
+                    if done {
+                        self.table_index = end_idx;
+                        return Ok(());
+                    }
+                } else if done {
+                    return Ok(());
                 }
-                return Ok(());
+                self.table_page = None;
+                self.table_cells = None;
+                self.table_index = 0;
             }
 
-            let child = match self.stack.last_mut() {
-                None => return Ok(()),
-                Some(Frame::Interior { page, header, next }) => {
-                    if *next <= header.n_cells {
-                        let child = child_at(page.as_slice(), *header, *next)?;
-                        *next += 1;
-                        Some(child)
-                    } else {
-                        self.stack.pop();
-                        None
+            loop {
+                let child = match self.stack.last_mut() {
+                    None => return Ok(()),
+                    Some(Frame::Interior { page, header, next }) => {
+                        if *next <= header.n_cells {
+                            let child = child_at(page.as_slice(), *header, *next)?;
+                            *next += 1;
+                            child
+                        } else {
+                            self.stack.pop();
+                            continue;
+                        }
                     }
-                }
-                Some(Frame::Leaf { .. }) => {
-                    self.stack.pop();
-                    None
-                }
-            };
-            if let Some(child) = child {
+                    Some(Frame::Leaf { .. }) => {
+                        self.stack.pop();
+                        continue;
+                    }
+                };
                 self.descend(child)?;
+                if self.table_cells.is_some() {
+                    continue 'outer;
+                }
             }
         }
     }
@@ -1303,19 +1315,23 @@ impl<'p> Cursor<'p> {
     /// Returns the next table rowid without reading the record payload.
     #[inline]
     fn next_table_rowid(&mut self) -> Option<Result<i64>> {
-        loop {
-            if let Some(cells) = self.table_cells.as_deref() {
-                let idx = self.table_index;
-                if idx < cells.len() {
-                    let rowid = cells[idx].rowid;
-                    self.table_index = idx + 1;
-                    return Some(Ok(rowid));
-                }
-                self.table_page = None;
-                self.table_cells = None;
-                self.table_index = 0;
+        if let Some(cells) = self.table_cells.as_deref() {
+            let idx = self.table_index;
+            if idx < cells.len() {
+                let rowid = cells[idx].rowid;
+                self.table_index = idx + 1;
+                return Some(Ok(rowid));
             }
+            self.table_page = None;
+            self.table_cells = None;
+            self.table_index = 0;
+        }
+        self.next_table_rowid_slow()
+    }
 
+    #[cold]
+    fn next_table_rowid_slow(&mut self) -> Option<Result<i64>> {
+        loop {
             match self.stack.last_mut() {
                 None => return None,
                 Some(Frame::Interior { page, header, next }) => {
@@ -1327,6 +1343,17 @@ impl<'p> Cursor<'p> {
                         *next += 1;
                         if let Err(err) = self.descend(child) {
                             return Some(Err(err));
+                        }
+                        if let Some(cells) = self.table_cells.as_deref() {
+                            let idx = self.table_index;
+                            if idx < cells.len() {
+                                let rowid = cells[idx].rowid;
+                                self.table_index = idx + 1;
+                                return Some(Ok(rowid));
+                            }
+                            self.table_page = None;
+                            self.table_cells = None;
+                            self.table_index = 0;
                         }
                     } else {
                         self.stack.pop();
@@ -1670,12 +1697,22 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
             }
             // target > current: ascending. Try same leaf first.
             if let Some(last) = last
-                && target <= last {
-                    let off = self.table_cells.as_deref().expect("table leaf cells present")[idx..]
-                        .partition_point(|cell| cell.rowid < target);
-                    self.table_index = idx + off;
-                    return Ok(());
+                && target <= last
+            {
+                let cells = self.table_cells.as_deref().expect("table leaf cells present");
+                let remaining = &cells[idx..];
+                // Contiguous ascending seeks usually advance by only a few rows.
+                let mut off = 0usize;
+                let linear_limit = remaining.len().min(4);
+                while off < linear_limit && remaining[off].rowid < target {
+                    off += 1;
                 }
+                if off == linear_limit && linear_limit < remaining.len() {
+                    off = remaining.partition_point(|cell| cell.rowid < target);
+                }
+                self.table_index = idx + off;
+                return Ok(());
+            }
             // target > last in this leaf: scan forward across leaves.
             self.table_page = None;
             self.table_cells = None;
@@ -1717,11 +1754,19 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
                             self.table_index = 0;
                         }
                         Some((false, Some(_))) => {
-                            let off = self
+                            let cells = self
                                 .table_cells
                                 .as_deref()
-                                .expect("table leaf cells present")
-                                .partition_point(|cell| cell.rowid < target);
+                                .expect("table leaf cells present");
+                            // Contiguous ascending seeks usually land near the leaf start.
+                            let mut off = 0usize;
+                            let linear_limit = cells.len().min(4);
+                            while off < linear_limit && cells[off].rowid < target {
+                                off += 1;
+                            }
+                            if off == linear_limit && linear_limit < cells.len() {
+                                off = cells.partition_point(|cell| cell.rowid < target);
+                            }
                             self.table_index = off;
                             return Ok(());
                         }
