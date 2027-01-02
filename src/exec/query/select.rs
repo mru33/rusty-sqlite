@@ -4646,17 +4646,23 @@ fn collect_column_window(
             Some(filter) => filter.apply(&batch, &input.layout)?,
             None => batch,
         };
-        for logical in 0..batch.len() {
-            for (slot, &column) in needed_columns.iter().enumerate() {
-                collected[slot].push(
-                    batch
-                        .value(column, logical)
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                );
+        for (&column, output) in needed_columns.iter().zip(&mut collected) {
+            if let Some(values) = batch.physical_column(column) {
+                if batch.len() == batch.physical_len() {
+                    output.extend_from_slice(values);
+                } else {
+                    output.extend(
+                        batch
+                            .selection()
+                            .iter()
+                            .map(|&index| values[index as usize].clone()),
+                    );
+                }
+            } else {
+                output.resize(output.len() + batch.len(), Value::Null);
             }
-            row_count += 1;
         }
+        row_count += batch.len();
     }
     Ok((collected, row_count))
 }

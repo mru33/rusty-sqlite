@@ -1465,6 +1465,12 @@ impl Pager {
         self.exec_control = control;
     }
 
+    /// Whether interrupt/progress callbacks are installed.
+    #[must_use]
+    pub(crate) fn has_exec_control(&self) -> bool {
+        self.exec_control.is_some()
+    }
+
     /// Consults the execution-control callbacks.
     ///
     /// Called by the executor between operations. Returns

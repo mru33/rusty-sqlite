@@ -42,7 +42,7 @@ fn sqlite3_error(db: &Path, sql: &str) -> String {
         "sqlite3 unexpectedly accepted {sql:?}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let stderr = stderr.trim();
+    let stderr = stderr.lines().next().unwrap_or_default().trim();
     stderr
         .split_once("argument: ")
         .map_or_else(|| stderr.to_owned(), |(_, message)| message.to_owned())
@@ -126,6 +126,22 @@ const QUERIES: &[&str] = &[
     "WITH RECURSIVE c(x) AS (SELECT 'a' COLLATE NOCASE UNION SELECT 'A' FROM c WHERE x = 'a') SELECT x FROM c",
     // The RECURSIVE keyword is optional, like in SQLite.
     "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 4) SELECT x FROM c",
+    // Recursive expressions still use the ordinary scalar-function and collation paths.
+    "WITH RECURSIVE c(x) AS (SELECT 'a' UNION ALL SELECT upper(x) || 'a' FROM c WHERE x COLLATE NOCASE < 'AAA' LIMIT 4) SELECT x FROM c",
+    // Recursive expansion can read a correlated outer scope.
+    "SELECT id, (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < t.id) SELECT sum(x) FROM c) FROM t WHERE id <= 3 ORDER BY id",
+    // Qualified names and nullable values use the recursive table's scope.
+    "WITH RECURSIVE c(x, y) AS (VALUES(1, NULL) UNION ALL SELECT q.x + 1, coalesce(q.y, 'a') || q.x FROM c AS q WHERE q.x < 5) SELECT x, y FROM c",
+    // Correlated scalar subqueries inside the recursive term see its current row.
+    "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT (SELECT c.x + 1) FROM c WHERE c.x < 5) SELECT x FROM c",
+    // Integer overflow follows SQLite's numeric promotion rules.
+    "WITH RECURSIVE c(x) AS (VALUES(9223372036854775807) UNION ALL SELECT x + 1 FROM c LIMIT 2) SELECT typeof(x), x FROM c",
+    // Queue rows containing owned values survive subsequent recursive expansions.
+    "WITH RECURSIVE c(x, s) AS (VALUES(1, 'a') UNION ALL SELECT x+1, s||x FROM c WHERE x<7 LIMIT 4 OFFSET 2) SELECT x, s FROM c",
+    // Deduplication retains values after the queued row is moved to output.
+    "WITH RECURSIVE c(x) AS (VALUES('a') UNION SELECT x||'a' FROM c WHERE length(x)<5) SELECT x FROM c",
+    // The row reaching the limit must not evaluate the recursive arm.
+    "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT CASE WHEN x=3 THEN abs(-9223372036854775808) ELSE x+1 END FROM c LIMIT 3) SELECT x FROM c",
 ];
 
 #[test]
@@ -154,6 +170,8 @@ fn recursive_queries_match_reference_sqlite() {
 }
 
 const ERROR_QUERIES: &[&str] = &[
+    "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT CASE WHEN x=3 THEN abs(-9223372036854775808) ELSE x+1 END FROM c LIMIT 4) SELECT x FROM c",
+    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT no_such_function(x) FROM c WHERE 0) SELECT x FROM c",
     "WITH RECURSIVE c(x) AS (SELECT x + 1 FROM c) SELECT * FROM c",
     "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x FROM c, c) SELECT * FROM c",
     "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT (SELECT x FROM c)) SELECT * FROM c",

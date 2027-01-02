@@ -268,6 +268,145 @@ fn check_table(
     }
 }
 
+#[test]
+fn in_place_updates_search_signed_rowids_across_leaves() {
+    let dir = TempDir::new("in-place-search");
+    let db = dir.0.join("test.db");
+    let has_oracle = oracle_available();
+    let root = if has_oracle {
+        create_schema_db(&db, 4096, false).0
+    } else {
+        create_standalone_db(&db, 4096, TreeKind::Table)
+    };
+    let mut pager = Pager::open_rw(&db).unwrap();
+    let mut model = BTreeMap::new();
+    let mut ids: Vec<i64> = (-400..=400).map(|id| id * 2).collect();
+    ids.extend([i64::MIN, i64::MAX]);
+    ids.sort_unstable();
+    for &id in &ids {
+        let blob = vec![1; 16];
+        BtreeWriter::table(&mut pager, root)
+            .insert_row(id, &record::encode(&[Value::Blob(blob.clone())]))
+            .unwrap();
+        model.insert(id, blob);
+    }
+    let large = vec![7; 10_000];
+    BtreeWriter::table(&mut pager, root)
+        .insert_row(1, &record::encode(&[Value::Blob(large.clone())]))
+        .unwrap();
+    model.insert(1, large);
+    pager.commit().unwrap();
+
+    // Alternate distant leaves so hints are both hit and missed.
+    let mut order = Vec::new();
+    for i in 0..ids.len().div_ceil(2) {
+        order.push(ids[i]);
+        let opposite = ids.len() - 1 - i;
+        if opposite != i {
+            order.push(ids[opposite]);
+        }
+    }
+    for mode in 0..3 {
+        let blob = vec![mode + 2; 16];
+        let payload = record::encode(&[Value::Blob(blob.clone())]);
+        let mut hint = None;
+        let mut valid = false;
+        let mut dirty = false;
+        let mut page = Vec::new();
+        let update_order = if mode == 2 { &ids } else { &order };
+        for &id in update_order {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            let updated = match mode {
+                0 => writer.update_row_in_place(id, &payload),
+                1 => writer.update_row_in_place_with_hint(id, &payload, &mut hint),
+                _ => writer.update_row_in_place_with_hint_buf(
+                    id, &payload, &mut hint, &mut valid, &mut dirty, &mut page,
+                ),
+            }
+            .unwrap();
+            assert!(updated, "mode {mode}, rowid {id}");
+            model.insert(id, blob.clone());
+        }
+        BtreeWriter::flush_deferred_append_hint_page(
+            &mut pager, &hint, valid, &mut dirty, &page,
+        )
+        .unwrap();
+        let mut writer = BtreeWriter::table(&mut pager, root);
+        assert!(!writer.update_row_in_place(3, &payload).unwrap());
+        assert!(!writer.update_row_in_place(1, &payload).unwrap());
+        assert!(!writer.update_row_in_place(0, &[1, 2, 3]).unwrap());
+        pager.commit().unwrap();
+        check_table(
+            &mut pager,
+            root,
+            &model,
+            has_oracle.then_some(db.as_path()),
+            0,
+            usize::from(mode),
+        );
+    }
+}
+
+#[test]
+fn hinted_bulk_deletes_match_model_with_overflow_and_splits() {
+    for page_size in [512, 4096] {
+        let dir = TempDir::new("hinted-delete");
+        let db = dir.0.join("test.db");
+        let has_oracle = oracle_available();
+        let root = if has_oracle {
+            create_schema_db(&db, page_size, false).0
+        } else {
+            create_standalone_db(&db, page_size, TreeKind::Table)
+        };
+        let mut pager = Pager::open_rw(&db).unwrap();
+        let mut model = BTreeMap::new();
+        let mut ids: Vec<i64> = (-100..=100).map(|id| id * 2).collect();
+        ids.extend([i64::MIN, i64::MAX]);
+        ids.sort_unstable();
+        for &id in &ids {
+            let len = if id % 19 == 0 {
+                1800
+            } else {
+                (id.unsigned_abs() % 41 + 1) as usize
+            };
+            let blob = vec![id as u8; len];
+            BtreeWriter::table(&mut pager, root)
+                .insert_row(id, &record::encode(&[Value::Blob(blob.clone())]))
+                .unwrap();
+            model.insert(id, blob);
+        }
+        pager.commit().unwrap();
+        for pass in 0..2 {
+            let mut hint = None;
+            let mut valid = false;
+            let mut dirty = false;
+            let mut page = Vec::new();
+            for (index, &id) in ids.iter().enumerate() {
+                if index % 2 != pass {
+                    continue;
+                }
+                assert!(
+                    BtreeWriter::table(&mut pager, root)
+                        .delete_row_with_hint_buf(
+                            id, &mut hint, &mut valid, &mut dirty, &mut page,
+                        )
+                        .unwrap(),
+                    "page size {page_size}, rowid {id}"
+                );
+                model.remove(&id);
+            }
+            BtreeWriter::flush_deferred_append_hint_page(
+                &mut pager, &hint, valid, &mut dirty, &page,
+            )
+            .unwrap();
+            pager.commit().unwrap();
+            check_table(
+                &mut pager, root, &model, has_oracle.then_some(db.as_path()), 0, pass,
+            );
+        }
+    }
+}
+
 /// Sorted model entries of an index over `(b, rowid)`, in BINARY order.
 fn sorted_index_entries(model: &BTreeMap<i64, Vec<u8>>) -> Vec<Vec<Value>> {
     let mut entries: Vec<Vec<Value>> = model

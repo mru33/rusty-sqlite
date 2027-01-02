@@ -41,6 +41,31 @@ pub struct AppendLeafState {
     pub header_offset: usize,
 }
 
+/// One leaf's fixed-size updates, pending a single pager write.
+///
+/// Callers must exclude observers and pager reads between updates, flush before
+/// structural changes/commit, and roll back the statement on any error.
+#[derive(Default)]
+pub(crate) struct UpdateLeafBatch {
+    leaf: Option<(u32, PageHeader)>,
+    page: Vec<u8>,
+    dirty: bool,
+}
+
+impl UpdateLeafBatch {
+    pub(crate) fn flush(&mut self, pager: &mut Pager) -> Result<()> {
+        if self.dirty {
+            let (leaf, _) = self
+                .leaf
+                .ok_or(Error::InvalidDatabase("missing update leaf"))?;
+            pager.write_page_swap(leaf, &mut self.page)?;
+        }
+        self.leaf = None;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
 impl TreeKind {
     fn leaf(self) -> u8 {
         match self {
@@ -678,85 +703,70 @@ impl<'p> BtreeWriter<'p> {
         if header.kind != PAGE_LEAF_TABLE {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
+        Ok(matches!(
+            self.try_update_table_leaf_row_in_place(
+                path.leaf, &mut page, &header, rowid, payload, usable,
+            )?,
+            LeafRowidUpdateOutcome::Updated
+        ))
+    }
 
-        let mut found: Option<(usize, usize)> = None;
-        for index in 0..header.n_cells {
-            let pointer = header.cell_pointer(&page, index)?;
-            let cell = page
-                .get(pointer..)
-                .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            let (payload_len, payload_len_len) = read_varint_fast(cell)?;
-            let (cell_rowid, rowid_len) = read_varint_fast(
-                cell.get(payload_len_len..)
-                    .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
-            )?;
-            let cell_rowid = cell_rowid.cast_signed();
-            let old_payload_len = usize::try_from(payload_len)
-                .map_err(|_| Error::InvalidDatabase("payload too large"))?;
-            let old_local = local_payload_size(usable, old_payload_len);
-            let old_len = payload_len_len
-                + rowid_len
-                + old_local
-                + usize::from(old_local < old_payload_len) * 4;
-            match cell_rowid.cmp(&rowid) {
-                Ordering::Less => {}
-                Ordering::Equal => {
-                    let new_local = local_payload_size(usable, payload.len());
-                    // Conservative: no overflow creation/reclamation complexity.
-                    if old_local < old_payload_len || new_local < payload.len() {
-                        return Ok(false);
-                    }
-                    found = Some((pointer, old_len));
-                    break;
+    /// Applies one row in evaluation order, batching writes to the same leaf.
+    ///
+    /// Only wholly local, same-length replacements are buffered. A leaf miss
+    /// flushes before descent; a structural fallback flushes and invalidates
+    /// the batch before returning false.
+    pub(crate) fn update_row_in_leaf_batch(
+        &mut self,
+        rowid: i64,
+        payload: &[u8],
+        batch: &mut UpdateLeafBatch,
+    ) -> Result<bool> {
+        if self.kind != TreeKind::Table {
+            return Err(Error::Unsupported("rowid update in a non-table b-tree"));
+        }
+        let usable = self.pager.header().usable_size();
+        if let Some((leaf, header)) = batch.leaf {
+            match Self::try_update_table_leaf_row_in_place_buf(
+                leaf,
+                &mut batch.page,
+                &header,
+                rowid,
+                payload,
+                usable,
+            ) {
+                Ok(LeafRowidUpdateOutcome::Updated) => {
+                    batch.dirty = true;
+                    return Ok(true);
                 }
-                Ordering::Greater => break,
+                Ok(LeafRowidUpdateOutcome::FoundNotInPlace) => {
+                    batch.flush(self.pager)?;
+                    return Ok(false);
+                }
+                Ok(LeafRowidUpdateOutcome::NotFound) | Err(_) => batch.flush(self.pager)?,
             }
         }
-
-        let Some((pointer, old_len)) = found else {
-            return Ok(false);
-        };
-
-        let new_len = varint::encoded_len(payload.len() as u64)
-            + varint::encoded_len(rowid.cast_unsigned())
-            + payload.len();
-        // Safest in-place case: exact same encoded cell length, so cell
-        // pointers, content boundaries, and free space layout remain unchanged.
-        if new_len != old_len {
-            return Ok(false);
+        let (path, page) = self.find_leaf_for(CellKey::Rowid(rowid))?;
+        let header = PageHeader::parse(&page, path.leaf)?;
+        if header.kind != PAGE_LEAF_TABLE {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
         }
-
-        let mut hdr = [0u8; 18];
-        let (h1, h2) = hdr.split_at_mut(9);
-        let h1: &mut [u8; 9] = h1.try_into().expect("split varint buffer");
-        let n1 = encode_varint_to_array(payload.len() as u64, h1);
-        let h2: &mut [u8; 9] = (&mut h2[..9]).try_into().expect("split varint buffer");
-        let n2 = encode_varint_to_array(rowid.cast_unsigned(), h2);
-        if n1 != 9 {
-            hdr.copy_within(9..9 + n2, n1);
+        batch.page = page;
+        match Self::try_update_table_leaf_row_in_place_buf(
+            path.leaf,
+            &mut batch.page,
+            &header,
+            rowid,
+            payload,
+            usable,
+        )? {
+            LeafRowidUpdateOutcome::Updated => {
+                batch.leaf = Some((path.leaf, header));
+                batch.dirty = true;
+                Ok(true)
+            }
+            LeafRowidUpdateOutcome::NotFound | LeafRowidUpdateOutcome::FoundNotInPlace => Ok(false),
         }
-        let hdr_len = n1 + n2;
-
-        let end = pointer
-            .checked_add(old_len)
-            .ok_or(Error::InvalidDatabase("cell too large"))?;
-        let slot = page
-            .get_mut(pointer..end)
-            .ok_or(Error::InvalidDatabase("cell out of range"))?;
-        slot[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
-        slot[hdr_len..hdr_len + payload.len()].copy_from_slice(payload);
-        debug_assert_eq!(hdr_len + payload.len(), new_len);
-
-        // Defensive: page structure must still parse after the overwrite.
-        let parsed = PageHeader::parse(&page, path.leaf)?;
-        if parsed.kind != PAGE_LEAF_TABLE || parsed.n_cells != header.n_cells {
-            return Err(Error::InvalidDatabase(
-                "internal b-tree page corruption after in-place update",
-            ));
-        }
-
-        self.pager.write_page_swap(path.leaf, &mut page)?;
-        Ok(true)
     }
 
     /// Hinted in-place update for an existing table row (rowid unchanged).
@@ -838,83 +848,12 @@ impl<'p> BtreeWriter<'p> {
         payload: &[u8],
         usable: u32,
     ) -> Result<LeafRowidUpdateOutcome> {
-        let mut found: Option<(usize, usize)> = None;
-        for index in 0..header.n_cells {
-            let pointer = header.cell_pointer(page, index)?;
-            let cell = page
-                .get(pointer..)
-                .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            let (payload_len, payload_len_len) = read_varint_fast(cell)?;
-            let (cell_rowid, rowid_len) = read_varint_fast(
-                cell.get(payload_len_len..)
-                    .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
-            )?;
-            let cell_rowid = cell_rowid.cast_signed();
-            let old_payload_len = usize::try_from(payload_len)
-                .map_err(|_| Error::InvalidDatabase("payload too large"))?;
-            let old_local = local_payload_size(usable, old_payload_len);
-            let old_len = payload_len_len
-                + rowid_len
-                + old_local
-                + usize::from(old_local < old_payload_len) * 4;
-            match cell_rowid.cmp(&rowid) {
-                Ordering::Less => {}
-                Ordering::Equal => {
-                    let new_local = local_payload_size(usable, payload.len());
-                    // Conservative: no overflow creation/reclamation complexity.
-                    if old_local < old_payload_len || new_local < payload.len() {
-                        return Ok(LeafRowidUpdateOutcome::FoundNotInPlace);
-                    }
-                    found = Some((pointer, old_len));
-                    break;
-                }
-                Ordering::Greater => break,
-            }
+        let outcome =
+            Self::try_update_table_leaf_row_in_place_buf(leaf, page, header, rowid, payload, usable)?;
+        if matches!(outcome, LeafRowidUpdateOutcome::Updated) {
+            self.pager.write_page_swap(leaf, page)?;
         }
-
-        let Some((pointer, old_len)) = found else {
-            return Ok(LeafRowidUpdateOutcome::NotFound);
-        };
-
-        let new_len = varint::encoded_len(payload.len() as u64)
-            + varint::encoded_len(rowid.cast_unsigned())
-            + payload.len();
-        // Safest in-place case: exact same encoded cell length.
-        if new_len != old_len {
-            return Ok(LeafRowidUpdateOutcome::FoundNotInPlace);
-        }
-
-        let mut hdr = [0u8; 18];
-        let (h1, h2) = hdr.split_at_mut(9);
-        let h1: &mut [u8; 9] = h1.try_into().expect("split varint buffer");
-        let n1 = encode_varint_to_array(payload.len() as u64, h1);
-        let h2: &mut [u8; 9] = (&mut h2[..9]).try_into().expect("split varint buffer");
-        let n2 = encode_varint_to_array(rowid.cast_unsigned(), h2);
-        if n1 != 9 {
-            hdr.copy_within(9..9 + n2, n1);
-        }
-        let hdr_len = n1 + n2;
-
-        let end = pointer
-            .checked_add(old_len)
-            .ok_or(Error::InvalidDatabase("cell too large"))?;
-        let slot = page
-            .get_mut(pointer..end)
-            .ok_or(Error::InvalidDatabase("cell out of range"))?;
-        slot[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
-        slot[hdr_len..hdr_len + payload.len()].copy_from_slice(payload);
-        debug_assert_eq!(hdr_len + payload.len(), new_len);
-
-        // Defensive: page structure must still parse after the overwrite.
-        let parsed = PageHeader::parse(page, leaf)?;
-        if parsed.kind != PAGE_LEAF_TABLE || parsed.n_cells != header.n_cells {
-            return Err(Error::InvalidDatabase(
-                "internal b-tree page corruption after in-place update",
-            ));
-        }
-
-        self.pager.write_page_swap(leaf, page)?;
-        Ok(LeafRowidUpdateOutcome::Updated)
+        Ok(outcome)
     }
 
     /// Like [`Self::update_row_in_place_with_hint`], but reuses a caller-provided
@@ -1138,8 +1077,13 @@ impl<'p> BtreeWriter<'p> {
         payload: &[u8],
         usable: u32,
     ) -> Result<LeafRowidUpdateOutcome> {
-        let mut found: Option<(usize, usize)> = None;
-        for index in 0..header.n_cells {
+        // Cell pointers are ordered by signed rowid, not by their physical
+        // offsets. Avoid rescanning the leaf for every row in a bulk update.
+        let mut low = 0;
+        let mut high = header.n_cells;
+        let mut found = None;
+        while low < high {
+            let index = low + (high - low) / 2;
             let pointer = header.cell_pointer(page, index)?;
             let cell = page
                 .get(pointer..)
@@ -1149,25 +1093,20 @@ impl<'p> BtreeWriter<'p> {
                 cell.get(payload_len_len..)
                     .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
             )?;
-            let cell_rowid = cell_rowid.cast_signed();
-            let old_payload_len = usize::try_from(payload_len)
-                .map_err(|_| Error::InvalidDatabase("payload too large"))?;
-            let old_local = local_payload_size(usable, old_payload_len);
-            let old_len = payload_len_len
-                + rowid_len
-                + old_local
-                + usize::from(old_local < old_payload_len) * 4;
-            match cell_rowid.cmp(&rowid) {
-                Ordering::Less => {}
+            match cell_rowid.cast_signed().cmp(&rowid) {
+                Ordering::Less => low = index + 1,
                 Ordering::Equal => {
+                    let old_payload_len = usize::try_from(payload_len)
+                        .map_err(|_| Error::InvalidDatabase("payload too large"))?;
+                    let old_local = local_payload_size(usable, old_payload_len);
                     let new_local = local_payload_size(usable, payload.len());
                     if old_local < old_payload_len || new_local < payload.len() {
                         return Ok(LeafRowidUpdateOutcome::FoundNotInPlace);
                     }
-                    found = Some((pointer, old_len));
+                    found = Some((pointer, payload_len_len + rowid_len + old_local));
                     break;
                 }
-                Ordering::Greater => break,
+                Ordering::Greater => high = index,
             }
         }
 
@@ -1211,6 +1150,85 @@ impl<'p> BtreeWriter<'p> {
         }
 
         Ok(LeafRowidUpdateOutcome::Updated)
+    }
+
+    /// Delete a nonempty prefix of sorted, existing table rowids from one leaf.
+    ///
+    /// Stops before a deletion requiring rebalancing. If the first deletion
+    /// requires it, the ordinary structural delete handles that row instead.
+    pub(crate) fn delete_rowid_batch(&mut self, rowids: &[i64]) -> Result<usize> {
+        if self.kind != TreeKind::Table || rowids.is_empty() {
+            return Err(Error::InvalidDatabase("invalid table delete batch"));
+        }
+        let usable = self.pager.header().usable_size();
+        let (path, page) = self.find_leaf_for(CellKey::Rowid(rowids[0]))?;
+        let header = PageHeader::parse(&page, path.leaf)?;
+        if header.kind != PAGE_LEAF_TABLE {
+            return Err(Error::InvalidDatabase("expected a leaf page"));
+        }
+        let mut cells = Vec::with_capacity(header.n_cells);
+        for index in 0..header.n_cells {
+            let pointer = header.cell_pointer(&page, index)?;
+            let cell = page
+                .get(pointer..)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            let len = cell_len(self.kind, cell, false, usable)?;
+            cells.push(
+                cell.get(..len)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?,
+            );
+        }
+        let mut used = (if path.leaf == 1 { 100 } else { 0 })
+            + 8
+            + cells.len() * 2
+            + cells.iter().map(|cell| cell_space(cell)).sum::<usize>();
+        let mut remaining = cells.len();
+        let mut removed = Vec::new();
+        for (index, cell) in cells.iter().enumerate() {
+            if removed.len() == rowids.len() {
+                break;
+            }
+            let CellKey::Rowid(rowid) = cell_key(self.kind, cell, false, usable)? else {
+                return Err(Error::InvalidDatabase("expected table rowid"));
+            };
+            match rowid.cmp(&rowids[removed.len()]) {
+                Ordering::Less => continue,
+                Ordering::Greater => {
+                    return Err(Error::InvalidDatabase("missing rowid in delete batch"));
+                }
+                Ordering::Equal => {}
+            }
+            let next_used = used - 2 - cell_space(cell);
+            let next_remaining = remaining - 1;
+            if path.leaf != self.root
+                && (next_remaining == 0 || next_used * 2 < usable as usize)
+            {
+                break;
+            }
+            used = next_used;
+            remaining = next_remaining;
+            removed.push(index);
+        }
+        if removed.is_empty() {
+            self.pager.exec_check()?;
+            if !self.delete_key(CellKey::Rowid(rowids[0]))? {
+                return Err(Error::InvalidDatabase("missing rowid in delete batch"));
+            }
+            return Ok(1);
+        }
+        let mut survivors = Vec::with_capacity(remaining);
+        let mut removed_iter = removed.iter().copied().peekable();
+        for (index, cell) in cells.into_iter().enumerate() {
+            if removed_iter.peek() == Some(&index) {
+                self.pager.exec_check()?;
+                self.free_cell_overflow(cell)?;
+                removed_iter.next();
+            } else {
+                survivors.push(cell);
+            }
+        }
+        self.write_cells_impl(path.leaf, PAGE_LEAF_TABLE, &survivors, None)?;
+        Ok(removed.len())
     }
 
     /// Hinted delete for an existing table rowid.
@@ -1354,14 +1372,8 @@ impl<'p> BtreeWriter<'p> {
                             }
                             return Ok(deleted);
                         }
-                        Ok(LeafRowidDeleteOutcome::NotFound) => {
-                            *hint = Some(leaf_pgno);
-                            *hint_page_valid = true;
-                            *deferred_dirty = false;
-                            return Ok(false);
-                        }
-                        Err(_) => {
-                            // fall back to normal descent
+                        Ok(LeafRowidDeleteOutcome::NotFound) | Err(_) => {
+                            // The hint may be a different leaf or a structural issue; descend from the root.
                         }
                     }
                 }
@@ -1426,8 +1438,12 @@ impl<'p> BtreeWriter<'p> {
         rowid: i64,
         usable: u32,
     ) -> Result<LeafRowidDeleteOutcome> {
-        let mut found_index: Option<usize> = None;
-        for index in 0..header.n_cells {
+        // Table leaf pointers are sorted by signed rowid.
+        let mut low = 0;
+        let mut high = header.n_cells;
+        let mut found_index = None;
+        while low < high {
+            let index = low + (high - low) / 2;
             let pointer = header.cell_pointer(page, index)?;
             let cell = page
                 .get(pointer..)
@@ -1443,12 +1459,12 @@ impl<'p> BtreeWriter<'p> {
                     .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
             )?;
             match cell_rowid.cast_signed().cmp(&rowid) {
-                Ordering::Less => {}
+                Ordering::Less => low = index + 1,
                 Ordering::Equal => {
                     found_index = Some(index);
                     break;
                 }
-                Ordering::Greater => return Ok(LeafRowidDeleteOutcome::NotFound),
+                Ordering::Greater => high = index,
             }
         }
 
@@ -1469,11 +1485,11 @@ impl<'p> BtreeWriter<'p> {
             let cell_bytes = page
                 .get(pointer..end)
                 .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            cells.push(cell_bytes.to_vec());
+            cells.push(cell_bytes);
         }
 
         let removed = cells.remove(found_index);
-        if !cells.is_empty() && self.underfull(leaf, self.kind.leaf(), &cells) {
+        if !cells.is_empty() && self.underfull_cells(leaf, self.kind.leaf(), &cells) {
             // Needs rebalance/merge path (requires interior path context).
             return Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback);
         }
@@ -1482,8 +1498,8 @@ impl<'p> BtreeWriter<'p> {
             return Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback);
         }
 
-        self.free_cell_overflow(&removed)?;
-        self.write_cells(leaf, self.kind.leaf(), &cells, None)?;
+        self.free_cell_overflow(removed)?;
+        self.write_cells_impl(leaf, self.kind.leaf(), &cells, None)?;
         Ok(LeafRowidDeleteOutcome::Deleted)
     }
 
@@ -1798,6 +1814,7 @@ impl<'p> BtreeWriter<'p> {
     ) -> Result<()> {
         let usable = pager.header().usable_size();
         let page_size = pager.header().page_size as usize;
+
         build_table_leaf_cell_into(pager, rowid, payload, usable, cell_buf)?;
 
         if let Some(leaf_pgno) = *hint {
@@ -2468,6 +2485,10 @@ impl<'p> BtreeWriter<'p> {
 
     /// Whether a page uses less than half of the usable space.
     fn underfull(&self, pgno: u32, kind: u8, cells: &[Vec<u8>]) -> bool {
+        self.underfull_cells(pgno, kind, cells)
+    }
+
+    fn underfull_cells<T: AsRef<[u8]>>(&self, pgno: u32, kind: u8, cells: &[T]) -> bool {
         if pgno == self.root {
             return false;
         }
@@ -2477,7 +2498,7 @@ impl<'p> BtreeWriter<'p> {
         } else {
             8
         };
-        let content: usize = cells.iter().map(|cell| cell_space(cell)).sum();
+        let content: usize = cells.iter().map(|cell| cell_space(cell.as_ref())).sum();
         let used = header_offset + header + cells.len() * 2 + content;
         used * 2 < self.pager.header().usable_size() as usize
     }
@@ -2809,12 +2830,22 @@ impl<'p> BtreeWriter<'p> {
         cells: &[Vec<u8>],
         rightmost: Option<u32>,
     ) -> Result<()> {
+        self.write_cells_impl(pgno, kind, cells, rightmost)
+    }
+
+    fn write_cells_impl<T: AsRef<[u8]>>(
+        &mut self,
+        pgno: u32,
+        kind: u8,
+        cells: &[T],
+        rightmost: Option<u32>,
+    ) -> Result<()> {
         let page_size = self.pager.header().page_size as usize;
         let usable = self.pager.header().usable_size() as usize;
         let header_offset = if pgno == 1 { 100 } else { 0 };
         let interior = matches!(kind, PAGE_INTERIOR_TABLE | PAGE_INTERIOR_INDEX);
         let header_size = if interior { 12 } else { 8 };
-        let content: usize = cells.iter().map(|cell| cell_space(cell)).sum();
+        let content: usize = cells.iter().map(|cell| cell_space(cell.as_ref())).sum();
         if header_offset + header_size + cells.len() * 2 + content > usable {
             return Err(Error::InvalidDatabase("b-tree page overflow"));
         }
@@ -2848,6 +2879,7 @@ impl<'p> BtreeWriter<'p> {
 
         let mut offset = usable;
         for (index, cell) in cells.iter().enumerate() {
+            let cell = cell.as_ref();
             // SQLite never lets a cell be shorter than four bytes, so pad
             // tiny cells; the extra byte stays zero.
             offset -= cell_space(cell);
@@ -3161,6 +3193,68 @@ mod tests {
         assert_eq!(cell_space(&[1, 2]), 4);
         assert_eq!(cell_space(&[1, 2, 3, 4]), 4);
         assert_eq!(cell_space(&[0; 5]), 5);
+    }
+
+    #[test]
+    fn leaf_update_batch_defers_dirty_page_writes_and_flushes_before_fallback() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".leaf-update-unit-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let db = dir.join("test.db");
+        let mut pager = Pager::open_or_create_with(&db, 512, 0).unwrap();
+        let root = create_empty_tree(&mut pager, TreeKind::Table).unwrap();
+        {
+            let mut writer = BtreeWriter::table(&mut pager, root);
+            for rowid in -3..=3 {
+                writer.insert_row(rowid, &[1; 10]).unwrap();
+            }
+        }
+        let mut batch = UpdateLeafBatch::default();
+        for rowid in -3..=2 {
+            assert!(
+                BtreeWriter::table(&mut pager, root)
+                    .update_row_in_leaf_batch(rowid, &[2; 10], &mut batch)
+                    .unwrap()
+            );
+        }
+        // Even an already-dirty page is not mutated through the pager per row.
+        let mut cursor = TableCursor::new(&mut pager, root).unwrap();
+        assert_eq!(cursor.next_row().unwrap().unwrap().1, vec![1; 10]);
+        drop(cursor);
+        assert!(
+            !BtreeWriter::table(&mut pager, root)
+                .update_row_in_leaf_batch(3, &[3; 11], &mut batch)
+                .unwrap()
+        );
+        assert!(batch.leaf.is_none());
+        assert!(!batch.dirty);
+        let mut cursor = TableCursor::new(&mut pager, root).unwrap();
+        for rowid in -3..=3 {
+            let expected = if rowid == 3 {
+                vec![1; 10]
+            } else {
+                vec![2; 10]
+            };
+            assert_eq!(cursor.next_row().unwrap().unwrap(), (rowid, expected));
+        }
+        drop(cursor);
+        assert!(
+            BtreeWriter::table(&mut pager, root)
+                .update_row_in_leaf_batch(3, &[4; 10], &mut batch)
+                .unwrap()
+        );
+        assert!(
+            !BtreeWriter::table(&mut pager, root)
+                .update_row_in_leaf_batch(4, &[4; 10], &mut batch)
+                .unwrap()
+        );
+        assert!(batch.leaf.is_none());
+        let mut cursor = TableCursor::seek(&mut pager, root, 3).unwrap();
+        assert_eq!(cursor.next_row().unwrap().unwrap(), (3, vec![4; 10]));
+        drop(cursor);
+        drop(pager);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

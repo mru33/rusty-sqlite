@@ -210,6 +210,38 @@ fn appends_frames_to_an_oracle_wal() {
 }
 
 #[test]
+fn multi_page_wal_commit_is_readable_by_sqlite() {
+    if !oracle_available() {
+        eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");
+        return;
+    }
+    let dir = temp_dir("multi-page-commit");
+    let database = dir.join("wal.db");
+    sqlite3(
+        &database,
+        "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);",
+    );
+    let mut pager = Pager::open_rw(&database).unwrap();
+    executor::execute(&mut pager, "PRAGMA journal_mode=WAL;").unwrap();
+    executor::execute(
+        &mut pager,
+        "INSERT INTO t VALUES(1,zeroblob(20000)),(2,zeroblob(25000));",
+    )
+    .unwrap();
+    assert!(pager.wal_frame_count() > 2);
+    drop(pager);
+    assert_eq!(
+        sqlite3(
+            &database,
+            "PRAGMA integrity_check; SELECT id,length(v) FROM t ORDER BY id;",
+        )
+        .trim(),
+        "ok\n1|20000\n2|25000"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn checkpoint_copies_the_wal_into_the_main_database() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

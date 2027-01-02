@@ -3,7 +3,7 @@
 //! empty results, NULL/BLOB rendering, large output, and error reporting.
 
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -476,6 +476,10 @@ fn large_output_matches_reference() {
     assert_same_outcome("large list via argument", &ours_arg, &reference_arg);
     assert_eq!(ours_arg, ours_stdin);
 
+    let chunked_query = "SELECT printf('%0100d', id) FROM big ORDER BY id;";
+    let chunked = assert_arg_same(&db, "chunked list", chunked_query);
+    assert!(chunked.stdout.len() > 64 * 1024);
+
     let csv_script = format!(".headers on\n.mode csv\n{query}\n");
     let ours_csv = run_stdin(cli(), &db, &csv_script);
     let reference_csv = run_stdin(REFERENCE_SHELL, &db, &csv_script);
@@ -503,6 +507,58 @@ fn large_output_matches_reference() {
     assert!(contains_bytes(&ours_column.stdout, b"row-1200"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nul_terminated_text_matches_reference_across_modes() {
+    if !reference_available() {
+        return;
+    }
+
+    let mut setup = String::from("CREATE TABLE t(v TEXT);\n");
+    for len in [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 255] {
+        let text = "a".repeat(len);
+        setup.push_str(&format!(
+            "INSERT INTO t VALUES('{text}'),('{text}'||char(0)||'hidden');\n"
+        ));
+    }
+    setup.push_str("INSERT INTO t VALUES('é🙂'||char(0)||'hidden'),(NULL);\n");
+    for mode in [
+        ".mode list --escape off",
+        ".mode csv",
+        ".mode json",
+        ".mode quote",
+        ".mode html",
+        ".mode tcl",
+    ] {
+        let script = format!("{setup}{mode}\nSELECT v FROM t;\n");
+        let ours = run_stdin(cli(), Path::new(":memory:"), &script);
+        let reference = run_stdin(REFERENCE_SHELL, Path::new(":memory:"), &script);
+        assert_success(mode, &reference);
+        assert_same_outcome(mode, &ours, &reference);
+    }
+}
+
+#[test]
+fn nul_search_rendering_ignores_closed_pipe() {
+    let mut child = Command::new(cli())
+        .args([
+            ":memory:",
+            ".mode list --escape off",
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000) \
+             SELECT 'a long text value that fills the output pipe quickly' FROM n;",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to start CLI");
+    let mut stdout = child.stdout.take().unwrap();
+    let mut prefix = [0; 8];
+    stdout.read_exact(&mut prefix).unwrap();
+    drop(stdout);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
 }
 
 #[test]

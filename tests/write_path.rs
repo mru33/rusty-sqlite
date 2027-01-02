@@ -130,6 +130,114 @@ fn inserts_are_visible_to_reference_sqlite() {
 }
 
 #[test]
+fn bulk_updates_preserve_rollback_and_sqlite_file_integrity() {
+    if !oracle_available() {
+        return;
+    }
+    let db = temp_db("bulk-update-search");
+    let reference = db.with_file_name("reference.db");
+    let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+         WITH RECURSIVE n(i) AS (VALUES(-400) UNION ALL SELECT i+1 FROM n WHERE i<400)
+         INSERT INTO t SELECT i, CASE WHEN i=0 THEN printf('%.*c',10000,'x')
+              WHEN i%3=0 THEN 'aaaa' ELSE 'qqqqqqqq' END FROM n;
+         INSERT INTO t VALUES(-9223372036854775808,'min!'),(9223372036854775807,'max!');";
+    sqlite3(&db, setup);
+    sqlite3(&reference, setup);
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "BEGIN").unwrap();
+        executor::execute(&mut pager, "UPDATE t SET v='bbbb' WHERE id>=-200").unwrap();
+        executor::execute(&mut pager, "ROLLBACK").unwrap();
+    }
+    sqlite3(
+        &reference,
+        "BEGIN; UPDATE t SET v='bbbb' WHERE id>=-200; ROLLBACK;",
+    );
+    assert_eq!(
+        sqlite3(&db, "SELECT id,hex(v) FROM t ORDER BY id;"),
+        sqlite3(&reference, "SELECT id,hex(v) FROM t ORDER BY id;")
+    );
+    let update = "UPDATE t SET v=CASE WHEN id=0 THEN v \
+                  WHEN id%17=0 THEN 'expanded-value' ELSE 'cccc' END";
+    let repeat = "UPDATE t SET v=CASE WHEN id%5=0 AND id!=0 THEN 'zzzz' ELSE v END";
+    let failing = "UPDATE t SET v=CASE WHEN id=100 THEN NULL ELSE 'dddd' END";
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, update).unwrap();
+        executor::execute(&mut pager, repeat).unwrap();
+        assert!(executor::execute(&mut pager, failing).is_err());
+    }
+    sqlite3(&reference, &format!("{update}; {repeat};"));
+    let result = Command::new(SQLITE3).arg(&reference).arg(failing).output().unwrap();
+    assert!(!result.status.success());
+    assert_eq!(
+        sqlite3(&db, "SELECT id,hex(v) FROM t ORDER BY id;"),
+        sqlite3(&reference, "SELECT id,hex(v) FROM t ORDER BY id;")
+    );
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&reference, "PRAGMA integrity_check;").trim(), "ok");
+    fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn bulk_deletes_match_sqlite_with_and_without_indexes() {
+    if !oracle_available() {
+        return;
+    }
+    for journal in ["delete", "wal"] {
+        check_bulk_delete_sqlite(journal);
+    }
+}
+
+fn check_bulk_delete_sqlite(journal: &str) {
+    let db = temp_db(&format!("bulk-delete-parity-{journal}"));
+    let reference = db.with_file_name("reference.db");
+    let setup = "CREATE TABLE plain(id INTEGER PRIMARY KEY, v INTEGER, padding TEXT);
+        CREATE TABLE indexed(id INTEGER PRIMARY KEY, v INTEGER, padding TEXT);
+        CREATE INDEX ix ON indexed(v);
+        WITH RECURSIVE n(i) AS (VALUES(-90) UNION ALL SELECT i+1 FROM n WHERE i<90)
+        INSERT INTO plain SELECT i, i%13, CASE WHEN i%23=0 THEN printf('%.*c',6000,'x')
+                 ELSE printf('%.*c',(i+90)%40+1,'z') END FROM n;
+        INSERT INTO indexed SELECT * FROM plain;";
+    sqlite3(&db, setup);
+    sqlite3(&reference, setup);
+    for path in [&db, &reference] {
+        assert_eq!(
+            sqlite3(path, &format!("PRAGMA journal_mode={journal};")).trim(),
+            journal
+        );
+    }
+    {
+        let mut pager = Pager::open_rw(&db).unwrap();
+        executor::execute(&mut pager, "BEGIN").unwrap();
+        executor::execute(&mut pager, "DELETE FROM plain WHERE id%3=0").unwrap();
+        executor::execute(&mut pager, "DELETE FROM indexed WHERE id%3=0").unwrap();
+        executor::execute(&mut pager, "ROLLBACK").unwrap();
+        for sql in [
+            "DELETE FROM plain WHERE id%4=0",
+            "DELETE FROM indexed WHERE id%4=0",
+            "DELETE FROM plain WHERE id%7=0",
+            "DELETE FROM indexed WHERE id%7=0",
+        ] {
+            executor::execute(&mut pager, sql).unwrap();
+        }
+    }
+    sqlite3(
+        &reference,
+        "BEGIN; DELETE FROM plain WHERE id%3=0; DELETE FROM indexed WHERE id%3=0; ROLLBACK;
+         DELETE FROM plain WHERE id%4=0; DELETE FROM indexed WHERE id%4=0;
+         DELETE FROM plain WHERE id%7=0; DELETE FROM indexed WHERE id%7=0;",
+    );
+    for table in ["plain", "indexed"] {
+        let sql = format!("SELECT id,v,hex(padding) FROM {table} ORDER BY id;");
+        assert_eq!(sqlite3(&db, &sql), sqlite3(&reference, &sql), "{table}");
+    }
+    assert_eq!(sqlite3(&db, "PRAGMA integrity_check;").trim(), "ok");
+    assert_eq!(sqlite3(&reference, "PRAGMA integrity_check;").trim(), "ok");
+    fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn create_table_is_visible_to_reference_sqlite() {
     if !oracle_available() {
         eprintln!("skipping: reference sqlite3 not found at {SQLITE3}");

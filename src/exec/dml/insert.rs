@@ -191,6 +191,25 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
             .iter()
             .enumerate()
             .all(|(i, t)| matches!(*t, InsertTarget::Column(j) if j == i));
+    // Fast-path variant: all non-rowid columns provided in table order, rowid
+    // alias omitted (auto-assigned). Common for INSERT INTO t(non_pk_cols) SELECT ...
+    let direct_map_omit_rowid_alias = !direct_map
+        && alias_index.is_some()
+        && target_indices.len() + 1 == def.columns.len()
+        && {
+            let mut ok = true;
+            let mut ti = 0usize;
+            for (i, _) in def.columns.iter().enumerate() {
+                if Some(i) == alias_index {
+                    continue;
+                }
+                match target_indices.get(ti) {
+                    Some(InsertTarget::Column(j)) if *j == i => ti += 1,
+                    _ => { ok = false; break; }
+                }
+            }
+            ok && ti == target_indices.len()
+        };
 
     // Pre-compute default values once; they are table-level and do not change per row.
     // Not needed when the input maps directly to all columns in order.
@@ -293,18 +312,87 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         });
     }
 
+    // Fast path for INSERT INTO t(non_rowid_cols...) SELECT ... where rowid
+    // alias is omitted and auto-assigned. Same safety conditions as above.
+    if simple_insert_fast_path && direct_map_omit_rowid_alias && !has_change_hooks {
+        let alias_col = alias_index.expect("checked by direct_map_omit_rowid_alias");
+        let mut full = vec![Value::Null; def.columns.len()];
+        for mut row in input_rows {
+            let mut src = 0usize;
+            for (i, slot) in full.iter_mut().enumerate() {
+                if i == alias_col {
+                    *slot = Value::Null;
+                } else {
+                    *slot = if src < row.len() {
+                        std::mem::replace(&mut row[src], Value::Null)
+                    } else {
+                        Value::Null
+                    };
+                    src += 1;
+                }
+            }
+            if any_non_blob_affinity {
+                for (index, value) in full.iter_mut().enumerate() {
+                    let affinity = affinities[index];
+                    if affinity_needs_apply(value, affinity) {
+                        *value = value.apply_affinity(affinity);
+                    }
+                }
+            }
+            let rowid = allocator.candidate(pager, root)?;
+            // For rowid-alias tables the alias column is stored as NULL in the record.
+            encode_stored_into(
+                &full,
+                &insert_layout,
+                text_encoding,
+                &mut insert_serial_scratch,
+                &mut insert_record_buf,
+            );
+            BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                pager,
+                root,
+                rowid,
+                &insert_record_buf,
+                &mut append_hint,
+                &mut append_hint_page_valid,
+                &mut append_hint_dirty,
+                &mut append_leaf_state,
+                &mut append_cell_buf,
+                &mut append_page_buf,
+            )?;
+            if !autoincrement {
+                allocator.commit(rowid);
+            }
+            eval::record_row_change();
+            eval::record_last_insert(rowid);
+        }
+        BtreeWriter::flush_deferred_append_hint_page(
+            pager,
+            &append_hint,
+            append_hint_page_valid,
+            &mut append_hint_dirty,
+            &append_page_buf,
+        )?;
+        finish(pager)?;
+        return Ok(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        });
+    }
+
     let columns: Vec<String> = def
         .columns
         .iter()
         .map(|column| column.name.clone())
         .collect();
     let mut returned = Vec::new();
+    let mut values = Vec::new();
 
     for row in input_rows {
 
         let mut explicit_rowid = None;
-        let mut values = if direct_map {
-            let mut values = row;
+        if direct_map {
+            values = row;
             if let Some(index) = alias_index {
                 match values[index].apply_affinity(Affinity::Integer) {
                     Value::Null => {
@@ -326,9 +414,8 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     }
                 }
             }
-            values
         } else {
-            let mut values = precomputed_defaults.clone();
+            values.clone_from(&precomputed_defaults);
             // A column named twice keeps its first value; the rowid (or its
             // alias) keeps the last.
             assigned.fill(false);
@@ -374,8 +461,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                     values[index] = value;
                 }
             }
-            values
-        };
+        }
 
         if any_non_blob_affinity {
             for (index, value) in values.iter_mut().enumerate() {

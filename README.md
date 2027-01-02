@@ -7,7 +7,7 @@ SQLite is the executable specification: a feature is accepted only when a differ
 ## Highlights
 
 - **Zero dependencies & zero `unsafe` in the engine** — the C ABI lives in an isolated `crates/rusty-sqlite-ffi` crate.
-- **~1.7× faster overall than the bundled sqlite3 CLI** on the 100k-row analytical benchmark suite (aggregate time ~0.59×; GROUP BY / ORDER BY / offset queries 2.3–2.8× faster).
+- **~1.80× faster overall than the bundled sqlite3 CLI** on the 100k-row read-only analytical benchmark suite; bulk write results are reported separately below.
 - **98.7% SQLite 3.55.0 name-surface parity** and **308/308** `sqlite3_*` C symbols exported, with 439+ unit tests and differential oracle tests.
 
 _Notes from the Author_: I'm just a dad trying to provide for my family and build interesting projects in my spare time. If you enjoy this and want to see what I make next, I'd really appreciate your support on Patreon: [https://www.patreon.com/cw/ControlledIntelligence], or via a one-time donation on Revolut [https://revolut.me/mru333]. Thank you!
@@ -171,49 +171,39 @@ Loadable extensions, auto-extensions, and the 279-slot `sqlite3_api_routines` th
 
 ## Performance
 
-Measured 2026-12-30: release build (`lto = "fat"`, `codegen-units = 1`), 100k rows, 51-run per-query medians, same process-per-query model as the oracle, both CLIs on the same machine. Two consecutive sweeps gave total ratios of 0.592 and 0.589.
+Measured 2027-01-02 on a contended shared host: release build (`lto = "fat"`,
+`codegen-units = 1`), 100k-row fixture, 15-run medians with alternating engine
+order. Both CLIs run in separate processes, including startup; each write uses
+a fresh fixture copy. Relative speed is sqlite3 time divided by rusty-sqlite
+time, so values below 1× mean SQLite was faster.
 
-| Benchmark (100k rows) | sqlite3 3.55.0 | rusty-sqlite (release) |
-|---|---:|---:|
-| aggregate count/sum/avg | 7.0 ms | **6.2 ms** |
-| full scan (text column) | 13.2 ms | **10.0 ms** |
-| filter (no index) | 6.0 ms | 6.4 ms |
-| primary key range | 1.3 ms | **1.3 ms** |
-| group by value % 100 | 18.1 ms | **6.4 ms** |
-| order by text limit 10 | 6.8 ms | **6.1 ms** |
-| join on rowid | 1.4 ms | 1.8 ms |
-| group by with 4 aggregates | 25.8 ms | **10.6 ms** |
-| join + group by | 4.4 ms | **2.8 ms** |
-| wide filter + aggregate | 6.9 ms | **6.7 ms** |
-| order by with offset | 32.7 ms | **14.5 ms** |
-| **Total** | **123.5 ms** | **72.7 ms** |
-
-**Aggregate time is ~0.59× the sqlite3 CLI (~41% less total time)** and rusty-sqlite wins 9 of 11 queries on the median sweep (10 of 11 in the other sweep). The two consistent exceptions — unindexed `filter` and `join on rowid` — differ by only ~0.3–0.4 ms, which is within run-to-run/host noise on a shared WSL/Windows machine (the wide-filter case flips between win and loss across sweeps). The analytical queries remain decisive wins (2.3–2.8× on `GROUP BY`, four-aggregate, and offset workloads).
-
-Storage measured by building the same 100k-row table in each engine.
-
-Performance work, grouped by area:
-- **Query execution:** bounded ORDER BY+LIMIT top-N; borrowed ORDER BY key comparisons; direct GROUP BY hash keys and dense buckets for `value % n`; compiled vector aggregate keys and arguments; fused rowid joins into vector aggregates; fused keyless aggregate folding directly from the raw scan without building intermediate rows.
-- **Scanning and filtering:** streamed projected table scans that decode only referenced columns; direct vector scan columns; exact raw-record prefilters that skip non-matching rows and filter-only columns before decoding; hash joins for non-indexed equality joins; allocation-light expression and LIKE fast paths.
-- **Storage and I/O:** shared b-tree page reads, validation caching and cached table-cell metadata; borrowed record payloads and single-target decoding; adaptive pager read-ahead and WAL page caching; WAL-index header caching and faster recovery; direct file reads for overflow pages (`DIRECT_OVERFLOW_READ`).
-- **Output and CLI:** streaming vector list-mode output; reusable output buffers; parsed-statement reuse; removal of duplicated CLI column validation.
-- **Correctness and parity fixes that also changed hot paths:** projected join-condition columns; projected record decoding without unnecessary copies; SQLite-compatible REAL formatting; fixes for ANALYZE on UTF-16 databases, aggregate `ALL`, JSONB/JSON paths, correlated table-valued functions, three-table rowid joins, CLI partial output on errors, CHECK error text, quoted virtual-table renames, FTS5 auxiliary functions and non-hot journals.
-
-WAL-specific measurements (debug test profile, synthetic 67.5 MB WAL with 16,384 frames / 1,024 pages, not part of the CLI table above): `Wal::read` median **1.892 s → 0.358 s**; `WalIndex::recovered` median **4.727 ms → 2.767 ms**; 200,000 `WalIndex::lookup` calls **3.1049 s → 0.6235 s**.
-
-| Storage (100k-row bench table) | pages | page_size | file size |
+| Benchmark (100k-row fixture) | sqlite3 3.55.0 | rusty-sqlite (release) | Relative speed |
 |---|---:|---:|---:|
-| sqlite3 3.55.0 | 530 | 4096 | 2,170,880 B |
-| rusty-sqlite | 530 | 4096 | 2,170,880 B |
+| aggregate count/sum/avg | 15.063 ms | 12.827 ms | 1.17× |
+| full scan (text column) | 28.634 ms | 23.795 ms | 1.20× |
+| filter (no index) | 10.118 ms | 9.805 ms | 1.03× |
+| primary key range | 3.621 ms | 3.528 ms | 1.03× |
+| group by value % 100 | 39.209 ms | 13.681 ms | 2.87× |
+| order by text limit 10 | 15.445 ms | 12.971 ms | 1.19× |
+| join on rowid | 4.298 ms | 5.658 ms | 0.76× |
+| group by with 4 aggregates | 62.683 ms | 23.555 ms | 2.66× |
+| join + group by | 10.170 ms | 6.642 ms | 1.53× |
+| wide filter + aggregate | 12.334 ms | 11.144 ms | 1.11× |
+| order by with offset | 63.475 ms | 23.952 ms | 2.65× |
+| **Read total** | **265.050 ms** | **147.558 ms** | **1.80×** |
+| bulk insert 10k (transaction) | 7.623 ms | 101.361 ms | 0.08× |
+| update 10k (rollback journal) | 5.985 ms | 15.135 ms | 0.40× |
+| update 10k (WAL) | 6.546 ms | 15.400 ms | 0.43× |
+| delete 10k (rollback journal) | 5.695 ms | 46.126 ms | 0.12× |
+| delete 10k (WAL) | 5.757 ms | 42.523 ms | 0.14× |
 
-Notes:
-- The table is a measured snapshot, not a permanent claim.
-Re-run and update it after meaningful changes.
-- DB size must remain **SQLite file-format compatible** (same page/record format); size improvements are valid only when they remove real over-allocation without breaking compatibility.
-- Performance work must be behavior-neutral (differential tests against the oracle still pass).
+These are a measured snapshot, not a 10× speedup claim. The bulk-write
+benchmarks remain substantially slower than SQLite in this sweep.
+
+Reproduce:
 
 ```sh
-CARGO_BUILD_JOBS=2 bash scripts/bench.sh
+BENCH_WRITES=1 CARGO_BUILD_JOBS=2 bash scripts/bench.sh
 ```
 
 ## Architecture

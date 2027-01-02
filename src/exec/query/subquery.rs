@@ -7,6 +7,11 @@ use super::*;
 /// handler is installed.
 const MAX_RECURSIVE_EXPANSIONS: usize = 10_000_000;
 
+struct RecursiveSelectPlan {
+    select: Select,
+    table: SourceTable,
+    filter: Option<Expr>,
+}
 
 pub(in crate::exec) fn push_binding(binding: RecursiveBinding) -> BindingGuard {
     RECURSIVE_BINDINGS.with(|bindings| bindings.borrow_mut().push(binding));
@@ -647,7 +652,9 @@ pub(in crate::exec) fn materialize_recursive(
     } else {
         Some(BTreeSet::new())
     };
-    let mut output: Vec<Vec<Value>> = Vec::new();
+    let mut output: Vec<SourceRow> = Vec::new();
+    let mut recursive_plan = None;
+    let mut recursive_plan_initialized = false;
 
     for row in initial.rows {
         if let Some(seen) = &mut seen
@@ -687,6 +694,8 @@ pub(in crate::exec) fn materialize_recursive(
                 outer,
                 &mut queue,
                 &mut seen,
+                &mut recursive_plan,
+                &mut recursive_plan_initialized,
             )?;
             continue;
         }
@@ -695,7 +704,10 @@ pub(in crate::exec) fn materialize_recursive(
         {
             break;
         }
-        output.push(row.clone());
+        output.push(SourceRow {
+            values: row,
+            rowids: vec![None],
+        });
         // The row that reaches LIMIT is not expanded.
         if limit.is_some_and(|limit| output.len() >= limit)
             || row_cap.is_some_and(|cap| output.len() >= cap)
@@ -708,20 +720,15 @@ pub(in crate::exec) fn materialize_recursive(
             &columns,
             &collations,
             &affinities,
-            &row,
+            &output.last().expect("row was just appended").values,
             outer,
             &mut queue,
             &mut seen,
+            &mut recursive_plan,
+            &mut recursive_plan_initialized,
         )?;
     }
 
-    let rows = output
-        .into_iter()
-        .map(|values| SourceRow {
-            values,
-            rowids: vec![None],
-        })
-        .collect();
     Ok(Source {
         tables: vec![SourceTable::new(
             alias.unwrap_or(&cte.name).to_owned(),
@@ -729,14 +736,14 @@ pub(in crate::exec) fn materialize_recursive(
             collations,
             affinities,
         )],
-        rows,
+        rows: output,
     })
 }
 
 /// Runs one row through the recursive arms, appending their output to the
 /// queue.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::exec) fn expand_recursive_row(
+fn expand_recursive_row(
     pager: &mut Pager,
     cte: &RecursiveCte,
     columns: &[String],
@@ -746,7 +753,23 @@ pub(in crate::exec) fn expand_recursive_row(
     outer: Option<&RowContext<'_>>,
     queue: &mut RecQueue,
     seen: &mut Option<BTreeSet<RowKey>>,
+    recursive_plan: &mut Option<RecursiveSelectPlan>,
+    recursive_plan_initialized: &mut bool,
 ) -> Result<()> {
+    if !*recursive_plan_initialized {
+        *recursive_plan_initialized = true;
+        if let Query::Select(select) = cte.term.as_ref() {
+            *recursive_plan = prepare_recursive_select(
+                pager, select, &cte.name, columns, collations, affinities,
+            )?;
+        }
+    }
+
+    if let Some(plan) = recursive_plan {
+        let rows = evaluate_recursive_select(pager, plan, row, outer)?;
+        return append_recursive_rows(pager, rows, cte, columns, collations, queue, seen);
+    }
+
     let guard = push_binding(RecursiveBinding {
         name: cte.name.clone(),
         columns: columns.to_vec(),
@@ -760,8 +783,20 @@ pub(in crate::exec) fn expand_recursive_row(
     };
     drop(guard);
     let term = term?;
+    append_recursive_rows(pager, term.rows, cte, columns, collations, queue, seen)
+}
+
+fn append_recursive_rows(
+    pager: &Pager,
+    rows: impl IntoIterator<Item = Vec<Value>>,
+    cte: &RecursiveCte,
+    columns: &[String],
+    collations: &[Collation],
+    queue: &mut RecQueue,
+    seen: &mut Option<BTreeSet<RowKey>>,
+) -> Result<()> {
     let op_name = if cte.union_all { "UNION ALL" } else { "UNION" };
-    for new_row in term.rows {
+    for new_row in rows {
         if new_row.len() != columns.len() {
             return Err(Error::Message(format!(
                 "SELECTs to the left and right of {op_name} do not have the same number of result columns"
@@ -779,6 +814,157 @@ pub(in crate::exec) fn expand_recursive_row(
         queue.push(new_row);
     }
     Ok(())
+}
+
+fn prepare_recursive_select(
+    pager: &mut Pager,
+    select: &Select,
+    recursive_name: &str,
+    columns: &[String],
+    collations: &[Collation],
+    affinities: &[Affinity],
+) -> Result<Option<RecursiveSelectPlan>> {
+    let mut select = select.clone();
+    normalize_select(pager, &mut select)?;
+    if select.with.is_some()
+        || select.values.is_some()
+        || select.distinct
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.window_defs.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || select.items.is_empty()
+        || select
+            .items
+            .iter()
+            .any(|item| !matches!(item, SelectItem::Expr { .. }))
+        || select.items.iter().any(|item| match item {
+            SelectItem::Expr { expr, .. } => expr_has_unqualified_rowid(expr),
+            SelectItem::Wildcard(_) => false,
+        })
+        || select
+            .filter
+            .as_ref()
+            .is_some_and(expr_has_unqualified_rowid)
+        || select.from.len() != 1
+    {
+        return Ok(None);
+    }
+
+    let table_ref = &select.from[0];
+    if table_ref.schema.is_some()
+        || !table_ref.column_aliases.is_empty()
+        || table_ref.join != JoinKind::Plain
+        || table_ref.natural
+        || table_ref.constraint != JoinConstraint::None
+        || table_ref.on.is_some()
+        || table_ref.is_view
+        || table_ref.indexed_by.is_some()
+        || !matches!(
+            &table_ref.source,
+            TableSource::CteRef(name) if name.eq_ignore_ascii_case(recursive_name)
+        )
+    {
+        return Ok(None);
+    }
+
+    let name = table_ref
+        .alias
+        .as_deref()
+        .unwrap_or(recursive_name)
+        .to_owned();
+    let table = SourceTable::new(
+        name,
+        columns.to_vec(),
+        collations.to_vec(),
+        affinities.to_vec(),
+    );
+    validate_qualified_ambiguity(&select, std::slice::from_ref(&table))?;
+    let filter = select
+        .filter
+        .as_ref()
+        .map(|filter| resolve_where_aliases(pager, filter, &select, std::slice::from_ref(&table)))
+        .transpose()?;
+    Ok(Some(RecursiveSelectPlan {
+        select,
+        table,
+        filter,
+    }))
+}
+
+fn evaluate_recursive_select(
+    pager: &mut Pager,
+    plan: &RecursiveSelectPlan,
+    row: &[Value],
+    outer: Option<&RowContext<'_>>,
+) -> Result<Option<Vec<Value>>> {
+    let table = &plan.table;
+    let table_row = TableRow {
+        name: &table.name,
+        columns: &table.columns,
+        values: row,
+        collations: &table.collations,
+        affinities: &table.affinities,
+        rowid: None,
+        has_rowid: false,
+        hidden: &table.hidden,
+        merged: Vec::new(),
+        aux: None,
+    };
+    let scope = [table_row];
+    let context = RowContext::nested(&scope, outer);
+    let mut hooks = ExecutorHooks { pager };
+    if let Some(filter) = &plan.filter {
+        hooks.pager.exec_check()?;
+        if !eval::is_truthy(&eval::eval_with(filter, &context, &mut hooks)?) {
+            let null_values = vec![Value::Null; row.len()];
+            let null_table_row = TableRow {
+                name: &table.name,
+                columns: &table.columns,
+                values: &null_values,
+                collations: &table.collations,
+                affinities: &table.affinities,
+                rowid: None,
+                has_rowid: false,
+                hidden: &table.hidden,
+                merged: Vec::new(),
+                aux: None,
+            };
+            let null_scope = [null_table_row];
+            let null_context = RowContext::nested(&null_scope, outer);
+            for item in &plan.select.items {
+                if let SelectItem::Expr { expr, .. } = item {
+                    preflight_recursive_expr(expr, &null_context, &mut hooks)?;
+                }
+            }
+            preflight_recursive_expr(filter, &null_context, &mut hooks)?;
+            return Ok(None);
+        }
+    }
+    hooks.pager.exec_check()?;
+    let values = plan
+        .select
+        .items
+        .iter()
+        .map(|item| match item {
+            SelectItem::Expr { expr, .. } => eval::eval_with(expr, &context, &mut hooks),
+            SelectItem::Wildcard(_) => unreachable!("recursive plan excludes wildcards"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(values))
+}
+
+fn preflight_recursive_expr(
+    expr: &Expr,
+    context: &RowContext<'_>,
+    hooks: &mut ExecutorHooks<'_>,
+) -> Result<()> {
+    match eval::eval_with(expr, context, hooks) {
+        Ok(_) | Err(Error::Message(_) | Error::Raise { .. }) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Runs the setup arms and returns their rows plus the output column metadata

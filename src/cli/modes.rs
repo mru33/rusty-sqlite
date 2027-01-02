@@ -2048,10 +2048,9 @@ fn spaces(out: &mut Vec<u8>, count: usize) {
 }
 
 fn c_string_len(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(bytes.len())
+    // CStr uses the standard library's optimized NUL search without requiring
+    // the input to be UTF-8 or to contain a terminator.
+    std::ffi::CStr::from_bytes_until_nul(bytes).map_or(bytes.len(), |text| text.to_bytes().len())
 }
 
 /// Appends decimal digits of `number` using a stack buffer.
@@ -2774,11 +2773,10 @@ fn print_list_like(
 
 /// Renders list-mode rows incrementally for a streaming statement.
 ///
-/// Rows are buffered as rendered bytes and written by [`Self::finish`].
-/// Callers invoke `finish` on both success and error so rows produced before a
-/// runtime error still reach stdout, matching sqlite3. Headers and row counts
-/// are not rendered; callers only use this for headerless, row-count-free
-/// list output.
+/// Rendered bytes are written in bounded chunks. Callers invoke `finish` on
+/// both success and error so the final partial chunk reaches stdout. Headers
+/// and row counts are not rendered; callers only use this for headerless,
+/// row-count-free list output.
 pub struct ListRowRenderer<'a> {
     encoder: Encoder<'a>,
     col_separator: &'a [u8],
@@ -2837,6 +2835,7 @@ impl<'a> ListRowRenderer<'a> {
                     .append_value(&mut self.out, value, self.char_limit),
             }
             self.out.extend_from_slice(self.row_separator);
+            self.write_full_chunk();
             return;
         }
         append_list_row(
@@ -2848,6 +2847,7 @@ impl<'a> ListRowRenderer<'a> {
             self.row_separator,
             row,
         );
+        self.write_full_chunk();
     }
 
     /// Renders a whole single-column batch into the pending output buffer.
@@ -2881,11 +2881,23 @@ impl<'a> ListRowRenderer<'a> {
                         .append_value(&mut self.out, value, char_limit),
                 }
                 self.out.extend_from_slice(row_separator);
+                if self.out.len() >= crate::OUTPUT_BUFFER_SIZE {
+                    write_stdout(&self.out);
+                    self.out.clear();
+                }
             }
             return;
         }
         for value in values {
             self.push_row(std::slice::from_ref(value));
+        }
+    }
+
+    #[inline]
+    fn write_full_chunk(&mut self) {
+        if self.out.len() >= crate::OUTPUT_BUFFER_SIZE {
+            write_stdout(&self.out);
+            self.out.clear();
         }
     }
 
@@ -4135,5 +4147,29 @@ mod tests {
         renderer.begin(&columns);
         renderer.push_row(&[Value::Text("text".into())]);
         assert_eq!(renderer.out, b"text;");
+    }
+
+    #[test]
+    fn list_row_renderer_writes_large_results_in_chunks() {
+        let state = ModeState::default();
+        let columns = vec!["a".to_owned()];
+        let value = Value::Text("x".repeat(1024));
+        let expected = [vec![b'x'; 1024], vec![b'\n']].concat().repeat(80);
+        for columnar in [false, true] {
+            crate::capture_start();
+            let mut renderer = ListRowRenderer::new(&state);
+            renderer.begin(&columns);
+            if columnar {
+                let values = vec![value.clone(); 80];
+                renderer.push_column(&values);
+            } else {
+                for _ in 0..80 {
+                    renderer.push_row(std::slice::from_ref(&value));
+                }
+            }
+            assert!(renderer.out.len() < crate::OUTPUT_BUFFER_SIZE);
+            renderer.finish();
+            assert_eq!(crate::capture_take(), expected);
+        }
     }
 }

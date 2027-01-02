@@ -1536,6 +1536,7 @@ fn fold_mod_const_groups(
 }
 
     /// Folds one batch's rows into the grouped accumulator columns.
+    #[allow(clippy::too_many_lines)]
     fn fold_groups(&mut self, agg_readers: &[Option<ColumnReader<'_>>], group_indices: &[usize]) {
         let encoding = self.encoding;
         let extremum_aggregate = self.extremum_aggregate;
@@ -1545,7 +1546,36 @@ fn fold_mod_const_groups(
         let mut touched_groups = std::mem::take(&mut self.touched_groups);
         let mut representative_updates = std::mem::take(&mut self.representative_updates);
         representative_updates.clear();
-        for (agg_index, (op, column)) in agg_ops.iter().zip(accumulators.iter_mut()).enumerate() {
+        for (agg_index, op) in agg_ops.iter().enumerate() {
+            let (previous, remaining) = accumulators.split_at_mut(agg_index);
+            let column = &mut remaining[0];
+            // SUM, AVG and TOTAL have identical running states for the same
+            // input. Copy the completed state rather than folding it twice.
+            if self.groups.len() <= group_indices.len()
+                && let ValueExpr::Column(input) = op
+                && let AccumulatorColumn::Sum(states)
+                    | AccumulatorColumn::Avg(states)
+                    | AccumulatorColumn::Total(states) = column
+            {
+                let source = agg_ops[..agg_index]
+                    .iter()
+                    .zip(previous.iter())
+                    .find_map(|(earlier_op, earlier_column)| {
+                        if !matches!(earlier_op, ValueExpr::Column(index) if index == input) {
+                            return None;
+                        }
+                        match earlier_column {
+                            AccumulatorColumn::Sum(states)
+                            | AccumulatorColumn::Avg(states)
+                            | AccumulatorColumn::Total(states) => Some(states),
+                            _ => None,
+                        }
+                    });
+                if let Some(source) = source {
+                    states.clone_from_slice(source);
+                    continue;
+                }
+            }
             let reader = agg_readers[agg_index].as_ref();
             let is_extremum = Some(agg_index) == extremum_aggregate;
             match op {

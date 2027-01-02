@@ -214,6 +214,111 @@ fn benchmark_queries_match_reference_stdout_and_exit_status() {
     );
 }
 
+#[test]
+fn benchmark_writes_match_reference_database_contents() {
+    let fixture = bench_fixture("writes");
+    let dir = fixture.parent().expect("fixture has a parent dir");
+    let writes = [
+        (
+            "insert",
+            "BEGIN; INSERT INTO bench(value,text) WITH RECURSIVE n(i) AS \
+             (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50) \
+             SELECT i+1000000, 'w'||i FROM n; COMMIT;",
+        ),
+        (
+            "rollback",
+            "UPDATE bench SET value = value + 1 WHERE id BETWEEN 1 AND 100;",
+        ),
+        (
+            "wal",
+            "PRAGMA journal_mode=WAL; \
+             UPDATE bench SET value = value + 1 WHERE id BETWEEN 1 AND 100;",
+        ),
+        (
+            "delete",
+            "DELETE FROM bench WHERE id BETWEEN 1 AND 100;",
+        ),
+        (
+            "delete-wal",
+            "PRAGMA journal_mode=WAL; \
+             DELETE FROM bench WHERE id BETWEEN 1 AND 100;",
+        ),
+    ];
+    for (name, sql) in writes {
+        let ours_db = dir.join(format!("{name}-ours.db"));
+        let reference_db = dir.join(format!("{name}-reference.db"));
+        fs::copy(&fixture, &ours_db).expect("copy fixture for engine");
+        fs::copy(&fixture, &reference_db).expect("copy fixture for reference");
+
+        let ours = run_argv(cli(), &ours_db, sql);
+        let reference = run_argv(REFERENCE_SHELL, &reference_db, sql);
+        assert_eq!(reference.code, Some(0), "{name}: {reference:?}");
+        assert_eq!(ours, reference, "{name}: write outcomes differ");
+
+        let inspect = "SELECT id, value, text FROM bench ORDER BY id; PRAGMA integrity_check;";
+        let ours_contents = run_argv(REFERENCE_SHELL, &ours_db, inspect);
+        let reference_contents = run_argv(REFERENCE_SHELL, &reference_db, inspect);
+        assert_eq!(
+            reference_contents.code,
+            Some(0),
+            "{name}: {reference_contents:?}"
+        );
+        assert!(
+            reference_contents.stdout.ends_with(b"ok\n"),
+            "{name}: reference integrity check failed"
+        );
+        assert_eq!(
+            ours_contents, reference_contents,
+            "{name}: database contents differ"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn large_order_windows_match_reference_with_and_without_filtering() {
+    let db = bench_fixture("order-window");
+    let setup = run_argv(
+        REFERENCE_SHELL,
+        &db,
+        "UPDATE bench SET value = NULL WHERE id % 17 = 0;",
+    );
+    assert_eq!(setup.code, Some(0), "fixture update failed: {setup:?}");
+    for sql in [
+        "SELECT id, value, text FROM bench ORDER BY value, id LIMIT 1100 OFFSET 20;",
+        "SELECT id, value, text FROM bench WHERE id % 2 = 0 ORDER BY value DESC, id LIMIT 1100 OFFSET 20;",
+    ] {
+        let ours = run_argv(cli(), &db, sql);
+        let reference = run_argv(REFERENCE_SHELL, &db, sql);
+        assert_eq!(
+            reference.code,
+            Some(0),
+            "reference query failed: {reference:?}"
+        );
+        assert_eq!(ours, reference, "query results differ: {sql}");
+    }
+    let _ = fs::remove_dir_all(db.parent().expect("fixture has a parent dir"));
+}
+
+#[test]
+fn bulk_insert_partial_columns_resets_defaults_for_each_row() {
+    let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT DEFAULT 'default', n INTEGER DEFAULT 7);
+        INSERT INTO t(v) VALUES('first'),('second'),('third');
+        INSERT INTO t(n) VALUES(1),(2);
+        WITH RECURSIVE c(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM c WHERE i<20)
+        INSERT INTO t(n) SELECT i FROM c;
+        SELECT id, v, n FROM t ORDER BY id;";
+    let db = Path::new(":memory:");
+    let reference = run_argv(REFERENCE_SHELL, db, sql);
+    let ours = run_argv(cli(), db, sql);
+    assert_eq!(
+        reference.code,
+        Some(0),
+        "reference insert failed: {reference:?}"
+    );
+    assert_eq!(ours, reference, "partial-column inserts differ");
+}
+
 /// Extracts the plan detail lines from the reference shell's tree rendering.
 fn reference_plan_details(stdout: &[u8]) -> Vec<String> {
     const KEYWORDS: [&str; 8] = [

@@ -1056,6 +1056,24 @@ impl Wal {
         frames: &[(u32, Vec<u8>)],
         db_size: u32,
     ) -> Result<()> {
+        self.append_impl(database, frames, db_size)
+    }
+
+    pub(crate) fn append_borrowed(
+        &mut self,
+        database: &Path,
+        frames: &[(u32, &[u8])],
+        db_size: u32,
+    ) -> Result<()> {
+        self.append_impl(database, frames, db_size)
+    }
+
+    fn append_impl<P: AsRef<[u8]>>(
+        &mut self,
+        database: &Path,
+        frames: &[(u32, P)],
+        db_size: u32,
+    ) -> Result<()> {
         if frames.is_empty() {
             return Ok(());
         }
@@ -1079,6 +1097,7 @@ impl Wal {
             if *pgno == 0 {
                 return Err(Error::InvalidDatabase("WAL frame has page number zero"));
             }
+            let data = data.as_ref();
             if data.len() != page_size {
                 return Err(Error::InvalidDatabase("WAL frame has the wrong size"));
             }

@@ -39,6 +39,102 @@ fn table_columns(def: &TableDef) -> Vec<String> {
     def.columns.iter().map(|column| column.name.clone()).collect()
 }
 
+// Restrict batching to integer rowid comparisons: no functions, subqueries,
+// user collations, or other potentially observable expression evaluation.
+fn batch_rowid_predicate(expr: &Expr, def: &TableDef) -> bool {
+    fn operand(expr: &Expr, def: &TableDef) -> bool {
+        match expr {
+            Expr::Literal(Literal::Integer(_)) => true,
+            Expr::Column { name, .. } => def
+                .columns
+                .iter()
+                .any(|column| column.rowid_alias && column.name.eq_ignore_ascii_case(name)),
+            Expr::Parenthesized(inner) => operand(inner, def),
+            Expr::Unary {
+                op: crate::sql::ast::UnaryOp::Minus | crate::sql::ast::UnaryOp::Plus,
+                expr: inner,
+            } => matches!(inner.as_ref(), Expr::Literal(Literal::Integer(_))),
+            _ => false,
+        }
+    }
+
+    match expr {
+        Expr::Parenthesized(inner)
+        | Expr::Unary {
+            op: crate::sql::ast::UnaryOp::Not,
+            expr: inner,
+        } => batch_rowid_predicate(inner, def),
+        Expr::Binary { left, op, right } => match op {
+            BinaryOp::And | BinaryOp::Or => {
+                batch_rowid_predicate(left, def) && batch_rowid_predicate(right, def)
+            }
+            BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+            | BinaryOp::Is
+            | BinaryOp::IsNot => operand(left, def) && operand(right, def),
+            _ => false,
+        },
+        Expr::Between {
+            expr, low, high, ..
+        } => operand(expr, def) && operand(low, def) && operand(high, def),
+        Expr::InList { expr, list, .. } => {
+            operand(expr, def) && list.iter().all(|item| operand(item, def))
+        }
+        _ => false,
+    }
+}
+
+// A literal interval on the INTEGER PRIMARY KEY can be sought directly.
+// Other predicates retain the full scan, including those with observable
+// expression evaluation or unresolved qualifiers.
+pub(super) fn rowid_interval(expr: &Expr, def: &TableDef, target: &str) -> Option<(i64, i64, usize)> {
+    fn integer(expr: &Expr) -> Option<i64> {
+        match expr {
+            Expr::Literal(Literal::Integer(value)) => Some(*value),
+            Expr::Parenthesized(inner)
+            | Expr::Unary {
+                op: crate::sql::ast::UnaryOp::Plus,
+                expr: inner,
+            } => integer(inner),
+            Expr::Unary {
+                op: crate::sql::ast::UnaryOp::Minus,
+                expr: inner,
+            } => integer(inner)?.checked_neg(),
+            _ => None,
+        }
+    }
+
+    match expr {
+        Expr::Parenthesized(inner) => rowid_interval(inner, def, target),
+        Expr::Between {
+            expr,
+            low,
+            high,
+            not: false,
+        } => {
+            let Expr::Column { table, name } = expr.as_ref() else {
+                return None;
+            };
+            if table
+                .as_deref()
+                .is_some_and(|table| !table.eq_ignore_ascii_case(target))
+            {
+                return None;
+            }
+            let index = def
+                .columns
+                .iter()
+                .position(|column| column.rowid_alias && column.name.eq_ignore_ascii_case(name))?;
+            Some((integer(low)?, integer(high)?, index))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::redundant_else)]
 pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Result<QueryResult> {
@@ -102,7 +198,70 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
         // building a separate doomed list.
         let has_returning = !delete.returning.is_empty();
         let has_change_hooks = pager.has_change_hooks();
-        if filter.is_none() && !has_returning && !has_change_hooks && indexes.is_empty() {
+        if filter.is_some_and(|expr| batch_rowid_predicate(expr, &def))
+            && !has_returning
+            && !has_change_hooks
+            && indexes.is_empty()
+            && def.foreign_keys.is_empty()
+            && def.columns.iter().all(|column| column.generated.is_none())
+        {
+            let mut doomed = Vec::new();
+            let interval = rowid_interval(filter.expect("checked above"), &def, name);
+            let rows = if let Some((low, high, alias_index)) = interval {
+                crate::storage::table::check_root_page(pager, root)?;
+                let mut cursor = crate::storage::btree::TableCursor::seek(pager, root, low)?;
+                let mut rows = Vec::new();
+                while let Some(row) = cursor.next_row_ref() {
+                    let (rowid, _) = row?;
+                    if rowid > high {
+                        break;
+                    }
+                    let mut values = vec![Value::Null; columns.len()];
+                    values[alias_index] = Value::Integer(rowid);
+                    rows.push((rowid, values));
+                }
+                rows
+            } else {
+                load_rows_with_alias(pager, root, &def)?.1
+            };
+            for (rowid, values) in rows {
+                let scope = [TableRow {
+                    name,
+                    columns: &columns,
+                    values: &values,
+                    collations: &collations,
+                    affinities: &affinities,
+                    rowid: Some(rowid),
+                    hidden: &[],
+                    has_rowid: false,
+                    merged: Vec::new(),
+                    aux: None,
+                }];
+                let context = RowContext::new(&scope);
+                let mut hooks = ExecutorHooks { pager: &mut *pager };
+                if eval::is_truthy(&eval::eval_with(
+                    filter.expect("checked above"),
+                    &context,
+                    &mut hooks,
+                )?) {
+                    doomed.push(rowid);
+                }
+            }
+            let mut offset = 0;
+            while offset < doomed.len() {
+                let deleted =
+                    BtreeWriter::table(pager, root).delete_rowid_batch(&doomed[offset..])?;
+                for _ in 0..deleted {
+                    eval::record_row_change();
+                }
+                offset += deleted;
+            }
+            finish(pager)?;
+            return Ok(QueryResult {
+                columns: returning_columns(&delete.returning, &columns),
+                rows: returned,
+            });
+        } else if filter.is_none() && !has_returning && !has_change_hooks && indexes.is_empty() {
             // Simplest bulk delete: no WHERE, no RETURNING, no hooks, no indexes.
             let rowids = load_rowids(pager, root)?;
             let mut hint_page_valid = false;

@@ -3,6 +3,45 @@ use super::*;
 use crate::exec::eval::SubqueryHooks;
 use crate::sql::ast::Assignment;
 
+// No functions, subqueries, explicit collations, or other expression observers
+// may see a leaf whose updates have not yet reached the pager.
+fn leaf_batch_expression(expr: &Expr) -> bool {
+    leaf_batch_expression_at(expr, 0)
+}
+
+fn leaf_batch_expression_at(expr: &Expr, depth: usize) -> bool {
+    if depth >= 64 {
+        return false;
+    }
+    let child = |expr: &Expr| leaf_batch_expression_at(expr, depth + 1);
+    match expr {
+        Expr::Literal(_) | Expr::Parameter(_) | Expr::Column { .. } => true,
+        Expr::Unary { expr, .. } | Expr::Parenthesized(expr) | Expr::Cast { expr, .. } => {
+            child(expr)
+        }
+        Expr::Binary { left, op, right } => {
+            !matches!(op, BinaryOp::Glob | BinaryOp::Match | BinaryOp::Regexp)
+                && child(left)
+                && child(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => child(expr) && child(low) && child(high),
+        Expr::InList { expr, list, .. } => child(expr) && list.iter().all(child),
+        Expr::Row(items) => items.iter().all(child),
+        Expr::Case {
+            base,
+            whens,
+            else_expr,
+        } => {
+            base.as_deref().is_none_or(child)
+                && whens.iter().all(|(when, then)| child(when) && child(then))
+                && else_expr.as_deref().is_none_or(child)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Result<QueryResult> {
     if update.with.is_some() {
@@ -99,20 +138,60 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         && !assigns_rowid;
 
     if simple_fast {
+        let leaf_batch_eligible = !has_change_hooks
+            && !pager.has_exec_control()
+            && def.foreign_keys.is_empty()
+            && def.defaults.is_empty()
+            && def.columns.iter().all(|column| {
+                column.generated.is_none()
+                    && column.collation.as_deref().is_none_or(|name| {
+                        ["binary", "nocase", "rtrim"]
+                            .iter()
+                            .any(|builtin| name.eq_ignore_ascii_case(builtin))
+                    })
+            })
+            && def
+                .checks
+                .iter()
+                .all(|check| leaf_batch_expression(&check.expr))
+            && filter.is_none_or(leaf_batch_expression)
+            && update
+                .assignments
+                .iter()
+                .all(|assignment| leaf_batch_expression(&assignment.value));
+        let mut leaf_batch = crate::storage::btree_write::UpdateLeafBatch::default();
         // Single-pass: scan the table btree directly and evaluate/apply per row.
         // We avoid the full decoded-row preload (load_rows_with_alias) used by the
         // general path. Cursor borrow prevents interleaving scan+mutation, so we
-        // do one btree scan to collect raw payloads, then decode/evaluate/apply
-        // one row at a time without building an intermediate decoded-row Vec.
+        // collect raw payloads, then decode/evaluate/apply one row at a time
+        // without building an intermediate decoded-row Vec.
         // Safe because no triggers/FK/REPLACE/RETURNING/indexes can observe or
         // mutate later rows, and rowid is not assigned.
         crate::storage::table::check_root_page(pager, root)?;
         let encoding = pager.header().text_encoding;
         let mut raw_rows: Vec<(i64, Vec<u8>)> = Vec::new();
+        // Decoding unmatched rows can evaluate defaults or generated
+        // expressions, so only skip them when neither can have effects.
+        let interval = if !has_change_hooks
+            && def.foreign_keys.is_empty()
+            && def.defaults.is_empty()
+            && def.columns.iter().all(|column| column.generated.is_none())
         {
-            let mut cursor = crate::storage::btree::TableCursor::new(pager, root)?;
+            filter.and_then(|expr| super::delete::rowid_interval(expr, &def, target_name))
+        } else {
+            None
+        };
+        {
+            let mut cursor = if let Some((low, _, _)) = interval {
+                crate::storage::btree::TableCursor::seek(pager, root, low)?
+            } else {
+                crate::storage::btree::TableCursor::new(pager, root)?
+            };
             while let Some(row) = cursor.next_row_ref() {
                 let (rowid, payload) = row?;
+                if interval.is_some_and(|(_, high, _)| rowid > high) {
+                    break;
+                }
                 raw_rows.push((rowid, payload.into_owned()));
             }
         }
@@ -128,6 +207,9 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         let decode_scratch = super::ProjectedDecodeScratch::new(&def, &needed_all);
         let mut values_buf = vec![Value::Null; def.columns.len()];
         for (rowid, payload) in raw_rows {
+            if interval.is_some() {
+                pager.exec_check()?;
+            }
             values_buf.fill(Value::Null);
             decode_scratch.decode_row_projected_into(
                 &def,
@@ -219,6 +301,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 check_constraints(&update.table, &def, &new_values_buf, Some(new_rowid))
             };
             if let Err(err) = check_result {
+                leaf_batch.flush(pager)?;
                 BtreeWriter::flush_deferred_append_hint_page(
                     pager,
                     &rowid_hint,
@@ -257,14 +340,19 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             );
             {
                 let mut writer = BtreeWriter::table(pager, root);
-                if !writer.update_row_in_place_with_hint_buf(
-                    rowid,
-                    &encode_out,
-                    &mut rowid_hint,
-                    &mut hint_page_valid,
-                    &mut deferred_dirty,
-                    &mut page_buf,
-                )? {
+                let in_place = if leaf_batch_eligible {
+                    writer.update_row_in_leaf_batch(rowid, &encode_out, &mut leaf_batch)?
+                } else {
+                    writer.update_row_in_place_with_hint_buf(
+                        rowid,
+                        &encode_out,
+                        &mut rowid_hint,
+                        &mut hint_page_valid,
+                        &mut deferred_dirty,
+                        &mut page_buf,
+                    )?
+                };
+                if !in_place {
                     // Deferred state was flushed by update_row_in_place_with_hint_buf
                     // before returning false.
                     writer.delete_row_with_hint(rowid, &mut rowid_hint)?;
@@ -283,6 +371,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             }
         }
 
+        leaf_batch.flush(pager)?;
         BtreeWriter::flush_deferred_append_hint_page(
             pager,
             &rowid_hint,

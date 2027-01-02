@@ -121,14 +121,14 @@ impl Pager {
         let db_size = self.db_size_pages;
         // Frames past the committed database size are never read; SQLite
         // drops them before writing too.
-        let frames: Vec<(u32, Vec<u8>)> = self
+        let frames: Vec<(u32, &[u8])> = self
             .dirty
             .iter()
             .filter(|&&page_number| page_number <= db_size)
             .map(|&page_number| {
                 self.cache
                     .get(&page_number)
-                    .map(|data| (page_number, data.to_vec()))
+                    .map(|data| (page_number, data.as_slice()))
                     .ok_or(Error::InvalidDatabase("dirty page missing from cache"))
             })
             .collect::<Result<_>>()?;
@@ -138,7 +138,7 @@ impl Pager {
             .wal
             .as_mut()
             .ok_or(Error::Unsupported("write-ahead log unavailable"))?
-            .append(&path, &frames, db_size);
+            .append_borrowed(&path, &frames, db_size);
         if let Err(err) = appended {
             // The WAL may hold a partial tail; refuse further use.
             self.poisoned = true;
