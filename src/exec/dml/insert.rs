@@ -216,7 +216,7 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
     // Preserve historical side-effect order: materialize/validate INSERT inputs
     // (SELECT execution or VALUES evaluation) before trigger/autoinc reads.
-    let mut input_rows = match &insert.source {
+    let input_rows = match &insert.source {
         InsertSource::Select(query) => {
             let result = execute_query(pager, query)?;
             if result.columns.len() != target_indices.len() {
@@ -269,40 +269,67 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
 
     if simple_insert_fast_path && !has_change_hooks && matches!(insert.source, InsertSource::Select(_)) {
         if direct_map && alias_index.is_none() {
-            for mut values in input_rows.drain(..) {
-                if any_non_blob_affinity {
-                    for (index, value) in values.iter_mut().enumerate() {
-                        let affinity = affinities[index];
+            if any_non_blob_affinity {
+                for mut values in input_rows {
+                    for (value, &affinity) in values.iter_mut().zip(affinities.iter()) {
                         if affinity_needs_apply(value, affinity) {
                             *value = value.apply_affinity(affinity);
                         }
                     }
+                    let rowid = allocator.candidate(pager, root)?;
+                    encode_stored_into(
+                        &values,
+                        &insert_layout,
+                        text_encoding,
+                        &mut insert_serial_scratch,
+                        &mut insert_record_buf,
+                    );
+                    BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                        pager,
+                        root,
+                        rowid,
+                        &insert_record_buf,
+                        &mut append_hint,
+                        &mut append_hint_page_valid,
+                        &mut append_hint_dirty,
+                        &mut append_leaf_state,
+                        &mut append_cell_buf,
+                        &mut append_page_buf,
+                    )?;
+                    if !autoincrement {
+                        allocator.commit(rowid);
+                    }
+                    eval::record_row_change();
+                    eval::record_last_insert(rowid);
                 }
-                let rowid = allocator.candidate(pager, root)?;
-                encode_stored_into(
-                    &values,
-                    &insert_layout,
-                    text_encoding,
-                    &mut insert_serial_scratch,
-                    &mut insert_record_buf,
-                );
-                BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
-                    pager,
-                    root,
-                    rowid,
-                    &insert_record_buf,
-                    &mut append_hint,
-                    &mut append_hint_page_valid,
-                    &mut append_hint_dirty,
-                    &mut append_leaf_state,
-                    &mut append_cell_buf,
-                    &mut append_page_buf,
-                )?;
-                if !autoincrement {
-                    allocator.commit(rowid);
+            } else {
+                for values in input_rows {
+                    let rowid = allocator.candidate(pager, root)?;
+                    encode_stored_into(
+                        &values,
+                        &insert_layout,
+                        text_encoding,
+                        &mut insert_serial_scratch,
+                        &mut insert_record_buf,
+                    );
+                    BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                        pager,
+                        root,
+                        rowid,
+                        &insert_record_buf,
+                        &mut append_hint,
+                        &mut append_hint_page_valid,
+                        &mut append_hint_dirty,
+                        &mut append_leaf_state,
+                        &mut append_cell_buf,
+                        &mut append_page_buf,
+                    )?;
+                    if !autoincrement {
+                        allocator.commit(rowid);
+                    }
+                    eval::record_row_change();
+                    eval::record_last_insert(rowid);
                 }
-                eval::record_row_change();
-                eval::record_last_insert(rowid);
             }
             BtreeWriter::flush_deferred_append_hint_page(
                 pager,
@@ -321,51 +348,85 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         if direct_map_omit_rowid_alias {
             let alias_col = alias_index.expect("checked by direct_map_omit_rowid_alias");
             let mut full = vec![Value::Null; def.columns.len()];
-            for mut row in input_rows.drain(..) {
-                let mut src = 0usize;
-                for (i, slot) in full.iter_mut().enumerate() {
-                    if i == alias_col {
-                        *slot = Value::Null;
-                    } else {
-                        // Width was validated against target_indices; this is in-bounds.
-                        *slot = std::mem::replace(&mut row[src], Value::Null);
-                        src += 1;
+            if any_non_blob_affinity {
+                for row in input_rows {
+                    // Move source values into `full`, skipping the rowid alias slot.
+                    let mut src = row.into_iter();
+                    for slot in &mut full[..alias_col] {
+                        *slot = src.next().unwrap_or(Value::Null);
                     }
-                }
-                if any_non_blob_affinity {
-                    for (index, value) in full.iter_mut().enumerate() {
-                        let affinity = affinities[index];
+                    full[alias_col] = Value::Null;
+                    for slot in &mut full[alias_col + 1..] {
+                        *slot = src.next().unwrap_or(Value::Null);
+                    }
+                    for (value, &affinity) in full.iter_mut().zip(affinities.iter()) {
                         if affinity_needs_apply(value, affinity) {
                             *value = value.apply_affinity(affinity);
                         }
                     }
+                    let rowid = allocator.candidate(pager, root)?;
+                    // For rowid-alias tables the alias column is stored as NULL in the record.
+                    encode_stored_into(
+                        &full,
+                        &insert_layout,
+                        text_encoding,
+                        &mut insert_serial_scratch,
+                        &mut insert_record_buf,
+                    );
+                    BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                        pager,
+                        root,
+                        rowid,
+                        &insert_record_buf,
+                        &mut append_hint,
+                        &mut append_hint_page_valid,
+                        &mut append_hint_dirty,
+                        &mut append_leaf_state,
+                        &mut append_cell_buf,
+                        &mut append_page_buf,
+                    )?;
+                    if !autoincrement {
+                        allocator.commit(rowid);
+                    }
+                    eval::record_row_change();
+                    eval::record_last_insert(rowid);
                 }
-                let rowid = allocator.candidate(pager, root)?;
-                // For rowid-alias tables the alias column is stored as NULL in the record.
-                encode_stored_into(
-                    &full,
-                    &insert_layout,
-                    text_encoding,
-                    &mut insert_serial_scratch,
-                    &mut insert_record_buf,
-                );
-                BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
-                    pager,
-                    root,
-                    rowid,
-                    &insert_record_buf,
-                    &mut append_hint,
-                    &mut append_hint_page_valid,
-                    &mut append_hint_dirty,
-                    &mut append_leaf_state,
-                    &mut append_cell_buf,
-                    &mut append_page_buf,
-                )?;
-                if !autoincrement {
-                    allocator.commit(rowid);
+            } else {
+                for row in input_rows {
+                    let mut src = row.into_iter();
+                    for slot in &mut full[..alias_col] {
+                        *slot = src.next().unwrap_or(Value::Null);
+                    }
+                    full[alias_col] = Value::Null;
+                    for slot in &mut full[alias_col + 1..] {
+                        *slot = src.next().unwrap_or(Value::Null);
+                    }
+                    let rowid = allocator.candidate(pager, root)?;
+                    encode_stored_into(
+                        &full,
+                        &insert_layout,
+                        text_encoding,
+                        &mut insert_serial_scratch,
+                        &mut insert_record_buf,
+                    );
+                    BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                        pager,
+                        root,
+                        rowid,
+                        &insert_record_buf,
+                        &mut append_hint,
+                        &mut append_hint_page_valid,
+                        &mut append_hint_dirty,
+                        &mut append_leaf_state,
+                        &mut append_cell_buf,
+                        &mut append_page_buf,
+                    )?;
+                    if !autoincrement {
+                        allocator.commit(rowid);
+                    }
+                    eval::record_row_change();
+                    eval::record_last_insert(rowid);
                 }
-                eval::record_row_change();
-                eval::record_last_insert(rowid);
             }
             BtreeWriter::flush_deferred_append_hint_page(
                 pager,
@@ -399,41 +460,67 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     };
 
     if simple_insert_fast_path && direct_map && alias_index.is_none() && !has_change_hooks {
-        for row in input_rows {
-            let mut values = row;
-            if any_non_blob_affinity {
-                for (index, value) in values.iter_mut().enumerate() {
-                    let affinity = affinities[index];
+        if any_non_blob_affinity {
+            for mut values in input_rows {
+                for (value, &affinity) in values.iter_mut().zip(affinities.iter()) {
                     if affinity_needs_apply(value, affinity) {
                         *value = value.apply_affinity(affinity);
                     }
                 }
+                let rowid = allocator.candidate(pager, root)?;
+                encode_stored_into(
+                    &values,
+                    &insert_layout,
+                    text_encoding,
+                    &mut insert_serial_scratch,
+                    &mut insert_record_buf,
+                );
+                BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                    pager,
+                    root,
+                    rowid,
+                    &insert_record_buf,
+                    &mut append_hint,
+                    &mut append_hint_page_valid,
+                    &mut append_hint_dirty,
+                    &mut append_leaf_state,
+                    &mut append_cell_buf,
+                    &mut append_page_buf,
+                )?;
+                if !autoincrement {
+                    allocator.commit(rowid);
+                }
+                eval::record_row_change();
+                eval::record_last_insert(rowid);
             }
-            let rowid = allocator.candidate(pager, root)?;
-            encode_stored_into(
-                &values,
-                &insert_layout,
-                text_encoding,
-                &mut insert_serial_scratch,
-                &mut insert_record_buf,
-            );
-            BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
-                pager,
-                root,
-                rowid,
-                &insert_record_buf,
-                &mut append_hint,
-                &mut append_hint_page_valid,
-                &mut append_hint_dirty,
-                &mut append_leaf_state,
-                &mut append_cell_buf,
-                &mut append_page_buf,
-            )?;
-            if !autoincrement {
-                allocator.commit(rowid);
+        } else {
+            for values in input_rows {
+                let rowid = allocator.candidate(pager, root)?;
+                encode_stored_into(
+                    &values,
+                    &insert_layout,
+                    text_encoding,
+                    &mut insert_serial_scratch,
+                    &mut insert_record_buf,
+                );
+                BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                    pager,
+                    root,
+                    rowid,
+                    &insert_record_buf,
+                    &mut append_hint,
+                    &mut append_hint_page_valid,
+                    &mut append_hint_dirty,
+                    &mut append_leaf_state,
+                    &mut append_cell_buf,
+                    &mut append_page_buf,
+                )?;
+                if !autoincrement {
+                    allocator.commit(rowid);
+                }
+                eval::record_row_change();
+                eval::record_last_insert(rowid);
             }
-            eval::record_row_change();
-            eval::record_last_insert(rowid);
         }
         BtreeWriter::flush_deferred_append_hint_page(
             pager,
@@ -454,54 +541,84 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     if simple_insert_fast_path && direct_map_omit_rowid_alias && !has_change_hooks {
         let alias_col = alias_index.expect("checked by direct_map_omit_rowid_alias");
         let mut full = vec![Value::Null; def.columns.len()];
-        for mut row in input_rows {
-            let mut src = 0usize;
-            for (i, slot) in full.iter_mut().enumerate() {
-                if i == alias_col {
-                    *slot = Value::Null;
-                } else {
-                    *slot = if src < row.len() {
-                        std::mem::replace(&mut row[src], Value::Null)
-                    } else {
-                        Value::Null
-                    };
-                    src += 1;
+        if any_non_blob_affinity {
+            for row in input_rows {
+                let mut src = row.into_iter();
+                for slot in &mut full[..alias_col] {
+                    *slot = src.next().unwrap_or(Value::Null);
                 }
-            }
-            if any_non_blob_affinity {
-                for (index, value) in full.iter_mut().enumerate() {
-                    let affinity = affinities[index];
+                full[alias_col] = Value::Null;
+                for slot in &mut full[alias_col + 1..] {
+                    *slot = src.next().unwrap_or(Value::Null);
+                }
+                for (value, &affinity) in full.iter_mut().zip(affinities.iter()) {
                     if affinity_needs_apply(value, affinity) {
                         *value = value.apply_affinity(affinity);
                     }
                 }
+                let rowid = allocator.candidate(pager, root)?;
+                // For rowid-alias tables the alias column is stored as NULL in the record.
+                encode_stored_into(
+                    &full,
+                    &insert_layout,
+                    text_encoding,
+                    &mut insert_serial_scratch,
+                    &mut insert_record_buf,
+                );
+                BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                    pager,
+                    root,
+                    rowid,
+                    &insert_record_buf,
+                    &mut append_hint,
+                    &mut append_hint_page_valid,
+                    &mut append_hint_dirty,
+                    &mut append_leaf_state,
+                    &mut append_cell_buf,
+                    &mut append_page_buf,
+                )?;
+                if !autoincrement {
+                    allocator.commit(rowid);
+                }
+                eval::record_row_change();
+                eval::record_last_insert(rowid);
             }
-            let rowid = allocator.candidate(pager, root)?;
-            // For rowid-alias tables the alias column is stored as NULL in the record.
-            encode_stored_into(
-                &full,
-                &insert_layout,
-                text_encoding,
-                &mut insert_serial_scratch,
-                &mut insert_record_buf,
-            );
-            BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
-                pager,
-                root,
-                rowid,
-                &insert_record_buf,
-                &mut append_hint,
-                &mut append_hint_page_valid,
-                &mut append_hint_dirty,
-                &mut append_leaf_state,
-                &mut append_cell_buf,
-                &mut append_page_buf,
-            )?;
-            if !autoincrement {
-                allocator.commit(rowid);
+        } else {
+            for row in input_rows {
+                let mut src = row.into_iter();
+                for slot in &mut full[..alias_col] {
+                    *slot = src.next().unwrap_or(Value::Null);
+                }
+                full[alias_col] = Value::Null;
+                for slot in &mut full[alias_col + 1..] {
+                    *slot = src.next().unwrap_or(Value::Null);
+                }
+                let rowid = allocator.candidate(pager, root)?;
+                encode_stored_into(
+                    &full,
+                    &insert_layout,
+                    text_encoding,
+                    &mut insert_serial_scratch,
+                    &mut insert_record_buf,
+                );
+                BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                    pager,
+                    root,
+                    rowid,
+                    &insert_record_buf,
+                    &mut append_hint,
+                    &mut append_hint_page_valid,
+                    &mut append_hint_dirty,
+                    &mut append_leaf_state,
+                    &mut append_cell_buf,
+                    &mut append_page_buf,
+                )?;
+                if !autoincrement {
+                    allocator.commit(rowid);
+                }
+                eval::record_row_change();
+                eval::record_last_insert(rowid);
             }
-            eval::record_row_change();
-            eval::record_last_insert(rowid);
         }
         BtreeWriter::flush_deferred_append_hint_page(
             pager,
@@ -601,12 +718,9 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
         }
 
         if any_non_blob_affinity {
-            for (index, value) in values.iter_mut().enumerate() {
-                if Some(index) != alias_index {
-                    let affinity = affinities[index];
-                    if affinity_needs_apply(value, affinity) {
-                        *value = value.apply_affinity(affinity);
-                    }
+            for (index, (value, &affinity)) in values.iter_mut().zip(affinities.iter()).enumerate() {
+                if Some(index) != alias_index && affinity_needs_apply(value, affinity) {
+                    *value = value.apply_affinity(affinity);
                 }
             }
         }
