@@ -764,6 +764,139 @@ pub(in crate::exec) fn materialize_recursive(
     })
 }
 
+#[derive(Clone, Copy)]
+struct SimpleIntIncrementPlan {
+    step: i64,
+    cmp: IntCmpOp,
+    bound: i64,
+}
+
+#[derive(Clone, Copy)]
+enum IntCmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl IntCmpOp {
+    fn allows(self, current: i64, bound: i64) -> bool {
+        match self {
+            Self::Lt => current < bound,
+            Self::Le => current <= bound,
+            Self::Gt => current > bound,
+            Self::Ge => current >= bound,
+        }
+    }
+}
+
+fn expr_as_int_lit(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(Literal::Integer(v)) => Some(*v),
+        Expr::Parenthesized(inner) => expr_as_int_lit(inner),
+        Expr::Unary {
+            op: crate::sql::ast::UnaryOp::Plus,
+            expr,
+        } => expr_as_int_lit(expr),
+        Expr::Unary {
+            op: crate::sql::ast::UnaryOp::Minus,
+            expr,
+        } => expr_as_int_lit(expr).and_then(i64::checked_neg),
+        _ => None,
+    }
+}
+
+fn is_recursive_col(expr: &Expr, table_name: &str, col_name: &str) -> bool {
+    match expr {
+        Expr::Column { table, name } => {
+            name.eq_ignore_ascii_case(col_name)
+                && table
+                    .as_deref()
+                    .is_none_or(|t| t.eq_ignore_ascii_case(table_name))
+        }
+        Expr::Parenthesized(inner) => is_recursive_col(inner, table_name, col_name),
+        _ => false,
+    }
+}
+
+fn simple_increment_step(expr: &Expr, table_name: &str, col_name: &str) -> Option<i64> {
+    match expr {
+        Expr::Binary {
+            left,
+            op: crate::sql::ast::BinaryOp::Add,
+            right,
+        } => {
+            if is_recursive_col(left, table_name, col_name) {
+                expr_as_int_lit(right)
+            } else if is_recursive_col(right, table_name, col_name) {
+                expr_as_int_lit(left)
+            } else {
+                None
+            }
+        }
+        Expr::Binary {
+            left,
+            op: crate::sql::ast::BinaryOp::Sub,
+            right,
+        } => {
+            if is_recursive_col(left, table_name, col_name) {
+                expr_as_int_lit(right).and_then(i64::checked_neg)
+            } else {
+                None
+            }
+        }
+        Expr::Parenthesized(inner) => simple_increment_step(inner, table_name, col_name),
+        _ => None,
+    }
+}
+
+fn simple_int_cmp(filter: &Expr, table_name: &str, col_name: &str) -> Option<(IntCmpOp, i64)> {
+    match filter {
+        Expr::Binary { left, op, right } => {
+            if is_recursive_col(left, table_name, col_name) {
+                let bound = expr_as_int_lit(right)?;
+                let cmp = match op {
+                    crate::sql::ast::BinaryOp::Lt => IntCmpOp::Lt,
+                    crate::sql::ast::BinaryOp::LtEq => IntCmpOp::Le,
+                    crate::sql::ast::BinaryOp::Gt => IntCmpOp::Gt,
+                    crate::sql::ast::BinaryOp::GtEq => IntCmpOp::Ge,
+                    _ => return None,
+                };
+                Some((cmp, bound))
+            } else if is_recursive_col(right, table_name, col_name) {
+                let bound = expr_as_int_lit(left)?;
+                let cmp = match op {
+                    crate::sql::ast::BinaryOp::Lt => IntCmpOp::Gt,
+                    crate::sql::ast::BinaryOp::LtEq => IntCmpOp::Ge,
+                    crate::sql::ast::BinaryOp::Gt => IntCmpOp::Lt,
+                    crate::sql::ast::BinaryOp::GtEq => IntCmpOp::Le,
+                    _ => return None,
+                };
+                Some((cmp, bound))
+            } else {
+                None
+            }
+        }
+        Expr::Parenthesized(inner) => simple_int_cmp(inner, table_name, col_name),
+        _ => None,
+    }
+}
+
+fn simple_int_increment_plan(plan: &RecursiveSelectPlan) -> Option<SimpleIntIncrementPlan> {
+    if plan.table.columns.len() != 1 || plan.select.items.len() != 1 {
+        return None;
+    }
+    let col_name = &plan.table.columns[0];
+    let table_name = &plan.table.name;
+    let SelectItem::Expr { expr, .. } = &plan.select.items[0] else {
+        return None;
+    };
+    let step = simple_increment_step(expr, table_name, col_name)?;
+    let filter = plan.filter.as_ref()?;
+    let (cmp, bound) = simple_int_cmp(filter, table_name, col_name)?;
+    Some(SimpleIntIncrementPlan { step, cmp, bound })
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn materialize_recursive_union_all_fifo(
     pager: &mut Pager,
@@ -778,11 +911,160 @@ fn materialize_recursive_union_all_fifo(
     limit: Option<usize>,
     mut offset: usize,
 ) -> Result<Source> {
-    let mut output: Vec<SourceRow> =
-        Vec::with_capacity(row_cap.unwrap_or_else(|| initial_rows.len().saturating_add(16)));
-    let mut queue: std::collections::VecDeque<Vec<Value>> = initial_rows.into();
+    let max_output = match (limit, row_cap) {
+        (Some(l), Some(c)) => Some(l.min(c)),
+        (Some(l), None) => Some(l),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
+    let mut output: Vec<SourceRow> = Vec::with_capacity(
+        max_output.unwrap_or_else(|| initial_rows.len().saturating_add(16)),
+    );
+
+    // Prepare the recursive plan eagerly so we can use a tight specialized path.
     let mut recursive_plan = None;
     let mut recursive_plan_initialized = false;
+    if let Query::Select(select) = cte.term.as_ref() {
+        recursive_plan = prepare_recursive_select(
+            pager,
+            select,
+            &cte.name,
+            &columns,
+            &collations,
+            &affinities,
+        )?;
+        recursive_plan_initialized = true;
+    }
+
+    // Fast path for the common benchmark shape:
+    // single-column integer VALUES seed, UNION ALL, simple `col + k` step,
+    // simple integer comparison filter.
+    if let Some(simple) = recursive_plan.as_ref().and_then(simple_int_increment_plan) {
+        let overflow_safe = match simple.cmp {
+            IntCmpOp::Lt | IntCmpOp::Le => {
+                simple.step >= 0 && simple.bound.checked_add(simple.step).is_some()
+            }
+            IntCmpOp::Gt | IntCmpOp::Ge => {
+                simple.step <= 0 && simple.bound.checked_add(simple.step).is_some()
+            }
+        };
+        if overflow_safe
+            && initial_rows.iter().all(|r| {
+                r.len() == 1
+                    && matches!(
+                        r.first(),
+                        Some(Value::Integer(v)) if v.checked_add(simple.step).is_some()
+                    )
+            })
+        {
+            let mut expansions: usize = 0;
+
+            if initial_rows.len() == 1 {
+                let Value::Integer(mut cur) = initial_rows[0][0] else {
+                    unreachable!("checked above");
+                };
+                loop {
+                    expansions += 1;
+                    if expansions > MAX_RECURSIVE_EXPANSIONS {
+                        return Err(Error::Message(
+                            "recursive CTE expansion exceeded the safety limit".to_owned(),
+                        ));
+                    }
+                    pager.exec_check()?;
+
+                    let next = if simple.cmp.allows(cur, simple.bound) {
+                        cur.checked_add(simple.step)
+                    } else {
+                        None
+                    };
+
+                    if offset > 0 {
+                        offset -= 1;
+                        if let Some(n) = next {
+                            cur = n;
+                            continue;
+                        }
+                        break;
+                    }
+                    if max_output.is_some_and(|cap| output.len() >= cap) {
+                        break;
+                    }
+                    let at_limit = max_output.is_some_and(|cap| output.len() + 1 >= cap);
+                    output.push(SourceRow {
+                        values: vec![Value::Integer(cur)],
+                        rowids: vec![None],
+                    });
+                    if at_limit {
+                        break;
+                    }
+                    if let Some(n) = next {
+                        cur = n;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                let mut queue: std::collections::VecDeque<i64> =
+                    std::collections::VecDeque::with_capacity(initial_rows.len());
+                for row in &initial_rows {
+                    let Value::Integer(v) = row[0] else {
+                        unreachable!("checked above");
+                    };
+                    queue.push_back(v);
+                }
+
+                while let Some(cur) = queue.pop_front() {
+                    expansions += 1;
+                    if expansions > MAX_RECURSIVE_EXPANSIONS {
+                        return Err(Error::Message(
+                            "recursive CTE expansion exceeded the safety limit".to_owned(),
+                        ));
+                    }
+                    pager.exec_check()?;
+
+                    let next = if simple.cmp.allows(cur, simple.bound) {
+                        cur.checked_add(simple.step)
+                    } else {
+                        None
+                    };
+
+                    if offset > 0 {
+                        offset -= 1;
+                        if let Some(n) = next {
+                            queue.push_back(n);
+                        }
+                        continue;
+                    }
+                    if max_output.is_some_and(|cap| output.len() >= cap) {
+                        break;
+                    }
+                    let at_limit = max_output.is_some_and(|cap| output.len() + 1 >= cap);
+                    output.push(SourceRow {
+                        values: vec![Value::Integer(cur)],
+                        rowids: vec![None],
+                    });
+                    if at_limit {
+                        break;
+                    }
+                    if let Some(n) = next {
+                        queue.push_back(n);
+                    }
+                }
+            }
+
+            return Ok(Source {
+                tables: vec![SourceTable::new(
+                    alias.unwrap_or(&cte.name).to_owned(),
+                    columns,
+                    collations,
+                    affinities,
+                )],
+                rows: output,
+            });
+        }
+    }
+
+    let mut queue: std::collections::VecDeque<Vec<Value>> = initial_rows.into();
     let mut expansions: usize = 0;
 
     while let Some(row) = queue.pop_front() {
@@ -813,13 +1095,10 @@ fn materialize_recursive_union_all_fifo(
             )?;
             continue;
         }
-        if limit.is_some_and(|limit| output.len() >= limit)
-            || row_cap.is_some_and(|cap| output.len() >= cap)
-        {
+        if max_output.is_some_and(|cap| output.len() >= cap) {
             break;
         }
-        let at_limit = limit.is_some_and(|limit| output.len() + 1 >= limit)
-            || row_cap.is_some_and(|cap| output.len() + 1 >= cap);
+        let at_limit = max_output.is_some_and(|cap| output.len() + 1 >= cap);
         if at_limit {
             output.push(SourceRow {
                 values: row,

@@ -708,18 +708,38 @@ fn eval_plain_binary(
     context: &RowContext<'_>,
     hooks: &mut impl SubqueryHooks,
 ) -> Result<Value> {
+    if op == BinaryOp::Concat {
+        if let Expr::Literal(Literal::Text(ls)) = left {
+            let right_value = eval_with(right, context, hooks)?;
+            let value = concat_text_value(ls, &right_value);
+            crate::exec::executor::check_value_length(&value)?;
+            return Ok(value);
+        }
+        let left_value = eval_with(left, context, hooks)?;
+        let right_value = eval_with(right, context, hooks)?;
+        let value = concat_values(&left_value, &right_value);
+        crate::exec::executor::check_value_length(&value)?;
+        return Ok(value);
+    }
+
     let left_value = eval_with(left, context, hooks)?;
     let right_value = eval_with(right, context, hooks)?;
-    let value = apply_binary(
-        op,
-        &left_value,
-        &right_value,
-        Collation::default(),
-        context.encoding,
-    );
-    if op == BinaryOp::Concat {
-        crate::exec::executor::check_value_length(&value)?;
-    }
+    let value = match op {
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+            if let (Value::Integer(l), Value::Integer(r)) = (&left_value, &right_value) {
+                arithmetic_int(op, *l, *r)
+            } else {
+                arithmetic(op, &left_value, &right_value)
+            }
+        }
+        _ => apply_binary(
+            op,
+            &left_value,
+            &right_value,
+            Collation::default(),
+            context.encoding,
+        ),
+    };
     Ok(value)
 }
 
@@ -1335,6 +1355,21 @@ pub(crate) fn mark_outer_table(table: &str) -> String {
 }
 
 fn resolve_column(table: Option<&str>, name: &str, context: &RowContext<'_>) -> Result<Value> {
+    // Fast path: simple projection/scan over one table with no outer scope.
+    if table.is_none() && context.outer.is_none() && context.tables.len() == 1 {
+        let source = &context.tables[0];
+        if let Some(value) = visible_column_from(source, name) {
+            return Ok(value);
+        }
+        if is_rowid_name(name) {
+            return match source.rowid {
+                Some(rowid) => Ok(Value::Integer(rowid)),
+                None => Err(Error::NoSuchColumn(name.to_owned())),
+            };
+        }
+        return Err(Error::NoSuchColumn(name.to_owned()));
+    }
+
     let (skip, table) = match table {
         Some(table) => {
             let (skip, actual) = outer_column_table(table);
@@ -1418,6 +1453,14 @@ fn raw_column_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
 /// A column looked up without a qualifier: hidden columns are skipped and
 /// merged join columns use their merged value.
 fn visible_column_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
+    // Fast path: most scans have no hidden/merged columns.
+    if source.hidden.is_empty() && source.merged.is_empty() {
+        let index = source
+            .columns
+            .iter()
+            .position(|column| column.eq_ignore_ascii_case(name))?;
+        return Some(source.values.get(index).cloned().unwrap_or(Value::Null));
+    }
     let index = visible_column_index(source, name)?;
     Some(match source.merged.get(index).and_then(Option::as_ref) {
         Some(merged) => merged.value.clone(),
@@ -1425,21 +1468,22 @@ fn visible_column_from(source: &TableRow<'_>, name: &str) -> Option<Value> {
     })
 }
 
+#[inline]
+fn column_name_eq(column: &str, name: &str) -> bool {
+    column == name || column.eq_ignore_ascii_case(name)
+}
+
 fn column_index(source: &TableRow<'_>, name: &str) -> Option<usize> {
     source
         .columns
         .iter()
-        .position(|column| column.eq_ignore_ascii_case(name))
+        .position(|column| column_name_eq(column, name))
 }
 
 fn visible_column_index(source: &TableRow<'_>, name: &str) -> Option<usize> {
-    source
-        .columns
-        .iter()
-        .enumerate()
-        .position(|(index, column)| {
-            !source.hidden.get(index).copied().unwrap_or(false) && column.eq_ignore_ascii_case(name)
-        })
+    source.columns.iter().enumerate().position(|(index, column)| {
+        !source.hidden.get(index).copied().unwrap_or(false) && column_name_eq(column, name)
+    })
 }
 
 fn column_collation_of(source: &TableRow<'_>, name: &str) -> Option<Collation> {
@@ -1478,10 +1522,7 @@ fn apply_binary(
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
             arithmetic(op, left, right)
         }
-        BinaryOp::Concat => match (to_text(left), to_text(right)) {
-            (Some(left), Some(right)) => Value::Text(left + &right),
-            _ => Value::Null,
-        },
+        BinaryOp::Concat => concat_values(left, right),
         BinaryOp::Eq => comparison(left, right, collation, encoding, |ordering| {
             ordering == Ordering::Equal
         }),
@@ -2290,6 +2331,83 @@ fn to_text(value: &Value) -> Option<String> {
     }
 }
 
+#[inline]
+fn append_i64(out: &mut String, value: i64) {
+    // Append directly into the destination buffer to avoid a temporary String.
+    let _ = std::fmt::Write::write_fmt(out, format_args!("{value}"));
+}
+
+#[inline]
+fn concat_text_value(ls: &str, right: &Value) -> Value {
+    if right.is_null() {
+        return Value::Null;
+    }
+    match right {
+        Value::Integer(r) => {
+            let mut out = String::with_capacity(ls.len() + 20);
+            out.push_str(ls);
+            append_i64(&mut out, *r);
+            Value::Text(out)
+        }
+        Value::Text(r) => {
+            let mut out = String::with_capacity(ls.len() + r.len());
+            out.push_str(ls);
+            out.push_str(r);
+            Value::Text(out)
+        }
+        _ => match to_text(right) {
+            Some(r) => {
+                let mut out = String::with_capacity(ls.len() + r.len());
+                out.push_str(ls);
+                out.push_str(&r);
+                Value::Text(out)
+            }
+            None => Value::Null,
+        },
+    }
+}
+
+fn concat_values(left: &Value, right: &Value) -> Value {
+    if left.is_null() || right.is_null() {
+        return Value::Null;
+    }
+    match (left, right) {
+        (Value::Text(l), Value::Text(r)) => {
+            let mut out = String::with_capacity(l.len() + r.len());
+            out.push_str(l);
+            out.push_str(r);
+            Value::Text(out)
+        }
+        (Value::Text(l), Value::Integer(r)) => {
+            let mut out = String::with_capacity(l.len() + 20);
+            out.push_str(l);
+            append_i64(&mut out, *r);
+            Value::Text(out)
+        }
+        (Value::Integer(l), Value::Text(r)) => {
+            let mut out = String::with_capacity(20 + r.len());
+            append_i64(&mut out, *l);
+            out.push_str(r);
+            Value::Text(out)
+        }
+        (Value::Integer(l), Value::Integer(r)) => {
+            let mut out = String::with_capacity(40);
+            append_i64(&mut out, *l);
+            append_i64(&mut out, *r);
+            Value::Text(out)
+        }
+        _ => match (to_text(left), to_text(right)) {
+            (Some(l), Some(r)) => {
+                let mut out = String::with_capacity(l.len() + r.len());
+                out.push_str(&l);
+                out.push_str(&r);
+                Value::Text(out)
+            }
+            _ => Value::Null,
+        },
+    }
+}
+
 /// SQLite's C-string view of text: everything before the first NUL.
 ///
 /// Several text functions (`length`, `substr`, `quote`, `LIKE`) walk text as
@@ -2765,6 +2883,37 @@ fn negate(value: &Value) -> Value {
             .checked_neg()
             .map_or(Value::Real(-(value as f64)), Value::Integer),
         Some(Num::Real(value)) => real_result(-value),
+    }
+}
+
+#[inline]
+fn arithmetic_int(op: BinaryOp, left: i64, right: i64) -> Value {
+    match op {
+        BinaryOp::Add => left
+            .checked_add(right)
+            .map_or_else(|| real_result((left as f64) + (right as f64)), Value::Integer),
+        BinaryOp::Sub => left
+            .checked_sub(right)
+            .map_or_else(|| real_result((left as f64) - (right as f64)), Value::Integer),
+        BinaryOp::Mul => left
+            .checked_mul(right)
+            .map_or_else(|| real_result((left as f64) * (right as f64)), Value::Integer),
+        BinaryOp::Div => {
+            if right == 0 {
+                return Value::Null;
+            }
+            left.checked_div(right).map_or_else(
+                || real_result((left as f64) / (right as f64)),
+                Value::Integer,
+            )
+        }
+        BinaryOp::Rem => {
+            if right == 0 {
+                return Value::Null;
+            }
+            Value::Integer(left.wrapping_rem(right))
+        }
+        _ => unreachable!("only arithmetic operators reach here"),
     }
 }
 
