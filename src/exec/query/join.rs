@@ -105,13 +105,14 @@ pub(in crate::exec) fn join_with_lookup(
         .zip(&right_affinities)
         .map(|(expr, right)| eval::affinity_pair(expression_affinity(expr, &left.tables), *right).0)
         .collect();
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(left.rows.len());
+    let mut keys = Vec::with_capacity(left_exprs.len());
 
     for left_row in &left.rows {
         let scope = row_scope(&left.tables, left_row);
         let context = RowContext::nested(&scope, outer);
         let mut hooks = ExecutorHooks { pager: &mut *pager };
-        let mut keys = Vec::with_capacity(left_exprs.len());
+        keys.clear();
         let mut has_null = false;
         for (expr, conversion) in left_exprs.iter().zip(&left_conversions) {
             let key = eval::eval_with(expr, &context, &mut hooks)?;
@@ -132,9 +133,11 @@ pub(in crate::exec) fn join_with_lookup(
 
         if matches.is_empty() {
             if is_left_join {
-                let mut values = left_row.values.clone();
+                let mut values = Vec::with_capacity(left_row.values.len() + right_width);
+                values.extend(left_row.values.iter().cloned());
                 values.extend(std::iter::repeat_n(Value::Null, right_width));
-                let mut rowids = left_row.rowids.clone();
+                let mut rowids = Vec::with_capacity(left_row.rowids.len() + 1);
+                rowids.extend_from_slice(&left_row.rowids);
                 rowids.push(None);
                 rows.push(SourceRow { values, rowids });
             }
@@ -153,9 +156,11 @@ pub(in crate::exec) fn join_with_lookup(
                 };
                 *slot = Value::Integer(rowid);
             }
-            let mut values = left_row.values.clone();
+            let mut values = Vec::with_capacity(left_row.values.len() + right_values.len());
+            values.extend(left_row.values.iter().cloned());
             values.extend(right_values);
-            let mut rowids = left_row.rowids.clone();
+            let mut rowids = Vec::with_capacity(left_row.rowids.len() + 1);
+            rowids.extend_from_slice(&left_row.rowids);
             rowids.push(Some(rowid));
             rows.push(SourceRow { values, rowids });
         }
@@ -905,14 +910,49 @@ fn row_hash_key(
             JoinKeySide::Right => (term.right_column, term.right_visible, term.right_conversion),
         };
         let value = if visible {
-            visible_value(tables, &row.values, column)
+            visible_value_cow(tables, &row.values, column)
         } else {
-            row.values.get(column).cloned().unwrap_or(Value::Null)
+            std::borrow::Cow::Borrowed(row.values.get(column).unwrap_or(&Value::Null))
         };
-        let value = eval::apply_optional_affinity(value, conversion);
-        key.push(hash_join_key_part(&value, term.collation)?);
+        match conversion {
+            Some(conv) => {
+                let value = eval::apply_optional_affinity(value.into_owned(), Some(conv));
+                key.push(hash_join_key_part(&value, term.collation)?);
+            }
+            None => {
+                key.push(hash_join_key_part(value.as_ref(), term.collation)?);
+            }
+        }
     }
     Some(key)
+}
+
+/// Like `visible_value` but avoids cloning when the column is not merged.
+fn visible_value_cow<'a>(
+    tables: &[SourceTable],
+    values: &'a [Value],
+    global: usize,
+) -> std::borrow::Cow<'a, Value> {
+    let (table, column) = locate_column(tables, global);
+    match tables
+        .get(table)
+        .and_then(|table| table.merged.get(column))
+        .and_then(Option::as_ref)
+    {
+        Some(merge) => std::borrow::Cow::Owned(merge.eval(values)),
+        None => std::borrow::Cow::Borrowed(values.get(global).unwrap_or(&Value::Null)),
+    }
+}
+
+fn single_integer_binary_term(terms: &[HashJoinTerm]) -> Option<&HashJoinTerm> {
+    if let [term] = terms
+        && term.collation == Collation::Binary
+        && term.left_conversion.is_none()
+        && term.right_conversion.is_none()
+    {
+        return Some(term);
+    }
+    None
 }
 
 /// Classifies a plain column expression as a left or right join column.
@@ -1105,7 +1145,55 @@ fn plan_hash_join(
     if terms.is_empty() { None } else { Some(terms) }
 }
 
+#[inline]
+fn push_joined_row(
+    rows: &mut Vec<SourceRow>,
+    left_row: &SourceRow,
+    right_row: &SourceRow,
+) {
+    let mut values = Vec::with_capacity(left_row.values.len() + right_row.values.len());
+    values.extend(left_row.values.iter().cloned());
+    values.extend(right_row.values.iter().cloned());
+    let mut rowids = Vec::with_capacity(left_row.rowids.len() + right_row.rowids.len());
+    rowids.extend_from_slice(&left_row.rowids);
+    rowids.extend_from_slice(&right_row.rowids);
+    rows.push(SourceRow { values, rowids });
+}
+
+#[inline]
+fn push_left_unmatched(
+    rows: &mut Vec<SourceRow>,
+    left_row: &SourceRow,
+    right_width: usize,
+    right_table_count: usize,
+) {
+    let mut values = Vec::with_capacity(left_row.values.len() + right_width);
+    values.extend(left_row.values.iter().cloned());
+    values.extend(std::iter::repeat_n(Value::Null, right_width));
+    let mut rowids = Vec::with_capacity(left_row.rowids.len() + right_table_count);
+    rowids.extend_from_slice(&left_row.rowids);
+    rowids.extend(std::iter::repeat_n(None, right_table_count));
+    rows.push(SourceRow { values, rowids });
+}
+
+#[inline]
+fn push_right_unmatched(
+    rows: &mut Vec<SourceRow>,
+    right_row: &SourceRow,
+    left_width: usize,
+    left_table_count: usize,
+) {
+    let mut values = Vec::with_capacity(left_width + right_row.values.len());
+    values.extend(std::iter::repeat_n(Value::Null, left_width));
+    values.extend(right_row.values.iter().cloned());
+    let mut rowids = Vec::with_capacity(left_table_count + right_row.rowids.len());
+    rowids.extend(std::iter::repeat_n(None, left_table_count));
+    rowids.extend_from_slice(&right_row.rowids);
+    rows.push(SourceRow { values, rowids });
+}
+
 /// Runs the hash join, preserving the nested-loop join's output row order.
+#[allow(clippy::too_many_lines)]
 fn run_hash_join(
     left_rows: &[SourceRow],
     left_tables: &[SourceTable],
@@ -1121,6 +1209,165 @@ fn run_hash_join(
     let is_left = matches!(join, JoinKind::Left | JoinKind::Full);
     let is_right = matches!(join, JoinKind::Right | JoinKind::Full);
 
+    // Fast path for the common case: single-column integer equality (e.g. rowid joins).
+    if let Some(term) = single_integer_binary_term(terms) {
+        let mut index: HashMap<i64, Vec<usize>> = HashMap::with_capacity(right_rows.len());
+        let mut has_non_integer = false;
+        for (right_index, right_row) in right_rows.iter().enumerate() {
+            let value = if term.right_visible {
+                visible_value_cow(right_tables, &right_row.values, term.right_column)
+            } else {
+                std::borrow::Cow::Borrowed(
+                    right_row
+                        .values
+                        .get(term.right_column)
+                        .unwrap_or(&Value::Null),
+                )
+            };
+            match value.as_ref() {
+                Value::Integer(i) => {
+                    index.entry(*i).or_default().push(right_index);
+                }
+                Value::Null => {}
+                _ => {
+                    has_non_integer = true;
+                    break;
+                }
+            }
+        }
+        if !has_non_integer {
+            // Also ensure left side has no non-integer/non-null values that require generic comparison.
+            let mut left_has_non_integer = false;
+            // We'll detect during probing; but we must not miss real==int semantics.
+            // If any left value is a non-integer (e.g. Real) we fall back to generic.
+            for left_row in left_rows {
+                let value = if term.left_visible {
+                    visible_value_cow(left_tables, &left_row.values, term.left_column)
+                } else {
+                    std::borrow::Cow::Borrowed(
+                        left_row
+                            .values
+                            .get(term.left_column)
+                            .unwrap_or(&Value::Null),
+                    )
+                };
+                match value.as_ref() {
+                    Value::Integer(_) | Value::Null => {}
+                    _ => {
+                        left_has_non_integer = true;
+                        break;
+                    }
+                }
+            }
+            if !left_has_non_integer {
+                let mut rows = Vec::with_capacity(left_rows.len());
+                let mut right_matched = vec![false; right_rows.len()];
+                for left_row in left_rows {
+                    let key = if term.left_visible {
+                        visible_value_cow(left_tables, &left_row.values, term.left_column)
+                    } else {
+                        std::borrow::Cow::Borrowed(
+                            left_row
+                                .values
+                                .get(term.left_column)
+                                .unwrap_or(&Value::Null),
+                        )
+                    };
+                    let candidate_indices = match key.as_ref() {
+                        Value::Integer(i) => index.get(i).map_or(&[][..], Vec::as_slice),
+                        _ => &[][..],
+                    };
+                    let mut matched = false;
+                    for &right_index in candidate_indices {
+                        push_joined_row(&mut rows, left_row, &right_rows[right_index]);
+                        matched = true;
+                        right_matched[right_index] = true;
+                    }
+                    if !matched && is_left {
+                        push_left_unmatched(&mut rows, left_row, right_width, right_table_count);
+                    }
+                }
+                if is_right {
+                    for (right_index, right_row) in right_rows.iter().enumerate() {
+                        if right_matched[right_index] {
+                            continue;
+                        }
+                        push_right_unmatched(&mut rows, right_row, left_width, left_table_count);
+                    }
+                }
+                return rows;
+            }
+        }
+        // Fall through to generic path when non-integer values are present.
+    }
+
+    if terms.len() == 1 {
+        let term = &terms[0];
+        let mut index: HashMap<JoinKeyPart, Vec<usize>> = HashMap::with_capacity(right_rows.len());
+        for (right_index, right_row) in right_rows.iter().enumerate() {
+            let value = if term.right_visible {
+                visible_value_cow(right_tables, &right_row.values, term.right_column)
+            } else {
+                std::borrow::Cow::Borrowed(
+                    right_row
+                        .values
+                        .get(term.right_column)
+                        .unwrap_or(&Value::Null),
+                )
+            };
+            let key = match term.right_conversion {
+                Some(conv) => {
+                    let value = eval::apply_optional_affinity(value.into_owned(), Some(conv));
+                    hash_join_key_part(&value, term.collation)
+                }
+                None => hash_join_key_part(value.as_ref(), term.collation),
+            };
+            if let Some(key) = key {
+                index.entry(key).or_default().push(right_index);
+            }
+        }
+
+        let mut rows = Vec::with_capacity(left_rows.len());
+        let mut right_matched = vec![false; right_rows.len()];
+        for left_row in left_rows {
+            let value = if term.left_visible {
+                visible_value_cow(left_tables, &left_row.values, term.left_column)
+            } else {
+                std::borrow::Cow::Borrowed(
+                    left_row.values.get(term.left_column).unwrap_or(&Value::Null),
+                )
+            };
+            let key = match term.left_conversion {
+                Some(conv) => {
+                    let value = eval::apply_optional_affinity(value.into_owned(), Some(conv));
+                    hash_join_key_part(&value, term.collation)
+                }
+                None => hash_join_key_part(value.as_ref(), term.collation),
+            };
+            let candidate_indices = key
+                .and_then(|key| index.get(&key))
+                .map_or(&[][..], Vec::as_slice);
+            let mut matched = false;
+            for &right_index in candidate_indices {
+                push_joined_row(&mut rows, left_row, &right_rows[right_index]);
+                matched = true;
+                right_matched[right_index] = true;
+            }
+            if !matched && is_left {
+                push_left_unmatched(&mut rows, left_row, right_width, right_table_count);
+            }
+        }
+        if is_right {
+            for (right_index, right_row) in right_rows.iter().enumerate() {
+                if right_matched[right_index] {
+                    continue;
+                }
+                push_right_unmatched(&mut rows, right_row, left_width, left_table_count);
+            }
+        }
+        return rows;
+    }
+
     let mut index: HashMap<Vec<JoinKeyPart>, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     for (right_index, right_row) in right_rows.iter().enumerate() {
         if let Some(key) = row_hash_key(right_row, terms, JoinKeySide::Right, right_tables) {
@@ -1128,7 +1375,7 @@ fn run_hash_join(
         }
     }
 
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(left_rows.len());
     let mut right_matched = vec![false; right_rows.len()];
     for left_row in left_rows {
         let candidate_indices = row_hash_key(left_row, terms, JoinKeySide::Left, left_tables)
@@ -1136,21 +1383,12 @@ fn run_hash_join(
             .map_or(&[][..], Vec::as_slice);
         let mut matched = false;
         for &right_index in candidate_indices {
-            let right_row = &right_rows[right_index];
-            let mut values = left_row.values.clone();
-            values.extend(right_row.values.iter().cloned());
-            let mut rowids = left_row.rowids.clone();
-            rowids.extend(right_row.rowids.iter().copied());
-            rows.push(SourceRow { values, rowids });
+            push_joined_row(&mut rows, left_row, &right_rows[right_index]);
             matched = true;
             right_matched[right_index] = true;
         }
         if !matched && is_left {
-            let mut values = left_row.values.clone();
-            values.extend(std::iter::repeat_n(Value::Null, right_width));
-            let mut rowids = left_row.rowids.clone();
-            rowids.extend(std::iter::repeat_n(None, right_table_count));
-            rows.push(SourceRow { values, rowids });
+            push_left_unmatched(&mut rows, left_row, right_width, right_table_count);
         }
     }
     if is_right {
@@ -1158,11 +1396,7 @@ fn run_hash_join(
             if right_matched[right_index] {
                 continue;
             }
-            let mut values = vec![Value::Null; left_width];
-            values.extend(right_row.values.iter().cloned());
-            let mut rowids = vec![None; left_table_count];
-            rowids.extend(right_row.rowids.iter().copied());
-            rows.push(SourceRow { values, rowids });
+            push_right_unmatched(&mut rows, right_row, left_width, left_table_count);
         }
     }
     rows
@@ -1216,10 +1450,12 @@ pub(in crate::exec) fn join(
     for left_row in &left.rows {
         let mut matched = false;
         for (right_index, right_row) in right.rows.iter().enumerate() {
-            let mut values = left_row.values.clone();
+            let mut values = Vec::with_capacity(left_row.values.len() + right_row.values.len());
+            values.extend(left_row.values.iter().cloned());
             values.extend(right_row.values.iter().cloned());
-            let mut rowids = left_row.rowids.clone();
-            rowids.extend(right_row.rowids.iter().copied());
+            let mut rowids = Vec::with_capacity(left_row.rowids.len() + right_row.rowids.len());
+            rowids.extend_from_slice(&left_row.rowids);
+            rowids.extend_from_slice(&right_row.rowids);
             let candidate = SourceRow { values, rowids };
 
             let keep = if let Some(on) = &on {
@@ -1238,9 +1474,11 @@ pub(in crate::exec) fn join(
             rows.push(candidate);
         }
         if !matched && matches!(table_ref.join, JoinKind::Left | JoinKind::Full) {
-            let mut values = left_row.values.clone();
+            let mut values = Vec::with_capacity(left_row.values.len() + right_width);
+            values.extend(left_row.values.iter().cloned());
             values.extend(std::iter::repeat_n(Value::Null, right_width));
-            let mut rowids = left_row.rowids.clone();
+            let mut rowids = Vec::with_capacity(left_row.rowids.len() + right_table_count);
+            rowids.extend_from_slice(&left_row.rowids);
             rowids.extend(std::iter::repeat_n(None, right_table_count));
             rows.push(SourceRow { values, rowids });
         }
@@ -1250,10 +1488,12 @@ pub(in crate::exec) fn join(
             if right_matched[right_index] {
                 continue;
             }
-            let mut values = vec![Value::Null; left_width];
+            let mut values = Vec::with_capacity(left_width + right_row.values.len());
+            values.extend(std::iter::repeat_n(Value::Null, left_width));
             values.extend(right_row.values.iter().cloned());
-            let mut rowids = vec![None; left_table_count];
-            rowids.extend(right_row.rowids.iter().copied());
+            let mut rowids = Vec::with_capacity(left_table_count + right_row.rowids.len());
+            rowids.extend(std::iter::repeat_n(None, left_table_count));
+            rowids.extend_from_slice(&right_row.rowids);
             rows.push(SourceRow { values, rowids });
         }
     }

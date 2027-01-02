@@ -184,8 +184,6 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let sources = conflict_sources(&targets, &indexes);
     let action = insert.conflict.unwrap_or(ConflictAction::Abort);
 
-    let input_rows = insert_input_rows(pager, insert, target_indices.len())?;
-
     let direct_map = target_indices.len() == def.columns.len()
         && target_indices
             .iter()
@@ -205,27 +203,35 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
                 }
                 match target_indices.get(ti) {
                     Some(InsertTarget::Column(j)) if *j == i => ti += 1,
-                    _ => { ok = false; break; }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
                 }
             }
             ok && ti == target_indices.len()
         };
 
-    // Pre-compute default values once; they are table-level and do not change per row.
-    // Not needed when the input maps directly to all columns in order.
-    let precomputed_defaults = if direct_map {
-        Vec::new()
-    } else {
-        default_values(&def)?
-    };
     let has_generated = def.columns.iter().any(|column| column.generated.is_some());
 
-    // Pre-allocate assigned vector; reset with fill(false) each row instead of reallocating.
-    // Not needed on the direct-map path.
-    let mut assigned = if direct_map {
-        Vec::new()
-    } else {
-        vec![false; def.columns.len()]
+    // Preserve historical side-effect order: materialize/validate INSERT inputs
+    // (SELECT execution or VALUES evaluation) before trigger/autoinc reads.
+    let mut input_rows = match &insert.source {
+        InsertSource::Select(query) => {
+            let result = execute_query(pager, query)?;
+            if result.columns.len() != target_indices.len() {
+                return Err(width_error(
+                    &insert_target_name(insert),
+                    target_indices.len(),
+                    result.columns.len(),
+                    !insert.columns.is_empty(),
+                ));
+            }
+            result.rows
+        }
+        InsertSource::Values(_) | InsertSource::DefaultValues => {
+            insert_input_rows(pager, insert, target_indices.len())?
+        }
     };
 
     let event = TriggerEvent::Insert;
@@ -260,6 +266,137 @@ pub(in crate::exec) fn execute_insert(pager: &mut Pager, insert: &Insert) -> Res
     let has_change_hooks = pager.has_change_hooks();
     let autoincrement = def.autoincrement;
     let any_non_blob_affinity = affinities.iter().any(|a| *a != Affinity::Blob);
+
+    if simple_insert_fast_path && !has_change_hooks && matches!(insert.source, InsertSource::Select(_)) {
+        if direct_map && alias_index.is_none() {
+            for mut values in input_rows.drain(..) {
+                if any_non_blob_affinity {
+                    for (index, value) in values.iter_mut().enumerate() {
+                        let affinity = affinities[index];
+                        if affinity_needs_apply(value, affinity) {
+                            *value = value.apply_affinity(affinity);
+                        }
+                    }
+                }
+                let rowid = allocator.candidate(pager, root)?;
+                encode_stored_into(
+                    &values,
+                    &insert_layout,
+                    text_encoding,
+                    &mut insert_serial_scratch,
+                    &mut insert_record_buf,
+                );
+                BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                    pager,
+                    root,
+                    rowid,
+                    &insert_record_buf,
+                    &mut append_hint,
+                    &mut append_hint_page_valid,
+                    &mut append_hint_dirty,
+                    &mut append_leaf_state,
+                    &mut append_cell_buf,
+                    &mut append_page_buf,
+                )?;
+                if !autoincrement {
+                    allocator.commit(rowid);
+                }
+                eval::record_row_change();
+                eval::record_last_insert(rowid);
+            }
+            BtreeWriter::flush_deferred_append_hint_page(
+                pager,
+                &append_hint,
+                append_hint_page_valid,
+                &mut append_hint_dirty,
+                &append_page_buf,
+            )?;
+            finish(pager)?;
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
+
+        if direct_map_omit_rowid_alias {
+            let alias_col = alias_index.expect("checked by direct_map_omit_rowid_alias");
+            let mut full = vec![Value::Null; def.columns.len()];
+            for mut row in input_rows.drain(..) {
+                let mut src = 0usize;
+                for (i, slot) in full.iter_mut().enumerate() {
+                    if i == alias_col {
+                        *slot = Value::Null;
+                    } else {
+                        // Width was validated against target_indices; this is in-bounds.
+                        *slot = std::mem::replace(&mut row[src], Value::Null);
+                        src += 1;
+                    }
+                }
+                if any_non_blob_affinity {
+                    for (index, value) in full.iter_mut().enumerate() {
+                        let affinity = affinities[index];
+                        if affinity_needs_apply(value, affinity) {
+                            *value = value.apply_affinity(affinity);
+                        }
+                    }
+                }
+                let rowid = allocator.candidate(pager, root)?;
+                // For rowid-alias tables the alias column is stored as NULL in the record.
+                encode_stored_into(
+                    &full,
+                    &insert_layout,
+                    text_encoding,
+                    &mut insert_serial_scratch,
+                    &mut insert_record_buf,
+                );
+                BtreeWriter::append_row_with_hint_buf_cached_deferred_with_state(
+                    pager,
+                    root,
+                    rowid,
+                    &insert_record_buf,
+                    &mut append_hint,
+                    &mut append_hint_page_valid,
+                    &mut append_hint_dirty,
+                    &mut append_leaf_state,
+                    &mut append_cell_buf,
+                    &mut append_page_buf,
+                )?;
+                if !autoincrement {
+                    allocator.commit(rowid);
+                }
+                eval::record_row_change();
+                eval::record_last_insert(rowid);
+            }
+            BtreeWriter::flush_deferred_append_hint_page(
+                pager,
+                &append_hint,
+                append_hint_page_valid,
+                &mut append_hint_dirty,
+                &append_page_buf,
+            )?;
+            finish(pager)?;
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
+    }
+
+    // Pre-compute default values once; they are table-level and do not change per row.
+    // Not needed when the input maps directly to all columns in order.
+    let precomputed_defaults = if direct_map {
+        Vec::new()
+    } else {
+        default_values(&def)?
+    };
+
+    // Pre-allocate assigned vector; reset with fill(false) each row instead of reallocating.
+    // Not needed on the direct-map path.
+    let mut assigned = if direct_map {
+        Vec::new()
+    } else {
+        vec![false; def.columns.len()]
+    };
 
     if simple_insert_fast_path && direct_map && alias_index.is_none() && !has_change_hooks {
         for row in input_rows {

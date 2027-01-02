@@ -1190,17 +1190,27 @@ impl<'p> Cursor<'p> {
         loop {
             if let Some(cells) = self.table_cells.as_deref() {
                 let remaining = &cells[self.table_index..];
+                // Fast path: the whole rest of this leaf is within range.
+                match remaining.last() {
+                    Some(last) if last.rowid <= end => {
+                        count = count.saturating_add(remaining.len() as i64);
+                        self.table_page = None;
+                        self.table_cells = None;
+                        self.table_index = 0;
+                        continue;
+                    }
+                    None => {
+                        self.table_page = None;
+                        self.table_cells = None;
+                        self.table_index = 0;
+                        continue;
+                    }
+                    Some(_) => {}
+                }
                 let matched = remaining.partition_point(|cell| cell.rowid <= end);
                 count = count.saturating_add(matched as i64);
                 self.table_index += matched;
-                if self.table_index < cells.len() {
-                    return Ok(count);
-                }
-                self.table_page = None;
-                self.table_cells = None;
-                self.table_index = 0;
-                self.stack.pop();
-                continue;
+                return Ok(count);
             }
             let child = match self.stack.last_mut() {
                 None => return Ok(count),
@@ -1237,57 +1247,55 @@ impl<'p> Cursor<'p> {
             // Fast path for the current validated table leaf: the cell
             // metadata and its payload offset were computed once when the
             // page was validated.
-            let cell_info = self
-                .table_cells
-                .as_deref()
-                .and_then(|cells| cells.get(self.table_index).copied());
-            if let Some(cell_info) = cell_info {
-                self.table_index += 1;
-                let Some(table_page) = self.table_page.as_ref() else {
-                    return Some(Err(Error::InvalidDatabase(
-                        "table leaf cursor state is inconsistent",
-                    )));
-                };
-                let page_bytes = table_page.as_slice();
-                let data_offset = cell_info.data_offset();
-                let payload_len = cell_info.payload_len();
-                if payload_len <= self.max_local
-                    && let Some(payload) = page_bytes.get(data_offset..data_offset + payload_len)
-                {
-                    return Some(Ok((cell_info.rowid, Cow::Borrowed(payload))));
-                }
-                // Sentinel means the real length did not fit in u32; fall back to
-                // the header-parsing path which re-reads it.
-                if payload_len == u32::MAX as usize {
-                    let start = data_offset - cell_info.header_len();
-                    let Some(cell_bytes) = page_bytes.get(start..) else {
+            if let Some(cells) = self.table_cells.as_deref() {
+                let idx = self.table_index;
+                if idx < cells.len() {
+                    let cell_info = cells[idx];
+                    self.table_index = idx + 1;
+                    let Some(table_page) = self.table_page.as_ref() else {
+                        return Some(Err(Error::InvalidDatabase(
+                            "table leaf cursor state is inconsistent",
+                        )));
+                    };
+                    let page_bytes = table_page.as_slice();
+                    let data_offset = cell_info.data_offset();
+                    let payload_len = cell_info.payload_len();
+                    if payload_len <= self.max_local
+                        && let Some(payload) =
+                            page_bytes.get(data_offset..data_offset + payload_len)
+                    {
+                        return Some(Ok((cell_info.rowid, Cow::Borrowed(payload))));
+                    }
+                    // Sentinel means the real length did not fit in u32; fall back to
+                    // the header-parsing path which re-reads it.
+                    if payload_len == u32::MAX as usize {
+                        let start = data_offset - cell_info.header_len();
+                        let Some(cell_bytes) = page_bytes.get(start..) else {
+                            return Some(Err(Error::InvalidDatabase(
+                                "cell pointer out of range",
+                            )));
+                        };
+                        return Some(read_table_leaf_cell_ref(
+                            self.pager,
+                            self.usable,
+                            self.max_local,
+                            cell_bytes,
+                        ));
+                    }
+                    let local = local_payload_size(self.usable, payload_len);
+                    let Some(data) = page_bytes.get(data_offset..) else {
                         return Some(Err(Error::InvalidDatabase(
                             "cell pointer out of range",
                         )));
                     };
-                    return Some(read_table_leaf_cell_ref(
-                        self.pager,
-                        self.usable,
-                        self.max_local,
-                        cell_bytes,
-                    ));
+                    return Some(
+                        assemble_payload_ref(self.pager, self.usable, data, payload_len, local)
+                            .map(|payload| (cell_info.rowid, payload)),
+                    );
                 }
-                let local = local_payload_size(self.usable, payload_len);
-                let Some(data) = page_bytes.get(data_offset..) else {
-                    return Some(Err(Error::InvalidDatabase(
-                        "cell pointer out of range",
-                    )));
-                };
-                return Some(
-                    assemble_payload_ref(self.pager, self.usable, data, payload_len, local)
-                        .map(|payload| (cell_info.rowid, payload)),
-                );
-            }
-            if self.table_cells.is_some() {
                 self.table_page = None;
                 self.table_cells = None;
                 self.table_index = 0;
-                self.stack.pop();
                 continue;
             }
 
@@ -1487,30 +1495,10 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
             validate_page(&page, pgno, header, self.usable)?;
             None
         };
-        let frame = if header.kind == self.kind.leaf() {
-            if let Some(cells) = table_cells {
-                self.table_page = Some(page.clone());
-                self.table_cells = Some(cells);
-                self.table_index = 0;
+        if header.kind == self.kind.leaf() {
+            if !self.visited.insert(pgno) {
+                return Err(Error::InvalidDatabase("b-tree page referenced twice"));
             }
-            Frame::Leaf {
-                page,
-                header,
-                cell: 0,
-            }
-        } else if header.kind == self.kind.interior() {
-            Frame::Interior {
-                page,
-                header,
-                next: 0,
-            }
-        } else {
-            return Err(Error::InvalidDatabase("mismatched b-tree page kind"));
-        };
-        if !self.visited.insert(pgno) {
-            return Err(Error::InvalidDatabase("b-tree page referenced twice"));
-        }
-        if matches!(frame, Frame::Leaf { .. }) {
             let depth = self.stack.len() + 1;
             match self.leaf_depth {
                 Some(expected) if expected != depth => {
@@ -1521,9 +1509,31 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
                 Some(_) => {}
                 None => self.leaf_depth = Some(depth),
             }
+            if let Some(cells) = table_cells {
+                self.table_page = Some(page);
+                self.table_cells = Some(cells);
+                self.table_index = 0;
+                return Ok(());
+            }
+            self.stack.push(Frame::Leaf {
+                page,
+                header,
+                cell: 0,
+            });
+            return Ok(());
         }
-        self.stack.push(frame);
-        Ok(())
+        if header.kind == self.kind.interior() {
+            if !self.visited.insert(pgno) {
+                return Err(Error::InvalidDatabase("b-tree page referenced twice"));
+            }
+            self.stack.push(Frame::Interior {
+                page,
+                header,
+                next: 0,
+            });
+            return Ok(());
+        }
+        Err(Error::InvalidDatabase("mismatched b-tree page kind"))
     }
 
     /// Descends to the first cell `>= probe`, leaving the stack positioned
@@ -1572,11 +1582,12 @@ fn interior_index_step(frame: &mut Frame) -> Result<Step> {
                     )?
                 };
                 if let Some(cells) = table_cells {
-                    self.table_page = Some(page.clone());
+                    self.table_page = Some(page);
                     self.table_cells = Some(cells);
                     // The fast table-leaf path starts at the first cell whose
                     // key is not less than the probe, not at cell zero.
                     self.table_index = cell;
+                    return Ok(());
                 }
                 self.stack.push(Frame::Leaf { page, header, cell });
                 return Ok(());

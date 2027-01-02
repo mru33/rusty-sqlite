@@ -1161,6 +1161,7 @@ impl<'p> BtreeWriter<'p> {
     ///
     /// Stops before a deletion requiring rebalancing. If the first deletion
     /// requires it, the ordinary structural delete handles that row instead.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn delete_rowid_batch(&mut self, rowids: &[i64]) -> Result<usize> {
         if self.kind != TreeKind::Table || rowids.is_empty() {
             return Err(Error::InvalidDatabase("invalid table delete batch"));
@@ -1171,69 +1172,118 @@ impl<'p> BtreeWriter<'p> {
         if header.kind != PAGE_LEAF_TABLE {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
-        let mut cells = Vec::with_capacity(header.n_cells);
+
+        // Collect cell extents once (ptr,len) and total content size.
+        let mut cells: Vec<(usize, usize)> = Vec::with_capacity(header.n_cells);
+        let mut total_content = 0usize;
         for index in 0..header.n_cells {
             let pointer = header.cell_pointer(&page, index)?;
             let cell = page
                 .get(pointer..)
                 .ok_or(Error::InvalidDatabase("cell out of range"))?;
-            let len = cell_len(self.kind, cell, false, usable)?;
-            cells.push(
-                cell.get(..len)
-                    .ok_or(Error::InvalidDatabase("cell out of range"))?,
-            );
+            let len = table_leaf_cell_len(cell, usable)?;
+            let end = pointer
+                .checked_add(len)
+                .ok_or(Error::InvalidDatabase("cell too large"))?;
+            if end > page.len() {
+                return Err(Error::InvalidDatabase("cell out of range"));
+            }
+            total_content += cell_space_len(len);
+            cells.push((pointer, len));
         }
-        let mut used = (if path.leaf == 1 { 100 } else { 0 })
-            + 8
-            + cells.len() * 2
-            + cells.iter().map(|cell| cell_space(cell)).sum::<usize>();
-        let mut remaining = cells.len();
-        let mut removed = Vec::new();
-        for (index, cell) in cells.iter().enumerate() {
-            if removed.len() == rowids.len() {
+
+        // Binary search for the first rowid.
+        let mut lo = 0usize;
+        let mut hi = cells.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (ptr, _len) = cells[mid];
+            let cell = &page[ptr..];
+            let (_payload_len, payload_len_len) = read_varint_fast(cell)?;
+            let (rid, _) = read_varint_fast(
+                cell.get(payload_len_len..)
+                    .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+            )?;
+            if rid.cast_signed() < rowids[0] {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start = lo;
+        if start >= cells.len() {
+            return Err(Error::InvalidDatabase("missing rowid in delete batch"));
+        }
+
+        // Determine contiguous removable span.
+        let mut remove_count = 0usize;
+        let mut removed_content = 0usize;
+        while remove_count < rowids.len() {
+            let idx = start + remove_count;
+            if idx >= cells.len() {
+                // Remaining rowids are not in this leaf.
                 break;
             }
-            let CellKey::Rowid(rowid) = cell_key(self.kind, cell, false, usable)? else {
-                return Err(Error::InvalidDatabase("expected table rowid"));
-            };
-            match rowid.cmp(&rowids[removed.len()]) {
-                Ordering::Less => continue,
-                Ordering::Greater => {
+            let (ptr, len) = cells[idx];
+            let cell = &page[ptr..ptr + len];
+            let (_payload_len, payload_len_len) = read_varint_fast(cell)?;
+            let (rid, _) = read_varint_fast(
+                cell.get(payload_len_len..)
+                    .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+            )?;
+            match rid.cast_signed().cmp(&rowids[remove_count]) {
+                Ordering::Less | Ordering::Greater => {
                     return Err(Error::InvalidDatabase("missing rowid in delete batch"));
                 }
                 Ordering::Equal => {}
             }
-            let next_used = used - 2 - cell_space(cell);
-            let next_remaining = remaining - 1;
-            if path.leaf != self.root
-                && (next_remaining == 0 || next_used * 2 < usable as usize)
-            {
+
+            let next_remaining = header.n_cells - (remove_count + 1);
+            let next_removed_content = removed_content + cell_space_len(len);
+            let next_used = (if path.leaf == 1 { 100 } else { 0 }) + 8
+                + next_remaining * 2
+                + (total_content - next_removed_content);
+            if path.leaf != self.root && (next_remaining == 0 || next_used * 2 < usable as usize) {
                 break;
             }
-            used = next_used;
-            remaining = next_remaining;
-            removed.push(index);
+            removed_content = next_removed_content;
+            remove_count += 1;
         }
-        if removed.is_empty() {
+
+        if remove_count == 0 {
             self.pager.exec_check()?;
             if !self.delete_key(CellKey::Rowid(rowids[0]))? {
                 return Err(Error::InvalidDatabase("missing rowid in delete batch"));
             }
             return Ok(1);
         }
-        let mut survivors = Vec::with_capacity(remaining);
-        let mut removed_iter = removed.iter().copied().peekable();
-        for (index, cell) in cells.into_iter().enumerate() {
-            if removed_iter.peek() == Some(&index) {
-                self.pager.exec_check()?;
-                self.free_cell_overflow(cell)?;
-                removed_iter.next();
-            } else {
-                survivors.push(cell);
-            }
+
+        // Free overflow chains for removed cells, then rebuild without them.
+        for i in 0..remove_count {
+            let (ptr, len) = cells[start + i];
+            let cell = page
+                .get(ptr..ptr + len)
+                .ok_or(Error::InvalidDatabase("cell out of range"))?;
+            self.pager.exec_check()?;
+            self.free_cell_overflow(cell)?;
+        }
+
+        let remaining = header.n_cells - remove_count;
+        let mut survivors: Vec<&[u8]> = Vec::with_capacity(remaining);
+        for &(ptr, len) in &cells[..start] {
+            survivors.push(
+                page.get(ptr..ptr + len)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?,
+            );
+        }
+        for &(ptr, len) in &cells[start + remove_count..] {
+            survivors.push(
+                page.get(ptr..ptr + len)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?,
+            );
         }
         self.write_cells_impl(path.leaf, PAGE_LEAF_TABLE, &survivors, None)?;
-        Ok(removed.len())
+        Ok(remove_count)
     }
 
     /// Hinted delete for an existing table rowid.
@@ -1302,7 +1352,7 @@ impl<'p> BtreeWriter<'p> {
                             *hint = Some(leaf_pgno);
                             // Rebuilt page image is kept in page_buf for sequential deletes.
                             *hint_page_valid = true;
-                            *deferred_dirty = false;
+                            *deferred_dirty = true;
                             return Ok(true);
                         }
                         Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback) => {
@@ -1364,7 +1414,7 @@ impl<'p> BtreeWriter<'p> {
                         Ok(LeafRowidDeleteOutcome::Deleted) => {
                             *hint = Some(leaf_pgno);
                             *hint_page_valid = true;
-                            *deferred_dirty = false;
+                            *deferred_dirty = true;
                             return Ok(true);
                         }
                         Ok(LeafRowidDeleteOutcome::NeedsStructuralFallback) => {
@@ -1413,7 +1463,7 @@ impl<'p> BtreeWriter<'p> {
                 *hint = Some(path.leaf);
                 *page_buf = page;
                 *hint_page_valid = true;
-                *deferred_dirty = false;
+                *deferred_dirty = true;
                 Ok(true)
             }
             Ok(LeafRowidDeleteOutcome::NotFound) => {
@@ -1535,7 +1585,6 @@ impl<'p> BtreeWriter<'p> {
             }
             self.rebuild_page_image(leaf, self.kind.leaf(), &survivors, None)?
         };
-        self.pager.write_page(leaf, &new_page)?;
         *page_buf = new_page;
         Ok(LeafRowidDeleteOutcome::Deleted)
     }
