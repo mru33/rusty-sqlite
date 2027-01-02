@@ -619,6 +619,7 @@ pub struct BtreeWriter<'p> {
     key_info: KeyInfo,
 }
 
+#[allow(dead_code)]
 impl<'p> BtreeWriter<'p> {
     /// Creates a writer for a table b-tree.
     pub fn table(pager: &'p mut Pager, root: u32) -> Self {
@@ -1161,31 +1162,262 @@ impl<'p> BtreeWriter<'p> {
     ///
     /// Stops before a deletion requiring rebalancing. If the first deletion
     /// requires it, the ordinary structural delete handles that row instead.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn delete_rowid_batch(&mut self, rowids: &[i64]) -> Result<usize> {
+        let mut hint = None;
+        let mut hint_page_valid = false;
+        let mut deferred_dirty = false;
+        let mut page_buf = Vec::new();
+        let res = self.delete_rowid_batch_with_hint_buf(
+            rowids,
+            &mut hint,
+            &mut hint_page_valid,
+            &mut deferred_dirty,
+            &mut page_buf,
+        );
+        let _ = Self::flush_deferred_append_hint_page_buf(
+            self.pager,
+            &hint,
+            &mut hint_page_valid,
+            &mut deferred_dirty,
+            &mut page_buf,
+        );
+        res
+    }
+
+    /// Like [`Self::delete_rowid_batch`], but keeps leaf hint/buffer state
+    /// across batches for contiguous ranges.
+    ///
+    /// On a successful non-structural batch delete the target leaf page is left
+    /// rebuilt in `page_buf` with `deferred_dirty` set, avoiding an immediate
+    /// pager write and allowing the next batch on the same leaf to continue
+    /// without root descent or a pager read. Call
+    /// [`Self::flush_deferred_append_hint_page_buf`] before commit or before
+    /// any operation that reads this page through the pager outside this
+    /// protocol.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn delete_rowid_batch_with_hint_buf(
+        &mut self,
+        rowids: &[i64],
+        hint: &mut Option<u32>,
+        hint_page_valid: &mut bool,
+        deferred_dirty: &mut bool,
+        page_buf: &mut Vec<u8>,
+    ) -> Result<usize> {
         if self.kind != TreeKind::Table || rowids.is_empty() {
             return Err(Error::InvalidDatabase("invalid table delete batch"));
         }
         let usable = self.pager.header().usable_size();
-        let (path, page) = self.find_leaf_for(CellKey::Rowid(rowids[0]))?;
+        let page_size = self.pager.header().page_size as usize;
+
+        if let Some(leaf_pgno) = *hint {
+            if *hint_page_valid && page_buf.len() == page_size {
+                if let Ok(header) = PageHeader::parse(page_buf, leaf_pgno)
+                    && header.kind == PAGE_LEAF_TABLE
+                {
+                    match self.try_delete_rowid_batch_on_leaf_page(
+                        leaf_pgno,
+                        page_buf,
+                        &header,
+                        rowids,
+                        usable,
+                    ) {
+                        Ok(Some(count)) if count > 0 => {
+                            *hint = Some(leaf_pgno);
+                            *hint_page_valid = true;
+                            *deferred_dirty = true;
+                            return Ok(count);
+                        }
+                        Ok(Some(0)) => {
+                            // First rowid is here but needs structural fallback.
+                            Self::flush_deferred_append_hint_page_buf(
+                                self.pager,
+                                hint,
+                                hint_page_valid,
+                                deferred_dirty,
+                                page_buf,
+                            )?;
+                            *hint = Some(leaf_pgno);
+                            *hint_page_valid = false;
+                            *deferred_dirty = false;
+                            let deleted = self.delete_key(CellKey::Rowid(rowids[0]))?;
+                            if !deleted {
+                                return Err(Error::InvalidDatabase("missing rowid in delete batch"));
+                            }
+                            *hint = None;
+                            return Ok(1);
+                        }
+                        Ok(None | Some(_)) => {
+                            // Not present on this hinted leaf. Flush and fall back below.
+                        }
+                        Err(e) => {
+                            let _ = Self::flush_deferred_append_hint_page_buf(
+                                self.pager,
+                                hint,
+                                hint_page_valid,
+                                deferred_dirty,
+                                page_buf,
+                            );
+                            return Err(e);
+                        }
+                    }
+                }
+                Self::flush_deferred_append_hint_page_buf(
+                    self.pager,
+                    hint,
+                    hint_page_valid,
+                    deferred_dirty,
+                    page_buf,
+                )?;
+                *hint_page_valid = false;
+            } else {
+                Self::flush_deferred_append_hint_page_buf(
+                    self.pager,
+                    hint,
+                    hint_page_valid,
+                    deferred_dirty,
+                    page_buf,
+                )?;
+                *hint_page_valid = false;
+                if self.pager.read_page_into(leaf_pgno, page_buf).is_ok()
+                    && let Ok(header) = PageHeader::parse(page_buf, leaf_pgno)
+                    && header.kind == PAGE_LEAF_TABLE
+                {
+                        match self.try_delete_rowid_batch_on_leaf_page(
+                            leaf_pgno,
+                            page_buf,
+                            &header,
+                            rowids,
+                            usable,
+                        ) {
+                            Ok(Some(count)) if count > 0 => {
+                                *hint = Some(leaf_pgno);
+                                *hint_page_valid = true;
+                                *deferred_dirty = true;
+                                return Ok(count);
+                            }
+                            Ok(Some(0)) => {
+                                *hint = Some(leaf_pgno);
+                                *hint_page_valid = false;
+                                *deferred_dirty = false;
+                                let deleted = self.delete_key(CellKey::Rowid(rowids[0]))?;
+                                if !deleted {
+                                    return Err(Error::InvalidDatabase("missing rowid in delete batch"));
+                                }
+                                *hint = None;
+                                return Ok(1);
+                            }
+                            Ok(None | Some(_)) => {
+                                // Fall through to normal descent/structural fallback.
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                *hint_page_valid = false;
+            }
+        } else {
+            Self::flush_deferred_append_hint_page_buf(
+                self.pager,
+                hint,
+                hint_page_valid,
+                deferred_dirty,
+                page_buf,
+            )?;
+            *hint_page_valid = false;
+        }
+
+        // Normal descent fallback. Ensure any deferred hinted page is flushed first.
+        Self::flush_deferred_append_hint_page_buf(
+            self.pager,
+            hint,
+            hint_page_valid,
+            deferred_dirty,
+            page_buf,
+        )?;
+        *hint_page_valid = false;
+        *deferred_dirty = false;
+
+        let (path, mut page) = self.find_leaf_for(CellKey::Rowid(rowids[0]))?;
         let header = PageHeader::parse(&page, path.leaf)?;
         if header.kind != PAGE_LEAF_TABLE {
             return Err(Error::InvalidDatabase("expected a leaf page"));
         }
 
+        match self.try_delete_rowid_batch_on_leaf_page(
+            path.leaf,
+            &mut page,
+            &header,
+            rowids,
+            usable,
+        )? {
+            Some(count) if count > 0 => {
+                *hint = Some(path.leaf);
+                *page_buf = page;
+                *hint_page_valid = true;
+                *deferred_dirty = true;
+                Ok(count)
+            }
+            Some(0) => {
+                // First rowid is on this leaf but requires structural fallback.
+                *hint = Some(path.leaf);
+                *page_buf = page;
+                *hint_page_valid = true;
+                *deferred_dirty = false;
+                let deleted = self.delete_key(CellKey::Rowid(rowids[0]))?;
+                if !deleted {
+                    return Err(Error::InvalidDatabase("missing rowid in delete batch"));
+                }
+                *hint = None;
+                *hint_page_valid = false;
+                *deferred_dirty = false;
+                Ok(1)
+            }
+            None | Some(_) => {
+                // Missing first rowid on this leaf (should be rare/corrupt case) - use normal path.
+                *hint = Some(path.leaf);
+                *page_buf = page;
+                *hint_page_valid = true;
+                *deferred_dirty = false;
+                let deleted = self.delete_key(CellKey::Rowid(rowids[0]))?;
+                if !deleted {
+                    return Err(Error::InvalidDatabase("missing rowid in delete batch"));
+                }
+                *hint = None;
+                *hint_page_valid = false;
+                *deferred_dirty = false;
+                Ok(1)
+            }
+        }
+    }
+
+    /// Tries to delete a contiguous prefix of `rowids` from a single leaf page.
+    ///
+    /// Returns `Ok(Some(n))` when `n > 0` rowids were removed and the rebuilt
+    /// page image was written into `page_buf` (caller is responsible for
+    /// persisting/deferring). Returns `Ok(Some(0))` when the first rowid is on
+    /// this leaf but deleting it requires structural rebalancing. Returns
+    /// `Ok(None)` when the first rowid is not on this leaf.
+    #[allow(clippy::too_many_lines)]
+    fn try_delete_rowid_batch_on_leaf_page(
+        &mut self,
+        leaf: u32,
+        page_buf: &mut Vec<u8>,
+        header: &PageHeader,
+        rowids: &[i64],
+        usable: u32,
+    ) -> Result<Option<usize>> {
         // Collect cell extents once (ptr,len) and total content size.
         let mut cells: Vec<(usize, usize)> = Vec::with_capacity(header.n_cells);
         let mut total_content = 0usize;
         for index in 0..header.n_cells {
-            let pointer = header.cell_pointer(&page, index)?;
-            let cell = page
+            let pointer = header.cell_pointer(page_buf, index)?;
+            let cell = page_buf
                 .get(pointer..)
                 .ok_or(Error::InvalidDatabase("cell out of range"))?;
             let len = table_leaf_cell_len(cell, usable)?;
             let end = pointer
                 .checked_add(len)
                 .ok_or(Error::InvalidDatabase("cell too large"))?;
-            if end > page.len() {
+            if end > page_buf.len() {
                 return Err(Error::InvalidDatabase("cell out of range"));
             }
             total_content += cell_space_len(len);
@@ -1198,7 +1430,7 @@ impl<'p> BtreeWriter<'p> {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let (ptr, _len) = cells[mid];
-            let cell = &page[ptr..];
+            let cell = &page_buf[ptr..];
             let (_payload_len, payload_len_len) = read_varint_fast(cell)?;
             let (rid, _) = read_varint_fast(
                 cell.get(payload_len_len..)
@@ -1212,7 +1444,7 @@ impl<'p> BtreeWriter<'p> {
         }
         let start = lo;
         if start >= cells.len() {
-            return Err(Error::InvalidDatabase("missing rowid in delete batch"));
+            return Ok(None);
         }
 
         // Determine contiguous removable span.
@@ -1225,7 +1457,7 @@ impl<'p> BtreeWriter<'p> {
                 break;
             }
             let (ptr, len) = cells[idx];
-            let cell = &page[ptr..ptr + len];
+            let cell = &page_buf[ptr..ptr + len];
             let (_payload_len, payload_len_len) = read_varint_fast(cell)?;
             let (rid, _) = read_varint_fast(
                 cell.get(payload_len_len..)
@@ -1240,10 +1472,11 @@ impl<'p> BtreeWriter<'p> {
 
             let next_remaining = header.n_cells - (remove_count + 1);
             let next_removed_content = removed_content + cell_space_len(len);
-            let next_used = (if path.leaf == 1 { 100 } else { 0 }) + 8
+            let next_used = (if leaf == 1 { 100 } else { 0 })
+                + 8
                 + next_remaining * 2
                 + (total_content - next_removed_content);
-            if path.leaf != self.root && (next_remaining == 0 || next_used * 2 < usable as usize) {
+            if leaf != self.root && (next_remaining == 0 || next_used * 2 < usable as usize) {
                 break;
             }
             removed_content = next_removed_content;
@@ -1251,17 +1484,24 @@ impl<'p> BtreeWriter<'p> {
         }
 
         if remove_count == 0 {
-            self.pager.exec_check()?;
-            if !self.delete_key(CellKey::Rowid(rowids[0]))? {
-                return Err(Error::InvalidDatabase("missing rowid in delete batch"));
+            // Either first rowid is here but needs structural fallback, or it's missing.
+            let (ptr, len) = cells[start];
+            let cell = &page_buf[ptr..ptr + len];
+            let (_payload_len, payload_len_len) = read_varint_fast(cell)?;
+            let (rid, _) = read_varint_fast(
+                cell.get(payload_len_len..)
+                    .ok_or(Error::InvalidDatabase("truncated leaf cell"))?,
+            )?;
+            if rid.cast_signed() != rowids[0] {
+                return Ok(None);
             }
-            return Ok(1);
+            return Ok(Some(0));
         }
 
         // Free overflow chains for removed cells, then rebuild without them.
         for i in 0..remove_count {
             let (ptr, len) = cells[start + i];
-            let cell = page
+            let cell = page_buf
                 .get(ptr..ptr + len)
                 .ok_or(Error::InvalidDatabase("cell out of range"))?;
             self.pager.exec_check()?;
@@ -1272,18 +1512,27 @@ impl<'p> BtreeWriter<'p> {
         let mut survivors: Vec<&[u8]> = Vec::with_capacity(remaining);
         for &(ptr, len) in &cells[..start] {
             survivors.push(
-                page.get(ptr..ptr + len)
+                page_buf
+                    .get(ptr..ptr + len)
                     .ok_or(Error::InvalidDatabase("cell out of range"))?,
             );
         }
         for &(ptr, len) in &cells[start + remove_count..] {
             survivors.push(
-                page.get(ptr..ptr + len)
+                page_buf
+                    .get(ptr..ptr + len)
                     .ok_or(Error::InvalidDatabase("cell out of range"))?,
             );
         }
-        self.write_cells_impl(path.leaf, PAGE_LEAF_TABLE, &survivors, None)?;
-        Ok(remove_count)
+        let new_page = self.rebuild_page_image_from(
+            leaf,
+            PAGE_LEAF_TABLE,
+            &survivors,
+            None,
+            Some(page_buf.as_slice()),
+        )?;
+        *page_buf = new_page;
+        Ok(Some(remove_count))
     }
 
     /// Hinted delete for an existing table rowid.
@@ -1571,20 +1820,24 @@ impl<'p> BtreeWriter<'p> {
         self.free_cell_overflow(removed)?;
 
         // Rebuild page image while source bytes are still in page_buf.
-        let new_page = {
-            let mut survivors: Vec<&[u8]> = Vec::with_capacity(remaining);
-            for (index, (ptr, len)) in cells.iter().copied().enumerate() {
-                if index == found_index {
-                    continue;
-                }
-                survivors.push(
-                    page_buf
-                        .get(ptr..ptr + len)
-                        .ok_or(Error::InvalidDatabase("cell out of range"))?,
-                );
+        let mut survivors: Vec<&[u8]> = Vec::with_capacity(remaining);
+        for (index, (ptr, len)) in cells.iter().copied().enumerate() {
+            if index == found_index {
+                continue;
             }
-            self.rebuild_page_image(leaf, self.kind.leaf(), &survivors, None)?
-        };
+            survivors.push(
+                page_buf
+                    .get(ptr..ptr + len)
+                    .ok_or(Error::InvalidDatabase("cell out of range"))?,
+            );
+        }
+        let new_page = self.rebuild_page_image_from(
+            leaf,
+            self.kind.leaf(),
+            &survivors,
+            None,
+            Some(page_buf.as_slice()),
+        )?;
         *page_buf = new_page;
         Ok(LeafRowidDeleteOutcome::Deleted)
     }
@@ -2926,7 +3179,7 @@ impl<'p> BtreeWriter<'p> {
         cells: &[T],
         rightmost: Option<u32>,
     ) -> Result<()> {
-        let mut page = self.rebuild_page_image(pgno, kind, cells, rightmost)?;
+        let mut page = self.rebuild_page_image_from(pgno, kind, cells, rightmost, None)?;
         self.pager.write_page_swap(pgno, &mut page)
     }
 
@@ -2936,6 +3189,17 @@ impl<'p> BtreeWriter<'p> {
         kind: u8,
         cells: &[T],
         rightmost: Option<u32>,
+    ) -> Result<Vec<u8>> {
+        self.rebuild_page_image_from(pgno, kind, cells, rightmost, None)
+    }
+
+    fn rebuild_page_image_from<T: AsRef<[u8]>>(
+        &mut self,
+        pgno: u32,
+        kind: u8,
+        cells: &[T],
+        rightmost: Option<u32>,
+        source: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
         let page_size = self.pager.header().page_size as usize;
         let usable = self.pager.header().usable_size() as usize;
@@ -2951,7 +3215,13 @@ impl<'p> BtreeWriter<'p> {
             vec![0u8; page_size]
         } else {
             // Preserve the page-1 database header and any reserved tail.
-            let existing = self.pager.read_page(pgno)?;
+            let owned;
+            let existing: &[u8] = if let Some(src) = source {
+                src
+            } else {
+                owned = self.pager.read_page(pgno)?;
+                &owned
+            };
             let mut page = vec![0u8; page_size];
             page[..header_offset].copy_from_slice(&existing[..header_offset]);
             if usable < page_size {

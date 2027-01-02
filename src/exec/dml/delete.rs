@@ -206,60 +206,156 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
             && def.columns.iter().all(|column| column.generated.is_none())
         {
             let filter_expr = filter.expect("checked above");
+            crate::storage::table::check_root_page(pager, root)?;
             if let Some((low, high, _alias_index)) = rowid_interval(filter_expr, &def, name) {
-                // Fast path for a literal rowid range: single scan collects rowids only
-                // (no row-value materialization, no WHERE re-eval), then batch-delete.
-                crate::storage::table::check_root_page(pager, root)?;
-                let mut doomed: Vec<i64> = Vec::new();
-                {
-                    let mut cursor = crate::storage::btree::TableCursor::seek(pager, root, low)?;
-                    while let Some(row) = cursor.next_row_ref() {
-                        let (rowid, _) = row?;
-                        if rowid > high {
-                            break;
+                // Fast path for a literal rowid range: scan rowids only in fixed
+                // batches (no row-value materialization, no Vec growth), then
+                // delete sequentially with a hint to avoid root-to-leaf descents.
+                let mut rowid_hint: Option<u32> = None;
+                let mut hint_page_valid = false;
+                let mut deferred_dirty = false;
+                let mut page_buf: Vec<u8> = Vec::new();
+                let mut seek_key = low;
+                loop {
+                    let mut batch: [i64; 1024] = [0; 1024];
+                    let mut count = 0usize;
+                    let mut reached_high = false;
+                    {
+                        let mut cursor =
+                            crate::storage::btree::TableCursor::seek(pager, root, seek_key)?;
+                        while count < batch.len() {
+                            let Some(row) = cursor.next_row_ref() else {
+                                reached_high = true;
+                                break;
+                            };
+                            let (rowid, _) = row?;
+                            if rowid > high {
+                                reached_high = true;
+                                break;
+                            }
+                            batch[count] = rowid;
+                            count += 1;
                         }
-                        doomed.push(rowid);
                     }
-                }
-                let mut offset = 0usize;
-                while offset < doomed.len() {
-                    let deleted = BtreeWriter::table(pager, root).delete_rowid_batch(&doomed[offset..])?;
-                    for _ in 0..deleted {
-                        eval::record_row_change();
+                    if count == 0 {
+                        break;
                     }
-                    offset += deleted;
+                    {
+                        let mut writer = BtreeWriter::table(pager, root);
+                        for &rowid in &batch[..count] {
+                            writer.delete_row_with_hint_buf(
+                                rowid,
+                                &mut rowid_hint,
+                                &mut hint_page_valid,
+                                &mut deferred_dirty,
+                                &mut page_buf,
+                            )?;
+                            eval::record_row_change();
+                        }
+                    }
+                    if reached_high || count < batch.len() {
+                        break;
+                    }
+                    let last = batch[count - 1];
+                    if last == i64::MAX || last >= high {
+                        break;
+                    }
+                    seek_key = last + 1;
                 }
+                BtreeWriter::flush_deferred_append_hint_page(
+                    pager,
+                    &rowid_hint,
+                    hint_page_valid,
+                    &mut deferred_dirty,
+                    &page_buf,
+                )?;
             } else {
-                let mut doomed = Vec::new();
-                let rows = load_rows_with_alias(pager, root, &def)?.1;
-                for (rowid, values) in rows {
-                    let scope = [TableRow {
-                        name,
-                        columns: &columns,
-                        values: &values,
-                        collations: &collations,
-                        affinities: &affinities,
-                        rowid: Some(rowid),
-                        hidden: &[],
-                        has_rowid: false,
-                        merged: Vec::new(),
-                        aux: None,
-                    }];
-                    let context = RowContext::new(&scope);
-                    let mut hooks = ExecutorHooks { pager: &mut *pager };
-                    if eval::is_truthy(&eval::eval_with(filter_expr, &context, &mut hooks)?) {
-                        doomed.push(rowid);
+                // Non-interval rowid predicate: scan rowids only, evaluate the
+                // predicate without materializing row payloads, and delete
+                // matches in fixed batches with a sequential hint.
+                let alias_index = def.columns.iter().position(|column| column.rowid_alias);
+                let mut row_values = vec![Value::Null; columns.len()];
+                let mut rowid_hint: Option<u32> = None;
+                let mut hint_page_valid = false;
+                let mut deferred_dirty = false;
+                let mut page_buf: Vec<u8> = Vec::new();
+                let mut seek_key: Option<i64> = None;
+                loop {
+                    let mut scan: [i64; 1024] = [0; 1024];
+                    let mut scan_count = 0usize;
+                    {
+                        let mut cursor = match seek_key {
+                            Some(key) => {
+                                crate::storage::btree::TableCursor::seek(pager, root, key)?
+                            }
+                            None => crate::storage::btree::TableCursor::new(pager, root)?,
+                        };
+                        while scan_count < scan.len() {
+                            let Some(row) = cursor.next_row_ref() else {
+                                break;
+                            };
+                            let (rowid, _) = row?;
+                            scan[scan_count] = rowid;
+                            scan_count += 1;
+                        }
                     }
-                }
-                let mut offset = 0;
-                while offset < doomed.len() {
-                    let deleted =
-                        BtreeWriter::table(pager, root).delete_rowid_batch(&doomed[offset..])?;
-                    for _ in 0..deleted {
-                        eval::record_row_change();
+                    if scan_count == 0 {
+                        break;
                     }
-                    offset += deleted;
+                    let last_scanned = scan[scan_count - 1];
+                    let mut match_count = 0usize;
+                    for i in 0..scan_count {
+                        let rowid = scan[i];
+                        if let Some(ai) = alias_index {
+                            row_values[ai] = Value::Integer(rowid);
+                        }
+                        let scope = [TableRow {
+                            name,
+                            columns: &columns,
+                            values: &row_values,
+                            collations: &collations,
+                            affinities: &affinities,
+                            rowid: Some(rowid),
+                            hidden: &[],
+                            has_rowid: false,
+                            merged: Vec::new(),
+                            aux: None,
+                        }];
+                        let context = RowContext::new(&scope);
+                        let mut hooks = ExecutorHooks { pager: &mut *pager };
+                        if eval::is_truthy(&eval::eval_with(filter_expr, &context, &mut hooks)?) {
+                            scan[match_count] = rowid;
+                            match_count += 1;
+                        }
+                    }
+                    if match_count > 0 {
+                        let mut writer = BtreeWriter::table(pager, root);
+                        for &rowid in &scan[..match_count] {
+                            writer.delete_row_with_hint_buf(
+                                rowid,
+                                &mut rowid_hint,
+                                &mut hint_page_valid,
+                                &mut deferred_dirty,
+                                &mut page_buf,
+                            )?;
+                            eval::record_row_change();
+                        }
+                    }
+                    if scan_count < scan.len() {
+                        break;
+                    }
+                    if last_scanned == i64::MAX {
+                        break;
+                    }
+                    seek_key = Some(last_scanned + 1);
                 }
+                BtreeWriter::flush_deferred_append_hint_page(
+                    pager,
+                    &rowid_hint,
+                    hint_page_valid,
+                    &mut deferred_dirty,
+                    &page_buf,
+                )?;
             }
             finish(pager)?;
             return Ok(QueryResult {
@@ -268,6 +364,8 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
             });
         } else if filter.is_none() && !has_returning && !has_change_hooks && indexes.is_empty() {
             // Simplest bulk delete: no WHERE, no RETURNING, no hooks, no indexes.
+            // Scan rowids in fixed-size batches and delete with a sequential hint
+            // to avoid per-row root-to-leaf descents and large heap allocations.
             crate::storage::table::check_root_page(pager, root)?;
             let mut rowid_hint: Option<u32> = None;
             let mut hint_page_valid = false;
@@ -275,7 +373,7 @@ pub(in crate::exec) fn execute_delete(pager: &mut Pager, delete: &Delete) -> Res
             let mut page_buf: Vec<u8> = Vec::new();
             let mut seek_key: Option<i64> = None;
             loop {
-                let mut batch: [i64; 256] = [0; 256];
+                let mut batch: [i64; 1024] = [0; 1024];
                 let mut count = 0usize;
                 {
                     let mut cursor = match seek_key {

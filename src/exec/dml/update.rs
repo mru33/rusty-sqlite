@@ -208,7 +208,6 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         let mut stored_layout_cache: Option<Vec<usize>> = None;
         let mut encode_serials: Vec<u64> = Vec::new();
         let mut encode_out: Vec<u8> = Vec::new();
-        let mut new_values_buf: Vec<Value> = Vec::with_capacity(def.columns.len());
         let mut hint_page_valid = false;
         let mut deferred_dirty = false;
         let mut page_buf: Vec<u8> = Vec::new();
@@ -216,6 +215,14 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
         let decode_scratch = super::ProjectedDecodeScratch::new(&def, &needed_all);
         let mut values_buf = vec![Value::Null; def.columns.len()];
         let mut payload_start: usize = 0;
+        let single_simple = update.assignments.len() == 1 && update.assignments[0].columns.len() == 1;
+        let single_literal = if single_simple {
+            simple_literal_value(&update.assignments[0].value)
+        } else {
+            None
+        };
+        let mut single_int_delta: Option<i64> = None;
+        let mut single_int_delta_ready = false;
         for (row_index, &rowid) in rowids.iter().enumerate() {
             let payload_end = payload_ends[row_index];
             let payload = &payload_buf[payload_start..payload_end];
@@ -237,22 +244,22 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 compute_generated(&def, &mut values_buf, Some(rowid), true)?;
             }
 
-            let scope = [TableRow {
-                name: target_name,
-                columns: &columns,
-                values: &values_buf,
-                collations: &collations,
-                affinities: &affinities,
-                rowid: Some(rowid),
-                has_rowid: false,
-                hidden: &[],
-                merged: Vec::new(),
-                aux: None,
-            }];
-            let context = RowContext::new(&scope);
             let matched = if interval.is_some() {
                 true
             } else {
+                let scope = [TableRow {
+                    name: target_name,
+                    columns: &columns,
+                    values: &values_buf,
+                    collations: &collations,
+                    affinities: &affinities,
+                    rowid: Some(rowid),
+                    has_rowid: false,
+                    hidden: &[],
+                    merged: Vec::new(),
+                    aux: None,
+                }];
+                let context = RowContext::new(&scope);
                 match filter {
                     Some(filter) => {
                         let mut hooks = ExecutorHooks { pager: &mut *pager };
@@ -267,7 +274,6 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
 
             // Evaluate assignments before mutating row values (SQLite uses original values).
             // simple_fast guarantees no rowid-alias assignment and no generated-column targets.
-            new_values_buf.clone_from(&values_buf);
             if assign_targets.is_none() {
                 let mut at = Vec::with_capacity(update.assignments.len());
                 for assignment in &update.assignments {
@@ -291,32 +297,97 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 assign_targets = Some(at);
             }
             let targets = assign_targets.as_ref().expect("resolved");
+            if single_simple && !single_int_delta_ready && single_literal.is_none() {
+                let index = targets[0][0];
+                single_int_delta =
+                    simple_integer_add_delta(&update.assignments[0].value, &def.columns[index].name);
+                single_int_delta_ready = true;
+            } else if single_simple && !single_int_delta_ready {
+                single_int_delta_ready = true;
+            }
+
+            let hook_old = if has_change_hooks {
+                Some(values_buf.clone())
+            } else {
+                None
+            };
+
             // For the common case (1 assignment, 1 column) avoid temporary Vec allocations.
-            if update.assignments.len() == 1 && update.assignments[0].columns.len() == 1 {
+            if single_simple {
                 let assignment = &update.assignments[0];
                 let index = targets[0][0];
-                let value = if let Some(value) = simple_literal_value(&assignment.value) {
-                    value
-                } else if let Some(delta) =
-                    simple_integer_add_delta(&assignment.value, &def.columns[index].name)
-                {
+                let value = if let Some(value) = &single_literal {
+                    value.clone()
+                } else if let Some(delta) = single_int_delta {
                     if let Value::Integer(v) = &values_buf[index] {
                         if let Some(sum) = v.checked_add(delta) {
                             Value::Integer(sum)
                         } else {
+                            let scope = [TableRow {
+                                name: target_name,
+                                columns: &columns,
+                                values: &values_buf,
+                                collations: &collations,
+                                affinities: &affinities,
+                                rowid: Some(rowid),
+                                has_rowid: false,
+                                hidden: &[],
+                                merged: Vec::new(),
+                                aux: None,
+                            }];
+                            let context = RowContext::new(&scope);
                             let mut hooks = ExecutorHooks { pager: &mut *pager };
                             eval::eval_with(&assignment.value, &context, &mut hooks)?
                         }
                     } else {
+                        let scope = [TableRow {
+                            name: target_name,
+                            columns: &columns,
+                            values: &values_buf,
+                            collations: &collations,
+                            affinities: &affinities,
+                            rowid: Some(rowid),
+                            has_rowid: false,
+                            hidden: &[],
+                            merged: Vec::new(),
+                            aux: None,
+                        }];
+                        let context = RowContext::new(&scope);
                         let mut hooks = ExecutorHooks { pager: &mut *pager };
                         eval::eval_with(&assignment.value, &context, &mut hooks)?
                     }
                 } else {
+                    let scope = [TableRow {
+                        name: target_name,
+                        columns: &columns,
+                        values: &values_buf,
+                        collations: &collations,
+                        affinities: &affinities,
+                        rowid: Some(rowid),
+                        has_rowid: false,
+                        hidden: &[],
+                        merged: Vec::new(),
+                        aux: None,
+                    }];
+                    let context = RowContext::new(&scope);
                     let mut hooks = ExecutorHooks { pager: &mut *pager };
                     eval::eval_with(&assignment.value, &context, &mut hooks)?
                 };
-                new_values_buf[index] = value.apply_affinity(affinities[index]);
+                values_buf[index] = value.apply_affinity(affinities[index]);
             } else {
+                let scope = [TableRow {
+                    name: target_name,
+                    columns: &columns,
+                    values: &values_buf,
+                    collations: &collations,
+                    affinities: &affinities,
+                    rowid: Some(rowid),
+                    has_rowid: false,
+                    hidden: &[],
+                    merged: Vec::new(),
+                    aux: None,
+                }];
+                let context = RowContext::new(&scope);
                 // General case: evaluate all RHS first, then apply.
                 let mut assigned_values: Vec<Vec<Value>> = Vec::with_capacity(update.assignments.len());
                 for assignment in &update.assignments {
@@ -337,27 +408,27 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                 }
                 for (tgt, assigned) in targets.iter().zip(assigned_values) {
                     for (&index, value) in tgt.iter().zip(assigned) {
-                        new_values_buf[index] = value.apply_affinity(affinities[index]);
+                        values_buf[index] = value.apply_affinity(affinities[index]);
                     }
                 }
             }
 
             if let Some(index) = alias_index {
                 // Alias column is stored as NULL; rowid carries its value.
-                new_values_buf[index] = Value::Null;
+                values_buf[index] = Value::Null;
             }
             if has_generated {
-                compute_generated(&def, &mut new_values_buf, Some(rowid), false)?;
+                compute_generated(&def, &mut values_buf, Some(rowid), false)?;
             }
-            check_strict_types(&update.table, &def, &new_values_buf)?;
+            check_strict_types(&update.table, &def, &values_buf)?;
 
             let check_result = if let Some(index) = alias_index {
-                let saved = std::mem::replace(&mut new_values_buf[index], Value::Integer(rowid));
-                let result = check_constraints(&update.table, &def, &new_values_buf, Some(rowid));
-                new_values_buf[index] = saved;
+                let saved = std::mem::replace(&mut values_buf[index], Value::Integer(rowid));
+                let result = check_constraints(&update.table, &def, &values_buf, Some(rowid));
+                values_buf[index] = saved;
                 result
             } else {
-                check_constraints(&update.table, &def, &new_values_buf, Some(rowid))
+                check_constraints(&update.table, &def, &values_buf, Some(rowid))
             };
             if let Err(err) = check_result {
                 leaf_batch.flush(pager)?;
@@ -372,7 +443,7 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
             }
 
             if let Some(index) = alias_index {
-                new_values_buf[index] = Value::Integer(rowid);
+                values_buf[index] = Value::Integer(rowid);
             }
             if has_change_hooks {
                 pager.notify_preupdate(
@@ -380,18 +451,18 @@ pub(in crate::exec) fn execute_update(pager: &mut Pager, update: &Update) -> Res
                     &update.table,
                     rowid,
                     rowid,
+                    hook_old.as_deref(),
                     Some(&values_buf),
-                    Some(&new_values_buf),
                 );
             }
             if let Some(index) = alias_index {
-                new_values_buf[index] = Value::Null;
+                values_buf[index] = Value::Null;
             }
 
             let layout = stored_layout_cache.get_or_insert_with(|| stored_layout(&def));
             encode_out.clear();
             encode_stored_into(
-                &new_values_buf,
+                &values_buf,
                 layout,
                 encoding,
                 &mut encode_serials,

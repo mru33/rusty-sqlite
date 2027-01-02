@@ -641,10 +641,28 @@ pub(in crate::exec) fn materialize_recursive(
         Some(expr) => limit_value(&eval_constant_query(pager, expr)?)?,
         None => None,
     };
-    let mut offset = match &cte.offset {
+    let offset = match &cte.offset {
         Some(expr) => offset_value(&eval_constant_query(pager, expr)?)?,
         None => 0,
     };
+
+    // Fast path for the common case: UNION ALL with no ORDER BY.
+    // This avoids RecQueue/RowKey overhead and uses a tight FIFO loop.
+    if cte.union_all && order_terms.is_empty() {
+        return materialize_recursive_union_all_fifo(
+            pager,
+            cte,
+            alias,
+            outer,
+            row_cap,
+            columns,
+            collations,
+            affinities,
+            initial.rows,
+            limit,
+            offset,
+        );
+    }
 
     let mut queue = RecQueue::new(order_terms, pager.header().text_encoding);
     let mut seen = if cte.union_all {
@@ -657,6 +675,7 @@ pub(in crate::exec) fn materialize_recursive(
         Vec::with_capacity(row_cap.unwrap_or(initial_len.saturating_add(16)));
     let mut recursive_plan = None;
     let mut recursive_plan_initialized = false;
+    let mut offset_remaining = offset;
 
     for row in initial.rows {
         if let Some(seen) = &mut seen
@@ -684,8 +703,8 @@ pub(in crate::exec) fn materialize_recursive(
         // the row-evaluation path does for ordinary scans.
         pager.exec_check()?;
         // OFFSET rows are expanded but never output.
-        if offset > 0 {
-            offset -= 1;
+        if offset_remaining > 0 {
+            offset_remaining -= 1;
             expand_recursive_row(
                 pager,
                 cte,
@@ -725,6 +744,98 @@ pub(in crate::exec) fn materialize_recursive(
             outer,
             &mut queue,
             &mut seen,
+            &mut recursive_plan,
+            &mut recursive_plan_initialized,
+        )?;
+        output.push(SourceRow {
+            values: row,
+            rowids: vec![None],
+        });
+    }
+
+    Ok(Source {
+        tables: vec![SourceTable::new(
+            alias.unwrap_or(&cte.name).to_owned(),
+            columns,
+            collations,
+            affinities,
+        )],
+        rows: output,
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn materialize_recursive_union_all_fifo(
+    pager: &mut Pager,
+    cte: &RecursiveCte,
+    alias: Option<&str>,
+    outer: Option<&RowContext<'_>>,
+    row_cap: Option<usize>,
+    columns: Vec<String>,
+    collations: Vec<Collation>,
+    affinities: Vec<Affinity>,
+    initial_rows: Vec<Vec<Value>>,
+    limit: Option<usize>,
+    mut offset: usize,
+) -> Result<Source> {
+    let mut output: Vec<SourceRow> =
+        Vec::with_capacity(row_cap.unwrap_or_else(|| initial_rows.len().saturating_add(16)));
+    let mut queue: std::collections::VecDeque<Vec<Value>> = initial_rows.into();
+    let mut recursive_plan = None;
+    let mut recursive_plan_initialized = false;
+    let mut expansions: usize = 0;
+
+    while let Some(row) = queue.pop_front() {
+        expansions += 1;
+        if expansions > MAX_RECURSIVE_EXPANSIONS {
+            return Err(Error::Message(
+                "recursive CTE expansion exceeded the safety limit".to_owned(),
+            ));
+        }
+        // Honor sqlite3_interrupt / progress handlers during recursion, as
+        // the row-evaluation path does for ordinary scans.
+        pager.exec_check()?;
+
+        // OFFSET rows are expanded but never output.
+        if offset > 0 {
+            offset -= 1;
+            expand_recursive_row_fifo(
+                pager,
+                cte,
+                &columns,
+                &collations,
+                &affinities,
+                &row,
+                outer,
+                &mut queue,
+                &mut recursive_plan,
+                &mut recursive_plan_initialized,
+            )?;
+            continue;
+        }
+        if limit.is_some_and(|limit| output.len() >= limit)
+            || row_cap.is_some_and(|cap| output.len() >= cap)
+        {
+            break;
+        }
+        let at_limit = limit.is_some_and(|limit| output.len() + 1 >= limit)
+            || row_cap.is_some_and(|cap| output.len() + 1 >= cap);
+        if at_limit {
+            output.push(SourceRow {
+                values: row,
+                rowids: vec![None],
+            });
+            break;
+        }
+        expand_recursive_row_fifo(
+            pager,
+            cte,
+            &columns,
+            &collations,
+            &affinities,
+            &row,
+            outer,
+            &mut queue,
             &mut recursive_plan,
             &mut recursive_plan_initialized,
         )?;
@@ -806,6 +917,67 @@ fn expand_recursive_row(
     drop(guard);
     let term = term?;
     append_recursive_rows(pager, term.rows, cte, columns, collations, queue, seen)
+}
+
+/// FIFO/UNION ALL variant (no dedup, no ORDER BY queue ordering).
+#[allow(clippy::too_many_arguments)]
+fn expand_recursive_row_fifo(
+    pager: &mut Pager,
+    cte: &RecursiveCte,
+    columns: &[String],
+    collations: &[Collation],
+    affinities: &[Affinity],
+    row: &[Value],
+    outer: Option<&RowContext<'_>>,
+    queue: &mut std::collections::VecDeque<Vec<Value>>,
+    recursive_plan: &mut Option<RecursiveSelectPlan>,
+    recursive_plan_initialized: &mut bool,
+) -> Result<()> {
+    if !*recursive_plan_initialized {
+        *recursive_plan_initialized = true;
+        if let Query::Select(select) = cte.term.as_ref() {
+            *recursive_plan = prepare_recursive_select(
+                pager, select, &cte.name, columns, collations, affinities,
+            )?;
+        }
+    }
+
+    if let Some(plan) = recursive_plan {
+        if let Some(new_row) = evaluate_recursive_select(pager, plan, row, outer)? {
+            if new_row.len() != columns.len() {
+                return Err(Error::Message(
+                    "SELECTs to the left and right of UNION ALL do not have the same number of result columns"
+                        .to_owned(),
+                ));
+            }
+            queue.push_back(new_row);
+        }
+        return Ok(());
+    }
+
+    let guard = push_binding(RecursiveBinding {
+        name: cte.name.clone(),
+        columns: columns.to_vec(),
+        collations: collations.to_vec(),
+        affinities: affinities.to_vec(),
+        values: row.to_vec(),
+    });
+    let term = match cte.term.as_ref() {
+        Query::Select(select) => execute_select_scalar(pager, select, outer).map(|out| out.result),
+        Query::Compound(compound) => execute_compound_with_outer(pager, compound, outer),
+    };
+    drop(guard);
+    let term = term?;
+    for new_row in term.rows {
+        if new_row.len() != columns.len() {
+            return Err(Error::Message(
+                "SELECTs to the left and right of UNION ALL do not have the same number of result columns"
+                    .to_owned(),
+            ));
+        }
+        queue.push_back(new_row);
+    }
+    Ok(())
 }
 
 fn append_recursive_rows(
@@ -966,15 +1138,15 @@ fn evaluate_recursive_select(
         }
     }
     hooks.pager.exec_check()?;
-    let values = plan
-        .select
-        .items
-        .iter()
-        .map(|item| match item {
-            SelectItem::Expr { expr, .. } => eval::eval_with(expr, &context, &mut hooks),
+    let mut values = Vec::with_capacity(plan.select.items.len());
+    for item in &plan.select.items {
+        match item {
+            SelectItem::Expr { expr, .. } => {
+                values.push(eval::eval_with(expr, &context, &mut hooks)?);
+            }
             SelectItem::Wildcard(_) => unreachable!("recursive plan excludes wildcards"),
-        })
-        .collect::<Result<Vec<_>>>()?;
+        }
+    }
     Ok(Some(values))
 }
 
